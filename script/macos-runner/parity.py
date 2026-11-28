@@ -14,6 +14,8 @@ PREFIX = "/opt/motor"
 REBUILD_RUST = "1.100.0-" + HOST
 REBUILD_RUSTC = "rustc 1.100.0 (0ef1bc386 2026-11-09)"
 REBUILD_CARGO = "cargo 1.100.0 (3acc79c0c 2026-11-05)"
+RUNE_RUST = "1.99.1-" + HOST
+WASM_TARGET = "wasm32-unknown-unknown"
 CMAKE_VERSION = "cmake version 4.2.3"
 CMAKE_SOURCE = {
     "version": "4.2.3",
@@ -114,7 +116,7 @@ def macos_components(server_components, rebuild=False):
                        not in PENDING_MACOS_COMPONENTS))
 
 
-def rust_toolchains(server, rebuild=False):
+def rust_toolchains(server, rebuild=False, *, include_rune=False):
     """Project Linux pins, retaining live-image exceptions only outside a rebuild."""
     chains = {}
     for name, spec in server["rust_toolchains"].items():
@@ -132,10 +134,17 @@ def rust_toolchains(server, rebuild=False):
         if REBUILD_RUST in chains and chains[REBUILD_RUST] != expected:
             raise ValueError("Rust 1.100.0 differs from the rebuild pins")
         chains[REBUILD_RUST] = dict(expected, cargo=REBUILD_CARGO)
+    if include_rune:
+        chains[RUNE_RUST] = {
+            "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+            "targets": [HOST, WASM_TARGET],
+            "components": [f"{component}-{HOST}" for component in ("cargo", "clippy", "rust-std")]
+            + [f"rust-std-{WASM_TARGET}", f"rustc-{HOST}", f"rustfmt-{HOST}"],
+        }
     return chains
 
 
-def validate(manifest, server):
+def validate(manifest, server, *, require_rune=False):
     if manifest.get("schema") != 1 or manifest.get("platform") != "macos":
         raise ValueError("invalid macOS parity schema")
     if manifest.get("release_status") != "reviewed":
@@ -145,12 +154,15 @@ def validate(manifest, server):
     if manifest.get("rust_profile") != server["rust_profile"]:
         raise ValueError("macOS Rust profile differs from build-server")
     chains = manifest.get("rust_toolchains", {})
+    # The current sealed image predates the Rust 1.99.1 pin; a new seal must include it.
+    if require_rune and RUNE_RUST not in chains:
+        raise ValueError("missing Rust 1.99.1 pins for the new macOS image")
     rebuild = REBUILD_RUST in chains
-    expected = rust_toolchains(server, rebuild=rebuild)
+    expected = rust_toolchains(server, rebuild=rebuild, include_rune=RUNE_RUST in chains)
     projected = {name: {key: row.get(key) for key in ("rustc", "targets", "components", *(["cargo"] if name == REBUILD_RUST else []))}
                  for name, row in chains.items()}
     if projected != expected:
-        raise ValueError("macOS Rust toolchains/components differ from build-server")
+        raise ValueError("macOS Rust toolchains/components differ from build-server or image pins")
     for name, row in chains.items():
         if not sha256(row.get("sha256")) or not row.get("rustc_verbose", "").startswith(row["rustc"] + "\n"):
             raise ValueError("missing measured Rust toolchain pin: " + name)

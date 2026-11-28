@@ -19,7 +19,7 @@ foreach ($name in @('bootstrap.ps1', 'setup-guest.ps1', 'setup-job-baseline.ps1'
 # These assertions defend the provisioning inputs, not Windows installer behavior.
 $baseline = Get-Content (Join-Path $Scripts 'setup-job-baseline.ps1') -Raw
 $ast = [Management.Automation.Language.Parser]::ParseInput($baseline, [ref]$null, [ref]$null)
-foreach ($commandText in @('& $rustup component add clippy rustfmt --toolchain $toolchain', '& $rustup target add aarch64-pc-windows-msvc --toolchain $toolchain', '& $rustup toolchain install "$additionalToolchain-$hostTriple" --profile minimal --component clippy --component rustfmt --target aarch64-pc-windows-msvc')) {
+foreach ($commandText in @('& $rustup component add clippy rustfmt --toolchain $toolchain', '& $rustup target add aarch64-pc-windows-msvc --toolchain $toolchain', '& $rustup toolchain install "$additionalToolchain-$hostTriple" --profile minimal --component clippy --component rustfmt --target aarch64-pc-windows-msvc', '& $rustup toolchain install "$runeToolchain-$hostTriple" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown')) {
     $commands = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.Extent.Text -eq $commandText}, $true))
     Assert ($commands.Count -eq 1) "expected one unconditional $commandText"
     $parent = $commands[0].Parent

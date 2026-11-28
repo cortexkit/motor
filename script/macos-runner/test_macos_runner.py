@@ -116,8 +116,11 @@ class ParityTests(unittest.TestCase):
         parity.validate(self.manifest, SERVER)
         self.assertEqual(parity.differences(self.manifest, self.actual, job=True), [])
         self.assertEqual(self.manifest["rust_default"], "1.100.0-aarch64-apple-darwin")
-        for chain in self.manifest["rust_toolchains"].values():
-            self.assertEqual(chain["targets"], ["aarch64-apple-darwin"])
+        for name, chain in self.manifest["rust_toolchains"].items():
+            targets = ["aarch64-apple-darwin"]
+            if name == "1.99.1-aarch64-apple-darwin":
+                targets.append("wasm32-unknown-unknown")
+            self.assertEqual(chain["targets"], targets)
         self.assertEqual(self.manifest["sources"]["bash"]["version"], "5.2.37")
         self.assertEqual(self.manifest["tools"]["cmake"]["version"], "cmake version 4.2.3")
         self.assertEqual(self.manifest["sources"]["cmake"]["version"], "4.2.3")
@@ -334,6 +337,28 @@ class RebuildRecipeTests(unittest.TestCase):
         server = copy.deepcopy(SERVER)
         server["rust_default"] = "1.99.0-x86_64-unknown-linux-gnu"
         self.assertEqual(pinlock.seed(server)["rust_default"], "1.99.0-aarch64-apple-darwin")
+
+    def test_seed_and_installer_add_rune_rust_with_clippy_rustfmt_and_wasm(self):
+        manifest = pending()
+        name = "1.99.1-aarch64-apple-darwin"
+        self.assertEqual(manifest["rust_toolchains"][name], {
+            "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+            "targets": ["aarch64-apple-darwin", "wasm32-unknown-unknown"],
+            "components": ["cargo-aarch64-apple-darwin", "clippy-aarch64-apple-darwin",
+                           "rust-std-aarch64-apple-darwin", "rust-std-wasm32-unknown-unknown",
+                           "rustc-aarch64-apple-darwin", "rustfmt-aarch64-apple-darwin"],
+            "rustc_verbose": pinlock.PENDING, "sha256": pinlock.PENDING,
+        })
+        env = {"RUSTUP_HOME": "/opt/motor/rustup"}
+        with patch.object(guest, "run") as run:
+            guest.install_numbered_rust(manifest, "rustup", env)
+        calls = [call for call in run.call_args_list if call.args[3] == name]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].args, ("rustup", "toolchain", "install", name, "--profile", "minimal",
+                                         "--component", "cargo,clippy,rustc,rustfmt",
+                                         "--target", "wasm32-unknown-unknown"))
+        self.assertEqual(calls[0].kwargs, {"env": env})
+        self.assertEqual([call.args[3] for call in run.call_args_list if "--target" in call.args], [name])
 
     def test_seed_pins_official_universal_cmake_at_linux_version(self):
         manifest = pending()
@@ -2118,6 +2143,29 @@ class GuestServiceTests(unittest.TestCase):
         drop.assert_not_called()
         run.assert_not_called()
 
+    def test_guest_seal_rejects_missing_rune_compiler_components_and_wasm_payload(self):
+        manifest = ready()
+        name = "1.99.1-aarch64-apple-darwin"
+        for missing in (name, "clippy-aarch64-apple-darwin", "rustfmt-aarch64-apple-darwin",
+                        "wasm32-unknown-unknown", "wasm libstd"):
+            actual = observed(manifest, self.root)
+            if missing == name:
+                del actual["rust_toolchains"][name]
+            elif missing == "wasm libstd":
+                actual["rust_target_payloads"][name] = False
+            elif missing == "wasm32-unknown-unknown":
+                actual["rust_toolchains"][name]["targets"].remove(missing)
+            else:
+                actual["rust_toolchains"][name]["components"].remove(missing)
+            with self.subTest(missing=missing), patch.object(guest, "PREFIX", self.root), \
+                    patch.object(guest, "clt_verify"), patch.object(parity, "capture", return_value=actual), \
+                    patch.object(guest, "drop_build_access") as drop, patch.object(guest, "run") as run:
+                (self.root / "toolchain.json").unlink(missing_ok=True)
+                with self.assertRaisesRegex(ValueError, r"guest tools differ from reviewed pins:.*1\.99\.1"):
+                    guest.seal(manifest, "motorbuild", self.root / "scratch")
+                drop.assert_not_called()
+                run.assert_not_called()
+
     def test_successful_guest_seal_persists_and_reports_service_outcomes(self):
         manifest = ready()
         receipt = service_receipt()
@@ -2197,6 +2245,17 @@ class GuestServiceTests(unittest.TestCase):
                 uploaded = run.call_args_list[-1].args
                 self.assertIn(HERE / "guest_services.py", uploaded)
                 self.assertIn(HERE / "guest-services-off.txt", uploaded)
+
+    def test_host_seal_rejects_a_lock_without_rune_pins_before_contacting_guest(self):
+        manifest = ready()
+        del manifest["rust_toolchains"]["1.99.1-aarch64-apple-darwin"]
+        args = SimpleNamespace(work=self.root, manifest=self.root / "toolchain.json", guest="motorbuild@guest")
+        (self.root / "candidate.json").write_text(json.dumps(dict(manifest, release_status="pending review")))
+        with patch.object(image, "require_committed"), patch.object(image, "ssh_options") as ssh, \
+                patch.object(image, "run", side_effect=AssertionError("contacted guest before rejecting incomplete pins")), \
+                self.assertRaisesRegex(ValueError, r"missing Rust 1\.99\.1 pins"):
+            image.seal(args, manifest)
+        ssh.assert_not_called()
 
 
 class ImageTests(unittest.TestCase):

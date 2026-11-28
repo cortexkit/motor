@@ -14,6 +14,7 @@ if (-not $?) { throw 'Machine-wide PowerShell installation failed' }
 
 $toolchain = '1.99.0'
 $additionalToolchain = '1.100.0'
+$runeToolchain = '1.99.1'
 $hostTriple = 'x86_64-pc-windows-msvc'
 $motor = 'C:\ProgramData\Motor'
 $jobUser = 'motor-job'
@@ -515,7 +516,7 @@ if ($LASTEXITCODE -ne 0 -or (Compare-Object $targets $stableTargets)) { throw 'R
 Write-Host "Verified machine-wide Rust stable $toolchain with matching components and targets"
 
 # Preinstall the next repository pin for offline jobs without moving the default
-# or the stable copy. Both numbered toolchains share the protected machine root.
+# or the stable copy. The numbered toolchains share the protected machine root.
 & $rustup toolchain install "$additionalToolchain-$hostTriple" --profile minimal --component clippy --component rustfmt --target aarch64-pc-windows-msvc
 if ($LASTEXITCODE -ne 0) { throw 'Additional job image Rust toolchain failed to install' }
 $additionalRustc = & 'C:\rust\cargo\bin\rustc.exe' "+$additionalToolchain" -vV
@@ -530,6 +531,18 @@ if ($LASTEXITCODE -ne 0 -or (Compare-Object $components $additionalComponents)) 
 $additionalTargets = & $rustup target list --installed --toolchain $additionalToolchain
 if ($LASTEXITCODE -ne 0 -or (Compare-Object $targets $additionalTargets)) { throw 'Additional Rust targets differ from default toolchain' }
 Write-Host "Verified machine-wide Rust $additionalToolchain with matching components and targets; default and stable remain $toolchain"
+
+# Rune's repository pin needs the Wasm target rather than the ARM64 MSVC target.
+& $rustup toolchain install "$runeToolchain-$hostTriple" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown
+if ($LASTEXITCODE -ne 0) { throw "Job image Rust $runeToolchain toolchain failed to install" }
+$runeComponents = & $rustup component list --installed --toolchain "$runeToolchain-$hostTriple"
+if ($LASTEXITCODE -ne 0 -or $runeComponents -notcontains "clippy-$hostTriple" -or $runeComponents -notcontains "rustfmt-$hostTriple") {
+    throw "Rust $runeToolchain is missing clippy or rustfmt"
+}
+$runeTargets = & $rustup target list --installed --toolchain "$runeToolchain-$hostTriple"
+if ($LASTEXITCODE -ne 0 -or $runeTargets -notcontains 'wasm32-unknown-unknown') {
+    throw "Rust $runeToolchain is missing the wasm32-unknown-unknown target"
+}
 
 # Jobs are offline; install the verified Windows release beside Cargo before
 # the toolchain tree is made read-only for the job user.
@@ -677,8 +690,8 @@ if ($HyperVSpike -and -not $prebuiltHvsock) {
 if ($LASTEXITCODE -ne 0) { throw 'Read-only job toolchain ACL setup failed' }
 & icacls 'C:\rust\*' /reset /T /C /L /Q
 if ($LASTEXITCODE -ne 0) { throw 'Toolchain ACL inheritance reset failed' }
-# The freeze must leave both numbered toolchains runnable.
-foreach ($installedToolchain in @($toolchain, $additionalToolchain)) {
+# The freeze must leave every numbered toolchain runnable.
+foreach ($installedToolchain in @($toolchain, $additionalToolchain, $runeToolchain)) {
     $rustc = & 'C:\rust\cargo\bin\rustc.exe' "+$installedToolchain" -vV
     if ($LASTEXITCODE -ne 0 -or $rustc -notcontains "release: $installedToolchain" -or $rustc -notcontains "host: $hostTriple") {
         throw "Rust $installedToolchain is not runnable after the toolchain ACL change"

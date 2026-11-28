@@ -94,6 +94,16 @@ def clt_verify():
     return plistlib.loads(receipt)["pkg-version"]
 
 
+def install_numbered_rust(manifest, rustup, env):
+    for name, spec in manifest["rust_toolchains"].items():
+        if name.startswith("stable-"):
+            continue
+        components = [value.removesuffix("-" + parity.HOST) for value in spec["components"]
+                      if not value.startswith("rust-std-")]
+        targets = [arg for target in spec["targets"] if target != parity.HOST for arg in ("--target", target)]
+        run(rustup, "toolchain", "install", name, "--profile", "minimal", "--component", ",".join(components), *targets, env=env)
+
+
 def provision(manifest, scratch, measure):
     if not measure:
         pinlock.require_ready(manifest)
@@ -123,12 +133,7 @@ def provision(manifest, scratch, measure):
     # Installing a toolchain otherwise updates rustup itself, and the image
     # must carry the build server's pinned rustup version.
     run(rustup, "set", "auto-self-update", "disable", env=env)
-    for name, spec in manifest["rust_toolchains"].items():
-        if name.startswith("stable-"):
-            continue
-        components = [value.removesuffix("-" + parity.HOST) for value in spec["components"]
-                      if value != "rust-std-" + parity.HOST]
-        run(rustup, "toolchain", "install", name, "--profile", "minimal", "--component", ",".join(components), env=env)
+    install_numbered_rust(manifest, rustup, env)
     stable = PREFIX / "rustup/toolchains" / ("stable-" + parity.HOST)
     if stable.exists():
         shutil.rmtree(stable)
