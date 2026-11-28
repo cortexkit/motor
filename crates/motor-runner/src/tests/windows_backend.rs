@@ -2209,6 +2209,142 @@ impl UnitChild for ExitedChild {
         Ok(())
     }
 }
+
+fn memory_limited_runner(f: &Fixture) -> (Runner, Arc<Agent>, Arc<AtomicU64>) {
+    let (mut config, agent) = configure(f, Fault::None, 0);
+    config.manual_tick = true;
+    // The fixture configures a 16 GiB guest. Start one byte below its gate.
+    let available = Arc::new(AtomicU64::new(17 * 1024 * 1024 * 1024 - 1));
+    let sampled = available.clone();
+    *config
+        .windows_runtime
+        .available_memory_probe
+        .lock()
+        .unwrap() = Some(Arc::new(move || Ok(sampled.load(Ordering::SeqCst))));
+    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    (runner, agent, available)
+}
+
+fn assert_no_vm_setup(runner: &Runner, agent: &Agent, id: Uuid) {
+    let inner = runner.core.inner.lock().unwrap();
+    assert!(inner.starting.is_empty());
+    assert!(inner.reserved.is_empty());
+    assert!(agent.units.lock().unwrap().is_empty());
+    assert!(job_artifacts(runner.config(), id)
+        .iter()
+        .all(|path| !path.exists()));
+    let vm = runner.config().windows.as_ref().unwrap();
+    assert_eq!(
+        fs::read_dir(vm.layout_root.join("vm/caches"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn windows_backend_waits_for_host_memory_before_creating_vm() {
+    let f = Fixture::new();
+    source(&f);
+    let (runner, agent, available) = memory_limited_runner(&f);
+    let (r, bytes) = request(&f);
+    f.submit(&runner, &r, &bytes);
+    runner.tick().unwrap();
+
+    let status = runner.job_status(r.job_id).unwrap();
+    assert_eq!(status.state, "queued");
+    assert_eq!(
+        status.waiting_on.as_deref(),
+        Some("host_memory (available 17407 MiB, need 17408 MiB)")
+    );
+    assert_no_vm_setup(&runner, &agent, r.job_id);
+
+    available.fetch_add(1, Ordering::SeqCst);
+    runner.tick().unwrap();
+    let ended = terminal(&runner, r.job_id).await;
+    assert_eq!(ended.outcome, Outcome::WindowsExit { code: 0 });
+    assert_eq!(ended.ran, Some(Ran::Remote));
+    assert_eq!(agent.units.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn windows_backend_host_memory_wait_expires_before_vm_setup() {
+    for recover_before_dispatch in [false, true] {
+        let f = Fixture::new();
+        source(&f);
+        let (runner, agent, available) = memory_limited_runner(&f);
+        let (mut r, bytes) = request(&f);
+        r.queue_wait_limit_s = 1;
+        f.submit(&runner, &r, &bytes);
+        runner.tick().unwrap();
+        f.clock.fetch_add(1_001, Ordering::SeqCst);
+        if recover_before_dispatch {
+            available.fetch_add(1, Ordering::SeqCst);
+        }
+        runner.tick().unwrap();
+
+        let ended = terminal(&runner, r.job_id).await;
+        assert_eq!(
+            ended.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::QueueWaitExceeded
+            }
+        );
+        assert_eq!(ended.ran, Some(Ran::None));
+        let detail = ended.refusal_detail().unwrap();
+        assert!(
+            detail.contains("waiting_on=host_memory (available 17407 MiB, need 17408 MiB)"),
+            "{detail}"
+        );
+        assert_no_vm_setup(&runner, &agent, r.job_id);
+    }
+}
+
+#[tokio::test]
+async fn windows_backend_start_memory_failure_names_hyperv_error() {
+    let f = Fixture::new();
+    source(&f);
+    let (mut config, agent) = configure(&f, Fault::None, 0);
+    config.windows_vm = Some(Arc::new(|_, _, _| Ok(Box::new(ExitedChild(1)))));
+    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let (r, bytes) = request(&f);
+    let vm = runner.config().windows.as_ref().unwrap();
+    let evidence = vm.layout_root.join("evidence");
+    fs::create_dir_all(&evidence).unwrap();
+    let record = serde_json::json!({
+        "job": r.job_id,
+        "event": "start-failed",
+        "detail": "Hyper-V Worker 3122: Not enough memory in the system to start the virtual machine (0x8007000E)",
+    });
+    fs::write(
+        evidence.join(format!("{}.jsonl", r.job_id)),
+        format!("\u{feff}{record}\r\n"),
+    )
+    .unwrap();
+    f.submit(&runner, &r, &bytes);
+
+    let ended = terminal(&runner, r.job_id).await;
+    assert_eq!(
+        ended.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::WorkspaceSetupFailed
+        }
+    );
+    assert_eq!(ended.ran, Some(Ran::None));
+    let detail = ended.refusal_detail().unwrap();
+    assert!(
+        detail.contains(
+            "Hyper-V could not start the job VM (16384 MiB requested): not enough host memory"
+        ),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("Hyper-V Worker 3122: Not enough memory in the system"),
+        "{detail}"
+    );
+    assert_eq!(agent.starts.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn windows_backend_slot_busy_comes_from_child_code_75_before_hello_deadline() {
     for code in [75, 74, 1, 0] {

@@ -131,6 +131,21 @@ class PeerQualificationTests(unittest.TestCase):
         self.assertIn("throw $failure", failure)
         self.assertIn("exited normally: VM off, parent unchanged", run)
 
+    def test_start_failure_evidence_uses_only_this_attempt_and_vm(self):
+        run = (HERE / "hyperv.ps1").read_text().split("'Run' {", 1)[1].split("'Harvest' {", 1)[0]
+        start, monitor = run.split("throw $startFailure", 1)
+        self.assertLess(start.index("$startTime = Get-Date"), start.index("Start-VM -VM $vm"))
+        self.assertIn("$detail = [string]$startFailure", start)
+        self.assertIn("Id = 3122, 3050", start)
+        self.assertIn("StartTime = $startTime", start)
+        self.assertIn("-MaxEvents 32", start)
+        self.assertIn("$eventVm -eq $vm.Id", start)
+        self.assertLess(start.index("$eventVm -eq $vm.Id"), start.index('$message = "Hyper-V Worker'))
+        self.assertIn("-or $event.Id -eq 3122", start)
+        self.assertIn('$detail = "$workerDetail; Start-VM: $detail"', start)
+        self.assertIn("Evidence $Job 'start-failed' $detail.Substring", start)
+        self.assertNotIn("'start-failed'", monitor)
+
     def test_native_fixtures_cover_real_boot_shape_and_teardown_reasons(self):
         fixtures = (HERE / "test_scripts.ps1").read_text()
         for name in (
