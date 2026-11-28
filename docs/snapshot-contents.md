@@ -104,8 +104,8 @@ on the Linux path; on Windows see [windows-jobs.md](windows-jobs.md#4-paths).
 2.6. When `allow_named_ignored_files` is on, a run can name up to 64 Git-ignored,
 untracked files (16 MiB total) in the checkout being captured. Paths must be
 relative, use forward slashes, and name regular files without crossing symlinks.
-A path that starts with `:` is refused, because runners released before this
-change read it as Git pathspec syntax.
+A path that starts with `:` is refused, because older runners read it as Git
+pathspec syntax.
 Credential-looking names and the exclusions in rules 3.2–3.4 are refused. An
 invalid entry refuses the whole run before capture with
 `named_ignored_file_rejected`; with the setting off, a non-empty list is refused
