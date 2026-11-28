@@ -14,7 +14,7 @@ AGENT_COMMIT = "9e6dab5c99b3c5e8715dc731d4146a95878570a5"
 
 
 def seed(server):
-    chains = parity.rust_toolchains(server, rebuild=True)
+    chains = parity.rust_toolchains(server, rebuild=True, include_rune=True)
     for spec in chains.values():
         spec.update(rustc_verbose=PENDING, sha256=PENDING)
     bins = {name: copy.deepcopy(spec) for name, spec in server["cargo_binaries"].items()

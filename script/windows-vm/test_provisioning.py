@@ -416,13 +416,31 @@ class BaselineInputsTests(unittest.TestCase):
         self.assertNotIn('--default-toolchain $additionalToolchain', source)
         freeze = source.split('# Freeze toolchain files', 1)[1]
         for expected in (
-            'foreach ($installedToolchain in @($toolchain, $additionalToolchain))',
+            'foreach ($installedToolchain in @($toolchain, $additionalToolchain, $runeToolchain))',
             r'''& 'C:\rust\cargo\bin\rustc.exe' "+$installedToolchain" -vV''',
             '$rustc -notcontains "release: $installedToolchain"',
             '$rustc -notcontains "host: $hostTriple"',
             r'''& 'C:\rust\cargo\bin\cargo.exe' "+$installedToolchain" --version''',
         ):
             self.assertIn(expected, freeze)
+
+    def test_baseline_preinstalls_rune_msvc_rust_with_clippy_rustfmt_and_wasm(self):
+        source = (HERE / "setup-job-baseline.ps1").read_text()
+        install = '& $rustup toolchain install "$runeToolchain-$hostTriple" --profile minimal --component clippy --component rustfmt --target wasm32-unknown-unknown'
+        self.assertIn("$runeToolchain = '1.99.1'", source)
+        self.assertNotIn('--default-toolchain $runeToolchain', source)
+        self.assertLess(source.index('Compare-Object $targets $stableTargets'), source.index(install))
+        self.assertLess(source.index(install), source.index('# Freeze toolchain files'))
+        setup = source.split(install, 1)[1].split('$nextestVersion = ', 1)[0]
+        for expected in (
+            'component list --installed --toolchain "$runeToolchain-$hostTriple"',
+            '$runeComponents -notcontains "clippy-$hostTriple"',
+            '$runeComponents -notcontains "rustfmt-$hostTriple"',
+            'target list --installed --toolchain "$runeToolchain-$hostTriple"',
+            "$runeTargets -notcontains 'wasm32-unknown-unknown'",
+        ):
+            self.assertIn(expected, setup)
+        self.assertNotIn('$HyperVSpike', setup)
 
     def test_baseline_installs_and_verifies_rustfmt_and_clippy_for_all_images(self):
         source = (HERE / "setup-job-baseline.ps1").read_text()

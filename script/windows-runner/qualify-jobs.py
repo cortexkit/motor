@@ -353,6 +353,14 @@ LLVM_CHECK = (
     "test -f '/c/Program Files/LLVM/bin/libclang.dll'"
 )
 STABLE_VERSION_CHECK = "stable_version=$(rustc +stable --version) && printf '%s\\n' \"$stable_version\" && [[ \"$stable_version\" == 'rustc 1.99.0 '* ]]"
+RUNE_RUST = "1.99.1-x86_64-pc-windows-msvc"
+RUNE_TOOLCHAIN_CHECK = (
+    f"rustc_version=$(rustc +{RUNE_RUST} --version) && printf '%s\\n' \"$rustc_version\" && "
+    "test \"${rustc_version%$'\\r'}\" = 'rustc 1.99.1 (58cf8f9c3 2026-10-13)' && "
+    f"cargo +{RUNE_RUST} --version && cargo +{RUNE_RUST} clippy --version && cargo +{RUNE_RUST} fmt --version && "
+    f"rust_targets=$(rustup target list --installed --toolchain {RUNE_RUST}) && "
+    "printf '%s\\n' \"$rust_targets\" | tr -d '\\r' | grep -Fxq 'wasm32-unknown-unknown'"
+)
 RUST_1100_VERSION_CHECK = (
     "cargo_version=$(cargo +1.100.0 --version) && printf '%s\\n' \"$cargo_version\" && "
     "test \"${cargo_version%$'\\r'}\" = 'cargo 1.100.0 (3acc79c0c 2026-11-05)' && "
@@ -609,7 +617,7 @@ def run(root, runner, evidence, gate):
         job = str(uuid.uuid4())
         channel = Channel(runner, root, evidence / f"bridge-{iteration}.log")
         try:
-            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
+            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
             request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key="/qualification/workspace", repository_root="/qualification/workspace", cwd="/qualification/workspace", command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=commit, tree_hash=tree, integration_tip=commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository="/qualification/workspace", length=len(data), sha256=hashlib.sha256(data).hexdigest())])
             channel.send(request)
             channel.until("accepted")

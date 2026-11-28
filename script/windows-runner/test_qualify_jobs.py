@@ -268,9 +268,49 @@ class QualificationReadinessTests(unittest.TestCase):
 
     def test_real_jobs_check_numbered_and_checkout_pinned_rust_even_with_a_custom_gate(self):
         source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate):", 1)[1]
+        self.assertIn('+ RUNE_TOOLCHAIN_CHECK + " || exit $?; " + ', source)
         self.assertIn('+ RUST_1100_VERSION_CHECK + " || exit $?; " + ', source)
         self.assertIn('+ PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ', source)
         self.assertIn('command = "export RUSTUP_AUTO_INSTALL=0; ', source)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash Rust checks")
+    def test_rune_toolchain_check_requires_msvc_rustc_clippy_rustfmt_and_wasm(self):
+        shell_tools = r"""
+            rustc() {
+                test "$*" = '+1.99.1-x86_64-pc-windows-msvc --version' || return 99
+                test "$missing" != rustc || return 127
+                if [ "$missing" = commit ]; then
+                    printf 'rustc 1.99.1 (wrong 2026-10-13)\r\n'
+                else
+                    printf 'rustc 1.99.1 (58cf8f9c3 2026-10-13)\r\n'
+                fi
+            }
+            cargo() {
+                test "$1" = '+1.99.1-x86_64-pc-windows-msvc' || return 99
+                shift
+                case "$*" in
+                    '--version') test "$missing" != cargo;;
+                    'clippy --version') test "$missing" != clippy;;
+                    'fmt --version') test "$missing" != rustfmt;;
+                    *) return 99;;
+                esac
+            }
+            rustup() {
+                test "$*" = 'target list --installed --toolchain 1.99.1-x86_64-pc-windows-msvc' || return 99
+                printf 'x86_64-pc-windows-msvc\r\n'
+                if [ "$missing" = wasm ]; then
+                    printf 'wasm32-unknown-unknown-extra\r\n'
+                else
+                    printf 'wasm32-unknown-unknown\r\n'
+                fi
+                test "$missing" != inventory
+            }
+        """
+        for missing in ("", "rustc", "commit", "cargo", "clippy", "rustfmt", "wasm", "inventory"):
+            with self.subTest(missing=missing):
+                command = f"missing='{missing}'; " + shell_tools + JOBS.RUNE_TOOLCHAIN_CHECK
+                result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, not missing, result.stderr)
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash Rust checks")
     def test_numbered_and_pinned_rust_checks_reject_wrong_missing_and_failed_tools(self):

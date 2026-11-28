@@ -213,7 +213,7 @@ def reboot_for_service_policy(args, options):
 
 def seal(args, manifest):
     pinlock.require_ready(manifest)
-    parity.validate(manifest, json.loads((HERE.parent / "runner/toolchain.json").read_text()))
+    parity.validate(manifest, json.loads((HERE.parent / "runner/toolchain.json").read_text()), require_rune=True)
     require_committed(args.manifest)
     options = ssh_options(args)
     # Sealing the measured VM avoids rebuilding native binaries into different bytes.
