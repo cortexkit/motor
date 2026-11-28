@@ -282,7 +282,41 @@ switch ($Operation) {
             $parentGuard = Open-RunnerVerifiedParent $metadata.parent $metadata.sha256 $parentRecord
             $parentIdentity = Get-RunnerParentIdentity $parentGuard
             Assert-Isolated $vm
-            Start-VM -VM $vm
+            $startTime = Get-Date
+            try { Start-VM -VM $vm } catch {
+                $startFailure = $_
+                $detail = [string]$startFailure
+                $memoryReason = 'not enough (host )?memory|insufficient (host )?memory|out of memory'
+                if ($detail -notmatch $memoryReason) {
+                    try {
+                        # Some cmdlet errors omit the worker's reason. Only use
+                        # events from this VM and this start attempt.
+                        $events = Get-WinEvent -FilterHashtable @{
+                            LogName = 'Microsoft-Windows-Hyper-V-Worker-Admin'
+                            Id = 3122, 3050
+                            StartTime = $startTime
+                        } -MaxEvents 32 -ErrorAction Stop
+                        $workerDetail = $null
+                        foreach ($event in $events) {
+                            $xml = [xml]$event.ToXml()
+                            $node = $xml.SelectSingleNode("//*[local-name()='VmId'] | //*[local-name()='Data'][@Name='VmId' or @Name='VMId']")
+                            $eventVm = [Guid]::Empty
+                            if ($node -and [Guid]::TryParse($node.InnerText, [ref]$eventVm) -and $eventVm -eq $vm.Id -and $event.Message) {
+                                # A later generic error can follow the memory-specific event.
+                                $message = "Hyper-V Worker $($event.Id): $($event.Message)"
+                                if ($workerDetail -eq $null -or $event.Id -eq 3122) { $workerDetail = $message }
+                                if ($message -match "$memoryReason|0x8007000E") {
+                                    $workerDetail = $message
+                                    break
+                                }
+                            }
+                        }
+                        if ($workerDetail) { $detail = "$workerDetail; Start-VM: $detail" }
+                    } catch { [Console]::Error.WriteLine("VM start event lookup failed: $_") }
+                }
+                try { Evidence $Job 'start-failed' $detail.Substring(0, [Math]::Min($detail.Length, 512)) } catch { [Console]::Error.WriteLine("VM start evidence write failed: $_") }
+                throw $startFailure
+            }
             do {
                 $vm = Owned-VM $Job
                 Assert-Isolated $vm

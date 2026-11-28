@@ -33,6 +33,8 @@ pub(crate) struct Runtime {
     guest_agent_readiness: Mutex<Option<WindowsGuestAgentReadiness>>,
     returns: Mutex<std::collections::BTreeMap<Uuid, crate::return_paths::Collection>>,
     #[cfg(test)]
+    pub(crate) available_memory_probe: Mutex<Option<super::memory::Probe>>,
+    #[cfg(test)]
     pub(crate) cache_timings: Mutex<std::collections::BTreeMap<Uuid, motor_winagent::CacheTimings>>,
 }
 impl Runtime {
@@ -849,6 +851,20 @@ fn materialize_attempt(
                 // the child first so an occupied VM lock refuses immediately,
                 // without waiting for a guest that never booted.
                 if let Some(status) = resources.child.try_wait()? {
+                    #[cfg(any(windows, test))]
+                    if !status.success() {
+                        let vm_config = thread_config
+                            .windows
+                            .as_ref()
+                            .expect("validated Windows config");
+                        if let Some(error) = super::evidence::start_failure(
+                            &vm_config.layout_root,
+                            id,
+                            vm_config.memory_mib,
+                        ) {
+                            return Err(error);
+                        }
+                    }
                     return Err(unit_exit(status));
                 }
                 #[cfg(test)]

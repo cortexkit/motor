@@ -18,7 +18,7 @@ pub(super) fn expired(job: &Job, now: u64, setup_wait: u64) -> bool {
 /// in memory only, so after a runner restart the caller's own withdrawal is
 /// what ends an expired job, as before this check existed.
 pub(super) fn turn_came_too_late(inner: &Inner, id: Uuid, now: u64) -> bool {
-    expired(&inner.jobs[&id], now, 0) && inner.queue_wait_history.0.borrow().contains_key(&id)
+    expired(&inner.jobs[&id], now, 0) && inner.queue_wait_history.last.borrow().contains_key(&id)
 }
 
 /// The reply to a withdrawal that found nothing left to withdraw. Dispatch can
@@ -43,7 +43,10 @@ pub(super) fn settled_withdraw_reply(job: Option<&Job>) -> WithdrawOutcome {
 }
 
 #[derive(Default)]
-pub(super) struct QueueWaitHistory(RefCell<BTreeMap<Uuid, QueueWaitDetail>>);
+pub(super) struct QueueWaitHistory {
+    last: RefCell<BTreeMap<Uuid, QueueWaitDetail>>,
+    vm_start: RefCell<BTreeMap<Uuid, String>>,
+}
 
 // The holders, reservations and queue order are shared by all jobs observed
 // in one pass. Store each job's prefix length instead of copying its heads.
@@ -135,6 +138,73 @@ impl QueueWaitDetail {
 }
 
 impl Runner {
+    pub(super) fn job_vm_start_blocked(
+        &self,
+        inner: &Inner,
+        index: &DispatchIndex,
+        id: Uuid,
+        now: u64,
+    ) -> bool {
+        let history = &inner.queue_wait_history;
+        let Some(reason) = crate::windows::vm_start_wait(&self.core.config) else {
+            history.vm_start.borrow_mut().remove(&id);
+            return false;
+        };
+        let heads = index.heads(inner, now);
+        history.vm_start.borrow_mut().insert(id, reason.clone());
+        history.last.borrow_mut().insert(
+            id,
+            QueueWaitDetail {
+                view: Arc::new(QueueWaitView::new(inner, index, &heads, now)),
+                heads_ahead: scheduling::heads_ahead(inner, &heads, &inner.jobs[&id], now),
+                phase: reason,
+                annotations: String::new(),
+            },
+        );
+        true
+    }
+
+    pub(super) fn queue_wait_label_with(
+        &self,
+        inner: &Inner,
+        index: &DispatchIndex,
+        id: Uuid,
+        now: u64,
+        blocking_head: impl FnOnce() -> Option<(Uuid, bool)>,
+    ) -> (String, Option<(Uuid, bool)>) {
+        let phase = self
+            .queue_wait_phase_at(inner, index, id, now)
+            .unwrap_or(QUEUE_ORDER_WAIT);
+        if phase != QUEUE_ORDER_WAIT {
+            let reason = if phase == "returned bytes budget" {
+                let needs = self.return_budget_charge(&inner.jobs[&id]).unwrap_or(0);
+                let reserved = inner.jobs.values().fold(0u64, |sum, job| {
+                    sum.saturating_add(job.return_reserved_bytes)
+                });
+                let budget = self.core.config.return_budget_bytes.unwrap_or(0);
+                format!("{phase} (needs {needs} bytes; {reserved} of {budget} bytes reserved)")
+            } else {
+                phase.to_owned()
+            };
+            return (reason, None);
+        }
+        let blocking = blocking_head();
+        let label = match blocking {
+            Some((_, true)) => "gate job ahead",
+            Some((head, false)) if inner.jobs[&head].base => {
+                "cache fill ahead needs more free permits"
+            }
+            Some((_, false)) => "older job ahead needs more free permits",
+            None => {
+                if let Some(reason) = inner.queue_wait_history.vm_start.borrow().get(&id) {
+                    return (reason.clone(), None);
+                }
+                QUEUE_ORDER_WAIT
+            }
+        };
+        (label.to_owned(), blocking)
+    }
+
     pub(super) fn dispatch_pending<'a>(
         &'a self,
         mut inner: crate::state_lock::StateGuard<'a, Inner>,
@@ -180,7 +250,7 @@ impl Runner {
             // A holder can finish before we write the refusal. A Windows boot
             // can also be the only live reservation, which doesn't explain
             // what held the refused job before it got the slot.
-            if let Some(last) = inner.queue_wait_history.0.borrow().get(&id) {
+            if let Some(last) = inner.queue_wait_history.last.borrow().get(&id) {
                 return last.render(job, max_weight, true);
             }
         }
@@ -239,7 +309,7 @@ impl Runner {
         blockers: &BTreeMap<Uuid, Option<(Uuid, bool)>>,
         last_blocker: Option<(Uuid, bool)>,
     ) {
-        let mut history = inner.queue_wait_history.0.borrow_mut();
+        let mut history = inner.queue_wait_history.last.borrow_mut();
         // Keep starting jobs too: a Windows job may still be withdrawn during setup.
         history.retain(|id, _| {
             inner
@@ -247,6 +317,11 @@ impl Runner {
                 .get(id)
                 .is_some_and(|job| job.state == JobState::Queued && job.terminal.is_none())
         });
+        inner
+            .queue_wait_history
+            .vm_start
+            .borrow_mut()
+            .retain(|id, _| history.contains_key(id));
         let positions: BTreeMap<_, _> = heads.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let mut view = None;
         for id in index.queued.values().flatten().copied() {

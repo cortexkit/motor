@@ -388,6 +388,13 @@ fails before reporting an exit code, the outcome is `outcome_unknown`. Tests:
 
 ## 7. Start, cancel and restart
 
+Before creating a Hyper-V job VM, the runner checks that the host has enough
+available physical memory for the configured VM RAM plus 1 GiB for the host.
+If memory is short, the job stays queued with `waiting_on=host_memory` and
+reports the available and needed MiB. The runner checks again on the next
+dispatch pass. If the queue-wait limit expires first, the job is refused before
+start. The job never ran, so it is safe to resubmit.
+
 7.1. The runner writes the `started` record to disk before it releases the
 command in the guest. If that write fails, or the job is cancelled while the VM
 boots, the command never runs. Tests:

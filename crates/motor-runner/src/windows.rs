@@ -31,6 +31,7 @@ mod host;
 #[cfg(windows)]
 mod hvsock;
 mod local_path;
+mod memory;
 pub(crate) mod prep;
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod prep_error;
@@ -54,6 +55,7 @@ pub(crate) fn probe_slot(config: &Config) -> io::Result<()> {
     slot::Slot::acquire(config, Uuid::now_v7()).map(drop)
 }
 pub(crate) use caches::CacheDisks;
+pub(crate) use memory::vm_start_wait;
 #[cfg(test)]
 pub(crate) use vm::VmHook;
 

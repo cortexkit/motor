@@ -12,6 +12,49 @@ use std::{
 // 24-hour job history has expired.
 const GUEST_EVIDENCE_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
 
+#[cfg(any(windows, test))]
+pub(super) fn start_failure(layout_root: &Path, id: Uuid, memory_mib: u64) -> Option<io::Error> {
+    use std::io::{BufRead, BufReader, Read};
+
+    #[derive(serde::Deserialize)]
+    struct Record {
+        job: Uuid,
+        event: String,
+        detail: serde_json::Value,
+    }
+
+    let evidence = layout_root.join("evidence");
+    let path = evidence.join(format!("{id}.jsonl"));
+    for path in [layout_root, &evidence, &path] {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        refuse_link(path, &metadata).ok()?;
+    }
+    // Start failures appear just after the creation record, before any monitor
+    // samples. Bound the read even if the evidence grows or is malformed.
+    let file = fs::File::open(path).ok()?.take(16 * 1024);
+    for line in BufReader::new(file).split(b'\n').flatten() {
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line);
+        let Ok(record) = serde_json::from_slice::<Record>(line) else {
+            continue;
+        };
+        if record.job == id && record.event == "start-failed" {
+            let detail = record.detail.as_str()?.trim();
+            if detail.is_empty() {
+                return None;
+            }
+            let explanation = if detail.to_ascii_lowercase().contains("0x8007000e") {
+                "not enough host memory: "
+            } else {
+                ""
+            };
+            return Some(io::Error::other(format!(
+                "Hyper-V could not start the job VM ({memory_mib} MiB requested): {explanation}{detail}"
+            )));
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 pub(super) struct GuestEvidence {
     // Partial deletion can update a directory's mtime. Retry it anyway: a job

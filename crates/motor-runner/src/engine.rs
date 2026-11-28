@@ -6856,42 +6856,6 @@ impl Runner {
         })
     }
 
-    fn queue_wait_label_with(
-        &self,
-        inner: &Inner,
-        index: &DispatchIndex,
-        id: Uuid,
-        now: u64,
-        blocking_head: impl FnOnce() -> Option<(Uuid, bool)>,
-    ) -> (String, Option<(Uuid, bool)>) {
-        let phase = self
-            .queue_wait_phase_at(inner, index, id, now)
-            .unwrap_or(QUEUE_ORDER_WAIT);
-        if phase != QUEUE_ORDER_WAIT {
-            let reason = if phase == "returned bytes budget" {
-                let needs = self.return_budget_charge(&inner.jobs[&id]).unwrap_or(0);
-                let reserved = inner.jobs.values().fold(0u64, |sum, job| {
-                    sum.saturating_add(job.return_reserved_bytes)
-                });
-                let budget = self.core.config.return_budget_bytes.unwrap_or(0);
-                format!("{phase} (needs {needs} bytes; {reserved} of {budget} bytes reserved)")
-            } else {
-                phase.to_owned()
-            };
-            return (reason, None);
-        }
-        let blocking = blocking_head();
-        let label = match blocking {
-            Some((_, true)) => "gate job ahead",
-            Some((head, false)) if inner.jobs[&head].base => {
-                "cache fill ahead needs more free permits"
-            }
-            Some((_, false)) => "older job ahead needs more free permits",
-            None => QUEUE_ORDER_WAIT,
-        };
-        (label.to_owned(), blocking)
-    }
-
     /// Whether `waiting_on` names a wait for capacity that could clear on its
     /// own: enough free permits, or a queue head ahead waiting for them. A job
     /// that stops smaller jobs overtaking it still takes permits, so those
@@ -8600,6 +8564,12 @@ impl Runner {
             let Some(id) = next else { break };
             if queue_wait::turn_came_too_late(inner, id, self.now().max(now)) {
                 return Ok(Some(id));
+            }
+            // Check before reserving the workspace: a waiting job must hold no workspace or VM.
+            if self.job_vm_start_blocked(inner, &index, id, now) {
+                return Ok(
+                    queue_wait::expired(&inner.jobs[&id], self.now().max(now), 0).then_some(id),
+                );
             }
             self.start(inner, id, &index.claims)?;
             index.started(inner, id);
