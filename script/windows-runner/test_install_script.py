@@ -19,10 +19,22 @@ class InstallScriptTests(unittest.TestCase):
         self.assertIn("[Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWriter", install)
         self.assertIn("if ($PSBoundParameters.ContainsKey('HoldWindow')) {\n    $holdSetting = Format-RunnerHoldWindow $HoldWindow", install)
         self.assertIn("if (-not $PSBoundParameters.ContainsKey('HoldWriter')) { throw '-HoldWriter is required with -HoldWindow' }", install)
+        self.assertIn('$holdWriterSid = Resolve-RunnerHoldWriter $HoldWriter', install)
         self.assertIn("$holdRoot = 'C:\\ProgramData\\MotorHold'", install)
         self.assertIn('if ($holdSetting) { Initialize-RunnerHoldDirectories $holdRoot $holdWriterSid }', install)
         self.assertLess(install.index('Initialize-RunnerHoldDirectories'), install.index('New-Item $Root'))
         self.assertIn('if ($holdSetting) { Add-Content "$Root\\vm.toml" $holdSetting -Encoding ascii }', install)
+
+    def test_hold_writer_identity_checks_are_wired(self):
+        helpers = (HERE / 'accounts.ps1').read_text()
+        resolver = helpers.split('function Resolve-RunnerHoldWriter', 1)[1].split('function Get-RunnerHoldDirectory', 1)[0]
+        self.assertIn('Get-LocalUser -SID $sid', resolver)
+        self.assertIn("$user.PrincipalSource -ne 'Local'", resolver)
+        self.assertIn('cannot be a built-in or service identity', resolver)
+        fixture = (HERE / 'test_hold.ps1').read_text()
+        self.assertIn('Resolve-RunnerHoldWriter $name', fixture)
+        self.assertIn('hold-writer-rejects-group', fixture)
+        self.assertIn('hold-writer-rejects-built-in-identity', fixture)
 
     def test_cache_identity_records_guest_rust_toolchains_and_unchanged_default(self):
         install = (HERE / 'install.ps1').read_text()

@@ -120,9 +120,11 @@ durably. The refusal detail names the requested and the served platform. Tests:
 Set the optional `hold_window` in the Hyper-V runner TOML to `always` or a UTC
 `HH:MM-HH:MM` window. A timed window may cross midnight, but its endpoints must
 differ. The Windows installer accepts `-HoldWindow` and requires
-`-HoldWriter <account>` when setting it. A full reinstall must pass `-HoldWindow`
-and `-HoldWriter` again; a binary update keeps the setting. If `hold_window` is
-unset, the runner ignores holds.
+`-HoldWriter <account>` when setting it. The writer must be a dedicated local
+Windows user, not a group, domain account, built-in identity, or Motor runner
+account. A full reinstall must pass `-HoldWindow` and `-HoldWriter` again; a
+binary update keeps the setting. If `hold_window` is unset, the runner ignores
+holds.
 
 Write `C:\ProgramData\MotorHold\hold\hold.json` with exactly two fields:
 `{"owner":"nightly-check","expires_at":"2026-01-01T04:00:00Z"}`. The owner must
@@ -131,7 +133,7 @@ contain 1–64 lowercase ASCII letters, digits, or hyphens. The expiry must be R
 than three hours ahead. With a timed window, the hold is honoured only during the
 window and must expire by the end of that occurrence. The runner ignores reparse
 points, non-regular files, files larger than 4 KiB, and malformed holds. It logs
-each invalid content once.
+each distinct invalid input once.
 
 While a hold is pending, a new fleet job may use a free VM slot only if every
 running job and the new job have explicit time limits and the new job's time
@@ -165,8 +167,10 @@ The portable tests `honoured_hold_refuses_hyperv_run`,
 opt-in. The Windows-only tests are
 `hold_refuses_file_reparse_point_instead_of_reading_its_target` and
 `hold_refuses_an_open_directory_as_nonregular`. Installer coverage includes
-`test_hold_window_is_opt_in_and_requires_a_writer` and the checks in
-`test_hold.ps1`: `hold-window-validation`,
+`test_hold_window_is_opt_in_and_requires_a_writer`,
+`test_hold_writer_identity_checks_are_wired`, and the checks in `test_hold.ps1`:
+`hold-window-validation`, `hold-writer-rejects-group`,
+`hold-writer-rejects-built-in-identity`,
 `hold-directories-separate-writers-and-readers`, and
 `hold-directories-refuse-reparse-points`. The ck-motor routing test is
 `ordered_windows_last_stopped_or_draining_revisits_first_when_free`.

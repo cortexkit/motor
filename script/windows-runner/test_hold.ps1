@@ -14,6 +14,17 @@ foreach ($invalid in @('', 'Always', 'always ', '01:00-01:00', '3:00-05:00', '24
 }
 Write-Host 'PASS hold-window-validation'
 
+foreach ($case in @(
+    @{sid='S-1-5-32-545'; check='hold-writer-rejects-group'; detail='*must name a local Windows user*'},
+    @{sid='S-1-5-18'; check='hold-writer-rejects-built-in-identity'; detail='*cannot be a built-in or service identity*'}
+)) {
+    $name = ([Security.Principal.SecurityIdentifier]::new($case.sid)).Translate([Security.Principal.NTAccount]).Value
+    $refused = $false
+    try { $null = Resolve-RunnerHoldWriter $name } catch { $refused = $_.Exception.Message -like $case.detail }
+    if (-not $refused) { throw "FAIL $($case.check): $name" }
+    Write-Host "PASS $($case.check)"
+}
+
 if (-not $ScratchRoot) { $ScratchRoot = Join-Path (Get-Location).Path 'target\scratch' }
 $fixture = Join-Path $ScratchRoot ('motor-hold-' + [Guid]::NewGuid().ToString('N'))
 $root = Join-Path $fixture 'MotorHold'

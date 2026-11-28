@@ -39,7 +39,7 @@ $holdSetting = $null
 if ($PSBoundParameters.ContainsKey('HoldWindow')) {
     $holdSetting = Format-RunnerHoldWindow $HoldWindow
     if (-not $PSBoundParameters.ContainsKey('HoldWriter')) { throw '-HoldWriter is required with -HoldWindow' }
-    $holdWriterSid = ([Security.Principal.NTAccount]::new($HoldWriter)).Translate([Security.Principal.SecurityIdentifier])
+    $holdWriterSid = Resolve-RunnerHoldWriter $HoldWriter
 }
 if (Test-Path -LiteralPath $Root) { throw 'Root already exists; use the documented uninstall before reinstalling, preserving wanted evidence first' }
 foreach ($name in @('motor-prep','motor-ssh')) { if (Get-LocalUser $name -ErrorAction SilentlyContinue) { throw "Refusing to adopt pre-existing account $name; run the owned uninstaller first" } }

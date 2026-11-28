@@ -187,6 +187,24 @@ function Format-RunnerHoldWindow([string]$Window) {
     return "hold_window = '$Window'"
 }
 
+function Resolve-RunnerHoldWriter([string]$Account) {
+    try { $sid = ([Security.Principal.NTAccount]::new($Account)).Translate([Security.Principal.SecurityIdentifier]) }
+    catch { throw "Cannot resolve -HoldWriter '$Account' to a Windows account: $_" }
+    if ($sid.Value -match '\AS-1-5-(?:18|19|20|80-[0-9-]+|82-[0-9-]+)\z') {
+        throw "-HoldWriter '$Account' cannot be a built-in or service identity; the Motor runner service uses LocalSystem"
+    }
+    $user = Get-LocalUser -SID $sid -ErrorAction SilentlyContinue
+    if (-not $user -or $user.PrincipalSource -ne 'Local') {
+        throw "-HoldWriter '$Account' must name a local Windows user, not a group or a domain account"
+    }
+    # The local account's RID identifies built-in users even after a rename.
+    if ([uint32]($sid.Value.Split('-')[-1]) -lt 1000) {
+        throw "-HoldWriter '$Account' cannot be a built-in Windows user"
+    }
+    if ($user.Name -in @('motor-prep', 'motor-ssh')) { throw "-HoldWriter '$Account' cannot be a Motor runner account" }
+    return $sid
+}
+
 function Get-RunnerHoldDirectory([string]$Path) {
     try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
     catch [Management.Automation.ItemNotFoundException] { return $null }
@@ -220,7 +238,6 @@ function Set-RunnerHoldDirectory([string]$Path, [string]$Sddl) {
 
 function Initialize-RunnerHoldDirectories([string]$Root, [Security.Principal.SecurityIdentifier]$Writer) {
     if (-not (Get-RunnerHoldDirectory (Split-Path -Parent $Root))) { throw "Missing parent of hold directory: $Root" }
-    if ($Writer.Value -in @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545')) { throw '-HoldWriter must name a dedicated account' }
     # Protect the parent as well: permission to delete its children would let
     # another user replace an otherwise protected hold or grant directory.
     Set-RunnerHoldDirectory $Root 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)'
