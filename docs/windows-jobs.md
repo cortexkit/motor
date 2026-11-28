@@ -115,6 +115,66 @@ durably. The refusal detail names the requested and the served platform. Tests:
 `platform_wire_refusal_names_requested_and_served_platforms`
 (`crates/motor-runner/src/tests/platform.rs`).
 
+## Exclusive holds
+
+Set the optional `hold_window` in the Hyper-V runner TOML to `always` or a UTC
+`HH:MM-HH:MM` window. A timed window may cross midnight, but its endpoints must
+differ. The Windows installer accepts `-HoldWindow` and requires
+`-HoldWriter <account>` when setting it. The writer must be a dedicated local
+Windows user, not a group, domain account, built-in identity, or Motor runner
+account. A full reinstall must pass `-HoldWindow` and `-HoldWriter` again; a
+binary update keeps the setting. If `hold_window` is unset, the runner ignores
+holds.
+
+Write `C:\ProgramData\MotorHold\hold\hold.json` with exactly two fields:
+`{"owner":"nightly-check","expires_at":"2026-01-01T04:00:00Z"}`. The owner must
+contain 1–64 lowercase ASCII letters, digits, or hyphens. The expiry must be RFC
+3339 UTC (`Z` or `+00:00`) and in the future. With `always`, it must be no more
+than three hours ahead. With a timed window, the hold is honoured only during the
+window and must expire by the end of that occurrence. The runner ignores reparse
+points, non-regular files, files larger than 4 KiB, and malformed holds. It logs
+each distinct invalid input once.
+
+While a hold is pending, a new fleet job may use a free VM slot only if every
+running job and the new job have explicit time limits and the new job's time
+limit, including a setup allowance, does not extend past the latest deadline of
+the running jobs. Otherwise, the runner refuses the job before it starts with
+`runner_draining`, and ck-motor tries the next configured Windows runner, so the
+job runs on the other machine when it has room. Accepted work finishes normally.
+A granted hold refuses all new runs.
+
+Once no job is running or queued and VM cleanup has finished, the runner
+atomically publishes the same two fields to
+`C:\ProgramData\MotorHold\grant\granted.json`. It removes the grant when the hold
+disappears, expires, or ceases to be honoured. The hold folder is writable by
+`-HoldWriter` (for example, the self-hosted GitHub Actions runner account) and
+readable by LocalSystem. The grant folder is writable by LocalSystem, which runs
+the Motor service, and readable by Users. Neither folder inherits permissions
+from `C:\ProgramData`. A hold does not change operator drain or resume. Health
+reports `held for <owner> until <time> (granted: true/false)` in
+`admission_blocked` unless a qualification requirement or operator drain takes
+precedence.
+
+If a fleet job was refused, the runner ignores holds for 60 seconds when that
+hold ends or its owner changes, so retrying jobs can start. Refreshing a hold's
+expiry without changing its owner does not start this turn. If no job was
+refused, there is no turn.
+
+The shared `hold::tests` cover the window boundaries, 3-hour cap, and fleet turn.
+The portable tests `honoured_hold_refuses_hyperv_run`,
+`hyperv_cleanup_must_finish_before_hold_is_granted`, and
+`unset_hyperv_window_ignores_hold` cover refusal, health, grant publication and
+opt-in. The Windows-only tests are
+`hold_refuses_file_reparse_point_instead_of_reading_its_target` and
+`hold_refuses_an_open_directory_as_nonregular`. Installer coverage includes
+`test_hold_window_is_opt_in_and_requires_a_writer`,
+`test_hold_writer_identity_checks_are_wired`, and the checks in `test_hold.ps1`:
+`hold-window-validation`, `hold-writer-rejects-group`,
+`hold-writer-rejects-built-in-identity`,
+`hold-directories-separate-writers-and-readers`, and
+`hold-directories-refuse-reparse-points`. The ck-motor routing test is
+`ordered_windows_last_stopped_or_draining_revisits_first_when_free`.
+
 ## 2. Platform echo
 
 2.1. A Windows instance echoes `platform: "windows"` in `accepted`. A Linux

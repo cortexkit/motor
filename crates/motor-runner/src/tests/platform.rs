@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "hyperv_hold.rs"]
+mod hyperv_hold;
 #[cfg(unix)]
 #[path = "macos_hold.rs"]
 mod macos_hold;

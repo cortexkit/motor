@@ -1,20 +1,25 @@
 //! A bounded admission hold that does not change operator drain state.
+use crate::{filesystem, storage::invalid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     collections::BTreeSet,
-    fs::{File, OpenOptions},
+    fs::{File, Metadata, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-#[cfg(test)]
-#[path = "hold_tests.rs"]
+#[cfg(all(test, unix))]
+#[path = "macos/hold_tests.rs"]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "hold_windows_tests.rs"]
+mod windows_tests;
 
-// Limit how long one hold can block fleet macOS jobs. A longer run writes a new hold.
+// Limit how long one hold can block fleet jobs. A longer run writes a new hold.
 const ALWAYS_HOLD_MAX: u64 = 3 * 60 * 60 * 1_000;
 
 // The ck-motor client retries refused fleet jobs about every 9 seconds, so a
@@ -99,14 +104,12 @@ impl Hold {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            return Err(super::invalid("invalid hold owner"));
+            return Err(invalid("invalid hold owner"));
         }
         if !(self.expires_at.ends_with('Z') || self.expires_at.ends_with("+00:00")) {
-            return Err(super::invalid(
-                "hold expiry must be RFC3339 UTC (Z or +00:00)",
-            ));
+            return Err(invalid("hold expiry must be RFC3339 UTC (Z or +00:00)"));
         }
-        OffsetDateTime::parse(&self.expires_at, &Rfc3339).map_err(super::invalid)
+        OffsetDateTime::parse(&self.expires_at, &Rfc3339).map_err(invalid)
     }
 }
 
@@ -129,12 +132,7 @@ pub(crate) struct Snapshot {
 
 impl State {
     pub(crate) fn new(window: Option<Window>, paths: Option<(PathBuf, PathBuf)>) -> Self {
-        let (hold_dir, grant_dir) = paths.unwrap_or_else(|| {
-            (
-                "/Users/Shared/motor-macos-hold".into(),
-                "/Users/Shared/motor-macos-grant".into(),
-            )
-        });
+        let (hold_dir, grant_dir) = paths.unwrap_or_else(default_paths);
         Self {
             window,
             hold_dir,
@@ -149,16 +147,12 @@ impl State {
 
     fn warn_once(&mut self, key: &[u8], error: impl std::fmt::Display) {
         if self.bad.insert(Sha256::digest(key).into()) {
-            tracing::warn!(%error, "ignoring invalid macOS hold file");
+            tracing::warn!(%error, "ignoring invalid hold file");
         }
     }
 
     fn read(&mut self) -> Option<Hold> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(self.hold_dir.join("hold.json"))
-        {
+        let file = match open_hold(&self.hold_dir.join("hold.json")) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
             Err(error) => {
@@ -169,20 +163,18 @@ impl State {
         let mut bytes = Vec::new();
         let result = (|| -> io::Result<Hold> {
             let metadata = file.metadata()?;
-            if !metadata.is_file() {
+            if !regular_hold(&file, &metadata) {
                 bytes.extend_from_slice(
                     format!("nonregular: {:?}", metadata.file_type()).as_bytes(),
                 );
-                return Err(super::invalid(
-                    "hold must be a regular file of at most 4 KiB",
-                ));
+                return Err(invalid("hold must be a regular file of at most 4 KiB"));
             }
             file.take(4097).read_to_end(&mut bytes)?;
             if metadata.len() > 4096 || bytes.len() > 4096 {
                 bytes.extend_from_slice(&metadata.len().to_le_bytes());
-                return Err(super::invalid("hold exceeds 4 KiB"));
+                return Err(invalid("hold exceeds 4 KiB"));
             }
-            let hold: Hold = serde_json::from_slice(&bytes).map_err(super::invalid)?;
+            let hold: Hold = serde_json::from_slice(&bytes).map_err(invalid)?;
             hold.expiry()?;
             Ok(hold)
         })();
@@ -237,7 +229,7 @@ impl State {
         self.granted = None;
         if let Err(error) = std::fs::remove_file(self.grant_dir.join("granted.json")) {
             if error.kind() != io::ErrorKind::NotFound {
-                tracing::warn!(%error, "cannot remove macOS hold grant");
+                tracing::warn!(%error, "cannot remove hold grant");
             }
         }
     }
@@ -247,17 +239,12 @@ impl State {
             .grant_dir
             .join(format!(".granted-{}.tmp", uuid::Uuid::now_v7()));
         let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&temporary)?;
-            file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-            file.write_all(&serde_json::to_vec(hold).map_err(super::invalid)?)?;
+            let mut file = create_grant(&temporary)?;
+            file.write_all(&serde_json::to_vec(hold).map_err(invalid)?)?;
             file.sync_all()?;
-            std::fs::rename(&temporary, self.grant_dir.join("granted.json"))?;
-            File::open(&self.grant_dir)?.sync_all()
+            drop(file);
+            filesystem::rename(&temporary, &self.grant_dir.join("granted.json"))?;
+            filesystem::sync_directory(&self.grant_dir)
         })();
         let _ = std::fs::remove_file(temporary);
         result
@@ -279,7 +266,7 @@ impl State {
                     self.remove_grant();
                     match self.write_grant(hold) {
                         Ok(()) => self.granted = Some(hold.clone()),
-                        Err(error) => tracing::warn!(%error, "cannot publish macOS hold grant"),
+                        Err(error) => tracing::warn!(%error, "cannot publish hold grant"),
                     }
                 }
             }
@@ -316,9 +303,79 @@ impl State {
         ))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn refresh(&mut self, now: u64, idle: bool) -> bool {
         let snapshot = self.observe(now);
         self.apply(now, idle, snapshot)
     }
+}
+
+#[cfg(unix)]
+fn default_paths() -> (PathBuf, PathBuf) {
+    (
+        "/Users/Shared/motor-macos-hold".into(),
+        "/Users/Shared/motor-macos-grant".into(),
+    )
+}
+
+#[cfg(windows)]
+fn default_paths() -> (PathBuf, PathBuf) {
+    (
+        r"C:\ProgramData\MotorHold\hold".into(),
+        r"C:\ProgramData\MotorHold\grant".into(),
+    )
+}
+
+#[cfg(unix)]
+fn open_hold(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_hold(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn regular_hold(_file: &File, metadata: &Metadata) -> bool {
+    metadata.is_file()
+}
+
+#[cfg(windows)]
+fn regular_hold(file: &File, metadata: &Metadata) -> bool {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
+    };
+    metadata.is_file()
+        && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        // The owned file keeps the handle valid through the call.
+        && unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK
+}
+
+#[cfg(unix)]
+fn create_grant(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn create_grant(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
 }

@@ -49,6 +49,7 @@ mod accounting;
 mod admission_gate;
 #[path = "disk.rs"]
 mod disk;
+mod exclusive_hold;
 #[cfg(target_os = "linux")]
 #[path = "guest_disk.rs"]
 mod guest_disk;
@@ -56,7 +57,6 @@ mod guest_disk;
 mod health;
 #[cfg(target_os = "linux")]
 mod host_storage;
-mod macos_hold;
 #[path = "migration.rs"]
 mod migration;
 #[path = "mirror_reports.rs"]
@@ -186,7 +186,7 @@ pub struct Config {
     pub(crate) macos: Option<Arc<crate::macos::VmConfig>>,
     #[cfg(unix)]
     pub(crate) macos_runtime: Arc<crate::macos::Runtime>,
-    #[cfg(all(unix, test))]
+    #[cfg(test)]
     pub(crate) macos_hold_paths: Option<(PathBuf, PathBuf)>,
     /// Host CPUs used by the Windows job VM, in CPU-list syntax. Linux placements
     /// also avoid their SMT siblings while the shared slot lock is held.
@@ -640,7 +640,7 @@ impl Config {
             macos: None,
             #[cfg(unix)]
             macos_runtime: Arc::default(),
-            #[cfg(all(unix, test))]
+            #[cfg(test)]
             macos_hold_paths: None,
             windows_cpus: None,
             windows_slot_lock: None,
@@ -1825,8 +1825,7 @@ struct Core {
     #[cfg(test)]
     tenant_fills_off_logs: std::sync::atomic::AtomicUsize,
     draining: std::sync::atomic::AtomicBool,
-    #[cfg(unix)]
-    macos_hold: Mutex<crate::macos::hold::State>,
+    hold: Option<Mutex<crate::hold::State>>,
     service_stop: tokio::sync::watch::Sender<bool>,
     /// Separate from the fsync/state lock so a slow persistence operation cannot
     /// prevent the server from observing its shutdown deadline.
@@ -2994,18 +2993,7 @@ impl Runner {
             config.backend == BackendKind::MacosVm && crate::macos::drain::load(&config.state_root);
         #[cfg(not(unix))]
         let persisted_drain = false;
-        #[cfg(unix)]
-        let macos_hold =
-            crate::macos::hold::State::new(config.macos.as_ref().and_then(|vm| vm.hold_window), {
-                #[cfg(test)]
-                {
-                    config.macos_hold_paths.clone()
-                }
-                #[cfg(not(test))]
-                {
-                    None
-                }
-            });
+        let hold = config.exclusive_hold();
         let runner = Self {
             core: Arc::new(Core {
                 reserve_restore: Mutex::new(()),
@@ -3016,8 +3004,7 @@ impl Runner {
                 #[cfg(test)]
                 tenant_fills_off_logs: std::sync::atomic::AtomicUsize::new(0),
                 draining: std::sync::atomic::AtomicBool::new(persisted_drain),
-                #[cfg(unix)]
-                macos_hold: Mutex::new(macos_hold),
+                hold,
                 service_stop: tokio::sync::watch::channel(false).0,
                 drain_control: Mutex::new(None),
                 background_deletes: config.background_deletes.clone(),
@@ -3130,10 +3117,9 @@ impl Runner {
         };
         #[cfg(test)]
         tests::register_runner(&runner);
-        #[cfg(unix)]
         {
-            let hold = runner.observe_macos_hold();
-            runner.refresh_macos_hold(&runner.core.inner.lock().unwrap(), hold);
+            let hold = runner.observe_hold();
+            runner.refresh_hold(&runner.core.inner.lock().unwrap(), hold);
         }
         if !publishing_switch {
             let snapshot = {
@@ -4543,8 +4529,7 @@ impl Runner {
         // Admission reads only the recorded ceiling: the slice changes when an
         // operator re-renders it, and the maintenance pass re-reads it there,
         // so neither this hot path nor the state lock spawns systemctl.
-        #[cfg(unix)]
-        let _ = self.observe_macos_hold();
+        let _ = self.observe_hold();
         let (_admission, initial_refusal) = {
             let _restore = self.reserve_restore_barrier();
             let mut inner = self.core.inner.lock().unwrap();
@@ -4598,8 +4583,7 @@ impl Runner {
         // ID also waits here, and then finds the job.
         let log = self.job_log(request.job_id);
         let _write = log.lock_write();
-        #[cfg(unix)]
-        let _ = self.observe_macos_hold();
+        let _ = self.observe_hold();
         let mut inner = self.core.inner.lock().unwrap();
         if inner.jobs.contains_key(&request.job_id)
             || inner.pending_replays.contains(&request.job_id)
@@ -4632,7 +4616,7 @@ impl Runner {
         // otherwise the job would start on a half-deleted workspace.
         // Only the final check records a hold refusal, since the initial
         // check might have seen a hold that has since ended.
-        let mut hold_check = macos_hold::RunHoldCheck::default();
+        let mut hold_check = exclusive_hold::RunHoldCheck::default();
         let ordinary_refusal = self
             .qualification_refusal(qualification)
             .or_else(|| self.check_run_refusal(&inner, &request, &access, Some(&mut hold_check)))
@@ -4802,7 +4786,7 @@ impl Runner {
         inner: &Inner,
         request: &Run,
         access: &crate::workspace_access::Repairs,
-        hold_check: Option<&mut macos_hold::RunHoldCheck>,
+        hold_check: Option<&mut exclusive_hold::RunHoldCheck>,
     ) -> Option<(RefusalReason, String)> {
         if self.core.config.per_job
             && (inner.per_job_id != Some(request.job_id)
@@ -4921,7 +4905,7 @@ impl Runner {
             Some(refusal)
         } else if let Some(refusal) = self.slice_memory_refusal() {
             Some(refusal)
-        } else if let Some(detail) = self.macos_hold_run_refusal(inner, request, hold_check) {
+        } else if let Some(detail) = self.hold_run_refusal(inner, request, hold_check) {
             Some((RefusalReason::RunnerDraining, detail))
         } else if self.admission_closed(inner) {
             Some((RefusalReason::RunnerDraining, "runner is draining".into()))
@@ -8150,12 +8134,10 @@ impl Runner {
     fn tick(&self) -> io::Result<()> {
         self.expire_memory_accounting();
         self.enforce_kills(std::time::Instant::now())?;
-        #[cfg(unix)]
-        let hold = self.observe_macos_hold();
+        let hold = self.observe_hold();
         let mut inner = self.core.inner.lock().unwrap();
         self.retry_start_refusals(&mut inner);
-        #[cfg(unix)]
-        self.refresh_macos_hold(&inner, hold);
+        self.refresh_hold(&inner, hold);
         for id in inner.base_finishes.keys().copied().collect::<Vec<_>>() {
             self.start_base_finish(&mut inner, id)?;
         }

@@ -149,6 +149,8 @@ pub(crate) struct VmConfig {
     #[cfg(windows)]
     #[serde(default = "one_slot")]
     pub concurrent_jobs: u32,
+    #[cfg(any(windows, test))]
+    pub hold_window: Option<crate::hold::Window>,
 }
 /// The guest agent's readiness for the sealed parent is read by the Windows
 /// service and its qualification commands; the Unix backend never starts a

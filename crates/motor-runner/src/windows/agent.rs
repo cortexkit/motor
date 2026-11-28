@@ -111,6 +111,9 @@ impl Runtime {
     pub(crate) fn cleanup_pending(&self, id: Uuid) -> bool {
         self.cleanup_ids.lock().unwrap().contains(&id)
     }
+    pub(crate) fn cleanup_in_progress(&self) -> bool {
+        !self.cleanup_ids.lock().unwrap().is_empty()
+    }
     /// Mark `id`'s cleanup pending, or done, as a failed VM stop would.
     #[cfg(test)]
     pub(crate) fn set_cleanup_pending(&self, id: Uuid, pending: bool) {

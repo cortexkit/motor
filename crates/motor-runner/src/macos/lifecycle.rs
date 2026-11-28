@@ -28,7 +28,7 @@ pub(crate) struct VmConfig {
     pub tools: Tools,
     pub toolchain_version: String,
     #[serde(default)]
-    pub hold_window: Option<super::hold::Window>,
+    pub hold_window: Option<crate::hold::Window>,
 }
 impl VmConfig {
     pub fn load(path: &Path) -> io::Result<Self> {

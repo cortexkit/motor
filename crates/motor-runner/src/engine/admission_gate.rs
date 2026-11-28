@@ -1,4 +1,4 @@
-use super::{macos_hold::RunHoldCheck, *};
+use super::{exclusive_hold::RunHoldCheck, *};
 
 impl Runner {
     fn qualification_marker(&self) -> PathBuf {
@@ -14,10 +14,9 @@ impl Runner {
         self.qualification_required()
             .then(|| "runner awaiting qualification".into())
             .or_else(|| {
-                (self.config().backend == BackendKind::MacosVm && self.is_draining())
-                    .then(|| "runner_draining".into())
+                (self.core.hold.is_some() && self.is_draining()).then(|| "runner_draining".into())
             })
-            .or_else(|| self.macos_hold_status())
+            .or_else(|| self.hold_status())
     }
 
     pub(super) fn qualification_refusal(

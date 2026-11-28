@@ -176,6 +176,77 @@ function Invoke-RunnerNative {
     return [pscustomobject]@{ exit_code=$exitCode; stdout=$stdout; stderr=$stderr }
 }
 
+function Format-RunnerHoldWindow([string]$Window) {
+    if ($Window -cne 'always') {
+        $clock = '(?:[01][0-9]|2[0-3]):[0-5][0-9]'
+        $range = [regex]::Match($Window, "\A($clock)-($clock)\z")
+        if (-not $range.Success -or $range.Groups[1].Value -ceq $range.Groups[2].Value) {
+            throw '-HoldWindow must be always or UTC HH:MM-HH:MM with distinct endpoints'
+        }
+    }
+    return "hold_window = '$Window'"
+}
+
+function Resolve-RunnerHoldWriter([string]$Account) {
+    try { $sid = ([Security.Principal.NTAccount]::new($Account)).Translate([Security.Principal.SecurityIdentifier]) }
+    catch { throw "Cannot resolve -HoldWriter '$Account' to a Windows account: $_" }
+    if ($sid.Value -match '\AS-1-5-(?:18|19|20|80-[0-9-]+|82-[0-9-]+)\z') {
+        throw "-HoldWriter '$Account' cannot be a built-in or service identity; the Motor runner service uses LocalSystem"
+    }
+    $user = Get-LocalUser -SID $sid -ErrorAction SilentlyContinue
+    if (-not $user -or $user.PrincipalSource -ne 'Local') {
+        throw "-HoldWriter '$Account' must name a local Windows user, not a group or a domain account"
+    }
+    # The local account's RID identifies built-in users even after a rename.
+    if ([uint32]($sid.Value.Split('-')[-1]) -lt 1000) {
+        throw "-HoldWriter '$Account' cannot be a built-in Windows user"
+    }
+    if ($user.Name -in @('motor-prep', 'motor-ssh')) { throw "-HoldWriter '$Account' cannot be a Motor runner account" }
+    return $sid
+}
+
+function Get-RunnerHoldDirectory([string]$Path) {
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { return $null }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse hold directory refused: $Path" }
+    if (-not $item.PSIsContainer) { throw "Hold path is not a directory: $Path" }
+    return $item
+}
+
+function Get-RunnerHoldAccessRules([Security.AccessControl.DirectorySecurity]$Acl) {
+    $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object {
+        "$($_.IdentityReference.Value):$($_.FileSystemRights):$($_.AccessControlType):$($_.IsInherited):$($_.InheritanceFlags):$($_.PropagationFlags)"
+    } | Sort-Object
+}
+
+function Set-RunnerHoldDirectory([string]$Path, [string]$Sddl) {
+    $expected = [Security.AccessControl.DirectorySecurity]::new()
+    $expected.SetSecurityDescriptorSddlForm($Sddl)
+    if (-not (Get-RunnerHoldDirectory $Path)) {
+        # Create with the protected ACL, not ProgramData's inherited rights.
+        $null = [IO.Directory]::CreateDirectory($Path, $expected)
+    }
+    if (-not (Get-RunnerHoldDirectory $Path)) { throw "Missing hold directory: $Path" }
+    $acl = Get-Acl -LiteralPath $Path
+    # Do not adopt an untrusted directory or a different writer's files.
+    if (-not $acl.AreAccessRulesProtected -or
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
+        ((Get-RunnerHoldAccessRules $acl) -join ',') -cne ((Get-RunnerHoldAccessRules $expected) -join ',')) {
+        throw "Unexpected hold directory permissions: $Path"
+    }
+}
+
+function Initialize-RunnerHoldDirectories([string]$Root, [Security.Principal.SecurityIdentifier]$Writer) {
+    if (-not (Get-RunnerHoldDirectory (Split-Path -Parent $Root))) { throw "Missing parent of hold directory: $Root" }
+    # Protect the parent as well: permission to delete its children would let
+    # another user replace an otherwise protected hold or grant directory.
+    Set-RunnerHoldDirectory $Root 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)'
+    # The writer can read the hold directory and create files (0x1200ab),
+    # but can modify/delete only its files (inherit-only 0x1301bf), not the directory.
+    Set-RunnerHoldDirectory (Join-Path $Root 'hold') "O:BAG:BAD:P(A;OI;FRFX;;;SY)(A;;0x1200ab;;;$($Writer.Value))(A;OIIO;0x1301bf;;;$($Writer.Value))"
+    Set-RunnerHoldDirectory (Join-Path $Root 'grant') 'O:BAG:BAD:P(A;OI;FA;;;SY)(A;OI;FRFX;;;BU)'
+}
+
 function Set-RunnerSshAuthorizedKey {
     param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$KeyLine)
     $keyPath = Join-Path $Directory 'authorized_keys'
