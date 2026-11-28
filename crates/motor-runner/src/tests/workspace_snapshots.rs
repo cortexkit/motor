@@ -3,9 +3,14 @@ use super::*;
 const INPUTS: [&str; 3] = ["inputs/a space.tgz", "inputs/b*.tgz", "inputs/c\nline.tgz"];
 
 fn ignored_inputs(path: &Path) {
-    fs::create_dir_all(path.join("inputs")).unwrap();
-    for name in INPUTS {
-        fs::write(path.join(name), name).unwrap();
+    force_add_inputs(path, &INPUTS);
+}
+
+fn force_add_inputs(path: &Path, names: &[&str]) {
+    for &name in names {
+        let file = path.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, name).unwrap();
         git(path, &["--literal-pathspecs", "add", "-f", "--", name]);
     }
 }
@@ -134,11 +139,11 @@ fn mismatch_detail_redacts_whole_paths_before_truncation() {
     assert!(detail.len() <= REFUSAL_DETAIL_MAX_BYTES);
 }
 
-fn sync_stages_ignored_snapshot_inputs(reuse: bool) {
+fn sync_stages_ignored_snapshot_inputs(reuse: bool, ignore: &str, inputs: &[&str]) {
     let f = Fixture::new();
-    fs::write(f.main.join(".gitignore"), "inputs/\n").unwrap();
+    fs::write(f.main.join(".gitignore"), ignore).unwrap();
     let (head, head_tree) = commit(&f.main, "first\n");
-    ignored_inputs(&f.main);
+    force_add_inputs(&f.main, inputs);
     let tree = git(&f.main, &["write-tree"]);
     let snapshot = git(
         &f.main,
@@ -183,8 +188,8 @@ fn sync_stages_ignored_snapshot_inputs(reuse: bool) {
     assert_eq!(git(path, &["rev-parse", "HEAD"]), head);
     let staged = git(path, &["diff", "--cached", "--name-only", "-z"]);
     let names: Vec<_> = staged.split('\0').filter(|name| !name.is_empty()).collect();
-    assert_eq!(names, INPUTS);
-    for name in INPUTS {
+    assert_eq!(names, inputs);
+    for &name in inputs {
         assert_eq!(fs::read_to_string(path.join(name)).unwrap(), name);
     }
     assert_eq!(trees.tree_hash(path).unwrap(), tree);
@@ -206,12 +211,17 @@ fn sync_stages_ignored_snapshot_inputs(reuse: bool) {
 
 #[test]
 fn sync_workspace_stages_ignored_snapshot_inputs_on_fresh_clone() {
-    sync_stages_ignored_snapshot_inputs(false);
+    sync_stages_ignored_snapshot_inputs(false, "inputs/\n", &INPUTS);
 }
 
 #[test]
 fn sync_workspace_stages_ignored_snapshot_inputs_on_reuse() {
-    sync_stages_ignored_snapshot_inputs(true);
+    sync_stages_ignored_snapshot_inputs(true, "inputs/\n", &INPUTS);
+}
+
+#[test]
+fn sync_workspace_stages_ignored_snapshot_names_with_leading_colon() {
+    sync_stages_ignored_snapshot_inputs(false, ":ignored*\n", &[":ignored [data]"]);
 }
 
 #[tokio::test]

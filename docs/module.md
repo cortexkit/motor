@@ -225,6 +225,7 @@ The config file is JSONC. Unknown keys are refused. All keys are optional.
 | `hosted_repositories_placement_hints` | `{}` (omitted) | Map from absolute repository roots listed in `hosted_repositories` to `{ "host": "control-host", "vm": "t1" }` placement hints. Each entry overrides `hosted_repositories_placement_hint` for that repository, with the same name requirements. |
 | `network_routing` | `false` | Forward a caller's request for outbound network. When off, such requests are refused with `network_unsupported`. |
 | `memory_sizes` | `false` (omitted) | Accept Linux `memory_mib` requests and list `exec-remote-memory/v1`. |
+| `allow_named_ignored_files` | `false` (omitted) | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). This is a user setting with no per-project override. When enabled, `ck-motor` advertises `named_ignored_files`. |
 | `admit_direct_exec` | `false` | Admit direct local callers (`ck motor run`) for their own jobs. |
 | `direct_exec_max_timeout_secs` | `7200` | Longest timeout a direct run may ask for. |
 | `ssh_config_override` | absent | Test control: an SSH config file used instead of the vault-backed identity. |

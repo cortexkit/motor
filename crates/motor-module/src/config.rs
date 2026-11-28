@@ -84,6 +84,9 @@ pub struct Config {
     /// Allow Linux memory sizes and advertise support for them.
     #[serde(skip_serializing_if = "is_false")]
     pub memory_sizes: bool,
+    /// Allow a run to send explicitly named Git-ignored files.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_named_ignored_files: bool,
     /// The longest timeout, in seconds, a direct `exec.run` may ask for. A
     /// disconnected caller may never return with its secret, so every direct
     /// job must end on its own: ck-motor refuses a direct
@@ -336,6 +339,7 @@ impl Default for Config {
             admit_direct_exec: false,
             return_large: false,
             memory_sizes: false,
+            allow_named_ignored_files: false,
             direct_exec_max_timeout_secs: DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS,
         }
     }
@@ -611,6 +615,39 @@ mod tests {
             .unwrap()
             .provides
             .contains(&motor_protocol::MEMORY_CAPABILITY.into()));
+    }
+
+    #[test]
+    fn named_ignored_files_default_off_and_gate_the_capability() {
+        use cortexkit_exec_remote_types::NAMED_IGNORED_FILES_CAPABILITY;
+
+        for (settings, enabled) in [
+            (serde_json::json!({}), false),
+            (
+                serde_json::json!({"allow_named_ignored_files": false}),
+                false,
+            ),
+            (serde_json::json!({"allow_named_ignored_files": true}), true),
+        ] {
+            let config: Config = serde_json::from_value(settings).unwrap();
+            assert_eq!(config.allow_named_ignored_files, enabled);
+            assert_eq!(
+                serde_json::to_value(&config)
+                    .unwrap()
+                    .get("allow_named_ignored_files")
+                    .and_then(serde_json::Value::as_bool),
+                enabled.then_some(true)
+            );
+            assert_eq!(
+                crate::module::manifest_with_config("motor", &config)
+                    .capabilities
+                    .unwrap()
+                    .provides
+                    .iter()
+                    .any(|capability| capability == NAMED_IGNORED_FILES_CAPABILITY),
+                enabled
+            );
+        }
     }
 
     #[test]

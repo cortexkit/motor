@@ -209,9 +209,15 @@ fn stage_snapshot_ignored(path: &Path, tree_hash: &str) -> io::Result<()> {
     if added.stdout.is_empty() {
         return Ok(());
     }
+    let mut check_paths = Vec::with_capacity(added.stdout.len());
+    for name in added.stdout.split_inclusive(|&byte| byte == 0) {
+        check_paths.extend_from_slice(b"./");
+        check_paths.extend_from_slice(name);
+    }
     let mut check = git_command(path);
+    // check-ignore refuses literal-pathspec mode; ./ keeps a leading colon literal.
     check.args(["check-ignore", "-z", "--stdin", "--no-index"]);
-    let ignored = git_input(check, &added.stdout)?;
+    let ignored = git_input(check, &check_paths)?;
     // check-ignore returns 1 when none of the additions match an ignore rule.
     if !ignored.status.success() && ignored.status.code() != Some(1) {
         return Err(invalid(String::from_utf8_lossy(&ignored.stderr)));
@@ -219,10 +225,17 @@ fn stage_snapshot_ignored(path: &Path, tree_hash: &str) -> io::Result<()> {
     if ignored.stdout.is_empty() {
         return Ok(());
     }
+    let mut paths = Vec::with_capacity(ignored.stdout.len());
+    for name in ignored.stdout.split_inclusive(|&byte| byte == 0) {
+        paths.extend_from_slice(
+            name.strip_prefix(b"./")
+                .ok_or_else(|| invalid("Git returned an unprefixed ignored path"))?,
+        );
+    }
     let mut add = git_command(path);
     // update-index consumes literal, NUL-framed names, not wildcard pathspecs.
     add.args(["update-index", "--add", "-z", "--stdin"]);
-    let updated = git_input(add, &ignored.stdout)?;
+    let updated = git_input(add, &paths)?;
     if !updated.status.success() {
         return Err(invalid(String::from_utf8_lossy(&updated.stderr)));
     }

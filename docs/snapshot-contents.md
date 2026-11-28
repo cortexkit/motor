@@ -101,11 +101,28 @@ ignored directory even when it contains tracked files. Test:
 and symlink target, not the target's contents. Not covered by a dedicated test
 on the Linux path; on Windows see [windows-jobs.md](windows-jobs.md#4-paths).
 
+2.6. When `allow_named_ignored_files` is on, a run can name up to 64 Git-ignored,
+untracked files (16 MiB total) in the checkout being captured. Paths must be
+relative, use forward slashes, and name regular files without crossing symlinks.
+A path that starts with `:` is refused, because runners released before this
+change read it as Git pathspec syntax.
+Credential-looking names and the exclusions in rules 3.2–3.4 are refused. An
+invalid entry refuses the whole run before capture with
+`named_ignored_file_rejected`; with the setting off, a non-empty list is refused
+with `named_ignored_files_disabled`. An admitted file enters the snapshot with
+its bytes and Git file mode. In the job it is like any other snapshot file, so on
+Linux it is read-only unless `return_paths` names it. Tests:
+`named_ignored_file_enters_snapshot_with_bytes_and_mode`,
+`named_ignored_files_disabled_refuses_before_capture_or_upload`
+(`workspace_capture.rs`).
+
 ## 3. What stays out
 
-3.1. Untracked files that an ignore rule excludes never leave the caller's
-machine. Test: `failed_bundle_deletes_temporary_refs_and_ignored_files_never_transfer`
-(`safety.rs`).
+3.1. Untracked files that an ignore rule excludes stay on the caller's machine
+unless the caller names them and they pass rule 2.6. Tests:
+`failed_bundle_deletes_temporary_refs_and_ignored_files_never_transfer`
+(`safety.rs`), `named_ignored_file_enters_snapshot_with_bytes_and_mode`
+(`workspace_capture.rs`).
 
 3.2. Exclude the root `target` entry and all its descendants regardless of Git
 tracking or ignore status; nested directories such as `src/target` are source.

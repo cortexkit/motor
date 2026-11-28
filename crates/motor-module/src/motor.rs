@@ -685,6 +685,21 @@ impl Motor {
         let motor = self.clone();
         let producer = tokio::spawn(async move {
             let _submission = submission;
+            if !request.ignored_files.is_empty() && !motor.config.allow_named_ignored_files {
+                if let Err(error) = motor
+                    .refused(
+                        id,
+                        RefusalReason::NamedIgnoredFilesDisabled,
+                        None,
+                        None,
+                        &tx,
+                    )
+                    .await
+                {
+                    let _ = tx.send(Err(error)).await;
+                }
+                return;
+            }
             if let Some(detail) = memory_refusal {
                 if let Err(error) = motor
                     .refused(
@@ -1284,7 +1299,11 @@ impl Motor {
         let parent = self.spool_root.clone();
         let storage = self.storage.clone();
         let snapshots = tokio::task::spawn_blocking(move || {
-            Snapshots::build(
+            // Use the captured checkout because the caller selected files there,
+            // not in the main checkout behind a linked worktree.
+            let named =
+                snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
+            Ok::<_, String>(Snapshots::build_with_named(
                 &config,
                 &r.workspace_key,
                 &r.repository_root,
@@ -1293,13 +1312,25 @@ impl Motor {
                 id,
                 None,
                 &storage,
-            )
+                &named,
+            ))
         })
         .await
         .map_err(io::Error::other)?;
         let snapshots = match snapshots {
-            Ok(s) => s,
-            Err(f) => {
+            Ok(Ok(s)) => s,
+            Err(detail) => {
+                return self
+                    .refused(
+                        id,
+                        RefusalReason::NamedIgnoredFileRejected,
+                        None,
+                        Some(detail),
+                        tx,
+                    )
+                    .await;
+            }
+            Ok(Err(f)) => {
                 let detail = snapshot_refusal_detail(
                     f.check,
                     &self.spool_root,

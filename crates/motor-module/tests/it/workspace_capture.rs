@@ -159,6 +159,295 @@ async fn unknown_network_is_refused_before_capture_or_upload() {
 }
 
 #[tokio::test]
+async fn named_ignored_files_disabled_refuses_before_capture_or_upload() {
+    let f = Fixture::new(Cut::None, 28).await;
+    fs::write(f.key.join("ignored"), b"not sent").unwrap();
+    assert_named_ignored_refusal(
+        &f,
+        ["ignored"],
+        motor_protocol::RefusalReason::NamedIgnoredFilesDisabled,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_enters_snapshot_with_bytes_and_mode() {
+    use super::recovery::{collect, terminal};
+    use motor_protocol::{Frame, Outcome};
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = Fixture::new(Cut::None, 28).await;
+    f.config.allow_named_ignored_files = true;
+    let path = "ignored data, [literal]*?.bin";
+    for checkout in [&f.main, &f.key] {
+        fs::write(checkout.join(".gitignore"), "ignored*\n").unwrap();
+        fs::write(checkout.join(path), b"main-checkout content").unwrap();
+    }
+    fs::write(f.key.join("ignored non-selected"), b"not sent").unwrap();
+    let bytes = [0, 255, b'b', b'\n'];
+    fs::write(f.key.join(path), bytes).unwrap();
+    fs::set_permissions(f.key.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    snapshot::git(&f.key, &["config", "core.filemode", "true"]).unwrap();
+
+    let motor = f.motor();
+    let mut request = f.request(&format!("test -x '{path}'"));
+    request.ignored_files = vec![path.into()];
+    let records = collect(motor.run(request).unwrap()).await;
+    assert_eq!(terminal(&records).outcome, Outcome::Exit { code: 0 });
+    let tree = f
+        .proxy
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|frame| match frame {
+            Frame::Run(run) => Some(run.tree_hash.clone()),
+            _ => None,
+        })
+        .expect("runner did not receive a snapshot tree");
+    let entry = snapshot::git(
+        &f.key,
+        &["--literal-pathspecs", "ls-tree", &tree, "--", path],
+    )
+    .unwrap();
+    assert!(entry.starts_with("100755 blob "), "{entry}");
+    let selected = snapshot::output_bytes(snapshot::command(&f.key).args([
+        "cat-file",
+        "blob",
+        &format!("{tree}:{path}"),
+    ]))
+    .unwrap();
+    assert_eq!(selected, bytes);
+    assert_eq!(
+        snapshot::git(
+            &f.key,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                &tree,
+                "--",
+                "ignored non-selected"
+            ]
+        )
+        .unwrap(),
+        ""
+    );
+}
+
+async fn assert_named_ignored_refusal<I, S>(
+    f: &Fixture,
+    paths: I,
+    reason: motor_protocol::RefusalReason,
+    detail: Option<(&str, &str)>,
+) where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    use super::recovery::{collect, terminal};
+    use motor_protocol::{Outcome, Ran};
+
+    let motor = f.motor();
+    let mut request = f.request("true");
+    request.ignored_files = paths.into_iter().map(Into::into).collect();
+    let records = collect(motor.run(request).unwrap()).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let t = terminal(&records);
+    assert_eq!(t.outcome, Outcome::RefusedBeforeStart { reason });
+    if let Some((path, rule)) = detail {
+        let actual = t
+            .refusal_detail()
+            .expect("refusal must name the path and rule");
+        assert!(actual.starts_with(&format!("{path:?}: ")), "{actual}");
+        assert!(actual.contains(rule), "{actual}");
+    }
+    assert_eq!(t.ran, Some(Ran::None));
+    assert_eq!(t.tree_hash, None);
+    assert_eq!(t.bundle_bytes, 0);
+    assert!(!f.scratch.join("module-state/spools").exists());
+    assert!(f.proxy.frames.lock().unwrap().is_empty());
+    assert!(f.jobs().is_empty());
+    motor.close().await;
+}
+
+async fn named_ignored_fixture() -> Fixture {
+    let mut f = Fixture::new(Cut::None, 28).await;
+    f.config.allow_named_ignored_files = true;
+    f
+}
+
+async fn assert_named_ignored_rejected<I, S>(f: &Fixture, paths: I, first: &str, rule: &str)
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    assert_named_ignored_refusal(
+        f,
+        paths,
+        motor_protocol::RefusalReason::NamedIgnoredFileRejected,
+        Some((first, rule)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_parent_traversal() {
+    let f = named_ignored_fixture().await;
+    let path = "ignored/../source";
+    assert_named_ignored_rejected(&f, [path], path, "'..' components").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_absolute_paths() {
+    let f = named_ignored_fixture().await;
+    let path = f.key.join("ignored");
+    fs::write(&path, b"ignored bytes").unwrap();
+    let path = path.to_str().unwrap();
+    assert_named_ignored_rejected(&f, [path], path, "relative forward-slash path").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_noncanonical_relative_paths() {
+    let f = named_ignored_fixture().await;
+    for path in [
+        "ignored/./data",
+        "ignored//data",
+        "C:data",
+        "ignored\\data",
+        "",
+    ] {
+        assert_named_ignored_rejected(&f, [path], path, "relative forward-slash path").await;
+    }
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_leading_git_pathspec_colon() {
+    let f = named_ignored_fixture().await;
+    let path = ":ignored [data]";
+    fs::write(f.key.join(".gitignore"), ":ignored*\n").unwrap();
+    fs::write(f.key.join(path), b"not sent").unwrap();
+    assert_named_ignored_rejected(&f, [path], path, "leading ':' is Git pathspec syntax").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_symlinked_components() {
+    use std::os::unix::fs::symlink;
+
+    let f = named_ignored_fixture().await;
+    fs::write(f.main.join("data"), b"elsewhere").unwrap();
+    symlink(&f.main, f.key.join("ignored")).unwrap();
+    let path = "ignored/data";
+    assert_named_ignored_rejected(&f, [path], path, "symlink").await;
+    assert_named_ignored_rejected(&f, ["ignored"], "ignored", "symlink").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_directories() {
+    let f = named_ignored_fixture().await;
+    fs::create_dir(f.key.join("ignored")).unwrap();
+    assert_named_ignored_rejected(&f, ["ignored"], "ignored", "regular file").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_tracked_paths() {
+    let f = named_ignored_fixture().await;
+    fs::write(f.key.join("ignored"), b"matches ignore pattern but tracked").unwrap();
+    snapshot::git(&f.key, &["add", "--force", "ignored"]).unwrap();
+    assert_named_ignored_rejected(&f, ["ignored"], "ignored", "tracked by Git").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_nonignored_untracked_paths() {
+    let f = named_ignored_fixture().await;
+    let path = "ordinary-untracked";
+    fs::write(f.key.join(path), b"not ignored").unwrap();
+    assert_named_ignored_rejected(&f, [path, "../outside"], path, "Git does not ignore").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_credential_names() {
+    let f = named_ignored_fixture().await;
+    fs::create_dir(f.key.join("ignored")).unwrap();
+    let path = "ignored/.env";
+    fs::write(f.key.join(path), b"not sent").unwrap();
+    assert_named_ignored_rejected(&f, [path], path, "credential-looking").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_the_runner_owned_target() {
+    let f = named_ignored_fixture().await;
+    fs::create_dir(f.key.join("target")).unwrap();
+    let path = "target/data";
+    fs::write(f.key.join(path), b"not sent").unwrap();
+    assert_named_ignored_rejected(&f, [path], path, "belongs to the runner").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_nested_checkouts() {
+    let f = named_ignored_fixture().await;
+    let nested = f.key.join("ignored");
+    fs::create_dir(&nested).unwrap();
+    snapshot::git(&nested, &["init", "-q"]).unwrap();
+    let path = "ignored/data";
+    fs::write(f.key.join(path), b"not sent").unwrap();
+    assert_named_ignored_rejected(&f, [path], path, "nested checkout").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_paths_beneath_gitlinks() {
+    let f = named_ignored_fixture().await;
+    let head = snapshot::git(&f.key, &["rev-parse", "HEAD"]).unwrap();
+    snapshot::git(
+        &f.key,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},ignored"),
+        ],
+    )
+    .unwrap();
+    fs::create_dir(f.key.join("ignored")).unwrap();
+    let path = "ignored/data";
+    fs::write(f.key.join(path), b"not sent").unwrap();
+    assert_named_ignored_rejected(&f, [path], path, "inside a submodule").await;
+}
+
+#[tokio::test]
+async fn named_ignored_file_rejects_git_metadata() {
+    let f = named_ignored_fixture().await;
+    let path = ".git/config";
+    assert_named_ignored_rejected(&f, [path], path, "Git metadata").await;
+}
+
+#[tokio::test]
+async fn named_ignored_files_reject_more_than_sixty_four_files() {
+    let f = named_ignored_fixture().await;
+    fs::create_dir(f.key.join("ignored")).unwrap();
+    let paths = (1..=65)
+        .map(|i| format!("ignored/data-{i:02}"))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        fs::write(f.key.join(path), b"small").unwrap();
+    }
+    assert_named_ignored_rejected(&f, paths, "ignored/data-65", "exceeds 64 named files").await;
+}
+
+#[tokio::test]
+async fn named_ignored_files_reject_more_than_sixteen_mib_total() {
+    let f = named_ignored_fixture().await;
+    fs::create_dir(f.key.join("ignored")).unwrap();
+    let paths = ["ignored/data1", "ignored/data2"];
+    for (path, bytes) in paths.into_iter().zip([8 << 20, (8 << 20) + 1]) {
+        fs::File::create(f.key.join(path))
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+    }
+    assert_named_ignored_rejected(&f, paths, paths[1], "exceeds 16 MiB").await;
+}
+
+#[tokio::test]
 async fn oversized_untracked_content_is_refused_before_capture_or_upload() {
     use super::recovery::{collect, terminal};
     use motor_protocol::*;

@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) mod named_ignored;
+
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
 const INDEX_LOCK_POLL: Duration = Duration::from_millis(50);
 const CHECKOUT_CHANGED: &str = "checkout changed during capture";
@@ -356,7 +358,16 @@ fn snapshot(
     index_number: usize,
     inject: bool,
 ) -> Result<Snapshot, Failure> {
-    snapshot_with_hook(path, repository, spool, index_number, inject, |_| {})
+    snapshot_with_hook_and_timeout(
+        path,
+        repository,
+        spool,
+        index_number,
+        inject,
+        INDEX_LOCK_WAIT,
+        &[],
+        |_| {},
+    )
 }
 
 pub(crate) fn local_default_branch(root: &Path) -> Option<(String, String)> {
@@ -788,6 +799,7 @@ fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn snapshot_with_hook(
     path: &Path,
     repository: String,
@@ -803,6 +815,7 @@ pub(crate) fn snapshot_with_hook(
         index_number,
         inject,
         INDEX_LOCK_WAIT,
+        &[],
         after_capture,
     )
 }
@@ -836,6 +849,7 @@ fn wait_for_index_lock_clear(path: &Path, lock: &Path, deadline: Instant) -> io:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn snapshot_with_hook_and_timeout(
     path: &Path,
     repository: String,
@@ -843,6 +857,7 @@ fn snapshot_with_hook_and_timeout(
     index_number: usize,
     inject: bool,
     lock_wait_timeout: Duration,
+    named_files: &[named_ignored::NamedFile<'_>],
     mut after_capture: impl FnMut(usize),
 ) -> Result<Snapshot, Failure> {
     let mut tree_hash = None;
@@ -853,6 +868,7 @@ fn snapshot_with_hook_and_timeout(
         // Git keeps this lock in the per-worktree Git directory while it updates
         // the index and moves HEAD; rev-parse resolves the correct linked-worktree path.
         let lock = index_lock_path(path)?;
+        let named_entries = named_ignored::write_blobs(path, named_files)?;
         for attempt in 0..3 {
             // Only an immediately preceding completed comparison can corroborate
             // directory-entry churn in this attempt.
@@ -968,6 +984,7 @@ fn snapshot_with_hook_and_timeout(
                     ));
                 }
             }
+            named_ignored::add_to_index(path, &index, &named_entries)?;
             let mut cmd = command(path);
             cmd.env("GIT_INDEX_FILE", &index.0).arg("write-tree");
             let tree = output(&mut cmd)?;
@@ -1044,6 +1061,7 @@ fn snapshot_with_hook_and_timeout(
 }
 
 impl Snapshots {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         config: &Config,
@@ -1055,6 +1073,21 @@ impl Snapshots {
         base: Option<&str>,
         storage: &Storage,
     ) -> Result<Self, Failure> {
+        Self::build_with_named(config, key, root, siblings, parent, id, base, storage, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_named(
+        config: &Config,
+        key: &str,
+        root: &str,
+        siblings: &[String],
+        parent: &Path,
+        id: Uuid,
+        base: Option<&str>,
+        storage: &Storage,
+        named_files: &[named_ignored::NamedFile<'_>],
+    ) -> Result<Self, Failure> {
         let spool = Spool::new(parent, id).map_err(|_| Failure {
             tree_hash: None,
             check: "cannot create snapshot spool".into(),
@@ -1063,12 +1096,15 @@ impl Snapshots {
             std::iter::once(Path::new(key)).chain(siblings.iter().map(Path::new)),
             &spool.0,
         )?;
-        let mut main = snapshot(
+        let mut main = snapshot_with_hook_and_timeout(
             Path::new(key),
             root.into(),
             &spool.0,
             0,
             config.inject_snapshot_failure,
+            INDEX_LOCK_WAIT,
+            named_files,
+            |_| {},
         )?;
         let hash = Some(main.tree_hash.clone());
         main.tip = crate::default_tip::tip(Path::new(root), storage, &spool.0);
@@ -1734,6 +1770,57 @@ mod tests {
         let spool = scratch.join("spool");
         fs::create_dir_all(&spool).unwrap();
         (scratch, checkout, spool, head)
+    }
+
+    #[test]
+    fn stray_git_dir_does_not_change_named_ignored_admission() {
+        const CHILD: &str = "MOTOR_TEST_NAMED_IGNORED_WITH_GIT_DIR";
+        if std::env::var_os(CHILD).is_some() {
+            let (_scratch, checkout, spool, _) = repository();
+            fs::write(checkout.join(".gitignore"), b"ignored\n").unwrap();
+            fs::write(checkout.join("ignored"), b"named bytes").unwrap();
+            let names = ["ignored".into()];
+            let named = named_ignored::read(&checkout, &names).unwrap();
+            let captured = snapshot_with_hook_and_timeout(
+                &checkout,
+                "repo".into(),
+                &spool,
+                0,
+                false,
+                INDEX_LOCK_WAIT,
+                &named,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(
+                git(
+                    &checkout,
+                    &["show", &format!("{}:ignored", captured.commit)]
+                )
+                .unwrap(),
+                "named bytes"
+            );
+            return;
+        }
+
+        // The child exercises the caller's Git commands without changing the environment of other tests.
+        let scratch = ScratchDir::new("named-ignored-git-dir");
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "snapshot::tests::stray_git_dir_does_not_change_named_ignored_admission",
+            ])
+            .env(CHILD, "1")
+            .env("GIT_DIR", scratch.join("not-a-git-directory"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 
     fn prepare_commit(checkout: &Path, parent: &str) -> String {
@@ -2799,6 +2886,7 @@ mod tests {
             0,
             false,
             timeout,
+            &[],
             |_| {},
         )
         .err()
@@ -2862,6 +2950,7 @@ mod tests {
             0,
             false,
             Duration::from_millis(120),
+            &[],
             |_| {},
         )
         .err()
