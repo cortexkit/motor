@@ -23,6 +23,7 @@ mod engine;
 mod filesystem;
 #[cfg(target_os = "linux")]
 mod fork_adoption;
+mod hold;
 #[cfg(target_os = "linux")]
 mod isolation;
 

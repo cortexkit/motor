@@ -410,6 +410,8 @@ try {
 }
 
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    & "$PSScriptRoot\test_hold.ps1" -ScratchRoot $ScratchRoot
+    $count += 3
     if ((Resolve-RunnerTrusteeSid 'motor-ssh') -cne 'S-1-5-21-111-222-333-1001' -or (Resolve-RunnerTrusteeSid "$env:COMPUTERNAME\motor-ssh") -cne 'S-1-5-21-111-222-333-1001') { throw 'FAIL sshd-account-name-resolves-to-recorded-sid' }
     Write-Host 'PASS sshd-account-name-resolves-to-recorded-sid'
     $count++

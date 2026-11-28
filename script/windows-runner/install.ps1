@@ -8,6 +8,8 @@ param(
     [Parameter(Mandatory, ParameterSetName='Key')][switch]$PrintMetricsKey,
     [ValidateNotNullOrEmpty()][string]$MetricsEndpoint = '',
     [ValidateNotNullOrEmpty()][string]$MetricsHostId = '',
+    [Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWindow,
+    [Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWriter,
     [switch]$NoStart,
     [switch]$AdoptSpikeRegistration,
     [switch]$AdoptProvisioningRoot
@@ -21,6 +23,7 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot\parent-identity.ps1"
 . "$PSScriptRoot\service-definition.ps1"
 $Root = 'C:\ProgramData\MotorRunner'
+$holdRoot = 'C:\ProgramData\MotorHold'
 $null = Get-RunnerMetricsArguments $MetricsEndpoint $MetricsHostId
 if ($PrintMetricsKey) {
     Assert-RunnerPrivateDirectory $Root
@@ -32,6 +35,12 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($identity.User.Value -eq 'S-1-5-18') { throw 'Run install.ps1 from an elevated administrator shell, not a SYSTEM scheduled task; setting the parent owner requires that context' }
 if (-not $admin -or -not $LicenseAcknowledged) { throw 'Elevation and an explicit image licence acknowledgement are required' }
+$holdSetting = $null
+if ($PSBoundParameters.ContainsKey('HoldWindow')) {
+    $holdSetting = Format-RunnerHoldWindow $HoldWindow
+    if (-not $PSBoundParameters.ContainsKey('HoldWriter')) { throw '-HoldWriter is required with -HoldWindow' }
+    $holdWriterSid = ([Security.Principal.NTAccount]::new($HoldWriter)).Translate([Security.Principal.SecurityIdentifier])
+}
 if (Test-Path -LiteralPath $Root) { throw 'Root already exists; use the documented uninstall before reinstalling, preserving wanted evidence first' }
 foreach ($name in @('motor-prep','motor-ssh')) { if (Get-LocalUser $name -ErrorAction SilentlyContinue) { throw "Refusing to adopt pre-existing account $name; run the owned uninstaller first" } }
 if (Get-Service MotorRunner -ErrorAction SilentlyContinue) { throw 'MotorRunner service already exists' }
@@ -51,6 +60,7 @@ foreach ($file in $manifest.files) {
 Import-Module Hyper-V
 if (-not (Test-Path 'C:\Program Files\Git\cmd\git.exe')) { throw 'Machine-wide Git for Windows is required; installer does not bootstrap rustup or build anything on this host' }
 if ((Get-Service sshd).Status -ne 'Running') { throw 'Install/configure Windows OpenSSH server first; installer only adds its owned Match block' }
+if ($holdSetting) { Initialize-RunnerHoldDirectories $holdRoot $holdWriterSid }
 New-Item $Root -ItemType Directory | Out-Null
 Protect-RunnerPath $Root $nativeLogPath
 Set-Content "$Root\.motor-runner-root" 'motor-runner-hyperv-v1' -Encoding ascii
@@ -228,6 +238,7 @@ cpu_set = [0, 1, 2, 3]
 concurrent_jobs = 1
 toolchain_version = 'rustc 1.99.0 + 1.99.1 + 1.100.0 (Windows MSVC; default/stable 1.99.0)'
 "@ | Set-Content "$Root\vm.toml" -Encoding ascii
+if ($holdSetting) { Add-Content "$Root\vm.toml" $holdSetting -Encoding ascii }
 $serviceDefinition = Get-RunnerServiceDefinition $Root $MetricsEndpoint $MetricsHostId
 New-Service -Name MotorRunner -BinaryPathName $serviceDefinition.binary -DisplayName $serviceDefinition.display_name -StartupType Automatic -DependsOn $serviceDefinition.dependencies | Out-Null
 Assert-RunnerServiceCommand $serviceDefinition.binary

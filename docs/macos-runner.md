@@ -41,7 +41,7 @@ but a grant waits for running fleet jobs to finish. Refreshing a hold’s
 expiration without changing its owner does not start this turn. If no fleet job
 was refused, there is no turn.
 
-Portable coverage: `macos::hold::tests` covers window boundaries, midnight,
+Portable coverage: `hold::tests` covers window boundaries, midnight,
 malformed files and grant removal. `tests::platform_refusal::macos_hold` includes
 `honoured_hold_refuses_new_run_while_running_job_finishes`,
 `queued_job_accepted_before_hold_runs_before_grant`,

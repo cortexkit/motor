@@ -1,12 +1,8 @@
-#[cfg(unix)]
-use super::{paths, JobState};
-use super::{Inner, Run, Runner, Uuid};
-#[cfg(unix)]
-use crate::macos::hold::Snapshot;
+use super::{paths, Config, Inner, JobState, Mutex, Run, Runner, Uuid};
+use crate::hold::{Snapshot, State};
 
-// Most macOS jobs set up in about 30 seconds, but staging and boot on a busy
-// host can take several minutes. Budget for those slower starts.
-#[cfg(unix)]
+// Staging and boot on a busy host can take several minutes. Budget for
+// those slower starts when deciding whether another job fits.
 const SETUP_MARGIN_MS: u64 = 5 * 60 * 1_000;
 
 #[derive(Default)]
@@ -22,23 +18,54 @@ impl RunHoldCheck {
 
     pub(super) fn log_fit(&self, job_id: Uuid) {
         if let Some((latest_end_ms, committed_end_ms)) = self.fit {
-            tracing::info!(%job_id, latest_end_ms, committed_end_ms, "job admitted while a macOS hold is pending");
+            tracing::info!(%job_id, latest_end_ms, committed_end_ms, "job admitted while a hold is pending");
         }
     }
 }
 
-impl Runner {
-    #[cfg(unix)]
-    pub(super) fn observe_macos_hold(&self) -> Option<Snapshot> {
-        self.core
-            .config
-            .macos_instance()
-            .then(|| self.core.macos_hold.lock().unwrap().observe(self.now()))
+impl Config {
+    pub(super) fn exclusive_hold(&self) -> Option<Mutex<State>> {
+        #[cfg(test)]
+        let paths = self.macos_hold_paths.clone();
+        #[cfg(not(test))]
+        let paths = None;
+        #[cfg(unix)]
+        if let Some(vm) = &self.macos {
+            return Some(Mutex::new(State::new(vm.hold_window, paths)));
+        }
+        #[cfg(any(windows, test))]
+        if let Some(window) = self.windows.as_ref().and_then(|vm| vm.hold_window) {
+            return Some(Mutex::new(State::new(Some(window), paths)));
+        }
+        None
     }
 
-    #[cfg(unix)]
-    pub(super) fn refresh_macos_hold(&self, inner: &Inner, snapshot: Option<Snapshot>) {
-        if let Some(snapshot) = snapshot {
+    fn hold_blocked_by_backend(&self) -> bool {
+        // A failed Hyper-V cleanup may leave a VM running. Withhold the grant
+        // until cleanup succeeds, even if the hold expires without a grant.
+        self.backend_degraded()
+            || (self.windows_instance() && self.windows_runtime.cleanup_in_progress())
+    }
+
+    fn hold_workspace_busy(&self, _workspace: &str, _job_id: Uuid) -> bool {
+        #[cfg(unix)]
+        if self.macos_instance() {
+            return self.macos_runtime.workspace_busy(_workspace, _job_id);
+        }
+        false
+    }
+}
+
+impl Runner {
+    pub(super) fn observe_hold(&self) -> Option<Snapshot> {
+        self.core
+            .hold
+            .as_ref()
+            .map(|hold| hold.lock().unwrap().observe(self.now()))
+    }
+
+    pub(super) fn refresh_hold(&self, inner: &Inner, snapshot: Option<Snapshot>) {
+        if let (Some(hold), Some(snapshot)) = (&self.core.hold, snapshot) {
             let idle = inner.jobs.values().all(|job| job.terminal.is_some())
                 && inner.starting.is_empty()
                 && inner.reserved.is_empty()
@@ -49,56 +76,44 @@ impl Runner {
                 && inner.base_finishes.is_empty()
                 && inner.base_settling.is_empty()
                 && inner.finalizing.is_empty()
-                && !self.core.config.macos_runtime.degraded()
+                && !self.core.config.hold_blocked_by_backend()
                 && self.core.quarantined.is_empty();
-            self.core
-                .macos_hold
-                .lock()
-                .unwrap()
-                .apply(self.now(), idle, snapshot);
+            hold.lock().unwrap().apply(self.now(), idle, snapshot);
         }
     }
 
-    pub(super) fn macos_hold_status(&self) -> Option<String> {
-        #[cfg(unix)]
-        if self.observe_macos_hold().is_some() {
-            return self.core.macos_hold.lock().unwrap().status(self.now());
-        }
-        None
+    pub(super) fn hold_status(&self) -> Option<String> {
+        self.observe_hold()?;
+        self.core.hold.as_ref()?.lock().unwrap().status(self.now())
     }
 
-    pub(super) fn macos_hold_run_refusal(
+    pub(super) fn hold_run_refusal(
         &self,
-        _inner: &Inner,
-        _request: &Run,
-        _final_check: Option<&mut RunHoldCheck>,
+        inner: &Inner,
+        request: &Run,
+        final_check: Option<&mut RunHoldCheck>,
     ) -> Option<String> {
-        #[cfg(unix)]
-        if self.core.config.macos_instance() {
-            let mut hold = self.core.macos_hold.lock().unwrap();
-            let now = self.now();
-            let mut check = RunHoldCheck::default();
-            let refusal = hold.admission_refusal(now, _final_check.is_some(), || {
-                match self.pending_hold_fit(_inner, _request, now) {
-                    Ok(fit) => {
-                        check.fit = Some(fit);
-                        true
-                    }
-                    Err(detail) => {
-                        check.detail = detail.map(|detail| format!("runner_draining: {detail}"));
-                        false
-                    }
+        let mut hold = self.core.hold.as_ref()?.lock().unwrap();
+        let now = self.now();
+        let mut check = RunHoldCheck::default();
+        let refusal = hold.admission_refusal(now, final_check.is_some(), || {
+            match self.pending_hold_fit(inner, request, now) {
+                Ok(fit) => {
+                    check.fit = Some(fit);
+                    true
                 }
-            });
-            if let Some(final_check) = _final_check {
-                *final_check = check;
+                Err(detail) => {
+                    check.detail = detail.map(|detail| format!("runner_draining: {detail}"));
+                    false
+                }
             }
-            return refusal;
+        });
+        if let Some(final_check) = final_check {
+            *final_check = check;
         }
-        None
+        refusal
     }
 
-    #[cfg(unix)]
     fn pending_hold_fit(
         &self,
         inner: &Inner,
@@ -110,7 +125,7 @@ impl Runner {
         }
 
         let mut committed_end_ms = None;
-        let mut weight = 4u32; // Every macOS VM job costs four permits.
+        let mut weight = 4u32; // Both VM backends charge a weight of four for each job.
         for job in inner.jobs.values().filter(|job| job.terminal.is_none()) {
             // An upload, queued job or setup in flight already has a claim on
             // a slot but no start time. Don't queue more work behind it.
@@ -142,15 +157,15 @@ impl Runner {
         }
 
         let workspace = paths::request(request).caller_workspace_key.text();
-        let runtime = &self.core.config.macos_runtime;
-        if weight > self.core.config.max_weight
+        let config = &self.core.config;
+        if weight > config.max_weight
             || !inner.admission_saves.is_empty()
             || inner.restoring_reserve
             || !inner.starting.is_empty()
             || Self::occupied(inner, workspace)
             || Self::siblings_blocked(inner, &request.siblings)
-            || runtime.workspace_busy(workspace, request.job_id)
-            || runtime.degraded()
+            || config.hold_workspace_busy(workspace, request.job_id)
+            || config.hold_blocked_by_backend()
             || !self.core.quarantined.is_empty()
         {
             return Err(None);

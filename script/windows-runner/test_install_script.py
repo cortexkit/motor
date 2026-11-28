@@ -13,6 +13,17 @@ LOCAL_USER_DESCRIPTION_MAX = 48
 
 
 class InstallScriptTests(unittest.TestCase):
+    def test_hold_window_is_opt_in_and_requires_a_writer(self):
+        install = (HERE / 'install.ps1').read_text()
+        self.assertIn("[Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWindow", install)
+        self.assertIn("[Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWriter", install)
+        self.assertIn("if ($PSBoundParameters.ContainsKey('HoldWindow')) {\n    $holdSetting = Format-RunnerHoldWindow $HoldWindow", install)
+        self.assertIn("if (-not $PSBoundParameters.ContainsKey('HoldWriter')) { throw '-HoldWriter is required with -HoldWindow' }", install)
+        self.assertIn("$holdRoot = 'C:\\ProgramData\\MotorHold'", install)
+        self.assertIn('if ($holdSetting) { Initialize-RunnerHoldDirectories $holdRoot $holdWriterSid }', install)
+        self.assertLess(install.index('Initialize-RunnerHoldDirectories'), install.index('New-Item $Root'))
+        self.assertIn('if ($holdSetting) { Add-Content "$Root\\vm.toml" $holdSetting -Encoding ascii }', install)
+
     def test_cache_identity_records_guest_rust_toolchains_and_unchanged_default(self):
         install = (HERE / 'install.ps1').read_text()
         self.assertIn("toolchain_version = 'rustc 1.99.0 + 1.99.1 + 1.100.0 (Windows MSVC; default/stable 1.99.0)'", install)
