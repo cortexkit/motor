@@ -7,8 +7,10 @@
 # <motor-macvm> is the VM helper built from this checkout and signed with
 # virtualization.entitlements, as for image building. <sealed-image> is a sealed
 # image directory whose guest agent speaks macOS protocol version 3; it is only
-# cloned, never written. The work directory must not exist yet; everything the
-# probe creates goes there, never in a runner's state root.
+# cloned, never written. The work directory must not exist yet; the VMs, disks
+# and shares the probe creates go there, never in a runner's state root. Only
+# the log is written beside it, as <work directory>.log, so it outlives the
+# work directory's deletion.
 #
 # By default, the probe checks reuse. For each attachment, first virtio block
 # and then USB mass storage, it boots two job VMs one after the other, each

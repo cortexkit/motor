@@ -1,11 +1,13 @@
 // The two volume losses seen in real jobs came while a build was writing to
 // the build volume, so a background writer keeps it busy for the whole
 // observation: repeated offline Cargo builds of the probe package and 16 MiB
-// files created and deleted beside them. Its failures are ignored; the poll
-// below is what reports the volume's state.
+// files created and deleted beside them, for about 118 s of the shell's own
+// elapsed-seconds counter. Its failures are ignored; the poll below is what
+// reports the volume's state.
 //
-// The poll uses a monotonic clock and samples against it so the work done by
-// each poll does not extend the observation window or accumulate timing drift.
+// The Perl poll times itself with CLOCK_MONOTONIC and samples against that
+// clock, so the work done by each poll does not extend the observation window
+// or accumulate timing drift.
 pub(super) const COMMAND: &str = r#"(
   end=$((SECONDS + 118)); n=0
   while [ "$SECONDS" -lt "$end" ]; do
