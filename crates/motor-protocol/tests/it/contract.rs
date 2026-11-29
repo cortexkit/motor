@@ -56,6 +56,7 @@ const FRAME_CASES: &[&str] = &[
     "heartbeat",
     "heartbeat-queue-entered",
     "heartbeat-queued",
+    "heartbeat-queue-front",
     "run-queue-state-transcript",
     "withdraw",
     "withdraw-queue-move",
@@ -265,7 +266,7 @@ fn golden_vectors_are_complete_and_canonical() {
             count += 1;
         }
     }
-    assert_eq!(count, 143);
+    assert_eq!(count, 144);
 }
 
 #[test]
@@ -1069,6 +1070,47 @@ fn queue_heartbeats_are_additive_in_both_upgrade_orders() {
 }
 
 #[test]
+fn queue_heartbeat_position_is_additive_in_both_upgrade_orders() {
+    #[derive(serde::Deserialize)]
+    struct OldQueueStatus {
+        state: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldFrame {
+        Heartbeat { queue_status: OldQueueStatus },
+    }
+
+    let front = vector("frames", "heartbeat-queue-front");
+    let OldFrame::Heartbeat { queue_status } = serde_json::from_value(front.clone()).unwrap();
+    assert_eq!(queue_status.state, "queued");
+    assert!(matches!(
+        serde_json::from_value::<Frame>(front.clone()).unwrap(),
+        Frame::Heartbeat {
+            queue_status: Some(QueueStatus {
+                jobs_ahead: Some(0),
+                ..
+            }),
+            ..
+        }
+    ));
+    round_trip::<Frame>(&front);
+
+    let old = serde_json::json!({"type": "heartbeat", "queue_status": {"state": "queued"}});
+    assert!(matches!(
+        serde_json::from_value::<Frame>(old.clone()).unwrap(),
+        Frame::Heartbeat {
+            queue_status: Some(QueueStatus {
+                jobs_ahead: None,
+                ..
+            }),
+            ..
+        }
+    ));
+    round_trip::<Frame>(&old);
+}
+
+#[test]
 fn queue_diagnostics_are_optional_and_old_decoders_ignore_them() {
     #[derive(serde::Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
@@ -1086,6 +1128,7 @@ fn queue_diagnostics_are_optional_and_old_decoders_ignore_them() {
             state: "queued".into(),
             waiting_on: Some("workspace owner".into()),
             blocker: Some(blocker.clone()),
+            jobs_ahead: None,
         }),
     };
     let value = serde_json::to_value(&frame).unwrap();
@@ -1133,6 +1176,7 @@ fn queue_status_updates_send_changes_and_at_most_one_refresh_per_minute() {
         state: "queued".into(),
         waiting_on: Some("workspace owner".into()),
         blocker: None,
+        jobs_ahead: None,
     };
     assert_eq!(
         updates.update(Some(status.clone()), 0),

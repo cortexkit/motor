@@ -30,8 +30,8 @@ impl Runner {
             ));
         let eligible = inner.jobs.get(&id).is_some_and(|job| {
             if queue_move {
-                // Check the pending count and dispatch reservation under the same
-                // lock used to pick the next job. The client's probe can be stale.
+                // Check the queue order and dispatch reservation under the same
+                // lock used to pick the next job. A client's observation can be stale.
                 return !spill
                     && job.state == JobState::Queued
                     && job.queued_ms.is_some()
@@ -40,7 +40,7 @@ impl Runner {
                     && !inner.terminal_saves.contains(&id)
                     && !self.core.config.cleanup_pending(id)
                     && !queue_wait::expired(job, now, 0)
-                    && Self::pending_count(&inner) == 1;
+                    && scheduling::heads_ahead(&inner, &index.heads(&inner, now), job, now) == 0;
             }
             (!inner.starting.contains(&id) || self.core.config.vm_instance())
                 && job.pending()

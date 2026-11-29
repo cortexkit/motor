@@ -1,5 +1,35 @@
 use super::*;
 
+impl Config {
+    pub(crate) fn supports_queue_move(&self) -> bool {
+        self.served_platform() == Platform::Windows
+    }
+}
+
+impl Runner {
+    pub(super) fn queue_wait_observation(
+        &self,
+        inner: &Inner,
+        index: &DispatchIndex,
+        job: &Job,
+        now: u64,
+    ) -> (Option<String>, Option<u32>) {
+        let phase = self.queue_wait_phase_at(inner, index, job.id, now);
+        let report_order = self.core.config.supports_queue_move()
+            && job.state == JobState::Queued
+            && job.queued_ms.is_some()
+            && !inner.starting.contains(&job.id);
+        if phase.is_none() && !report_order {
+            return (None, None);
+        }
+        let heads = index.heads(inner, now);
+        let waiting_on = phase.map(|_| self.queue_wait_label(inner, &heads, index, job.id, now).0);
+        let jobs_ahead = report_order
+            .then(|| u32::try_from(heads_ahead(inner, &heads, job, now)).unwrap_or(u32::MAX));
+        (waiting_on, jobs_ahead)
+    }
+}
+
 // Keep gates responsive without letting a steady stream of them consume an
 // ordinary job's entire queue-wait budget.
 const GATE_PRIORITY_WAIT_MS: u64 = 10 * 60 * 1_000;

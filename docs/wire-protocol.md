@@ -515,6 +515,15 @@ heartbeat never authorizes withdrawal. Tests:
 `only_capacity_waits_run_the_queue_clock_a_spill_watches`
 (`crates/motor-runner/src/tests/gate_priority.rs`).
 
+On runners whose `hello` advertises `queue_move`, `heartbeat.queue_status.jobs_ahead`
+reports how many queued jobs the runner will try to start before this job, in
+dispatch order. Zero means the job is next. An omitted field means the position
+is unknown, not zero. A heartbeat without queue status leaves the last reported
+position intact; the runner can omit unchanged queue status for up to 60 seconds.
+Tests: `queue_move_heartbeats_report_dispatch_order`,
+`heartbeats_omit_queue_order_without_queue_move_capability`, and
+`queue_heartbeat_position_is_additive_in_both_upgrade_orders`.
+
 8.2. `withdraw {job_id}` with no reason asks to withdraw a job past its
 queue-wait limit; `reason: "transfer_stalled"` withdraws a job whose upload
 stalled, only before dispatch. The `withdraw_reply` is authoritative:
@@ -523,10 +532,12 @@ already running or not eligible, and the client follows it. Test:
 `zero_queue_wait_withdraws_and_cancel_is_idempotent`.
 
 On runners whose `hello` advertises `queue_move`, `withdraw` with reason
-`queue_move` may remove the sole pending queued Windows job before its deadline.
-`withdrawn` confirms the runner retained a `refused_before_start` terminal with
-the same reason and `ran: none`. Otherwise there is no move. A `withdraw`
-without that reason is a deadline or upload-stall withdrawal, unchanged.
+`queue_move` may remove the queued job at the front of dispatch order before
+its deadline. The runner checks that the job is still at the front and has not
+been picked to start. `withdrawn` confirms the runner retained a
+`refused_before_start` terminal with the same reason and `ran: none`. Otherwise
+there is no move. A `withdraw` without that reason is a deadline or upload-stall
+withdrawal. Test: `queue_move_withdraws_only_the_dispatch_head`.
 
 ## 9. Cancel
 

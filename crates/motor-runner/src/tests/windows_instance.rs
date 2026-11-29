@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "windows_instance/queue_move.rs"]
+mod queue_move;
+
 #[cfg(target_os = "linux")]
 #[test]
 fn startup_keeps_named_state_traversal_acl_effective_for_each_backend() {

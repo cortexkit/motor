@@ -79,13 +79,16 @@ A received `runner_full` admission refusal may fall through from an earlier
 entry; on the last entry, it can start another pass within the same queue
 budget. A lost Run acknowledgement never causes a retry on another runner. A
 queued job on the last runner can move to an earlier runner with a free slot
-only when the last runner reports exactly one pending job and confirms the job
-was withdrawn before it started. The caller keeps the same job ID and remaining
-queue budget. The job's snapshot is captured once; a moved job sends its bundles again
-to the new runner. Tests:
+when it is next in dispatch order and the last runner confirms the job was
+withdrawn before it started. If the last runner supports queue moves but does
+not report queue position, `ck-motor` only asks to move when that runner reports
+exactly one pending job. The caller keeps the same job ID and remaining queue
+budget. The job's snapshot is captured once; a moved job sends its bundles
+again to the new runner. Tests:
 `ordered_windows_last_runner_admission_full_spends_shared_budget`,
 `ordered_windows_all_busy_recover_on_whichever_runner_frees`,
 `sole_queued_windows_job_moves_and_keeps_its_caller_id`,
+`windows_queue_moves_jobs_in_reported_order_without_status_probes`,
 `windows_move_racing_start_leaves_job_in_place_and_releases_permit`,
 `neither_windows_job_moves_until_only_one_is_pending`,
 `restart_without_move_reply_reattaches_to_withdrawn_job`,

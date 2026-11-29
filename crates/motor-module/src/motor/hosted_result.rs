@@ -1211,6 +1211,7 @@ mod tests {
                 state: "queued".into(),
                 waiting_on: Some("workspace owner".into()),
                 blocker: Some(blocker.clone()),
+                jobs_ahead: None,
             }),
         );
         owner.heartbeat(id, Some(0), None);

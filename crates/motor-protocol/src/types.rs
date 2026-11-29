@@ -719,6 +719,9 @@ pub struct QueueStatus {
     pub waiting_on: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<QueueBlocker>,
+    /// Queued jobs the runner will try to start first. Zero means next; absent means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_ahead: Option<u32>,
 }
 
 /// Suppresses unchanged diagnostic payloads without suppressing liveness beats.

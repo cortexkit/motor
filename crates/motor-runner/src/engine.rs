@@ -6653,10 +6653,7 @@ impl Runner {
         now: u64,
     ) -> Option<motor_protocol::QueueStatus> {
         let job = inner.jobs.get(&id)?;
-        let waiting_on = self.queue_wait_phase_at(inner, index, id, now).map(|_| {
-            self.queue_wait_label(inner, &index.heads(inner, now), index, id, now)
-                .0
-        });
+        let (waiting_on, jobs_ahead) = self.queue_wait_observation(inner, index, job, now);
         let key = crate::caller_path::job_key(job);
         let blocker = inner
             .jobs
@@ -6708,6 +6705,7 @@ impl Runner {
             },
             waiting_on,
             blocker,
+            jobs_ahead,
         })
     }
     pub fn cancel(&self, id: Uuid) -> io::Result<()> {

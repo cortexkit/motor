@@ -193,6 +193,8 @@ def main():
         "heartbeat": HEARTBEAT,
         "heartbeat-queued": {**HEARTBEAT, "queue_wait_ms": 250},
         "heartbeat-queue-entered": {**HEARTBEAT, "queue_wait_ms": 0},
+        "heartbeat-queue-front": {**HEARTBEAT, "queue_wait_ms": 250,
+                                  "queue_status": {"state": "queued", "jobs_ahead": 0}},
         "withdraw": {"type": "withdraw", "job_id": JOB},
         "withdraw_reply": {"type": "withdraw_reply", "outcome": "withdrawn"},
         "withdraw_reply-started": {"type": "withdraw_reply", "outcome": "started"},

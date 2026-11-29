@@ -1209,6 +1209,7 @@ fn queue_status_from(host: &Host, claims: &Claims) -> Option<motor_protocol::Que
         state: "queued".into(),
         waiting_on: Some(waiting_on.into()),
         blocker,
+        jobs_ahead: None,
     })
 }
 impl QueueClock {

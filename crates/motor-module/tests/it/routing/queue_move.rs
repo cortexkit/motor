@@ -1,6 +1,5 @@
 use super::*;
-use motor_protocol::{QueueStatus, WithdrawOutcome, QUEUE_MOVE_REASON};
-use std::collections::HashMap;
+use motor_protocol::{QueueStatus, QueueStatusUpdates, WithdrawOutcome, QUEUE_MOVE_REASON};
 use tokio::sync::{watch, Semaphore};
 
 #[derive(Clone)]
@@ -18,17 +17,19 @@ enum MoveReply {
 
 pub(super) struct MoveQueue {
     pub(super) capable: bool,
+    reports_order: bool,
     reply: MoveReply,
-    jobs: Mutex<HashMap<Uuid, watch::Sender<Event>>>,
+    jobs: Mutex<Vec<(Uuid, watch::Sender<Event>)>>,
     attached: Semaphore,
     pub(super) probes: Semaphore,
     withdrew: Semaphore,
 }
 
 impl MoveQueue {
-    fn new(reply: MoveReply, capable: bool) -> Self {
+    fn new(reply: MoveReply, capable: bool, reports_order: bool) -> Self {
         Self {
             capable,
+            reports_order,
             reply,
             jobs: Mutex::default(),
             attached: Semaphore::new(0),
@@ -38,31 +39,48 @@ impl MoveQueue {
     }
 
     pub(super) fn admit(&self, id: Uuid) {
+        let mut jobs = self.jobs.lock().unwrap();
         let (state, _) = watch::channel(Event::Queued(1_000));
-        assert!(self.jobs.lock().unwrap().insert(id, state).is_none());
+        assert!(jobs.iter().all(|(job, _)| *job != id));
+        jobs.push((id, state));
     }
 
-    pub(super) fn depth(&self) -> u32 {
+    fn job(&self, id: Uuid) -> watch::Sender<Event> {
         self.jobs
             .lock()
             .unwrap()
-            .values()
-            .filter(|state| matches!(*state.borrow(), Event::Queued(_)))
-            .count() as u32
+            .iter()
+            .find(|(job, _)| *job == id)
+            .unwrap()
+            .1
+            .clone()
+    }
+
+    fn queued(jobs: &[(Uuid, watch::Sender<Event>)]) -> impl Iterator<Item = Uuid> + '_ {
+        jobs.iter()
+            .filter_map(|(id, state)| matches!(*state.borrow(), Event::Queued(_)).then_some(*id))
+    }
+
+    pub(super) fn depth(&self) -> u32 {
+        Self::queued(&self.jobs.lock().unwrap()).count() as u32
     }
 
     fn heartbeat(&self, id: Uuid, elapsed: u64) {
-        self.jobs.lock().unwrap()[&id].send_replace(Event::Queued(elapsed));
+        self.job(id).send_replace(Event::Queued(elapsed));
     }
 
-    fn finish(&self, terminal: TerminalRecord, dispatches: &Mutex<DispatchLog>) {
+    fn finish(
+        state: &watch::Sender<Event>,
+        terminal: TerminalRecord,
+        dispatches: &Mutex<DispatchLog>,
+    ) {
         dispatches.lock().unwrap().finished(terminal.job_id);
-        let id = terminal.job_id;
-        self.jobs.lock().unwrap()[&id].send_replace(Event::Done(Box::new(terminal)));
+        state.send_replace(Event::Done(Box::new(terminal)));
     }
 
     fn start_and_finish(&self, id: Uuid, dispatches: &Mutex<DispatchLog>) {
-        self.finish(
+        Self::finish(
+            &self.job(id),
             TerminalRecord::new(id, Outcome::Exit { code: 0 }, 1, 0, 0).with_ran(Ran::Remote),
             dispatches,
         );
@@ -76,14 +94,26 @@ impl MoveQueue {
     ) -> Option<WithdrawOutcome> {
         let move_reason = RefusalReason::Unknown(QUEUE_MOVE_REASON.into());
         let moving = reason.as_ref() == Some(&move_reason);
+        let jobs = self.jobs.lock().unwrap();
+        let state = &jobs.iter().find(|(job, _)| *job == id).unwrap().1;
         if moving {
             assert!(self.capable);
-            assert_eq!(self.depth(), 1, "a move needs an unambiguous queue");
+            let mut queued = Self::queued(&jobs);
+            let eligible =
+                queued.next() == Some(id) && (self.reports_order || queued.next().is_none());
+            if !eligible {
+                self.withdrew.add_permits(1);
+                return Some(WithdrawOutcome::Started);
+            }
         } else {
             assert_eq!(reason, None);
         }
         let reply = if moving && matches!(self.reply, MoveReply::Started) {
-            self.start_and_finish(id, dispatches);
+            Self::finish(
+                state,
+                TerminalRecord::new(id, Outcome::Exit { code: 0 }, 1, 0, 0).with_ran(Ran::Remote),
+                dispatches,
+            );
             Some(WithdrawOutcome::Started)
         } else {
             let reason = if moving {
@@ -91,7 +121,8 @@ impl MoveQueue {
             } else {
                 RefusalReason::QueueWaitExceeded
             };
-            self.finish(
+            Self::finish(
+                state,
                 TerminalRecord::new(id, Outcome::RefusedBeforeStart { reason }, 0, 0, 0)
                     .with_ran(Ran::None),
                 dispatches,
@@ -112,23 +143,33 @@ impl MoveQueue {
         peer: &mut tokio::io::DuplexStream,
         dispatches: &Mutex<DispatchLog>,
     ) {
-        let mut state = self.jobs.lock().unwrap()[&id].subscribe();
+        let mut state = self.job(id).subscribe();
         self.attached.add_permits(1);
         let (mut input, mut output) = tokio::io::split(peer);
         let send = async {
+            let mut updates = QueueStatusUpdates::default();
             loop {
                 let event = state.borrow_and_update().clone();
                 match event {
                     Event::Queued(elapsed) => {
+                        let jobs_ahead = if self.reports_order {
+                            Self::queued(&self.jobs.lock().unwrap())
+                                .position(|job| job == id)
+                                .map(|n| n as u32)
+                        } else {
+                            None
+                        };
+                        let status = QueueStatus {
+                            state: "queued".into(),
+                            waiting_on: Some("permits".into()),
+                            blocker: None,
+                            jobs_ahead,
+                        };
                         if write_frame_async(
                             &mut output,
                             &Frame::Heartbeat {
                                 queue_wait_ms: Some(elapsed),
-                                queue_status: Some(QueueStatus {
-                                    state: "queued".into(),
-                                    waiting_on: Some("permits".into()),
-                                    blocker: None,
-                                }),
+                                queue_status: updates.update(Some(status), elapsed),
                             },
                         )
                         .await
@@ -189,8 +230,14 @@ fn setup(
     reply: MoveReply,
     capable: bool,
 ) -> (Arc<RoutingPeer>, Arc<MoveQueue>, Config, Motor) {
+    setup_with_queue(f, Arc::new(MoveQueue::new(reply, capable, capable)))
+}
+
+fn setup_with_queue(
+    f: &Fixture,
+    queue: Arc<MoveQueue>,
+) -> (Arc<RoutingPeer>, Arc<MoveQueue>, Config, Motor) {
     let mut peer = RoutingPeer::new(f);
-    let queue = Arc::new(MoveQueue::new(reply, capable));
     Arc::get_mut(&mut peer).unwrap().move_queue = Some(queue.clone());
     peer.ally_behavior.store(5, Ordering::SeqCst);
     let config = ordered(f.config.clone());
@@ -239,16 +286,14 @@ async fn refresh_until<T>(queue: &MoveQueue, ids: &[Uuid], until: impl Future<Ou
             done = &mut until => return done,
             _ = tick.tick() => {
                 for &id in ids {
-                    if let Some(state) = queue.jobs.lock().unwrap().get(&id) {
-                        state.send_if_modified(|current| {
-                            if let Event::Queued(elapsed) = current {
-                                *elapsed = 1_000 + start.elapsed().as_millis() as u64;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
+                    queue.job(id).send_if_modified(|current| {
+                        if let Event::Queued(elapsed) = current {
+                            *elapsed = 1_000 + start.elapsed().as_millis() as u64;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
             }
         }
@@ -300,7 +345,7 @@ async fn sole_queued_windows_job_moves_and_keeps_its_caller_id() {
 async fn queued_windows_memory_job_never_moves_to_a_small_runner() {
     let f = Fixture::new(Cut::None, 28).await;
     let mut peer = RoutingPeer::new(&f);
-    let queue = Arc::new(MoveQueue::new(MoveReply::Withdrawn, true));
+    let queue = Arc::new(MoveQueue::new(MoveReply::Withdrawn, true, true));
     Arc::get_mut(&mut peer).unwrap().move_queue = Some(queue.clone());
     peer.ally_behavior.store(5, Ordering::SeqCst);
     let motor = peer.motor(ordered_with_memory(&f, &peer, Some(16_384), Some(16_384)));
@@ -366,35 +411,31 @@ async fn windows_move_racing_start_leaves_job_in_place_and_releases_permit() {
 
 #[tokio::test]
 async fn queued_windows_jobs_leave_a_free_earlier_runner_alone_while_more_than_one_waits() {
-    // Jobs queued on the last runner retry the move every few seconds. While
-    // no move is possible, those retries must not open the free earlier runner
-    // or take its local slot, so new jobs can still start there.
+    // The head belongs to another client and sends no move requests. Neither
+    // job behind it should connect to a runner or reserve the free earlier slot.
     let f = Fixture::new(Cut::None, 28).await;
     let (peer, queue, _, motor) = setup(&f, MoveReply::Withdrawn, true);
+    queue.admit(Uuid::now_v7());
     let first = submit(&f, &motor, &queue, 30).await;
     let second = submit(&f, &motor, &queue, 30).await;
     let ids = [first.job_id, second.job_id];
-    let earlier_visits = || {
+    let visits = || {
         peer.visits
             .lock()
             .unwrap()
             .iter()
-            .filter(|v| v.instance == "ally-windows")
+            .filter(|v| ids.contains(&v.id))
             .count()
     };
     peer.ally_behavior.store(18, Ordering::SeqCst);
-    let before = earlier_visits();
-    refresh_until(&queue, &ids, async {
-        for _ in 0..4 {
-            wait(&queue.probes, "multi-job status probe").await;
-        }
-    })
-    .await;
+    let before = visits();
+    refresh_until(&queue, &ids, tokio::time::sleep(Duration::from_secs(3))).await;
     assert_eq!(
-        earlier_visits(),
+        visits(),
         before,
-        "a move retry opened the earlier runner"
+        "a job behind the head opened a runner for a move"
     );
+    assert_eq!(queue.probes.available_permits(), 0);
     assert_eq!(queue.withdrew.available_permits(), 0);
     let next = motor
         .run(f.request("true").with_platform(Platform::Windows))
@@ -409,9 +450,68 @@ async fn queued_windows_jobs_leave_a_free_earlier_runner_alone_while_more_than_o
 }
 
 #[tokio::test]
-async fn neither_windows_job_moves_until_only_one_is_pending() {
+async fn windows_queue_moves_jobs_in_reported_order_without_status_probes() {
     let f = Fixture::new(Cut::None, 28).await;
     let (peer, queue, _, motor) = setup(&f, MoveReply::Withdrawn, true);
+    let first = submit(&f, &motor, &queue, 30).await;
+    let second = submit(&f, &motor, &queue, 30).await;
+    let (first_id, second_id) = (first.job_id, second.job_id);
+    let first_earlier_visits = || {
+        peer.visits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.id == first_id && v.instance == "ally-windows")
+            .count()
+    };
+    // Consume the head's first status while the earlier runner is busy. A
+    // later heartbeat omits the unchanged status but must still allow a move.
+    let before = first_earlier_visits();
+    refresh_until(&queue, &[first_id, second_id], async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while first_earlier_visits() == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the head did not probe the busy earlier runner");
+    })
+    .await;
+    assert_eq!(queue.depth(), 2);
+    peer.ally_behavior.store(18, Ordering::SeqCst);
+    let first_records = refresh_until(&queue, &[first_id], collect_done(first)).await;
+    assert!(
+        matches!(first_records.last(), Some(StreamRecord::Terminal(t))
+        if t.job_id == first_id && t.outcome == Outcome::Exit { code: 0 })
+    );
+    assert_eq!(queue.depth(), 1, "the second job is still queued");
+    assert_eq!(queue.withdrew.available_permits(), 1);
+
+    let second_records = refresh_until(&queue, &[second_id], collect_done(second)).await;
+    assert!(
+        matches!(second_records.last(), Some(StreamRecord::Terminal(t))
+        if t.job_id == second_id && t.outcome == Outcome::Exit { code: 0 })
+    );
+    assert_eq!(queue.depth(), 0);
+    assert_eq!(queue.withdrew.available_permits(), 2);
+    assert_eq!(queue.probes.available_permits(), 0, "no own-runner probes");
+    let dispatches = peer.dispatches.lock().unwrap();
+    assert!(matches!(
+        dispatches.runs.as_slice(),
+        [(_, _, last1), (_, _, last2), (moved1, _, earlier1), (moved2, _, earlier2)]
+        if last1 == "windows" && last2 == "windows"
+        && *moved1 == first_id && *moved2 == second_id
+        && earlier1 == "ally-windows" && earlier2 == "ally-windows"
+    ));
+}
+
+#[tokio::test]
+async fn neither_windows_job_moves_until_only_one_is_pending() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let (peer, queue, _, motor) = setup_with_queue(
+        &f,
+        Arc::new(MoveQueue::new(MoveReply::Withdrawn, true, false)),
+    );
     let first = submit(&f, &motor, &queue, 30).await;
     let second = submit(&f, &motor, &queue, 30).await;
     let (first_id, second_id) = (first.job_id, second.job_id);

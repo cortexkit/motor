@@ -467,6 +467,7 @@ fn queued(waiting_on: &str, blocker: Option<Uuid>) -> QueueStatus {
             started_ms: Some(1_730_000_000_000),
             timeout_s: Some(600),
         }),
+        jobs_ahead: None,
     }
 }
 
@@ -612,6 +613,7 @@ async fn queue_wait_reports_each_change_once_between_accepted_and_started() {
         state: "uploading".into(),
         waiting_on: Some("bundle upload/fetch".into()),
         blocker: None,
+        jobs_ahead: None,
     });
     settle().await;
     assert!(rx.try_recv().is_err(), "the mapped wait did not change");
@@ -776,6 +778,7 @@ fn queue_wait_maps_runner_and_host_labels() {
             state: "queued".into(),
             waiting_on: None,
             blocker: None,
+            jobs_ahead: None,
         }),
         Some(progress::QueueWait {
             waiting_on: None,

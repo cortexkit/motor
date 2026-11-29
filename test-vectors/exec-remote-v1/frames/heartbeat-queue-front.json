@@ -1,0 +1,8 @@
+{
+  "type": "heartbeat",
+  "queue_wait_ms": 250,
+  "queue_status": {
+    "state": "queued",
+    "jobs_ahead": 0
+  }
+}

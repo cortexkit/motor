@@ -3183,6 +3183,7 @@ impl Motor {
         let mut withdraw_sent = false;
         let mut queue_deadline = None;
         let mut windows_move_retry_at = tokio::time::Instant::now();
+        let mut windows_jobs_ahead = None;
         let mut wake_open = true;
         let mut reattaches = 0;
         let mut reconnect_delay = 1;
@@ -3560,6 +3561,9 @@ impl Motor {
                     queue_status,
                 })) => {
                     if let Some(status) = &queue_status {
+                        if let Some(jobs_ahead) = status.jobs_ahead {
+                            windows_jobs_ahead = Some(jobs_ahead);
+                        }
                         self.report_queue_status(id, status);
                     }
                     if let Some(owner) = &owner {
@@ -3581,7 +3585,7 @@ impl Motor {
                         {
                             windows_move_retry_at = now + Duration::from_secs(2);
                             let moved = tokio::select! {
-                                moved = self.try_windows_queue_move(id, build_server_id, deadline.min(queue.deadline), queue) => moved,
+                                moved = self.try_windows_queue_move(id, build_server_id, deadline.min(queue.deadline), queue, windows_jobs_ahead) => moved,
                                 _ = tx.closed() => return Err(io::Error::other("caller detached")),
                             };
                             if let Some(moved) = moved {
