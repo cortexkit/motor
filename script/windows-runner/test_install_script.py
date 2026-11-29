@@ -99,6 +99,16 @@ class InstallScriptTests(unittest.TestCase):
         self.assertIn('FAIL update-$case-refuses-before-writes:', fixture)
         self.assertIn("Name='motor-ally-blocking-job'", fixture)
 
+    def test_update_status_bridge_that_exits_on_its_own_is_not_a_failure(self):
+        # On 29 Nov 2026 narli's update failed with `Exception calling "Kill":
+        # "Access is denied"` after a good status reply: Windows refuses to
+        # terminate a process that is already exiting.
+        update = (HERE / 'update-functions.ps1').read_text()
+        bridge = update.split('function Get-RunnerUpdateStatus', 1)[1].split('function Assert-RunnerUpdateIdle', 1)[0]
+        cleanup = bridge.split('} finally {', 1)[1]
+        self.assertIn('try { $process.Kill() } catch { if (-not $process.WaitForExit(5000)) { throw } }', cleanup)
+        self.assertNotIn('$process.Kill();', cleanup)
+
     def test_update_agent_identity_and_checksums_precede_staging(self):
         update = (HERE / 'update-functions.ps1').read_text()
         transaction = update.split('function Invoke-RunnerHostUpdate', 1)[1]

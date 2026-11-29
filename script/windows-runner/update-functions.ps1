@@ -58,7 +58,13 @@ function Get-RunnerUpdateStatus([string]$Root) {
         Send-UpdateFrame @{type='status'}
         return Read-UpdateFrame 'status_reply'
     } finally {
-        if ($started -and -not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
+        if ($started -and -not $process.HasExited) {
+            # Windows refuses to terminate a process that is already exiting
+            # ("Access is denied"), and the bridge exits on its own once it
+            # has replied. Only a bridge that is still running is a failure.
+            try { $process.Kill() } catch { if (-not $process.WaitForExit(5000)) { throw } }
+            $null = $process.WaitForExit(5000)
+        }
         $process.Dispose()
     }
 }
