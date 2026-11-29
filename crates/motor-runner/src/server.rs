@@ -34,6 +34,11 @@ pub fn runner_hello(
     gate_jobs: bool,
 ) -> Frame {
     Frame::Hello {
+        job_vm_memory_mib: config
+            .windows
+            .as_ref()
+            .filter(|_| config.windows_instance())
+            .map(|vm| vm.memory_mib),
         return_paths: config.supports_returns(),
         return_chunked_max_bytes: config.return_chunked_max_bytes,
         return_chunked: config.supports_returns(),
@@ -48,6 +53,40 @@ pub fn runner_hello(
             Platform::Macos => vec!["macos".into()],
             _ => Vec::new(),
         },
+    }
+}
+
+#[cfg(test)]
+mod hello_tests {
+    use super::*;
+    use crate::{BackendKind, Config};
+
+    #[test]
+    fn hello_reports_fixed_windows_job_vm_memory_only() {
+        let mut config = Config::new("state", "hello-memory");
+        config.backend = BackendKind::WindowsVm;
+        // The Windows target uses Hyper-V; Unix uses QEMU. Neither needs a
+        // running VM to advertise the memory from its parsed configuration.
+        let native_fields = if cfg!(windows) {
+            "parent_sha256 = 'parent'\nprep_cargo_sha256 = 'cargo'\n"
+        } else {
+            ""
+        };
+        for memory in [8192, 16384] {
+            let vm = toml::from_str(&format!(
+                "layout_root = 'vm'\nbaseline = 'base'\ncpu_set = [0, 1, 2, 3]\n\
+                 toolchain_version = 'test'\nmemory_mib = {memory}\n{native_fields}"
+            ))
+            .unwrap();
+            config.windows = Some(Arc::new(vm));
+            let hello = serde_json::to_value(runner_hello(&config, true, false, false)).unwrap();
+            assert_eq!(hello["job_vm_memory_mib"], memory);
+        }
+        for backend in [BackendKind::Host, BackendKind::Vm, BackendKind::MacosVm] {
+            config.backend = backend;
+            let hello = serde_json::to_value(runner_hello(&config, true, false, false)).unwrap();
+            assert!(hello.get("job_vm_memory_mib").is_none(), "{hello}");
+        }
     }
 }
 

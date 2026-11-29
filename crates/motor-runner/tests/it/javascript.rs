@@ -102,6 +102,7 @@ async fn javascript_frame_reader_skips_heartbeats_without_swallowing_other_frame
         Frame::Hello {
             return_paths: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
@@ -175,6 +176,7 @@ pub(super) async fn submit_with_capability(
         &Frame::Hello {
             return_paths: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,

@@ -135,7 +135,8 @@ def main():
         "hello-gate-jobs": {"type": "hello", "protocol_version": 1,
                             "started": True, "default_branch_tip": True, "gate_jobs": True},
         "hello-queue-move": {"type": "hello", "protocol_version": 1,
-                             "queue_move": True, "platforms": ["windows"]},
+                             "queue_move": True, "platforms": ["windows"],
+                             "job_vm_memory_mib": 16384},
         "have": {"type": "have", "repositories": [
             {"repository": REPO, "commits": [COMMIT, TIP]},
             {"repository": SIBLING, "commits": [SIBLING_COMMIT]}]},

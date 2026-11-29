@@ -115,6 +115,24 @@ durably. The refusal detail names the requested and the served platform. Tests:
 `platform_wire_refusal_names_requested_and_served_platforms`
 (`crates/motor-runner/src/tests/platform.rs`).
 
+1.5. With `memory_sizes` enabled, a Windows `memory_mib` request (CLI: `--memory`
+in GiB) sets the minimum job VM size. Hyper-V and QEMU report their configured VM
+size in `hello.job_vm_memory_mib`. The job gets the whole VM, with no additional
+memory limit. `ck-motor` keeps the configured order among fitting runners, queues
+on the last reachable fitting runner, and only moves a queued job to another
+fitting runner. A runner that omits the field does not fit a stated request. If all
+configured runners answer and none fits, `ck-motor` refuses with
+`request_rejected` and `ran: none` before uploading anything, naming the requested
+size and what each runner reported (`unknown` when omitted). If a runner does not
+answer and no reachable runner fits, ck-motor waits or reports the runner
+unreachable, as for a job without a size. Requests without a memory size use the
+existing route. Tests: `ordered_windows_memory_skips_small_and_unreported_runners`,
+`ordered_windows_memory_queues_on_last_fitting_runner`,
+`queued_windows_memory_job_never_moves_to_a_small_runner`,
+`ordered_windows_memory_no_fit_refuses_without_upload`,
+`ordered_windows_memory_unanswered_hello_keeps_placement_wait`, and
+`hello_reports_fixed_windows_job_vm_memory_only`.
+
 ## Exclusive holds
 
 Set the optional `hold_window` in the Hyper-V runner TOML to `always` or a UTC
@@ -451,6 +469,7 @@ fails before reporting an exit code, the outcome is `outcome_unknown`. Tests:
 The Hyper-V job VM has 4 vCPUs. Its memory is set per machine at install time:
 8–16 GiB in 1 GiB increments (default 8 GiB). An update keeps the installed
 value unless the operator supplies `-MemoryMiB`. Jobs cannot choose the VM's memory.
+A minimum memory request selects a runner; it does not resize the VM.
 
 Before creating a Hyper-V job VM, the runner checks that the host has enough
 available physical memory for the configured VM RAM plus 1 GiB for the host.

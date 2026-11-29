@@ -320,6 +320,7 @@ fn transport_spy_bundle_base64_name_collision_is_not_environment_metadata() {
     let structured = [Frame::Hello {
         return_paths: false,
         return_chunked_max_bytes: None,
+        job_vm_memory_mib: None,
         return_chunked: false,
         queue_move: false,
         sibling_paths: false,
@@ -573,6 +574,7 @@ impl Connector for DisconnectDuringHave {
                     &Frame::Hello {
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,
@@ -879,6 +881,7 @@ impl Connector for FutureRecords {
                     &Frame::Hello {
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,
@@ -1001,6 +1004,7 @@ impl Connector for UnknownCursorRecovery {
                     &Frame::Hello {
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,
@@ -1168,6 +1172,7 @@ impl Connector for WireRecords {
                     &Frame::Hello {
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,

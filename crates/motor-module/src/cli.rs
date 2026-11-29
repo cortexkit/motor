@@ -90,9 +90,9 @@ that contains --cwd (default: the current directory), and streams its stdout
 and stderr here as they arrive.
 
   --vcpus N           vCPUs to reserve (the runner's default when omitted)
-  --memory N          The job's memory limit in GiB (Linux only).
-                      Without --memory, the server's default applies; a job that
-                      exceeds its limit is stopped.
+  --memory N          Linux: the job's memory limit in GiB (server default if
+                      omitted); a job that exceeds its limit is stopped.
+                      Windows: minimum job VM size in GiB. Not supported on macOS.
   --platform NAME     linux (default), windows or macos; macos is direct-only
   --net               allow outbound IPv4 internet (package and tool fetches);
                       jobs are offline without it
@@ -3401,41 +3401,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_on_fixed_platforms_is_refused_before_submission() {
+    async fn macos_memory_is_refused_before_submission() {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-memory-platform");
-        for platform in ["windows", "macos"] {
-            let secret_file = scratch.path().join(format!("{platform}.secret"));
-            let input = vec![
-                "--memory=16".into(),
-                "--platform".into(),
-                platform.into(),
-                "--cwd".into(),
-                scratch.path().join("missing").display().to_string(),
-                "--secret-file".into(),
-                secret_file.display().to_string(),
-                "--".into(),
-                "true".into(),
-            ];
-            let Ok(Invocation::Run(args)) = parse_args(&input) else {
-                panic!("expected a run")
-            };
-            assert_eq!(
-                build_request(&args).unwrap_err(),
-                "memory_mib is supported only for Linux jobs"
-            );
-            assert_eq!(
-                main_checked(&input, &crate::wsl::Checks::default()).await,
-                EXIT_USAGE
-            );
-            assert!(!secret_file.exists());
-        }
+        let secret_file = scratch.path().join("macos.secret");
+        let input = vec![
+            "--memory=16".into(),
+            "--platform".into(),
+            "macos".into(),
+            "--cwd".into(),
+            scratch.path().join("missing").display().to_string(),
+            "--secret-file".into(),
+            secret_file.display().to_string(),
+            "--".into(),
+            "true".into(),
+        ];
+        let Ok(Invocation::Run(args)) = parse_args(&input) else {
+            panic!("expected a run")
+        };
+        assert_eq!(
+            build_request(&args).unwrap_err(),
+            "memory_mib is not supported for macOS jobs"
+        );
+        assert_eq!(
+            main_checked(&input, &crate::wsl::Checks::default()).await,
+            EXIT_USAGE
+        );
+        assert!(!secret_file.exists());
     }
 
     #[test]
     fn help_describes_the_memory_limit() {
         assert!(HELP.contains("[--memory N]"));
         let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("--memory N The job's memory limit in GiB (Linux only). Without --memory, the server's default applies; a job that exceeds its limit is stopped."));
+        assert!(help.contains("--memory N Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. Not supported on macOS."));
     }
 
     #[test]

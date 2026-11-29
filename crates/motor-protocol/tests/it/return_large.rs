@@ -29,6 +29,7 @@ fn hello_maximum_is_optional_and_additive() {
         old,
         Frame::Hello {
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             ..
         }
     ));
@@ -41,6 +42,7 @@ fn hello_maximum_is_optional_and_additive() {
         large,
         Frame::Hello {
             return_chunked_max_bytes: Some(134_217_728),
+            job_vm_memory_mib: None,
             ..
         }
     ));

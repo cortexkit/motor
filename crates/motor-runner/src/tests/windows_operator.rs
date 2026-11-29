@@ -1501,6 +1501,7 @@ fn peer(config: &Config, child: &mut Daemon) -> std::os::unix::net::UnixStream {
                 &Frame::Hello {
                     return_paths: false,
                     return_chunked_max_bytes: None,
+                    job_vm_memory_mib: None,
                     return_chunked: false,
                     queue_move: false,
                     sibling_paths: false,

@@ -68,6 +68,7 @@ impl Connector for Peer {
                         platforms: state.platforms.clone(),
                         return_paths: state.returns,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: state.returns,
                         queue_move: false,
                         sibling_paths: true,

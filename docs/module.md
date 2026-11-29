@@ -224,7 +224,7 @@ The config file is JSONC. Unknown keys are refused. All keys are optional.
 | `hosted_repositories_placement_hint` | absent (omitted) | Optional `{ "host": "control-host", "vm": "t1" }` placement hint for repository-routed leases only. Both names must follow the broker grammar; `vm` cannot be null. Hinted jobs never fall back to the build server. |
 | `hosted_repositories_placement_hints` | `{}` (omitted) | Map from absolute repository roots listed in `hosted_repositories` to `{ "host": "control-host", "vm": "t1" }` placement hints. Each entry overrides `hosted_repositories_placement_hint` for that repository, with the same name requirements. |
 | `network_routing` | `false` | Forward a caller's request for outbound network. When off, such requests are refused with `network_unsupported`. |
-| `memory_sizes` | `false` (omitted) | Accept Linux `memory_mib` requests and list `exec-remote-memory/v1`. |
+| `memory_sizes` | `false` (omitted) | Accept Linux and Windows `memory_mib` requests and list `exec-remote-memory/v1`. |
 | `allow_named_ignored_files` | `false` (omitted) | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). This is a user setting with no per-project override. When enabled, `ck-motor` advertises `named_ignored_files`. |
 | `admit_direct_exec` | `false` | Admit direct local callers (`ck motor run`) for their own jobs. |
 | `direct_exec_max_timeout_secs` | `7200` | Longest timeout a direct run may ask for. |
@@ -670,13 +670,15 @@ later `exec.attach` re-sends the terminal record and `exec.status` returns it,
 both with the figure as it stands at that moment.
 
 **Job memory.** With `memory_sizes` on, ck-motor lists `exec-remote-memory/v1`
-and forwards Linux `memory_mib` requests to the broker. The size is in MiB,
-in whole GiB (multiples of 1024), up to 262,144 MiB. The broker raises a smaller
-size to 2 GiB per vCPU and refuses a size no eligible host can fit. Without a
-size, the broker's default applies. Windows and macOS refuse `memory_mib` as
-`request_rejected` before start. On Linux with the switch off, a request
-carrying the field is refused before start, naming `exec-remote-memory/v1`.
-Nothing runs in either case (`ran: none`).
+and accepts `memory_mib` for Linux and Windows. For Linux, ck-motor forwards the
+size to the broker. The size is in MiB, in whole GiB (multiples of 1024), up to
+262,144 MiB. The broker raises a smaller size to 2 GiB per vCPU and refuses a
+size no eligible host can fit. Without a size, the broker's default applies. On
+Windows, the requested size is a minimum for the job VM. The job gets the whole
+VM, not a separate limit. See [Windows job routing](windows-jobs.md#1-requesting-windows).
+macOS refuses `memory_mib` as `request_rejected` before start. With the switch off,
+a stated size is refused before start, naming `exec-remote-memory/v1` for Linux
+and Windows. Nothing runs in either case (`ran: none`).
 
 The hosted server VM caps the job's whole memory cgroup at the broker-signed
 figure. Reclaimable file cache is reclaimed before a process is killed, so size
@@ -799,8 +801,9 @@ non-executable when the bit is reported. A runner that doesn't report the bit
 from the build folder (`target/`) don't report the bit yet and are left as
 before.
 
-`--memory N`: The job's memory limit in GiB (Linux only). Without --memory,
-the server's default applies; a job that exceeds its limit is stopped.
+`--memory N`: On Linux, the job's memory limit in GiB. Without it, the server's
+default applies; a job that exceeds its limit is stopped. On Windows, the minimum
+job VM size in GiB. Not supported on macOS.
 
 `--env NAME=VALUE` sets a build variable explicitly; nothing is inherited from
 the local shell. A name outside the [forwarded-variable rules](job-isolation.md#5-environment-from-the-caller)

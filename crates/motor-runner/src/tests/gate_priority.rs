@@ -222,6 +222,7 @@ async fn gate_mark_is_honored_only_after_capability_negotiation() {
             &Frame::Hello {
                 return_paths: false,
                 return_chunked_max_bytes: None,
+                job_vm_memory_mib: None,
                 return_chunked: false,
                 queue_move: false,
                 sibling_paths: false,

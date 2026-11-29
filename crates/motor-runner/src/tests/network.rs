@@ -62,6 +62,7 @@ async fn network_admission_refuses_before_upload_with_missing_prerequisite() {
                 &Frame::Hello {
                     return_paths: false,
                     return_chunked_max_bytes: None,
+                    job_vm_memory_mib: None,
                     return_chunked: false,
                     queue_move: false,
                     sibling_paths: false,

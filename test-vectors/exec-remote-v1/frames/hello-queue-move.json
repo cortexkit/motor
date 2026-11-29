@@ -4,5 +4,6 @@
   "queue_move": true,
   "platforms": [
     "windows"
-  ]
+  ],
+  "job_vm_memory_mib": 16384
 }

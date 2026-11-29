@@ -1205,6 +1205,7 @@ fn hello_without_started_capability_keeps_legacy_wire_bytes() {
             return_paths: false,
             return_chunked: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             queue_move: false,
             sibling_paths: false,
             started: false,
@@ -1222,6 +1223,7 @@ fn hello_without_started_capability_keeps_legacy_wire_bytes() {
             return_paths: false,
             return_chunked: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             queue_move: false,
             sibling_paths: false,
             started: true,
@@ -1243,6 +1245,7 @@ fn hello_default_branch_tip_capability_is_additive() {
             return_paths: false,
             return_chunked: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             queue_move: false,
             sibling_paths: false,
             started: true,
@@ -1296,6 +1299,7 @@ fn queue_move_withdrawal_has_an_additive_capability_and_open_reason() {
         frame,
         Frame::Hello {
             queue_move: false,
+            job_vm_memory_mib: None,
             ..
         }
     ));
@@ -1307,6 +1311,7 @@ fn queue_move_withdrawal_has_an_additive_capability_and_open_reason() {
         frame,
         Frame::Hello {
             queue_move: true,
+            job_vm_memory_mib: Some(16384),
             ..
         }
     ));
