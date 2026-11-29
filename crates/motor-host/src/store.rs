@@ -835,6 +835,26 @@ fn unknown(what: &str, name: &str) -> rusqlite::Error {
 }
 
 #[cfg(test)]
+#[test]
+fn host_store_sqlite_has_wal_reset_fix() {
+    let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
+    let (journal, _) = SqliteJournal::open(dir.path()).unwrap();
+    let version: String = journal
+        .store
+        .with_conn(|conn| conn.query_row("SELECT sqlite_version()", [], |row| row.get(0)))
+        .unwrap();
+    println!("motor-host store SQLite version: {version}");
+    let components: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    assert!(
+        components.as_slice() >= &[3, 51, 3],
+        "SQLite {version} predates the WAL-reset fix (3.51.3)"
+    );
+}
+
+#[cfg(test)]
 mod rollback_tests {
     use super::*;
 
@@ -925,7 +945,7 @@ mod rollback_tests {
             legacy_bytes
         );
         let conn = Connection::open(dir.path().join("store.db")).unwrap();
-        let count: u64 = conn
+        let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM host_values WHERE name = 'remote_cache_write_blocked'",
                 [],
@@ -943,7 +963,7 @@ mod rollback_tests {
         journal.store(&snapshot).unwrap();
         drop(journal);
         let conn = Connection::open(dir.path().join("store.db")).unwrap();
-        let tables: u64 = conn
+        let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE name = 'job_vm_entries'",
                 [],
