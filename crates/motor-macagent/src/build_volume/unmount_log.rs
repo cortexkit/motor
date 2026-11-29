@@ -123,7 +123,14 @@ fn prefixed(detail: &str) -> String {
 }
 
 pub(crate) fn report_lines(result: io::Result<String>) -> String {
-    result.unwrap_or_else(|error| prefixed(&format!("unavailable ({error})")))
+    match result {
+        // Say so, rather than print nothing: an empty log is evidence too.
+        Ok(lines) if lines.is_empty() => {
+            prefixed("no matching lines in the guest log's last 3 minutes")
+        }
+        Ok(lines) => lines,
+        Err(error) => prefixed(&format!("unavailable ({error})")),
+    }
 }
 
 #[cfg(test)]
@@ -184,5 +191,13 @@ mod tests {
         let output = report_lines(run(missing, deadline).await);
         assert!(output.starts_with("motor: build-volume unmount log: unavailable ("));
         assert_eq!(output.lines().count(), 1);
+    }
+
+    #[test]
+    fn empty_unmount_log_says_so() {
+        assert_eq!(
+            report_lines(Ok(String::new())),
+            "motor: build-volume unmount log: no matching lines in the guest log's last 3 minutes\n"
+        );
     }
 }
