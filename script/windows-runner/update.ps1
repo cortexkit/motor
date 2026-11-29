@@ -1,10 +1,17 @@
-<# Replace only the host payload from a verified release, in elevated Windows PowerShell 5.1. #>
+<#
+.SYNOPSIS
+Replace the host payload from a verified release, in elevated Windows PowerShell 5.1.
+.NOTES
+Rolling back to a release without configurable VM memory requires -MemoryMiB 8192, because older runners accept only 8192 MiB.
+#>
 [CmdletBinding(DefaultParameterSetName='Release')]
 param(
     [Parameter(Mandatory, ParameterSetName='Release')][string]$Bundle,
     [Parameter(Mandatory, ParameterSetName='Rollback')][switch]$Rollback,
     [Parameter(Mandatory, ParameterSetName='Metrics')][switch]$StageMetrics,
     [Parameter(Mandatory, ParameterSetName='Key')][switch]$PrintMetricsKey,
+    [Parameter(ParameterSetName='Release')][Parameter(ParameterSetName='Rollback')]
+    [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB,
     [ValidateNotNullOrEmpty()][string]$MetricsEndpoint = '',
     [ValidateNotNullOrEmpty()][string]$MetricsHostId = '',
     [switch]$DisableMetrics,
@@ -36,4 +43,6 @@ if ($StageMetrics) {
     Write-Host 'Metrics command staged; MotorRunner was not stopped or started. Applies at the next planned restart.'
     return
 }
-Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics
+$memoryOption = @{}
+if ($PSBoundParameters.ContainsKey('MemoryMiB')) { $memoryOption.MemoryMiB = $MemoryMiB }
+Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics @memoryOption

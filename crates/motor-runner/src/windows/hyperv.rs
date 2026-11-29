@@ -342,6 +342,8 @@ impl Resources {
                     vm.baseline_path().to_string_lossy().into(),
                     "-ParentSha256".into(),
                     vm.parent_sha256.clone(),
+                    "-MemoryMiB".into(),
+                    vm.memory_mib.to_string(),
                     "-OverlayQuotaBytes".into(),
                     vm.overlay_growth_quota_bytes.to_string(),
                     "-Cache".into(),

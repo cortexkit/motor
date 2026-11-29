@@ -424,8 +424,8 @@ For host-only runner or script changes, pause incoming fleet work, wait for jobs
 to finish, then run `update.ps1` from the verified, freshly extracted release in
 an elevated administrator PowerShell shell (not SYSTEM). It refuses existing job
 VMs, active/queued service jobs, invalid release checksums, or a guest-agent hash
-different from the installed parent's pin. It swaps only `bin` and the service
-definition; state, registry cache, mirrors, sealed parent, accounts, SSH setup and
+different from the installed parent's pin. By default it swaps only `bin` and the
+service definition; state, registry cache, mirrors, sealed parent, accounts, SSH setup and
 their access control lists stay in place, with the qualification hold re-created.
 A failed start/readiness check restores the old payload and exits nonzero.
 Every automatic service start requires the binary to report
@@ -441,6 +441,8 @@ qualification before fleet admission opens.
 Restore the protected previous payload with
 `update.ps1 -Rollback`. A guest-agent change requires the full uninstall,
 fresh-parent provisioning and reinstall path below, not a host-only update.
+Rolling back to a release without configurable VM memory requires `-MemoryMiB 8192`,
+because older runners accept only 8192 MiB.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$src\script\windows-runner\update.ps1" -Bundle $src

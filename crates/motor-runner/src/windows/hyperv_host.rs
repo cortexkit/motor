@@ -1,3 +1,4 @@
+use super::memory::{hyperv_memory_mib_allowed, MAX_MEMORY_MIB, MEMORY_STEP_MIB, MIN_MEMORY_MIB};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -11,7 +12,7 @@ pub(super) fn load(path: &Path) -> io::Result<VmConfig> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_ .".contains(&b))
         || Path::new(&vm.baseline).components().count() != 1
-        || vm.memory_mib != 8192
+        || !hyperv_memory_mib_allowed(vm.memory_mib)
         || vm.cpu_set != [0, 1, 2, 3]
         || !(1..=2).contains(&vm.concurrent_jobs)
         || vm.toolchain_version.trim().is_empty()
@@ -20,7 +21,7 @@ pub(super) fn load(path: &Path) -> io::Result<VmConfig> {
         || vm.prep_cargo_sha256.len() != 64
         || !vm.prep_cargo_sha256.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(invalid("invalid Hyper-V configuration: dedicated root, sealed baseline hashes, 4 processors, 8192 MiB and at most two slots required; deploy one slot until native concurrency qualification is approved"));
+        return Err(invalid(format!("invalid Hyper-V configuration: dedicated root, sealed baseline hashes, 4 processors, {MIN_MEMORY_MIB}–{MAX_MEMORY_MIB} MiB in {MEMORY_STEP_MIB} MiB increments and at most two slots required; deploy one slot until native concurrency qualification is approved")));
     }
     let baseline = vm.baseline_path();
     let metadata = fs::symlink_metadata(&baseline)?;
@@ -32,6 +33,7 @@ pub(super) fn load(path: &Path) -> io::Result<VmConfig> {
     // Startup Validate hashes and records the parent. Configuration loading reads no bytes.
     Ok(vm)
 }
+
 pub(super) fn validate(config: &Config) -> io::Result<()> {
     let vm = config.windows.as_ref().unwrap();
     if config.state_root != vm.layout_root.join("state")

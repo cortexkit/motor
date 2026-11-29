@@ -104,6 +104,7 @@ if ($LocalRegistryOnly) {
 }
 $parent = "$Root\baselines\ally-hvsock.vhdx"
 $parentHash = (Get-FileHash -LiteralPath $parent -Algorithm SHA256).Hash
+$memoryMiB = (Get-RunnerVmMemoryField (Get-Content -LiteralPath "$Root\vm.toml" -Raw)).Value
 $evidenceCopied = $false
 $stopInProgress = $false
 try {
@@ -140,7 +141,7 @@ try {
             $target = if ($id -eq $victim) { 'e0e16197-dd56-4a10-9195-5ee7a155a838' } else { (Get-VM -Name "motor-ally-$victim").Id.Guid }
             $targets = '["' + ([Guid]::Parse([string]$target)).ToString('D') + '"]'
             $bootNonce = ([Guid]$id).ToString('N')
-            & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $id -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $bootNonce -PeerTargetsJson $targets
+            & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $id -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $bootNonce -PeerTargetsJson $targets -MemoryMiB $memoryMiB
             if ($id -eq $attacker) { Set-VM -Name "motor-ally-$id" -ProcessorCount 2; Set-VMMemory -VMName "motor-ally-$id" -StartupBytes 2GB }
         }
         $victimVm = [Guid](Get-VM -Name "motor-ally-$victim").Id
