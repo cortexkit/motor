@@ -30,12 +30,16 @@
 //! creates `TARGET_RETURNS` in the cargo-home share, which must not exist yet,
 //! and writes the copies there, where the host reads them.
 //! The agent reports the command's exit after this. When any of it fails, its
-//! last standard-error line says so, and the host then publishes no disk and
+//! standard error says so, and the host then publishes no disk and
 //! reads no returned file under `target/`.
 //!
 //! While the volume is mounted, a `Watcher` looks at the mount and at `target`
 //! every `WATCH_INTERVAL` and reports, in one line before release, whether and
 //! when either stopped naming the volume's root.
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod unmount_log;
+
 use crate::Mount;
 use motor_macvm::BuildConfig;
 use std::{
@@ -71,6 +75,11 @@ pub trait BuildVolume: Send {
     fn command_started(&mut self) {}
     /// Stops watching `target/` and reports the first fault, if any.
     fn watch_report(&mut self) -> Option<String> {
+        None
+    }
+    /// Takes the pending unmount query only if the watch found a fault.
+    #[cfg(any(target_os = "macos", test))]
+    fn take_unmount_log(&mut self) -> Option<unmount_log::Query> {
         None
     }
 }
@@ -115,13 +124,13 @@ struct BadLook {
 /// mounted until it is released, and keeps the first look that found it no
 /// longer naming the volume's root, together with the last look before that
 /// which did. It stops looking after the first such look. It writes nothing
-/// per good look. When a fault is seen, the agent's own log gets one line
-/// and `finish` returns the evidence for the job's standard error.
+/// per good look. On a fault it logs the change and starts collecting unmount
+/// evidence. `finish` returns the watch report without waiting for collection.
 #[cfg(any(target_os = "macos", test))]
 pub struct Watcher {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     state: std::sync::Arc<std::sync::Mutex<Watch>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<Option<unmount_log::Query>>>,
     append_mount_table: fn(&mut String),
 }
 
@@ -131,6 +140,7 @@ impl Watcher {
         interval: std::time::Duration,
         mut look: impl FnMut() -> Look + Send + 'static,
         append_mount_table: fn(&mut String),
+        start_unmount_log: impl FnOnce() -> Option<unmount_log::Query> + Send + 'static,
     ) -> Self {
         use std::sync::{
             Arc, Mutex,
@@ -175,7 +185,8 @@ impl Watcher {
                                 detail: sample.detail,
                                 mount_table,
                             });
-                            return;
+                            drop(watch);
+                            return start_unmount_log();
                         }
                     }
                     let next = now + interval;
@@ -187,6 +198,7 @@ impl Watcher {
                         std::thread::park_timeout(left);
                     }
                 }
+                None
             })
             .ok();
         Self {
@@ -202,18 +214,18 @@ impl Watcher {
         self.state.lock().unwrap().command = Some(std::time::Instant::now());
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Option<unmount_log::Query> {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
-            let _ = thread.join();
-        }
+        let thread = self.thread.take()?;
+        thread.thread().unpark();
+        thread.join().ok().flatten()
     }
 
-    /// Stops looking and returns one diagnostic line only on a fault.
-    pub fn finish(&mut self) -> Option<String> {
+    /// Stops looking and returns the report and pending query, without waiting
+    /// for the query itself.
+    fn finish(&mut self) -> (Option<String>, Option<unmount_log::Query>) {
         let running = self.thread.is_some();
-        self.stop();
+        let unmount_log = self.stop();
         let watch = self.state.lock().unwrap();
         let detail = match &watch.first_bad {
             Some(BadLook {
@@ -241,9 +253,9 @@ impl Watcher {
                 (self.append_mount_table)(&mut detail);
                 detail
             }
-            None => return None,
+            None => return (None, unmount_log),
         };
-        Some(diagnostic_line("watch", &detail))
+        (Some(diagnostic_line("watch", &detail)), unmount_log)
     }
 }
 
@@ -913,7 +925,7 @@ impl BuildVolume for Unsupported {
 
 /// The real disk. Every tool runs from its absolute system path with an empty
 /// environment: `diskutil eraseDisk` and `diskutil apfs list`, `plutil` to
-/// turn that list into JSON, and `mount_apfs`. Everything else is a system call.
+/// turn that list into JSON, `mount_apfs`, and `log show` on a watch fault.
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
@@ -951,6 +963,7 @@ mod native {
         root: Option<Identity>,
         /// Watches the mount and `target` from mounting until release.
         watcher: Option<Watcher>,
+        unmount_log: Option<unmount_log::Query>,
         /// The cargo-home share's identity, recorded before the job ran.
         cargo_home_identity: Option<Identity>,
     }
@@ -1005,6 +1018,7 @@ mod native {
                 parent: None,
                 root: None,
                 watcher: None,
+                unmount_log: None,
                 cargo_home_identity: None,
             })
         }
@@ -1279,10 +1293,12 @@ mod native {
             self.parent = Some(parent);
             self.cargo_home_identity = Some(cargo_home);
             let (mount, target) = (self.mount.clone(), self.target.clone());
+            let start_unmount_log = unmount_log::capture_on_fault();
             self.watcher = Some(Watcher::start(
                 WATCH_INTERVAL,
                 move || Self::look(&mount, &target, root),
                 Self::append_mount_table,
+                move || Some(start_unmount_log()),
             ));
             Ok(notice)
         }
@@ -1294,7 +1310,13 @@ mod native {
         }
 
         fn watch_report(&mut self) -> Option<String> {
-            self.watcher.take()?.finish()
+            let (report, query) = self.watcher.take()?.finish();
+            self.unmount_log = query;
+            report
+        }
+
+        fn take_unmount_log(&mut self) -> Option<unmount_log::Query> {
+            self.unmount_log.take()
         }
 
         fn detach(
@@ -1618,6 +1640,7 @@ mod native {
                 parent: None,
                 root: Some((fsid, inode)),
                 watcher: None,
+                unmount_log: None,
                 cargo_home_identity: Some((fsid, inode)),
             };
             // Walk from the scratch directory's descriptor so the test does
@@ -2075,6 +2098,7 @@ mod tests {
         let count = std::sync::Arc::new(AtomicUsize::new(0));
         let looks = count.clone();
         let (started, after_start) = std::sync::mpsc::channel();
+        let (start_query, started_query) = std::sync::mpsc::channel();
         let mut watcher = Watcher::start(
             std::time::Duration::from_millis(1),
             move || match looks.fetch_add(1, Ordering::SeqCst) {
@@ -2088,6 +2112,10 @@ mod tests {
                 _ => look(false, "looked again"),
             },
             |detail| detail.push_str(" getfsstat=[share mount table]"),
+            move || {
+                start_query.send(()).unwrap();
+                None
+            },
         );
         watcher.command_started();
         started.send(()).unwrap();
@@ -2096,7 +2124,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let line = watcher.finish().unwrap();
+        let line = watcher.finish().0.unwrap();
         assert!(line.starts_with("motor: build-volume diagnostic watch: target stopped naming the build volume root at look 4 "), "{line}");
         assert!(line.contains(" ms after the command started"), "{line}");
         assert!(line.contains(": on the share; last good look "), "{line}");
@@ -2108,12 +2136,15 @@ mod tests {
         // It stops looking once the change is seen.
         assert_eq!(count.load(Ordering::SeqCst), 4);
         assert_eq!(line.matches('\n').count(), 1);
+        assert!(watcher.finish().0.is_some());
+        assert_eq!(started_query.into_iter().count(), 1);
     }
 
     #[test]
     fn watcher_that_saw_no_change_is_silent() {
         let (sampled, sample) = std::sync::mpsc::channel();
         let mut sampled = Some(sampled);
+        let (start_query, started_query) = std::sync::mpsc::channel();
         let mut watcher = Watcher::start(
             std::time::Duration::from_millis(1),
             move || {
@@ -2123,11 +2154,17 @@ mod tests {
                 look(true, "on the volume")
             },
             |_| panic!("a good look needs no mount table"),
+            move || {
+                start_query.send(()).unwrap();
+                None
+            },
         );
         sample
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
-        assert_eq!(watcher.finish(), None);
+        let (report, query) = watcher.finish();
+        assert!(report.is_none() && query.is_none());
+        assert_eq!(started_query.into_iter().count(), 0);
         assert!(watcher.state.lock().unwrap().last_good.is_some());
     }
 
@@ -2141,11 +2178,12 @@ mod tests {
                 look(false, "on the share")
             },
             |detail| detail.push_str(" getfsstat=[share mount table]"),
+            || None,
         );
         sample
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
-        let line = early.finish().unwrap();
+        let line = early.finish().0.unwrap();
         assert!(line.contains("before the command started"), "{line}");
         assert!(
             line.contains(": on the share; last good look none"),
@@ -2169,7 +2207,7 @@ mod tests {
             append_mount_table: |detail| detail.push_str(" getfsstat=[mount table]"),
         };
         assert_eq!(
-            watcher.finish().as_deref(),
+            watcher.finish().0.as_deref(),
             Some(
                 "motor: build-volume diagnostic watch: target was not watched: the watch thread could not start getfsstat=[mount table]\n"
             )
