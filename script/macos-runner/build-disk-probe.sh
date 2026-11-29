@@ -1,9 +1,8 @@
 #!/bin/bash
-# Operator probe: does a build disk formatted in one macOS job VM mount in the
-# next? Run it on the macOS VM host, as the account that builds images (not
-# root). It needs no installed runner:
+# Operator probe for build disks in macOS job VMs. Run it on the macOS VM host,
+# as the account that builds images (not root). It needs no installed runner:
 #
-#   script/macos-runner/build-disk-probe.sh <motor-macvm> <sealed-image> <new work directory>
+#   script/macos-runner/build-disk-probe.sh <motor-macvm> <sealed-image> <new work directory> [--graphics --boots N]
 #
 # <motor-macvm> is the VM helper built from this checkout and signed with
 # virtualization.entitlements, as for image building. <sealed-image> is a sealed
@@ -11,10 +10,9 @@
 # cloned, never written. The work directory must not exist yet; everything the
 # probe creates goes there, never in a runner's state root.
 #
-# For each way of attaching the build disk, first as a virtio block device (the
-# old way) and then as a USB mass storage device (the new way), the helper's
-# build-disk-probe command boots two job VMs one after the other, each from a
-# fresh APFS clone of the image, through the same job helper the runner starts:
+# By default, the probe checks reuse. For each attachment, first virtio block
+# and then USB mass storage, it boots two job VMs one after the other, each
+# from a fresh APFS clone of the image, through the runner's job helper:
 #
 # 1. In VM A the image's guest agent finds the blank build disk, formats it,
 #    mounts it at /private/var/motor/build and runs a command that prints the
@@ -48,22 +46,32 @@
 # after the VM stopped, and "RESULT <bus>:" the verdict for each attachment.
 # If the build mount or target stops reaching the volume, the agent also prints
 # a "motor: build-volume diagnostic watch:" line saying how long after mounting
-# that happened; a healthy run prints none. The script exits 0 only when, with the attachment job
-# VMs now use (USB), target/ reached the volume at every step in both VMs, the
-# agent reported the build disk released ("agent: build disk released: true"), the
-# returns directory held only the returned file, target was still the link,
-# and VM B mounted VM A's volume. The full log is kept beside the work
-# directory as <work directory>.log. The work directory is deleted afterwards
-# unless MOTOR_PROBE_KEEP=1 is set.
+# that happened; a healthy run prints none. With USB, the attachment job VMs
+# now use, the reuse probe exits 0 only when target/ reached the volume at
+# every step in both VMs, the agent reported the build disk released
+# ("agent: build disk released: true"), the returns directory held only the
+# returned file, target was still the link, and VM B mounted VM A's volume.
+#
+# With --graphics --boots N the probe boots N fresh clones in sequence, each
+# with one graphics device and a fresh blank USB build disk. Each command
+# samples the mount and first appearance of WindowServer and loginwindow every
+# 100 ms for 120 s, printing changes only, then prints up to 300 lines of
+# matching guest unified logs (or the job account's refusal). RESULT graphics
+# lines give first-seen times and the first observed loss in milliseconds from
+# the start of sampling. Loss is an observation, not a failed run.
+#
+# The full log is kept beside the work directory as <work directory>.log. The
+# work directory is deleted afterwards unless MOTOR_PROBE_KEEP=1 is set.
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-  echo "usage: $0 <motor-macvm> <sealed-image> <new work directory>" >&2
+if [[ $# -ne 3 && $# -ne 6 ]]; then
+  echo "usage: $0 <motor-macvm> <sealed-image> <new work directory> [--graphics --boots N]" >&2
   exit 2
 fi
 helper=$1
 image=$2
 work=$3
+shift 3
 fail() { echo "refused: $*" >&2; exit 2; }
 
 [[ "$(uname -s)" == Darwin ]] || fail "run this on the macOS VM host"
@@ -109,7 +117,7 @@ cleanup() {
 trap cleanup EXIT
 
 status=0
-"$helper" build-disk-probe "$image_real" "$work" 2>&1 | tee "$work.log" || status=$?
+"$helper" build-disk-probe "$image_real" "$work" "$@" 2>&1 | tee "$work.log" || status=$?
 echo
 echo "summary:"
 grep -E '^(RESULT|stdout: (mount|diskutil|target|cargo-target-dir|check [a-z-]+|cargo):|stderr: motor:|agent: build disk released|returns:|target link:)' "$work.log" || true

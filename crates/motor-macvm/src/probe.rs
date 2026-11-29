@@ -44,6 +44,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::Duration;
 
+mod graphics;
 pub mod metal;
 
 /// Where the probe's checkout appears in the guest. The agent only accepts
@@ -242,8 +243,7 @@ pub fn run(image: &Path, work: &Path) -> io::Result<()> {
             image,
             &directory,
             "first",
-            bus,
-            None,
+            Attachment::Reuse { bus, disk: None },
             &first_command(&marker),
         );
         let disk = directory.join("first").join(BUILD_DISK);
@@ -253,8 +253,10 @@ pub fn run(image: &Path, work: &Path) -> io::Result<()> {
                 image,
                 &directory,
                 "second",
-                bus,
-                Some(&disk),
+                Attachment::Reuse {
+                    bus,
+                    disk: Some(&disk),
+                },
                 &second_command(),
             )
         } else {
@@ -278,6 +280,52 @@ pub fn run(image: &Path, work: &Path) -> io::Result<()> {
     production
 }
 
+/// Runs independent observations with the runner's USB attachment and one display.
+pub fn run_graphics(image: &Path, work: &Path, boots: std::num::NonZeroUsize) -> io::Result<()> {
+    if !work.is_absolute() || !image.is_absolute() {
+        return Err(invalid(
+            "the image and work directory must be absolute paths",
+        ));
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(work)?;
+    let helper = std::env::current_exe()?;
+    let mut failed = false;
+    for index in 1..=boots.get() {
+        let name = format!("boot-{index}");
+        let run = boot(
+            &helper,
+            image,
+            work,
+            &name,
+            Attachment::Graphics,
+            graphics::COMMAND,
+        );
+        let complete = run.failure.is_none() && run.terminal == Some(Frame::Exit { code: 0 });
+        failed |= !complete;
+        println!(
+            "RESULT graphics {name}: {}",
+            graphics::Summary::parse(&run.stdout).line(complete)
+        );
+    }
+    if failed {
+        return Err(invalid("one or more graphics observations failed"));
+    }
+    Ok(())
+}
+
+/// Reconstructs the operator-only graphics plan in the job helper process.
+pub fn graphics_plan(request: JobVmRequest) -> io::Result<JobVmConfig> {
+    Ok(JobVmConfig::new(request)?.with_probe_graphics())
+}
+
+enum Attachment<'a> {
+    Reuse {
+        bus: DiskBus,
+        disk: Option<&'a Path>,
+    },
+    Graphics,
+}
+
 /// Boots one job VM through the job helper and runs `command` in it. Never
 /// fails outright: every problem is recorded in the returned `Run`.
 fn boot(
@@ -285,13 +333,14 @@ fn boot(
     image: &Path,
     directory: &Path,
     name: &str,
-    bus: DiskBus,
-    disk: Option<&Path>,
+    attachment: Attachment<'_>,
     command: &str,
 ) -> Run {
     println!("-- {name} VM --");
     let mut run = Run::default();
-    if let Err(error) = boot_with(helper, image, directory, name, bus, disk, command, &mut run) {
+    if let Err(error) = boot_with(
+        helper, image, directory, name, attachment, command, &mut run,
+    ) {
         run.failure = Some(error.to_string());
     }
     match &run.failure {
@@ -301,32 +350,41 @@ fn boot(
     run
 }
 
-#[allow(clippy::too_many_arguments)]
 fn boot_with(
     helper: &Path,
     image: &Path,
     directory: &Path,
     name: &str,
-    bus: DiskBus,
-    disk: Option<&Path>,
+    attachment: Attachment<'_>,
     command: &str,
     run: &mut Run,
 ) -> io::Result<()> {
-    let plan = prepare_job(image, directory, name)?.with_build_disk_bus(bus);
-    let request = plan.request();
-    if let Some(disk) = disk {
-        // As the runner does with a kept disk: replace the blank one.
-        std::fs::rename(disk, request.clone.join(BUILD_DISK))?;
-    }
-    let nonce = random_hex(16)?;
-    // A runner job with a return path under target/ asks the agent for it.
-    let build = BuildConfig {
-        returns: vec![RETURNED.into()],
-        return_max_bytes: RETURN_MAX_BYTES,
+    let plan = prepare_job(image, directory, name)?;
+    let (plan, build) = match attachment {
+        Attachment::Reuse { bus, disk } => {
+            if let Some(disk) = disk {
+                // As the runner does with a kept disk: replace the blank one.
+                std::fs::rename(disk, plan.request().clone.join(BUILD_DISK))?;
+            }
+            // A runner job with a return path under target/ asks the agent for it.
+            let build = BuildConfig {
+                returns: vec![RETURNED.into()],
+                return_max_bytes: RETURN_MAX_BYTES,
+            };
+            (plan.with_build_disk_bus(bus), build)
+        }
+        Attachment::Graphics => (plan.with_probe_graphics(), BuildConfig::default()),
     };
+    let request = plan.request();
+    let nonce = random_hex(16)?;
     crate::create_job_nonce_disk(&request.nonce_disk, &nonce, &plan.mounts(), &build)?;
     let slot = std::fs::File::create(directory.join(format!("{name}.slot")))?;
-    let mut job = crate::spawn_job_helper(helper, &plan, &slot)?;
+    let mut job = match attachment {
+        Attachment::Reuse { .. } => crate::spawn_job_helper(helper, &plan, &slot)?,
+        Attachment::Graphics => {
+            crate::spawn_helper(helper, &["build-disk-probe-graphics-job"], &plan, &slot)?
+        }
+    };
     let reports = std::fs::File::from(job.reports.as_fd().try_clone_to_owned()?);
     let printer = std::thread::spawn(move || {
         for line in io::BufReader::new(reports).lines().map_while(Result::ok) {
@@ -342,15 +400,17 @@ fn boot_with(
     if !status.success() {
         println!("helper exited with {status}");
     }
-    // The VM has stopped. The agent's returns directory should hold only the
-    // returned file, and the checkout's target should still be the link.
-    match list(&request.cargo_home.host.join(crate::TARGET_RETURNS)) {
-        Ok(entries) => run.returns = entries,
-        Err(error) => println!("returns: unreadable: {error}"),
+    // Only the reuse probe requests a returned build artifact.
+    if matches!(attachment, Attachment::Reuse { .. }) {
+        match list(&request.cargo_home.host.join(crate::TARGET_RETURNS)) {
+            Ok(entries) => run.returns = entries,
+            Err(error) => println!("returns: unreadable: {error}"),
+        }
+        for entry in &run.returns {
+            println!("returns: {entry}");
+        }
     }
-    for entry in &run.returns {
-        println!("returns: {entry}");
-    }
+    // The checkout's target should still be the link after the VM has stopped.
     run.target_link = std::fs::read_link(request.workspace.host.join("target"))
         .ok()
         .map(|link| link.to_string_lossy().into_owned());

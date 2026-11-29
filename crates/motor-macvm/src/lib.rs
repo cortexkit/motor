@@ -267,7 +267,7 @@ impl JobVmConfig {
     pub fn graphics_devices(&self) -> usize {
         usize::from(self.probe_graphics)
     }
-    /// Only the operator's Metal probe can opt in to a display. This setting
+    /// Only operator probes can opt in to a display. This setting
     /// is not part of the runner's serialized request.
     fn with_probe_graphics(mut self) -> Self {
         self.probe_graphics = true;
