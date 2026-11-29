@@ -1064,6 +1064,20 @@ mod execution {
             }
             (None, failure)
         };
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(query) = settings.build.as_mut().and_then(|v| v.take_unmount_log()) {
+            // The host stops the VM as soon as it reads the terminal status,
+            // so a later result would be lost. Only a fault starts a query,
+            // and its deadline runs from the first bad look, not from here.
+            let lines = crate::build_volume::unmount_log::report_lines(
+                query
+                    .await
+                    .unwrap_or_else(|error| Err(io::Error::other(error))),
+            );
+            if !lines.is_empty() {
+                let _ = output_tx.send(Output::StderrLine(lines));
+            }
+        }
         let _ = output_tx.send(Output::Terminal(Box::new(Completion { release, status })));
         (&mut forwarding.0).await.map_err(io::Error::other)??;
         failure.map_or(Ok(()), Err)
@@ -1502,7 +1516,7 @@ mod execution {
             events: Arc<Mutex<Vec<&'static str>>>,
             options: FakeOptions,
         }
-        #[derive(Clone, Default)]
+        #[derive(Default)]
         struct FakeOptions {
             notice: Option<String>,
             fail_attach: bool,
@@ -1511,6 +1525,7 @@ mod execution {
             /// Whether a release failure has no diagnostic to append.
             quiet: bool,
             watch_fault: bool,
+            unmount_log: Option<tokio::sync::oneshot::Receiver<io::Result<String>>>,
             /// Whether the agent's own stderr appends fail.
             fail_notes: bool,
             /// Whether the job's processes survive the kill sweep.
@@ -1573,6 +1588,12 @@ mod execution {
                 self.options.watch_fault.then(|| {
                     "motor: build-volume diagnostic watch: target stopped naming the build volume root; getfsstat=[mount table]\n".to_owned()
                 })
+            }
+            fn take_unmount_log(&mut self) -> Option<crate::build_volume::unmount_log::Query> {
+                let report = self.options.unmount_log.take()?;
+                Some(tokio::spawn(async move {
+                    report.await.map_err(io::Error::other)?
+                }))
             }
         }
         async fn launch_with_volume(
@@ -1882,6 +1903,71 @@ mod execution {
                 String::from_utf8(session.stderr).unwrap(),
                 "job-err\nmotor: build-volume diagnostic watch: target stopped naming the build volume root; getfsstat=[mount table]\n"
             );
+        }
+
+        #[tokio::test]
+        async fn pending_unmount_log_waits_for_output_without_holding_existing_diagnostics() {
+            let (complete, pending) = tokio::sync::oneshot::channel();
+            let (mut fixture, _) = launch_fake(
+                "printf job-err >&2; exit 5",
+                FakeOptions {
+                    bad_root: true,
+                    watch_fault: true,
+                    unmount_log: Some(pending),
+                    ..FakeOptions::default()
+                },
+            )
+            .await;
+            let existing = concat!(
+                "job-err\n",
+                "motor: build-volume diagnostic watch: target stopped naming the build volume root; getfsstat=[mount table]\n",
+                "motor: build-volume diagnostic before-detach: statfs_error=missing mount getfsstat=[mount table]\n",
+                "motor: the build disk could not be released: missing mount\n"
+            );
+            let mut stderr = Vec::new();
+            while stderr.len() < existing.len() {
+                match tokio::time::timeout(Duration::from_secs(10), host_receive(&mut fixture.host))
+                    .await
+                    .expect("existing diagnostics must not wait for the query")
+                    .unwrap()
+                {
+                    Some(Frame::Started {}) => {}
+                    Some(Frame::Output {
+                        stream: Stream::Stderr,
+                        bytes,
+                    }) => stderr.extend(bytes),
+                    frame => {
+                        panic!("expected existing stderr before the terminal frames: {frame:?}")
+                    }
+                }
+            }
+            assert_eq!(stderr, existing.as_bytes());
+
+            let lines = concat!(
+                "motor: build-volume unmount log: disk8s1 unmounting volume MotorBuild\n",
+                "motor: build-volume unmount log: diskarbitrationd finished\n",
+            );
+            let _ = complete.send(Ok(lines.into()));
+            assert_eq!(
+                host_receive(&mut fixture.host).await.unwrap(),
+                Some(Frame::Output {
+                    stream: Stream::Stderr,
+                    bytes: lines.as_bytes().to_vec(),
+                })
+            );
+            let session = collect_session(&mut fixture).await;
+            assert_eq!(session.release, not_released("missing mount"));
+            assert_eq!(session.terminal, Some(Frame::Exit { code: 5 }));
+            assert!(session.stderr.is_empty());
+        }
+
+        #[tokio::test]
+        async fn healthy_build_volume_emits_no_diagnostics() {
+            let (mut fixture, _) = launch_with_volume(":", None, false, false).await;
+            let session = collect_session(&mut fixture).await;
+            assert_eq!(session.release, released());
+            assert_eq!(session.terminal, Some(Frame::Exit { code: 0 }));
+            assert!(session.stderr.is_empty());
         }
 
         #[tokio::test]
