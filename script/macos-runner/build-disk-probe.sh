@@ -2,7 +2,8 @@
 # Operator probe for build disks in macOS job VMs. Run it on the macOS VM host,
 # as the account that builds images (not root). It needs no installed runner:
 #
-#   script/macos-runner/build-disk-probe.sh <motor-macvm> <sealed-image> <new work directory> [--graphics --boots N]
+#   script/macos-runner/build-disk-probe.sh <motor-macvm> <sealed-image> <new work directory>
+#     [--graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]]
 #
 # <motor-macvm> is the VM helper built from this checkout and signed with
 # virtualization.entitlements, as for image building. <sealed-image> is a sealed
@@ -62,12 +63,23 @@
 # lines give first-seen times and the first observed loss in milliseconds from
 # the start of sampling. Loss is an observation, not a failed run.
 #
+# --neighbour-build keeps one additional graphics VM beside those boots.
+# Supply a Motor checkout (the probe stages its committed HEAD) and a Cargo
+# home with the lockfile's macOS dependencies already cached. The probe stages
+# only registry/ and git/ from that Cargo home and checks dependencies offline
+# before it boots either VM. The neighbour repeatedly builds motor-runner in
+# release mode offline on its own USB build volume. On loss in either VM, the
+# probe finishes the current observation but does not start another boot.
+# RESULT neighbour: reports the build VM separately. If only the agent saw
+# the loss, the time is measured from mounting rather than from sampling.
+#
 # The full log is kept beside the work directory as <work directory>.log. The
-# work directory is deleted afterwards unless MOTOR_PROBE_KEEP=1 is set.
+# work directory (including the neighbour's disk) is deleted afterwards unless
+# MOTOR_PROBE_KEEP=1 is set.
 set -euo pipefail
 
-if [[ $# -ne 3 && $# -ne 6 ]]; then
-  echo "usage: $0 <motor-macvm> <sealed-image> <new work directory> [--graphics --boots N]" >&2
+if [[ $# -ne 3 && $# -ne 6 && $# -ne 11 ]]; then
+  echo "usage: $0 <motor-macvm> <sealed-image> <new work directory> [--graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]]" >&2
   exit 2
 fi
 helper=$1
@@ -122,6 +134,6 @@ status=0
 "$helper" build-disk-probe "$image_real" "$work" "$@" 2>&1 | tee "$work.log" || status=$?
 echo
 echo "summary:"
-grep -E '^(RESULT|stdout: (mount|diskutil|target|cargo-target-dir|check [a-z-]+|cargo):|stderr: motor:|agent: build disk released|returns:|target link:)' "$work.log" || true
+grep -E '^(RESULT|(neighbour: )?(stdout: (mount|diskutil|target|cargo-target-dir|check [a-z-]+|cargo):|stderr: motor:|agent: build disk released|returns:|target link:))' "$work.log" || true
 echo "full log: $work.log"
 exit "$status"

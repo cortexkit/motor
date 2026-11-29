@@ -291,6 +291,7 @@ mod native {
     }
 
     pub fn run() -> io::Result<()> {
+        const USAGE: &str = "usage: motor-macvm job <request-json> | image-build <image-directory> [<restore.ipsw>] | build-disk-probe <sealed-image> <new-work-directory> [--graphics --boots N [--neighbour-build --neighbour-source <motor-checkout> --neighbour-cargo-home <cargo-home>]] | metal-probe <sealed-image> <new-work-directory>";
         let args: Vec<String> = std::env::args().skip(1).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match args.as_slice() {
@@ -322,16 +323,29 @@ mod native {
                 "--graphics",
                 "--boots",
                 boots,
+                tail @ ..,
             ] => {
                 let boots = boots
                     .parse()
                     .map_err(|_| error("--boots must be a positive integer"))?;
-                probe::run_graphics(Path::new(image), Path::new(work), boots)
+                let inputs = match tail {
+                    [] => None,
+                    [
+                        "--neighbour-build",
+                        "--neighbour-source",
+                        source,
+                        "--neighbour-cargo-home",
+                        cargo_home,
+                    ] => Some(probe::NeighbourInputs {
+                        source: Path::new(source),
+                        cargo_home: Path::new(cargo_home),
+                    }),
+                    _ => return Err(error(USAGE)),
+                };
+                probe::run_graphics(Path::new(image), Path::new(work), boots, inputs)
             }
             ["metal-probe", args @ ..] => metal::run(args),
-            _ => Err(error(
-                "usage: motor-macvm job <request-json> | image-build <image-directory> [<restore.ipsw>] | build-disk-probe <sealed-image> <new-work-directory> [--graphics --boots N] | metal-probe <sealed-image> <new-work-directory>",
-            )),
+            _ => Err(error(USAGE)),
         }
     }
 

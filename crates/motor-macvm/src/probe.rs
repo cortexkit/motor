@@ -29,6 +29,16 @@
 //! environment and the pause before the command is sent while the runner
 //! admits the job.
 //!
+//! `--graphics --boots N` observes N USB-equipped VMs with graphics.
+//! `--neighbour-build --neighbour-source PATH --neighbour-cargo-home PATH`
+//! first starts a second graphics VM, with its own blank USB disk, staged
+//! Motor checkout and offline dependency cache. It rebuilds `motor-runner`
+//! in release mode while the probe boots run in sequence. Loss in either VM
+//! ends the batch after the observation in flight. The host then cancels the
+//! neighbour's job if still running, waits for the agent's release report and
+//! stops its VM. Its `RESULT neighbour:` line and retained `neighbour/disk.img`
+//! can be matched with the guest's unified log.
+//!
 //! Everything lives under the work directory, which must not exist yet. The
 //! sealed image is only cloned, never written, and no runner state is read or
 //! changed. Each build disk is a sparse file of `BUILD_DISK_SIZE`: the agent
@@ -42,10 +52,12 @@ use std::io::{self, BufRead, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
 
 mod graphics;
 pub mod metal;
+mod neighbour;
 
 /// Where the probe's checkout appears in the guest. The agent only accepts
 /// workspaces below /Users.
@@ -280,8 +292,20 @@ pub fn run(image: &Path, work: &Path) -> io::Result<()> {
     production
 }
 
-/// Runs independent observations with the runner's USB attachment and one display.
-pub fn run_graphics(image: &Path, work: &Path, boots: std::num::NonZeroUsize) -> io::Result<()> {
+/// Inputs for the neighbour's offline Cargo build, copied into its shares.
+pub struct NeighbourInputs<'a> {
+    pub source: &'a Path,
+    pub cargo_home: &'a Path,
+}
+
+/// Observes fresh graphics VMs with the runner's USB attachment, optionally
+/// alongside one persistent build VM.
+pub fn run_graphics(
+    image: &Path,
+    work: &Path,
+    boots: std::num::NonZeroUsize,
+    inputs: Option<NeighbourInputs<'_>>,
+) -> io::Result<()> {
     if !work.is_absolute() || !image.is_absolute() {
         return Err(invalid(
             "the image and work directory must be absolute paths",
@@ -289,23 +313,111 @@ pub fn run_graphics(image: &Path, work: &Path, boots: std::num::NonZeroUsize) ->
     }
     std::fs::DirBuilder::new().mode(0o700).create(work)?;
     let helper = std::env::current_exe()?;
+    let command = graphics::command();
+    let Some(inputs) = inputs else {
+        return observe_graphics(&helper, image, work, boots, &command, || true, false);
+    };
+    neighbour::stage(
+        &work.join("neighbour-checkout"),
+        &work.join("neighbour-cargo-home"),
+        inputs,
+    )?;
+    std::thread::scope(|scope| {
+        use neighbour::Event;
+        let (tx, rx) = mpsc::channel();
+        let helper = &helper;
+        let worker = scope.spawn(move || {
+            boot(
+                helper,
+                image,
+                work,
+                neighbour::NAME,
+                Attachment::Neighbour(&tx),
+                &graphics::neighbour_command(),
+            )
+        });
+        let mut loss_in_neighbour = false;
+        let (mut session, observations) = match rx.recv_timeout(Duration::from_secs(600)) {
+            Ok(Event::Ready(session)) => {
+                let observations = observe_graphics(
+                    helper,
+                    image,
+                    work,
+                    boots,
+                    &command,
+                    || {
+                        loss_in_neighbour |= matches!(rx.try_recv(), Ok(Event::Lost));
+                        !loss_in_neighbour && !worker.is_finished()
+                    },
+                    true,
+                );
+                (Some(session), observations)
+            }
+            Ok(Event::Lost) | Err(_) => {
+                (None, Err(invalid("neighbour did not start a Cargo build")))
+            }
+        };
+        loss_in_neighbour |= matches!(rx.try_recv(), Ok(Event::Lost));
+        drop(rx);
+        let cancelled = if !loss_in_neighbour && !worker.is_finished() {
+            session
+                .as_mut()
+                .is_some_and(|session| match neighbour::cancel(session) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        println!("neighbour: could not cancel the guest build: {error}");
+                        false
+                    }
+                })
+        } else {
+            false
+        };
+        let run = worker
+            .join()
+            .map_err(|_| invalid("neighbour thread panicked"))?;
+        let summary = graphics::Summary::parse(&run.stdout).with_watch(&run.stderr);
+        let complete = run.failure.is_none()
+            && run.released == Some(true)
+            && (summary.lost()
+                || (cancelled
+                    && run.terminal
+                        == Some(Frame::Signal {
+                            signal: libc::SIGKILL,
+                        })));
+        println!("{}", summary.neighbour_line(complete));
+        if !complete {
+            return Err(invalid("the neighbour observation failed"));
+        }
+        observations
+    })
+}
+
+fn observe_graphics(
+    helper: &Path,
+    image: &Path,
+    work: &Path,
+    boots: std::num::NonZeroUsize,
+    command: &str,
+    mut can_start: impl FnMut() -> bool,
+    stop_on_loss: bool,
+) -> io::Result<()> {
     let mut failed = false;
     for index in 1..=boots.get() {
+        if !can_start() {
+            break;
+        }
         let name = format!("boot-{index}");
-        let run = boot(
-            &helper,
-            image,
-            work,
-            &name,
-            Attachment::Graphics,
-            graphics::COMMAND,
-        );
+        let run = boot(helper, image, work, &name, Attachment::Graphics, command);
         let complete = run.failure.is_none() && run.terminal == Some(Frame::Exit { code: 0 });
         failed |= !complete;
-        println!(
-            "RESULT graphics {name}: {}",
-            graphics::Summary::parse(&run.stdout).line(complete)
-        );
+        let mut summary = graphics::Summary::parse(&run.stdout);
+        if stop_on_loss {
+            summary = summary.with_watch(&run.stderr);
+        }
+        println!("RESULT graphics {name}: {}", summary.line(complete));
+        if stop_on_loss && summary.lost() {
+            break;
+        }
     }
     if failed {
         return Err(invalid("one or more graphics observations failed"));
@@ -318,12 +430,23 @@ pub fn graphics_plan(request: JobVmRequest) -> io::Result<JobVmConfig> {
     Ok(JobVmConfig::new(request)?.with_probe_graphics())
 }
 
+#[derive(Clone, Copy)]
 enum Attachment<'a> {
     Reuse {
         bus: DiskBus,
         disk: Option<&'a Path>,
     },
     Graphics,
+    Neighbour(&'a mpsc::Sender<neighbour::Event>),
+}
+
+impl Attachment<'_> {
+    fn log_prefix(self) -> &'static str {
+        match self {
+            Self::Neighbour(_) => "neighbour: ",
+            _ => "",
+        }
+    }
 }
 
 /// Boots one job VM through the job helper and runs `command` in it. Never
@@ -337,6 +460,7 @@ fn boot(
     command: &str,
 ) -> Run {
     println!("-- {name} VM --");
+    let label = attachment.log_prefix();
     let mut run = Run::default();
     if let Err(error) = boot_with(
         helper, image, directory, name, attachment, command, &mut run,
@@ -344,8 +468,8 @@ fn boot(
         run.failure = Some(error.to_string());
     }
     match &run.failure {
-        Some(failure) => println!("{name} VM failed: {failure}"),
-        None => println!("{name} VM ended with {:?}", run.terminal),
+        Some(failure) => println!("{label}{name} VM failed: {failure}"),
+        None => println!("{label}{name} VM ended with {:?}", run.terminal),
     }
     run
 }
@@ -359,7 +483,12 @@ fn boot_with(
     command: &str,
     run: &mut Run,
 ) -> io::Result<()> {
-    let plan = prepare_job(image, directory, name)?;
+    let label = attachment.log_prefix();
+    let plan = if matches!(attachment, Attachment::Neighbour(_)) {
+        prepare_job_with(image, directory, name, true)?
+    } else {
+        prepare_job(image, directory, name)?
+    };
     let (plan, build) = match attachment {
         Attachment::Reuse { bus, disk } => {
             if let Some(disk) = disk {
@@ -373,7 +502,9 @@ fn boot_with(
             };
             (plan.with_build_disk_bus(bus), build)
         }
-        Attachment::Graphics => (plan.with_probe_graphics(), BuildConfig::default()),
+        Attachment::Graphics | Attachment::Neighbour(_) => {
+            (plan.with_probe_graphics(), BuildConfig::default())
+        }
     };
     let request = plan.request();
     let nonce = random_hex(16)?;
@@ -381,24 +512,39 @@ fn boot_with(
     let slot = std::fs::File::create(directory.join(format!("{name}.slot")))?;
     let mut job = match attachment {
         Attachment::Reuse { .. } => crate::spawn_job_helper(helper, &plan, &slot)?,
-        Attachment::Graphics => {
+        Attachment::Graphics | Attachment::Neighbour(_) => {
             crate::spawn_helper(helper, &["build-disk-probe-graphics-job"], &plan, &slot)?
         }
     };
     let reports = std::fs::File::from(job.reports.as_fd().try_clone_to_owned()?);
     let printer = std::thread::spawn(move || {
         for line in io::BufReader::new(reports).lines().map_while(Result::ok) {
-            println!("helper: {line}");
+            println!("{label}helper: {line}");
         }
     });
     job.open_gate()?;
-    let result = converse(&mut job.session, &nonce, &request.clone, command, run, true);
+    let result = match attachment {
+        Attachment::Neighbour(tx) => converse_with(
+            &mut job.session,
+            &nonce,
+            &request.clone,
+            command,
+            run,
+            true,
+            Some(tx),
+        ),
+        _ => converse(&mut job.session, &nonce, &request.clone, command, run, true),
+    };
     // Closing the gate stops the VM; the helper exits once it has stopped.
     job.close_gate();
     let status = job.child.wait()?;
     let _ = printer.join();
     if !status.success() {
-        println!("helper exited with {status}");
+        println!("{label}helper exited with {status}");
+        if matches!(attachment, Attachment::Neighbour(_)) {
+            result?;
+            return Err(invalid(format!("neighbour helper exited with {status}")));
+        }
     }
     // Only the reuse probe requests a returned build artifact.
     if matches!(attachment, Attachment::Reuse { .. }) {
@@ -414,17 +560,28 @@ fn boot_with(
     run.target_link = std::fs::read_link(request.workspace.host.join("target"))
         .ok()
         .map(|link| link.to_string_lossy().into_owned());
-    println!("target link: {:?}", run.target_link);
+    println!("{label}target link: {:?}", run.target_link);
     result
 }
 
 fn prepare_job(image: &Path, directory: &Path, name: &str) -> io::Result<JobVmConfig> {
+    prepare_job_with(image, directory, name, false)
+}
+
+fn prepare_job_with(
+    image: &Path,
+    directory: &Path,
+    name: &str,
+    staged: bool,
+) -> io::Result<JobVmConfig> {
     let clone = directory.join(name);
     crate::clone_image(image, &clone)?;
     let workspace = directory.join(format!("{name}-checkout"));
-    write_checkout(&workspace)?;
     let cargo_home = directory.join(format!("{name}-cargo-home"));
-    std::fs::DirBuilder::new().mode(0o700).create(&cargo_home)?;
+    if !staged {
+        write_checkout(&workspace)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&cargo_home)?;
+    }
     JobVmConfig::new(JobVmRequest {
         clone,
         nonce_disk: directory.join(format!("{name}.nonce")),
@@ -497,10 +654,23 @@ fn converse(
     run: &mut Run,
     show_stdout: bool,
 ) -> io::Result<()> {
+    converse_with(session, nonce, clone, command, run, show_stdout, None)
+}
+
+fn converse_with(
+    session: &mut std::os::unix::net::UnixStream,
+    nonce: &str,
+    clone: &Path,
+    command: &str,
+    run: &mut Run,
+    show_stdout: bool,
+    neighbour: Option<&mpsc::Sender<neighbour::Event>>,
+) -> io::Result<()> {
     let mut acceptor = SessionAcceptor::new(nonce.into(), clone.display().to_string())?;
     acceptor.claim()?;
     let mut protocol = Protocol::with_profile(Profile::Macos, nonce)?;
-    // Booting a fresh clone takes a while; the command itself is quick.
+    // Booting a fresh clone takes a while. The neighbour sends periodic
+    // heartbeats so an idle timeout does not cut short a long compilation.
     session.set_read_timeout(Some(Duration::from_secs(600)))?;
     let mut input = io::BufReader::new(session.try_clone()?);
     let hello = motor_winagent::read_frame(&mut input)?
@@ -518,6 +688,12 @@ fn converse(
     };
     protocol.accept(Peer::Host, &tree_end)?;
     motor_winagent::write_frame(session, &tree_end)?;
+    let label = if neighbour.is_some() {
+        "neighbour: "
+    } else {
+        ""
+    };
+    let mut watch = neighbour::OutputWatch::default();
     loop {
         let Some(frame) = motor_winagent::read_frame(&mut input)? else {
             return Err(invalid(
@@ -526,7 +702,7 @@ fn converse(
         };
         protocol.accept(Peer::Agent, &frame)?;
         match frame {
-            Frame::Started {} => println!("agent: started"),
+            Frame::Started {} => println!("{label}agent: started"),
             Frame::Output { stream, bytes } => {
                 let text = String::from_utf8_lossy(&bytes);
                 let (prefix, collected) = match stream {
@@ -535,13 +711,16 @@ fn converse(
                 };
                 if show_stdout || stream != Stream::Stdout {
                     for line in text.lines() {
-                        println!("{prefix}: {line}");
+                        println!("{label}{prefix}: {line}");
                     }
                 }
                 collected.push_str(&text);
+                if let (Stream::Stdout, Some(tx)) = (stream, neighbour) {
+                    watch.observe(collected, session, tx)?;
+                }
             }
             Frame::BuildRelease { released, reason } => {
-                println!("agent: build disk released: {released} {reason:?}");
+                println!("{label}agent: build disk released: {released} {reason:?}");
                 run.released = Some(released);
             }
             terminal @ (Frame::Exit { .. } | Frame::Signal { .. }) => {
