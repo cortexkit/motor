@@ -1,4 +1,12 @@
 # Keep fresh installs and host-only updates on the same SCM command and environment.
+function Get-RunnerVmMemoryField([string]$Config) {
+    # The installer writes a decimal value at the top level of vm.toml.
+    $topLevel = [regex]::new('(?m)^[ \t]*\[').Split($Config, 2)[0]
+    $fields = [regex]::Matches($topLevel, '(?m)^[ \t]*memory_mib[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#[^\r\n]*)?\r?$')
+    if ($fields.Count -ne 1) { throw 'Expected one top-level decimal memory_mib in the installed vm.toml' }
+    return $fields[0].Groups[1]
+}
+
 function Close-RunnerQualificationGate([string]$Root) {
     Assert-RunnerPrivateDirectory "$Root\state\ally"
     $marker = [IO.File]::Open("$Root\state\ally\qualification-required", [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)

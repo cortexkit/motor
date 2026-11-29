@@ -1,5 +1,5 @@
 # Windows PowerShell parser, policy, and temporary-VHD fixtures. Never boots a VM.
-param([switch]$UpdateOnly, [string]$UpdateCase = '', [string]$ScratchRoot = $env:TMPDIR, [switch]$MetricsKeyOnly, [switch]$PeerHelloOnly)
+param([switch]$UpdateOnly, [string]$UpdateCase = '', [string]$ScratchRoot = $env:TMPDIR, [switch]$MetricsKeyOnly, [switch]$PeerHelloOnly, [switch]$MemoryOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 # Any failure that escapes a check reports its script line and stack, so even
@@ -23,6 +23,46 @@ foreach ($file in $files) {
     Write-Host "PASS powershell-parse-$($file.Name)"
     $count++
 }
+foreach ($fixture in @(
+    @{name='hyperv'; arguments=@{Operation='Prepare'; Root='unused-before-memory-refusal'}},
+    @{name='install'; arguments=@{Bundle='unused'; ParentPath='unused'; VaultPublicKeyFile='unused'; LicenseAcknowledged=$true}},
+    @{name='update-release'; script='update'; arguments=@{Bundle='unused'}},
+    @{name='update-rollback'; script='update'; arguments=@{Rollback=$true}}
+)) {
+    $name = $fixture.name
+    $scriptName = if ($fixture.ContainsKey('script')) { $fixture.script } else { $name }
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot\$scriptName.ps1", [ref]$tokens, [ref]$errors)
+    # Exercise the real parameter declarations without running a host operation.
+    $bind = [scriptblock]::Create($ast.ParamBlock.Extent.Text + "`n" + 'return $MemoryMiB')
+    $arguments = $fixture.arguments
+    foreach ($memory in @('8192','9216','10240','11264','12288','13312','14336','15360','16384')) {
+        if ((& $bind @arguments -MemoryMiB $memory) -cne $memory) { throw "FAIL $name-accepts-memory-$memory" }
+    }
+    foreach ($memory in @('7168','16385','17408','9000','8192.1')) {
+        $failure = $null
+        try { $null = & $bind @arguments -MemoryMiB $memory } catch { $failure = $_ }
+        if (-not $failure -or $failure.FullyQualifiedErrorId -notlike 'ParameterArgumentValidationError*') { throw "FAIL $name-refuses-memory-$memory`: $failure" }
+    }
+    if ($name -eq 'install' -and (& $bind @arguments) -cne '8192') { throw 'FAIL install-defaults-to-8192-mib' }
+    Write-Host "PASS $name-memory-parameter"
+    $count++
+}
+$memoryFailure = $null
+try { & "$PSScriptRoot\hyperv.ps1" -Operation Prepare -Root 'unused-before-memory-refusal' } catch { $memoryFailure = [string]$_ }
+if ($memoryFailure -notmatch '^Prepare requires -MemoryMiB') { throw "FAIL prepare-requires-memory-before-host-operations: $memoryFailure" }
+Write-Host 'PASS prepare-requires-memory-before-host-operations'
+$count++
+& {
+    . "$PSScriptRoot\service-definition.ps1"
+    $vmConfig = "# memory_mib = 8192`r`nmemory_mib = 12288 # startup RAM`r`n[bun]`r`nmemory_mib = 16384`r`n"
+    $field = Get-RunnerVmMemoryField $vmConfig
+    if ($field.Value -cne '12288' -or $vmConfig.Substring($field.Index, $field.Length) -cne '12288') { throw 'FAIL installed-memory-top-level-field' }
+}
+Write-Host 'PASS installed-memory-top-level-field'
+$count++
+if ($MemoryOnly) { Write-Host "PASS $count PowerShell parser/memory checks"; return }
+
 function New-PeerHelloFixture([string]$Nonce, [int]$Version = 10) {
     $frameText = ConvertTo-Json -InputObject ([ordered]@{kind='hello'; nonce=$Nonce; version=$Version}) -Compress
     $framePayload = [Text.UTF8Encoding]::new($false, $true).GetBytes($frameText)
@@ -207,6 +247,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         $script:updateRoot = ''
         $script:updateDefinition = $null
         $script:updateUnsupportedOld = $false
+        $script:updateStartMemory = [Collections.Generic.List[string]]::new()
         # The payload files stand in for binaries. Only their version response is
         # simulated; filesystem protection and marker writes use the real helpers.
         function Get-RunnerQualificationGateVersion([string]$Root) {
@@ -233,6 +274,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             if (-not (Test-Path -LiteralPath "$script:updateRoot\state\ally\qualification-required")) { throw 'FAIL update-started-without-qualification-gate' }
             if ($script:updateStartMode -eq 'disabled') { throw 'FAIL update-started-disabled-service' }
             $script:updateStarts++
+            $script:updateStartMemory.Add((Get-RunnerVmMemoryField ([IO.File]::ReadAllText("$script:updateRoot\vm.toml"))).Value)
             if ($script:updateFailNew -and [IO.File]::ReadAllText("$script:updateRoot\bin\motor-runner.exe") -ceq 'new-runner') { throw 'fixture new service failed to start' }
             $script:updateServiceState = 'Running'
         }
@@ -246,7 +288,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         }
         $checks = 1
         try {
-            foreach ($case in @('vm-present','job-present','queue-present','agent-mismatch','checksum-mismatch','swap','recover-disabled','start-failure','legacy-start-failure','readiness-failure','manual-rollback','legacy-manual-rollback','metrics-preserve','metrics-replace','metrics-disable')) {
+            foreach ($case in @('vm-present','job-present','queue-present','agent-mismatch','checksum-mismatch','swap','recover-disabled','start-failure','legacy-start-failure','readiness-failure','manual-rollback','legacy-manual-rollback','metrics-preserve','metrics-replace','metrics-disable','memory-replace','memory-rollback')) {
                 if ($UpdateCase -and $case -cne $UpdateCase) { continue }
                 $caseRoot = Join-Path $fixture $case
                 $installed = Join-Path $caseRoot 'installed'
@@ -269,7 +311,9 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                 Copy-Item -LiteralPath "$bundle\bin\motor-winagent.exe" -Destination "$installed\bin\motor-winagent.exe"
                 $hash = (Get-FileHash -LiteralPath "$bundle\bin\motor-winagent.exe" -Algorithm SHA256).Hash
                 if ($case -eq 'agent-mismatch') { $hash = 'B' * 64 }
-                [IO.File]::WriteAllText("$installed\vm.toml", "guest_agent_sha256 = '$hash'`r`n")
+                $configTemplate = "guest_agent_sha256 = '$hash'`r`nhold_window = 'always'`r`nmemory_mib = {0} # VM startup memory`n"
+                $expectedMemory = '12288'
+                [IO.File]::WriteAllText("$installed\vm.toml", ($configTemplate -f $expectedMemory))
                 foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','verify-sshd-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) {
                     [IO.File]::WriteAllText("$bundle\script\windows-runner\$name", 'new-script')
                 }
@@ -290,6 +334,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                 $script:updateServiceState = 'Running'
                 $script:updateStartMode = 'auto'
                 $script:updateStops = 0; $script:updateStarts = 0; $script:updateSets = 0
+                $script:updateStartMemory.Clear()
                 $script:updateVms = @(); $script:updateJobs = @(); $script:updateQueue = 0
                 $script:updateFailNew = $case -in @('start-failure','legacy-start-failure')
                 $script:updateUnsupportedOld = $case -like 'legacy-*'
@@ -311,10 +356,11 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                     }
                 }
                 $failure = $null
-                $metricsOptions = @{}
-                if ($case -eq 'metrics-replace') { $metricsOptions = @{MetricsEndpoint='https://new.example'; MetricsHostId='new-monitor'} }
-                if ($case -eq 'metrics-disable') { $metricsOptions = @{DisableMetrics=$true} }
-                try { Invoke-RunnerHostUpdate -Root $installed -Bundle $bundle -ReadyTimeoutSeconds 1 @metricsOptions } catch { $failure = [string]$_ }
+                $options = @{}
+                if ($case -eq 'metrics-replace') { $options = @{MetricsEndpoint='https://new.example'; MetricsHostId='new-monitor'} }
+                if ($case -eq 'metrics-disable') { $options = @{DisableMetrics=$true} }
+                if ($case -in @('memory-replace','start-failure')) { $options.MemoryMiB = '16384' }
+                try { Invoke-RunnerHostUpdate -Root $installed -Bundle $bundle -ReadyTimeoutSeconds 1 @options } catch { $failure = [string]$_ }
                 if ($case -in @('vm-present','job-present','queue-present','agent-mismatch','checksum-mismatch')) {
                     $expected = switch ($case) {
                         'vm-present' { 'blocked by job VM\(s\): motor-ally-blocking-job' }
@@ -329,6 +375,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                 } elseif ($case -in @('start-failure','readiness-failure')) {
                     $expected = if ($case -eq 'start-failure') { 'fixture new service failed to start' } else { 'did not report ready' }
                     if ($failure -notmatch $expected -or $failure -notmatch 'previous payload restored' -or $script:updateStarts -ne 2 -or $script:updateServiceState -cne 'Running' -or $script:updateDefinition.binary -cne 'old-service-command' -or [IO.File]::ReadAllText("$installed\bin\motor-runner.exe") -cne 'old-runner' -or [IO.File]::ReadAllText("$installed\bin\hyperv.ps1") -cne 'old-script') { throw "FAIL update-$case-rolls-back: $failure" }
+                    if ($case -eq 'start-failure' -and ($script:updateStartMemory -join ',') -cne '16384,12288') { throw 'FAIL update-restores-installed-memory-before-restart' }
                 } else {
                     if ($failure -or [IO.File]::ReadAllText("$installed\bin\motor-runner.exe") -cne 'new-runner' -or [IO.File]::ReadAllText("$installed\bin\hyperv.ps1") -cne 'new-script' -or [IO.File]::ReadAllText("$installed\payload-previous\bin\motor-runner.exe") -cne 'old-runner' -or $script:updateServiceState -cne 'Running' -or $script:updateDefinition.binary -notlike '*motor-runner.exe* service *') { throw "FAIL update-$case-swap: $failure" }
                     if ((Get-Acl -LiteralPath "$installed\bin").Sddl -cne $binAcl) { throw "FAIL update-$case-preserves-bridge-acl" }
@@ -339,8 +386,11 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                     foreach ($item in @(Get-Item -LiteralPath "$installed\bin") + @(Get-ChildItem -LiteralPath "$installed\bin" -Recurse)) {
                         if ((Get-Acl -LiteralPath $item.FullName).GetOwner([Security.Principal.SecurityIdentifier]).Value -cne 'S-1-5-32-544') { throw "FAIL update-$case-administrators-owner: $($item.FullName)" }
                     }
-                    if ($case -eq 'manual-rollback') {
-                        Invoke-RunnerHostUpdate -Root $installed -Rollback -ReadyTimeoutSeconds 1
+                    if ($case -eq 'memory-replace') { $expectedMemory = '16384' }
+                    if ($case -in @('manual-rollback','memory-rollback')) {
+                        $options = @{}
+                        if ($case -eq 'memory-rollback') { $expectedMemory = '8192'; $options.MemoryMiB = $expectedMemory }
+                        Invoke-RunnerHostUpdate -Root $installed -Rollback -ReadyTimeoutSeconds 1 @options
                         if ([IO.File]::ReadAllText("$installed\bin\motor-runner.exe") -cne 'old-runner' -or [IO.File]::ReadAllText("$installed\payload-previous\bin\motor-runner.exe") -cne 'new-runner' -or $script:updateDefinition.binary -cne 'old-service-command') { throw 'FAIL update-manual-rollback-restores-previous-payload-and-service' }
                     }
                     if ($case -eq 'legacy-manual-rollback') {
@@ -352,7 +402,11 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                 if ($case -notin @('vm-present','job-present','queue-present','agent-mismatch','checksum-mismatch') -and -not (Test-Path -LiteralPath "$installed\state\ally\qualification-required")) { throw "FAIL update-$case-lost-qualification-gate" }
                 foreach ($path in $preserved) {
                     $full = Join-Path $installed $path
-                    if ([IO.File]::ReadAllText($full) -cne $before[$path][0] -or (Get-Acl -LiteralPath $full).Sddl -cne $before[$path][1]) { throw "FAIL update-$case-preserves-$path" }
+                    if ($path -eq 'vm.toml') {
+                        $expectedBytes = [Text.Encoding]::UTF8.GetBytes(($configTemplate -f $expectedMemory))
+                        if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($full)) -cne [Convert]::ToBase64String($expectedBytes)) { throw "FAIL update-$case-vm-config-bytes" }
+                    } elseif ([IO.File]::ReadAllText($full) -cne $before[$path][0]) { throw "FAIL update-$case-preserves-$path" }
+                    if ((Get-Acl -LiteralPath $full).Sddl -cne $before[$path][1]) { throw "FAIL update-$case-preserves-$path-acl" }
                 }
                 Write-Host "PASS update-$case"
                 $checks++

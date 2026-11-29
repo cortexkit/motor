@@ -4,10 +4,12 @@ param(
     [Parameter(Mandatory)][string]$Root,
     [string]$Job, [string]$Parent, [string]$ParentSha256, [string]$Cache,
     [string]$Nonce, [string]$PeerTargetsJson, [UInt64]$OverlayQuotaBytes = 42949672960,
+    [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB,
     [switch]$LightweightHarvest, [switch]$ReuseVerifiedParent
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($Operation -eq 'Prepare' -and -not $PSBoundParameters.ContainsKey('MemoryMiB')) { throw 'Prepare requires -MemoryMiB from the installed runner configuration' }
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 . "$PSScriptRoot\common.ps1"
 . "$PSScriptRoot\parent-identity.ps1"
@@ -247,7 +249,7 @@ switch ($Operation) {
             New-VHD -Path "$directory\os.vhdx" -ParentPath $Parent -Differencing | Out-Null
             if (-not (Test-Path -LiteralPath $Cache)) { New-VHD -Path $Cache -Dynamic -SizeBytes 100GB | Out-Null }
             @{parent=$Parent; sha256=$ParentSha256; quota=$OverlayQuotaBytes} | ConvertTo-Json | Set-Content "$directory\job.json" -Encoding ascii
-            $vm = New-VM -Name "$prefix$Job" -Generation 2 -MemoryStartupBytes 8GB -VHDPath "$directory\os.vhdx" -Path "$directory\config"
+            $vm = New-VM -Name "$prefix$Job" -Generation 2 -MemoryStartupBytes ([uint64]$MemoryMiB * 1MB) -VHDPath "$directory\os.vhdx" -Path "$directory\config"
             Set-VM -VM $vm -Notes "$owner`:$Job" -ProcessorCount 4 -AutomaticCheckpointsEnabled $false -CheckpointType Disabled -AutomaticStartAction Nothing -AutomaticStopAction TurnOff
             Set-VMMemory -VM $vm -DynamicMemoryEnabled $false
             Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter

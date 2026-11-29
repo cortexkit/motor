@@ -153,7 +153,8 @@ function Write-RunnerUpdateManifest([string]$Directory) {
 
 function Invoke-RunnerHostUpdate {
     param([string]$Root, [string]$Bundle, [switch]$Rollback, [int]$ReadyTimeoutSeconds = 300,
-          [string]$MetricsEndpoint = '', [string]$MetricsHostId = '', [switch]$DisableMetrics)
+          [string]$MetricsEndpoint = '', [string]$MetricsHostId = '', [switch]$DisableMetrics,
+          [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB)
     . "$PSScriptRoot\service-definition.ps1"
     $null = Get-RunnerMetricsArguments $MetricsEndpoint $MetricsHostId
     if ($DisableMetrics -and ($MetricsEndpoint -or $MetricsHostId)) { throw 'DisableMetrics cannot be combined with metrics settings' }
@@ -170,9 +171,18 @@ function Invoke-RunnerHostUpdate {
     if (Test-Path -LiteralPath $previous) { Assert-RunnerPrivateDirectory $previous; Assert-RunnerUpdateTree $previous }
     Import-Module Hyper-V
     Assert-RunnerUpdateIdle $Root
-    $config = Get-Content -LiteralPath "$Root\vm.toml" -Raw
+    $configPath = "$Root\vm.toml"
+    if ($MemoryMiB) { Assert-RunnerUpdateTree $configPath }
+    $config = Get-Content -LiteralPath $configPath -Encoding UTF8 -Raw
     $agent = [regex]::Matches($config, '(?m)^guest_agent_sha256\s*=\s*[''"]([0-9A-Fa-f]{64})[''"]\s*\r?$')
     if ($agent.Count -ne 1) { throw 'Installed parent guest-agent identity is missing; rebuild the parent using the README full uninstall/reinstall path' }
+    $newConfig = $null
+    if ($MemoryMiB) {
+        $field = Get-RunnerVmMemoryField $config
+        if ($field.Value -cne $MemoryMiB) {
+            $newConfig = $config.Remove($field.Index, $field.Length).Insert($field.Index, $MemoryMiB)
+        }
+    }
     if ($Rollback) {
         $source = $previous
         $files = Test-RunnerUpdateManifest $source
@@ -210,6 +220,8 @@ function Invoke-RunnerHostUpdate {
     # directory rename is atomic, without touching state, the parent or caches.
     New-Item -ItemType Directory -Path $next | Out-Null
     $log = "$next\native.jsonl"
+    $stagedConfig = "$next\vm.toml"
+    $savedConfig = "$next\vm.toml.original"
     $movedOld = $false
     $movedNew = $false
     $serviceStopped = $false
@@ -221,6 +233,10 @@ function Invoke-RunnerHostUpdate {
         Set-Content -LiteralPath $log -Value '' -Encoding UTF8
         Set-RunnerUpdatePrivateFile $log
         Protect-RunnerPath $next $log
+        if ($null -ne $newConfig) {
+            [IO.File]::WriteAllText($stagedConfig, $newConfig)
+            Set-Acl -LiteralPath $stagedConfig -AclObject (Get-Acl -LiteralPath $configPath)
+        }
         New-Item -ItemType Directory -Path "$next\bin" | Out-Null
         Protect-RunnerPath "$next\bin" $log
         foreach ($target in $payload.Keys) {
@@ -252,6 +268,9 @@ function Invoke-RunnerHostUpdate {
         Set-RunnerUpdatePrivateFile "$backup\manifest.json"
         Set-RunnerUpdateServiceDefinition $definition $log
         Assert-RunnerQualificationCapable $Root
+        # Swap the config only while the service is stopped. Keep the exact
+        # original for recovery until the new service has proved readiness.
+        if ($null -ne $newConfig) { [IO.File]::Replace($stagedConfig, $configPath, $savedConfig) }
         Set-RunnerServiceRecovery $log
         Start-Service -Name MotorRunner -ErrorAction Stop
         Wait-RunnerUpdateReady $Root $ReadyTimeoutSeconds
@@ -267,6 +286,13 @@ function Invoke-RunnerHostUpdate {
         try {
             if ($movedOld) {
                 Stop-RunnerUpdateService
+                if (Test-Path -LiteralPath $savedConfig) {
+                    if (Test-Path -LiteralPath $configPath) {
+                        [IO.File]::Replace($savedConfig, $configPath, [NullString]::Value)
+                    } else {
+                        Move-Item -LiteralPath $savedConfig -Destination $configPath
+                    }
+                }
                 if ($movedNew) { Move-Item -LiteralPath "$Root\bin" -Destination "$next\failed-bin" }
                 Move-Item -LiteralPath "$oldContainer\bin" -Destination "$Root\bin"
                 Set-RunnerUpdateServiceDefinition $oldDefinition $log

@@ -20,6 +20,7 @@ foreach ($path in @('C:\ProgramData', $Root, "$Root\bin", "$Root\state", "$Root\
 }
 Import-Module Hyper-V
 . "$Root\bin\parent-identity.ps1"
+. "$Root\bin\service-definition.ps1"
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 & icacls.exe $Evidence /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Cannot protect diagnostic evidence directory' }
@@ -212,12 +213,13 @@ No guest password/DPAPI files, registry hives, memory dumps or complete disk are
     $hashMatch = [regex]::Match($config, '(?m)^\s*parent_sha256\s*=\s*[''"]([0-9a-fA-F]{64})[''"]\s*$')
     if (-not $hashMatch.Success) { throw 'Cannot read the configured parent SHA-256' }
     $parentHash = $hashMatch.Groups[1].Value
+    $memoryMiB = (Get-RunnerVmMemoryField $config).Value
     $parentGuard = Open-RunnerVerifiedParent $parent $parentHash "$Root\state\parent-verified.json"
     Save-Json "$Evidence\diagnostic.json" @{job=$job; vm_name=$vmName; parent=$parent; parent_sha256=$parentHash; nonce=$nonce; cache=$cache; service_id=$serviceId.ToString(); connect_attempt_ms=250; boot_deadline_seconds=120; started_utc=$startedUtc.ToString('o')}
     Save-Json "$Evidence\host-agent-binary.json" @{path="$Root\bin\motor-winagent.exe"; sha256=(Get-FileHash -LiteralPath "$Root\bin\motor-winagent.exe" -Algorithm SHA256).Hash}
     # Use installed production setup rather than duplicating its isolation settings.
     $prepared = $true
-    & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $job -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $nonce
+    & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $job -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $nonce -MemoryMiB $memoryMiB
     $vm = Get-VM -Name $vmName
     $vmId = $vm.Id.ToString()
     Save-Json "$Evidence\vm-settings.json" @{

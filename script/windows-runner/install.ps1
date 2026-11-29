@@ -10,6 +10,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$MetricsHostId = '',
     [Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWindow,
     [Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWriter,
+    [Parameter(ParameterSetName='Install')][ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB = '8192',
     [switch]$NoStart,
     [switch]$AdoptSpikeRegistration,
     [switch]$AdoptProvisioningRoot
@@ -233,7 +234,7 @@ baseline = 'ally-hvsock.vhdx'
 parent_sha256 = '$parentHash'
 prep_cargo_sha256 = '$cargoHash'
 guest_agent_sha256 = '$parentAgentHash'
-memory_mib = 8192
+memory_mib = $MemoryMiB
 cpu_set = [0, 1, 2, 3]
 concurrent_jobs = 1
 toolchain_version = 'rustc 1.99.0 + 1.99.1 + 1.100.0 (Windows MSVC; default/stable 1.99.0)'

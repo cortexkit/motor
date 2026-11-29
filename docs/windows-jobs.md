@@ -448,6 +448,10 @@ fails before reporting an exit code, the outcome is `outcome_unknown`. Tests:
 
 ## 7. Start, cancel and restart
 
+The Hyper-V job VM has 4 vCPUs. Its memory is set per machine at install time:
+8–16 GiB in 1 GiB increments (default 8 GiB). An update keeps the installed
+value unless the operator supplies `-MemoryMiB`. Jobs cannot choose the VM's memory.
+
 Before creating a Hyper-V job VM, the runner checks that the host has enough
 available physical memory for the configured VM RAM plus 1 GiB for the host.
 If memory is short, the job stays queued with `waiting_on=host_memory` and

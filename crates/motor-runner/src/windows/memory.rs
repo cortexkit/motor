@@ -3,6 +3,19 @@ use crate::engine::Config;
 #[cfg(test)]
 pub(crate) type Probe = std::sync::Arc<dyn Fn() -> std::io::Result<u64> + Send + Sync>;
 
+// Size Hyper-V job VMs in whole GiB to fit the supported Windows hosts.
+#[cfg(any(windows, test))]
+pub(super) const MIN_MEMORY_MIB: u64 = 8192;
+#[cfg(any(windows, test))]
+pub(super) const MAX_MEMORY_MIB: u64 = 16384;
+#[cfg(any(windows, test))]
+pub(super) const MEMORY_STEP_MIB: u64 = 1024;
+
+#[cfg(any(windows, test))]
+pub(super) fn hyperv_memory_mib_allowed(mib: u64) -> bool {
+    (MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&mib) && mib.is_multiple_of(MEMORY_STEP_MIB)
+}
+
 #[cfg(any(windows, test))]
 const MIB: u64 = 1024 * 1024;
 // Leave physical memory for the host and Hyper-V beyond the guest's RAM.
@@ -57,4 +70,23 @@ fn available_physical_bytes() -> std::io::Result<u64> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(status.ullAvailPhys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hyperv_memory_mib_allowed;
+
+    #[test]
+    fn hyperv_memory_accepts_supported_sizes() {
+        for mib in [8192, 12288, 16384] {
+            assert!(hyperv_memory_mib_allowed(mib), "should accept {mib} MiB");
+        }
+    }
+
+    #[test]
+    fn hyperv_memory_refuses_unsupported_sizes() {
+        for mib in [7168, 16385, 17408, 9000] {
+            assert!(!hyperv_memory_mib_allowed(mib), "should refuse {mib} MiB");
+        }
+    }
 }
