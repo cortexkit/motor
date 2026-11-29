@@ -1,6 +1,24 @@
-// Use a monotonic clock and sample against it so the work done by each poll
-// does not extend the observation window or accumulate timing drift.
-pub(super) const COMMAND: &str = r#"poll_status=0
+// The two volume losses seen in real jobs came while a build was writing to
+// the build volume, so a background writer keeps it busy for the whole
+// observation: repeated offline Cargo builds of the probe package and 16 MiB
+// files created and deleted beside them. Its failures are ignored; the poll
+// below is what reports the volume's state.
+//
+// The poll uses a monotonic clock and samples against it so the work done by
+// each poll does not extend the observation window or accumulate timing drift.
+pub(super) const COMMAND: &str = r#"(
+  end=$((SECONDS + 118)); n=0
+  while [ "$SECONDS" -lt "$end" ]; do
+    cargo build --offline -q
+    rm -rf "$CARGO_TARGET_DIR/debug"
+    d="$CARGO_TARGET_DIR/io-$((n % 8))"
+    mkdir -p "$d" && /bin/dd if=/dev/zero of="$d/blob" bs=1048576 count=16
+    rm -rf "$d"
+    n=$((n + 1))
+  done
+) > /dev/null 2>&1 &
+writer=$!
+poll_status=0
 /usr/bin/perl - <<'MOTOR_GRAPHICS_POLL' || poll_status=$?
 use strict;
 use warnings;
@@ -54,6 +72,8 @@ for (my $sample_ms = 0; ; $sample_ms += $interval_ms) {
     last if $sample_ms == $duration_ms;
 }
 MOTOR_GRAPHICS_POLL
+kill "$writer" 2>/dev/null
+wait "$writer" 2>/dev/null
 printf '%s\n' 'graphics-log: last 5 minutes, up to 300 lines (including any refusal)'
 /usr/bin/log show --last 5m --style compact --predicate 'process IN {"diskarbitrationd", "loginwindow", "WindowServer"} OR eventMessage CONTAINS[c] "unmount" OR eventMessage CONTAINS[c] "eject" OR eventMessage CONTAINS[c] "dissent" OR eventMessage CONTAINS[c] "mount"' 2>&1 | /usr/bin/tail -n 300 || true
 exit "$poll_status"
@@ -118,6 +138,10 @@ mod tests {
     #[test]
     fn graphics_command_polls_mount_and_processes_then_shows_bounded_logs() {
         for expected in [
+            "cargo build --offline -q",
+            "of=\"$d/blob\" bs=1048576 count=16",
+            "writer=$!",
+            "kill \"$writer\"",
             "CLOCK_MONOTONIC",
             "my $interval_ms = 100;",
             "my $duration_ms = 120_000;",
