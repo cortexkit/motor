@@ -234,6 +234,7 @@ async fn users_runner_hello_matches_pre_mapping_bytes() {
             gate_jobs: true,
             return_paths: true,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: true,
             queue_move: false,
             sibling_paths: true,

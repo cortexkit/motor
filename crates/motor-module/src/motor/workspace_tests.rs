@@ -36,6 +36,7 @@ impl Connector for DropPeer {
                         platforms: vec!["linux".into()],
                         return_paths: true,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,

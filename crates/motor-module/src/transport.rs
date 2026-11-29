@@ -1367,6 +1367,7 @@ mod macos_command_tests {
 }
 
 pub(crate) struct Channel {
+    pub job_vm_memory_mib: Option<u64>,
     pub return_paths: bool,
     /// The runner's Hello advertised chunked returned files.
     pub return_chunked: bool,
@@ -1446,6 +1447,7 @@ impl Channel {
             &Frame::Hello {
                 return_paths: false,
                 return_chunked_max_bytes: None,
+                job_vm_memory_mib: None,
                 return_chunked: false,
                 queue_move: false,
                 sibling_paths: false,
@@ -1569,7 +1571,7 @@ impl Channel {
                     advance(&mut attempt, UnreachableStep::HelloSend);
                     let mut channel = Self::new(pipe);
                     channel
-                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, return_chunked: false, queue_move: false, sibling_paths: false, protocol_version: PROTOCOL_VERSION,
+                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, protocol_version: PROTOCOL_VERSION,
                         started: true,
                         default_branch_tip: true,
                         gate_jobs: true,
@@ -1582,10 +1584,11 @@ impl Channel {
                     match channel.next().await.map_err(|error| {
                         AttemptFailure::Step(UnreachableStep::HelloRecv, error.to_string())
                     })? {
-                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, queue_move, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, .. })
+                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, queue_move, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, job_vm_memory_mib, .. })
                             if protocol_version == PROTOCOL_VERSION =>
                         {
                             channel.platforms = platforms;
+                            channel.job_vm_memory_mib = job_vm_memory_mib;
                             channel.gate_jobs = gate_jobs;
                             channel.queue_move = queue_move;
                             channel.return_paths = return_paths;
@@ -1753,6 +1756,7 @@ impl Channel {
             }
         });
         Self {
+            job_vm_memory_mib: None,
             gate_jobs: false,
             return_paths: false,
             return_chunked: false,
@@ -1894,6 +1898,7 @@ mod hello_tests {
                         gate_jobs: true,
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: true,
@@ -1933,6 +1938,7 @@ mod hello_tests {
                 &Frame::Hello {
                     return_paths: false,
                     return_chunked_max_bytes: None,
+                    job_vm_memory_mib: None,
                     return_chunked: false,
                     queue_move: false,
                     sibling_paths: false,
@@ -1968,6 +1974,7 @@ mod hello_tests {
                     &Frame::Hello {
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: capable,

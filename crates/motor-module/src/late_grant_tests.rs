@@ -103,6 +103,7 @@ impl Connector for Runner {
                         default_branch_tip: false,
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib: None,
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,

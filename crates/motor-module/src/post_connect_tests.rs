@@ -135,6 +135,7 @@ async fn connected_channel() -> (Channel, tokio::io::DuplexStream) {
             &mut peer,
             &Frame::Hello {
                 return_chunked_max_bytes: None,
+                job_vm_memory_mib: None,
                 protocol_version: PROTOCOL_VERSION,
                 started: true,
                 return_paths: false,

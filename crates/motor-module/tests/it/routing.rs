@@ -92,6 +92,7 @@ struct RoutingPeer {
     fail_windows: AtomicBool,
     ally_behavior: AtomicUsize,
     last_behavior: AtomicUsize,
+    job_vm_memory_mib: Mutex<std::collections::HashMap<String, u64>>,
     queued: Arc<tokio::sync::Notify>,
     queue_release: Arc<tokio::sync::Semaphore>,
     queue_cancelled: tokio::sync::watch::Sender<bool>,
@@ -124,6 +125,7 @@ impl RoutingPeer {
             fail_windows: AtomicBool::new(false),
             ally_behavior: AtomicUsize::new(0),
             last_behavior: AtomicUsize::new(0),
+            job_vm_memory_mib: Mutex::default(),
             queued: Arc::new(tokio::sync::Notify::new()),
             queue_release: Arc::new(tokio::sync::Semaphore::new(0)),
             queue_cancelled: tokio::sync::watch::channel(false).0,
@@ -223,6 +225,12 @@ impl Connector for RoutingPeer {
             self.linux_status.clone()
         };
         let frames = self.frames.clone();
+        let job_vm_memory_mib = self
+            .job_vm_memory_mib
+            .lock()
+            .unwrap()
+            .get(instance)
+            .copied();
         let module_state = self.module_state.clone();
         let instance = instance.to_owned();
         let cut_attaches = self.cut_attaches.clone();
@@ -266,6 +274,7 @@ impl Connector for RoutingPeer {
                     &Frame::Hello {
                         return_paths: false,
                         return_chunked_max_bytes: None,
+                        job_vm_memory_mib,
                         return_chunked: false,
                         queue_move: move_queue.as_ref().is_some_and(|queue| queue.capable),
                         sibling_paths: false,
@@ -645,6 +654,29 @@ fn ordered(config: Config) -> Config {
     }
 }
 
+fn ordered_with_memory(
+    f: &Fixture,
+    peer: &RoutingPeer,
+    ally: Option<u64>,
+    last: Option<u64>,
+) -> Config {
+    peer.job_vm_memory_mib.lock().unwrap().extend(
+        [("ally-windows", ally), ("windows", last)]
+            .into_iter()
+            .filter_map(|(name, memory)| memory.map(|memory| (name.to_owned(), memory))),
+    );
+    Config {
+        memory_sizes: true,
+        ..ordered(f.config.clone())
+    }
+}
+
+fn windows_memory_request(f: &Fixture) -> RunRequest {
+    f.request("true")
+        .with_platform(Platform::Windows)
+        .with_memory_mib(16_384)
+}
+
 struct SigningFaultPeer {
     peer: Arc<RoutingPeer>,
     code: &'static str,
@@ -924,6 +956,85 @@ async fn ordered_windows_unreachable_handshake_falls_through_within_three_second
     let fallback = visits[1].at.duration_since(visits[0].at);
     assert!(fallback >= Duration::from_secs(3), "{fallback:?}");
     assert!(fallback < Duration::from_secs(6), "{fallback:?}");
+}
+
+#[tokio::test]
+async fn ordered_windows_memory_skips_small_and_unreported_runners() {
+    for reported in [Some(8_192), None] {
+        let f = Fixture::new(Cut::None, 28).await;
+        let peer = RoutingPeer::new(&f);
+        peer.ally_behavior.store(18, Ordering::SeqCst);
+        peer.last_behavior.store(18, Ordering::SeqCst);
+        let motor = peer.motor(ordered_with_memory(&f, &peer, reported, Some(16_384)));
+        let stream = motor.run(windows_memory_request(&f)).unwrap();
+        let id = stream.job_id;
+        let records = collect(stream).await;
+        assert!(
+            matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::Exit { code: 0 }),
+            "{records:?}",
+        );
+        assert_eq!(
+            peer.dispatches.lock().unwrap().runs,
+            [(id, id, String::from("windows"))]
+        );
+    }
+}
+
+#[tokio::test]
+async fn ordered_windows_memory_queues_on_last_fitting_runner() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let peer = RoutingPeer::new(&f);
+    peer.ally_behavior.store(7, Ordering::SeqCst);
+    let motor = peer.motor(ordered_with_memory(&f, &peer, Some(16_384), Some(8_192)));
+    let mut stream = motor.run(windows_memory_request(&f)).unwrap();
+    assert_windows_queued(&peer, &mut stream).await;
+    let id = stream.job_id;
+    assert_eq!(
+        peer.dispatches.lock().unwrap().runs,
+        [(id, id, String::from("ally-windows"))]
+    );
+    peer.queue_release.add_permits(1);
+    assert_windows_queue_completes(stream).await;
+}
+
+#[tokio::test]
+async fn ordered_windows_memory_no_fit_refuses_without_upload() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let peer = RoutingPeer::new(&f);
+    let motor = peer.motor(ordered_with_memory(&f, &peer, Some(8_192), None));
+    let records = collect(motor.run(windows_memory_request(&f)).unwrap()).await;
+    let [StreamRecord::Terminal(terminal)] = records.as_slice() else {
+        panic!("expected a refusal without acceptance: {records:?}");
+    };
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::RequestRejected
+        }
+    );
+    assert_eq!(terminal.ran, Some(Ran::None));
+    let detail = terminal.refusal_detail().unwrap();
+    for expected in ["16384 MiB", "ally: 8192 MiB", "build-server: unknown"] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    assert!(
+        peer.frames.lock().unwrap().is_empty(),
+        "not even Have should be sent"
+    );
+}
+
+#[tokio::test]
+async fn ordered_windows_memory_unanswered_hello_keeps_placement_wait() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let peer = RoutingPeer::new(&f);
+    peer.last_behavior.store(1, Ordering::SeqCst);
+    let motor = peer.motor(ordered_with_memory(&f, &peer, Some(8_192), Some(16_384)));
+    let mut request = windows_memory_request(&f);
+    request.queue_wait_limit_s = Some(1);
+    let records = collect(motor.run(request).unwrap()).await;
+    assert!(matches!(records.as_slice(), [StreamRecord::Terminal(t)]
+        if t.ran == Some(Ran::None) && t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded }));
+    assert!(peer.frames.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

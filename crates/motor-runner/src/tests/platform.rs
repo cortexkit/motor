@@ -213,6 +213,7 @@ async fn platform_connect(socket: &Path, kind: BackendKind, started: bool) -> Un
         &Frame::Hello {
             return_paths: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
@@ -234,7 +235,7 @@ async fn platform_connect(socket: &Path, kind: BackendKind, started: bool) -> Un
                 .as_slice()
         }
         (BackendKind::WindowsVm, true) => {
-            br#"{"type":"hello","protocol_version":1,"started":true,"queue_move":true,"return_paths":true,"return_chunked":true,"platforms":["windows"]}"#
+            br#"{"type":"hello","protocol_version":1,"job_vm_memory_mib":16384,"started":true,"queue_move":true,"return_paths":true,"return_chunked":true,"platforms":["windows"]}"#
                 .as_slice()
         }
         (BackendKind::MacosVm, true) => br#"{"type":"hello","protocol_version":1,"started":true,"return_paths":true,"return_chunked":true,"platforms":["macos"]}"#.as_slice(),

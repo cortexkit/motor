@@ -453,6 +453,9 @@ define_frames! {
     TerminalStored { jti: Uuid },
     Hello {
         protocol_version: u32,
+        /// Fixed memory of each job VM in MiB; absence means unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_vm_memory_mib: Option<u64>,
         /// Opt in to sequenced Started records; absence preserves the legacy output cursor.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         started: bool,

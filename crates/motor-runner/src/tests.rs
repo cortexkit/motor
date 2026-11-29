@@ -1950,6 +1950,7 @@ async fn connect_with_sibling_paths(socket: &Path, sibling_paths: bool) -> UnixS
         &Frame::Hello {
             return_paths: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
@@ -1968,6 +1969,7 @@ async fn connect_with_sibling_paths(socket: &Path, sibling_paths: bool) -> UnixS
             return_paths: true,
             queue_move: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: true,
             sibling_paths,
             protocol_version: PROTOCOL_VERSION,
@@ -2159,6 +2161,7 @@ fn blocking_hello(socket: &Path) -> io::Result<std::os::unix::net::UnixStream> {
         &Frame::Hello {
             return_paths: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,

@@ -1767,6 +1767,7 @@ async fn hosted_client_wire_exchange_accepts_pinned_runner_hello_and_runs_after_
         &Frame::Hello {
             return_paths: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
@@ -1856,6 +1857,7 @@ async fn slow_first_account_copy_is_outside_boot_clock_and_not_adoptable() {
         &Frame::Hello {
             return_paths: false,
             return_chunked_max_bytes: None,
+            job_vm_memory_mib: None,
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,

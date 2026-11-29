@@ -62,6 +62,7 @@ fn hello_empty_platforms_keep_both_legacy_wire_shapes() {
             frame,
             Frame::Hello {
                 return_chunked_max_bytes: None,
+                job_vm_memory_mib: None,
                 protocol_version: 1,
                 return_paths: false,
                 return_chunked: false,
@@ -90,6 +91,7 @@ fn windows_hello_advertises_explicit_platforms() {
     let hello = Frame::Hello {
         return_paths: false,
         return_chunked_max_bytes: None,
+        job_vm_memory_mib: None,
         return_chunked: false,
         queue_move: false,
         sibling_paths: false,

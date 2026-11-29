@@ -297,6 +297,46 @@ async fn sole_queued_windows_job_moves_and_keeps_its_caller_id() {
 }
 
 #[tokio::test]
+async fn queued_windows_memory_job_never_moves_to_a_small_runner() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let mut peer = RoutingPeer::new(&f);
+    let queue = Arc::new(MoveQueue::new(MoveReply::Withdrawn, true));
+    Arc::get_mut(&mut peer).unwrap().move_queue = Some(queue.clone());
+    peer.ally_behavior.store(5, Ordering::SeqCst);
+    let motor = peer.motor(ordered_with_memory(&f, &peer, Some(16_384), Some(16_384)));
+    let mut request = windows_memory_request(&f);
+    request.queue_wait_limit_s = Some(5);
+    let stream = motor.run(request).unwrap();
+    let id = stream.job_id;
+    wait(&queue.attached, "queued attachment").await;
+    // The formerly busy runner is now free, but has restarted with a smaller VM.
+    peer.job_vm_memory_mib
+        .lock()
+        .unwrap()
+        .insert("ally-windows".into(), 8192);
+    peer.ally_behavior.store(18, Ordering::SeqCst);
+    let records = refresh_until(&queue, &[id], collect_done(stream)).await;
+    assert_refused(&records, id, RefusalReason::QueueWaitExceeded);
+    assert_eq!(
+        peer.dispatches.lock().unwrap().runs,
+        [(id, id, String::from("windows"))]
+    );
+    assert!(!peer.frames.lock().unwrap().iter().any(|frame| matches!(frame,
+        Frame::Withdraw { reason: Some(RefusalReason::Unknown(reason)), .. } if reason == QUEUE_MOVE_REASON
+    )));
+    assert!(
+        peer.visits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.instance == "ally-windows")
+            .count()
+            > 2,
+        "must probe the earlier runner after queue admission"
+    );
+}
+
+#[tokio::test]
 async fn windows_move_racing_start_leaves_job_in_place_and_releases_permit() {
     let f = Fixture::new(Cut::None, 28).await;
     let (peer, queue, _, motor) = setup(&f, MoveReply::Started, true);

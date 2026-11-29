@@ -102,6 +102,8 @@ pub(crate) mod submission_key;
 mod upload_activity_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod upload_cancel_tests;
+mod windows_placement;
+use windows_placement::{windows_memory_fits, windows_memory_refusal};
 
 struct Submission {
     motor: Motor,
@@ -136,6 +138,21 @@ struct PlacementQueue {
     accepted: bool,
     retry_delay: Duration,
     windows_move: Option<WindowsMove>,
+    windows_memory: Option<WindowsMemoryPlacement>,
+}
+
+struct WindowsMemoryPlacement {
+    requested_mib: u64,
+    candidates: Vec<usize>,
+}
+
+impl PlacementQueue {
+    fn last_windows_runner(&self, configured: usize) -> Option<usize> {
+        match &self.windows_memory {
+            Some(memory) => memory.candidates.last().copied(),
+            None => configured.checked_sub(1),
+        }
+    }
 }
 
 struct WindowsMove {
@@ -1364,21 +1381,21 @@ impl Motor {
                     accepted: false,
                     retry_delay: Duration::from_secs(5),
                     windows_move: None,
+                    windows_memory: request
+                        .memory_mib
+                        .filter(|_| {
+                            request.platform == Some(Platform::Windows)
+                                && !self.config.windows_runners.is_empty()
+                        })
+                        .map(|requested_mib| WindowsMemoryPlacement {
+                            requested_mib,
+                            candidates: Vec::new(),
+                        }),
                 }
             });
         // A zero queue budget still permits one immediate admission attempt.
         let mut first_attempt = true;
         loop {
-            let windows_last = placement_queue
-                .as_ref()
-                .is_some_and(|queue| queue.cycle_windows)
-                && self
-                    .storage
-                    .job(id)
-                    .and_then(|job| job.windows_runner)
-                    .is_some_and(|runner| {
-                        runner.name == self.config.windows_runners.last().unwrap().name
-                    });
             if let Some(queue) = &mut placement_queue {
                 let delayed = queue.retry_at.is_some();
                 if let Some(retry_at) = queue.retry_at.take() {
@@ -1406,6 +1423,58 @@ impl Motor {
                         .refused(id, RefusalReason::QueueWaitExceeded, None, None, tx)
                         .await;
                 }
+                if let Some(memory) = queue
+                    .windows_memory
+                    .as_mut()
+                    .filter(|memory| memory.candidates.is_empty())
+                {
+                    progress.phase(ProgressPhase::Connect);
+                    let reports = tokio::select! {
+                        biased;
+                        _ = WindowsPlacement::cancelled(queue.windows.as_deref()) => {
+                            return self.cancel_windows_placement(id, tx).await;
+                        },
+                        _ = tx.closed() => return Err(io::Error::other("caller detached")),
+                        reports = self.windows_memory_reports(self.build_server_id(id)) => reports,
+                    };
+                    let requested_mib = memory.requested_mib;
+                    memory
+                        .candidates
+                        .extend(reports.iter().enumerate().filter_map(
+                            |(index, report)| match report {
+                                Ok(size) if windows_memory_fits(*size, Some(requested_mib)) => {
+                                    Some(index)
+                                }
+                                _ => None,
+                            },
+                        ));
+                    let Some(&first) = memory.candidates.first() else {
+                        if reports.iter().all(Result::is_ok) {
+                            let reported =
+                                self.config.windows_runners.iter().zip(reports).map(
+                                    |(runner, report)| (runner.name.as_str(), report.unwrap()),
+                                );
+                            return self
+                                .refused(
+                                    id,
+                                    RefusalReason::RequestRejected,
+                                    Some(snapshots.main.tree_hash.clone()),
+                                    Some(windows_memory_refusal(requested_mib, reported)),
+                                    tx,
+                                )
+                                .await;
+                        }
+                        // A nonresponse is not evidence that the runner is too small.
+                        queue.retry_at = Some(tokio::time::Instant::now() + queue.retry_delay);
+                        first_attempt = false;
+                        continue;
+                    };
+                    if self.windows_runner_index(id) != Some(first)
+                        && !self.rebind_windows_placement(id, queue, first)?
+                    {
+                        return self.cancel_windows_placement(id, tx).await;
+                    }
+                }
             }
             first_attempt = false;
             if !self
@@ -1428,47 +1497,30 @@ impl Motor {
                 return Ok(());
             }
             if let Some(queue) = &mut placement_queue {
+                let mut windows_last = false;
                 if queue.cycle_windows {
-                    let current = self
-                        .storage
-                        .job(id)
-                        .and_then(|job| job.windows_runner)
-                        .unwrap();
                     let index = self
-                        .config
-                        .windows_runners
-                        .iter()
-                        .position(|runner| runner.name == current.name)
-                        .unwrap();
-                    let next_index = queue.windows_move.as_ref().map_or_else(
-                        || (index + 1) % self.config.windows_runners.len(),
-                        |moved| moved.index,
-                    );
-                    let next = &self.config.windows_runners[next_index];
-                    // Runners retain refusals by destination ID. A proven
-                    // before-start retry needs a new ID, durably mapped with its
-                    // endpoint before another Run can be sent.
-                    let rebind = || {
-                        self.storage.bind_windows_retry(
-                            id,
-                            next.clone(),
-                            queue.run_sent.then(Uuid::now_v7),
-                            u64::try_from(
-                                queue
-                                    .deadline
-                                    .saturating_duration_since(tokio::time::Instant::now())
-                                    .as_millis()
-                                    .div_ceil(1000),
-                            )
-                            .unwrap_or(u64::MAX),
-                        )
-                    };
-                    if let Some(windows) = &queue.windows {
-                        if !windows.retry(rebind)? {
-                            return self.cancel_windows_placement(id, tx).await;
+                        .windows_runner_index(id)
+                        .expect("configured Windows runner");
+                    let configured = self.config.windows_runners.len();
+                    windows_last = queue.last_windows_runner(configured) == Some(index);
+                    let next_index = if let Some(moved) = &queue.windows_move {
+                        moved.index
+                    } else if let Some(memory) = &mut queue.windows_memory {
+                        if let Some(&next) = memory.candidates.iter().find(|&&next| next > index) {
+                            next
+                        } else {
+                            // Rediscover runner sizes at the next pass, including peers
+                            // that did not answer this time.
+                            memory.candidates.clear();
+                            index
                         }
                     } else {
-                        rebind()?;
+                        (index + 1) % configured
+                    };
+                    let next = &self.config.windows_runners[next_index];
+                    if !self.rebind_windows_placement(id, queue, next_index)? {
+                        return self.cancel_windows_placement(id, tx).await;
                     }
                     if queue.windows_move.is_some() && progress.enabled() {
                         let name: String = next.name.chars().take(120).collect();
@@ -1596,19 +1648,21 @@ impl Motor {
                 .and_then(|j| j.windows_runner)
                 .expect("Windows binding exists")
         });
-        let windows_runner_index = windows_runner.as_ref().map(|runner| {
-            self.config
-                .windows_runners
-                .iter()
-                .position(|r| r.name == runner.name)
-                .expect("configured Windows runner")
-        });
-        let probe_windows_capacity =
-            windows_runner_index.is_some_and(|index| index + 1 < self.config.windows_runners.len());
+        let windows_runner_index = windows_runner
+            .as_ref()
+            .and_then(|runner| self.windows_runner_named(&runner.name));
+        let configured = self.config.windows_runners.len();
+        let last_windows_runner = placement_queue.as_ref().map_or_else(
+            || configured.checked_sub(1),
+            |queue| queue.last_windows_runner(configured),
+        );
+        let has_next_windows_runner = windows_runner_index
+            .zip(last_windows_runner)
+            .is_some_and(|(index, last)| index < last);
         let reserved_move = placement_queue
             .as_mut()
             .and_then(|queue| queue.windows_move.take());
-        let probe_windows_capacity = probe_windows_capacity && reserved_move.is_none();
+        let probe_windows_capacity = has_next_windows_runner && reserved_move.is_none();
         // Reserve earlier runners before probing so callers cannot all observe
         // the same free slot. The last runner owns the queue: do not reserve a
         // local permit across its queue wait or reject it based on a busy probe.
@@ -1798,7 +1852,7 @@ impl Motor {
                     }
                     if explicit_windows
                         && reason != RefusalReason::RunnerAuthenticationFailed
-                        && (self.has_next_windows_runner(id)
+                        && (has_next_windows_runner
                             || windows_retryable_refusal(&reason, detail.as_deref()))
                     {
                         return Ok(true);
@@ -1816,6 +1870,31 @@ impl Motor {
                         .map(|_| false);
                 }
             };
+            if windows && !windows_memory_fits(channel.job_vm_memory_mib, request.memory_mib) {
+                if explicit_windows {
+                    // The runner may have restarted with a different VM size
+                    // between discovery and the job channel's handshake.
+                    return Ok(true);
+                }
+                let name = self
+                    .config
+                    .windows_runner_instance
+                    .as_deref()
+                    .unwrap_or("windows");
+                return self
+                    .refused(
+                        id,
+                        RefusalReason::RequestRejected,
+                        Some(snapshots.main.tree_hash.clone()),
+                        Some(windows_memory_refusal(
+                            request.memory_mib.expect("a stated memory did not fit"),
+                            [(name, channel.job_vm_memory_mib)],
+                        )),
+                        tx,
+                    )
+                    .await
+                    .map(|_| false);
+            }
             // Bundle bytes move only after Accepted. Preparing local manifests
             // is not an upload phase and must not extend the connect phase.
             progress.clear();
@@ -1898,7 +1977,7 @@ impl Motor {
                     .iter()
                     .any(|platform| platform == required_platform)
             {
-                if explicit_windows && self.has_next_windows_runner(id) {
+                if explicit_windows && has_next_windows_runner {
                     return Ok(true);
                 }
                 return self
@@ -3502,7 +3581,7 @@ impl Motor {
                         {
                             windows_move_retry_at = now + Duration::from_secs(2);
                             let moved = tokio::select! {
-                                moved = self.try_windows_queue_move(id, build_server_id, deadline.min(queue.deadline)) => moved,
+                                moved = self.try_windows_queue_move(id, build_server_id, deadline.min(queue.deadline), queue) => moved,
                                 _ = tx.closed() => return Err(io::Error::other("caller detached")),
                             };
                             if let Some(moved) = moved {
@@ -4269,88 +4348,6 @@ impl Motor {
             target,
         })
     }
-    async fn try_windows_queue_move(
-        &self,
-        id: Uuid,
-        destination: Uuid,
-        deadline: tokio::time::Instant,
-    ) -> Option<WindowsMove> {
-        let (last, earlier) = self.config.windows_runners.split_last()?;
-        let bound = self.storage.job(id)?.windows_runner?;
-        if &bound != last || self.pending(id) {
-            return None;
-        }
-        let probe_deadline = || deadline.min(tokio::time::Instant::now() + WINDOWS_PROBE_TIMEOUT);
-        let mut free = None;
-        for (index, runner) in earlier.iter().enumerate() {
-            if tokio::time::Instant::now() >= deadline {
-                return None;
-            }
-            let Ok(permit) = self.windows_slots[index].clone().try_acquire_owned() else {
-                continue;
-            };
-            let connector = self.connector_for_target(runner.target());
-            let verified = tokio::time::timeout_at(probe_deadline(), async {
-                let Ok(mut channel) = open_for_request(connector.as_ref(), destination).await
-                else {
-                    return false;
-                };
-                probe_windows_status(&mut channel)
-                    .await
-                    .is_ok_and(|status| !windows_busy(&status, runner.max_concurrent))
-            })
-            .await;
-            if matches!(verified, Ok(true)) {
-                free = Some(WindowsMove { index, permit });
-                break;
-            }
-        }
-        let moved = free?;
-        tokio::time::timeout_at(probe_deadline(), async {
-            let connector = self.connector_for_target(last.target());
-            let mut status_channel = open_for_request(connector.as_ref(), destination)
-                .await
-                .ok()?;
-            // The runner does not report which queued job runs next. A sole pending job is
-            // unambiguous, and the runner checks the count again at withdrawal.
-            if !status_channel.queue_move
-                || probe_windows_status(&mut status_channel)
-                    .await
-                    .ok()?
-                    .queue_depth
-                    != 1
-            {
-                return None;
-            }
-            drop(status_channel);
-            // A dedicated exchange cannot mistake a deadline withdrawal's
-            // reply for permission to resubmit the command.
-            let mut channel = open_for_request(connector.as_ref(), destination)
-                .await
-                .ok()?;
-            if !channel.queue_move || self.pending(id) || tokio::time::Instant::now() >= deadline {
-                return None;
-            }
-            channel
-                .send(Frame::Withdraw {
-                    job_id: destination,
-                    reason: Some(RefusalReason::Unknown(QUEUE_MOVE_REASON.into())),
-                    spill: false,
-                })
-                .await
-                .ok()?;
-            matches!(
-                channel.next_job().await,
-                Ok(Incoming::Frame(Frame::WithdrawReply {
-                    outcome: WithdrawOutcome::Withdrawn
-                }))
-            )
-            .then_some(moved)
-        })
-        .await
-        .ok()
-        .flatten()
-    }
     fn connector_for_job(&self, id: Uuid) -> io::Result<Arc<dyn Connector>> {
         let job = self.storage.job(id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "job not recorded by this client")
@@ -4364,26 +4361,14 @@ impl Motor {
         let target = self.config.stored_target(job.runner_instance.as_deref())?;
         Ok(self.connector_for_target(target))
     }
-    fn has_next_windows_runner(&self, id: Uuid) -> bool {
-        let Some(current) = self.storage.job(id).and_then(|j| j.windows_runner) else {
-            return false;
-        };
-        let next = self
-            .config
-            .windows_runners
-            .iter()
-            .position(|r| r.name == current.name)
-            .and_then(|index| self.config.windows_runners.get(index + 1));
-        next.is_some()
-    }
 }
 
 pub(crate) fn memory_platform_refusal(
     memory_mib: Option<u64>,
     platform: Option<&Platform>,
 ) -> Option<&'static str> {
-    (memory_mib.is_some() && matches!(platform, Some(Platform::Windows | Platform::Macos)))
-        .then_some("memory_mib is supported only for Linux jobs")
+    (memory_mib.is_some() && matches!(platform, Some(Platform::Macos)))
+        .then_some("memory_mib is not supported for macOS jobs")
 }
 
 pub(crate) const WINDOWS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -4692,6 +4677,7 @@ mod delivery_tests {
                         &Frame::Hello {
                             return_paths: false,
                             return_chunked_max_bytes: None,
+                            job_vm_memory_mib: None,
                             return_chunked: false,
                             queue_move: false,
                             sibling_paths: false,
