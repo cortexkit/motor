@@ -302,6 +302,9 @@ mod native {
                     .with_build_disk_bus(DiskBus::parse(bus)?),
                 None,
             ),
+            ["build-disk-probe-graphics-job", request] => {
+                run_job(probe::graphics_plan(serde_json::from_str(request)?)?, None)
+            }
             ["metal-probe-job", mode, request] => {
                 let plan = metal::Mode::parse(mode)?.plan(serde_json::from_str(request)?)?;
                 let boot_timing = metal::timing_path(&plan.request().clone);
@@ -311,12 +314,23 @@ mod native {
             ["image-build", image, restore] => unsafe {
                 image_build(Path::new(image), Some(Path::new(restore)))
             },
-            ["build-disk-probe", image, work] => {
-                motor_macvm::probe::run(Path::new(image), Path::new(work))
+            ["build-disk-probe", image, work] => probe::run(Path::new(image), Path::new(work)),
+            [
+                "build-disk-probe",
+                image,
+                work,
+                "--graphics",
+                "--boots",
+                boots,
+            ] => {
+                let boots = boots
+                    .parse()
+                    .map_err(|_| error("--boots must be a positive integer"))?;
+                probe::run_graphics(Path::new(image), Path::new(work), boots)
             }
             ["metal-probe", args @ ..] => metal::run(args),
             _ => Err(error(
-                "usage: motor-macvm job <request-json> | image-build <image-directory> [<restore.ipsw>] | build-disk-probe <sealed-image> <new-work-directory> | metal-probe <sealed-image> <new-work-directory>",
+                "usage: motor-macvm job <request-json> | image-build <image-directory> [<restore.ipsw>] | build-disk-probe <sealed-image> <new-work-directory> [--graphics --boots N] | metal-probe <sealed-image> <new-work-directory>",
             )),
         }
     }
