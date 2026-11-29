@@ -73,28 +73,19 @@ async fn move_withdraw_does_not_acknowledge_an_expired_job_or_deadline_tombstone
 }
 
 #[tokio::test]
-async fn move_withdraw_leaves_two_pending_jobs_untouched() {
+async fn move_withdraw_takes_only_the_front_of_two_pending_jobs() {
     let f = Fixture::new();
     let runner = test_runner(&f);
-    for workspace in ["first", "second"] {
+    let [front, behind] = ["first", "second"].map(|workspace| {
         let (request, bytes) = job_at(&f, workspace, "true");
         f.submit(&runner, &request, &bytes);
         assert_eq!(runner.job_status(request.job_id).unwrap().state, "queued");
-    }
-    let ids = runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .jobs
-        .keys()
-        .copied()
-        .collect::<Vec<_>>();
-    assert_eq!(ids.len(), 2);
-    for id in ids {
-        assert_eq!(move_withdraw(&runner, id), WithdrawOutcome::Started);
-        assert_eq!(runner.job_status(id).unwrap().state, "queued");
-    }
+        request.job_id
+    });
+    assert_eq!(move_withdraw(&runner, behind), WithdrawOutcome::Started);
+    assert_eq!(runner.job_status(behind).unwrap().state, "queued");
+    assert_eq!(move_withdraw(&runner, front), WithdrawOutcome::Withdrawn);
+    assert_eq!(runner.job_status(behind).unwrap().state, "queued");
 }
 
 #[tokio::test]
