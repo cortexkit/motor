@@ -50,6 +50,31 @@ impl Motor {
             .as_ref()
             .map(|memory| memory.requested_mib);
         let probe_deadline = || deadline.min(tokio::time::Instant::now() + WINDOWS_PROBE_TIMEOUT);
+        let connector = self.connector_for_target(last.target());
+        // Ask this job's own runner first, before touching any earlier runner.
+        // Every job queued here retries this every few seconds; if each one
+        // took an earlier runner's local slot to probe it, new jobs would find
+        // that slot taken, skip that runner while it sat idle, and lengthen this
+        // queue, where no move is possible once it holds more than one job.
+        let sole = tokio::time::timeout_at(probe_deadline(), async {
+            let mut status_channel = open_for_request(connector.as_ref(), destination)
+                .await
+                .ok()?;
+            // The runner does not report which queued job runs next. A sole pending job is
+            // unambiguous, and the runner checks the count again at withdrawal.
+            Some(
+                status_channel.queue_move
+                    && probe_windows_status(&mut status_channel)
+                        .await
+                        .ok()?
+                        .queue_depth
+                        == 1,
+            )
+        })
+        .await;
+        if !matches!(sole, Ok(Some(true))) {
+            return None;
+        }
         let mut free = None;
         for (index, runner) in earlier.iter().enumerate() {
             if tokio::time::Instant::now() >= deadline {
@@ -77,22 +102,6 @@ impl Motor {
         }
         let moved = free?;
         tokio::time::timeout_at(probe_deadline(), async {
-            let connector = self.connector_for_target(last.target());
-            let mut status_channel = open_for_request(connector.as_ref(), destination)
-                .await
-                .ok()?;
-            // The runner does not report which queued job runs next. A sole pending job is
-            // unambiguous, and the runner checks the count again at withdrawal.
-            if !status_channel.queue_move
-                || probe_windows_status(&mut status_channel)
-                    .await
-                    .ok()?
-                    .queue_depth
-                    != 1
-            {
-                return None;
-            }
-            drop(status_channel);
             // A dedicated exchange cannot mistake a deadline withdrawal's
             // reply for permission to resubmit the command.
             let mut channel = open_for_request(connector.as_ref(), destination)

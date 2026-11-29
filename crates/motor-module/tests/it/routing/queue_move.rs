@@ -365,6 +365,50 @@ async fn windows_move_racing_start_leaves_job_in_place_and_releases_permit() {
 }
 
 #[tokio::test]
+async fn queued_windows_jobs_leave_a_free_earlier_runner_alone_while_more_than_one_waits() {
+    // Jobs queued on the last runner retry the move every few seconds. While
+    // no move is possible, those retries must not open the free earlier runner
+    // or take its local slot, so new jobs can still start there.
+    let f = Fixture::new(Cut::None, 28).await;
+    let (peer, queue, _, motor) = setup(&f, MoveReply::Withdrawn, true);
+    let first = submit(&f, &motor, &queue, 30).await;
+    let second = submit(&f, &motor, &queue, 30).await;
+    let ids = [first.job_id, second.job_id];
+    let earlier_visits = || {
+        peer.visits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.instance == "ally-windows")
+            .count()
+    };
+    peer.ally_behavior.store(18, Ordering::SeqCst);
+    let before = earlier_visits();
+    refresh_until(&queue, &ids, async {
+        for _ in 0..4 {
+            wait(&queue.probes, "multi-job status probe").await;
+        }
+    })
+    .await;
+    assert_eq!(
+        earlier_visits(),
+        before,
+        "a move retry opened the earlier runner"
+    );
+    assert_eq!(queue.withdrew.available_permits(), 0);
+    let next = motor
+        .run(f.request("true").with_platform(Platform::Windows))
+        .unwrap();
+    let next_id = next.job_id;
+    refresh_until(&queue, &ids, collect_done(next)).await;
+    assert!(peer.dispatches.lock().unwrap().runs.contains(&(
+        next_id,
+        next_id,
+        String::from("ally-windows")
+    )));
+}
+
+#[tokio::test]
 async fn neither_windows_job_moves_until_only_one_is_pending() {
     let f = Fixture::new(Cut::None, 28).await;
     let (peer, queue, _, motor) = setup(&f, MoveReply::Withdrawn, true);
