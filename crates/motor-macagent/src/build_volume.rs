@@ -30,8 +30,8 @@
 //! creates `TARGET_RETURNS` in the cargo-home share, which must not exist yet,
 //! and writes the copies there, where the host reads them.
 //! The agent reports the command's exit after this. When any of it fails, its
-//! standard error says so, and the host then publishes no disk and
-//! reads no returned file under `target/`.
+//! standard error says so, and the host then publishes no disk and returns
+//! none of the files requested under `target/`.
 //!
 //! While the volume is mounted, a `Watcher` looks at the mount and at `target`
 //! every `WATCH_INTERVAL` and reports, in one line before release, whether and

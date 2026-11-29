@@ -100,9 +100,9 @@ class InstallScriptTests(unittest.TestCase):
         self.assertIn("Name='motor-ally-blocking-job'", fixture)
 
     def test_update_status_bridge_that_exits_on_its_own_is_not_a_failure(self):
-        # On 29 Nov 2026 narli's update failed with `Exception calling "Kill":
-        # "Access is denied"` after a good status reply: Windows refuses to
-        # terminate a process that is already exiting.
+        # Windows refuses to terminate a process that is already exiting
+        # ("Access is denied"), so killing a bridge that exits on its own
+        # after a good status reply must not fail the update.
         update = (HERE / 'update-functions.ps1').read_text()
         bridge = update.split('function Get-RunnerUpdateStatus', 1)[1].split('function Assert-RunnerUpdateIdle', 1)[0]
         cleanup = bridge.split('} finally {', 1)[1]
