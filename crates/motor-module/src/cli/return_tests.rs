@@ -226,13 +226,23 @@ fn creation_mode(path: &Path, mode: u32) -> u32 {
 #[tokio::test]
 async fn cli_return_each_failure_cause_is_reported_without_changing_exit() {
     for chunked in [false, true] {
-        for cause in [
-            "missing",
-            "not_regular",
-            "escape",
-            "over_cap",
-            "read_error",
-            "expired",
+        for (cause, explanation) in [
+            (
+                "missing",
+                "the job didn't create it, or it is outside the workspace",
+            ),
+            ("not_regular", "the path does not name a regular file"),
+            (
+                "escape",
+                "the path leaves the checkout or crosses a link or junction",
+            ),
+            ("over_cap", "the returned files would exceed the byte limit"),
+            (
+                "frame_limit",
+                "the return data would exceed the message size limit",
+            ),
+            ("read_error", "the file could not be read or verified"),
+            ("expired", "the runner no longer has the returned file"),
         ] {
             let scratch = cortexkit_test_support::ScratchDir::new("cli-return-failure");
             let root = fs::canonicalize(scratch.path()).unwrap();
@@ -271,14 +281,14 @@ async fn cli_return_each_failure_cause_is_reported_without_changing_exit() {
                 let (code, err) = run(&client, paths.clone(), attach).await;
                 assert_eq!(code, 23);
                 assert!(
-                    err.contains(&format!("ck motor run: not returned {}: {cause}", paths[0])),
+                    err.lines().any(|line| line
+                        == format!(
+                            "ck motor run: not returned {}: {cause} ({explanation})",
+                            paths[0]
+                        )),
                     "{err}"
                 );
                 assert_eq!(err.matches("not returned").count(), 1);
-                assert_eq!(
-                    err.contains("the job didn't create it, or it is outside the workspace"),
-                    cause == "missing"
-                );
                 assert!(!Path::new(&paths[0]).exists());
             }
         }

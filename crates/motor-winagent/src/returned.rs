@@ -10,6 +10,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(any(windows, test))]
+mod cache_target;
+#[cfg(windows)]
+pub use cache_target::{CacheRoot, CacheTarget};
+
 pub const MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -146,7 +151,39 @@ pub fn collect_before_read(
     workspace: &str,
     request: &Request,
     send: &mut impl FnMut(Frame) -> io::Result<()>,
+    before_read: impl FnMut(usize),
+) -> io::Result<()> {
+    collect_with_open(root, workspace, request, send, before_read, open)
+}
+
+#[cfg(windows)]
+pub fn collect_with_cache_target(
+    root: &Path,
+    workspace: &str,
+    cache_target: Option<&CacheTarget>,
+    request: &Request,
+    mut send: impl FnMut(Frame) -> io::Result<()>,
+) -> io::Result<()> {
+    collect_with_open(
+        root,
+        workspace,
+        request,
+        &mut send,
+        |_| {},
+        |root, path| match cache_target {
+            Some(target) => target.open(root, path),
+            None => open(root, path),
+        },
+    )
+}
+
+fn collect_with_open(
+    root: &Path,
+    workspace: &str,
+    request: &Request,
+    send: &mut impl FnMut(Frame) -> io::Result<()>,
     mut before_read: impl FnMut(usize),
+    open: impl Fn(&Path, &str) -> Result<(File, Vec<File>), Failure>,
 ) -> io::Result<()> {
     #[cfg(windows)]
     require_user_impersonation()?;

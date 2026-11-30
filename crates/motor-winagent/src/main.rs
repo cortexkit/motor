@@ -62,7 +62,9 @@ mod guest {
         cache_steps::{CacheLimits, CacheReporter, CacheStep, watch_cache},
         collect_changes_to,
         environment::{encode_block, git_native_bin, read_user_environment},
-        inventory, mapped_cwd, read_frame, unpack_tree, write_frame,
+        inventory, mapped_cwd, read_frame,
+        returned::{CacheRoot, CacheTarget, collect_with_cache_target},
+        unpack_tree, write_frame,
     };
     use std::{
         ffi::OsString,
@@ -1706,8 +1708,10 @@ mod guest {
         rx: &mpsc::Receiver<Event>,
         port: &mut Port,
         user: &User,
-    ) -> io::Result<(Command, Inventory, Vec<String>, File)> {
+        cache_mount: &Path,
+    ) -> io::Result<(Command, Inventory, Vec<String>, File, Option<CacheTarget>)> {
         let _identity = user.impersonate()?;
+        let cache_root = CacheRoot::capture(cache_mount).ok();
         let home = user.profile.join(".cargo");
         let temp = user.profile.join("AppData/Local/Temp");
         std::fs::create_dir_all(&home)?;
@@ -1820,10 +1824,12 @@ mod guest {
         if !workspace.is_dir() {
             return Err(invalid("workspace is not in the transferred tree"));
         }
-        junction(&workspace.join("target"))?;
+        let target = workspace.join("target");
+        junction(&target)?;
+        let cache_target = cache_root.and_then(|cache| cache.bind(&target).ok());
         send(protocol, port, &Frame::TreeReceived {})?;
         diagnostic!("staging TreeReceived sent");
-        Ok((command, before, warnings, archive))
+        Ok((command, before, warnings, archive, cache_target))
     }
 
     fn execute(
@@ -2082,7 +2088,13 @@ mod guest {
                 timings: cache.timings.clone(),
             },
         )?;
-        let (command, before, warnings, archive) = stage(&mut protocol, &rx, &mut port, &user)?;
+        let cache_mount = if cache.volume.is_empty() {
+            CACHE_MOUNT
+        } else {
+            &cache.volume
+        };
+        let (command, before, warnings, archive, cache_target) =
+            stage(&mut protocol, &rx, &mut port, &user, Path::new(cache_mount))?;
         let returns = execute(
             &mut protocol,
             &rx,
@@ -2100,12 +2112,13 @@ mod guest {
             // Every pathname and read, including the workspace ancestors, runs
             // with the job token. The service's SYSTEM token is never used.
             let _identity = user.impersonate()?;
-            motor_winagent::returned::collect(
+            collect_with_cache_target(
                 Path::new(SOURCE_ROOT),
                 command
                     .workspace
                     .strip_prefix('/')
                     .ok_or_else(|| invalid("invalid workspace"))?,
+                cache_target.as_ref(),
                 &request,
                 |frame| send(&mut protocol, &mut port, &frame),
             )?;

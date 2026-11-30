@@ -145,7 +145,9 @@ impl Returns {
                                 {
                                     return Err("read_error (staging digest mismatch)".into());
                                 }
-                                staged.file.rewind().map_err(|e| e.to_string())?;
+                                staged.file.rewind().map_err(|e| {
+                                    format!("read_error (could not rewind staging file: {e})")
+                                })?;
                                 staged.executable =
                                     manifest.files[entry.path_index() as usize].executable();
                                 Ok(staged)
@@ -184,7 +186,9 @@ impl Returns {
                         }
                         let mut staged = Staged::new(self.root.as_deref())?;
                         staged.write(file.data())?;
-                        staged.file.rewind().map_err(|e| e.to_string())?;
+                        staged.file.rewind().map_err(|e| {
+                            format!("read_error (could not rewind staging file: {e})")
+                        })?;
                         staged.executable = file.executable();
                         Ok(staged)
                     })
@@ -220,10 +224,15 @@ impl Returns {
                     let _ = writeln!(err, "ck motor run: returned {path} ({size} bytes)");
                 }
                 Err(cause) => {
-                    let hint = if cause == "missing" {
-                        " (the job didn't create it, or it is outside the workspace)"
-                    } else {
-                        ""
+                    let hint = match cause.as_str() {
+                        "missing" => " (the job didn't create it, or it is outside the workspace)",
+                        "not_regular" => " (the path does not name a regular file)",
+                        "escape" => " (the path leaves the checkout or crosses a link or junction)",
+                        "over_cap" => " (the returned files would exceed the byte limit)",
+                        "frame_limit" => " (the return data would exceed the message size limit)",
+                        "read_error" => " (the file could not be read or verified)",
+                        "expired" => " (the runner no longer has the returned file)",
+                        _ => "",
                     };
                     let _ = writeln!(err, "ck motor run: not returned {path}: {cause}{hint}");
                 }

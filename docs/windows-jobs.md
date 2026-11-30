@@ -241,7 +241,9 @@ Hyper-V qualification is operator-only.
 Windows Error Reporting writes minidumps for crashing job processes to
 `C:\CrashDumps`. The job account can read the dumps; the VM keeps at most 10,
 and they are deleted with the job VM. To retrieve a dump, copy it into the job's
-checkout and name that path in `return_paths`.
+checkout and name that path in `return_paths`. Files under `target/` can be
+returned through the agent's own junction to the build cache. Other links or
+junctions on the requested path are refused.
 
 The checkout is a plain copy of the snapshot's files, exported from the commit
 with `git archive`: it has no `.git` folder, so a `git` command run in it fails
@@ -517,8 +519,10 @@ Existing smaller disks remain usable and are not resized. Tests:
 Unless the caller sets `CARGO_TARGET_DIR` (case-insensitively), the agent defaults
 it to `C:\t`, keeping MSVC linker output paths short even for a long checkout.
 Default builds still persist on that workspace's cache disk, and reading
-`target/debug/...` in the checkout still works through the junction. An explicit
-caller target directory may bypass this cache, just as before. The new environment
+`target/debug/...` in the checkout still works through the junction. Likewise,
+`return_paths` can collect files under `target/` through the agent's own junction
+only. Other links or junctions, including those beneath `target/`, are refused.
+This exception does not cover a caller-set `CARGO_TARGET_DIR` elsewhere. The environment
 default overrides Cargo's `build.target-dir` configuration; a caller environment
 value or Cargo's `--target-dir` selects a different path. Tests:
 `job_target_dir_defaults_to_short_cache_mount`,
