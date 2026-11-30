@@ -12,8 +12,14 @@ motor-macvm = { path = "../motor-macvm", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 motor-protocol = { path = "../motor-protocol" }
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2-core-foundation = "0.3"
+objc2-disk-arbitration = "0.3"
 
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-test-support = "=0.1.10"

@@ -415,7 +415,10 @@ fn observe_graphics(
         if stop_on_loss {
             summary = summary.with_watch(&run.stderr);
         }
-        println!("RESULT graphics {name}: {}", summary.line(complete));
+        println!(
+            "RESULT graphics {name}: {}",
+            summary.graphics_line(complete)
+        );
         if stop_on_loss && summary.lost() {
             break;
         }

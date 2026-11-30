@@ -6,7 +6,7 @@
 //! Root-only, and it runs before the job's command and again after every job
 //! process is gone, so it trusts nothing the job could have written: it never
 //! follows a link, opens every path from a directory it already holds, and
-//! mounts the volume `nosuid,nodev`. The host only creates, clones and renames
+//! mounts the volume `nosuid,nodev,nobrowse`. The host only creates, clones and renames
 //! the disk's file; formatting and mounting happen here.
 //!
 //! The volume is not mounted over a directory of the workspace share: in the
@@ -38,7 +38,35 @@
 //! when either stopped naming the volume's root.
 
 #[cfg(any(target_os = "macos", test))]
+mod guard;
+#[cfg(any(target_os = "macos", test))]
+mod spotlight;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) mod unmount_log;
+
+#[cfg(any(target_os = "macos", test))]
+mod mount_policy {
+    pub(super) const OPTIONS: &str = "nosuid,nodev,nobrowse";
+
+    // Darwin's statfs flags from <sys/mount.h>. Use the same bits in tests on
+    // Linux, where libc exposes a different mount ABI.
+    pub(super) const RDONLY: u32 = 0x0000_0001;
+    pub(super) const NOSUID: u32 = 0x0000_0008;
+    pub(super) const NODEV: u32 = 0x0000_0010;
+    pub(super) const DONTBROWSE: u32 = 0x0010_0000;
+    #[cfg(target_os = "macos")]
+    const _: () = {
+        assert!(RDONLY == libc::MNT_RDONLY as u32);
+        assert!(NOSUID == libc::MNT_NOSUID as u32);
+        assert!(NODEV == libc::MNT_NODEV as u32);
+        assert!(DONTBROWSE == libc::MNT_DONTBROWSE as u32);
+    };
+
+    pub(super) fn allows(flags: u32) -> bool {
+        let required = NOSUID | NODEV | DONTBROWSE;
+        flags & (required | RDONLY) == required
+    }
+}
 
 use crate::Mount;
 use motor_macvm::BuildConfig;
@@ -76,6 +104,10 @@ pub trait BuildVolume: Send {
     /// Stops watching `target/` and reports the first fault, if any.
     fn watch_report(&mut self) -> Option<String> {
         None
+    }
+    /// Stops the guard if it is still running and drains its stderr lines.
+    fn take_guard_lines(&mut self) -> Vec<String> {
+        Vec::new()
     }
     /// Takes the pending unmount query only if the watch found a fault.
     #[cfg(any(target_os = "macos", test))]
@@ -964,6 +996,8 @@ mod native {
         /// Watches the mount and `target` from mounting until release.
         watcher: Option<Watcher>,
         unmount_log: Option<unmount_log::Query>,
+        guard: Option<guard::Guard>,
+        guard_lines: Vec<String>,
         /// The cargo-home share's identity, recorded before the job ran.
         cargo_home_identity: Option<Identity>,
     }
@@ -1019,8 +1053,16 @@ mod native {
                 root: None,
                 watcher: None,
                 unmount_log: None,
+                guard: None,
+                guard_lines: Vec::new(),
                 cargo_home_identity: None,
             })
+        }
+
+        fn close_guard(&mut self) {
+            if let Some(guard) = self.guard.take() {
+                self.guard_lines = guard.finish();
+            }
         }
 
         /// One look for `Watcher`: on the volume while the mount resolves to
@@ -1151,8 +1193,8 @@ mod native {
         parent: &'a File,
         disk: String,
         raw: Option<File>,
-        /// The volume currently mounted at the build mount, such as `disk5s1`.
-        volume: Option<String>,
+        /// The APFS volume BSD name (such as `disk5s1`) and when it was mounted.
+        volume: Option<(String, Instant)>,
     }
 
     impl Steps<'_> {
@@ -1169,13 +1211,13 @@ mod native {
                 MOUNT_APFS,
                 &[
                     "-o".as_ref(),
-                    "nosuid,nodev".as_ref(),
+                    mount_policy::OPTIONS.as_ref(),
                     device.as_ref(),
                     mount_path.as_os_str(),
                 ],
                 None,
             )?;
-            self.volume = Some(volume);
+            self.volume = Some((volume, Instant::now()));
             let at_mount: Vec<_> = mounted()?
                 .into_iter()
                 .filter(|mount| mount.on == *mount_path)
@@ -1184,9 +1226,7 @@ mod native {
                 [mount]
                     if mount.from == device
                         && mount.filesystem == "apfs"
-                        && mount.flags & libc::MNT_NOSUID as u32 != 0
-                        && mount.flags & libc::MNT_NODEV as u32 != 0
-                        && mount.flags & libc::MNT_RDONLY as u32 == 0 => {}
+                        && mount_policy::allows(mount.flags) => {}
                 _ => {
                     return Err(invalid(format!(
                         "build volume mount does not match: {at_mount:?}"
@@ -1196,13 +1236,17 @@ mod native {
             Ok(())
         }
 
+        fn mounted_volume(&self) -> io::Result<(&str, Instant)> {
+            self.volume
+                .as_ref()
+                .map(|(volume, mounted)| (volume.as_str(), *mounted))
+                .ok_or_else(|| invalid("no build volume is mounted"))
+        }
+
         /// The mounted volume's root, reached from the mount point's parent and
         /// checked to be the root of the volume mounted at the build mount.
         fn root(&self) -> io::Result<File> {
-            let volume = self
-                .volume
-                .as_deref()
-                .ok_or_else(|| invalid("no build volume is mounted"))?;
+            let (volume, _) = self.mounted_volume()?;
             let root = open_directory_at(self.parent, mount_name(&self.native.mount)?)?;
             let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
             check(unsafe { libc::fstatfs(root.as_raw_fd(), &mut stat) })?;
@@ -1234,7 +1278,7 @@ mod native {
             self.mount(volume)
         }
         fn format_and_mount(&mut self) -> io::Result<()> {
-            if let Some(volume) = self.volume.take() {
+            if let Some((volume, _)) = self.volume.take() {
                 let device = format!("/dev/{volume}");
                 for mount in mounted()? {
                     if mount.from == device {
@@ -1258,7 +1302,9 @@ mod native {
             self.mount(volume)
         }
         fn take_ownership(&mut self) -> io::Result<()> {
-            super::take_ownership(&self.root()?, self.native.uid, self.native.gid)
+            let root = self.root()?;
+            spotlight::remove_index(&root)?;
+            super::take_ownership(&root, self.native.uid, self.native.gid)
         }
     }
 
@@ -1289,6 +1335,15 @@ mod native {
             };
             let notice = attach_with(&mut steps)?;
             let root = identity(&steps.root()?)?;
+            let (volume, mounted) = steps.mounted_volume()?;
+            // `wait_volume` ties the synthesized volume to this whole disk
+            // through the APFS container's physical stores, not its BSD prefix.
+            match guard::Guard::start(&steps.disk, volume, mounted) {
+                Ok(guard) => self.guard = Some(guard),
+                Err(error) => self
+                    .guard_lines
+                    .push(diagnostic_line("guard", &format!("unavailable: {error}"))),
+            }
             self.root = Some(root);
             self.parent = Some(parent);
             self.cargo_home_identity = Some(cargo_home);
@@ -1319,12 +1374,18 @@ mod native {
             self.unmount_log.take()
         }
 
+        fn take_guard_lines(&mut self) -> Vec<String> {
+            self.close_guard();
+            std::mem::take(&mut self.guard_lines)
+        }
+
         fn detach(
             &mut self,
             no_job_processes: &dyn Fn() -> io::Result<()>,
         ) -> Result<(), DetachFailure> {
             // Dropping the watcher stops it if no report was taken.
             self.watcher = None;
+            self.close_guard();
             let (Some(parent), Some(recorded), Some(cargo_home)) =
                 (self.parent.take(), self.root, self.cargo_home_identity)
             else {
@@ -1641,6 +1702,8 @@ mod native {
                 root: Some((fsid, inode)),
                 watcher: None,
                 unmount_log: None,
+                guard: None,
+                guard_lines: Vec::new(),
                 cargo_home_identity: Some((fsid, inode)),
             };
             // Walk from the scratch directory's descriptor so the test does
@@ -1722,6 +1785,56 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn build_mount_requires_nobrowse_and_keeps_other_safety_flags() {
+        use mount_policy::*;
+        assert_eq!(OPTIONS, "nosuid,nodev,nobrowse");
+        let flags = NOSUID | NODEV | DONTBROWSE;
+        assert!(allows(flags));
+        for flag in [NOSUID, NODEV, DONTBROWSE] {
+            assert!(!allows(flags & !flag), "allowed missing {flag:#x}");
+        }
+        assert!(!allows(flags | RDONLY));
+    }
+
+    #[test]
+    fn spotlight_cleanup_removes_a_plain_directory_and_ignores_absence() {
+        let scratch = cortexkit_test_support::ScratchDir::new("build-spotlight");
+        let root = File::open(scratch.join(".")).unwrap();
+        let index = scratch.join(".Spotlight-V100");
+        spotlight::remove_index(&root).unwrap();
+        std::fs::create_dir_all(index.join("Store-V2")).unwrap();
+        std::fs::write(index.join("Store-V2/journals.health_check"), b"data").unwrap();
+        let outside = scratch.join("keep");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("marker"), b"safe").unwrap();
+        symlink(&outside, index.join("nested-link")).unwrap();
+
+        spotlight::remove_index(&root).unwrap();
+
+        assert!(!index.exists());
+        assert_eq!(std::fs::read(outside.join("marker")).unwrap(), b"safe");
+    }
+
+    #[test]
+    fn spotlight_cleanup_refuses_a_symlink_at_the_volume_root() {
+        let scratch = cortexkit_test_support::ScratchDir::new("build-spotlight-link");
+        let root = File::open(scratch.join(".")).unwrap();
+        let index = scratch.join(".Spotlight-V100");
+        let target = scratch.join("not-an-index");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, &index).unwrap();
+
+        let error = spotlight::remove_index(&root).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the build volume held a .Spotlight-V100 link"
+        );
+        assert_eq!(std::fs::read_link(index).unwrap(), target);
+        assert!(target.is_dir());
+    }
 
     #[test]
     fn diagnostics_are_one_bounded_utf8_line_with_explicit_truncation() {

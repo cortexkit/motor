@@ -314,7 +314,7 @@ only held while the volume was mounted at `target/` itself.
   empty directory with nothing mounted on it. It finds the disk by its fixed
   size, the one property the guest cannot change and no other disk shares.
   It formats the disk as APFS only while it is still blank (all zero, as the
-  host creates it). It then mounts the volume `nosuid,nodev` and gives the
+  host creates it). It then mounts the volume `nosuid,nodev,nobrowse` and gives the
   volume's root to `motorjob`, clearing any user flags such as `uchg` an
   earlier job set on it. The raw and block devices must not be writable by
   `motorjob`. A workspace below a directory `motorjob` owns or can write, its
@@ -323,6 +323,14 @@ only held while the volume was mounted at `target/` itself.
   `motorjob`, the agent reformats the disk, and the job's standard error
   starts with a line saying so: that build starts cold. The agent never runs
   the command without the volume mounted.
+
+  While a job runs, the guest agent refuses requests from macOS Disk Arbitration
+  to unmount or eject the build disk or its APFS volume. Each refused request
+  prints a `motor: build-volume diagnostic guard:` line in the job's error output.
+  The agent removes this guard before releasing the disk. The build volume is
+  mounted with `nobrowse` to keep Spotlight from indexing it. Before handing a
+  kept volume to the job, the agent removes any `.Spotlight-V100` directory left
+  at its root.
 - **While the command runs**, the agent looks at the mount every 100 ms, and
   at `target` without following it (whether it is still the runner's link;
   as root it never resolves a link the job may have changed). If a look finds

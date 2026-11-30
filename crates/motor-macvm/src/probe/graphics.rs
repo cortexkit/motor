@@ -115,6 +115,11 @@ MOTOR_GRAPHICS_POLL
 
 const FINISH: &str = r#"kill "$writer" 2>/dev/null
 wait "$writer" 2>/dev/null
+if [ -e "$CARGO_TARGET_DIR/.Spotlight-V100" ] || [ -L "$CARGO_TARGET_DIR/.Spotlight-V100" ]; then
+  printf '%s\n' 'spotlight: present'
+else
+  printf '%s\n' 'spotlight: absent'
+fi
 printf '%s\n' 'graphics-log: last 5 minutes, up to 300 lines (including any refusal)'
 /usr/bin/log show --last 5m --style compact --predicate 'process IN {"diskarbitrationd", "loginwindow", "WindowServer"} OR eventMessage CONTAINS[c] "unmount" OR eventMessage CONTAINS[c] "eject" OR eventMessage CONTAINS[c] "dissent" OR eventMessage CONTAINS[c] "mount"' 2>&1 | /usr/bin/tail -n 300 || true
 exit "$poll_status"
@@ -135,13 +140,20 @@ pub(super) struct Summary {
     loginwindow_ms: Option<u64>,
     lost_ms: Option<u64>,
     watch_loss_ms: Option<u64>,
+    spotlight: Option<&'static str>,
 }
 
 impl Summary {
     pub(super) fn parse(stdout: &str) -> Self {
         let mut summary = Self::default();
         for line in stdout.lines() {
-            summary.observe(line);
+            match line {
+                "spotlight: present" => summary.spotlight = Some("present"),
+                "spotlight: absent" => summary.spotlight = Some("absent"),
+                _ => {
+                    summary.observe(line);
+                }
+            }
         }
         summary
     }
@@ -187,7 +199,15 @@ impl Summary {
         format!("RESULT neighbour: {}", self.line(complete))
     }
 
-    pub(super) fn line(&self, complete: bool) -> String {
+    pub(super) fn graphics_line(&self, complete: bool) -> String {
+        format!(
+            "{} spotlight={}",
+            self.line(complete),
+            self.spotlight.unwrap_or("not-seen"),
+        )
+    }
+
+    fn line(&self, complete: bool) -> String {
         let first_seen =
             |ms: Option<u64>| ms.map_or_else(|| "not-seen".into(), |ms| ms.to_string());
         let loss = match (self.lost_ms, self.watch_loss_ms) {
@@ -221,6 +241,9 @@ mod tests {
             "of=\"$d/blob\" bs=1048576 count=16",
             "writer=$!",
             "kill \"$writer\"",
+            "$CARGO_TARGET_DIR/.Spotlight-V100",
+            "'spotlight: present'",
+            "'spotlight: absent'",
             "CLOCK_MONOTONIC",
             "my $interval_ms = 100;",
             "my $duration_ms = $neighbour ? undef : 120_000;",
@@ -243,6 +266,10 @@ mod tests {
         for word in ["unmount", "eject", "dissent", "mount"] {
             assert!(command.contains(&format!("eventMessage CONTAINS[c] \"{word}\"")));
         }
+        assert!(
+            command.find("wait \"$writer\"").unwrap()
+                < command.find("'spotlight: present'").unwrap()
+        );
     }
 
     #[test]
@@ -286,6 +313,25 @@ mod tests {
                 .line(false)
                 .contains("volume_lost=not-observed observation=failed")
         );
+    }
+
+    #[test]
+    fn graphics_result_reports_spotlight_presence_absence_or_no_sample() {
+        for (sample, expected) in [
+            ("spotlight: present\n", "present"),
+            ("spotlight: absent\n", "absent"),
+            (
+                "spotlight: unavailable\nlog: spotlight: present\n",
+                "not-seen",
+            ),
+        ] {
+            let summary = Summary::parse(&format!("graphics-probe: 0 mount=volume\n{sample}"));
+            assert!(
+                summary
+                    .graphics_line(true)
+                    .ends_with(&format!(" spotlight={expected}"))
+            );
+        }
     }
 
     #[test]

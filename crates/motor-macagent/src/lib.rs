@@ -1031,6 +1031,9 @@ mod execution {
                     diagnostic: None,
                 })
                 .and_then(|()| volume.detach(&|| settings.scope.require_none()));
+            for line in volume.take_guard_lines() {
+                notes.append_line(&output_tx, line).await;
+            }
             match result {
                 Ok(()) => (
                     Some(Frame::BuildRelease {
@@ -1525,6 +1528,7 @@ mod execution {
             /// Whether a release failure has no diagnostic to append.
             quiet: bool,
             watch_fault: bool,
+            guard_lines: Vec<String>,
             unmount_log: Option<tokio::sync::oneshot::Receiver<io::Result<String>>>,
             /// Whether the agent's own stderr appends fail.
             fail_notes: bool,
@@ -1594,6 +1598,9 @@ mod execution {
                 Some(tokio::spawn(async move {
                     report.await.map_err(io::Error::other)?
                 }))
+            }
+            fn take_guard_lines(&mut self) -> Vec<String> {
+                std::mem::take(&mut self.options.guard_lines)
             }
         }
         async fn launch_with_volume(
@@ -1903,6 +1910,33 @@ mod execution {
                 String::from_utf8(session.stderr).unwrap(),
                 "job-err\nmotor: build-volume diagnostic watch: target stopped naming the build volume root; getfsstat=[mount table]\n"
             );
+        }
+
+        mod guard_output {
+            use super::*;
+
+            #[tokio::test]
+            async fn guard_refusals_are_appended_to_job_stderr() {
+                let refusals = [
+                    "motor: build-volume diagnostic guard: refused a disk-service unmount request at 5 ms since mount\n",
+                    "motor: build-volume diagnostic guard: refused a disk-service eject request at 10 ms since mount\n",
+                ];
+                let (mut fixture, _) = launch_fake(
+                    "printf job-err >&2",
+                    FakeOptions {
+                        guard_lines: refusals.map(str::to_owned).to_vec(),
+                        ..FakeOptions::default()
+                    },
+                )
+                .await;
+                let session = collect_session(&mut fixture).await;
+                assert_eq!(
+                    session.stderr,
+                    format!("job-err\n{}", refusals.concat()).as_bytes()
+                );
+                assert_eq!(session.release, released());
+                assert_eq!(session.terminal, Some(Frame::Exit { code: 0 }));
+            }
         }
 
         #[tokio::test]
