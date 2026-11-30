@@ -74,10 +74,13 @@ for (my $sample_ms = 0; ; $sample_ms += $interval_ms) {
             $worker = fork();
             die "neighbour: fork: $!\n" unless defined($worker);
             if ($worker == 0) {
+                # `--release` keeps the clean below the volume root, where
+                # Spotlight writes a root-owned .Spotlight-V100 that the job
+                # account can't remove.
                 my $build = <<'MOTOR_NEIGHBOUR_BUILD';
 while :; do
   cargo build --release --locked --offline -p motor-runner || exit $?
-  cargo clean --locked --offline || exit $?
+  cargo clean --locked --offline --release || exit $?
 done
 MOTOR_NEIGHBOUR_BUILD
                 exec '/bin/bash', '-c', $build or die "neighbour: exec bash: $!\n";
