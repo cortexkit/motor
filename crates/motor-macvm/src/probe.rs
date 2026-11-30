@@ -36,8 +36,9 @@
 //! in release mode while the probe boots run in sequence. Loss in either VM
 //! ends the batch after the observation in flight. The host then cancels the
 //! neighbour's job if still running, waits for the agent's release report and
-//! stops its VM. Its `RESULT neighbour:` line and retained `neighbour/disk.img`
-//! can be matched with the guest's unified log.
+//! stops its VM. Its `RESULT neighbour:` line can be matched with the guest's
+//! unified log on `neighbour/disk.img`, which build-disk-probe.sh keeps only
+//! when `MOTOR_PROBE_KEEP=1` is set (the loss-probe wrapper sets it).
 //!
 //! Everything lives under the work directory, which must not exist yet. The
 //! sealed image is only cloned, never written, and no runner state is read or
