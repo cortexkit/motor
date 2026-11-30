@@ -687,7 +687,7 @@ mod native {
                 assert_eq!(config.storageDevices().len(), 3);
                 assert_eq!(config.socketDevices().len(), 1);
                 assert_eq!(config.networkDevices().len(), 0);
-                assert_eq!(config.graphicsDevices().len(), 0);
+                assert_eq!(config.graphicsDevices().len(), 1);
                 assert_eq!(config.directorySharingDevices().len(), 3);
                 let probe = VZVirtualMachineConfiguration::new();
                 let probe_plan = metal::Mode::Graphics.plan(plan.request().clone()).unwrap();

@@ -429,9 +429,10 @@ fn observe_graphics(
     Ok(())
 }
 
-/// Reconstructs the operator-only graphics plan in the job helper process.
+/// Reconstructs the graphics probe's plan in the job helper process. Every
+/// job VM has a display, so this is the production plan.
 pub fn graphics_plan(request: JobVmRequest) -> io::Result<JobVmConfig> {
-    Ok(JobVmConfig::new(request)?.with_probe_graphics())
+    JobVmConfig::new(request)
 }
 
 #[derive(Clone, Copy)]
@@ -506,9 +507,7 @@ fn boot_with(
             };
             (plan.with_build_disk_bus(bus), build)
         }
-        Attachment::Graphics | Attachment::Neighbour(_) => {
-            (plan.with_probe_graphics(), BuildConfig::default())
-        }
+        Attachment::Graphics | Attachment::Neighbour(_) => (plan, BuildConfig::default()),
     };
     let request = plan.request();
     let nonce = random_hex(16)?;

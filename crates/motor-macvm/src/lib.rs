@@ -124,7 +124,7 @@ pub struct JobVmConfig {
     request: JobVmRequest,
     disks: [Disk; 3],
     shares: Vec<Share>,
-    probe_graphics: bool,
+    probe_without_graphics: bool,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -219,7 +219,7 @@ impl JobVmConfig {
             ],
             request,
             shares,
-            probe_graphics: false,
+            probe_without_graphics: false,
         })
     }
 
@@ -264,13 +264,17 @@ impl JobVmConfig {
     pub fn network_devices(&self) -> usize {
         0
     }
+    /// Every job VM has one paravirtual graphics device, so job processes get
+    /// a Metal device for off-screen rendering. There is no window, keyboard
+    /// or pointer.
     pub fn graphics_devices(&self) -> usize {
-        usize::from(self.probe_graphics)
+        usize::from(!self.probe_without_graphics)
     }
-    /// Only operator probes can opt in to a display. This setting
-    /// is not part of the runner's serialized request.
-    fn with_probe_graphics(mut self) -> Self {
-        self.probe_graphics = true;
+    /// Only the operator's Metal probe drops the display, to measure what the
+    /// device costs against a VM without one; job VMs always keep it. This
+    /// setting is not part of the runner's serialized request.
+    fn with_probe_without_graphics(mut self) -> Self {
+        self.probe_without_graphics = true;
         self
     }
     pub fn cpu_count(&self) -> usize {
