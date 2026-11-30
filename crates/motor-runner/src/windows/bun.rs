@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::time::{Duration, Instant};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -184,7 +184,8 @@ fn resolve<'a>(
             project,
             package,
             &origin,
-        ));
+        )
+        .detail("npm tarball URL does not match the authorized registry source"));
     }
     if configured.is_some() && credential_file.is_none() {
         return Err(fail(
@@ -494,6 +495,46 @@ fn validate_local(
     Ok(())
 }
 
+fn validate_local_archive(
+    project: &str,
+    directory: &Path,
+    staging: &Path,
+    package: &Package,
+    path: &str,
+    tracked: &mut Option<BTreeSet<String>>,
+) -> Result<(), Refusal> {
+    let source_error = || {
+        fail(RefusalKind::BunSourceUnsupported, project, package, "")
+            .detail("local tarball must be a tracked regular file inside the Bun project")
+    };
+    let relative = bun::local_tarball_path(path).ok_or_else(source_error)?;
+    let target = directory.join(relative);
+    let member = target.strip_prefix(staging).map_err(|_| source_error())?;
+    let member = member.to_str().ok_or_else(source_error)?.replace('\\', "/");
+    // The exported tree represents tracked symlinks as plain files, so only
+    // the archive's original regular-file list can establish tracked file type.
+    if tracked.is_none() {
+        *tracked = Some(
+            crate::storage::read_json(&staging.join("source-regular.json"))
+                .map_err(|_| source_error())?,
+        );
+    }
+    if !tracked
+        .as_ref()
+        .is_some_and(|files| files.contains(&member))
+    {
+        return Err(source_error());
+    }
+    let bytes = bounded_file(&target, bun::MAX_BLOB_BYTES).map_err(|_| source_error())?;
+    if !package.integrity.verify(&bytes) {
+        return Err(
+            fail(RefusalKind::BunIntegrityMismatch, project, package, "")
+                .detail("local tarball does not match the SHA-512 integrity in bun.lock"),
+        );
+    }
+    Ok(())
+}
+
 fn validate_registry_inputs(
     project: &str,
     directory: &Path,
@@ -667,6 +708,7 @@ fn prepare_impl(
     locks.retain(|lock| projects[&lock_project(lock, staging)].is_none());
     let mut projects = Vec::new();
     let mut input_bytes = 0usize;
+    let mut tracked = None;
     for lock in &locks {
         let directory = lock.parent().unwrap();
         let project = directory
@@ -706,6 +748,17 @@ fn prepare_impl(
         // optional/disabled rows and rows whose integrity-keyed cached blob is already present.
         let mut skipped = None;
         for row in &rows {
+            if let Some(path) = row.package.local_tarball() {
+                validate_local_archive(
+                    &project,
+                    directory,
+                    staging,
+                    &row.package,
+                    path,
+                    &mut tracked,
+                )?;
+                continue;
+            }
             if let Err(refusal) = resolve(registries, repository, &project, row) {
                 if refusal.kind.is_security() {
                     return Err(refusal.into());
@@ -760,7 +813,10 @@ fn prepare_impl(
         // Authorize all rows above, but only acquire packages Bun can install on
         // Windows. Foreign optional archives must not consume its fetch budget
         // or prevent a later Windows transitive dependency from being seeded.
-        for row in rows.iter().filter(|row| row.package.windows) {
+        for row in rows
+            .iter()
+            .filter(|row| row.package.windows && row.package.local_tarball().is_none())
+        {
             if skipped.is_some() {
                 break;
             }
@@ -866,6 +922,7 @@ fn prepare_impl(
                     rows.iter()
                         .filter(|row| {
                             row.package.windows
+                                && row.package.local_tarball().is_none()
                                 && !seed.join(row.package.integrity.blob_path()).exists()
                         })
                         .map(|row| bun::MissingPackage {
@@ -894,7 +951,7 @@ fn prepare_impl(
         .flat_map(|p| {
             p.packages
                 .iter()
-                .filter(|p| p.windows)
+                .filter(|p| p.windows && p.local_tarball().is_none())
                 .map(|p| p.integrity.blob_path())
         })
         .collect();

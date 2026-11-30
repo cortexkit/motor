@@ -11,6 +11,7 @@ mod expansion;
 mod graph;
 mod hash;
 mod install_roots;
+mod local_tarball;
 mod preparation;
 mod timing;
 pub use expansion::ExpansionBudget;
@@ -372,6 +373,15 @@ pub struct Package {
     pub bin_dir: Option<String>,
 }
 
+impl Package {
+    /// Local rows carry a tagged lockfile path instead of a registry version.
+    pub fn local_tarball(&self) -> Option<&str> {
+        self.version.strip_prefix("file:")
+    }
+}
+
+pub use local_tarball::local_tarball_path;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LockedPackage {
     pub package: Package,
@@ -532,7 +542,7 @@ fn resolution_parts(resolution: &str) -> Option<(&str, &str)> {
     Some((&resolution[..at], &resolution[at + 1..]))
 }
 
-/// Every registry row is returned, including disabled and foreign-platform rows.
+/// Every archive row is returned, including disabled and foreign-platform rows.
 pub fn read_lock(project: &str, text: &str) -> Result<Vec<LockedPackage>, Refusal> {
     let invalid = || refuse(RefusalKind::BunLockInvalid, project, "", "");
     if text.len() > MAX_LOCK_BYTES {
@@ -566,29 +576,51 @@ fn read_lock_value(project: &str, lock: &Value) -> Result<Vec<LockedPackage>, Re
             return Err(invalid());
         }
         let fail = |kind| refuse(kind, project, name, version);
-        if version.starts_with("file:")
-            || version.starts_with("portal:")
-            || version.starts_with("workspace:")
-            || version.starts_with("link:")
+        if ["file:", "portal:", "workspace:", "link:"]
+            .iter()
+            .any(|prefix| version.starts_with(prefix))
         {
             // Containment is checked against the tracked snapshot by the host.
             continue;
         }
-        if !version.bytes().next().is_some_and(|b| b.is_ascii_digit())
-            || !version
+        let registry_version = version.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && version
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
-        {
-            return Err(fail(RefusalKind::BunSourceUnsupported));
-        }
-        let url = row
-            .get(1)
-            .and_then(Value::as_str)
-            .ok_or_else(|| fail(RefusalKind::BunSourceUnsupported))?;
-        if !url.is_empty() && !url.starts_with("https://") {
-            return Err(fail(RefusalKind::BunSourceUnsupported));
-        }
-        let metadata = row.get(2).filter(|v| v.is_object()).ok_or_else(invalid)?;
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
+        // Bun emits tarballs as [name@path, metadata, SRI], not the npm row
+        // [name@version, URL, metadata, SRI]. An npm version can end in .tgz.
+        let local = local_tarball::has_suffix(version)
+            && !(registry_version && row.get(1).is_some_and(Value::is_string));
+        let (version, url, metadata_index) = if local {
+            if local_tarball_path(version).is_none() {
+                return Err(local_tarball::unsupported(project, name, version));
+            }
+            if row.get(1).is_some_and(Value::is_string) {
+                return Err(local_tarball::refusal(
+                    RefusalKind::BunSourceUnsupported,
+                    project,
+                    name,
+                )
+                .detail("local tarball row must not have a URL field"));
+            }
+            (format!("file:{version}"), "", 1)
+        } else {
+            if !registry_version {
+                return Err(local_tarball::unsupported(project, name, version));
+            }
+            let url = row.get(1).and_then(Value::as_str).ok_or_else(|| {
+                fail(RefusalKind::BunSourceUnsupported).detail("expected an npm registry URL field")
+            })?;
+            if !url.is_empty() && !url.starts_with("https://") {
+                return Err(fail(RefusalKind::BunSourceUnsupported)
+                    .detail("npm registry URL must use HTTPS"));
+            }
+            (version.to_owned(), url, 2)
+        };
+        let metadata = row
+            .get(metadata_index)
+            .filter(|v| v.is_object())
+            .ok_or_else(invalid)?;
         for field in ["os", "cpu", "libc"] {
             if let Some(value) = metadata.get(field)
                 && !value.is_string()
@@ -599,13 +631,20 @@ fn read_lock_value(project: &str, lock: &Value) -> Result<Vec<LockedPackage>, Re
                 return Err(invalid());
             }
         }
-        let sri = row
-            .get(3)
+        let integrity = row
+            .get(metadata_index + 1)
             .and_then(Value::as_str)
-            .ok_or_else(|| fail(RefusalKind::BunIntegrityMissing))?;
-        let integrity =
-            Integrity::parse(sri).ok_or_else(|| fail(RefusalKind::BunIntegrityMissing))?;
-        if row.len() != 4 {
+            .and_then(Integrity::parse)
+            .filter(|integrity| !local || integrity.algorithm == "sha512")
+            .ok_or_else(|| {
+                if local {
+                    local_tarball::refusal(RefusalKind::BunIntegrityMissing, project, name)
+                        .detail("local tarball requires SHA-512 integrity")
+                } else {
+                    fail(RefusalKind::BunIntegrityMissing)
+                }
+            })?;
+        if row.len() != metadata_index + 2 {
             return Err(invalid());
         }
         let bins = match &metadata["bin"] {
@@ -621,7 +660,7 @@ fn read_lock_value(project: &str, lock: &Value) -> Result<Vec<LockedPackage>, Re
             package: Package {
                 placement: placement.clone(),
                 name: name.into(),
-                version: version.into(),
+                version,
                 integrity,
                 windows: platform(metadata, "os", "win32") && platform(metadata, "cpu", "x64"),
                 bins,
@@ -690,6 +729,14 @@ pub(crate) fn validate_seed_member(path: &str, directory: bool) -> io::Result<()
 /// Patched entries are derived by Bun in the disposable cache, never in the seed.
 pub fn cache_key(package: &Package, registries: &BTreeMap<String, String>) -> io::Result<String> {
     let invalid = || io::Error::other("unsupported Bun cache version or registry");
+    if package.local_tarball().is_some() {
+        if package.integrity.algorithm != "sha512" || !package.integrity.valid() {
+            return Err(invalid());
+        }
+        // Bun 1.4.4 keys verified tarballs by the first 16 digest bytes,
+        // independent of their path, package name or registry.
+        return Ok(format!("@T@sha512-{}@@@1", &package.integrity.hex[..32]));
+    }
     let version = package.version.trim_start_matches(['v', '=', ' ']);
     let (version, build) = version
         .split_once('+')
@@ -1391,7 +1438,7 @@ pub fn prepare_cache_with_budget(
             project
                 .packages
                 .iter()
-                .filter(|p| p.windows)
+                .filter(|p| p.windows && p.local_tarball().is_none())
                 .map(|package| package.integrity.blob_path())
         })
         .collect();
@@ -1521,7 +1568,7 @@ pub fn prepare_cache_with_budget(
         let missing: Vec<_> = project
             .packages
             .iter()
-            .filter(|p| p.windows)
+            .filter(|p| p.windows && p.local_tarball().is_none())
             .filter(|p| !seed.join(p.integrity.blob_path()).is_file())
             .take(5)
             .map(|p| MissingPackage {
@@ -1545,7 +1592,7 @@ pub fn prepare_cache_with_budget(
             continue;
         }
         let mut created_keys = Vec::new();
-        for package in &project.packages {
+        for package in &mut project.packages {
             let fail = || projection_error(&project.path, package).registry(&manifest.registries);
             if !package.integrity.valid() {
                 return Err(
@@ -1555,7 +1602,10 @@ pub fn prepare_cache_with_budget(
             if !package.windows {
                 continue;
             }
-            let bytes =
+            let local = package.local_tarball();
+            let bytes = if let Some(path) = local {
+                local_tarball::verified_bytes(&project.path, &directory, package, path)?
+            } else {
                 match read_bounded(&seed.join(package.integrity.blob_path()), MAX_BLOB_BYTES) {
                     Ok(bytes) => bytes,
                     Err(_) => {
@@ -1576,8 +1626,9 @@ pub fn prepare_cache_with_budget(
                         );
                         break;
                     }
-                };
-            if !package.integrity.verify(&bytes) {
+                }
+            };
+            if local.is_none() && !package.integrity.verify(&bytes) {
                 return Err(refuse(
                     RefusalKind::BunIntegrityMismatch,
                     &project.path,
@@ -1592,6 +1643,7 @@ pub fn prepare_cache_with_budget(
             }
             let key = cache_key(package, &manifest.registries)
                 .map_err(|_| fail().detail("derive Bun cache key from bun-seed/manifest.json package and registries fields"))?;
+            let destination = cache.join(&key);
             if let Some(previous) = keys.insert(key.to_uppercase(), package.integrity.clone()) {
                 if previous != package.integrity {
                     return Err(fail().detail(detail_location(
@@ -1599,12 +1651,22 @@ pub fn prepare_cache_with_budget(
                         &format!("bun-cache/{key}"),
                     )));
                 }
-                continue;
+                // A tarball key has no package name, so verify the archive's
+                // identity for every lock row even if it is already expanded.
+                if local.is_none() {
+                    continue;
+                }
+            } else {
+                expand_tarball_with_budget(&bytes, &destination, budget).map_err(|error| {
+                    let detail = if let Some(path) = local {
+                        detail_location("expand local tarball", path) + ": " + &error.to_string()
+                    } else {
+                        archive_refusal_detail(&package.integrity, &error)
+                    };
+                    fail().detail(detail)
+                })?;
+                created_keys.push(key.clone());
             }
-            let destination = cache.join(&key);
-            expand_tarball_with_budget(&bytes, &destination, budget).map_err(|error| {
-                fail().detail(archive_refusal_detail(&package.integrity, &error))
-            })?;
             let metadata_path = format!("bun-cache/{key}/package.json");
             let metadata: Value = serde_json::from_slice(
                 &read_bounded(&destination.join("package.json"), MAX_LOCK_BYTES as u64).map_err(
@@ -1628,13 +1690,24 @@ pub fn prepare_cache_with_budget(
                     &metadata_path,
                 )));
             }
-            if metadata["version"] != package.version {
+            if local.is_some() {
+                // The lock's resolution is a filename, not the package's
+                // identity. Check the installed version against the archive.
+                package.version = metadata["version"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        fail().detail(detail_location(
+                            "expanded local tarball has no package version",
+                            &metadata_path,
+                        ))
+                    })?
+                    .into();
+            } else if metadata["version"] != package.version {
                 return Err(fail().detail(detail_location(
                     "expanded package version mismatch",
                     &metadata_path,
                 )));
             }
-            created_keys.push(key);
         }
         // A bounded read can still fail after the existence preflight. Preserve
         // entries shared with earlier complete projects, not this failed prefix.

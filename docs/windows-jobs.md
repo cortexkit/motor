@@ -443,6 +443,10 @@ Windows instance and is refused before any work. Background warm builds do not
 run there. Tests: `windows_prepare_is_refused_before_validation_reservation_or_filesystem_work`,
 `windows_weights_are_fixed_and_warm_builds_and_caller_catalog_are_disabled`.
 
+5.5. Offline Bun install. Local `.tgz` and `.tar.gz` dependencies are supported
+when the tarball is a tracked file inside the project directory and its
+`bun.lock` entry includes a matching SHA-512 integrity hash.
+
 ## 6. Exit status
 
 6.1. A Windows job that exits ends with outcome `windows_exit` and the full

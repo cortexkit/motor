@@ -455,7 +455,7 @@ fn host_requires_the_memory_limited_units_parsed_plan() {
 }
 
 #[cfg(unix)]
-fn config(root: &Path) -> crate::engine::Config {
+pub(super) fn config(root: &Path) -> crate::engine::Config {
     let mut config = crate::engine::Config::new(root.join("state"), "bun");
     config.windows = Some(Arc::new(serde_json::from_value(serde_json::json!({
         "layout_root": root, "baseline": "base", "memory_mib": 4096, "cpu_set": [0], "toolchain_version": "test"

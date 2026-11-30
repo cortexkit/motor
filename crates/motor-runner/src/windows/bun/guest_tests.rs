@@ -390,6 +390,272 @@ fn gzip_tar(entries: &[(&str, tar::EntryType)]) -> Vec<u8> {
     gzip.finish().unwrap()
 }
 
+#[cfg(unix)]
+const LOCAL_PACKAGE: &str = "@cortexkit/fixture-archive";
+#[cfg(unix)]
+const LOCAL_PATH: &str = "inputs/fixture-archive-0.61.0.tgz";
+#[cfg(unix)]
+const LOCAL_BIN: &[u8] = b"#!/usr/bin/env bun\nconsole.log('from the checked-in archive');\n";
+
+#[cfg(unix)]
+fn local_archive() -> (Vec<u8>, String) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::{Digest, Sha512};
+
+    let metadata = serde_json::json!({
+        "name": LOCAL_PACKAGE,
+        "version": "0.61.0",
+        "bin": {"fixture-archive": "cli.js"},
+        "scripts": {"postinstall": "bun -e \"await Bun.write('lifecycle-ran', 'bad')\""}
+    });
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gzip);
+    for (name, bytes) in [
+        ("package/package.json", metadata.to_string().into_bytes()),
+        ("package/cli.js", LOCAL_BIN.to_vec()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(bytes.len() as u64);
+        tar.append_data(&mut header, name, bytes.as_slice())
+            .unwrap();
+    }
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    let sri = format!("sha512-{}", STANDARD.encode(Sha512::digest(&bytes)));
+    (bytes, sri)
+}
+
+#[cfg(unix)]
+struct LocalArchiveFixture {
+    staging: std::path::PathBuf,
+    checkout: std::path::PathBuf,
+    project: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl LocalArchiveFixture {
+    fn stage(
+        root: &std::path::Path,
+        archive: &[u8],
+        path: &str,
+        sri: Option<&str>,
+        tracked: bool,
+    ) -> Self {
+        use std::fs;
+
+        let staging = root.join("staging");
+        let checkout = staging.join("m/repo");
+        let project = checkout.join("tools/common-auth-build");
+        let dependencies = serde_json::json!({LOCAL_PACKAGE: format!("file:{path}")});
+        let manifest = serde_json::json!({
+            "name": "fixture-project", "dependencies": dependencies,
+            "trustedDependencies": [LOCAL_PACKAGE],
+        });
+        let mut row = vec![
+            serde_json::json!(format!("{LOCAL_PACKAGE}@{path}")),
+            serde_json::json!({"bin": {"fixture-archive": "cli.js"}}),
+        ];
+        row.extend(sri.map(serde_json::Value::from));
+        let lock = serde_json::json!({
+            "lockfileVersion": 2, "configVersion": 1,
+            "workspaces": {"": {"name": "fixture-project", "dependencies": dependencies}},
+            "trustedDependencies": [LOCAL_PACKAGE],
+            "packages": {LOCAL_PACKAGE: row},
+        });
+        fs::create_dir_all(project.join("inputs")).unwrap();
+        fs::write(project.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(project.join("bun.lock"), lock.to_string()).unwrap();
+        let archive_path = project.join(path);
+        fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+        fs::write(&archive_path, archive).unwrap();
+        let files = if tracked {
+            vec![fs::canonicalize(archive_path)
+                .unwrap()
+                .strip_prefix(fs::canonicalize(&staging).unwrap())
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()]
+        } else {
+            Vec::new()
+        };
+        fs::write(
+            staging.join("source-regular.json"),
+            serde_json::to_vec(&files).unwrap(),
+        )
+        .unwrap();
+        Self {
+            staging,
+            checkout,
+            project,
+        }
+    }
+
+    fn prepare(&self, root: &std::path::Path) -> std::io::Result<()> {
+        super::prepare_with_fetch(
+            &super::tests::config(root),
+            &self.staging,
+            "/repo",
+            std::slice::from_ref(&self.checkout),
+            |_| panic!("a tracked tarball must never contact a registry"),
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_local_tarball_installs_from_verified_bun_cache_without_scripts() {
+    use std::{fs, process::Command};
+
+    let scratch = ScratchDir::new("bun-tracked-tarball");
+    let (archive, sri) = local_archive();
+    let fixture =
+        LocalArchiveFixture::stage(scratch.path(), &archive, LOCAL_PATH, Some(&sri), true);
+    fixture.prepare(scratch.path()).unwrap();
+    let seed = fixture.staging.join("bun-seed");
+    assert!(
+        !seed.join("blobs").exists(),
+        "archives already in the checkout need no seed copy"
+    );
+    let cache = scratch.join("cache");
+    let manifest = prepare_cache(&seed, &fixture.staging.join("m"), &cache)
+        .unwrap()
+        .unwrap();
+    let project = &manifest.projects[0];
+    assert!(project.skipped.is_none());
+    assert_eq!(project.packages[0].version, "0.61.0");
+
+    let bun_version = Command::new("bun").arg("--version").output().unwrap();
+    assert!(bun_version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&bun_version.stdout).trim(),
+        BUN_VERSION
+    );
+    // Without the input archive, Bun can only succeed if it finds the cache
+    // entry under the key its own installer derives from the lockfile.
+    fs::remove_file(fixture.project.join(LOCAL_PATH)).unwrap();
+    let output = Command::new("bun")
+        .args([
+            "install",
+            "--offline",
+            "--frozen-lockfile",
+            "--ignore-scripts",
+            "--backend=copyfile",
+        ])
+        .env("BUN_INSTALL_CACHE_DIR", &cache)
+        .current_dir(&fixture.project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(finish_install(project, &fixture.project, Ok(()))
+        .unwrap()
+        .is_none());
+    let installed = fixture.project.join("node_modules").join(LOCAL_PACKAGE);
+    assert_eq!(fs::read(installed.join("cli.js")).unwrap(), LOCAL_BIN);
+    assert!(fixture
+        .project
+        .join("node_modules/.bin/fixture-archive")
+        .is_file());
+    assert!(!installed.join("lifecycle-ran").exists());
+    assert!(!fixture.project.join("lifecycle-ran").exists());
+    fs::write(
+        installed.join("package.json"),
+        serde_json::json!({"name": LOCAL_PACKAGE, "version": "0.0.0"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_installed(project, &fixture.project)
+            .unwrap_err()
+            .check,
+        Some(Check::InstalledPackage)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_refuses_untracked_escaping_missing_integrity_and_corrupt_local_tarballs() {
+    let (archive, sri) = local_archive();
+    for (label, path, integrity, tracked, kind) in [
+        (
+            "escape",
+            "../common-auth-build/inputs/escape.tgz",
+            Some(sri.as_str()),
+            true,
+            RefusalKind::BunSourceUnsupported,
+        ),
+        (
+            "untracked",
+            LOCAL_PATH,
+            Some(sri.as_str()),
+            false,
+            RefusalKind::BunSourceUnsupported,
+        ),
+        (
+            "missing",
+            LOCAL_PATH,
+            None,
+            true,
+            RefusalKind::BunIntegrityMissing,
+        ),
+        (
+            "tampered",
+            LOCAL_PATH,
+            Some(sri.as_str()),
+            true,
+            RefusalKind::BunIntegrityMismatch,
+        ),
+        (
+            "directory",
+            LOCAL_PATH,
+            Some(sri.as_str()),
+            true,
+            RefusalKind::BunSourceUnsupported,
+        ),
+    ] {
+        let scratch = ScratchDir::new(label);
+        let fixture =
+            LocalArchiveFixture::stage(scratch.path(), &archive, path, integrity, tracked);
+        if label == "tampered" {
+            std::fs::write(fixture.project.join(path), b"wrong archive").unwrap();
+        } else if label == "directory" {
+            std::fs::remove_file(fixture.project.join(path)).unwrap();
+            std::fs::create_dir(fixture.project.join(path)).unwrap();
+        }
+        let error = fixture.prepare(scratch.path()).unwrap_err();
+        let refusal = error.get_ref().unwrap().downcast_ref::<Refusal>().unwrap();
+        assert_eq!(refusal.kind, kind, "{label}: {refusal}");
+        assert_eq!(refusal.package, LOCAL_PACKAGE);
+        assert!(!fixture.staging.join("bun-seed").exists(), "{label}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn guest_rechecks_local_tarball_integrity_before_expansion() {
+    let scratch = ScratchDir::new("bun-tampered-tarball");
+    let (archive, sri) = local_archive();
+    let fixture =
+        LocalArchiveFixture::stage(scratch.path(), &archive, LOCAL_PATH, Some(&sri), true);
+    fixture.prepare(scratch.path()).unwrap();
+    std::fs::write(fixture.project.join(LOCAL_PATH), b"not the locked archive").unwrap();
+    let cache = scratch.join("cache");
+    let refusal = prepare_cache(
+        &fixture.staging.join("bun-seed"),
+        &fixture.staging.join("m"),
+        &cache,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.kind, RefusalKind::BunIntegrityMismatch);
+    assert_eq!(refusal.package, LOCAL_PACKAGE);
+    assert!(!cache.exists());
+}
+
 #[test]
 fn expansion_refuses_traversal_links_reserved_names_and_case_collisions() {
     let scratch = ScratchDir::new("bun-expansion-hostile");
