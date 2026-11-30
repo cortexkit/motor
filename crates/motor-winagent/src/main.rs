@@ -1703,13 +1703,21 @@ mod guest {
         Ok(warnings)
     }
 
+    struct StagedJob {
+        command: Command,
+        before: Inventory,
+        warnings: Vec<String>,
+        archive: File,
+        cache_target: Option<CacheTarget>,
+    }
+
     fn stage(
         protocol: &mut Protocol,
         rx: &mpsc::Receiver<Event>,
         port: &mut Port,
         user: &User,
         cache_mount: &Path,
-    ) -> io::Result<(Command, Inventory, Vec<String>, File, Option<CacheTarget>)> {
+    ) -> io::Result<StagedJob> {
         let _identity = user.impersonate()?;
         let cache_root = CacheRoot::capture(cache_mount).ok();
         let home = user.profile.join(".cargo");
@@ -1829,7 +1837,13 @@ mod guest {
         let cache_target = cache_root.and_then(|cache| cache.bind(&target).ok());
         send(protocol, port, &Frame::TreeReceived {})?;
         diagnostic!("staging TreeReceived sent");
-        Ok((command, before, warnings, archive, cache_target))
+        Ok(StagedJob {
+            command,
+            before,
+            warnings,
+            archive,
+            cache_target,
+        })
     }
 
     fn execute(
@@ -2093,8 +2107,13 @@ mod guest {
         } else {
             &cache.volume
         };
-        let (command, before, warnings, archive, cache_target) =
-            stage(&mut protocol, &rx, &mut port, &user, Path::new(cache_mount))?;
+        let StagedJob {
+            command,
+            before,
+            warnings,
+            archive,
+            cache_target,
+        } = stage(&mut protocol, &rx, &mut port, &user, Path::new(cache_mount))?;
         let returns = execute(
             &mut protocol,
             &rx,
