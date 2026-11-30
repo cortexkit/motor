@@ -835,24 +835,28 @@ async fn queued_job_restart_returns_lost_to_restart_promptly_without_resubmissio
         stream.records.recv().await.unwrap().unwrap(),
         StreamRecord::Accepted(_)
     ));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !f
-            .jobs()
-            .iter()
-            .any(|j| j["id"] == id.to_string() && j["state"] == "Queued")
-        {
+    // The job turns Queued once its bundles are in, and the scheduler names the
+    // returned-bytes budget as its wait on a later pass, so wait for both.
+    let mut waiting_on = None;
+    let budget_wait = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let queued = f
+                .jobs()
+                .iter()
+                .any(|j| j["id"] == id.to_string() && j["state"] == "Queued");
+            waiting_on = f.runner.job_status(id).unwrap().waiting_on;
+            if queued
+                && waiting_on
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("returned bytes budget ("))
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
-    .await
-    .unwrap();
-    let waiting_on = f.runner.job_status(id).unwrap().waiting_on;
-    assert!(
-        waiting_on
-            .as_deref()
-            .is_some_and(|reason| reason.starts_with("returned bytes budget (")),
-        "waiting_on={waiting_on:?}"
-    );
+    .await;
+    assert!(budget_wait.is_ok(), "waiting_on={waiting_on:?}");
     f.restart_runner().await;
     free.store(u64::MAX, Ordering::SeqCst);
     let records = tokio::time::timeout(Duration::from_secs(5), collect(stream))
