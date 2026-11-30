@@ -6,8 +6,9 @@
 //! Root-only, and it runs before the job's command and again after every job
 //! process is gone, so it trusts nothing the job could have written: it never
 //! follows a link, opens every path from a directory it already holds, and
-//! mounts the volume `nosuid,nodev,nobrowse`. The host only creates, clones and renames
-//! the disk's file; formatting and mounting happen here.
+//! mounts the volume `nosuid,nodev,nobrowse`. The host manages the disk's file
+//! (creating, cloning, renaming, measuring, deleting and attaching it) but never
+//! mounts it or reads its contents; formatting and mounting happen here.
 //!
 //! The volume is not mounted over a directory of the workspace share: in the
 //! guest, a path through a virtiofs directory stopped crossing a mount on it a
