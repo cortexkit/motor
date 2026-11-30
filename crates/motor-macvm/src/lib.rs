@@ -724,7 +724,7 @@ mod tests {
                 plan.network_devices(),
                 plan.graphics_devices()
             ),
-            (1, 0, 0)
+            (1, 0, 1)
         );
         assert_eq!(
             (plan.cpu_count(), plan.memory_bytes()),
