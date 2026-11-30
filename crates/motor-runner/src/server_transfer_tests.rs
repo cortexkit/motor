@@ -33,7 +33,7 @@ async fn runner_reader_reports_eof_with_the_last_frame_instead_of_silent_detach(
     client.shutdown().await.unwrap();
     let (tx, mut rx) = mpsc::channel(8);
     let (activity, _) = watch::channel(Activity::default());
-    reader(server, tx, activity, None).await;
+    reader(server, tx, activity, None, Arc::new(Notify::new())).await;
     assert!(matches!(rx.recv().await, Some(Frame::Heartbeat { .. })));
     assert!(rx.recv().await.is_none());
     let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
@@ -282,7 +282,7 @@ async fn a_single_slow_fragmented_chunk_keeps_moving_beyond_300_seconds() {
     let (read, mut write) = tokio::io::duplex(64);
     let (tx, mut rx) = mpsc::channel(8);
     let (activity, mut progress) = watch::channel(Activity::default());
-    let reader = tokio::spawn(reader(read, tx, activity, None));
+    let reader = tokio::spawn(reader(read, tx, activity, None, Arc::new(Notify::new())));
     let sender = tokio::spawn(async move {
         for byte in encoded {
             tokio::time::sleep(Duration::from_secs(30)).await;

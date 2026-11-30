@@ -67,6 +67,8 @@ mod declared_fills;
 mod dependency_writer;
 #[path = "tests/disk_pressure.rs"]
 mod disk_pressure;
+#[path = "tests/drain_transport.rs"]
+mod drain_transport;
 #[path = "tests/fixture_cleanup.rs"]
 mod fixture_cleanup;
 #[cfg(target_os = "linux")]

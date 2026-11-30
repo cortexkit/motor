@@ -963,6 +963,10 @@ fn drain_transport_timeout(deadline_s: u64) -> std::time::Duration {
     std::time::Duration::from_secs(deadline_s.min(MAX_DRAIN_TIMEOUT_S) + DRAIN_TRANSPORT_MARGIN_S)
 }
 
+#[cfg(all(test, unix))]
+#[path = "tests/drain_cli.rs"]
+mod drain_cli_tests;
+
 #[cfg(unix)]
 fn forward_output(
     read: &mut impl Read,

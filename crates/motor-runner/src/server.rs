@@ -13,7 +13,7 @@ use motor_protocol::*;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
 };
 use tracing::Instrument;
 
@@ -305,6 +305,7 @@ async fn reader<R: AsyncRead + Unpin>(
     tx: mpsc::Sender<Frame>,
     activity: watch::Sender<Activity>,
     tenant: Option<Arc<TenantConnection>>,
+    drain_waiting: Arc<Notify>,
 ) {
     let mut trace = ChannelTrace::new(tenant.as_deref(), "read");
     let mut read = ActivityRead {
@@ -336,7 +337,15 @@ async fn reader<R: AsyncRead + Unpin>(
                 }
             }
         } else {
-            read_frame_async(&mut read).await
+            tokio::select! {
+                biased;
+                () = drain_waiting.notified() => {
+                    // Drain is the last request on this connection. Drop any partial
+                    // frame and watch for EOF without requiring the client to send bytes.
+                    tokio::io::copy(&mut read.read, &mut tokio::io::sink()).await.map(|_| None)
+                }
+                result = read_frame_async(&mut read) => result,
+            }
         };
         let frame = match result {
             Ok(Some(frame)) => frame,
@@ -662,7 +671,14 @@ async fn channel_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (tx, out_rx) = mpsc::channel(16);
     let mut tasks = tokio::task::JoinSet::new();
     let (activity, mut progress) = watch::channel(Activity::default());
-    let reading = tasks.spawn(reader(read, in_tx, activity, tenant.clone()));
+    let drain_waiting = Arc::new(Notify::new());
+    let reading = tasks.spawn(reader(
+        read,
+        in_tx,
+        activity,
+        tenant.clone(),
+        drain_waiting.clone(),
+    ));
     let (live_job, job) = watch::channel(None);
     tasks.spawn(writer(write, out_rx, accepted, job, tenant.clone()).in_current_span());
     let result = session(
@@ -675,6 +691,7 @@ async fn channel_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         Peer {
             tenant: tenant.as_ref(),
             qualification,
+            drain_waiting: &drain_waiting,
         },
     )
     .await;
@@ -728,6 +745,7 @@ async fn channel_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 struct Peer<'a> {
     tenant: Option<&'a Arc<TenantConnection>>,
     qualification: bool,
+    drain_waiting: &'a Notify,
 }
 
 async fn session(
@@ -740,6 +758,7 @@ async fn session(
     Peer {
         tenant,
         qualification,
+        drain_waiting,
     }: Peer<'_>,
 ) -> io::Result<()> {
     let Some(Frame::Hello {
@@ -1191,6 +1210,7 @@ async fn session(
                 deadline_s,
                 exit_after,
             } => {
+                drain_waiting.notify_one();
                 let waiter = locked(&runner, move |r| {
                     r.try_begin_drain_request(
                         Duration::from_secs(deadline_s.min(86400)),
@@ -1198,23 +1218,26 @@ async fn session(
                     )
                 })
                 .await?;
-                loop {
-                    let waiter = waiter.clone();
-                    if let Some((timed_out, jobs)) =
-                        locked(&runner, move |r| Ok(r.drain_reply_for(&waiter))).await?
-                    {
-                        send(
-                            tx,
-                            Frame::DrainReply {
-                                timed_out,
-                                restart_recoverable_jobs: Some(jobs),
-                            },
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
+                return tokio::select! {
+                    result = async {
+                        loop {
+                            let waiter = waiter.clone();
+                            if let Some((timed_out, jobs)) =
+                                locked(&runner, move |r| Ok(r.drain_reply_for(&waiter))).await?
+                            {
+                                break send(tx, Frame::DrainReply {
+                                    timed_out,
+                                    restart_recoverable_jobs: Some(jobs),
+                                }).await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    } => result,
+                    // Detach the waiter, not the drain episode. A reconnect may
+                    // still wait for the same deadline, and admission stays closed.
+                    () = async { while rx.recv().await.is_some() {} } => Ok(()),
+                    () = tx.closed() => Ok(()),
+                };
             }
             Frame::Drop(request) => {
                 send(
