@@ -747,6 +747,35 @@ pub(super) fn materialize(config: &Config, trees: &Trees, setup: &Setup) -> io::
     })
 }
 
+fn job_command(
+    instance: &str,
+    trees: &Trees,
+    request: &motor_protocol::Run,
+) -> motor_winagent::Command {
+    let mut env = request
+        .env
+        .iter()
+        .filter(|(key, _)| crate::workspace::caller_job_env_allowed(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    // The instance identifies the host, not the identically named guest image.
+    // Set it after caller overrides so jobs cannot report a spoofed runner name.
+    env.insert("MOTOR_RUNNER_INSTANCE".into(), instance.into());
+    if let Some(clean) = trees.job_source(request).clean {
+        env.insert(crate::workspace::SOURCE_CLEAN_ENV.into(), clean.into());
+    }
+    motor_winagent::Command {
+        command: request.command.clone(),
+        cwd: crate::caller_path::run(request).caller_cwd.text().clone(),
+        workspace: crate::caller_path::request(request)
+            .caller_workspace_key
+            .text()
+            .clone(),
+        source_commit: request.snapshot_commit.clone(),
+        env,
+    }
+}
+
 fn materialize_attempt(
     config: &Config,
     trees: &Trees,
@@ -811,29 +840,7 @@ fn materialize_attempt(
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let (stdout_tx, stdout_rx) = mpsc::sync_channel(32);
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(32);
-    let mut env = setup
-        .request
-        .env
-        .iter()
-        .filter(|(k, _)| crate::allowed_env(k))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    // The instance identifies the host, not the identically named guest image.
-    // Set it after caller overrides so jobs cannot report a spoofed runner name.
-    env.insert("MOTOR_RUNNER_INSTANCE".into(), config.instance.clone());
-    let command = motor_winagent::Command {
-        command: setup.request.command.clone(),
-        cwd: crate::caller_path::run(&setup.request)
-            .caller_cwd
-            .text()
-            .clone(),
-        workspace: crate::caller_path::request(&setup.request)
-            .caller_workspace_key
-            .text()
-            .clone(),
-        source_commit: setup.request.snapshot_commit.clone(),
-        env,
-    };
+    let command = job_command(&config.instance, trees, &setup.request);
     let return_request = setup.request.clone();
     let thread_control = control.clone();
     let thread = std::thread::spawn(move || {
@@ -1174,6 +1181,13 @@ pub(super) fn return_request(request: &motor_protocol::Run) -> motor_winagent::r
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, os::fd::AsRawFd};
+
+    #[test]
+    fn windows_job_command_reports_source_cleanliness_without_caller_overrides() {
+        crate::workspace::source_env_tests::assert_job_source_env(|trees, request| {
+            job_command("windows", trees, request)
+        });
+    }
 
     #[test]
     fn hyperv_boot_nonce_matches_baked_guest_reader() {

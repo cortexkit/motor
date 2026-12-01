@@ -737,6 +737,25 @@ fn forward(sender: &SyncSender<Vec<u8>>, mut bytes: Vec<u8>, entry: &Entry) -> i
     }
 }
 
+fn job_command(trees: &Trees, request: &motor_protocol::Run) -> motor_winagent::Command {
+    let mut env = request
+        .env
+        .iter()
+        .filter(|(key, _)| crate::workspace::caller_job_env_allowed(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if let Some(clean) = trees.job_source(request).clean {
+        env.insert(crate::workspace::SOURCE_CLEAN_ENV.into(), clean.into());
+    }
+    motor_winagent::Command {
+        command: request.command.clone(),
+        cwd: request.cwd.clone(),
+        workspace: request.workspace_key.clone(),
+        source_commit: request.snapshot_commit.clone(),
+        env,
+    }
+}
+
 fn start_io(
     config: &Config,
     setup: &Setup,
@@ -750,7 +769,6 @@ fn start_io(
     let job_id = setup.id;
     let config = config.clone();
     let request = setup.request.clone();
-    let scan_request = request.clone();
     let (stdout_tx, stdout_rx) = mpsc::sync_channel(4);
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(4);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -803,17 +821,7 @@ fn start_io(
                 SetupPhase::new(job_id, "tree_end_to_started").run(|| {
                     transport.deadline = Some(Instant::now() + Duration::from_secs(120));
                     transport.send(&Frame::TreeEnd {
-                        command: motor_winagent::Command {
-                            command: request.command,
-                            cwd: request.cwd,
-                            workspace: request.workspace_key,
-                            source_commit: request.snapshot_commit,
-                            env: request
-                                .env
-                                .into_iter()
-                                .filter(|(key, _)| crate::allowed_env(key))
-                                .collect(),
-                        },
+                        command: job_command(&staging.trees, &request),
                     })?;
                     if !matches!(transport.receive()?, Frame::Started {}) {
                         return Err(invalid("expected macOS Started"));
@@ -839,7 +847,7 @@ fn start_io(
                 &config,
                 &staging.trees,
                 &thread_entry,
-                &scan_request,
+                &request,
                 &staged,
                 build_disk_released,
             );

@@ -156,6 +156,27 @@ mod execution {
         env
     }
 
+    fn command_environment(
+        command: &motor_winagent::Command,
+        tmpdir: &Path,
+        cargo_home: &Path,
+    ) -> BTreeMap<String, String> {
+        let mut env = job_environment(&command.env, tmpdir, cargo_home);
+        env.insert(
+            "CK_REMOTE_SOURCE_COMMIT".into(),
+            command.source_commit.clone(),
+        );
+        // The host strips caller-provided copies before adding its own verdict.
+        if let Some(clean) = command
+            .env
+            .get("CK_REMOTE_SOURCE_CLEAN")
+            .filter(|value| matches!(value.as_str(), "0" | "1"))
+        {
+            env.insert("CK_REMOTE_SOURCE_CLEAN".into(), clean.clone());
+        }
+        env
+    }
+
     #[derive(Clone, Copy)]
     struct User {
         uid: libc::uid_t,
@@ -889,8 +910,8 @@ mod execution {
             .arg(&command.command)
             .current_dir(&command.cwd)
             .env_clear()
-            .envs(job_environment(
-                &command.env,
+            .envs(command_environment(
+                &command,
                 tmpdir.path(),
                 &settings.cargo_home,
             ))
@@ -1368,6 +1389,40 @@ mod execution {
             for key in ["CARGO_REGISTRY_TOKEN", "BASH_ENV"] {
                 assert!(!env.contains_key(key));
             }
+        }
+
+        #[test]
+        fn source_commit_is_forced_and_only_binary_clean_values_pass_through() {
+            let mut command = motor_winagent::Command {
+                command: "true".into(),
+                cwd: "/Users/test/repo".into(),
+                workspace: "/Users/test/repo".into(),
+                source_commit: "a".repeat(40),
+                env: BTreeMap::from([
+                    ("CK_REMOTE_SOURCE_COMMIT".into(), "spoofed".into()),
+                    ("ck_remote_source_clean".into(), "1".into()),
+                ]),
+            };
+            for (supplied, expected) in [("1", Some("1")), ("0", Some("0")), ("yes", None)] {
+                command
+                    .env
+                    .insert("CK_REMOTE_SOURCE_CLEAN".into(), supplied.into());
+                let env = command_environment(
+                    &command,
+                    Path::new("/fresh/job/tmp"),
+                    Path::new(CARGO_HOME),
+                );
+                assert_eq!(env["CK_REMOTE_SOURCE_COMMIT"], command.source_commit);
+                assert_eq!(
+                    env.get("CK_REMOTE_SOURCE_CLEAN").map(String::as_str),
+                    expected
+                );
+                assert!(!env.contains_key("ck_remote_source_clean"));
+            }
+            command.env.remove("CK_REMOTE_SOURCE_CLEAN");
+            let env =
+                command_environment(&command, Path::new("/fresh/job/tmp"), Path::new(CARGO_HOME));
+            assert!(!env.contains_key("CK_REMOTE_SOURCE_CLEAN"));
         }
 
         #[tokio::test]

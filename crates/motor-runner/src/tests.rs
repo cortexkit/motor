@@ -4552,9 +4552,10 @@ async fn remote_copy_reports_caller_commit_for_head_when_clean_and_dirty() {
 
     // 1. Clean run: HEAD inside the job must be the caller's exact commit
     let caller_commit = git(&f.main, &["rev-parse", "HEAD"]);
-    let (r, bytes) = f.run_worktree(
-        "printf 'HEAD=%s\nENV=%s\n' \"$(git rev-parse HEAD)\" \"${CK_REMOTE_SOURCE_COMMIT-unset}\"",
+    let (mut r, bytes) = f.run_worktree(
+        "printf 'HEAD=%s\nENV=%s\nCLEAN=%s\n' \"$(git rev-parse HEAD)\" \"${CK_REMOTE_SOURCE_COMMIT-unset}\" \"${CK_REMOTE_SOURCE_CLEAN-unset}\"",
     );
+    r.env.insert("CK_REMOTE_SOURCE_CLEAN".into(), "0".into());
     f.submit(&runner, &r, &bytes);
     let term = terminal(&runner, r.job_id).await;
     assert_eq!(term.outcome, Outcome::Exit { code: 0 });
@@ -4567,11 +4568,15 @@ async fn remote_copy_reports_caller_commit_for_head_when_clean_and_dirty() {
         output.contains(&format!("ENV={caller_commit}")),
         "clean remote copy CK_REMOTE_SOURCE_COMMIT must match caller commit: {output}"
     );
+    assert!(
+        output.lines().any(|line| line == "CLEAN=1"),
+        "clean remote copy must report CLEAN=1 despite the caller's override: {output}"
+    );
 
     // 2. Dirty run: dirt applied on top, HEAD must still be caller's exact commit
     fs::write(f.main.join("source"), "uncommitted caller dirt\n").unwrap();
     let (r, bytes) = f.run_worktree(
-        "printf 'HEAD=%s\nENV=%s\nSTATUS=%s\nCONTENT=%s\n' \"$(git rev-parse HEAD)\" \"${CK_REMOTE_SOURCE_COMMIT-unset}\" \"$(git status --porcelain)\" \"$(cat source)\"",
+        "printf 'HEAD=%s\nENV=%s\nSTATUS=%s\nCONTENT=%s\nCLEAN=%s\n' \"$(git rev-parse HEAD)\" \"${CK_REMOTE_SOURCE_COMMIT-unset}\" \"$(git status --porcelain)\" \"$(cat source)\" \"${CK_REMOTE_SOURCE_CLEAN-unset}\"",
     );
     f.submit(&runner, &r, &bytes);
     let term = terminal(&runner, r.job_id).await;
@@ -4593,6 +4598,24 @@ async fn remote_copy_reports_caller_commit_for_head_when_clean_and_dirty() {
         output.contains("STATUS= M source") || output.contains("STATUS=M  source"),
         "dirt must appear as working-tree changes: {output}"
     );
+    assert!(
+        output.lines().any(|line| line == "CLEAN=0"),
+        "an uncommitted edit must make the source dirty: {output}"
+    );
+
+    // An untracked file alone dirties the snapshot, including on legacy requests.
+    git(&f.main, &["restore", "--", "source"]);
+    fs::write(f.main.join("untracked"), "not committed\n").unwrap();
+    let (mut r, bytes) = f.run_worktree(
+        "test -f untracked && printf 'CLEAN=%s\n' \"${CK_REMOTE_SOURCE_CLEAN-unset}\"",
+    );
+    r.base_commit = None;
+    f.submit(&runner, &r, &bytes);
+    assert_eq!(
+        terminal(&runner, r.job_id).await.outcome,
+        Outcome::Exit { code: 0 }
+    );
+    assert_eq!(job_output(&runner, r.job_id).trim(), "CLEAN=0");
 }
 
 #[tokio::test]

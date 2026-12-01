@@ -226,6 +226,11 @@ allow-list, then pins `HOME=/Users/motorjob`, a fresh writable job `TMPDIR`,
 `RUSTUP_HOME=/opt/motor/rustup`, `CARGO_HOME=/opt/motor/job/cargo-home`,
 `CARGO_TARGET_DIR=/private/var/motor/build` (the build disk's mount), and
 `PATH=/opt/motor/cargo/bin:/opt/motor/bun/bin:/opt/motor/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
+Job images with the source-metadata guest agent also export
+`CK_REMOTE_SOURCE_COMMIT` and pass through the runner's `CK_REMOTE_SOURCE_CLEAN`
+when supplied. Older images set neither. See
+[snapshot contents §6.3.1](snapshot-contents.md#6-where-it-lands) for what the
+values mean and when to stamp a build with the commit.
 
 ### Background services in job VMs
 

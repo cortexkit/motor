@@ -25,6 +25,8 @@ mod scan_path;
 #[cfg(unix)]
 use scan_path::matches_snapshot;
 mod reset;
+#[cfg(all(test, unix))]
+pub(crate) mod source_env_tests;
 mod transfer;
 pub(crate) use dependencies::validate_dependencies;
 pub(crate) use transfer::bounded_fetch_detail;
@@ -1159,20 +1161,54 @@ fn manifest_warm_plan(manifest: &str, commit: &str) -> (String, bool) {
     }
 }
 
-pub(crate) fn resolve_caller_commit(mirror: &Path, commit: &str, _tree_hash: &str) -> String {
-    if let Ok(info) = git(mirror, &["log", "-1", "--format=%an%x00%s", commit]) {
-        if let Some((author, subject)) = info.split_once('\0') {
-            if author == "ck-motor" && subject == "ck-motor snapshot" {
-                if let Ok(parent) = git(mirror, &["rev-parse", "--verify", &format!("{commit}^")]) {
-                    return parent;
-                }
-            }
-        }
+fn caller_commit_in_mirror(mirror: &Path, commit: &str) -> io::Result<String> {
+    let info = git(mirror, &["log", "-1", "--format=%an%x00%s", commit])?;
+    if info.split_once('\0') == Some(("ck-motor", "ck-motor snapshot")) {
+        git(mirror, &["rev-parse", "--verify", &format!("{commit}^")])
+    } else {
+        Ok(commit.to_string())
     }
-    commit.to_string()
+}
+
+pub(crate) fn resolve_caller_commit(mirror: &Path, commit: &str, _tree_hash: &str) -> String {
+    caller_commit_in_mirror(mirror, commit).unwrap_or_else(|_| commit.to_string())
+}
+
+pub(crate) const SOURCE_CLEAN_ENV: &str = "CK_REMOTE_SOURCE_CLEAN";
+
+pub(crate) fn caller_job_env_allowed(key: &str) -> bool {
+    !key.eq_ignore_ascii_case(SOURCE_CLEAN_ENV) && crate::allowed_env(key)
+}
+
+pub(crate) struct JobSource {
+    pub caller_commit: String,
+    pub clean: Option<&'static str>,
 }
 
 impl Trees {
+    pub(crate) fn job_source(&self, request: &Run) -> JobSource {
+        let mirror = self.mirror(paths::request(request).caller_repository_root.text());
+        let caller_commit = request
+            .base_commit
+            .clone()
+            .or_else(|| caller_commit_in_mirror(&mirror, &request.snapshot_commit).ok());
+        let clean = caller_commit.as_ref().and_then(|commit| {
+            let revision = format!("{commit}^{{commit}}^{{tree}}");
+            let tree = git(
+                &mirror,
+                &["rev-parse", "--verify", "--end-of-options", &revision],
+            )
+            .ok()?;
+            Some(if tree == request.tree_hash { "1" } else { "0" })
+        });
+        JobSource {
+            // Preserve the legacy commit value when the caller cannot be resolved,
+            // but never use that fallback to assert that the snapshot is clean.
+            caller_commit: caller_commit.unwrap_or_else(|| request.snapshot_commit.clone()),
+            clean,
+        }
+    }
+
     pub fn mirror_lock(&self, mirror: &Path) -> Arc<Mutex<()>> {
         self.mirror_locks
             .lock()

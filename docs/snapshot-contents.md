@@ -244,8 +244,8 @@ same fields for both, as the `/home` vectors in
 6.2. On Windows the same path is mapped under `C:\m`; see
 [windows-jobs.md](windows-jobs.md#4-paths).
 
-6.3. Git in the job sees the caller's commit: `HEAD` is the caller's `HEAD`
-commit (also given as `CK_REMOTE_SOURCE_COMMIT`), and the index matches it.
+6.3. On Linux, Git in the job sees the caller's commit: `HEAD` is the caller's
+`HEAD` commit, and the index matches it.
 The caller's uncommitted changes therefore show as unstaged changes. A file
 the caller added but has not committed is untracked in the job, even if the
 caller staged it, so `git ls-files` does not list it. A job submitted while a
@@ -255,6 +255,29 @@ has the same tree under the new `HEAD`. Test:
 `remote_copy_reports_caller_commit_for_head_when_clean_and_dirty`
 (`crates/motor-runner/src/tests.rs`); the staged new file case is not covered
 by a test.
+
+6.3.1. `CK_REMOTE_SOURCE_CLEAN` is `1` when the primary repository's snapshot
+tree exactly matches the sender's `HEAD` tree, `0` when the trees differ, and
+absent when the runner cannot tell. Uncommitted edits and any untracked or
+explicitly included ignored files that enter the snapshot make it `0`. A build
+should stamp `CK_REMOTE_SOURCE_COMMIT` only when `CK_REMOTE_SOURCE_CLEAN` is `1`.
+The runner supplies the clean value; caller environment overrides are ignored.
+
+- Linux: `CK_REMOTE_SOURCE_COMMIT` is the sender's `HEAD`.
+- Windows: `CK_REMOTE_SOURCE_COMMIT` is ck-motor's snapshot commit: the sender's
+  `HEAD` when clean, or a commit made by ck-motor when the trees differ.
+- macOS: `CK_REMOTE_SOURCE_COMMIT` is the same snapshot commit as on Windows.
+  Both variables reach the job once its image carries the guest agent that
+  exports them. Images built before that agent set neither variable.
+
+Tests: `remote_copy_reports_caller_commit_for_head_when_clean_and_dirty`
+(`crates/motor-runner/src/tests.rs`),
+`windows_job_command_reports_source_cleanliness_without_caller_overrides`
+(`crates/motor-runner/src/windows/agent.rs`),
+`macos_job_command_reports_source_cleanliness_without_caller_overrides`
+(`crates/motor-runner/src/macos/execution_tests.rs`), and
+`source_commit_is_forced_and_only_binary_clean_values_pass_through`
+(`crates/motor-macagent/src/lib.rs`).
 
 6.4. Changes a job makes to the workspace stay on the runner. They are not
 copied back; the terminal record lists changed paths in `workspace_changes`.

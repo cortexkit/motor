@@ -290,6 +290,12 @@ synthesize `HOMEDRIVE` or `HOMEPATH` if Windows omits them. Tests:
 (`crates/motor-winagent`), plus the Git bundle rewrite fixture in the same crate,
 and `windows_qualification_standard_user_environment` (operator-only).
 
+The runner also supplies `CK_REMOTE_SOURCE_CLEAN` when it can compare the
+snapshot to the sender's `HEAD`. The agent passes that value through without
+changing it; the runner drops caller overrides case-insensitively. See
+[snapshot contents §6.3.1](snapshot-contents.md#6-where-it-lands) for when to
+use `CK_REMOTE_SOURCE_COMMIT` in a build stamp.
+
 The initial native `PATH` puts Rust's `cargo\bin`, Git's `cmd`, the installed
 Git `ucrt64\bin` (or `mingw64\bin`), Git's `usr\bin`, and PowerShell 7 before
 Windows' machine-then-user `PATH`. Equivalent case-insensitive path entries are

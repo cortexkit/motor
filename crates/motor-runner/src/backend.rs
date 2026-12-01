@@ -1591,7 +1591,7 @@ pub(crate) fn job_environment_in(
         }
     }
     for (k, v) in &r.env {
-        if crate::allowed_env(k) {
+        if workspace::caller_job_env_allowed(k) {
             env.insert(k.clone(), v.clone());
         }
     }
@@ -1624,14 +1624,11 @@ pub(crate) fn job_environment_in(
     ] {
         env.remove(key);
     }
-    let caller_commit = r.base_commit.clone().unwrap_or_else(|| {
-        workspace::resolve_caller_commit(
-            &trees.mirror(paths::request(r).caller_repository_root.text()),
-            &r.snapshot_commit,
-            &r.tree_hash,
-        )
-    });
-    env.insert("CK_REMOTE_SOURCE_COMMIT".to_string(), caller_commit);
+    let source = trees.job_source(r);
+    env.insert("CK_REMOTE_SOURCE_COMMIT".to_string(), source.caller_commit);
+    if let Some(clean) = source.clean {
+        env.insert(workspace::SOURCE_CLEAN_ENV.into(), clean.into());
+    }
     #[cfg(target_os = "linux")]
     let fixed = paths::fixed_paths(config, r).ok().flatten();
     #[cfg(target_os = "linux")]

@@ -2,6 +2,12 @@ use super::super::tests::{build_disk_marker, write_build_disk, write_build_disk_
 use super::*;
 use crate::test_helpers::CanonicalScratchDir as ScratchDir;
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+#[test]
+fn macos_job_command_reports_source_cleanliness_without_caller_overrides() {
+    crate::workspace::source_env_tests::assert_job_source_env(job_command);
+}
+
 fn transport(root: &Path, running: bool) -> (Transport, UnixStream) {
     let runtime = Runtime::default();
     let entry = runtime
