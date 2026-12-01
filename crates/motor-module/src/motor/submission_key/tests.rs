@@ -1,14 +1,16 @@
 use super::*;
 use crate::motor::queue_tests::{fixture_repo, ResubmitPeer};
+use crate::motor::repository_routing_tests::{until, HeldClock};
 use crate::transport::{Connector, Duplex};
-use crate::Config;
+use crate::{Config, MacosRunner, WindowsRunner};
 use cortexkit_test_support::ScratchDir;
+use motor_protocol::{CancelRequest, Platform};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{future::Future, pin::Pin, task::Poll, time::Duration};
 
 const PRINCIPAL: &str = "reserved:aft";
 const KEY: &str = "caller:submission-0001";
@@ -305,6 +307,11 @@ async fn restart_after_run_with_lost_ack_reattaches_runner_record() {
     let after = motor(&root, peer);
     let replay = records(after.submit_agent(request, None, PRINCIPAL).await.unwrap()).await;
     attached(&replay, id);
+    assert!(matches!(&replay[0], StreamRecord::Accepted(a) if a.platform.is_none()));
+    assert!(serde_json::to_value(&replay[0])
+        .unwrap()
+        .get("platform")
+        .is_none());
     assert!(replay
         .iter()
         .any(|r| matches!(r, StreamRecord::Output(o) if o.bytes.0 == b"build server output\n")));
@@ -492,6 +499,123 @@ async fn concurrent_resubmits_start_one_job() {
     let (_, replay) = tokio::join!(records(a), records(b));
     attached(&replay, id);
     assert_eq!(log.lock().unwrap().runs.len(), 1);
+}
+
+#[derive(Default)]
+struct SigningWaitPeer {
+    attempted: AtomicBool,
+    retrying: AtomicBool,
+}
+
+impl Connector for SigningWaitPeer {
+    fn refusal(&self) -> Option<&'static str> {
+        self.attempted
+            .load(Ordering::SeqCst)
+            .then_some("runner_sign_unavailable")
+    }
+
+    fn retry_after_ms(&self, _code: &str) -> Option<u64> {
+        self.retrying.store(true, Ordering::SeqCst);
+        Some(5_000)
+    }
+
+    fn connect(
+        &self,
+        _id: Uuid,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + '_>> {
+        self.attempted.store(true, Ordering::SeqCst);
+        Box::pin(async { Err(io::Error::other("signing transport unavailable")) })
+    }
+
+    fn connect_to<'a>(
+        &'a self,
+        id: Uuid,
+        _instance: &'a str,
+        _root: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + 'a>> {
+        self.connect(id)
+    }
+}
+
+async fn assert_keyed_reattach_after_placement_cancel(platform: Platform) {
+    let clock = HeldClock::new();
+    let scratch = ScratchDir::new("key-placement-wait");
+    let repo = fixture_repo(scratch.path());
+    let host_key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+    let config = Config {
+        windows_runners: vec![WindowsRunner {
+            name: "windows".into(),
+            host: "windows.example.invalid".into(),
+            user: "runner".into(),
+            host_key: host_key.clone(),
+            instance: "windows".into(),
+            state_root: "C:/motor/state".into(),
+            ..WindowsRunner::default()
+        }],
+        macos_runner: Some(MacosRunner {
+            host: "macos.example.invalid".into(),
+            user: "motor".into(),
+            host_key,
+            instance: "macos".into(),
+            state_root: "/Users/motor/state".into(),
+            ..MacosRunner::default()
+        }),
+        ..Config::default()
+    };
+    let peer = Arc::new(SigningWaitPeer::default());
+    let motor = Motor::with_connector(config, &scratch.join("state"), peer.clone()).unwrap();
+    let request = request(&repo).with_platform(platform.clone());
+    let original = motor
+        .submit_agent(request.clone(), None, PRINCIPAL)
+        .await
+        .unwrap();
+    let id = original.job_id;
+    until("the placement retry wait", || {
+        peer.retrying.load(Ordering::SeqCst)
+    })
+    .await;
+
+    // Start the resend while the original still owns placement. Cancel without
+    // runner acceptance so the first attach record is the local terminal.
+    let retry = motor.submit_agent(request, None, PRINCIPAL);
+    tokio::pin!(retry);
+    assert!(std::future::poll_fn(|cx| Poll::Ready(retry.as_mut().poll(cx).is_pending())).await);
+    motor.cancel(CancelRequest::new(id)).await.unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    drop(clock);
+
+    let replay = records(
+        tokio::time::timeout(Duration::from_secs(10), retry)
+            .await
+            .expect("keyed reattach did not finish")
+            .unwrap(),
+    )
+    .await;
+    attached(&replay, id);
+    assert!(
+        matches!(&replay[0], StreamRecord::Accepted(a) if a.platform == Some(platform)),
+        "reattached acceptance has the wrong platform: {:?}",
+        replay[0]
+    );
+    assert!(
+        matches!(records(original).await.as_slice(), [StreamRecord::Terminal(t)]
+        if t.outcome == Outcome::Cancelled && t.ran == Some(Ran::None))
+    );
+    assert!(!motor.storage.job(id).unwrap().submission.unwrap().run_sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyed_reattach_during_windows_placement_reports_platform() {
+    assert_keyed_reattach_after_placement_cancel(Platform::Windows).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn keyed_reattach_during_macos_placement_reports_platform() {
+    assert_keyed_reattach_after_placement_cancel(Platform::Macos).await;
 }
 
 #[tokio::test]

@@ -2,7 +2,8 @@
 use super::{JobStream, Motor};
 use crate::storage::JobAttribution;
 use motor_protocol::{
-    allowed_env, Accepted, AttachRequest, Outcome, Ran, RefusalReason, RunRequest, StreamRecord,
+    allowed_env, Accepted, AttachRequest, Outcome, Platform, Ran, RefusalReason, RunRequest,
+    StreamRecord,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -118,7 +119,9 @@ impl Motor {
         if self.submission_never_sent(id) {
             return self.never_accepted();
         }
-        self.attach_submission(id, cursor, record.accepted).await
+        // The matching digest confirms that the retry requested the same platform.
+        self.attach_submission(id, cursor, record.accepted, request.platform)
+            .await
     }
 
     fn submission_never_sent(&self, id: Uuid) -> bool {
@@ -143,6 +146,7 @@ impl Motor {
         id: Uuid,
         cursor: Option<u64>,
         mut accepted: Option<Accepted>,
+        requested_platform: Option<Platform>,
     ) -> io::Result<JobStream> {
         let from = cursor.map_or(0, |seq| seq.saturating_add(1));
         let mut source = self.attach(AttachRequest::new(id, from))?;
@@ -171,7 +175,11 @@ impl Motor {
         } else {
             None
         };
-        let mut accepted = accepted.unwrap_or_else(|| Accepted::new(id, 0));
+        let mut accepted = accepted.unwrap_or_else(|| {
+            let mut accepted = Accepted::new(id, 0);
+            accepted.platform = requested_platform;
+            accepted
+        });
         accepted.job_id = id;
         self.storage.submission_accepted(id, accepted.clone())?;
         accepted.attached = true;
