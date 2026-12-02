@@ -1,6 +1,6 @@
 //! Durable admission for job VMs. The lifecycle consumes a launch authorization
 //! only after its transaction commits; reconnects never issue a second one.
-use super::{Admission, Connection, ConnectionState, Error, Host, Refusal};
+use super::{finish_connection, Admission, Connection, ConnectionState, Error, Host, Refusal};
 use crate::claim_log::{ClaimError, RefusalCause};
 use crate::config::HostSettings;
 use motor_lease::{Claims, Purpose};
@@ -463,9 +463,11 @@ impl Host {
             if !self.snapshot.leases.contains_key(&claims.jti) {
                 return Err(Refusal::Auth.into());
             }
-            if self.connections.iter().any(|connection| {
-                connection.job == claims.jti && connection.purpose == claims.purpose
-            }) {
+            if claims.purpose == Purpose::Run
+                && self.connections.iter().any(|connection| {
+                    connection.job == claims.jti && connection.purpose == claims.purpose
+                })
+            {
                 return Err(Refusal::Auth.into());
             }
             // Placement hints may change on a reconnect. Only the recorded
@@ -632,6 +634,32 @@ impl Host {
         }
         self.next_connection += 1;
         let id = self.next_connection;
+        if claims.purpose == Purpose::Attach {
+            // Before delivery the Run relay still carries the reservation and
+            // the spooled Run that the guest has not received.
+            let run_delivered = self.snapshot.leases[&claims.jti].delivered;
+            // Only a matching lease can displace an attachment, even if the
+            // older connection has not yet noticed its client disappeared.
+            self.connections.retain(|connection| {
+                if connection.job != claims.jti {
+                    return true;
+                }
+                if connection.purpose == Purpose::Run
+                    && (!run_delivered
+                        || matches!(
+                            *connection.updates.borrow(),
+                            ConnectionState::Closed | ConnectionState::Refused(_)
+                        ))
+                {
+                    return true;
+                }
+                finish_connection(connection, ConnectionState::Closed);
+                tracing::info!(job_id = %claims.jti, old_connection_id = connection.id,
+                    new_connection_id = id, "attach_connection_replaced");
+                // Run keeps its registration until its ordinary guard cleanup.
+                connection.purpose == Purpose::Run
+            });
+        }
         self.connections.push(Connection {
             id,
             job: claims.jti.clone(),
@@ -641,6 +669,17 @@ impl Host {
         // Disk contention is an admitted runner-style queue, not a capacity
         // wait before lease_ok. The lifecycle waits in begin_job_boot instead.
         Ok((id, Admission::Ready))
+    }
+
+    pub(crate) fn detach_job_connection(&mut self, id: u64) {
+        // A replay write timeout only ends the transport, not its execution.
+        self.connections.retain(|connection| {
+            if connection.id != id {
+                return true;
+            }
+            finish_connection(connection, ConnectionState::Closed);
+            false
+        });
     }
 
     /// Consumes the sole launch authorization. After restart, a job with

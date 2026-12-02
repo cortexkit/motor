@@ -16,6 +16,10 @@ pub(super) const GUEST_HEARTBEAT: Duration = Duration::from_secs(5);
 /// 60-second read inactivity limit. Heartbeats are live-only, not replay records.
 pub(super) const CLIENT_HEARTBEAT: Duration = Duration::from_secs(10);
 
+// Replay writers hold a job-wide lock. A lost client must not hold that lock
+// indefinitely and prevent other connections from replaying or sending heartbeats.
+const REPLAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Report a stalled spool handover before the runner's 60-second timeout.
 const LIVE_UPLOAD_NOTICE: Duration = Duration::from_secs(10);
 const TERMINAL_ACK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -904,6 +908,13 @@ fn publish_to_store(runtime: &Runtime, job: &str, store: &mut Store) -> Result<(
     Ok(())
 }
 
+async fn replay_write(write: impl std::future::Future<Output = Result<()>>) -> Result<bool> {
+    match tokio::time::timeout(REPLAY_WRITE_TIMEOUT, write).await {
+        Ok(result) => result.map(|()| true),
+        Err(_) => Ok(false),
+    }
+}
+
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     runtime: &Arc<Runtime>,
     claims: &Claims,
@@ -968,12 +979,15 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) if !attached => None,
             Err(_) => {
                 note_input("caller_output", &liveness);
-                liveness.before_ordered(&mut write).await?;
-                write_frame(
-                    &mut write,
-                    &json!({"type":"terminal","job_id":claims.jti,"outcome":{"type":"outcome_unknown"},"wall_ms":0,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,"workspace_changes":null}),
-                )
-                .await?;
+                if !replay_write(liveness.before_ordered(&mut write)).await?
+                    || !replay_write(write_frame(
+                        &mut write,
+                        &json!({"type":"terminal","job_id":claims.jti,"outcome":{"type":"outcome_unknown"},"wall_ms":0,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,"workspace_changes":null}),
+                    ))
+                    .await?
+                {
+                    return Ok(ConnectionEnd::ReplayWriteTimedOut);
+                }
                 return Ok(ConnectionEnd::SentFinalFrames);
             }
         };
@@ -1006,12 +1020,18 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         .terminal_delivered(&claims.jti, unix_ms())?;
                 }
                 note_input("caller_output", &liveness);
-                liveness.before_ordered(&mut write).await?;
-                write
-                    .write_all(&bytes)
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .map_err(client_io)?;
+                if !replay_write(liveness.before_ordered(&mut write)).await?
+                    || !replay_write(async {
+                        write
+                            .write_all(&bytes)
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .map_err(client_io)
+                    })
+                    .await?
+                {
+                    return Ok(ConnectionEnd::ReplayWriteTimedOut);
+                }
                 last_write = tokio::time::Instant::now();
                 if let Some(seq) = value["seq"].as_u64() {
                     minimum = seq.saturating_add(1);
@@ -1030,7 +1050,9 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         .get(&claims.jti)
                         .and_then(|billing| billing.hosted_terminal.clone());
                     if let Some(hosted) = hosted {
-                        write_frame(&mut write, &hosted).await?;
+                        if !replay_write(write_frame(&mut write, &hosted)).await? {
+                            return Ok(ConnectionEnd::ReplayWriteTimedOut);
+                        }
                     }
                     return Ok(ConnectionEnd::SentFinalFrames);
                 }

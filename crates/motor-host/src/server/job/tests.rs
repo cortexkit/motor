@@ -12,6 +12,7 @@ mod close_tests;
 mod deadline_tests;
 mod fork_tests;
 mod heartbeat_tests;
+mod reattach_tests;
 mod recovery_tests;
 mod residency_tests;
 mod scale_tests;

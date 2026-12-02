@@ -1607,6 +1607,7 @@ async fn boot(
 pub(super) enum ConnectionEnd {
     SentFinalFrames,
     Disconnected,
+    ReplayWriteTimedOut,
 }
 
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send>(

@@ -1532,9 +1532,17 @@ impl Runtime {
         }
         result
     }
-    fn close_connection(&self, id: u64, tenant: &str) -> Result<()> {
+    fn close_connection(&self, id: u64, tenant: &str, purpose: Purpose) -> Result<()> {
         if self.per_job() {
-            self.host.lock().expect("host lock").close(id)?;
+            {
+                let mut host = self.host.lock().expect("host lock");
+                // Replacing an Attach has already removed its record. Its
+                // cleanup must not stop a job still waiting for Run delivery.
+                if purpose == Purpose::Attach && !host.connection_live(id) {
+                    return Ok(());
+                }
+                host.close(id)?;
+            }
             let before_delivery = self
                 .host
                 .lock()
@@ -2003,24 +2011,43 @@ struct ConnectionGuard {
     alive: Arc<AtomicBool>,
     tenant: String,
     jti: String,
+    purpose: Purpose,
     armed: bool,
 }
+
+enum ConnectionCleanup {
+    Normal,
+    ReplayWriteTimedOut,
+}
+
 impl ConnectionGuard {
-    fn cleanup(&self) -> impl FnOnce() + Send + 'static {
+    fn cleanup(&self, cause: ConnectionCleanup) -> impl FnOnce() + Send + 'static {
         let runtime = self.runtime.clone();
         let id = self.id;
         let tenant = self.tenant.clone();
         let jti = self.jti.clone();
+        let purpose = self.purpose;
         move || {
-            if let Err(error) = runtime.close_connection(id, &tenant) {
+            if matches!(cause, ConnectionCleanup::ReplayWriteTimedOut) {
+                runtime
+                    .host
+                    .lock()
+                    .expect("host lock")
+                    .detach_job_connection(id);
+                return;
+            }
+            if let Err(error) = runtime.close_connection(id, &tenant, purpose) {
                 tracing::error!(%jti, %tenant, %error, "connection_cleanup_failed");
             }
         }
     }
-    async fn finish(mut self) {
+    async fn finish(mut self, cause: ConnectionCleanup) {
         self.alive.store(false, Ordering::Release);
         self.armed = false;
-        if tokio::task::spawn_blocking(self.cleanup()).await.is_err() {
+        if tokio::task::spawn_blocking(self.cleanup(cause))
+            .await
+            .is_err()
+        {
             tracing::error!(jti = %self.jti, "connection_cleanup_failed");
         }
     }
@@ -2029,7 +2056,7 @@ impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         if self.armed {
-            let cleanup = self.cleanup();
+            let cleanup = self.cleanup(ConnectionCleanup::Normal);
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn_blocking(cleanup);
             } else {
@@ -2191,6 +2218,16 @@ where
             let (id, _) = host
                 .claim(claims.clone(), unix_ms())
                 .map_err(|error| (error, "admission"))?;
+            if claims.purpose == Purpose::Attach
+                && matches!(host.settings, crate::config::HostSettings::PerJob(_))
+            {
+                // Subscribe under the admission lock so even an immediately
+                // superseded Attach sees its closure instead of an Auth refusal.
+                let updates = host
+                    .watch_connection(id)
+                    .map_err(|error| (error, "admission"))?;
+                return Ok((id, updates, false));
+            }
             let execution = (matches!(host.settings, crate::config::HostSettings::PerJob(_))
                 && claims.purpose == Purpose::Run)
                 .then(|| host.snapshot.per_job.executions[&claims.jti].clone());
@@ -2257,6 +2294,7 @@ where
         alive: alive.clone(),
         tenant: prelude_guard.tenant.clone(),
         jti: claims.jti.clone(),
+        purpose: claims.purpose,
         armed: true,
     };
     drop(prelude_guard);
@@ -2268,13 +2306,41 @@ where
                 .await
                 .at(Side::Host, "helper_cache_write_admission")?;
         }
-        let outcome = job::serve(runtime.clone(), &claims, id, &mut client).await;
-        if matches!(outcome, Ok(job::ConnectionEnd::SentFinalFrames)) {
-            // A late heartbeat left unread when the socket is dropped can
-            // reset the connection and lose the final settlement frame.
-            close_client(&mut client, &claims.jti).await;
-        }
-        connection.finish().await;
+        let exchange = async {
+            let outcome = job::serve(runtime.clone(), &claims, id, &mut client).await;
+            if matches!(outcome, Ok(job::ConnectionEnd::SentFinalFrames)) {
+                // A late heartbeat left unread when the socket is dropped can
+                // reset the connection and lose the final settlement frame.
+                close_client(&mut client, &claims.jti).await;
+            }
+            outcome
+        };
+        let displaced = async {
+            if claims.purpose == Purpose::Attach {
+                connection_ended(&mut updates, None).await;
+                return;
+            }
+            let closed = updates
+                .wait_for(|state| *state == ConnectionState::Closed)
+                .await
+                .is_ok();
+            if !closed {
+                // A Run relay only reacts to explicit closure, not to expiry
+                // removing the watch sender while the job can still settle.
+                std::future::pending::<()>().await;
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = displaced => return Ok(()),
+            outcome = exchange => outcome,
+        };
+        let cleanup = if matches!(outcome, Ok(job::ConnectionEnd::ReplayWriteTimedOut)) {
+            ConnectionCleanup::ReplayWriteTimedOut
+        } else {
+            ConnectionCleanup::Normal
+        };
+        connection.finish(cleanup).await;
         return outcome.map(|_| ());
     }
     // Set once the connection enters the relay or a stored replay; from then
@@ -2565,7 +2631,7 @@ where
     result
     }.await
     .map_err(|error| error.context(ConnectionJob(claims.jti.clone())));
-    connection.finish().await;
+    connection.finish(ConnectionCleanup::Normal).await;
     outcome
 }
 

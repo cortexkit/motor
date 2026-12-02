@@ -400,6 +400,11 @@ contiguous; `terminal` comes only after every earlier record. Tests:
 `malformed_resume_reply_does_not_advance_reattach_cursor`,
 `started_advances_reconnect_cursor_and_duplicates_are_ignored`.
 
+On a host that runs one VM per job, a reattach that passes the challenge
+replaces any older Attach connection for the same job, so a connection the
+client already lost never blocks it. The new connection replays from the cursor
+it asks for.
+
 7.3. When retained output has been evicted, the first replayed `output` carries
 `truncated_before_seq`, the sequence number before which records were dropped,
 instead of replay silently skipping them. Test:

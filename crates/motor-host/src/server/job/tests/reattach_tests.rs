@@ -1,0 +1,344 @@
+use super::*;
+use ed25519_dalek::{Signer, SigningKey};
+use motor_lease::{Jwks, JwksKey, RequesterJwk};
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
+use tokio::io::{DuplexStream, ReadBuf};
+
+async fn challenge(
+    client: &mut DuplexStream,
+    claims: &Claims,
+    broker: &SigningKey,
+    requester: &SigningKey,
+    signer: &SigningKey,
+) -> Value {
+    let token = motor_lease::sign_token(claims, "key", broker).unwrap();
+    let requester_jwk = RequesterJwk::from_key(&requester.verifying_key());
+    write_frame(
+        client,
+        &json!({"type":"lease_hello","v":1,"token":token,"requester_jwk":requester_jwk}),
+    )
+    .await
+    .unwrap();
+    let challenge: Challenge = serde_json::from_value(read_frame(client).await.unwrap()).unwrap();
+    let sig = motor_lease::base64url(
+        &signer
+            .sign(&motor_lease::challenge_bytes(&challenge, claims).unwrap())
+            .to_bytes(),
+    );
+    write_frame(client, &json!({"type":"challenge_response","sig":sig}))
+        .await
+        .unwrap();
+    read_frame(client).await.unwrap()
+}
+
+async fn request_replay(client: &mut DuplexStream, from_seq: u64) {
+    write_frame(client, &hello()).await.unwrap();
+    next_type(client, "hello").await;
+    attach(client, from_seq).await;
+}
+
+async fn attach(client: &mut DuplexStream, from_seq: u64) {
+    write_frame(
+        client,
+        &json!({"type":"attach","job_id":JOB,"from_seq":from_seq}),
+    )
+    .await
+    .unwrap();
+}
+
+async fn append(runtime: &Runtime, frame: Value) {
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &frame).await.unwrap();
+    runtime
+        .job_stream(JOB)
+        .unwrap()
+        .with_store(|store| store.append(&bytes))
+        .unwrap();
+}
+
+fn signed_fixture() -> (Arc<Runtime>, SigningKey, SigningKey, Claims) {
+    let (runtime, _, _) = fixture();
+    let broker = SigningKey::from_bytes(&[7; 32]);
+    let requester = SigningKey::from_bytes(&[8; 32]);
+    runtime
+        .keys
+        .write()
+        .unwrap()
+        .refresh(Ok(Jwks {
+            keys: vec![JwksKey::from_key("key", &broker.verifying_key())],
+        }))
+        .unwrap();
+    let mut c = claims(JOB);
+    c.mem_mib = 16384;
+    c.mem_burst_mib = Some(8192);
+    c.cnf.jkt = RequesterJwk::from_key(&requester.verifying_key())
+        .thumbprint()
+        .unwrap();
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .record_host_resources(HostResources {
+            at_ms: unix_ms(),
+            job_vm_headroom_mib: u64::MAX,
+            available_mem_mib: 100_000,
+            vcpu_ceiling: 2,
+            permit_budget: 4,
+        });
+    (runtime, broker, requester, c)
+}
+
+async fn check_replacement(client_closed: bool) {
+    let (runtime, broker, requester, mut c) = signed_fixture();
+    let run_id = {
+        let mut host = runtime.host.lock().unwrap();
+        let id = host.claim(c.clone(), unix_ms()).unwrap().0;
+        host.delivered(id).unwrap();
+        id
+    };
+    c.purpose = Purpose::Attach;
+
+    append(&runtime, json!({"type":"started","job_id":JOB,"seq":0})).await;
+
+    let (mut old_client, old_server) = tokio::io::duplex(8192);
+    let mut old_task = std::pin::pin!(super::super::super::serve(runtime.clone(), old_server));
+    tokio::select! {
+        biased;
+        outcome = &mut old_task => panic!("initial Attach closed: {outcome:?}"),
+        () = async {
+            assert_eq!(challenge(&mut old_client, &c, &broker, &requester, &requester).await,
+                json!({"type":"lease_ok"}));
+            request_replay(&mut old_client, 0).await;
+            assert_eq!(next_type(&mut old_client, "started").await["seq"], 0);
+        } => {}
+    }
+    let old_id = run_id + 1;
+
+    // Let admission proceed before polling the earlier relay again. Closing
+    // the client does not itself remove the server's admission record.
+    let mut old_client = if client_closed {
+        drop(old_client);
+        None
+    } else {
+        Some(old_client)
+    };
+    assert!(runtime.host.lock().unwrap().connection_live(old_id));
+    append(
+        &runtime,
+        json!({"type":"output","seq":1,"stream":"stdout","bytes":"b25l"}),
+    )
+    .await;
+    append(
+        &runtime,
+        json!({"type":"output","seq":2,"stream":"stdout","bytes":"dHdv"}),
+    )
+    .await;
+
+    let (mut unverified, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(super::super::super::serve(runtime.clone(), server));
+    assert_eq!(
+        challenge(&mut unverified, &c, &broker, &requester, &broker).await,
+        json!({"type":"lease_refused","reason":"auth"})
+    );
+    task.await.unwrap().unwrap();
+    assert!(runtime.host.lock().unwrap().connection_live(old_id));
+
+    let mut other_workspace = c.clone();
+    other_workspace.workspace_key_hash = Some(motor_lease::base64url(&[6; 32]));
+    let (mut mismatched, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(super::super::super::serve(runtime.clone(), server));
+    assert_eq!(
+        challenge(
+            &mut mismatched,
+            &other_workspace,
+            &broker,
+            &requester,
+            &requester
+        )
+        .await,
+        json!({"type":"lease_refused","reason":"auth"})
+    );
+    task.await.unwrap().unwrap();
+    assert!(runtime.host.lock().unwrap().connection_live(old_id));
+
+    let (mut client, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(super::super::super::serve(runtime.clone(), server));
+    assert_eq!(
+        challenge(&mut client, &c, &broker, &requester, &requester).await,
+        json!({"type":"lease_ok"}),
+        "verified replacement must be admitted"
+    );
+    old_task.await.unwrap();
+    if let Some(client) = old_client.as_mut() {
+        // The silent peer never closes; the host must end its old stream.
+        let mut remaining = Vec::new();
+        client.read_to_end(&mut remaining).await.unwrap();
+        assert!(remaining.is_empty());
+    }
+    {
+        let host = runtime.host.lock().unwrap();
+        assert!(!host.connection_live(old_id));
+        assert!(host.connection_live(run_id));
+    }
+    request_replay(&mut client, 1).await;
+    assert_eq!(next_type(&mut client, "output").await["seq"], 1);
+    assert_eq!(next_type(&mut client, "output").await["seq"], 2);
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn verified_attach_replaces_disconnected_client_before_connection_cleanup() {
+    tokio::time::timeout(Duration::from_secs(10), check_replacement(true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn verified_attach_replaces_vanished_client_without_waiting_for_eof() {
+    tokio::time::timeout(Duration::from_secs(10), check_replacement(false))
+        .await
+        .unwrap();
+}
+
+#[derive(Default)]
+struct Blackhole {
+    active: AtomicBool,
+    blocked: tokio::sync::Notify,
+}
+
+struct BlackholeSocket(DuplexStream, Arc<Blackhole>);
+
+impl AsyncRead for BlackholeSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for BlackholeSocket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.1.active.load(Ordering::Acquire) {
+            self.1.blocked.notify_one();
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+async fn blackholed_run(
+    runtime: &Arc<Runtime>,
+    c: &Claims,
+    broker: &SigningKey,
+    requester: &SigningKey,
+) -> (DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+    {
+        let mut host = runtime.host.lock().unwrap();
+        let id = host.claim(c.clone(), unix_ms()).unwrap().0;
+        host.begin_job_boot(JOB).unwrap().unwrap();
+        host.job_runner_hello(JOB).unwrap();
+        host.delivered(id).unwrap();
+        host.close(id).unwrap();
+    }
+    append(runtime, json!({"type":"started","job_id":JOB,"seq":0})).await;
+
+    let (mut run_client, run_server) = tokio::io::duplex(8192);
+    let blackhole = Arc::new(Blackhole::default());
+    let run_task = tokio::spawn(super::super::super::serve(
+        runtime.clone(),
+        BlackholeSocket(run_server, blackhole.clone()),
+    ));
+    assert_eq!(
+        challenge(&mut run_client, c, broker, requester, requester).await,
+        json!({"type":"lease_ok"})
+    );
+    write_frame(&mut run_client, &hello()).await.unwrap();
+    next_type(&mut run_client, "hello").await;
+    blackhole.active.store(true, Ordering::Release);
+    attach(&mut run_client, 0).await;
+    // The Run relay polls the ordered replay write with terminal_delivery
+    // held. Keep the peer open so only a host-side detach can free it.
+    blackhole.blocked.notified().await;
+    (run_client, run_task)
+}
+
+#[tokio::test]
+async fn verified_attach_gets_keepalive_and_terminal_behind_blackholed_run() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (runtime, broker, requester, mut c) = signed_fixture();
+        let (mut run_client, run_task) = blackholed_run(&runtime, &c, &broker, &requester).await;
+        c.purpose = Purpose::Attach;
+        let (mut client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(super::super::super::serve(runtime.clone(), server));
+        assert_eq!(
+            challenge(&mut client, &c, &broker, &requester, &requester).await,
+            json!({"type":"lease_ok"})
+        );
+        request_replay(&mut client, 1).await;
+        let keepalive = tokio::time::timeout(
+            stream::CLIENT_HEARTBEAT + Duration::from_secs(2),
+            read_frame(&mut client),
+        )
+        .await
+        .expect("Attach missed its keepalive behind a blackholed Run write")
+        .unwrap();
+        assert_eq!(keepalive["type"], "heartbeat");
+        run_task.await.unwrap().unwrap();
+        assert_eq!(run_client.read(&mut [0]).await.unwrap(), 0);
+
+        let terminal = json!({"type":"terminal","job_id":JOB,"outcome":{"type":"exit","code":0},
+            "wall_ms":1,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote",
+            "tree_hash":null,"workspace_changes":null,"last_seq":0});
+        runtime.observe_job_frame(JOB, &terminal).unwrap();
+        append(&runtime, terminal.clone()).await;
+        assert_eq!(next_type(&mut client, "terminal").await, terminal);
+        drop(client);
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn blackholed_replay_write_times_out_without_ending_job() {
+    let (runtime, broker, requester, c) = signed_fixture();
+    let (mut run_client, task) = tokio::time::timeout(
+        Duration::from_secs(10),
+        blackholed_run(&runtime, &c, &broker, &requester),
+    )
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert!(!task.is_finished());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a replay write held terminal_delivery beyond its 30 s timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(run_client.read(&mut [0]).await.unwrap(), 0);
+    let host = runtime.host.lock().unwrap();
+    assert!(!host.snapshot.per_job.executions[JOB].ended);
+    assert!(host.snapshot.leases[JOB].delivered);
+}
