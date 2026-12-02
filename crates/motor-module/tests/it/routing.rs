@@ -1023,18 +1023,105 @@ async fn ordered_windows_memory_no_fit_refuses_without_upload() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ordered_windows_memory_unanswered_hello_keeps_placement_wait() {
     let f = Fixture::new(Cut::None, 28).await;
     let peer = RoutingPeer::new(&f);
     peer.last_behavior.store(1, Ordering::SeqCst);
     let motor = peer.motor(ordered_with_memory(&f, &peer, Some(8_192), Some(16_384)));
-    let mut request = windows_memory_request(&f);
-    request.queue_wait_limit_s = Some(1);
-    let records = collect(motor.run(request).unwrap()).await;
-    assert!(matches!(records.as_slice(), [StreamRecord::Terminal(t)]
-        if t.ran == Some(Ran::None) && t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded }));
+    let mut request = windows_memory_request(&f).with_progress(true);
+    request.queue_wait_limit_s = Some(20);
+    let mut stream = motor.run(request).unwrap();
+    let id = stream.job_id;
+    let expected = "needs 16384 MiB; no reachable Windows runner reports that much (ally 8192 MiB; build-server not answering)";
+    let mut details = Vec::new();
+    loop {
+        let record = tokio::time::timeout(Duration::from_secs(25), stream.records.recv())
+            .await
+            .expect("Windows placement stopped reporting")
+            .unwrap()
+            .unwrap();
+        match record {
+            StreamRecord::Progress(progress) => {
+                details.extend(progress.detail().map(str::to_owned));
+                if progress.detail() == Some(expected) {
+                    break;
+                }
+            }
+            record => panic!("expected memory placement detail before {record:?}, saw {details:?}"),
+        }
+    }
+
+    let visits = peer.visits.lock().unwrap().len();
+    let status: Value = serde_json::from_slice(
+        &response_bytes(crate::module::status_reply(&motor, &json!({"job_id":id})).await).await,
+    )
+    .unwrap();
+    assert_eq!(status["state"], "queued");
+    assert_eq!(status["waiting_on"], expected);
+    assert_eq!(
+        peer.visits.lock().unwrap().len(),
+        visits,
+        "status dialed a runner"
+    );
+
+    let records = collect(stream).await;
+    details.extend(records.iter().filter_map(|record| match record {
+        StreamRecord::Progress(progress) => progress.detail().map(str::to_owned),
+        _ => None,
+    }));
+    assert!(
+        details.iter().all(|detail| !detail.contains("free vCPUs")),
+        "{details:?}"
+    );
+    let non_progress: Vec<_> = records
+        .iter()
+        .filter(|record| !matches!(record, StreamRecord::Progress(_)))
+        .collect();
+    assert!(
+        matches!(non_progress.as_slice(), [StreamRecord::Terminal(t)]
+        if t.ran == Some(Ran::None) && t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded })
+    );
     assert!(peer.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn windows_no_memory_placement_progress_still_names_vcpus() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let (fault, motor) = SigningFaultPeer::motor(
+        &f,
+        Platform::Windows,
+        "runner_sign_unavailable",
+        Some(20_000),
+        false,
+    );
+    let mut stream = motor
+        .run(
+            f.request("true")
+                .with_platform(Platform::Windows)
+                .with_progress(true),
+        )
+        .unwrap();
+    let id = stream.job_id;
+
+    for _ in 0..2 {
+        let record = tokio::time::timeout(Duration::from_secs(10), stream.records.recv())
+            .await
+            .expect("expected initial or timed placement progress")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(record, StreamRecord::Progress(ref progress)
+            if progress.phase() == &ProgressPhase::PlacementWait
+            && progress.detail() == Some("waiting for a host with 2 free vCPUs")),
+            "{record:?}"
+        );
+    }
+    let status = motor.job_status(id).await.unwrap();
+    assert_eq!(status.state, "queued");
+    assert_eq!(status.waiting_on.as_deref(), Some("a free Windows runner"));
+    assert!(fault.peer.visits.lock().unwrap().is_empty());
+    assert_windows_placement_cancelled(&motor, stream).await;
 }
 
 #[tokio::test]
@@ -1609,6 +1696,10 @@ async fn macos_restart_cancels_unsent_placement_locally() {
     tokio::time::timeout(Duration::from_secs(10), fault.observed.notified())
         .await
         .unwrap();
+    let status = motor.job_status(id).await.unwrap();
+    assert_eq!(status.state, "queued");
+    assert_eq!(status.waiting_on.as_deref(), Some("a free macOS runner"));
+    assert!(fault.peer.visits.lock().unwrap().is_empty());
     drop(stream);
     motor.close().await;
 

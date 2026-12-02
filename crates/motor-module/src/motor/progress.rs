@@ -20,6 +20,7 @@ struct Phase {
     kind: ProgressPhase,
     started: Instant,
     upload: Option<UploadCount>,
+    windows_memory_detail: Option<String>,
 }
 
 #[derive(Clone)]
@@ -132,12 +133,13 @@ impl Reporter {
         self
     }
 
-    pub(crate) fn initial(&self) -> StreamRecord {
+    pub(crate) fn initial(&self, windows_memory_detail: Option<String>) -> StreamRecord {
         self.record(
             &Phase {
                 kind: ProgressPhase::PlacementWait,
                 started: Instant::now(),
                 upload: None,
+                windows_memory_detail,
             },
             None,
         )
@@ -152,14 +154,31 @@ impl Reporter {
     }
 
     pub(crate) fn phase(&self, kind: ProgressPhase) {
+        self.phase_with_windows_memory_detail(kind, None);
+    }
+
+    pub(super) fn windows_memory_detail(&self) -> Option<String> {
+        self.phase.borrow().as_ref()?.windows_memory_detail.clone()
+    }
+
+    pub(super) fn phase_with_windows_memory_detail(
+        &self,
+        kind: ProgressPhase,
+        windows_memory_detail: Option<String>,
+    ) {
         self.phase.send_if_modified(|current| {
-            if current.as_ref().is_some_and(|phase| phase.kind == kind) {
+            if let Some(phase) = current.as_mut().filter(|phase| phase.kind == kind) {
+                if phase.windows_memory_detail != windows_memory_detail {
+                    phase.windows_memory_detail = windows_memory_detail;
+                    return true;
+                }
                 return false;
             }
             *current = Some(Phase {
                 kind,
                 started: Instant::now(),
                 upload: None,
+                windows_memory_detail,
             });
             true
         });
@@ -182,6 +201,7 @@ impl Reporter {
                 sent: sent.clone(),
                 total,
             }),
+            windows_memory_detail: None,
         }));
         Some(Upload {
             reporter: self,
@@ -249,18 +269,22 @@ impl Reporter {
 
     fn record(&self, phase: &Phase, upload: Option<(u64, u64)>) -> StreamRecord {
         let elapsed = u64::try_from(phase.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // Only fixed wording and a resource count enter detail, never routing or request text.
-        let detail = match phase.kind {
-            ProgressPhase::PlacementWait => {
-                Some(format!("waiting for a host with {} free vCPUs", self.vcpus))
-            }
-            ProgressPhase::Connect => Some("connecting to a runner".into()),
-            ProgressPhase::Upload => Some(match upload {
-                Some((sent, total)) => Self::upload_detail(sent, total),
-                None => "uploading inputs".into(),
-            }),
-            _ => None,
-        };
+        // Placement details use configured runner names and memory counts, not
+        // endpoints or caller-supplied text.
+        let detail = phase
+            .windows_memory_detail
+            .clone()
+            .or_else(|| match phase.kind {
+                ProgressPhase::PlacementWait => {
+                    Some(format!("waiting for a host with {} free vCPUs", self.vcpus))
+                }
+                ProgressPhase::Connect => Some("connecting to a runner".into()),
+                ProgressPhase::Upload => Some(match upload {
+                    Some((sent, total)) => Self::upload_detail(sent, total),
+                    None => "uploading inputs".into(),
+                }),
+                _ => None,
+            });
         let record = Progress::new(phase.kind.clone(), elapsed, detail)
             .unwrap_or_else(|_| Progress::new(phase.kind.clone(), elapsed, None).unwrap());
         let record = match self.job_id {

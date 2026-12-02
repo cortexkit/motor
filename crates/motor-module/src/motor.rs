@@ -691,12 +691,15 @@ impl Motor {
         let owner_tx = tx.clone();
         if request.progress() {
             // Publish the ID before starting work, independently of phase timers.
+            let detail = self
+                .windows_placement_memory(&request)
+                .map(|mib| format!("looking for a Windows runner with at least {mib} MiB"));
             tx.try_send(Ok(progress::Reporter::new(
                 true,
                 request.weight_hint.unwrap_or(2),
             )
             .with_job_id(id)
-            .initial()))
+            .initial(detail)))
                 .map_err(io::Error::other)?;
         }
         let motor = self.clone();
@@ -1381,12 +1384,8 @@ impl Motor {
                     accepted: false,
                     retry_delay: Duration::from_secs(5),
                     windows_move: None,
-                    windows_memory: request
-                        .memory_mib
-                        .filter(|_| {
-                            request.platform == Some(Platform::Windows)
-                                && !self.config.windows_runners.is_empty()
-                        })
+                    windows_memory: self
+                        .windows_placement_memory(&request)
                         .map(|requested_mib| WindowsMemoryPlacement {
                             requested_mib,
                             candidates: Vec::new(),
@@ -1399,7 +1398,10 @@ impl Motor {
             if let Some(queue) = &mut placement_queue {
                 let delayed = queue.retry_at.is_some();
                 if let Some(retry_at) = queue.retry_at.take() {
-                    progress.phase(ProgressPhase::PlacementWait);
+                    progress.phase_with_windows_memory_detail(
+                        ProgressPhase::PlacementWait,
+                        progress.windows_memory_detail(),
+                    );
                     tokio::select! {
                         biased;
                         _ = WindowsPlacement::cancelled(queue.windows.as_deref()) => {
@@ -1428,7 +1430,10 @@ impl Motor {
                     .as_mut()
                     .filter(|memory| memory.candidates.is_empty())
                 {
-                    progress.phase(ProgressPhase::Connect);
+                    progress.phase_with_windows_memory_detail(
+                        ProgressPhase::Connect,
+                        progress.windows_memory_detail(),
+                    );
                     let reports = tokio::select! {
                         biased;
                         _ = WindowsPlacement::cancelled(queue.windows.as_deref()) => {
@@ -1465,10 +1470,15 @@ impl Motor {
                                 .await;
                         }
                         // A nonresponse is not evidence that the runner is too small.
+                        progress.phase_with_windows_memory_detail(
+                            ProgressPhase::PlacementWait,
+                            Some(self.windows_memory_wait_detail(requested_mib, &reports)),
+                        );
                         queue.retry_at = Some(tokio::time::Instant::now() + queue.retry_delay);
                         first_attempt = false;
                         continue;
                     };
+                    progress.phase(ProgressPhase::Connect);
                     if self.windows_runner_index(id) != Some(first)
                         && !self.rebind_windows_placement(id, queue, first)?
                     {
@@ -4208,9 +4218,9 @@ impl Motor {
         // recorded result after restart, as direct clients do after runner eviction.
         // Other callers still inspect the runner for unit and route diagnostics.
         let hosted_never_sent = self.hosted_state(id).is_some_and(|route| !route.run_sent);
-        if let Some(terminal) = self
-            .storage
-            .job(id)
+        let job = self.storage.job(id);
+        if let Some(terminal) = job
+            .as_ref()
             .filter(|job| {
                 job.direct_secret_hash.is_some()
                     || job.health_retired()
@@ -4221,7 +4231,7 @@ impl Motor {
                         && job.hosted.is_none()
                         && job.local_terminal.is_some())
             })
-            .and_then(|job| job.remote_terminal.or(job.local_terminal))
+            .and_then(|job| job.remote_terminal.as_ref().or(job.local_terminal.as_ref()))
         {
             return Ok(JobStatusReply {
                 blocker: None,
@@ -4229,7 +4239,7 @@ impl Motor {
                 state: "terminal".into(),
                 waiting_on: None,
                 queue_wait_ms: Some(terminal.queue_wait_ms),
-                terminal: Some(terminal),
+                terminal: Some(terminal.clone()),
                 unit: None,
                 unit_alive: None,
             });
@@ -4252,6 +4262,49 @@ impl Motor {
                 queue_wait_ms: self
                     .hosted_state(id)
                     .and_then(|s| s.terminal.map(|t| t.queue_wait_ms)),
+            });
+        }
+        if let Some(job) =
+            job.filter(|job| job.direct_run_committed == Some(false) && job.direct_run_unsent())
+        {
+            // A runner cannot report a job it has not received. If ck-motor
+            // already checked which runners have enough memory, report those results.
+            let active = self.health_progress.lock().unwrap();
+            let active = active.get(&id);
+            let waiting_on = active
+                .and_then(|(_, reporter)| reporter.windows_memory_detail())
+                .unwrap_or_else(|| {
+                    let instance = job.runner_instance.as_deref();
+                    let platform = active.map(|(platform, _)| platform.clone()).or_else(|| {
+                        if job.windows_runner.is_some()
+                            || instance.is_some()
+                                && instance == self.config.windows_runner_instance.as_deref()
+                        {
+                            Some(Platform::Windows)
+                        } else {
+                            self.config
+                                .macos_runner
+                                .as_ref()
+                                .filter(|runner| instance == Some(runner.instance.as_str()))
+                                .map(|_| Platform::Macos)
+                        }
+                    });
+                    match platform {
+                        Some(Platform::Windows) => "a free Windows runner",
+                        Some(Platform::Macos) => "a free macOS runner",
+                        _ => "a free runner",
+                    }
+                    .into()
+                });
+            return Ok(JobStatusReply {
+                blocker: None,
+                job_id: id,
+                state: "queued".into(),
+                waiting_on: Some(waiting_on),
+                terminal: None,
+                unit: None,
+                unit_alive: None,
+                queue_wait_ms: None,
             });
         }
         let mut channel = match self.open_job_channel(id).await {

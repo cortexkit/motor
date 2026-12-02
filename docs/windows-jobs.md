@@ -486,6 +486,13 @@ The Hyper-V job VM has 4 vCPUs. Its memory is set per machine at install time:
 value unless the operator supplies `-MemoryMiB`. Jobs cannot choose the VM's memory.
 A minimum memory request selects a runner; it does not resize the VM.
 
+When a job states more memory than any answering Windows runner's VM has, and
+at least one runner doesn't answer, the job keeps waiting until its queue limit,
+because the runner that doesn't answer might fit. Progress names the requested
+MiB and, for each runner, the memory its VM has or that it didn't answer. Until
+ck-motor sends the job to a runner, `ck motor attach --status` reports it as
+`queued`, with the same details in `waiting_on`.
+
 Before creating a Hyper-V job VM, the runner checks that the host has enough
 available physical memory for the configured VM RAM plus 1 GiB for the host.
 If memory is short, the job stays queued with `waiting_on=host_memory` and

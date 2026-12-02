@@ -324,7 +324,7 @@ async fn submission_keeps_polling_with_full_caller_stream() {
     reporter.phase(ProgressPhase::Upload);
     let (_events, records) = mpsc::channel(1);
     let (tx, mut rx) = mpsc::channel(1);
-    let initial = reporter.initial();
+    let initial = reporter.initial(None);
     tx.try_send(Ok(initial.clone())).unwrap();
     let (step, mut steps) = mpsc::channel(1);
     let forward = reporter.forward(
@@ -365,7 +365,7 @@ async fn full_caller_stream_keeps_only_the_latest_timer_record() {
     reporter.phase(ProgressPhase::Upload);
     let (_events, records) = mpsc::channel(1);
     let (tx, mut rx) = mpsc::channel(1);
-    let initial = reporter.initial();
+    let initial = reporter.initial(None);
     tx.try_send(Ok(initial.clone())).unwrap();
     let forward = reporter.forward(std::future::pending(), records, &tx);
     tokio::pin!(forward);
@@ -494,7 +494,7 @@ async fn slow_caller_gets_ordered_records_before_display_and_on_completion() {
     reporter.phase(ProgressPhase::Upload);
     let (events, records) = mpsc::channel(3);
     let (tx, mut rx) = mpsc::channel(1);
-    let initial = reporter.initial();
+    let initial = reporter.initial(None);
     tx.try_send(Ok(initial.clone())).unwrap();
     let (finish, done) = tokio::sync::oneshot::channel();
     let forward = reporter.forward(async { done.await.map_err(io::Error::other) }, records, &tx);

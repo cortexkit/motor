@@ -7,6 +7,41 @@ use motor_protocol::{Frame, RefusalReason, Uuid, WithdrawOutcome, QUEUE_MOVE_REA
 use std::io;
 
 impl Motor {
+    pub(super) fn windows_placement_memory(
+        &self,
+        request: &motor_protocol::RunRequest,
+    ) -> Option<u64> {
+        request.memory_mib.filter(|_| {
+            request.platform == Some(motor_protocol::Platform::Windows)
+                && !self.config.windows_runners.is_empty()
+        })
+    }
+
+    pub(super) fn windows_memory_wait_detail(
+        &self,
+        requested_mib: u64,
+        reports: &[Result<Option<u64>, ()>],
+    ) -> String {
+        let reports = self
+            .config
+            .windows_runners
+            .iter()
+            .zip(reports)
+            .map(|(runner, report)| {
+                let name = &runner.name;
+                match report {
+                    Ok(Some(mib)) => format!("{name} {mib} MiB"),
+                    Ok(None) => format!("{name} did not advertise memory"),
+                    Err(()) => format!("{name} not answering"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "needs {requested_mib} MiB; no reachable Windows runner reports that much ({reports})"
+        )
+    }
+
     pub(super) async fn windows_memory_reports(&self, id: Uuid) -> Vec<Result<Option<u64>, ()>> {
         let mut probes = tokio::task::JoinSet::new();
         let mut reports = vec![Err(()); self.config.windows_runners.len()];
