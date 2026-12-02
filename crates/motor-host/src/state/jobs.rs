@@ -672,7 +672,7 @@ impl Host {
     }
 
     pub(crate) fn detach_job_connection(&mut self, id: u64) {
-        // A replay write timeout only ends the transport, not its execution.
+        // An Attach replay write timeout ends the transport, not its execution.
         self.connections.retain(|connection| {
             if connection.id != id {
                 return true;

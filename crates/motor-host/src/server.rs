@@ -2021,6 +2021,20 @@ enum ConnectionCleanup {
 }
 
 impl ConnectionGuard {
+    async fn finish_per_job(self, outcome: Result<job::ConnectionEnd>) -> Result<()> {
+        // A Run write timeout is an ordinary disconnect: cleanup settles an
+        // undelivered Run as never started and leaves a delivered job running.
+        let cleanup = if self.purpose == Purpose::Attach
+            && matches!(outcome, Ok(job::ConnectionEnd::ReplayWriteTimedOut))
+        {
+            ConnectionCleanup::ReplayWriteTimedOut
+        } else {
+            ConnectionCleanup::Normal
+        };
+        self.finish(cleanup).await;
+        outcome.map(|_| ())
+    }
+
     fn cleanup(&self, cause: ConnectionCleanup) -> impl FnOnce() + Send + 'static {
         let runtime = self.runtime.clone();
         let id = self.id;
@@ -2335,13 +2349,7 @@ where
             _ = displaced => return Ok(()),
             outcome = exchange => outcome,
         };
-        let cleanup = if matches!(outcome, Ok(job::ConnectionEnd::ReplayWriteTimedOut)) {
-            ConnectionCleanup::ReplayWriteTimedOut
-        } else {
-            ConnectionCleanup::Normal
-        };
-        connection.finish(cleanup).await;
-        return outcome.map(|_| ());
+        return connection.finish_per_job(outcome).await;
     }
     // Set once the connection enters the relay or a stored replay; from then
     // on it ends with a graceful drain.

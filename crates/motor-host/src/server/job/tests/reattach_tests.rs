@@ -342,3 +342,38 @@ async fn blackholed_replay_write_times_out_without_ending_job() {
     assert!(!host.snapshot.per_job.executions[JOB].ended);
     assert!(host.snapshot.leases[JOB].delivered);
 }
+
+#[tokio::test]
+async fn run_replay_timeout_before_delivery_settles_as_never_started() {
+    let (runtime, _, storage) = fixture();
+    let id = claim(&runtime, &claims(JOB));
+    assert!(!runtime.host.lock().unwrap().snapshot.leases[JOB].delivered);
+
+    // Simulate the relay reporting a timed-out replay write. A Run whose
+    // reservation has not been delivered still needs ordinary cleanup.
+    let guard = super::super::super::ConnectionGuard {
+        runtime: runtime.clone(),
+        id,
+        alive: Arc::new(AtomicBool::new(true)),
+        tenant: JOB.into(),
+        jti: JOB.into(),
+        purpose: Purpose::Run,
+        armed: true,
+    };
+    guard
+        .finish_per_job(Ok(ConnectionEnd::ReplayWriteTimedOut))
+        .await
+        .unwrap();
+
+    let host = runtime.host.lock().unwrap();
+    assert!(!host.connection_live(id));
+    assert!(host.snapshot.per_job.executions[JOB].ended);
+    let frames = host.host_settled_frames(JOB, 0).unwrap();
+    let terminal = frames
+        .iter()
+        .find(|frame| frame["type"] == "terminal")
+        .unwrap();
+    assert_eq!(terminal["ran"], "none");
+    assert_eq!(terminal["outcome"]["type"], "refused_before_start");
+    assert_eq!(storage.releases.lock().unwrap()[JOB], 1);
+}
