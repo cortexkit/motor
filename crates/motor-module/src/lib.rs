@@ -29,6 +29,7 @@ mod wsl;
 pub use config::{BrokerTokenSource, Config, DevConfig, MacosRunner, WindowsRunner};
 pub use hosted::account::AccountTokens;
 pub use hosted::{BillingStatus, HostedJobState};
+pub use managed_settings::check_file as check_settings_file;
 pub use motor::{JobStream, Motor};
 pub use transport::{Connector, Duplex, SshConnector};
 pub use transport::{RUNNER_CREDENTIAL_CATEGORY, RUNNER_CREDENTIAL_ID};

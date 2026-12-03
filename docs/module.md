@@ -218,6 +218,13 @@ changes are refused without replacing the current settings. If the daemon does
 not advertise support for managed settings, ck-motor stays not ready and does
 not read the file itself.
 
+Before replacing the file by hand or from a script, check the candidate with
+`ck-motor --check-settings FILE`. It runs the same schema and cross-field checks
+ck-motor runs on settings the daemon sends, and prints `settings ok`, or the
+reasons with exit status 1. A file
+the daemon refuses leaves a restarted ck-motor waiting for settings. Test:
+`check_file_accepts_managed_keys_and_refuses_a_left_over_key`.
+
 | Key | Default | Applies | Meaning |
 | --- | --- | --- | --- |
 | `admit_direct_exec` | `false` | Live | Admit direct local callers (`ck motor run`) for their own jobs. |

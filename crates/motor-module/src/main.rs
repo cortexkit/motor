@@ -43,6 +43,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("cancel") => {
             std::process::exit(motor_module::cli::cancel_main(&args[1..]).await.into())
         }
+        // Checks a candidate settings file before it replaces the managed one.
+        Some("--check-settings") => {
+            let [_, path] = args.as_slice() else {
+                return Err(io::Error::other("usage: ck-motor --check-settings FILE").into());
+            };
+            match motor_module::check_settings_file(std::path::Path::new(path)) {
+                Ok(()) => {
+                    println!("settings ok");
+                    return Ok(());
+                }
+                Err(reasons) => {
+                    for reason in reasons {
+                        eprintln!("{reason}");
+                    }
+                    std::process::exit(1);
+                }
+            }
+        }
         // `ck motor`, `ck motor --help` and `ck motor help` all land here; the
         // daemon always passes --subc, so none of these can be a module start.
         None | Some("--help" | "-h" | "help") if args.len() <= 1 => {

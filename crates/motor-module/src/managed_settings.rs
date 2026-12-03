@@ -1,4 +1,7 @@
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -115,6 +118,25 @@ impl Declaration {
                 ConfigReviewRefusal::new("value_invalid", vec![error.path], vec![reason])
             })
     }
+}
+
+/// Check a settings file with the same checks `config_apply` runs on the
+/// settings the daemon sends: the schema first, then ck-motor's own
+/// cross-field rules. Whoever
+/// replaces the settings file runs this on the candidate first, because a
+/// file the schema refuses leaves a restarted ck-motor waiting for settings
+/// and serving nothing.
+pub fn check_file(path: &Path) -> Result<(), Vec<String>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| vec![format!("cannot read {}: {error}", path.display())])?;
+    let json = subc_jsonc::jsonc_to_json(&text)
+        .map_err(|error| vec![format!("{} is not valid JSONC: {error}", path.display())])?;
+    let value = serde_json::from_str(&json)
+        .map_err(|error| vec![format!("{} is not valid JSON: {error}", path.display())])?;
+    let launch = Config::default();
+    let declaration = Declaration::new(path.to_path_buf(), &launch.worktree_roots)
+        .map_err(|error| vec![error.to_string()])?;
+    declaration.candidate("motor", value, &launch).map(drop)
 }
 
 fn config(effective: Value, launch: &Config) -> Result<Config, SettingsError> {
@@ -304,6 +326,29 @@ mod tests {
                     Layer::User
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn check_file_accepts_managed_keys_and_refuses_a_left_over_key() {
+        let scratch = cortexkit_test_support::ScratchDir::new("motor-check-settings");
+        let file = scratch.join("motor.jsonc");
+        std::fs::write(
+            &file,
+            format!(
+                "// comments are allowed\n{{\"admit_direct_exec\": true, \"windows_runners\": [{}],}}",
+                windows_runner()
+            ),
+        )
+        .unwrap();
+        check_file(&file).unwrap();
+        std::fs::write(&file, r#"{"memory_sizes": true, "return_large": true}"#).unwrap();
+        let reasons = check_file(&file).unwrap_err();
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("/return_large")),
+            "{reasons:?}"
         );
     }
 
