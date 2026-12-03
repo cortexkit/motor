@@ -251,9 +251,8 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   `queue_wait_limit_releases_the_memory_hold_without_extending_the_deadline`
   (`crates/motor-host/src/server/job/tests/deadline_tests.rs`).
 - An ordinary job's budget is the request's explicit `queue_wait_limit_s`.
-  Without one, spill-eligible jobs use `ck-motor`'s `queue_wait_limit_s` setting
-  (default 300 seconds); jobs that cannot spill get 30 minutes, capped by their
-  execution timeout when present. See the [module configuration](module.md#configuration)
+  Without one, the budget is 30 minutes regardless of the job's execution
+  timeout. See the [module configuration](module.md#configuration)
   for the rules and tests. Direct `ck motor run` gate jobs keep their fixed
   30-minute budget. A gate job does not shorten the budget of jobs behind it.
   Test: `worker_behind_gate_keeps_its_full_queue_wait_budget`.

@@ -20,6 +20,14 @@ pub(super) struct Launch {
     relay_result_gate: Mutex<Option<Arc<RelayResultGate>>>,
 }
 
+impl Launch {
+    fn record_prestart_limit(&self, run: &motor_protocol::Run) -> u64 {
+        let limit_ms = run.queue_wait_limit_s.saturating_mul(1000);
+        *self.prestart_limit_ms.lock().expect("prestart limit") = Some(limit_ms);
+        limit_ms
+    }
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct RelayResultGate {
@@ -48,6 +56,7 @@ fn tick_step<T, E: Into<anyhow::Error>>(
 
 struct ExpiredDeadline {
     reason: &'static str,
+    limit_source: &'static str,
     detail: &'static str,
     measured_from_ms: Option<u64>,
     deadline_ms: Option<u64>,
@@ -430,18 +439,20 @@ impl Runtime {
             if deadline_ms.is_none_or(|deadline| now_ms >= deadline) {
                 return Some(ExpiredDeadline {
                     reason: "boot_deadline",
+                    limit_source: "host_boot_deadline",
                     detail: "server stopped the job at its VM boot deadline",
                     measured_from_ms: e.boot_started_at_ms,
                     deadline_ms,
                 });
             }
         }
-        let (at, limit, reason, detail) =
+        let (at, limit, reason, limit_source, detail) =
             if let Some(at) = host.snapshot.leases[&e.claims.jti].started_at_ms {
                 (
                     at,
                     e.claims.max_s.saturating_mul(1000),
                     "runtime_limit",
+                    "claim_runtime_limit",
                     "server stopped the job at its runtime limit",
                 )
             } else {
@@ -453,10 +464,18 @@ impl Runtime {
                     .cloned();
                 // Waiting for another job to release the checkout disk does not
                 // spend the caller's queue budget. Recovery handles unbooted jobs separately.
-                let limit = launch
-                    .as_ref()
-                    .and_then(|launch| *launch.prestart_limit_ms.lock().expect("prestart limit"))
-                    .unwrap_or_else(|| e.claims.max_s.saturating_mul(1000));
+                let (limit, limit_source) = match &launch {
+                    // A reused checkout can boot before Run arrives. Until
+                    // then the boot deadline and lease expiry bound the launch.
+                    Some(launch) => (
+                        (*launch.prestart_limit_ms.lock().expect("prestart limit"))?,
+                        "run_queue_wait_limit",
+                    ),
+                    None => (
+                        e.claims.max_s.saturating_mul(1000),
+                        "restart_claim_runtime_limit",
+                    ),
+                };
                 let at = launch
                     .as_ref()
                     .and_then(|launch| *launch.boot_ready_at_ms.lock().expect("boot ready time"))
@@ -466,6 +485,7 @@ impl Runtime {
                     at,
                     limit,
                     "prestart_limit",
+                    limit_source,
                     "server stopped the job at its pre-start limit",
                 )
             };
@@ -474,6 +494,7 @@ impl Runtime {
             .saturating_add(crate::billing::BACKSTOP_CANCEL_GRACE_MS);
         (now_ms >= deadline).then_some(ExpiredDeadline {
             reason,
+            limit_source,
             detail,
             measured_from_ms: Some(at),
             deadline_ms: Some(deadline),
@@ -562,6 +583,7 @@ impl Runtime {
                     tracing::info!(
                         jti = job,
                         reason = deadline.reason,
+                        limit_source = deadline.limit_source,
                         deadline_ms = deadline.deadline_ms,
                         measured_from_ms = deadline.measured_from_ms,
                         "job_deadline_stop"
@@ -1920,8 +1942,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         // Only this authenticated job's Run selects its repository cache;
                         // the account remains the verified lease's subject.
                         repository_root = Some(run.repository_root.clone());
-                        queue_limit_ms = Some(run.queue_wait_limit_s.saturating_mul(1000));
-                        *launch_session.0.prestart_limit_ms.lock().expect("prestart limit") = queue_limit_ms;
+                        queue_limit_ms = Some(launch_session.0.record_prestart_limit(&run));
                         let position = {
                             let host = runtime.host.lock().expect("host lock");
                             host.snapshot.per_job.disks[&execution.disk_id].queue.iter().position(|j| j == &claims.jti).unwrap_or(0)

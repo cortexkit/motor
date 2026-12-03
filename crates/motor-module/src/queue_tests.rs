@@ -126,13 +126,23 @@ async fn queue_budget_explicit_limit_wins_for_spill_and_non_spill_jobs() {
 }
 
 #[tokio::test]
-async fn queue_budget_non_spill_default_is_capped_by_ten_minute_timeout() {
+async fn queue_budget_non_spill_default_is_independent_of_ten_minute_timeout() {
     let mut request = queue_budget_request();
     request.weight_hint = Some(16);
     request.timeout = Some(600);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        600
+        1800
+    );
+}
+
+#[tokio::test]
+async fn ordinary_two_vcpu_linux_job_with_short_timeout_keeps_thirty_minute_queue_budget() {
+    let mut request = queue_budget_request().with_timeout(25);
+    request.weight_hint = Some(2);
+    assert_eq!(
+        submitted_queue_budget(queue_budget_config(), request, false),
+        1800
     );
 }
 

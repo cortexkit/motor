@@ -329,7 +329,12 @@ async fn prestart_deadline_uses_validated_run_queue_budget() {
     let deadline = boot + 2_000 + crate::billing::BACKSTOP_CANCEL_GRACE_MS;
     runtime.tick_jobs(deadline - 1).unwrap();
     assert!(!fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
-    runtime.tick_jobs(deadline).unwrap();
+    let logs = crate::test_logs::capture(|| runtime.tick_jobs(deadline).unwrap());
+    assert!(
+        logs.iter().any(|line| line.contains("job_deadline_stop")
+            && line.contains("limit_source=\"run_queue_wait_limit\"")),
+        "{logs:?}"
+    );
     assert!(fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
     loop {
         let frame = read_frame(&mut client).await.unwrap();
@@ -344,6 +349,33 @@ async fn prestart_deadline_uses_validated_run_queue_budget() {
     }
     drop(client);
     task.await.unwrap().unwrap();
+}
+
+#[test]
+fn local_boot_waiting_for_run_does_not_spend_the_runtime_limit() {
+    let (runtime, fake, _) = fixture();
+    let mut c = claims(JOB);
+    c.max_s = 25;
+    claim(&runtime, &c);
+    let boot = unix_ms();
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.begin_job_boot_at(JOB, boot).unwrap().unwrap();
+        host.job_runner_hello(JOB).unwrap();
+    }
+    // A reused checkout can finish booting before the caller sends its Run.
+    let launch = Arc::new(Launch::default());
+    launch.started.store(true, Ordering::Release);
+    *launch.boot_ready_at_ms.lock().unwrap() = Some(boot);
+    runtime
+        .job_launches
+        .lock()
+        .unwrap()
+        .insert(JOB.into(), launch);
+
+    runtime.tick_jobs(boot + 120_000).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    assert!(!runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].ended);
 }
 
 #[test]
@@ -436,6 +468,11 @@ fn restarted_prestart_without_boot_timestamp_falls_back_to_claim_issue_time() {
     let deadline = (c.iat + c.max_s) * 1000 + crate::billing::BACKSTOP_CANCEL_GRACE_MS;
     runtime.tick_jobs(deadline - 1).unwrap();
     assert!(!fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
-    runtime.tick_jobs(deadline).unwrap();
+    let logs = crate::test_logs::capture(|| runtime.tick_jobs(deadline).unwrap());
+    assert!(
+        logs.iter().any(|line| line.contains("job_deadline_stop")
+            && line.contains("limit_source=\"restart_claim_runtime_limit\"")),
+        "{logs:?}"
+    );
     assert!(fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
 }

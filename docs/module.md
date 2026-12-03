@@ -241,7 +241,8 @@ The three test controls are refused when `runner_instance` is `main`, so a
 production configuration cannot weaken authentication or fake failures.
 
 An ordinary job's explicit `queue_wait_limit_s` always wins. Without one, the
-budget is 30 minutes, capped by the job's execution timeout when present.
+budget is 30 minutes regardless of the job's execution timeout. The execution
+timeout limits the command, not the wait for it to start.
 Gate jobs keep their fixed 30-minute budget regardless of the request's queue
 limit or execution timeout. The resolved budget is stored per job and reused
 after restart. Test: `ordinary_two_vcpu_linux_job_defaults_to_thirty_minutes`.

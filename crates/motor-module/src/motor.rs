@@ -588,9 +588,8 @@ impl Motor {
         let wait = if gate_job {
             30 * 60
         } else {
-            request
-                .queue_wait_limit_s
-                .unwrap_or_else(|| (30 * 60).min(request.timeout.unwrap_or(30 * 60)))
+            // VM boot and checkout upload can outlast a short command's timeout.
+            request.queue_wait_limit_s.unwrap_or(30 * 60)
         };
         let instance = (!linux)
             .then(|| {

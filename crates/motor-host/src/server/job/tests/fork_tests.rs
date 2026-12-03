@@ -597,6 +597,84 @@ async fn helper_forks_unlocked_and_attach_carries_marker_until_booted_job_ends()
     assert!(!runtime.host.lock().unwrap().snapshot.per_job.disks[&disk_id].forked);
 }
 
+#[tokio::test]
+async fn accepted_fork_upload_uses_queue_budget_until_the_command_starts() {
+    let (runtime, fake, _) = fixture();
+    hold_boot(&runtime, &fake, "unused");
+    let mut c = claims(JOB);
+    c.cache_write = Some(true);
+    c.max_s = 25;
+    let id = claim(&runtime, &c);
+    {
+        let mut host = runtime.host.lock().unwrap();
+        donor(&mut host, "donor", 1);
+        // The synthetic donor is already settled and has no replay store.
+        host.snapshot
+            .per_job
+            .executions
+            .get_mut("history-donor")
+            .unwrap()
+            .replay_completion = Some(crate::state::jobs::storage::ReplayCompletion::Quarantined);
+    }
+
+    let (host, guest) = UnixStream::pair().unwrap();
+    fake.scripted.lock().unwrap().push_back(host);
+    guest.set_nonblocking(true).unwrap();
+    let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+    let (mut client, task) = start(runtime.clone(), c, id).await;
+    next_type(&mut client, "lease_ok").await;
+    write_frame(&mut client, &hello()).await.unwrap();
+    next_type(&mut client, "hello").await;
+    let mut request = run(JOB);
+    request["repository_root"] = json!(ROOT);
+    request["timeout"] = json!(25);
+    request["bundles"] = json!([{
+        "index":0,"repository":ROOT,"length":6,"sha256":"0".repeat(64)
+    }]);
+    write_frame(&mut client, &request).await.unwrap();
+    next_type(&mut client, "accepted").await;
+
+    next_type(&mut guest, "verified_lease").await;
+    next_type(&mut guest, "hello").await;
+    write_frame(&mut guest, &hello()).await.unwrap();
+    assert_eq!(next_type(&mut guest, "run").await, request);
+    assert_eq!(fake.guest_identity.lock().unwrap()[0]["forked"], true);
+    let chunk = |offset| json!({"type":"bundle_chunk","index":0,"offset":offset,"data":"YWFh"});
+    write_frame(&mut client, &chunk(0)).await.unwrap();
+    assert_eq!(next_type(&mut guest, "bundle_chunk").await, chunk(0));
+
+    let boot = runtime.host.lock().unwrap().snapshot.per_job.executions[JOB]
+        .boot_started_at_ms
+        .unwrap();
+    tokio::time::pause();
+    let boot_clock = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let still_uploading = boot + u64::try_from(boot_clock.elapsed().as_millis()).unwrap();
+    runtime.tick_jobs(still_uploading).unwrap();
+    tokio::time::resume();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    assert!(runtime.host.lock().unwrap().snapshot.leases[JOB]
+        .started_at_ms
+        .is_none());
+    write_frame(&mut client, &chunk(3)).await.unwrap();
+    assert_eq!(next_type(&mut guest, "bundle_chunk").await, chunk(3));
+
+    let started = still_uploading + 1_000;
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .job_started(JOB, started)
+        .unwrap();
+    let deadline = started + 25_000 + crate::billing::BACKSTOP_CANCEL_GRACE_MS;
+    runtime.tick_jobs(deadline - 1).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+    runtime.tick_jobs(deadline).unwrap();
+    assert!(fake.stopped.load(Ordering::Acquire));
+    drop(client);
+    task.await.unwrap().unwrap();
+}
+
 async fn assert_empty_fork_fallback(error: &str) {
     let (runtime, fake, _storage, c, id) = setup();
     let disk_id = {
