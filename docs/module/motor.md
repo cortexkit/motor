@@ -33,7 +33,36 @@ Linux jobs run on CortexKit's hosted servers, so your computer must be signed in
 ck account login
 ```
 
-Windows and macOS jobs go to runners you configure yourself; see [`/windows_runners`](#/windows_runners) and [`/macos_runner`](#/macos_runner).
+Windows and macOS jobs go to runners you configure yourself; see [Set up the runner key](#set-up-the-runner-key), [`/windows_runners`](#/windows_runners) and [`/macos_runner`](#/macos_runner).
+
+### Set up the runner key
+
+Remote Builds signs in to your Windows and macOS runners with an Ed25519 key that is created inside the CortexKit credential vault and never leaves it: the vault signs for Remote Builds. Set it up once:
+
+1. Create the key:
+
+   ```sh
+   ck auth mint-signing-key --id signing:ck-motor-ssh:1
+   ```
+
+   It prints the key's `public_key_hex`.
+
+2. Let Remote Builds sign with the key and read its public key:
+
+   ```sh
+   ck auth grant --principal reserved:motor --selector-kind exact --selector signing:ck-motor-ssh:1 --operation sign
+   ck auth grant --principal reserved:motor --selector-kind exact --selector signing:ck-motor-ssh:1 --operation read
+   ```
+
+3. Turn the public key into an OpenSSH line. `ck auth public-key --id signing:ck-motor-ssh:1` prints the key again at any time; pass its `public_key_hex` to:
+
+   ```sh
+   python3 -c 'import base64,struct,sys; a=b"ssh-ed25519"; k=bytes.fromhex(sys.argv[1]); print("ssh-ed25519 " + base64.b64encode(struct.pack(">I", len(a)) + a + struct.pack(">I", len(k)) + k).decode())' PUBLIC_KEY_HEX
+   ```
+
+4. Add that line to the runner account's `authorized_keys` on each Windows or macOS runner.
+
+To replace the key, run `ck auth mint-signing-key --id signing:ck-motor-ssh:1 --replace`, update each runner's `authorized_keys`, and restart Remote Builds with `ck module restart motor`.
 
 ### Let your agents run commands remotely
 
@@ -351,7 +380,7 @@ The Windows machines Remote Builds can send Windows jobs to, in the order to try
 
 Default: empty, so Windows jobs are refused as `platform_unsupported`.
 
-Set it when you have installed a Windows runner and want agents or `ck motor run --platform windows` to use it. The runner's account must accept Remote Builds' signing key from the CortexKit credential vault. Copy `host_key` from the machine itself, not from a first connection you haven't verified.
+Set it when you have installed a Windows runner and want agents or `ck motor run --platform windows` to use it. The runner's account must accept Remote Builds' signing key; see [Set up the runner key](#set-up-the-runner-key). Copy `host_key` from the machine itself, not from a first connection you haven't verified.
 
 ### `/macos_runner`
 
@@ -366,7 +395,7 @@ The Mac Remote Builds sends macOS jobs to. It has:
 
 Default: not set, so macOS jobs are refused as `platform_unsupported`.
 
-Set it when you have installed motor's macOS runner on a Mac and want agents or `ck motor run --platform macos` to use it. The `motor` account must accept Remote Builds' signing key from the CortexKit credential vault.
+Set it when you have installed motor's macOS runner on a Mac and want agents or `ck motor run --platform macos` to use it. The `motor` account must accept Remote Builds' signing key; see [Set up the runner key](#set-up-the-runner-key).
 
 ### `/worktree_roots`
 
