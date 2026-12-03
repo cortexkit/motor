@@ -126,14 +126,7 @@ fn keygen_writes_private_owned_files_that_show_enrollment_reproduces() {
     ))
     .unwrap()
     .unwrap();
-    rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .unwrap();
+    motor_host::tls::server_config(certs, key).unwrap();
     let listen = "0.0.0.0:8443".parse().unwrap();
     let shown = enroll::show(
         "test-host",

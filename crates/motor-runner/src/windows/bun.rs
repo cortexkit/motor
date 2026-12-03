@@ -291,7 +291,7 @@ fn fetch(target: &FetchTarget<'_>) -> Result<Vec<u8>, RefusalKind> {
     }
     #[cfg(not(windows))]
     {
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::http_client_builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

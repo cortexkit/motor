@@ -25,6 +25,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    // Reqwest has no built-in TLS provider with these Cargo features and
+    // panics without a process default. Library callers and tests can build
+    // clients without running main.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::builder().use_rustls_tls()
+}
+
 pub(crate) fn runner_refusal_code(reason: &RefusalReason, detail: Option<&str>) -> String {
     // Tenant admission rejects a Run whose resource claims disagree with its
     // lease as RequestRejected without detail. Other refusals describe their
@@ -1094,7 +1102,7 @@ pub(crate) struct Client {
 impl Client {
     pub(crate) fn new(route: HostedJobState) -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(account::BROKER_TIMEOUT)
                 .build()

@@ -434,7 +434,9 @@ async fn broker_ended_reply_during_live_submission_is_not_final(unknown: bool, s
                         .unwrap(),
                     );
                 }
-                let response = reqwest::Client::new()
+                let response = crate::hosted::http_client_builder()
+                    .build()
+                    .unwrap()
                     .post(format!("{broker}{path}"))
                     .bearer_auth("hosted-test-bearer")
                     .json(&body)

@@ -71,6 +71,7 @@ struct Binding {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if let Some(version) = version_output(std::env::args_os().skip(1)) {
         println!("{version}");
         return Ok(());
@@ -286,9 +287,7 @@ async fn main() -> Result<()> {
         .collect::<std::io::Result<Vec<_>>>()?;
     let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(config.private_key)?))?
         .context("TLS private key")?;
-    let tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let tls = motor_host::tls::server_config(certs, key)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let ingress = Arc::new(motor_host::ingress::Ingress::default());

@@ -1145,13 +1145,11 @@ async fn tls_listener_runs_the_pinned_requester_bound_prelude() {
     let (runtime, fake, broker, requester, c) = fixture();
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
-        )
-        .unwrap();
+    let server_config = motor_host::tls::server_config(
+        vec![cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+    )
+    .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
     let client_config = rustls::ClientConfig::builder()

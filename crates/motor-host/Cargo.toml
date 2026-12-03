@@ -21,8 +21,8 @@ motor-vm-helper = { path = "../motor-vm-helper" }
 rand = "0.8"
 # Generates the host's self-signed Ed25519 TLS certificate (`motor-host keygen`).
 rcgen = "0.13"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pemfile = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde.workspace = true
@@ -33,7 +33,7 @@ x509-cert = "0.2"
 tokio = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 zeroize.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 
 [dev-dependencies]

@@ -197,7 +197,7 @@ fn unix_ms() -> u64 {
 }
 
 fn client() -> io::Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+    crate::http_client_builder()
         .timeout(TIMEOUT)
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())

@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if let Some(version) = version_output(std::env::args_os().skip(1)) {
         println!("{version}");
         return;

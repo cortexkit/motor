@@ -11,6 +11,14 @@ use std::{
 // Bound trust in a revoked signing key when the broker cannot be refreshed.
 const MAX_JWKS_AGE_S: u64 = 60 * 60;
 
+fn http_client_builder() -> reqwest::blocking::ClientBuilder {
+    // Reqwest has no built-in TLS provider with these Cargo features and
+    // panics without a process default. Library callers and tests can build
+    // clients without running main.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::blocking::Client::builder().use_rustls_tls()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub sub: String,
@@ -217,7 +225,7 @@ impl Grants {
             keys.fetching = true;
             drop(keys);
             let fetched = (|| -> Result<Jwks> {
-                let response = reqwest::blocking::Client::builder()
+                let response = http_client_builder()
                     .connect_timeout(Duration::from_secs(5))
                     .timeout(Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())

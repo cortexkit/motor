@@ -196,6 +196,22 @@ impl ConnectFailure {
     }
 }
 
+fn client_config(pin: String) -> Result<rustls::ClientConfig, Error> {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let verifier = PinVerifier {
+        pin,
+        algorithms: provider.signature_verification_algorithms,
+    };
+    Ok(
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::Connect)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
+    )
+}
+
 pub(super) async fn connect(
     id: Uuid,
     lease: &LeaseResponse,
@@ -205,17 +221,7 @@ pub(super) async fn connect(
     let claims = claims(id, lease, key, purpose).map_err(|e| ConnectFailure::at("claims", e))?;
     tokio::time::timeout(Duration::from_secs(60), async {
         let tls_failed = |error| ConnectFailure::at("tls", error);
-        let provider = rustls::crypto::ring::default_provider();
-        let verifier = PinVerifier {
-            pin: lease.endpoint_spki_sha256.clone(),
-            algorithms: provider.signature_verification_algorithms,
-        };
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| tls_failed(Error::Connect))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
+        let config = client_config(lease.endpoint_spki_sha256.clone()).map_err(tls_failed)?;
         let tcp = tokio::net::TcpStream::connect(&lease.endpoint)
             .await
             .map_err(|_| tls_failed(Error::Connect))?;
@@ -237,6 +243,68 @@ pub(super) async fn connect(
     })
     .await
     .unwrap_or(Err(ConnectFailure::at("timeout", Error::Connect)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{pki_types::PrivatePkcs8KeyDer, NamedGroup};
+
+    #[tokio::test]
+    async fn hosted_client_and_server_prefer_and_negotiate_hybrid_tls() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["not-the-host.invalid".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pin = motor_lease::base64url(&Sha256::digest(key.public_key_der()));
+        let client = client_config(pin).unwrap();
+        let server = motor_host::tls::server_config(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+
+        for (role, provider) in [
+            ("ck-motor", client.crypto_provider()),
+            ("motor-host", server.crypto_provider()),
+        ] {
+            let groups: Vec<_> = provider
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect();
+            assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768), "{role}");
+            assert!(groups.contains(&NamedGroup::X25519), "{role}");
+        }
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let sni = ServerName::try_from("hosted.invalid").unwrap();
+        let (client, server) = tokio::try_join!(
+            connector.connect(sni, client_io),
+            acceptor.accept(server_io)
+        )
+        .unwrap();
+        let hybrid = Some(NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            hybrid
+        );
+        assert_eq!(
+            server
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            hybrid
+        );
+    }
 }
 
 // Both transports authenticate the server before handing us a pipe. No token

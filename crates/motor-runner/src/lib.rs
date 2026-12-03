@@ -74,6 +74,22 @@ mod systemd;
 mod terminal_record;
 mod working_memory;
 
+pub(crate) fn http_client_builder() -> reqwest::blocking::ClientBuilder {
+    #[cfg(windows)]
+    {
+        reqwest::blocking::Client::builder()
+    }
+
+    #[cfg(not(windows))]
+    {
+        // Reqwest has no built-in TLS provider with these Cargo features and
+        // panics without a process default. Library callers and tests can build
+        // clients without running main.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        reqwest::blocking::Client::builder().use_rustls_tls()
+    }
+}
+
 /// systemd-run properties for every job unit. PID 1 starts these system
 /// services, independently of the user manager's protected runner processes.
 /// OOMPolicy also stops surviving job descendants. Kept outside `systemd` so

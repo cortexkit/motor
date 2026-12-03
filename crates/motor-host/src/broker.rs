@@ -101,7 +101,7 @@ impl Sender {
             endpoint: runtime.broker_endpoint.clone(),
             runtime,
             key,
-            client: reqwest::blocking::Client::builder()
+            client: crate::tls::http_client_builder()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,

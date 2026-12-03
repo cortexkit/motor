@@ -45,13 +45,11 @@ async fn finished_job_drains_a_late_heartbeat_and_closes_tls_cleanly() {
 
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
-        )
-        .unwrap();
+    let config = crate::tls::server_config(
+        vec![cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+    )
+    .unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
     let connector = TlsConnector::from(Arc::new(

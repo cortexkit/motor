@@ -178,7 +178,7 @@ async fn broker_connect_outage_cancel_interrupts_backoff() {
 }
 
 fn short_http_timeout(mut client: Client) -> Client {
-    client.http = reqwest::Client::builder()
+    client.http = crate::hosted::http_client_builder()
         .timeout(Duration::from_millis(250))
         .build()
         .unwrap();

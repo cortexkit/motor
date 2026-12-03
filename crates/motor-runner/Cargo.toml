@@ -32,7 +32,8 @@ zeroize.workspace = true
 uuid = { version = "1", features = ["serde", "v7"] }
 
 [target.'cfg(not(windows))'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Only Linux workspaces clone with reflinks (platform::clone_target).
@@ -43,14 +44,13 @@ cortexkit-cow = "=0.1.1"
 # the object store.
 hmac = "0.12"
 httparse = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 webpki-roots = "1"
 motor-macvm = { path = "../motor-macvm" }
 
 [target.'cfg(windows)'.dependencies]
-# Schannel uses Windows' TLS implementation without a C compiler. Enabling
-# rustls here would pull ring into the Linux-to-Windows clippy dependency graph.
+# Schannel uses Windows' TLS implementation without building a Rustls crypto
+# provider during Linux-to-Windows Clippy.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
 tokio = { workspace = true, features = ["io-std"] }
 windows-service = "0.8.0"

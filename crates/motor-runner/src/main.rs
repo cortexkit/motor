@@ -86,10 +86,12 @@ mod stderr_logging_tests {
 }
 
 fn main() -> io::Result<()> {
-    // A Boat job unit execs the runner as its PID namespace init. Dispatch it
-    // first: it must fork while the process is still single-threaded, before
-    // any runtime or logging starts, and its arguments carry the job command
-    // as raw bytes.
+    #[cfg(not(windows))]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // A Boat job unit execs the runner as its PID namespace init. It must fork
+    // while the process is still single-threaded, before any runtime or logging
+    // starts, and its arguments carry the job command as raw bytes.
     #[cfg(target_os = "linux")]
     {
         let mut raw = std::env::args_os().skip(1);

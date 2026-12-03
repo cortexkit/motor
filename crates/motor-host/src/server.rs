@@ -508,7 +508,7 @@ impl Runtime {
             .expect("keys lock")
             .should_refetch("", now);
         let fetched = (|| -> Result<motor_lease::Jwks> {
-            Ok(reqwest::blocking::Client::builder()
+            Ok(crate::tls::http_client_builder()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?

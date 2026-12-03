@@ -1088,7 +1088,9 @@ fn fake_registry_roundtrip_keeps_credentials_off_the_archive_and_guest_manifest(
         |target| {
             assert_eq!(target.url.host_str(), Some("npm.example.test"));
             let token = credential(target.credential_file.unwrap()).unwrap();
-            let response = reqwest::blocking::Client::new()
+            let response = crate::http_client_builder()
+                .build()
+                .unwrap()
                 .get(format!("http://{address}{}", target.url.path()))
                 .bearer_auth(token)
                 .send()

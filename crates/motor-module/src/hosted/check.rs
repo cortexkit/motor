@@ -84,7 +84,7 @@ async fn check_with_probe(
         return Check::refusal(Error::AccountInvalid);
     };
     let url = super::effective_broker_url(config);
-    let broker_status = match reqwest::Client::builder()
+    let broker_status = match super::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(super::account::BROKER_TIMEOUT)
         .build()

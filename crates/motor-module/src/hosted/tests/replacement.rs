@@ -635,7 +635,9 @@ async fn fresh_booking_can_spill_to_boat_and_finish_while_old_release_is_hung() 
                     );
                     return (reply.status, serde_json::to_vec(&reply.body).unwrap());
                 }
-                let reply = reqwest::Client::new()
+                let reply = crate::hosted::http_client_builder()
+                    .build()
+                    .unwrap()
                     .post(format!("{boat_url}{path}"))
                     .bearer_auth("hosted-test-bearer")
                     .json(&body)

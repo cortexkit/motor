@@ -43,7 +43,7 @@ pub(crate) struct TcpConnector {
 
 impl TcpConnector {
     pub(crate) fn new() -> io::Result<Self> {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -66,6 +66,27 @@ impl TcpConnector {
             plaintext: true,
             ..Self::new()?
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn upstream_tls_prefers_hybrid_with_x25519_fallback() {
+        let connector = TcpConnector::new().unwrap();
+        let groups: Vec<_> = connector
+            .tls
+            .config()
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
+        assert!(groups.contains(&NamedGroup::X25519));
     }
 }
 
