@@ -1,7 +1,5 @@
 # Remote Builds
 
-## Intro
-
 Remote Builds runs your agents' build and test commands on remote machines instead of on your own computer. When an agent asks for a command to run remotely, Remote Builds takes a snapshot of the agent's checkout, sends it with the command to a Linux server, or to a Windows or macOS machine you have set up, and streams the output back as the command runs. Your files are never changed by the remote job, your computer stays free for other work, and a command is never run twice by accident: every job either ran, provably never started, or is reported as unknown so you can decide what to do.
 
 ## What it does
@@ -500,7 +498,9 @@ ck motor cancel 2f6c1e4a-8d3b-4f7a-9c21-5b0e7d9a1c34
 
 ### What `ck doctor` checks
 
-`ck doctor` includes Remote Builds' health report. To see only that report, run `ck health motor`. The report never contacts a server when you ask for it: Remote Builds checks in the background every 15 seconds, and the report shows the latest result. A typical line looks like this:
+`ck doctor` checks that its program is installed and that it runs healthy.
+
+For Remote Builds' own health report, run `ck health motor`. The report never contacts a server when you ask for it: Remote Builds checks in the background every 15 seconds, and the report shows the latest result. A typical line looks like this:
 
 ```text
 my-laptop: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: not set up on this machine; macos: not set up on this machine
