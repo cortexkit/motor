@@ -18,7 +18,7 @@ Remote Builds is the CortexKit module `ck-motor`, with the module id `motor`. It
 Who uses it:
 
 - **Agent Foundational Toolkit**, the agent tools, sends jobs when an agent runs a command with `runon` set. This is the most common way jobs arrive.
-- **The CortexKit core** tells Remote Builds when an agent task workspace is prepared or removed.
+- **Agent Coordination** tells Remote Builds when an agent task workspace is prepared or removed.
 - **You, from a terminal or script**, with `ck motor run`, once you turn on [`/admit_direct_exec`](#/admit_direct_exec).
 
 No other module or program can start jobs.
@@ -180,7 +180,7 @@ When another job of yours is using the same checkout, the line names that job, w
 - **Read-only source.** Your source files are sealed against edits, and `.git` is read-only. Build output, temporary files and new files are writable. A tracked file you name in `return_paths` is writable, so a job can update it and send it back.
 - **Network.** Offline by default: the job can use loopback only. With network allowed (`--net`, and [`/network_routing`](#/network_routing) turned on), the job can open connections to public IPv4 addresses on the internet. Private and local network ranges and the server itself stay unreachable, inbound connections are dropped, and DNS uses a fixed resolver. Offline jobs get `CARGO_NET_OFFLINE=true`.
 - **CPUs.** `--vcpus` reserves CPUs; the command can't use more than it reserved.
-- **Memory.** With [`/memory_sizes`](#/memory_sizes) turned on, a job can ask for memory in whole GiB, up to 256 GiB. The broker raises a smaller request to 2 GiB per vCPU, and refuses one no server can hold. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed.
+- **Memory.** With [`/memory_sizes`](#/memory_sizes) turned on, a job can ask for memory in whole GiB. A request no server can hold is refused before start. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed.
 - **Timeout.** The timeout counts from the moment the command starts. When it runs out, the whole job is stopped.
 - **Disk.** There is no per-job disk quota.
 
@@ -227,7 +227,7 @@ A job can reach:
 
 ### Who can start jobs
 
-Only Agent Foundational Toolkit, the CortexKit core (for workspace notices only), and, if you turn on [`/admit_direct_exec`](#/admit_direct_exec), direct local callers such as `ck motor run`. Agent jobs can be followed and cancelled only by the agent tools. A direct caller can follow and cancel only jobs it started, or jobs whose secret it holds.
+Only Agent Foundational Toolkit, Agent Coordination (for workspace notices only), and, if you turn on [`/admit_direct_exec`](#/admit_direct_exec), direct local callers such as `ck motor run`. Agent jobs can be followed and cancelled only by the agent tools. A direct caller can follow and cancel only jobs it started, or jobs whose secret it holds.
 
 When `/admit_direct_exec` is on, any program running as your user on your computer counts as a direct caller, including commands your agents run in their shells.
 
@@ -322,7 +322,7 @@ Turn it on if your builds need to download packages or tools while they run. Net
 
 ### `/memory_sizes`
 
-Lets Linux and Windows jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size becomes the job's memory limit, up to 256 GiB. On Windows it picks a runner whose VM has at least that much memory. When it is off, a job that names a size is refused before start.
+Lets Linux and Windows jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size becomes the job's memory limit, and a size no server can hold is refused before start. On Windows it picks a runner whose VM has at least that much memory. When it is off, a job that names a size is refused before start.
 
 Default: `false`.
 
