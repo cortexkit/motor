@@ -1436,7 +1436,9 @@ pub(crate) async fn status_reply(
             if let Some(wait) = state.placement_wait_ms {
                 value["placement_wait_ms"] = wait.into();
             }
-        } else {
+        } else if !motor.direct_awaiting_placement(id) {
+            // A Windows or macOS job still choosing a runner has no placement
+            // yet, so it reports neither a runner nor a placement wait.
             if let Some(instance) = motor.direct_placement(id) {
                 value["placement"] = instance.into();
             }

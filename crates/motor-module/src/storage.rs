@@ -211,6 +211,14 @@ impl Job {
         self.direct_run_committed == Some(false)
             || (self.windows_runner.is_some() && self.submission.is_some())
     }
+    /// A Windows or macOS job that is still choosing a runner: this record was
+    /// created with the Run marker and no Run has been committed on any runner.
+    /// No runner can report such a job, and the runner it is bound to has not
+    /// accepted it. Older records without the marker never match, because they
+    /// cannot prove that no Run was sent.
+    pub(crate) fn direct_awaiting_placement(&self) -> bool {
+        self.direct_run_committed == Some(false) && self.direct_run_unsent()
+    }
     pub(crate) fn direct_placement_local_terminal(&self) -> bool {
         self.local_terminal.as_ref().is_some_and(|terminal| {
             self.direct_run_unsent()

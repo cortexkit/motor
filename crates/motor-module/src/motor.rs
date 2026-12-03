@@ -90,6 +90,7 @@ pub struct Motor {
     wsl: crate::wsl::Checks,
 }
 mod agent_run;
+mod direct_placement;
 mod health;
 #[cfg(test)]
 mod placement_cancel_tests;
@@ -4264,9 +4265,7 @@ impl Motor {
                     .and_then(|s| s.terminal.map(|t| t.queue_wait_ms)),
             });
         }
-        if let Some(job) =
-            job.filter(|job| job.direct_run_committed == Some(false) && job.direct_run_unsent())
-        {
+        if let Some(job) = job.filter(crate::storage::Job::direct_awaiting_placement) {
             // A runner cannot report a job it has not received. If ck-motor
             // already checked which runners have enough memory, report those results.
             let active = self.health_progress.lock().unwrap();
@@ -4363,19 +4362,6 @@ impl Motor {
     }
     pub(crate) fn direct_checkout(&self, id: Uuid) -> Option<String> {
         self.storage.job(id)?.workspace_key
-    }
-
-    pub(crate) fn direct_placement(&self, id: Uuid) -> Option<String> {
-        let job = self.storage.job(id)?;
-        job.windows_runner
-            .map(|runner| {
-                if runner.name.is_empty() {
-                    runner.instance
-                } else {
-                    runner.name
-                }
-            })
-            .or(job.runner_instance)
     }
     pub async fn drop_workspace(&self, request: DropRequest) -> io::Result<DropReply> {
         // Linux workspaces belong to hosted tenants, which evict idle workspaces

@@ -1085,6 +1085,50 @@ async fn ordered_windows_memory_unanswered_hello_keeps_placement_wait() {
     assert!(peer.frames.lock().unwrap().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn windows_memory_wait_on_offline_fitting_runner_reports_no_placement() {
+    // The small runner answers and is the job's first binding; the only runner
+    // large enough refuses connections. Until a runner fits, status must not
+    // name the small runner or ask either runner about the job.
+    let f = Fixture::new(Cut::None, 28).await;
+    let peer = RoutingPeer::new(&f);
+    peer.last_behavior.store(12, Ordering::SeqCst);
+    let motor = peer.motor(ordered_with_memory(&f, &peer, Some(8_192), Some(16_384)));
+    let mut request = windows_memory_request(&f).with_progress(true);
+    request.queue_wait_limit_s = Some(20);
+    let mut stream = motor.run(request).unwrap();
+    let id = stream.job_id;
+    let expected = "needs 16384 MiB; no reachable Windows runner reports that much (ally 8192 MiB; build-server not answering)";
+    loop {
+        let record = tokio::time::timeout(Duration::from_secs(25), stream.records.recv())
+            .await
+            .expect("Windows placement stopped reporting")
+            .unwrap()
+            .unwrap();
+        match record {
+            StreamRecord::Progress(progress) if progress.detail() == Some(expected) => break,
+            StreamRecord::Progress(_) => {}
+            record => panic!("expected memory placement detail before {record:?}"),
+        }
+    }
+
+    let visits = peer.visits.lock().unwrap().len();
+    assert_unsent_status_json(&motor, id, expected).await;
+    assert_eq!(
+        peer.visits.lock().unwrap().len(),
+        visits,
+        "status dialed a runner"
+    );
+
+    let records = collect(stream).await;
+    assert!(
+        matches!(records.last(), Some(StreamRecord::Terminal(t))
+        if t.ran == Some(Ran::None) && t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded }),
+        "{records:?}"
+    );
+    assert!(peer.frames.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn windows_no_memory_placement_progress_still_names_vcpus() {
     let f = Fixture::new(Cut::None, 28).await;
@@ -1120,6 +1164,7 @@ async fn windows_no_memory_placement_progress_still_names_vcpus() {
     let status = motor.job_status(id).await.unwrap();
     assert_eq!(status.state, "queued");
     assert_eq!(status.waiting_on.as_deref(), Some("a free Windows runner"));
+    assert_unsent_status_json(&motor, id, "a free Windows runner").await;
     assert!(fault.peer.visits.lock().unwrap().is_empty());
     assert_windows_placement_cancelled(&motor, stream).await;
 }
@@ -1699,6 +1744,7 @@ async fn macos_restart_cancels_unsent_placement_locally() {
     let status = motor.job_status(id).await.unwrap();
     assert_eq!(status.state, "queued");
     assert_eq!(status.waiting_on.as_deref(), Some("a free macOS runner"));
+    assert_unsent_status_json(&motor, id, "a free macOS runner").await;
     assert!(fault.peer.visits.lock().unwrap().is_empty());
     drop(stream);
     motor.close().await;
@@ -2236,6 +2282,31 @@ async fn response_bytes(result: io::Result<HandlerOutcome>) -> Vec<u8> {
         panic!("expected response")
     };
     bytes
+}
+
+/// The agent status JSON of a Windows or macOS job no runner has received:
+/// queued with `waiting_on`, and nothing that suggests a runner holds it. The
+/// job is bound to a candidate runner from submission onward, so a `placement`
+/// here would name a runner that never got the job.
+async fn assert_unsent_status_json(motor: &Motor, id: Uuid, waiting_on: &str) {
+    let status: Value = serde_json::from_slice(
+        &response_bytes(crate::module::status_reply(motor, &json!({"job_id": id})).await).await,
+    )
+    .unwrap();
+    assert_eq!(status["state"], "queued", "{status}");
+    assert_eq!(status["waiting_on"], waiting_on, "{status}");
+    for absent in [
+        "placement",
+        "placement_wait_ms",
+        "queue_wait_ms",
+        "runner_queue_wait_ms",
+        "terminal",
+    ] {
+        assert!(
+            status.get(absent).is_none_or(Value::is_null),
+            "{absent} in {status}"
+        );
+    }
 }
 
 #[test]
