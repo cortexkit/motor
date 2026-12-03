@@ -113,9 +113,9 @@ setting. Per-job startup wires the image manager and existing scheduler into the
 executable, cold-booting one Firecracker VM per job with no memory snapshot or
 warm VM hold. The tenant image build produces job `rootfs.ext4`/`toolchain.ext4`;
 the helper supplies guest runner arguments on the boot line. Startup requires a
-configured helper and an active published, verified generation. There is a
-[drained switch procedure](docs/hosted-host.md#switch-a-drained-host-between-modes),
-but per-job mode has not served production jobs yet.
+configured helper and an active published, verified generation. A host moves
+between modes with the
+[drained switch procedure](docs/hosted-host.md#switch-a-drained-host-between-modes).
 
 Each VM uses a shared read-only root, a full physical toolchain copy private to
 its account on read-only virtio-pmem with DAX, and a writable workspace disk on

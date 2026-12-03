@@ -9,10 +9,10 @@ Linux hosted VMs use the root helper and the unprivileged tenant runner:
 | `motor-runner` | `motor-runner` | Runs preparation and systemd-sandboxed commands inside tenant VMs; job VMs restrict the same runner to one job and workspace. |
 
 `motor-host` defaults to `mode: "tenant"`. Its opt-in `mode: "per_job"` schedules
-one cold-booted VM per job without memory snapshots or warm VM holds. The image
-recipe does not yet produce the job `rootfs.ext4`/`toolchain.ext4`, and no
-production path writes the guest's `/run/motor/runner-args`, so per-job mode is
-not ready for an end-to-end operator switch.
+one cold-booted VM per job without memory snapshots or warm VM holds. Job VMs
+boot from the job `rootfs.ext4` and `toolchain.ext4` that the tenant image build
+produces, and the helper passes the guest runner's arguments on the kernel boot
+line.
 
 The standalone loader is not used by a runner backend. `serve --backend vm`
 remains unavailable; hosted per-job scheduling is a `motor-host` mode, not that
