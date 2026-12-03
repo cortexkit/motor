@@ -113,7 +113,7 @@ impl Motor {
         self.config.macos_runner.as_ref()?;
         let status = tokio::time::timeout(
             super::WINDOWS_PROBE_TIMEOUT,
-            self.direct_runner_status_for(Some(&Platform::Macos)),
+            self.direct_runner_status_for(Some(&Platform::Macos), "health_probe"),
         )
         .await
         .ok()
@@ -176,7 +176,7 @@ impl Motor {
                     }
                     continue;
                 }
-                if job.hosted_route().is_some_and(|hosted| !hosted.run_sent) {
+                if job.hosted_route().is_some_and(|hosted| !hosted.run_sent()) {
                     // A host cannot know this command before Run. Reattaching
                     // cannot confirm it; only a live local owner can still send
                     // it. Retire ownerless submissions without a broker probe.
@@ -226,7 +226,10 @@ impl Motor {
                         if motor.hosted_state(id).is_some() {
                             return Some(motor.hosted_result_status(id, now).await);
                         }
-                        let mut channel = motor.open_job_channel_at(id, now).await.ok()?;
+                        let mut channel = motor
+                            .open_job_channel_at(id, now, "health_probe")
+                            .await
+                            .ok()?;
                         let runner_id = motor.build_server_id(id);
                         channel
                             .send(Frame::JobStatus { job_id: runner_id })

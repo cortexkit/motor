@@ -129,7 +129,7 @@ impl Client {
             return Ok(false);
         };
         tracing::info!(job_id = %id, step = "finish", cause = ?terminal.or(state.terminal.as_ref()).map(|terminal| &terminal.outcome),
-            run_sent = state.run_sent, outcome = %body.outcome, run_ms = body.run_ms, "Boat finish requested");
+            run_sent = state.run_sent(), outcome = %body.outcome, run_ms = body.run_ms, "Boat finish requested");
         for attempt in 0..3 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(attempt)).await;

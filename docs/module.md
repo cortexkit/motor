@@ -971,6 +971,12 @@ It exits 0 while running or with the terminal exit code when complete. Ctrl-C
 or SIGTERM requests cancellation and waits for the terminal (203); a second
 interrupt stops waiting (201). A lost connection does not cancel the job.
 
+After ck-motor restarts, if the job record proves that its `Run` was never sent
+and the hosted server reports an interrupted transfer or that execution ended
+before Run delivery, ck-motor reports `refused_before_start` with reason
+`lost_to_restart`, retaining the server's detail. Other refusals and jobs that
+may have started keep their original outcome.
+
 The route that submitted the job can still attach, check and cancel without a secret. A new
 direct route sends `direct_secret` beside `op` and `params` in ck-motor's JSON
 envelope. The first live direct submission record alone carries a `direct_job`

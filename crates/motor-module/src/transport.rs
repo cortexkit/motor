@@ -97,6 +97,18 @@ pub(crate) struct InstanceConnector {
     pub connector: Arc<dyn Connector>,
     pub target: crate::config::RunnerTarget,
 }
+impl InstanceConnector {
+    pub(crate) fn handshake_context(&self, initiator: &'static str) -> HandshakeContext<'_> {
+        let endpoint = if let Some(runner) = &self.target.windows {
+            &runner.name
+        } else if let Some(runner) = &self.target.macos {
+            &runner.host
+        } else {
+            "build-server"
+        };
+        HandshakeContext::new(initiator, endpoint)
+    }
+}
 impl Connector for InstanceConnector {
     fn refusal(&self) -> Option<&'static str> {
         if self.target.windows.is_some() {
@@ -1394,16 +1406,39 @@ impl Drop for Channel {
     }
 }
 
-struct HandshakeAttempt {
+#[derive(Clone, Copy)]
+pub(crate) struct HandshakeContext<'a> {
+    initiator: &'static str,
+    endpoint: &'a str,
+}
+
+impl<'a> HandshakeContext<'a> {
+    pub(crate) fn new(initiator: &'static str, endpoint: &'a str) -> Self {
+        Self {
+            initiator,
+            endpoint,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const TEST: Self = Self {
+        initiator: "test",
+        endpoint: "test-runner",
+    };
+}
+
+struct HandshakeAttempt<'a> {
     id: Uuid,
+    context: HandshakeContext<'a>,
     number: usize,
     step: UnreachableStep,
+    hello_sent_at: Option<tokio::time::Instant>,
     stderr: Option<SshStderr>,
     macos: Option<SessionActivity>,
     in_flight: bool,
 }
 
-impl HandshakeAttempt {
+impl HandshakeAttempt<'_> {
     fn failed(&mut self, cause: &dyn std::fmt::Display) {
         self.in_flight = false;
         self.macos = None;
@@ -1411,18 +1446,24 @@ impl HandshakeAttempt {
             .stderr
             .take()
             .map_or_else(Vec::new, |stderr| stderr.lines());
+        let elapsed_ms = self
+            .hello_sent_at
+            .map(|sent| sent.elapsed().as_millis() as u64);
         tracing::warn!(
             job_or_workspace_id = %self.id,
             attempt = self.number,
             step = self.step.label(),
             cause = %cause,
+            initiator = self.context.initiator,
+            elapsed_ms,
+            endpoint = self.context.endpoint,
             ssh_stderr_tail = ?tail,
             "runner handshake attempt failed"
         );
     }
 }
 
-impl Drop for HandshakeAttempt {
+impl Drop for HandshakeAttempt<'_> {
     fn drop(&mut self) {
         // A caller can impose a shorter deadline than the hello exchange's
         // own timeout. Its cancellation still needs the active pipe's tail.
@@ -1510,14 +1551,19 @@ impl Channel {
             }
         }
     }
-    pub async fn open(connector: &dyn Connector, id: Uuid) -> Result<Self, RefusalReason> {
-        Self::open_with_cause(connector, id)
+    pub async fn open(
+        connector: &dyn Connector,
+        id: Uuid,
+        context: HandshakeContext<'_>,
+    ) -> Result<Self, RefusalReason> {
+        Self::open_with_cause(connector, id, context)
             .await
             .map_err(|(reason, _)| reason)
     }
     pub async fn open_with_cause(
         connector: &dyn Connector,
         id: Uuid,
+        context: HandshakeContext<'_>,
     ) -> Result<Self, (RefusalReason, String)> {
         enum AttemptFailure {
             Step(UnreachableStep, String),
@@ -1544,8 +1590,10 @@ impl Channel {
         // cancels the future that owns the pipe.
         let mut attempt = HandshakeAttempt {
             id,
+            context,
             number: 0,
             step: UnreachableStep::Connect,
+            hello_sent_at: None,
             stderr: None,
             macos: None,
             in_flight: false,
@@ -1561,6 +1609,7 @@ impl Channel {
             loop {
                 attempt.number += 1;
                 attempt.step = UnreachableStep::Connect;
+                attempt.hello_sent_at = None;
                 attempt.in_flight = true;
                 let result = async {
                     let pipe = connector.connect(id).await.map_err(|error| {
@@ -1580,6 +1629,7 @@ impl Channel {
                         .map_err(|error| {
                             AttemptFailure::Step(UnreachableStep::HelloSend, error.to_string())
                         })?;
+                    attempt.hello_sent_at = Some(tokio::time::Instant::now());
                     advance(&mut attempt, UnreachableStep::HelloRecv);
                     match channel.next().await.map_err(|error| {
                         AttemptFailure::Step(UnreachableStep::HelloRecv, error.to_string())
@@ -1952,7 +2002,10 @@ mod hello_tests {
             .await
             .unwrap();
         };
-        let (channel, ()) = tokio::join!(Channel::open(&connector, Uuid::now_v7()), read_hello);
+        let (channel, ()) = tokio::join!(
+            Channel::open(&connector, Uuid::now_v7(), HandshakeContext::TEST),
+            read_hello
+        );
         assert!(channel.is_ok());
     }
 
@@ -1988,7 +2041,10 @@ mod hello_tests {
                 .await
                 .unwrap();
             };
-            let (channel, ()) = tokio::join!(Channel::open(&connector, Uuid::now_v7()), server);
+            let (channel, ()) = tokio::join!(
+                Channel::open(&connector, Uuid::now_v7(), HandshakeContext::TEST),
+                server
+            );
             let channel = channel.unwrap();
             assert_eq!(channel.gate_jobs, capable);
             assert_eq!(channel.sibling_paths, capable);

@@ -256,7 +256,7 @@ impl Job {
             && self
                 .hosted
                 .as_ref()
-                .is_some_and(|hosted| hosted.finish_done && !hosted.run_sent)
+                .is_some_and(|hosted| hosted.finish_done && !hosted.run_sent())
     }
     fn needs_unstarted_hosted_terminal(&self) -> bool {
         let terminals = [
@@ -265,7 +265,7 @@ impl Job {
             self.hosted.as_ref().and_then(|s| s.terminal.as_ref()),
         ];
         self.build_server_job_id.is_none()
-            && self.hosted.as_ref().is_some_and(|s| !s.run_sent)
+            && self.hosted.as_ref().is_some_and(|s| !s.run_sent())
             && (self.settled_before_run() || terminals.iter().any(Option::is_some))
             && terminals.into_iter().flatten().all(|terminal| {
                 matches!(
@@ -717,7 +717,7 @@ impl Storage {
             |s| {
                 s.jobs.get(&id).is_some_and(|job| {
                     job.build_server_job_id.is_none()
-                        && job.hosted.as_ref().is_some_and(|s| !s.run_sent)
+                        && job.hosted.as_ref().is_some_and(|s| !s.run_sent())
                 })
             },
             |s| {
@@ -757,7 +757,7 @@ impl Storage {
                         // record the refusal for a command that was never sent.
                         hosted.terminal.is_none()
                             && (!hosted.finish_done
-                                || (!hosted.run_sent && job.build_server_job_id.is_none()))
+                                || (!hosted.run_sent() && job.build_server_job_id.is_none()))
                     })
             })
             .map(|(id, job)| (*id, job.as_ref().clone()))
@@ -1002,7 +1002,7 @@ impl Storage {
         self.update(|state| {
             let job = Arc::make_mut(state.jobs.entry(id).or_default());
             if let Some(route) = job.hosted.as_mut().filter(|_| hosted) {
-                route.run_sent = true;
+                route.mark_run_sent();
             }
             if !hosted && job.direct_run_committed.is_some() {
                 job.direct_run_committed = Some(true);
@@ -1407,7 +1407,7 @@ impl Storage {
             let Some(hosted) = job.hosted.as_mut() else {
                 return;
             };
-            if hosted.run_sent || hosted.terminal.is_some() {
+            if hosted.run_sent() || hosted.terminal.is_some() {
                 return;
             }
             // LostToRestart tells a caller that comes back that nothing ran and it

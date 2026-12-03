@@ -393,7 +393,7 @@ async fn explicit_endpoint_refusals_name_the_ssh_error() {
             connector: connector.clone(),
             target,
         };
-        async move { Channel::open_with_cause(&route, Uuid::now_v7()).await }
+        async move { Channel::open_with_cause(&route, Uuid::now_v7(), HandshakeContext::TEST).await }
     };
     let (macos_result, windows_result) = tokio::join!(
         open(crate::config::RunnerTarget {

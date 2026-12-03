@@ -1721,7 +1721,7 @@ async fn consume<C: ExecClient + ?Sized>(
             .and_then(|v| serde_json::from_value::<crate::HostedJobState>(v).ok());
         hosted_placement_pending = hosted
             .as_ref()
-            .is_some_and(|state| !state.run_sent && state.placement.is_none());
+            .is_some_and(|state| !state.run_sent() && state.placement.is_none());
         if let Some(cap) = value
             .as_object_mut()
             .and_then(|record| record.remove("return_cap_bytes"))

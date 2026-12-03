@@ -557,7 +557,7 @@ impl Motor {
                             .storage
                             .job(id)
                             .is_some_and(|job| job.hosted_complete())
-                            && motor.hosted_state(id).is_some_and(|s| s.run_sent))
+                            && motor.hosted_state(id).is_some_and(|s| s.run_sent()))
                     {
                         if !rewind {
                             tokio::select! {
@@ -825,7 +825,7 @@ impl Motor {
         }
         let mut failure = None;
         let probe = async {
-            let mut channel = match self.open_job_channel_at(id, now).await {
+            let mut channel = match self.open_job_channel_at(id, now, "job_status").await {
                 Ok(channel) => channel,
                 Err(error) => {
                     failure = Some(error);
@@ -873,7 +873,7 @@ impl Motor {
         let state = job.hosted_route()?;
         // A fresh booking clears the attempt flag and the granted placement,
         // but the new booking ID still identifies a retry of the original job.
-        if state.run_sent
+        if state.run_sent()
             || state.placement.is_some()
             || !(state.lease_attempted || state.runner_id(id) != id)
             || state.terminal.is_some()
@@ -1277,7 +1277,7 @@ mod tests {
         let id = Uuid::now_v7();
         motor.storage.create(id, 60, None, None, false).unwrap();
         let mut route = crate::HostedJobState::new(&motor.config);
-        route.run_sent = true;
+        route.mark_run_sent();
         motor.storage.hosted_route(id, route).unwrap();
         let owner = motor.reserve_hosted_result(id, 0);
         owner.publish(Ok(StreamRecord::Accepted(motor_protocol::Accepted::new(
@@ -1329,7 +1329,7 @@ mod tests {
         let id = Uuid::now_v7();
         motor.storage.create(id, 60, None, None, false).unwrap();
         let mut route = crate::HostedJobState::new(&motor.config);
-        route.run_sent = true;
+        route.mark_run_sent();
         motor.storage.hosted_route(id, route).unwrap();
         let owner = motor.reserve_hosted_result(id, 0);
         let blocker = motor_protocol::QueueBlocker {
@@ -1402,7 +1402,7 @@ mod tests {
         let id = Uuid::now_v7();
         motor.storage.create(id, 60, None, None, false).unwrap();
         let mut route = crate::HostedJobState::new(&motor.config);
-        route.run_sent = true;
+        route.mark_run_sent();
         motor.storage.hosted_route(id, route).unwrap();
         let owner = motor.reserve_hosted_result(id, u64::MAX);
         owner.live(false);

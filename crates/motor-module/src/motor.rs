@@ -821,7 +821,7 @@ impl Motor {
         }
         let (mut stream, tx, rx) = self.stream(id);
         if self.hosted_state(id).is_some_and(|state| {
-            state.run_sent || self.hosted_results.lock().unwrap().contains_key(&id)
+            state.run_sent() || self.hosted_results.lock().unwrap().contains_key(&id)
         }) {
             let completed = self
                 .storage
@@ -854,7 +854,7 @@ impl Motor {
             if !motor.wait_for_submission(id, &tx).await {
                 return;
             }
-            if motor.hosted_state(id).is_some_and(|state| state.run_sent) {
+            if motor.hosted_state(id).is_some_and(|state| state.run_sent()) {
                 let owner = motor.ensure_hosted_result(id, None);
                 let owner =
                     motor.subscribe_hosted_result(id, owner, request.from_seq, false, tx.clone());
@@ -1048,7 +1048,7 @@ impl Motor {
                         .hosted_client(state.clone())
                         .finish(id, Some(&terminal), &self.storage)
                         .await?
-                    && state.run_sent
+                    && state.run_sent()
                 {
                     return self.lost_sandbox(id, tx).await;
                 }
@@ -1058,9 +1058,10 @@ impl Motor {
                         .release_stored(id, &self.storage)
                         .await;
                     tracing::info!(job_id = %id, result = released.err().map_or("released", |e| e.code()),
-                        run_sent = state.run_sent, "hosted release");
+                        run_sent = state.run_sent(), "hosted release");
                     if released == Err(crate::hosted::Error::Admitted) {
-                        if state.run_sent || (!state.capacity_routed() && state.placement.is_some())
+                        if state.run_sent()
+                            || (!state.capacity_routed() && state.placement.is_some())
                         {
                             let (_, wake) = watch::channel(false);
                             return self.follow(id, 0, None, tx, wake).await;
@@ -1119,7 +1120,7 @@ impl Motor {
         };
         let detail = if self
             .hosted_state(id)
-            .is_some_and(|s| s.repository_routed && !s.run_sent)
+            .is_some_and(|s| s.repository_routed && !s.run_sent())
         {
             Some(format!(
                 "hosted pinned placement: {}",
@@ -1132,7 +1133,7 @@ impl Motor {
             terminal = terminal.with_refusal_detail(bounded_detail(detail));
         }
         if self.hosted_state(id).is_some_and(|s| {
-            !s.run_sent && !s.lease_attempted && s.placement.is_none() && s.retry_iat.is_none()
+            !s.run_sent() && !s.lease_attempted && s.placement.is_none() && s.retry_iat.is_none()
         }) {
             // A re-book may exhaust the queue before its first HTTP request.
             // There is no active booking to settle; retired IDs have their own
@@ -1724,7 +1725,7 @@ impl Motor {
                     }
                     Err(error) => {
                         if self.pending(id)
-                            && self.hosted_state(id).is_some_and(|state| !state.run_sent)
+                            && self.hosted_state(id).is_some_and(|state| !state.run_sent())
                         {
                             return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
                         }
@@ -1738,7 +1739,7 @@ impl Motor {
                             crate::hosted::Error::Admitted
                                 if !self
                                     .hosted_state(id)
-                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent) =>
+                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent()) =>
                             {
                                 return self
                                     .follow_attempt(
@@ -1755,7 +1756,7 @@ impl Motor {
                             crate::hosted::Error::SandboxLost
                                 if !self
                                     .hosted_state(id)
-                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent) =>
+                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent()) =>
                             {
                                 return self.lost_sandbox(id, tx).await.map(|_| false)
                             }
@@ -1785,10 +1786,17 @@ impl Motor {
                 }
             } else {
                 progress.phase(ProgressPhase::Connect);
+                let connector = connector.as_deref().unwrap();
+                let initiator = if windows {
+                    "windows_placement"
+                } else if macos {
+                    "macos_placement"
+                } else {
+                    "direct_placement"
+                };
                 let opened = async {
                     let mut channel =
-                        open_for_request(connector.as_ref().unwrap().as_ref(), build_server_id)
-                            .await?;
+                        open_for_request(connector, build_server_id, initiator).await?;
                     if probe_windows_capacity {
                         let status = probe_windows_status(&mut channel)
                             .await
@@ -1802,9 +1810,7 @@ impl Motor {
                             ));
                         }
                         drop(channel);
-                        channel =
-                            open_for_request(connector.as_ref().unwrap().as_ref(), build_server_id)
-                                .await?;
+                        channel = open_for_request(connector, build_server_id, initiator).await?;
                     }
                     Ok(channel)
                 };
@@ -2586,7 +2592,7 @@ impl Motor {
         let elapsed_ms = || started.elapsed().as_millis() as u64;
         let build_server_id = self.build_server_id(id);
         let mut channel = self
-            .open_job_channel(id)
+            .open_job_channel(id, "job_cancel")
             .await
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         tracing::info!(job_id = %id, elapsed_ms = elapsed_ms(), "cancel connection opened");
@@ -2709,14 +2715,19 @@ impl Motor {
     pub fn return_result(&self, id: Uuid) -> Option<ReturnResult> {
         self.storage.job(id).and_then(|j| j.return_result)
     }
-    async fn open_job_channel(&self, id: Uuid) -> Result<Channel, crate::hosted::Error> {
-        self.open_job_channel_at(id, crate::hosted::now_s().saturating_mul(1000))
+    async fn open_job_channel(
+        &self,
+        id: Uuid,
+        initiator: &'static str,
+    ) -> Result<Channel, crate::hosted::Error> {
+        self.open_job_channel_at(id, crate::hosted::now_s().saturating_mul(1000), initiator)
             .await
     }
     async fn open_job_channel_at(
         &self,
         id: Uuid,
         now: u64,
+        initiator: &'static str,
     ) -> Result<Channel, crate::hosted::Error> {
         if self.storage.job(id).is_some_and(|job| job.health_retired()) {
             return Err(crate::hosted::Error::Finished);
@@ -2744,7 +2755,7 @@ impl Motor {
                     let _booking_open = self.hosted_cleanup.booking_open.lock().unwrap();
                     let submissions = self.submissions.lock().unwrap();
                     if submissions.contains_key(&id)
-                        && self.hosted_state(id).is_some_and(|state| !state.run_sent)
+                        && self.hosted_state(id).is_some_and(|state| !state.run_sent())
                     {
                         // Released must not reach terminal synthesis while the
                         // submission can still obtain a lease and send Run.
@@ -2813,9 +2824,13 @@ impl Motor {
             let connector = self
                 .connector_for_job(id)
                 .map_err(|_| crate::hosted::Error::Connect)?;
-            Channel::open(connector.as_ref(), self.build_server_id(id))
-                .await
-                .map_err(|_| crate::hosted::Error::Connect)
+            Channel::open(
+                connector.as_ref(),
+                self.build_server_id(id),
+                connector.handshake_context(initiator),
+            )
+            .await
+            .map_err(|_| crate::hosted::Error::Connect)
         }
     }
     async fn finish_hosted(
@@ -2827,7 +2842,7 @@ impl Motor {
         let state = self
             .hosted_state(id)
             .ok_or_else(|| io::Error::other("missing hosted route"))?;
-        if !state.run_sent && state.finish_done {
+        if !state.run_sent() && state.finish_done {
             if let Some(terminal) = self.storage.job(id).and_then(|job| job.local_terminal) {
                 // Cleanup may still hold the finish lock awaiting its release reply.
                 // The retained never-started result needs no further settlement.
@@ -2844,14 +2859,14 @@ impl Motor {
         // Attempt cancellation first, but a network failure must not leave the
         // caller without a terminal. Retain and retry unconfirmed cancellation.
         let mut cancel_unconfirmed = false;
-        let host_expired = state.run_sent
+        let host_expired = state.run_sent()
             && crate::hosted::now_s().saturating_mul(1000) >= self.hosted_result_deadline(id)?;
         if host_expired && matches!(terminal.outcome, Outcome::OutcomeUnknown) {
             self.storage.cancel(id, false)?;
         }
         if matches!(terminal.outcome, Outcome::OutcomeUnknown)
             && !state.has_real_terminal()
-            && state.run_sent
+            && state.run_sent()
             && !state.cancel_settlement_ready()
             && !host_expired
             && !*self.hosted_cleanup.shutdown.borrow()
@@ -3350,7 +3365,7 @@ impl Motor {
                     owner.trace_transport_for_test("channel open starting");
                 }
                 let opened = tokio::select! {
-                    result = self.open_job_channel_at(id, now) => result,
+                    result = self.open_job_channel_at(id, now, "job_follow") => result,
                     _ = tokio::time::sleep(Duration::from_secs(60)), if completed_replay => {
                         return self.hosted_history_expired(id, tx).await.map(|_| false);
                     },
@@ -3712,6 +3727,7 @@ impl Motor {
                     terminal.job_id = id;
                     if completed_replay {
                         let state = self.hosted_state(id).unwrap();
+                        let terminal = state.received_terminal(terminal);
                         if state.replay_end_seq.is_some_and(|end| cursor < end)
                             || terminal.outcome == Outcome::HistoryExpired
                             || (state.has_real_terminal()
@@ -3722,12 +3738,9 @@ impl Motor {
                         {
                             return self.hosted_history_expired(id, tx).await.map(|_| false);
                         }
-                        return emit(
-                            tx,
-                            StreamRecord::Terminal(state.received_terminal(terminal)),
-                        )
-                        .await
-                        .map(|_| false);
+                        return emit(tx, StreamRecord::Terminal(terminal))
+                            .await
+                            .map(|_| false);
                     }
                     if terminal.ran == Some(Ran::None)
                         && matches!(&terminal.outcome, Outcome::RefusedBeforeStart { reason }
@@ -3945,7 +3958,7 @@ impl Motor {
                     && job
                         .local_terminal
                         .is_some_and(|terminal| terminal.ran == Some(Ran::None))
-                    && self.hosted_state(id).is_none_or(|state| !state.run_sent))
+                    && self.hosted_state(id).is_none_or(|state| !state.run_sent()))
         }) {
             return Ok(CancelReply::new(id));
         }
@@ -4027,7 +4040,7 @@ impl Motor {
             return;
         }
         if self.hosted_state(id).is_some_and(|s| {
-            !s.run_sent
+            !s.run_sent()
                 || s.placement
                     .as_ref()
                     .is_some_and(|p| p.host.starts_with("boat:"))
@@ -4086,11 +4099,13 @@ impl Motor {
                 health: None,
             });
         }
-        self.direct_runner_status_for(platform).await
+        self.direct_runner_status_for(platform, "runner_status")
+            .await
     }
     async fn direct_runner_status_for(
         &self,
         platform: Option<&Platform>,
+        initiator: &'static str,
     ) -> io::Result<RunnerStatusReply> {
         let target = self.config.target(platform);
         #[cfg(any(test, feature = "operator-direct-probe"))]
@@ -4101,14 +4116,21 @@ impl Motor {
                 target
             };
         let connector = self.connector_for_target(target?);
-        Self::status_from_connector(connector.as_ref()).await
+        Self::status_from_connector(connector.as_ref(), initiator).await
     }
-    async fn status_from_connector(connector: &dyn Connector) -> io::Result<RunnerStatusReply> {
-        let mut channel = Channel::open_with_cause(connector, Uuid::now_v7())
-            .await
-            .map_err(|(reason, cause)| {
-                io::Error::other(format!("connect to runner: {reason:?}: {cause}"))
-            })?;
+    async fn status_from_connector(
+        connector: &InstanceConnector,
+        initiator: &'static str,
+    ) -> io::Result<RunnerStatusReply> {
+        let mut channel = Channel::open_with_cause(
+            connector,
+            Uuid::now_v7(),
+            connector.handshake_context(initiator),
+        )
+        .await
+        .map_err(|(reason, cause)| {
+            io::Error::other(format!("connect to runner: {reason:?}: {cause}"))
+        })?;
         channel
             .send(Frame::Status)
             .await
@@ -4142,7 +4164,7 @@ impl Motor {
             let connector = self.connector_for_target(target);
             let status = tokio::time::timeout(
                 WINDOWS_PROBE_TIMEOUT,
-                Self::status_from_connector(connector.as_ref()),
+                Self::status_from_connector(connector.as_ref(), "health_probe"),
             )
             .await
             .ok()
@@ -4162,7 +4184,7 @@ impl Motor {
         &self,
         platform: Option<&Platform>,
     ) -> io::Result<RunnerHealth> {
-        self.direct_runner_status_for(platform)
+        self.direct_runner_status_for(platform, "health_probe")
             .await?
             .health
             .map(|health| *health)
@@ -4181,7 +4203,7 @@ impl Motor {
             return Ok(reply);
         }
         if self.hosted_state(id).is_some_and(|state| {
-            state.run_sent || self.hosted_results.lock().unwrap().contains_key(&id)
+            state.run_sent() || self.hosted_results.lock().unwrap().contains_key(&id)
         }) {
             if let Some(terminal) = self
                 .storage
@@ -4205,7 +4227,7 @@ impl Motor {
                 .await);
         }
         // Use the stored pre-Run refusal when no runner received the job.
-        let hosted_never_sent = self.hosted_state(id).is_some_and(|route| !route.run_sent);
+        let hosted_never_sent = self.hosted_state(id).is_some_and(|route| !route.run_sent());
         if let Some(terminal) = job
             .as_ref()
             .filter(|job| {
@@ -4289,7 +4311,7 @@ impl Motor {
                 queue_wait_ms: None,
             });
         }
-        let mut channel = match self.open_job_channel(id).await {
+        let mut channel = match self.open_job_channel(id, "job_status").await {
             Ok(channel) => channel,
             Err(crate::hosted::Error::Finished | crate::hosted::Error::Released)
                 if self.hosted_state(id).is_some() =>
@@ -4328,8 +4350,7 @@ impl Motor {
                     .as_ref()
                     .filter(|_| self.hosted_state(id).is_some())
                 {
-                    self.storage
-                        .hosted_update(id, |s| s.terminal = Some(terminal.clone()))?;
+                    self.persist_hosted_terminal(id, terminal.clone())?;
                     drop(channel);
                     let (tx, _rx) = mpsc::channel(1);
                     let (_, wake) = watch::channel(false);
@@ -4368,13 +4389,13 @@ impl Motor {
         Ok(prepare_refused(id, RefusalReason::RequestRejected)
             .with_refusal_detail("hosted_prepare_unsupported: hosted_no_fallback"))
     }
-    fn connector_for_target(&self, target: crate::config::RunnerTarget) -> Arc<dyn Connector> {
+    fn connector_for_target(&self, target: crate::config::RunnerTarget) -> Arc<InstanceConnector> {
         Arc::new(InstanceConnector {
             connector: self.connector.clone(),
             target,
         })
     }
-    fn connector_for_job(&self, id: Uuid) -> io::Result<Arc<dyn Connector>> {
+    fn connector_for_job(&self, id: Uuid) -> io::Result<Arc<InstanceConnector>> {
         let job = self.storage.job(id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "job not recorded by this client")
         })?;
@@ -4484,16 +4505,19 @@ fn request_refusal_fields(reason: RefusalReason) -> (RefusalReason, Option<Strin
 /// caller-facing detail code and the connector's `retry_after_ms` hint for
 /// that code, which only a transient signing failure carries.
 async fn open_for_request(
-    connector: &dyn Connector,
+    connector: &InstanceConnector,
     id: Uuid,
+    initiator: &'static str,
 ) -> Result<Channel, (RefusalReason, Option<String>, Option<u64>)> {
-    Channel::open(connector, id).await.map_err(|reason| {
-        let (reason, detail) = request_refusal_fields(reason);
-        let retry_after_ms = detail
-            .as_deref()
-            .and_then(|code| connector.retry_after_ms(code));
-        (reason, detail, retry_after_ms)
-    })
+    Channel::open(connector, id, connector.handshake_context(initiator))
+        .await
+        .map_err(|reason| {
+            let (reason, detail) = request_refusal_fields(reason);
+            let retry_after_ms = detail
+                .as_deref()
+                .and_then(|code| connector.retry_after_ms(code));
+            (reason, detail, retry_after_ms)
+        })
 }
 
 fn prepare_refused(id: Uuid, reason: RefusalReason) -> PrepareReply {

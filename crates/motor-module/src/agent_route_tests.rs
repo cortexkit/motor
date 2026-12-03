@@ -334,7 +334,11 @@ fn route(run_sent: bool, billing: crate::BillingStatus, billed: Option<u64>) -> 
             host: "boat:bx_1".into(),
             vm: Some("bx_1".into()),
         }),
-        run_sent,
+        run_delivery: if run_sent {
+            crate::hosted::RunDelivery::Sent
+        } else {
+            crate::hosted::RunDelivery::Unsent
+        },
         billing,
         billed_vcpu_ms: billed,
         ..HostedJobState::default()
@@ -420,7 +424,7 @@ mod hosted {
         storage
             .hosted_update(id, |s| {
                 s.lease(&lease);
-                s.run_sent = true;
+                s.mark_run_sent();
             })
             .unwrap();
         if let Some(cwd) = return_cwd {

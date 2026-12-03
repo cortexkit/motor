@@ -62,7 +62,9 @@ async fn unknown_release_settles_unused_booking_before_returning() {
     for run_sent in [false, true] {
         let id = Uuid::now_v7();
         let mut route = HostedJobState::new(&config);
-        route.run_sent = run_sent;
+        if run_sent {
+            route.mark_run_sent();
+        }
         route.billing = crate::hosted::BillingStatus::Pending;
         storage.hosted_route(id, route.clone()).unwrap();
         assert_eq!(

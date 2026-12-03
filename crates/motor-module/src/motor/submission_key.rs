@@ -133,7 +133,7 @@ impl Motor {
         self.storage.job(id).is_some_and(|job| {
             job.submission
                 .is_some_and(|record| record.accepted.is_none() && !record.run_sent)
-                && !job.hosted.is_some_and(|route| route.run_sent)
+                && !job.hosted.is_some_and(|route| route.run_sent())
         })
     }
 

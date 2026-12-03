@@ -1,6 +1,7 @@
 use super::*;
 use crate::hosted::tests::harness::{Behavior, Harness, NoSsh};
 use crate::hosted_salt::tests::{motor as test_motor, storage as test_storage};
+use crate::transport::HandshakeContext;
 use motor_protocol::{BytePayload, Outcome, Output, OutputStream, Ran};
 use std::sync::atomic::AtomicUsize;
 
@@ -50,7 +51,7 @@ async fn detached(h: &Harness, root: &std::path::Path) -> (Motor, Uuid) {
         .storage
         .hosted_update(id, |state| {
             state.lease(&lease);
-            state.run_sent = true;
+            state.mark_run_sent();
         })
         .unwrap();
     (motor, id)
@@ -79,7 +80,7 @@ fn fixture() -> (cortexkit_test_support::ScratchDir, Motor, Uuid) {
     let id = Uuid::now_v7();
     motor.storage.create(id, 60, None, None, false).unwrap();
     let mut route = crate::HostedJobState::new(&motor.config);
-    route.run_sent = true;
+    route.mark_run_sent();
     route.retry_iat = Some(crate::hosted::now_s());
     route.max_runtime_s = Some(60);
     route.placement = Some(motor_lease::Placement {
@@ -295,7 +296,7 @@ fn audit_02_ownerless_boat_auth_retirement_releases_registry_before_recovery() {
             .storage
             .hosted_update(id, |state| state.retry_iat = Some(0))
             .unwrap();
-        let result = motor.open_job_channel_at(id, u64::MAX).await;
+        let result = motor.open_job_channel_at(id, u64::MAX, "test").await;
         assert!(matches!(result, Err(crate::hosted::Error::AttachAuth)));
         motor.close().await;
         let _ = finished.send(());
@@ -477,7 +478,7 @@ async fn audit_12_unfinished_cancel_intent_survives_export_and_reopen() {
     let state = motor.hosted_state(id).unwrap();
     assert!(state.terminal.is_none());
     assert_eq!(state.billing, crate::BillingStatus::Pending);
-    assert!(state.run_sent);
+    assert!(state.run_sent());
     assert!(!state.finish_done);
     assert!(state.reattach_deadline_s().unwrap() > crate::hosted::now_s());
     motor.storage.cancel(id, true).unwrap();
@@ -908,7 +909,7 @@ async fn audit_12_streamed_terminal_waits_for_usage_before_consuming_cancel() {
     let (_root, motor, id) = fixture();
     motor.storage.cancel(id, true).unwrap();
     let (release, ready) = tokio::sync::watch::channel(false);
-    let channel = Channel::open(&TerminalBeforeUsage(ready), id)
+    let channel = Channel::open(&TerminalBeforeUsage(ready), id, HandshakeContext::TEST)
         .await
         .unwrap();
     let (tx, mut records) = mpsc::channel(32);
@@ -940,7 +941,7 @@ async fn audit_12_streamed_terminal_waits_for_usage_before_consuming_cancel() {
 async fn first_party_result_is_published_while_same_owner_collects_late_usage() {
     let (_root, motor, id) = fixture();
     let (release, ready) = tokio::sync::watch::channel(false);
-    let channel = Channel::open(&TerminalBeforeUsage(ready), id)
+    let channel = Channel::open(&TerminalBeforeUsage(ready), id, HandshakeContext::TEST)
         .await
         .unwrap();
     let owner = motor.reserve_hosted_result(id, 0);
@@ -1123,7 +1124,9 @@ async fn assert_status_and_attach_terminal(motor: &Motor, id: Uuid, terminal: &T
 #[tokio::test(start_paused = true)]
 async fn late_cancel_terminal_survives_timeout_status_attach_and_journal_reopen() {
     let (root, motor, id) = fixture();
-    let channel = Channel::open(&SilentStatus, id).await.unwrap();
+    let channel = Channel::open(&SilentStatus, id, HandshakeContext::TEST)
+        .await
+        .unwrap();
     channel.send(Frame::JobStatus { job_id: id }).await.unwrap();
     motor
         .storage

@@ -702,7 +702,7 @@ async fn keyed_hosted_route_reattaches_without_second_run() {
         serde_json::to_value(first_accepted).unwrap()["placement"],
         expected
     );
-    assert!(motor.hosted_state(id).unwrap().run_sent);
+    assert!(motor.hosted_state(id).unwrap().run_sent());
     motor.close().await;
     let motor = Motor::with_connector(config, &root, Arc::new(ResubmitPeer::new()))
         .unwrap()

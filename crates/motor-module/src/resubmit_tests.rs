@@ -49,7 +49,7 @@ async fn wait_for_provisioning(
             {
                 let state = motor.hosted_state(id).unwrap();
                 assert!(state.lease_attempted);
-                assert!(!state.run_sent);
+                assert!(!state.run_sent());
                 assert!(state.placement.is_none());
                 break;
             }
@@ -216,7 +216,7 @@ async fn attach_unknown_outcome_reports_unconfirmed_cancel_and_retries() {
     *cancellation_storage.lock().unwrap() = Arc::downgrade(&motor.storage);
     motor.storage.create(id, 30, None, None, false).unwrap();
     let mut route = crate::HostedJobState::new(&config);
-    route.run_sent = true;
+    route.mark_run_sent();
     route.terminal = Some(
         TerminalRecord::new(id, Outcome::OutcomeUnknown, 0, 0, 0)
             .with_refusal_detail("hosted stream disconnected before terminal"),
@@ -303,7 +303,7 @@ async fn audit_13_restart_unknown_cancel_replay_stops_at_host_expiry() {
     let id = Uuid::now_v7();
     motor.storage.create(id, 60, None, None, false).unwrap();
     let mut route = crate::HostedJobState::new(&config);
-    route.run_sent = true;
+    route.mark_run_sent();
     route.retry_iat = Some(crate::hosted::now_s());
     route.max_runtime_s = Some(60);
     motor.storage.hosted_route(id, route).unwrap();
@@ -391,7 +391,7 @@ async fn unknown_outcome_defers_boat_finish_until_cancel_retry_is_acknowledged()
     drop(channel);
     motor
         .storage
-        .hosted_update(id, |s| s.run_sent = true)
+        .hosted_update(id, |s| s.mark_run_sent())
         .unwrap();
     boat.reattach_unavailable.store(true, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::channel(4);
@@ -463,7 +463,7 @@ async fn restart_retries_unknown_hosted_cancel_before_boat_finish() {
     motor
         .storage
         .hosted_update(id, |s| {
-            s.run_sent = true;
+            s.mark_run_sent();
             s.terminal = Some(terminal.clone());
         })
         .unwrap();

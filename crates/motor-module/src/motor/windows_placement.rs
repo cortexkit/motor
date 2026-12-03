@@ -48,7 +48,7 @@ impl Motor {
         for (index, runner) in self.config.windows_runners.iter().enumerate() {
             let connector = self.connector_for_target(runner.target());
             probes.spawn(async move {
-                let report = open_for_request(connector.as_ref(), id)
+                let report = open_for_request(connector.as_ref(), id, "windows_memory_discovery")
                     .await
                     .map(|channel| channel.job_vm_memory_mib)
                     .map_err(|_| ());
@@ -97,9 +97,10 @@ impl Motor {
                 // For runners that do not report queue order, only a sole
                 // pending job is unambiguous.
                 let sole = tokio::time::timeout_at(probe_deadline(), async {
-                    let mut status_channel = open_for_request(connector.as_ref(), destination)
-                        .await
-                        .ok()?;
+                    let mut status_channel =
+                        open_for_request(connector.as_ref(), destination, "windows_queue_move")
+                            .await
+                            .ok()?;
                     Some(
                         status_channel.queue_move
                             && probe_windows_status(&mut status_channel)
@@ -125,7 +126,8 @@ impl Motor {
             };
             let connector = self.connector_for_target(runner.target());
             let verified = tokio::time::timeout_at(probe_deadline(), async {
-                let Ok(mut channel) = open_for_request(connector.as_ref(), destination).await
+                let Ok(mut channel) =
+                    open_for_request(connector.as_ref(), destination, "windows_queue_move").await
                 else {
                     return false;
                 };
@@ -144,9 +146,10 @@ impl Motor {
         tokio::time::timeout_at(probe_deadline(), async {
             // A dedicated exchange cannot mistake a deadline withdrawal's
             // reply for permission to resubmit the command.
-            let mut channel = open_for_request(connector.as_ref(), destination)
-                .await
-                .ok()?;
+            let mut channel =
+                open_for_request(connector.as_ref(), destination, "windows_queue_move")
+                    .await
+                    .ok()?;
             if !channel.queue_move || self.pending(id) || tokio::time::Instant::now() >= deadline {
                 return None;
             }

@@ -1,5 +1,6 @@
 use super::recovery::{collect, terminal, Cut, Fixture};
 use crate::diagnostics::{count as unreachable_count, UnreachableStep};
+use crate::transport::{Channel, HandshakeContext};
 use crate::*;
 use cortexkit_test_support::ScratchDir;
 use motor_protocol::*;
@@ -636,7 +637,7 @@ async fn persistent_connect_failure_records_only_the_final_timeout_diagnostic() 
     let step_before = unreachable_count(step);
     let timeout_before = unreachable_count(UnreachableStep::Timeout15s);
     let start = tokio::time::Instant::now();
-    let reason = match crate::transport::Channel::open(&ConnectError, Uuid::now_v7()).await {
+    let reason = match Channel::open(&ConnectError, Uuid::now_v7(), HandshakeContext::TEST).await {
         Err(reason) => reason,
         Ok(_) => panic!("connect error unexpectedly opened a channel"),
     };
@@ -653,7 +654,7 @@ async fn persistent_hello_send_failure_records_only_the_final_timeout_diagnostic
     let step_before = unreachable_count(UnreachableStep::HelloSend);
     let timeout_before = unreachable_count(UnreachableStep::Timeout15s);
     let start = tokio::time::Instant::now();
-    let result = crate::transport::Channel::open(&ClosedHelloSend, Uuid::now_v7()).await;
+    let result = Channel::open(&ClosedHelloSend, Uuid::now_v7(), HandshakeContext::TEST).await;
     assert!(matches!(result, Err(RefusalReason::Unreachable)));
     assert_eq!(start.elapsed(), Duration::from_secs(15));
     assert_eq!(unreachable_count(UnreachableStep::HelloSend), step_before);
@@ -667,7 +668,7 @@ async fn persistent_hello_receive_failure_records_only_the_final_timeout_diagnos
     let step_before = unreachable_count(UnreachableStep::HelloRecv);
     let timeout_before = unreachable_count(UnreachableStep::Timeout15s);
     let start = tokio::time::Instant::now();
-    let result = crate::transport::Channel::open(&ClosedHelloRecv, Uuid::now_v7()).await;
+    let result = Channel::open(&ClosedHelloRecv, Uuid::now_v7(), HandshakeContext::TEST).await;
     assert!(matches!(result, Err(RefusalReason::Unreachable)));
     assert_eq!(start.elapsed(), Duration::from_secs(15));
     assert_eq!(unreachable_count(UnreachableStep::HelloRecv), step_before);
@@ -680,7 +681,12 @@ async fn persistent_hello_receive_failure_records_only_the_final_timeout_diagnos
 async fn non_hello_first_frame_records_its_step() {
     let step = UnreachableStep::UnexpectedFrame;
     let before = unreachable_count(step);
-    let result = crate::transport::Channel::open(&UnexpectedHelloReply, Uuid::now_v7()).await;
+    let result = Channel::open(
+        &UnexpectedHelloReply,
+        Uuid::now_v7(),
+        HandshakeContext::TEST,
+    )
+    .await;
     assert!(matches!(result, Err(RefusalReason::Unreachable)));
     assert_step_incremented(step, before);
     assert_eq!(step.label(), "unexpected_frame");
@@ -699,10 +705,10 @@ async fn hello_timeout_names_the_handshake_stage_it_was_waiting_in() {
     let captured = crate::logging::Captured::default();
     let _sink = crate::logging::scoped(captured.clone());
     let silent_runner = Uuid::now_v7();
-    let result = crate::transport::Channel::open(&NoHello, silent_runner).await;
+    let result = Channel::open(&NoHello, silent_runner, HandshakeContext::TEST).await;
     assert!(matches!(result, Err(RefusalReason::Unreachable)));
     let stuck_connect = Uuid::now_v7();
-    let result = crate::transport::Channel::open(&ConnectHangs, stuck_connect).await;
+    let result = Channel::open(&ConnectHangs, stuck_connect, HandshakeContext::TEST).await;
     assert!(matches!(result, Err(RefusalReason::Unreachable)));
     let text = captured.text();
     let line = |id: Uuid| {
@@ -731,7 +737,7 @@ async fn hello_times_out_at_fifteen_seconds_and_ssh_connect_timeout_is_ten() {
     let step = UnreachableStep::Timeout15s;
     let before = unreachable_count(step);
     let start = tokio::time::Instant::now();
-    let result = crate::transport::Channel::open(&NoHello, Uuid::now_v7()).await;
+    let result = Channel::open(&NoHello, Uuid::now_v7(), HandshakeContext::TEST).await;
     assert!(matches!(result, Err(RefusalReason::Unreachable)));
     assert_eq!(start.elapsed(), Duration::from_secs(15));
     assert_step_incremented(step, before);
@@ -1205,7 +1211,7 @@ async fn channel_rejects_oversized_prefix_without_waiting_for_body() {
     let wire = (motor_protocol::MAX_FRAME_BYTES as u32 + 1)
         .to_be_bytes()
         .to_vec();
-    let mut channel = crate::transport::Channel::open(&WireRecords(wire), Uuid::now_v7())
+    let mut channel = Channel::open(&WireRecords(wire), Uuid::now_v7(), HandshakeContext::TEST)
         .await
         .unwrap();
     let result = tokio::time::timeout(Duration::from_secs(1), channel.next_job()).await;
@@ -1224,7 +1230,7 @@ async fn channel_decodes_resume_and_future_frames_with_the_shared_decoder() {
     let future = br#"{"type":"future_control","seq":7,"payload":{"anything":[1,2]}}"#;
     wire.extend((future.len() as u32).to_be_bytes());
     wire.extend(future);
-    let mut channel = crate::transport::Channel::open(&WireRecords(wire), Uuid::now_v7())
+    let mut channel = Channel::open(&WireRecords(wire), Uuid::now_v7(), HandshakeContext::TEST)
         .await
         .unwrap();
     assert!(matches!(

@@ -34,7 +34,7 @@ async fn assert_cancelled(motor: &Motor, h: &Harness, id: Uuid, stream: JobStrea
     assert_eq!(terminal.outcome, Outcome::Cancelled);
     assert_eq!(terminal.ran, Some(Ran::None));
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
-    assert!(!motor.hosted_state(id).unwrap().run_sent);
+    assert!(!motor.hosted_state(id).unwrap().run_sent());
     until("release acknowledged", || {
         motor.hosted_state(id).unwrap().finish_done
     })

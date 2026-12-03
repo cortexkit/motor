@@ -19,7 +19,7 @@ fn hosted_history(retain_until_ms: u64) -> State {
             broker_url: "https://broker.example.invalid".into(),
             billing: BillingStatus::Available,
             finish_done: true,
-            run_sent: true,
+            run_delivery: crate::hosted::RunDelivery::Sent,
             lease_attempted: true,
             max_runtime_s: Some(900),
             billed_vcpu_ms: Some(120_000),

@@ -609,7 +609,7 @@ fn append_failure_preserves_shared_jobs_and_all_in_memory_state() {
         .update(|s| {
             let job = Arc::make_mut(s.jobs.get_mut(&id).unwrap());
             job.pending_cancel = true;
-            job.hosted.as_mut().unwrap().run_sent = true;
+            job.hosted.as_mut().unwrap().mark_run_sent();
             job.legacy_shape = true;
             s.jobs.remove(&untouched);
             s.snapshots.insert("new".into(), BTreeMap::new());
@@ -772,7 +772,7 @@ fn lifecycle(storage: &Storage, id: Uuid) {
     storage
         .hosted_route(id, crate::HostedJobState::new(&crate::Config::default()))
         .unwrap();
-    storage.hosted_update(id, |s| s.run_sent = true).unwrap();
+    storage.hosted_update(id, |s| s.mark_run_sent()).unwrap();
     storage
         .hosted_update(id, |s| {
             s.terminal = Some(terminal(id));
@@ -882,7 +882,7 @@ fn archived_hosted_replacement(root: &Path) -> (Storage, Uuid) {
             job.terminal_observed_at_ms = None;
             job.terminal_delivered_at_ms = None;
             let hosted = job.hosted.as_mut().unwrap();
-            hosted.run_sent = false;
+            hosted.run_delivery = Default::default();
             hosted.billing = crate::BillingStatus::Unavailable;
         })
         .unwrap();
@@ -1035,7 +1035,7 @@ fn assert_old_client(root: &Path, id: Uuid, expected: &Value) {
     }
     let reopened = Storage::open(root).unwrap();
     assert!(reopened.job(id).unwrap().pending_cancel);
-    assert!(reopened.job(id).unwrap().hosted.unwrap().run_sent);
+    assert!(reopened.job(id).unwrap().hosted.unwrap().run_sent());
     assert!(reopened.job(id).unwrap().retain_until_ms.unwrap() > 1);
 }
 

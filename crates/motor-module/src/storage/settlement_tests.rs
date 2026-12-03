@@ -1,4 +1,102 @@
 use super::*;
+use crate::hosted::RunDelivery;
+
+#[test]
+fn recovered_hosted_terminal_relabels_only_connection_loss_before_run() {
+    let scratch = cortexkit_test_support::ScratchDir::new("hosted-restart-refusal");
+    let old = Storage::open(&scratch).unwrap();
+    let mut cases = Vec::new();
+    for (reason, detail, ran, connection_loss) in [
+        (
+            RefusalReason::TransferInterrupted,
+            "queued upload interrupted: Connection reset by peer (os error 104)",
+            Ran::None,
+            true,
+        ),
+        (
+            RefusalReason::Unknown("internal_failure".into()),
+            "execution ended before Run delivery",
+            Ran::None,
+            true,
+        ),
+        (
+            RefusalReason::Unknown("internal_failure".into()),
+            "a different server error",
+            Ran::None,
+            false,
+        ),
+        (
+            RefusalReason::RunnerFull,
+            "execution ended before Run delivery",
+            Ran::None,
+            false,
+        ),
+        (
+            RefusalReason::TransferInterrupted,
+            "inconsistent terminal: reports a run",
+            Ran::Remote,
+            false,
+        ),
+    ] {
+        for marker in [Some(false), Some(true), None] {
+            let id = Uuid::now_v7();
+            old.create(id, 60, None, None, false).unwrap();
+            let mut route = crate::HostedJobState::default();
+            if marker == Some(true) {
+                route.mark_run_sent();
+            } else if marker.is_none() {
+                let mut legacy = serde_json::to_value(&route).unwrap();
+                legacy.as_object_mut().unwrap().remove("run_sent");
+                route = serde_json::from_value(legacy).unwrap();
+            }
+            old.hosted_route(id, route).unwrap();
+            let terminal = TerminalRecord::new(
+                id,
+                Outcome::RefusedBeforeStart {
+                    reason: reason.clone(),
+                },
+                0,
+                0,
+                0,
+            )
+            .with_ran(ran.clone())
+            .with_refusal_detail(detail);
+            cases.push((id, terminal, marker, connection_loss));
+        }
+    }
+    let live = Uuid::now_v7();
+    old.create(live, 60, None, None, false).unwrap();
+    old.hosted_route(live, Default::default()).unwrap();
+    let mut terminal = cases[0].1.clone();
+    terminal.job_id = live;
+    old.hosted_terminal(live, terminal.clone()).unwrap();
+    assert_eq!(
+        old.job(live).unwrap().hosted.unwrap().terminal,
+        Some(terminal)
+    );
+    drop(old);
+
+    let recovered = Storage::open(&scratch).unwrap();
+    for (id, terminal, marker, connection_loss) in cases {
+        recovered.hosted_terminal(id, terminal.clone()).unwrap();
+        let route = recovered.job(id).unwrap().hosted.unwrap();
+        let mut expected = terminal;
+        if marker == Some(false) && connection_loss {
+            expected.outcome = Outcome::RefusedBeforeStart {
+                reason: RefusalReason::LostToRestart,
+            };
+        }
+        assert_eq!(
+            route.terminal,
+            Some(expected),
+            "stored run_sent: {marker:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&route).unwrap().get("run_sent"),
+            marker.map(serde_json::Value::Bool).as_ref(),
+        );
+    }
+}
 
 #[test]
 fn reopen_restores_no_run_records_without_replacing_real_terminals() {
@@ -43,7 +141,7 @@ fn reopen_restores_no_run_records_without_replacing_real_terminals() {
                 hosted.billing = crate::hosted::BillingStatus::Pending;
                 match case {
                     "never_started" | "unsettled" => {}
-                    "run_sent" => hosted.run_sent = true,
+                    "run_sent" => hosted.mark_run_sent(),
                     "spill" => job.build_server_job_id = Some(Uuid::now_v7()),
                     "local_terminal" | "local_unknown" => {
                         job.local_terminal = Some(existing.clone())
@@ -59,14 +157,14 @@ fn reopen_restores_no_run_records_without_replacing_real_terminals() {
                         job.remote_terminal = Some(existing.clone())
                     }
                     "run_sent_unknown" => {
-                        hosted.run_sent = true;
+                        hosted.mark_run_sent();
                         hosted.terminal = Some(existing.clone());
                     }
                     _ => unreachable!(),
                 }
             })
             .unwrap();
-        let original = storage.job(id).unwrap();
+        let mut original = storage.job(id).unwrap();
         drop(storage);
 
         let storage = Storage::open(&scratch).unwrap();
@@ -135,6 +233,11 @@ fn reopen_restores_no_run_records_without_replacing_real_terminals() {
             assert_eq!(reopened.local_terminal, job.local_terminal);
             assert_eq!(reopened.retain_until_ms, job.retain_until_ms);
         } else {
+            let route = original.hosted.as_mut().unwrap();
+            if route.run_delivery == RunDelivery::Unsent {
+                // Reopening retains the boolean and marks that it came from disk.
+                route.run_delivery = RunDelivery::RecoveredUnsent;
+            }
             assert!(job == original, "startup must preserve {case}");
         }
     }
@@ -183,7 +286,7 @@ fn released_confirmation_rechecks_run_flag_and_excludes_archived_spills() {
             .update(|s| {
                 let job = Arc::make_mut(s.jobs.get_mut(&id).unwrap());
                 if case == "run_sent" {
-                    job.hosted.as_mut().unwrap().run_sent = true;
+                    job.hosted.as_mut().unwrap().mark_run_sent();
                 } else if case == "spill" {
                     job.build_server_job_id = Some(Uuid::now_v7());
                 }
