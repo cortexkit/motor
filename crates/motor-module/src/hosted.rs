@@ -443,6 +443,9 @@ const HOST_FULL_RETRY_MS: u64 = 2_000;
 pub(crate) const HOST_LOST_GRACE_S: u64 = 600;
 pub(crate) const CANCEL_ACKNOWLEDGED: &str = "hosted_cancel_acknowledged: awaiting runner terminal";
 pub(crate) const LEASE_WAIT_LABEL: &str = "a free Linux server";
+/// Status `waiting_on` while ck-motor has lost its host connection for a
+/// placed job and keeps reopening it.
+pub(crate) const RECONNECTING_LABEL: &str = "reconnecting to the server";
 fn bounded_provisioning_retry_ms(ms: u64) -> u64 {
     ms.clamp(MIN_PROVISIONING_RETRY_MS, MAX_PROVISIONING_RETRY_MS)
 }

@@ -44,6 +44,10 @@ struct State {
     started: bool,
     observed_now_ms: u64,
     live: bool,
+    /// The follower has no open connection to the host and keeps trying to
+    /// reopen one. Status calls report it, so a caller can tell a job whose
+    /// result is temporarily out of reach from one that has stopped making progress.
+    reconnecting: bool,
 }
 
 fn sequence(record: &StreamRecord) -> Option<u64> {
@@ -108,6 +112,7 @@ impl Owner {
                 started: false,
                 observed_now_ms: 0,
                 live: true,
+                reconnecting: false,
             }),
             changed: watch::channel(()).0,
             wake: watch::channel(false).0,
@@ -200,6 +205,18 @@ impl Owner {
 
     pub(super) fn live(&self, live: bool) {
         self.state.lock().unwrap().live = live;
+    }
+
+    /// Records whether the follower currently holds an open host connection.
+    /// Unlike `live`, which also covers an open attempt in flight, this stays
+    /// unset from the moment a connection is lost until a new one opens.
+    pub(super) fn host_channel(&self, open: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.reconnecting == open {
+            state.reconnecting = !open;
+            drop(state);
+            self.changed.send_replace(());
+        }
     }
 
     pub(super) fn begin_first_party_delivery(&self) {
@@ -894,11 +911,15 @@ impl Motor {
             let reply = {
                 let state = owner.state.lock().unwrap();
                 let terminal = self.hosted_state(id).and_then(|s| s.terminal);
+                // Only an owner that is still trying to reach the host is
+                // reconnecting; a finished one has nothing left to reopen.
+                let reconnecting = state.reconnecting && !state.finished && terminal.is_none();
                 if already_owned
                     || terminal.is_some()
                     || state.reply.is_some()
                     || state.accepted.is_some()
                     || state.error.is_some()
+                    || reconnecting
                 {
                     let mut reply = state.reply.clone().unwrap_or_else(|| empty_status(id));
                     if state.accepted.is_some() && reply.state == "unknown" {
@@ -909,6 +930,12 @@ impl Motor {
                         reply.waiting_on = None;
                         reply.blocker = None;
                         reply.queue_wait_ms = None;
+                    }
+                    if reconnecting {
+                        // The last reply came from the host before the link
+                        // dropped. Keep its state, but say why nothing moves.
+                        reply.waiting_on = Some(crate::hosted::RECONNECTING_LABEL.into());
+                        reply.blocker = None;
                     }
                     if let Some(terminal) = terminal {
                         reply.state = "terminal".into();
@@ -1110,6 +1137,31 @@ impl Owner {
 }
 
 impl Motor {
+    /// Logs a failed hosted reattach. Most failures are retried by the follower,
+    /// and logging those as a stopped job reads as if the job had ended. Only
+    /// the failures the follower treats as final keep that wording.
+    pub(super) fn log_reattach_failure(
+        &self,
+        id: Uuid,
+        error: &crate::hosted::Error,
+        hosted: bool,
+        result_owner: bool,
+        attempt: u32,
+    ) {
+        use crate::hosted::Error;
+        let ends = matches!(error, Error::SandboxLost | Error::BrokerRefused)
+            || (hosted && matches!(error, Error::Finished | Error::Released))
+            // Without a result owner the follower gives up after three opens.
+            || (hosted && !result_owner && attempt >= 3)
+            || self.storage.job(id).is_some_and(|job| job.health_retired());
+        if ends {
+            self.log_hosted_failure(id, "reattach", error.code());
+        } else {
+            tracing::warn!(job_id = %id, step = "reattach", attempt, cause = error.code(),
+                "hosted reattach failed; retrying");
+        }
+    }
+
     pub(super) fn retire_idle_hosted_result(
         &self,
         id: Uuid,
@@ -1259,6 +1311,79 @@ mod tests {
         assert_eq!(status.state, "running");
         assert!(status.waiting_on.is_none());
         assert!(status.blocker.is_none());
+        motor.hosted_results.lock().unwrap().remove(&id);
+        motor.close().await;
+    }
+
+    #[tokio::test]
+    async fn lost_host_connection_reports_reconnecting_until_a_channel_or_terminal() {
+        let scratch = cortexkit_test_support::ScratchDir::new("hosted-owner-reconnecting");
+        let motor = Motor::with_connector(
+            crate::Config::default(),
+            &scratch,
+            Arc::new(crate::hosted::tests::harness::NoSsh(
+                std::sync::atomic::AtomicUsize::new(0),
+            )),
+        )
+        .unwrap();
+        let id = Uuid::now_v7();
+        motor.storage.create(id, 60, None, None, false).unwrap();
+        let mut route = crate::HostedJobState::new(&motor.config);
+        route.run_sent = true;
+        motor.storage.hosted_route(id, route).unwrap();
+        let owner = motor.reserve_hosted_result(id, 0);
+        let blocker = motor_protocol::QueueBlocker {
+            job_id: Uuid::now_v7(),
+            started_ms: Some(1000),
+            timeout_s: Some(7200),
+        };
+        owner.heartbeat(
+            id,
+            Some(0),
+            Some(motor_protocol::QueueStatus {
+                state: "queued".into(),
+                waiting_on: Some("workspace owner".into()),
+                blocker: Some(blocker.clone()),
+                jobs_ahead: None,
+            }),
+        );
+
+        // A queued job keeps its state; only the reason changes while the
+        // host cannot be reached, and the host's reason returns with the link.
+        owner.host_channel(false);
+        let status = motor.job_status(id).await.unwrap();
+        assert_eq!(status.state, "queued");
+        assert_eq!(
+            status.waiting_on.as_deref(),
+            Some(crate::hosted::RECONNECTING_LABEL)
+        );
+        assert!(status.blocker.is_none());
+        owner.host_channel(true);
+        let status = motor.job_status(id).await.unwrap();
+        assert_eq!(status.waiting_on.as_deref(), Some("workspace owner"));
+        assert_eq!(status.blocker, Some(blocker));
+
+        owner.publish(Ok(StreamRecord::Started(motor_protocol::Started::new(
+            0, 0, 2000,
+        ))));
+        owner.host_channel(false);
+        let status = motor.job_status(id).await.unwrap();
+        assert_eq!(status.state, "running");
+        assert_eq!(
+            status.waiting_on.as_deref(),
+            Some(crate::hosted::RECONNECTING_LABEL)
+        );
+
+        // A stored terminal is the answer, even while no channel is open.
+        motor
+            .storage
+            .hosted_update(id, |state| {
+                state.terminal = Some(TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0));
+            })
+            .unwrap();
+        let status = motor.job_status(id).await.unwrap();
+        assert_eq!(status.state, "terminal");
+        assert!(status.waiting_on.is_none());
         motor.hosted_results.lock().unwrap().remove(&id);
         motor.close().await;
     }

@@ -1899,6 +1899,13 @@ impl QueueDisplay {
             return;
         }
         self.last = Some(key);
+        if waiting == crate::hosted::RECONNECTING_LABEL {
+            // Not a queue position: ck-motor lost the server connection while
+            // the job waited there, and the job keeps its place meanwhile.
+            self.announced = true;
+            let _ = writeln!(err, "ck motor run: {waiting}");
+            return;
+        }
         if matches!(
             waiting,
             "permits"
@@ -3814,6 +3821,43 @@ mod hosted_cli_tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn queue_status(state: &str, waiting_on: &str) -> JobStatusReply {
+        JobStatusReply {
+            job_id: Uuid::now_v7(),
+            state: state.into(),
+            waiting_on: Some(waiting_on.into()),
+            blocker: None,
+            terminal: None,
+            unit: None,
+            unit_alive: None,
+            queue_wait_ms: None,
+        }
+    }
+
+    #[test]
+    fn reconnecting_status_is_its_own_line_and_never_a_queue_line() {
+        let reconnecting = crate::hosted::RECONNECTING_LABEL;
+        let mut display = QueueDisplay::default();
+        let mut err = Vec::new();
+        display.observe(&queue_status("queued", reconnecting), &mut err);
+        display.observe(&queue_status("queued", reconnecting), &mut err);
+        display.observe(&queue_status("queued", "checkout disk"), &mut err);
+        display.observe(&queue_status("queued", reconnecting), &mut err);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "ck motor run: reconnecting to the server\n\
+             ck motor run: queued: waiting for checkout disk\n\
+             ck motor run: reconnecting to the server\n"
+        );
+
+        // A running job prints only that it started, never the lost link.
+        let mut display = QueueDisplay::default();
+        let mut err = Vec::new();
+        display.observe(&queue_status("running", reconnecting), &mut err);
+        display.observe(&queue_status("running", reconnecting), &mut err);
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    }
 
     struct CheckoutCancelClient {
         workspace: Option<PathBuf>,

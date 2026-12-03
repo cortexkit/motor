@@ -377,3 +377,137 @@ async fn run_replay_timeout_before_delivery_settles_as_never_started() {
     assert_eq!(terminal["outcome"]["type"], "refused_before_start");
     assert_eq!(storage.releases.lock().unwrap()[JOB], 1);
 }
+
+/// A peer that stops acknowledging writes on demand, like a client whose
+/// address changed under an open connection.
+async fn blackholed_attach(
+    runtime: &Arc<Runtime>,
+    c: &Claims,
+    broker: &SigningKey,
+    requester: &SigningKey,
+) -> (
+    DuplexStream,
+    Arc<Blackhole>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    let (mut client, server) = tokio::io::duplex(8192);
+    let blackhole = Arc::new(Blackhole::default());
+    let task = tokio::spawn(super::super::super::serve(
+        runtime.clone(),
+        BlackholeSocket(server, blackhole.clone()),
+    ));
+    assert_eq!(
+        challenge(&mut client, c, broker, requester, requester).await,
+        json!({"type":"lease_ok"})
+    );
+    request_replay(&mut client, 1).await;
+    (client, blackhole, task)
+}
+
+// The original Run relay and then the first reattach both lose their client
+// without a close reaching the host, and each blocks in a replay write. The
+// next verified reattach must still be admitted, and must replay at once
+// instead of waiting behind the stuck connections. Restoring the older rule
+// that refused an Attach while another Attach for the job was registered
+// makes the second reattach fail with `auth`.
+#[tokio::test]
+async fn reattach_after_stuck_attach_and_blackholed_run_is_admitted_and_replays() {
+    let logs = crate::test_logs::Capture::start();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (runtime, broker, requester, mut c) = signed_fixture();
+        let (_run_client, run_task) = blackholed_run(&runtime, &c, &broker, &requester).await;
+        c.purpose = Purpose::Attach;
+
+        let (mut first, first_hole, first_task) =
+            blackholed_attach(&runtime, &c, &broker, &requester).await;
+        run_task.await.unwrap().unwrap();
+        append(
+            &runtime,
+            json!({"type":"output","seq":1,"stream":"stdout","bytes":"b25l"}),
+        )
+        .await;
+        assert_eq!(next_type(&mut first, "output").await["seq"], 1);
+
+        // The first reattach's client vanishes while the host is writing to it.
+        first_hole.active.store(true, Ordering::Release);
+        append(
+            &runtime,
+            json!({"type":"output","seq":2,"stream":"stdout","bytes":"dHdv"}),
+        )
+        .await;
+        first_hole.blocked.notified().await;
+        assert!(!first_task.is_finished());
+
+        let (mut second, server) = tokio::io::duplex(8192);
+        let second_task = tokio::spawn(super::super::super::serve(runtime.clone(), server));
+        assert_eq!(
+            challenge(&mut second, &c, &broker, &requester, &requester).await,
+            json!({"type":"lease_ok"}),
+            "a reattach must not be refused because an earlier one is stuck"
+        );
+        request_replay(&mut second, 2).await;
+        // Well inside the replay write timeout: admission itself must free
+        // the replay lock the stuck connection held.
+        let output = tokio::time::timeout(Duration::from_secs(5), next_type(&mut second, "output"))
+            .await
+            .expect("the new reattach waited behind the stuck one");
+        assert_eq!(output["seq"], 2);
+        tokio::time::timeout(Duration::from_secs(5), first_task)
+            .await
+            .expect("the displaced reattach kept running")
+            .unwrap()
+            .unwrap();
+
+        let terminal = json!({"type":"terminal","job_id":JOB,"outcome":{"type":"exit","code":0},
+            "wall_ms":1,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote",
+            "tree_hash":null,"workspace_changes":null,"last_seq":2});
+        runtime.observe_job_frame(JOB, &terminal).unwrap();
+        append(&runtime, terminal.clone()).await;
+        assert_eq!(next_type(&mut second, "terminal").await, terminal);
+        drop(second);
+        second_task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(
+        !logs
+            .lines()
+            .iter()
+            .any(|line| line.contains("job_claim_refused")),
+        "{:?}",
+        logs.lines()
+    );
+}
+
+#[test]
+fn refused_job_claim_logs_its_check() {
+    let (runtime, _, _, c) = signed_fixture();
+    let mut host = runtime.host.lock().unwrap();
+    host.claim(c.clone(), unix_ms()).unwrap();
+    let lines = crate::test_logs::capture(|| {
+        assert!(matches!(
+            host.claim(c.clone(), unix_ms()),
+            Err(crate::state::Error::Refused(Refusal::Auth))
+        ));
+    });
+    assert!(
+        lines.iter().any(|line| line.contains("job_claim_refused")
+            && line.contains("check=\"run_connection_live\"")
+            && line.contains("purpose=\"run\"")
+            && line.contains(&format!("jti={JOB}"))),
+        "{lines:?}"
+    );
+
+    let mut unknown = c;
+    unknown.jti = "00000000-0000-4000-8000-0000000000ff".into();
+    unknown.purpose = Purpose::Attach;
+    let lines = crate::test_logs::capture(|| {
+        assert!(host.claim(unknown, unix_ms()).is_err());
+    });
+    assert!(
+        lines.iter().any(|line| line.contains("job_claim_refused")
+            && line.contains("check=\"attach_without_execution\"")
+            && line.contains("purpose=\"attach\"")),
+        "{lines:?}"
+    );
+}

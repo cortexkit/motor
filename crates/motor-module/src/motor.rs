@@ -3246,6 +3246,7 @@ impl Motor {
                     }
                 }
                 owner.live(channel.is_some());
+                owner.host_channel(channel.is_some());
             }
             if tx.is_closed() {
                 self.log_hosted_failure(id, "follow", "caller detached");
@@ -3395,6 +3396,7 @@ impl Motor {
                 }
                 if let Some(owner) = &owner {
                     owner.live(opened.is_ok());
+                    owner.host_channel(opened.is_ok());
                     if let Some(from) = owner.take_rewind() {
                         cursor = from;
                     }
@@ -3427,7 +3429,7 @@ impl Motor {
                     if let Some(owner) = &owner {
                         owner.trace_transport_for_test(error.code());
                     }
-                    self.log_hosted_failure(id, "reattach", error.code());
+                    self.log_reattach_failure(id, error, hosted, owner.is_some(), reattaches);
                 }
                 if let Some(terminal) = self
                     .storage

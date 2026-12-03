@@ -449,11 +449,17 @@ impl Host {
         claims: &Claims,
         now_ms: u64,
     ) -> Result<(u64, Admission), ClaimError> {
+        // Every refusal below reaches the requester as the same `auth` reason.
+        // The log names the check, so an operator can tell them apart.
+        let refuse = |check: &'static str| -> ClaimError {
+            log_auth_refusal(claims, check);
+            Refusal::Auth.into()
+        };
         let Some(hash) = claims.workspace_key_hash.as_ref() else {
-            return Err(Refusal::Auth.into());
+            return Err(refuse("missing_workspace_hash"));
         };
         if self.snapshot.revocations.contains_key(&claims.jti) {
-            return Err(Refusal::Auth.into());
+            return Err(refuse("revoked"));
         }
         if now_ms / 1000 >= claims.exp {
             return Err(Refusal::Expired.into());
@@ -461,33 +467,35 @@ impl Host {
         let ledger = &self.snapshot.per_job;
         if let Some(execution) = ledger.executions.get(&claims.jti) {
             if !self.snapshot.leases.contains_key(&claims.jti) {
-                return Err(Refusal::Auth.into());
+                return Err(refuse("no_lease"));
             }
             if claims.purpose == Purpose::Run
                 && self.connections.iter().any(|connection| {
                     connection.job == claims.jti && connection.purpose == claims.purpose
                 })
             {
-                return Err(Refusal::Auth.into());
+                return Err(refuse("run_connection_live"));
             }
             // Placement hints may change on a reconnect. Only the recorded
             // execution selects its disk, and its account/workspace must match.
             if !same_execution(&execution.claims, claims) {
-                return Err(Refusal::Auth.into());
+                return Err(refuse("execution_mismatch"));
             }
-            let disk = ledger.disks.get(&execution.disk_id).ok_or(Refusal::Auth)?;
+            let Some(disk) = ledger.disks.get(&execution.disk_id) else {
+                return Err(refuse("disk_missing"));
+            };
             if disk.sub != claims.sub || &disk.workspace_key_hash != hash {
-                return Err(Refusal::Auth.into());
+                return Err(refuse("disk_mismatch"));
             }
         } else {
             if claims.purpose == Purpose::Attach {
-                return Err(Refusal::Auth.into());
+                return Err(refuse("attach_without_execution"));
             }
             if ledger.dax_failed {
                 return Err(RefusalCause::DaxRequired.into());
             }
             let HostSettings::PerJob(settings) = &self.settings else {
-                return Err(Refusal::Auth.into());
+                return Err(refuse("not_per_job"));
             };
             let existing = ledger.disks.iter().find(|(_, disk)| {
                 !disk.deleted && disk.sub == claims.sub && &disk.workspace_key_hash == hash
@@ -989,6 +997,16 @@ fn boot_disk_ready(
         && !disk.quarantined
         && disk.attached_job.is_none()
         && disk.queue.first() == Some(&execution.claims.jti)
+}
+
+/// Logs which per-job admission check refused a claim. Only the job id leaves
+/// the claims; account and token data stay out of the log.
+fn log_auth_refusal(claims: &Claims, check: &'static str) {
+    let purpose = match claims.purpose {
+        Purpose::Run => "run",
+        Purpose::Attach => "attach",
+    };
+    tracing::info!(jti = %claims.jti, purpose, check, "job_claim_refused");
 }
 
 fn same_execution(a: &Claims, b: &Claims) -> bool {
