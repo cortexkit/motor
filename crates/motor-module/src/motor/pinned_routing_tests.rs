@@ -311,7 +311,7 @@ async fn assert_pinned_bad_request(status: u16, body: String, expected_field: Op
     );
     let state = motor.hosted_state(id).unwrap();
     assert_eq!(state.hosted_code.as_deref(), Some("hosted_request_invalid"));
-    assert!(state.hosted_no_fallback && !state.run_sent);
+    assert!(state.hosted_no_fallback && !state.run_sent());
     assert_eq!(
         broker
             .requests

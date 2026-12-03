@@ -174,7 +174,7 @@ async fn fleet_capacity_wait_takes_host_full_and_no_capacity_in_either_order() {
             assert_eq!(&shape, body);
         }
         let state = motor.hosted_state(id).unwrap();
-        assert!(state.fleet_routed && state.run_sent);
+        assert!(state.fleet_routed && state.run_sent());
         assert_eq!(state.placement_attempts, 1);
         assert_eq!(state.hosted_code, None);
         assert_eq!(state.placement.unwrap().host, "fresh-host");
@@ -314,7 +314,7 @@ async fn fleet_burst_over_one_heartbeat_waits_through_host_full_and_no_capacity(
         let fresh = state.runner_id(*id);
         let runs = frames.iter().chain(fresh_frames.iter()).filter(|frame| matches!(frame, Frame::Run(run) if run.job_id == *id || run.job_id == fresh)).count();
         assert_eq!(runs, 1, "{id} ran once across all its bookings");
-        assert!(state.fleet_routed && state.run_sent);
+        assert!(state.fleet_routed && state.run_sent());
         assert_eq!(state.placement_attempts, 1);
         assert_eq!(state.hosted_code, None);
         assert_eq!(
@@ -459,7 +459,7 @@ async fn fleet_without_capacity_refuses_at_the_queue_budget_not_after_three_plac
         "only the refused booking received a token"
     );
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
-    assert!(!motor.hosted_state(id).unwrap().run_sent);
+    assert!(!motor.hosted_state(id).unwrap().run_sent());
     until("queue-expiry booking settlement", || {
         motor.hosted_state(id).unwrap().finish_done
     })
@@ -653,7 +653,7 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
                 Outcome::Exit { code: 23 },
                 "{free_mem_mib}"
             );
-            assert!(state.run_sent);
+            assert!(state.run_sent());
             assert_eq!(answers, [LeaseAnswer::Selected]);
             assert_eq!(
                 tenant.admissions.last(),
@@ -666,7 +666,7 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
                     reason: RefusalReason::RunnerFull
                 }
             );
-            assert!(!state.run_sent);
+            assert!(!state.run_sent());
             assert!(answers.iter().all(|a| *a == LeaseAnswer::NoCapacity));
         }
     }

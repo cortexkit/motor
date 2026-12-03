@@ -406,7 +406,7 @@ async fn hosted_capacity_rebooks_but_auth_and_expiry_never_rebook() {
         assert_eq!(h.tokens.load(Ordering::SeqCst), bodies.len());
         assert_eq!(h.iats.lock().unwrap().len(), bodies.len());
         assert_eq!(h.runs.load(Ordering::SeqCst), 0);
-        assert!(!storage.job(id).unwrap().hosted.unwrap().run_sent);
+        assert!(!storage.job(id).unwrap().hosted.unwrap().run_sent());
     }
 }
 
@@ -554,7 +554,7 @@ async fn hosted_quiet_detach_joins_owner_and_host_drop_reconnects_without_auth_c
     seed_running(&h, &scratch, None, id).await;
     test_storage(&scratch.0.join("state"))
         .unwrap()
-        .hosted_update(id, |s| s.run_sent = true)
+        .hosted_update(id, |s| s.mark_run_sent())
         .unwrap();
     let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
     let motor = test_motor(h.config(), &scratch.0.join("state"), ssh.clone()).unwrap();
@@ -627,7 +627,7 @@ async fn hosted_missing_settlement_retries_with_backoff_and_preserves_real_exit_
     seed_running(&h, &scratch, None, id).await;
     let storage = test_storage(&scratch.0.join("state")).unwrap();
     storage
-        .hosted_update(id, |state| state.run_sent = true)
+        .hosted_update(id, |state| state.mark_run_sent())
         .unwrap();
     drop(storage);
     let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));

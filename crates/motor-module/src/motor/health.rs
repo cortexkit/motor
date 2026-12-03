@@ -176,7 +176,7 @@ impl Motor {
                     }
                     continue;
                 }
-                if job.hosted_route().is_some_and(|hosted| !hosted.run_sent) {
+                if job.hosted_route().is_some_and(|hosted| !hosted.run_sent()) {
                     // A host cannot know this command before Run. Reattaching
                     // cannot confirm it; only a live local owner can still send
                     // it. Retire ownerless submissions without a broker probe.

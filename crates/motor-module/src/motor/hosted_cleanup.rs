@@ -153,7 +153,7 @@ impl Motor {
         {
             return;
         }
-        if active_route && state.run_sent && !*self.hosted_cleanup.shutdown.borrow() {
+        if active_route && state.run_sent() && !*self.hosted_cleanup.shutdown.borrow() {
             if self.hosted_results.lock().unwrap().contains_key(&id) {
                 return;
             }
@@ -174,7 +174,7 @@ impl Motor {
             }
         }
         if active_route
-            && state.run_sent
+            && state.run_sent()
             && state.pending_finish.is_none()
             && state
                 .placement
@@ -372,7 +372,7 @@ impl Motor {
             .placement
             .as_ref()
             .is_some_and(|p| p.host.starts_with("boat:"));
-        if state.settlement_done() && (!state.run_sent || state.has_real_terminal()) {
+        if state.settlement_done() && (!state.run_sent() || state.has_real_terminal()) {
             self.storage.record_hosted_settlement_terminal(id)?;
             if active_route {
                 self.storage.cancel(id, false)?;
@@ -380,7 +380,7 @@ impl Motor {
             return Ok(true);
         }
         let client = self.hosted_client(state.clone());
-        if !state.run_sent
+        if !state.run_sent()
             && !state.lease_attempted
             && state.placement.is_none()
             && state.retry_iat.is_none()
@@ -389,7 +389,7 @@ impl Motor {
             // request. Its refused predecessor belongs to the release lane.
             self.storage
                 .hosted_settlement_update(id, true, |s| s.finish_done = true)?;
-        } else if !state.run_sent {
+        } else if !state.run_sent() {
             tracing::info!(job_id = %id, step = "settlement_recovery", cause = "submission ended before Run", "settling unused hosted booking");
             if boat || state.pending_finish.is_some() {
                 client.finish_unused(id, &self.storage).await?;
@@ -469,7 +469,7 @@ impl Motor {
             if self.storage.job(id).is_some_and(|j| {
                 j.hosted_cancel_complete()
                     || j.hosted_route().is_some_and(|state| {
-                        (!state.run_sent && state.finish_done)
+                        (!state.run_sent() && state.finish_done)
                             || state
                                 .host_deadline_s()
                                 .or(legacy_deadline)

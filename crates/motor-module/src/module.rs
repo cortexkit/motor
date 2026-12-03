@@ -1795,7 +1795,7 @@ where
 }
 
 fn caller_detached_message(hosted: Option<&crate::HostedJobState>) -> &'static str {
-    if hosted.is_some_and(|state| !state.run_sent) {
+    if hosted.is_some_and(|state| !state.run_sent()) {
         "submission ended before start; attach for the never-started outcome"
     } else {
         "job keeps running; attach to resume"
@@ -1821,7 +1821,7 @@ mod detach_tests {
             caller_detached_message(Some(&hosted)),
             "submission ended before start; attach for the never-started outcome"
         );
-        hosted.run_sent = true;
+        hosted.mark_run_sent();
         assert_eq!(
             caller_detached_message(Some(&hosted)),
             "job keeps running; attach to resume"

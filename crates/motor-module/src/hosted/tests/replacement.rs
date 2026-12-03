@@ -359,7 +359,7 @@ async fn lost_run_ack_capacity_refusal_stays_unknown_and_never_replaces() {
     let (_, terminal) = records(stream).await;
     assert_eq!(terminal.outcome, Outcome::OutcomeUnknown);
     assert_eq!(terminal.ran, Some(Ran::Unknown("maybe".into())));
-    assert!(motor.hosted_state(id).unwrap().run_sent);
+    assert!(motor.hosted_state(id).unwrap().run_sent());
     assert_eq!(h.runs.load(Ordering::SeqCst), 1);
     assert_eq!(h.lease_bodies.lock().unwrap().len(), 1);
     assert_eq!(replace_count(&h), 0);
@@ -450,7 +450,7 @@ async fn restart_after_persisted_rebook_releases_old_id_once_without_placing() {
         let state = storage.job(id).unwrap().hosted.unwrap();
         assert_eq!(state.pending_releases, vec![id]);
         assert!(!state.lease_attempted);
-        assert!(!state.run_sent);
+        assert!(!state.run_sent());
     }
     assert_eq!(release_count(&h, &id.to_string()), 0);
     let motor = test_motor(

@@ -74,7 +74,7 @@ async fn fleet_linux_default_platform_jobs_allow_hosted_spill() {
         let (_, terminal) = records(stream).await;
         assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
         let state = motor.hosted_state(id).unwrap();
-        assert!(state.fleet_routed && state.run_sent && state.hosted_no_fallback);
+        assert!(state.fleet_routed && state.run_sent() && state.hosted_no_fallback);
         assert!(state.placement_wait_ms.is_some());
         let subc_client_rs::HandlerOutcome::Response(bytes) =
             crate::module::status_reply(&motor, &serde_json::json!({"job_id": id}))
@@ -216,7 +216,7 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
     let (_, terminal) = records(stream).await;
     assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
     let route = motor.hosted_state(id).unwrap();
-    assert!(route.fleet_routed && route.fleet_no_spill && route.run_sent);
+    assert!(route.fleet_routed && route.fleet_no_spill && route.run_sent());
     let job = motor.storage.job(id).unwrap();
     assert!(job.gate_job);
     assert_eq!(job.queue_wait_limit_s, 30 * 60);
@@ -378,7 +378,7 @@ async fn absent_fleet_key_preserves_global_hosted_validation_refusals() {
     let (_, terminal) = records(stream).await;
     assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
     let route = motor.hosted_state(id).unwrap();
-    assert!(route.fleet_routed && !route.repository_routed && route.run_sent);
+    assert!(route.fleet_routed && !route.repository_routed && route.run_sent());
     assert_eq!(lease_bodies(&h).len(), 1);
     assert_eq!(lease_bodies(&h)[0]["allow_spill"], true);
     assert_eq!(h.runs.load(Ordering::SeqCst), 1);
@@ -628,7 +628,7 @@ async fn fleet_unknown_boat_booking_is_finished_without_run_or_reattach() {
         Outcome::RefusedBeforeStart { .. }
     ));
     let state = motor.hosted_state(id).unwrap();
-    assert!(state.fleet_routed && state.finish_done && !state.run_sent);
+    assert!(state.fleet_routed && state.finish_done && !state.run_sent());
     assert!(state.placement.is_none());
     let requests = broker.requests.lock().unwrap();
     assert_eq!(
@@ -757,7 +757,7 @@ async fn fleet_capacity_budget_ends_with_a_retryable_refusal_not_a_lost_job() {
     );
     assert_eq!(terminal.ran, Some(Ran::None));
     assert_eq!(terminal.retry_after_ms, Some(30000));
-    assert!(!motor.hosted_state(id).unwrap().run_sent);
+    assert!(!motor.hosted_state(id).unwrap().run_sent());
     assert_eq!(lease_bodies(&h).len(), 1);
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);

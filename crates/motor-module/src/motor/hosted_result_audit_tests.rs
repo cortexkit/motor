@@ -50,7 +50,7 @@ async fn detached(h: &Harness, root: &std::path::Path) -> (Motor, Uuid) {
         .storage
         .hosted_update(id, |state| {
             state.lease(&lease);
-            state.run_sent = true;
+            state.mark_run_sent();
         })
         .unwrap();
     (motor, id)
@@ -79,7 +79,7 @@ fn fixture() -> (cortexkit_test_support::ScratchDir, Motor, Uuid) {
     let id = Uuid::now_v7();
     motor.storage.create(id, 60, None, None, false).unwrap();
     let mut route = crate::HostedJobState::new(&motor.config);
-    route.run_sent = true;
+    route.mark_run_sent();
     route.retry_iat = Some(crate::hosted::now_s());
     route.max_runtime_s = Some(60);
     route.placement = Some(motor_lease::Placement {
@@ -477,7 +477,7 @@ async fn audit_12_unfinished_cancel_intent_survives_export_and_reopen() {
     let state = motor.hosted_state(id).unwrap();
     assert!(state.terminal.is_none());
     assert_eq!(state.billing, crate::BillingStatus::Pending);
-    assert!(state.run_sent);
+    assert!(state.run_sent());
     assert!(!state.finish_done);
     assert!(state.reattach_deadline_s().unwrap() > crate::hosted::now_s());
     motor.storage.cancel(id, true).unwrap();

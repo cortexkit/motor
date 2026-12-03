@@ -164,7 +164,7 @@ fn typed_delta_matches_whole_state_reference() {
         .hosted
         .as_mut()
         .unwrap();
-    hosted.run_sent = true;
+    hosted.mark_run_sent();
     hosted.terminal = Some(terminal(id));
     hosted.pending_finish = Some(crate::hosted::placement::Finish {
         outcome: "lost".into(),

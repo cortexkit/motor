@@ -14,7 +14,9 @@ use crate::{config::BrokerTokenSource, storage::Storage, transport::Channel, Con
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
 use motor_lease::{LeaseRequest, Placement, ReattachRequest, ReleaseRequest, RequesterJwk};
-use motor_protocol::{HostedTerminal, RefusalReason, RunRequest, TerminalRecord, Uuid};
+use motor_protocol::{
+    HostedTerminal, Outcome, Ran, RefusalReason, RunRequest, TerminalRecord, Uuid,
+};
 use placement::Lease;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -43,6 +45,37 @@ pub enum BillingStatus {
     Pending,
     Available,
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RunDelivery {
+    #[default]
+    Unsent,
+    RecoveredUnsent,
+    Sent,
+    Unknown,
+}
+
+impl RunDelivery {
+    const fn missing() -> Self {
+        Self::Unknown
+    }
+
+    const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            Self::Sent
+        } else {
+            Self::RecoveredUnsent
+        })
+    }
+
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(*self == Self::Sent)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,11 +166,16 @@ pub struct HostedJobState {
     /// host exclusions belong to the retired lease job ID, not the caller ID.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) replacement_hosts: std::collections::BTreeSet<String>,
-    /// Set durably just before ck-motor sends the Run frame to a hosted
-    /// runner. Until then no runner holds the command, so whatever happened to
-    /// the lease, the job provably never ran; afterwards it may have.
-    #[serde(default)]
-    pub(crate) run_sent: bool,
+    /// Written as `true` before sending Run. Distinguish an explicit stored
+    /// `false` from a live unsent route or a legacy route with no send record.
+    #[serde(
+        rename = "run_sent",
+        default = "RunDelivery::missing",
+        skip_serializing_if = "RunDelivery::is_unknown",
+        deserialize_with = "RunDelivery::deserialize",
+        serialize_with = "RunDelivery::serialize"
+    )]
+    pub(crate) run_delivery: RunDelivery,
     /// Preserve the first runner timestamp across detach and restart so a
     /// synthesized terminal can report elapsed time without guessing from Run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,9 +215,39 @@ fn stored_lease_request<'de, D: serde::Deserializer<'de>>(
         .map_err(serde::de::Error::custom)
 }
 impl HostedJobState {
-    /// Only received runner terminals can use the replay cursor as evidence.
-    /// Locally synthesized summaries do not prove what the runner emitted.
-    pub(crate) fn received_terminal(&self, terminal: TerminalRecord) -> TerminalRecord {
+    pub(crate) fn run_sent(&self) -> bool {
+        self.run_delivery == RunDelivery::Sent
+    }
+
+    pub(crate) fn mark_run_sent(&mut self) {
+        self.run_delivery = RunDelivery::Sent;
+    }
+
+    /// Interpret a runner terminal using the saved route. A synthesized
+    /// summary cannot prove what the runner emitted or why a connection ended.
+    pub(crate) fn received_terminal(&self, mut terminal: TerminalRecord) -> TerminalRecord {
+        let connection_loss = match &terminal.outcome {
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::TransferInterrupted,
+            } => true,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::Unknown(code),
+            } => {
+                code == "internal_failure"
+                    && terminal.refusal_detail.as_deref()
+                        == Some("execution ended before Run delivery")
+            }
+            _ => false,
+        };
+        if self.run_delivery == RunDelivery::RecoveredUnsent
+            && self.started_at_ms.is_none()
+            && terminal.ran == Some(Ran::None)
+            && connection_loss
+        {
+            terminal.outcome = Outcome::RefusedBeforeStart {
+                reason: RefusalReason::LostToRestart,
+            };
+        }
         if terminal.last_seq().is_none()
             && terminal.ran != Some(motor_protocol::Ran::None)
             && !matches!(
@@ -249,19 +317,19 @@ impl HostedJobState {
             || self.placement.is_some()
             || self.placement_attempts > 0
             || self.retry_iat.is_some()
-            || self.run_sent
+            || self.run_sent()
             || self.pending_finish.is_some()
     }
 
     pub(crate) fn host_deadline_s(&self) -> Option<u64> {
-        if !self.run_sent || !self.placement.as_ref()?.host.starts_with("boat:") {
+        if !self.run_sent() || !self.placement.as_ref()?.host.starts_with("boat:") {
             return None;
         }
         self.reattach_deadline_s()
     }
 
     pub(crate) fn reattach_deadline_s(&self) -> Option<u64> {
-        if !self.run_sent {
+        if !self.run_sent() {
             return None;
         }
         // Run is recorded only after its token's issue time is durable.
@@ -287,7 +355,7 @@ impl HostedJobState {
 
     pub(crate) fn settlement_done(&self) -> bool {
         self.pending_finish.is_none()
-            && if self.run_sent {
+            && if self.run_sent() {
                 self.terminal.is_some()
                     && self.billing != BillingStatus::Pending
                     && (self.finish_done
@@ -1163,7 +1231,7 @@ impl Client {
     }
     pub(crate) fn refusal_detail(&self, error: Error, detail: String) -> String {
         let mut detail = self.wait_answers.lock().unwrap().detail(error, detail);
-        if !self.route.run_sent
+        if !self.route.run_sent()
             && matches!(error, Error::HostFull | Error::Capacity)
             && self.broker_code().as_deref() == Some("job_finished")
         {
@@ -1784,7 +1852,7 @@ impl Client {
             }
             if boat
                 && matches!(&connected, Err(failure) if failure.error == Error::HostFull)
-                && !state.run_sent
+                && !state.run_sent()
             {
                 // Boat admits at booking, so release cannot free this grant.
                 // A lost finish retires the busy sandbox; only after settlement
@@ -1813,7 +1881,7 @@ impl Client {
             }
             if !boat
                 && matches!(&connected, Err(failure) if matches!(failure.error, Error::HostFull | Error::Capacity))
-                && !state.run_sent
+                && !state.run_sent()
                 && state.repository_placement_hint.is_none()
             {
                 self.rebook(id, &mut body, &lease, storage, false)?;
@@ -1898,6 +1966,8 @@ impl Client {
                     s.placement_attempts = s.placement_attempts.saturating_sub(1);
                 }
                 s.lease_request = Some(body.clone());
+                // A fresh booking did not lose its connection in the restart.
+                s.run_delivery = RunDelivery::Unsent;
                 s.placement = None;
                 s.endpoint = None;
                 s.endpoint_spki_sha256 = None;

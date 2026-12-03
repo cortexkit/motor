@@ -39,7 +39,7 @@ async fn rebook_wait_survives_restart(settle_at_shutdown: bool) {
     })
     .await;
     let state = motor.hosted_state(id).unwrap();
-    assert!(!state.run_sent);
+    assert!(!state.run_sent());
     assert!(
         !state.lease_attempted,
         "the fresh lease is still in its pre-send wait"
@@ -459,7 +459,7 @@ async fn broker_ended_reply_during_live_submission_is_not_final(unknown: bool, s
         .await
         .unwrap();
     assert!(motor.submissions.lock().unwrap().contains_key(&id));
-    assert!(!motor.hosted_state(id).unwrap().run_sent);
+    assert!(!motor.hosted_state(id).unwrap().run_sent());
     let mut attached = motor.attach(AttachRequest::new(id, 0)).unwrap();
     if status_probe {
         // While its placement owner is live, a lease-waiting job is answered
@@ -526,7 +526,7 @@ async fn broker_ended_reply_during_live_submission_is_not_final(unknown: bool, s
     let job = motor.storage.job(id).unwrap();
     assert!(job.local_terminal.is_none());
     let state = job.hosted.unwrap();
-    assert!(state.run_sent);
+    assert!(state.run_sent());
     assert_eq!(state.terminal.unwrap().outcome, Outcome::Exit { code: 23 });
     assert_eq!(h.runs.load(Ordering::SeqCst), 1);
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
@@ -669,7 +669,7 @@ async fn unknown_booking_with_run_sent_remains_may_have_run() {
         .storage
         .hosted_update(id, |state| {
             state.broker_url = http.url.clone();
-            state.run_sent = true;
+            state.mark_run_sent();
             state.retry_iat = Some(0);
             state.max_runtime_s = Some(60);
         })
@@ -703,7 +703,7 @@ async fn released_booking_with_run_sent_remains_may_have_run() {
     })
     .await
     .expect("host must receive Run");
-    assert!(motor.hosted_state(id).unwrap().run_sent);
+    assert!(motor.hosted_state(id).unwrap().run_sent());
     drop(stream);
     motor.close().await;
     h.requests.lock().unwrap().clear();

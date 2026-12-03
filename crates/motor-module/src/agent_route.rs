@@ -162,7 +162,7 @@ pub(crate) struct ReturnRequest {
 /// Boat job with the broker first. A later `exec.attach` or `exec.status`
 /// reads whatever figure has settled by then.
 pub(crate) fn hosted_usage(state: Option<&HostedJobState>) -> Option<HostedUsage> {
-    let state = state.filter(|state| state.run_sent)?;
+    let state = state.filter(|state| state.run_sent())?;
     let usage = HostedUsage::new(state.placement.as_ref()?.host.clone());
     Some(
         match state

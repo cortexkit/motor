@@ -24,7 +24,7 @@ async fn detached_job(h: &Harness, root: &std::path::Path) -> (Motor, Uuid) {
         .storage
         .hosted_update(id, |s| {
             s.lease(&lease);
-            s.run_sent = true;
+            s.mark_run_sent();
         })
         .unwrap();
     h.requests.lock().unwrap().clear();
@@ -532,7 +532,7 @@ async fn hosted_unknown_before_deadline_shares_recovery_and_never_probes_provisi
             assert!(current.terminal.is_none());
             assert!(!current.finish_done);
             assert_eq!(current.retry_iat, state.retry_iat);
-            assert_eq!(current.run_sent, run_sent);
+            assert_eq!(current.run_sent(), run_sent);
         }
         if let Some(first) = first {
             release.notify_one();

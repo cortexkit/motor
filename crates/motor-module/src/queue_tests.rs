@@ -1427,7 +1427,7 @@ async fn spilled_lost_run_ack_reattaches_without_resubmitting() {
         other => panic!("expected terminal, got {other:?}"),
     };
     assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
-    assert!(motor.hosted_state(id).unwrap().run_sent);
+    assert!(motor.hosted_state(id).unwrap().run_sent());
     assert!(log.lock().unwrap().runs.is_empty());
     assert_eq!(hosted.runs.load(Ordering::SeqCst), 1);
     assert!(hosted

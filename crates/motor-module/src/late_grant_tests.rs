@@ -568,7 +568,7 @@ async fn detach_running(h: &Harness, job: Job) -> (Motor, ScratchDir, Uuid) {
     h.gates.cancel_ready.notify_one();
     assert!(owner.await.unwrap().is_err(), "the caller detached");
     let state = motor.hosted_state(id).unwrap();
-    assert!(state.run_sent);
+    assert!(state.run_sent());
     assert!(state.terminal.is_none());
     assert!(!motor.pending(id));
     (motor, scratch, id)
@@ -576,7 +576,7 @@ async fn detach_running(h: &Harness, job: Job) -> (Motor, ScratchDir, Uuid) {
 
 fn assert_still_booked(h: &Harness, motor: &Motor, id: Uuid) {
     let state = motor.hosted_state(id).unwrap();
-    assert!(state.run_sent);
+    assert!(state.run_sent());
     assert!(state.terminal.is_none());
     assert!(!state.finish_done);
     assert!(state.pending_finish.is_none());
@@ -747,7 +747,7 @@ async fn unused_boat_booking_is_settled_at_shutdown() {
     let id = job.stream.job_id;
     h.gates.grant.notify_one();
     h.gates.have.notified().await;
-    assert!(!job.motor.hosted_state(id).unwrap().run_sent);
+    assert!(!job.motor.hosted_state(id).unwrap().run_sent());
     job.motor.shutdown_hosted().await;
     assert_settled(&h, &job.motor, id, "lost", 0);
     assert_eq!(h.runner.runs.load(Ordering::SeqCst), 0);
@@ -981,7 +981,14 @@ async fn cancel_after_connect_before_run_failure_finishes_lost_once() {
     );
     job.motor.wait_hosted_cleanup(id).await;
     assert_eq!(h.runner.runs.load(Ordering::SeqCst), 0);
-    assert!(!job.motor.storage.job(id).unwrap().hosted.unwrap().run_sent);
+    assert!(!job
+        .motor
+        .storage
+        .job(id)
+        .unwrap()
+        .hosted
+        .unwrap()
+        .run_sent());
     assert_settled(&h, &job.motor, id, "lost", 0);
     job.motor.shutdown_hosted().await;
     assert_settled(&h, &job.motor, id, "lost", 0);
@@ -1195,7 +1202,9 @@ async fn rollback_222d833_preserves_recovery_and_uncancelled_detach() {
         } else {
             0
         });
-        route.run_sent = case != "never_run";
+        if case != "never_run" {
+            route.mark_run_sent();
+        }
         if case == "started" {
             let mut value = serde_json::to_value(&route).unwrap();
             value["started_at_ms"] = serde_json::json!(1_730_000_000_000_u64);

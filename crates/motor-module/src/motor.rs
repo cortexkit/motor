@@ -821,7 +821,7 @@ impl Motor {
         }
         let (mut stream, tx, rx) = self.stream(id);
         if self.hosted_state(id).is_some_and(|state| {
-            state.run_sent || self.hosted_results.lock().unwrap().contains_key(&id)
+            state.run_sent() || self.hosted_results.lock().unwrap().contains_key(&id)
         }) {
             let completed = self
                 .storage
@@ -854,7 +854,7 @@ impl Motor {
             if !motor.wait_for_submission(id, &tx).await {
                 return;
             }
-            if motor.hosted_state(id).is_some_and(|state| state.run_sent) {
+            if motor.hosted_state(id).is_some_and(|state| state.run_sent()) {
                 let owner = motor.ensure_hosted_result(id, None);
                 let owner =
                     motor.subscribe_hosted_result(id, owner, request.from_seq, false, tx.clone());
@@ -1048,7 +1048,7 @@ impl Motor {
                         .hosted_client(state.clone())
                         .finish(id, Some(&terminal), &self.storage)
                         .await?
-                    && state.run_sent
+                    && state.run_sent()
                 {
                     return self.lost_sandbox(id, tx).await;
                 }
@@ -1058,9 +1058,10 @@ impl Motor {
                         .release_stored(id, &self.storage)
                         .await;
                     tracing::info!(job_id = %id, result = released.err().map_or("released", |e| e.code()),
-                        run_sent = state.run_sent, "hosted release");
+                        run_sent = state.run_sent(), "hosted release");
                     if released == Err(crate::hosted::Error::Admitted) {
-                        if state.run_sent || (!state.capacity_routed() && state.placement.is_some())
+                        if state.run_sent()
+                            || (!state.capacity_routed() && state.placement.is_some())
                         {
                             let (_, wake) = watch::channel(false);
                             return self.follow(id, 0, None, tx, wake).await;
@@ -1119,7 +1120,7 @@ impl Motor {
         };
         let detail = if self
             .hosted_state(id)
-            .is_some_and(|s| s.repository_routed && !s.run_sent)
+            .is_some_and(|s| s.repository_routed && !s.run_sent())
         {
             Some(format!(
                 "hosted pinned placement: {}",
@@ -1132,7 +1133,7 @@ impl Motor {
             terminal = terminal.with_refusal_detail(bounded_detail(detail));
         }
         if self.hosted_state(id).is_some_and(|s| {
-            !s.run_sent && !s.lease_attempted && s.placement.is_none() && s.retry_iat.is_none()
+            !s.run_sent() && !s.lease_attempted && s.placement.is_none() && s.retry_iat.is_none()
         }) {
             // A re-book may exhaust the queue before its first HTTP request.
             // There is no active booking to settle; retired IDs have their own
@@ -1724,7 +1725,7 @@ impl Motor {
                     }
                     Err(error) => {
                         if self.pending(id)
-                            && self.hosted_state(id).is_some_and(|state| !state.run_sent)
+                            && self.hosted_state(id).is_some_and(|state| !state.run_sent())
                         {
                             return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
                         }
@@ -1738,7 +1739,7 @@ impl Motor {
                             crate::hosted::Error::Admitted
                                 if !self
                                     .hosted_state(id)
-                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent) =>
+                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent()) =>
                             {
                                 return self
                                     .follow_attempt(
@@ -1755,7 +1756,7 @@ impl Motor {
                             crate::hosted::Error::SandboxLost
                                 if !self
                                     .hosted_state(id)
-                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent) =>
+                                    .is_some_and(|s| s.capacity_routed() && !s.run_sent()) =>
                             {
                                 return self.lost_sandbox(id, tx).await.map(|_| false)
                             }
@@ -2744,7 +2745,7 @@ impl Motor {
                     let _booking_open = self.hosted_cleanup.booking_open.lock().unwrap();
                     let submissions = self.submissions.lock().unwrap();
                     if submissions.contains_key(&id)
-                        && self.hosted_state(id).is_some_and(|state| !state.run_sent)
+                        && self.hosted_state(id).is_some_and(|state| !state.run_sent())
                     {
                         // Released must not reach terminal synthesis while the
                         // submission can still obtain a lease and send Run.
@@ -2827,7 +2828,7 @@ impl Motor {
         let state = self
             .hosted_state(id)
             .ok_or_else(|| io::Error::other("missing hosted route"))?;
-        if !state.run_sent && state.finish_done {
+        if !state.run_sent() && state.finish_done {
             if let Some(terminal) = self.storage.job(id).and_then(|job| job.local_terminal) {
                 // Cleanup may still hold the finish lock awaiting its release reply.
                 // The retained never-started result needs no further settlement.
@@ -2844,14 +2845,14 @@ impl Motor {
         // Attempt cancellation first, but a network failure must not leave the
         // caller without a terminal. Retain and retry unconfirmed cancellation.
         let mut cancel_unconfirmed = false;
-        let host_expired = state.run_sent
+        let host_expired = state.run_sent()
             && crate::hosted::now_s().saturating_mul(1000) >= self.hosted_result_deadline(id)?;
         if host_expired && matches!(terminal.outcome, Outcome::OutcomeUnknown) {
             self.storage.cancel(id, false)?;
         }
         if matches!(terminal.outcome, Outcome::OutcomeUnknown)
             && !state.has_real_terminal()
-            && state.run_sent
+            && state.run_sent()
             && !state.cancel_settlement_ready()
             && !host_expired
             && !*self.hosted_cleanup.shutdown.borrow()
@@ -3712,6 +3713,7 @@ impl Motor {
                     terminal.job_id = id;
                     if completed_replay {
                         let state = self.hosted_state(id).unwrap();
+                        let terminal = state.received_terminal(terminal);
                         if state.replay_end_seq.is_some_and(|end| cursor < end)
                             || terminal.outcome == Outcome::HistoryExpired
                             || (state.has_real_terminal()
@@ -3722,12 +3724,9 @@ impl Motor {
                         {
                             return self.hosted_history_expired(id, tx).await.map(|_| false);
                         }
-                        return emit(
-                            tx,
-                            StreamRecord::Terminal(state.received_terminal(terminal)),
-                        )
-                        .await
-                        .map(|_| false);
+                        return emit(tx, StreamRecord::Terminal(terminal))
+                            .await
+                            .map(|_| false);
                     }
                     if terminal.ran == Some(Ran::None)
                         && matches!(&terminal.outcome, Outcome::RefusedBeforeStart { reason }
@@ -3945,7 +3944,7 @@ impl Motor {
                     && job
                         .local_terminal
                         .is_some_and(|terminal| terminal.ran == Some(Ran::None))
-                    && self.hosted_state(id).is_none_or(|state| !state.run_sent))
+                    && self.hosted_state(id).is_none_or(|state| !state.run_sent()))
         }) {
             return Ok(CancelReply::new(id));
         }
@@ -4027,7 +4026,7 @@ impl Motor {
             return;
         }
         if self.hosted_state(id).is_some_and(|s| {
-            !s.run_sent
+            !s.run_sent()
                 || s.placement
                     .as_ref()
                     .is_some_and(|p| p.host.starts_with("boat:"))
@@ -4181,7 +4180,7 @@ impl Motor {
             return Ok(reply);
         }
         if self.hosted_state(id).is_some_and(|state| {
-            state.run_sent || self.hosted_results.lock().unwrap().contains_key(&id)
+            state.run_sent() || self.hosted_results.lock().unwrap().contains_key(&id)
         }) {
             if let Some(terminal) = self
                 .storage
@@ -4205,7 +4204,7 @@ impl Motor {
                 .await);
         }
         // Use the stored pre-Run refusal when no runner received the job.
-        let hosted_never_sent = self.hosted_state(id).is_some_and(|route| !route.run_sent);
+        let hosted_never_sent = self.hosted_state(id).is_some_and(|route| !route.run_sent());
         if let Some(terminal) = job
             .as_ref()
             .filter(|job| {
@@ -4328,8 +4327,7 @@ impl Motor {
                     .as_ref()
                     .filter(|_| self.hosted_state(id).is_some())
                 {
-                    self.storage
-                        .hosted_update(id, |s| s.terminal = Some(terminal.clone()))?;
+                    self.persist_hosted_terminal(id, terminal.clone())?;
                     drop(channel);
                     let (tx, _rx) = mpsc::channel(1);
                     let (_, wake) = watch::channel(false);
