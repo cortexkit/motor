@@ -272,6 +272,11 @@ impl Daemon {
             )
         })
         .await;
+        let motor = if config.broker_token_source == crate::BrokerTokenSource::Fake {
+            motor.with_module_secrets(crate::hosted_salt::tests::FakeVault::new(Some(vec![7; 32])))
+        } else {
+            motor
+        };
         let manifest = module::manifest_with_config(module_id, &config);
         let handler = Handler::new(config)
             .with_module_id(module_id)
@@ -2043,6 +2048,7 @@ async fn cli_returns_the_timeout_code_when_the_runner_stops_the_command() {
 async fn pinned_run_flag_sends_hint_and_disables_overflow_and_fallback() {
     use crate::hosted::tests::harness::{Behavior, Harness};
     let f = Fixture::new(Cut::None, 28).await;
+    let (_scratch, repo) = crate::hosted::boat_tests::committed_repo();
     let broker = Harness::new(Behavior::CompleteRun).await;
     broker.lease_replies.lock().unwrap().push_back((
         422,
@@ -2062,7 +2068,8 @@ async fn pinned_run_flag_sends_hint_and_disables_overflow_and_fallback() {
     let cli::Invocation::Run(args) = cli::parse_args(&args).unwrap() else {
         panic!("expected a run")
     };
-    let request = timed(&f, "true", 60);
+    let repo = repo.to_str().unwrap();
+    let request = RunRequest::new(repo, repo, repo, "true").with_timeout(60);
     let params = cli::run_params(
         &request,
         args.allow_spill,
@@ -2076,7 +2083,11 @@ async fn pinned_run_flag_sends_hint_and_disables_overflow_and_fallback() {
     let terminal = loop {
         let frame = next(&mut frames).await;
         assert_eq!(frame.header.ty, FrameType::StreamData, "{}", body(&frame));
-        if let Ok(StreamRecord::Terminal(terminal)) = serde_json::from_slice(&frame.body) {
+        let mut record: Value = serde_json::from_slice(&frame.body).unwrap();
+        record.as_object_mut().unwrap().remove("hosted");
+        if let StreamRecord::Terminal(terminal) =
+            serde_json::from_value(record).expect("valid stream record")
+        {
             break terminal;
         }
     };

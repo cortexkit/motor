@@ -2234,14 +2234,20 @@ fn ordered_windows_config_names_every_invalid_entry_field() {
     );
 }
 
-fn write_job(peer: &RoutingPeer, id: Uuid, instance: Option<&str>, pending: bool) {
+fn write_job(
+    peer: &RoutingPeer,
+    id: Uuid,
+    instance: Option<&str>,
+    pending: bool,
+    windows: Option<crate::WindowsRunner>,
+) {
     fs::create_dir_all(&peer.module_state).unwrap();
     let mut job = json!({"queue_wait_limit_s":900,"pending_cancel":pending,"local_terminal":null});
     if let Some(instance) = instance {
         job["runner_instance"] = json!(instance);
-        if instance == "windows" {
-            job["windows_runner"] = json!(configured_runner());
-        }
+    }
+    if let Some(windows) = windows {
+        job["windows_runner"] = json!(windows);
     }
     fs::write(
         peer.module_state.join("state.json"),
@@ -2255,7 +2261,7 @@ async fn a_terminal_windows_refusal_keeps_its_stored_followup_route() {
     let f = Fixture::new(Cut::None, 28).await;
     let peer = RoutingPeer::new(&f);
     let id = Uuid::now_v7();
-    write_job(&peer, id, Some("windows"), false);
+    write_job(&peer, id, Some("windows"), false, Some(configured_runner()));
     {
         let storage = crate::storage::Storage::open(&peer.module_state).unwrap();
         storage
@@ -2571,7 +2577,7 @@ async fn legacy_record_with_pending_cancel_stays_on_linux_and_missing_records_ar
     let f = Fixture::new(Cut::None, 28).await;
     let peer = RoutingPeer::new(&f);
     let id = Uuid::now_v7();
-    write_job(&peer, id, None, true);
+    write_job(&peer, id, None, true, None);
     let motor = peer.motor(configured(f.config.clone()));
     collect(motor.attach(AttachRequest::new(id, 0)).unwrap()).await;
     assert!(!motor.pending(id));
@@ -2603,7 +2609,7 @@ async fn removed_or_unknown_stored_instance_fails_closed_without_channels() {
     let peer = RoutingPeer::new(&f);
     let id = Uuid::now_v7();
     for (index, instance) in ["windows", "retired-linux"].into_iter().enumerate() {
-        write_job(&peer, id, Some(instance), true);
+        write_job(&peer, id, Some(instance), true, None);
         let motor = if index == 0 {
             peer.motor(f.config.clone())
         } else {
@@ -2634,7 +2640,7 @@ async fn detached_windows_cancel_retry_keeps_the_persisted_instance() {
     let f = Fixture::new(Cut::None, 28).await;
     let peer = RoutingPeer::new(&f);
     let id = Uuid::now_v7();
-    write_job(&peer, id, Some("windows"), false);
+    write_job(&peer, id, Some("windows"), false, Some(configured_runner()));
     let motor = peer.motor(configured(f.config.clone()));
     peer.fail_cancel_once.store(true, Ordering::SeqCst);
     motor.cancel(CancelRequest::new(id)).await.unwrap();

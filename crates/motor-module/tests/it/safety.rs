@@ -1245,6 +1245,7 @@ async fn channel_decodes_resume_and_future_frames_with_the_shared_decoder() {
 fn manifest_advertises_exact_capability_and_all_operations() {
     let value = serde_json::to_value(crate::module::manifest("ck-motor")).unwrap();
     assert_eq!(value["display_name"], "Remote Builds");
+    assert_eq!(value["ready"], false);
     assert_eq!(value["provides"][0]["concurrency"], "stateless_parallel");
     assert_eq!(
         value["capabilities"]["provides"],
@@ -1253,6 +1254,7 @@ fn manifest_advertises_exact_capability_and_all_operations() {
             "flow-scopes/v1",
             "exec-remote-return/v1",
             "exec-remote-return/v2",
+            "exec-remote-return/v3",
             "exec-remote-submission-key/v1",
             "exec-remote-progress/v1",
             "bind-no-project/v1"
