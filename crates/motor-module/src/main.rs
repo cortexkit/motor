@@ -73,8 +73,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
             }
             "--config" => {
-                // The daemon registration passes this argument for rollback.
-                // Only the daemon reads the managed settings file.
+                // The daemon's registration still passes the settings file so
+                // that rolling back to an earlier ck-motor, which reads it,
+                // keeps working. This build only checks that it names the
+                // managed file; the daemon reads the file and sends settings.
                 config_path = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| io::Error::other("--config needs a path"))?,
