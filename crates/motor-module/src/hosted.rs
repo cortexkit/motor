@@ -442,6 +442,7 @@ const BROKER_TRANSPORT_BUDGET: Duration = Duration::from_secs(60);
 const HOST_FULL_RETRY_MS: u64 = 2_000;
 pub(crate) const HOST_LOST_GRACE_S: u64 = 600;
 pub(crate) const CANCEL_ACKNOWLEDGED: &str = "hosted_cancel_acknowledged: awaiting runner terminal";
+pub(crate) const LEASE_WAIT_LABEL: &str = "a free Linux server";
 fn bounded_provisioning_retry_ms(ms: u64) -> u64 {
     ms.clamp(MIN_PROVISIONING_RETRY_MS, MAX_PROVISIONING_RETRY_MS)
 }
@@ -451,6 +452,19 @@ struct ProvisioningReply {
     status: String,
     retry_after_ms: u64,
 }
+
+fn no_host_fits_limits(vcpus: Option<u64>, memory_mib: Option<u64>) -> Option<String> {
+    let capacity = match (vcpus, memory_mib) {
+        (Some(vcpus), Some(memory)) => format!("{vcpus} vCPUs and {} GiB memory", memory / 1024),
+        (Some(vcpus), None) => format!("{vcpus} vCPUs"),
+        (None, Some(memory)) => format!("{} GiB memory", memory / 1024),
+        (None, None) => return None,
+    };
+    Some(format!(
+        "the largest job a server can hold now is {capacity}"
+    ))
+}
+
 impl Error {
     pub(crate) fn code(self) -> &'static str {
         match self {
@@ -555,23 +569,26 @@ impl Error {
         } else if self == Self::BoatHostFull {
             format!("{}; spill_attempted={}", self.code(), self.code())
         } else if let Self::NoHostFits(vcpus, memory_mib) = self {
-            let capacity = match (vcpus, memory_mib) {
-                (Some(vcpus), Some(memory)) => {
-                    format!("{vcpus} vCPUs and {} GiB memory", memory / 1024)
-                }
-                (Some(vcpus), None) => format!("{vcpus} vCPUs"),
-                (None, Some(memory)) => format!("{} GiB memory", memory / 1024),
-                (None, None) => return self.code().into(),
-            };
-            format!(
-                "{}: the largest job a server can hold now is {capacity}",
-                self.code()
-            )
+            match no_host_fits_limits(vcpus, memory_mib) {
+                Some(limits) => format!("{}: {limits}", self.code()),
+                None => self.code().into(),
+            }
         } else if let Some(field) = self.request_field() {
             format!("{}: {field}", self.code())
         } else {
             self.code().into()
         }
+    }
+
+    fn lease_wait_reason(self) -> Option<String> {
+        Some(match self {
+            Self::NoHostFits(vcpus, memory_mib) => no_host_fits_limits(vcpus, memory_mib)
+                .unwrap_or_else(|| "no server can fit this job".into()),
+            Self::Capacity | Self::NoCapacity(_) => "the broker has no free capacity".into(),
+            Self::HostFull => "the server is full".into(),
+            Self::StorageFull => "the server's disk is full".into(),
+            _ => return None,
+        })
     }
     fn request_field(&self) -> Option<&str> {
         match self {
@@ -1959,6 +1976,9 @@ impl Client {
             };
             if let Some(Err(error)) = &reply {
                 self.wait_answers.lock().unwrap().observe(*error);
+                if let Some(reason) = error.lease_wait_reason() {
+                    self.progress.report_hosted_lease_refusal(reason);
+                }
             }
             if self.cancel_pending() && !matches!(&reply, Some(Ok(_))) {
                 return Err(Error::Cancelled);

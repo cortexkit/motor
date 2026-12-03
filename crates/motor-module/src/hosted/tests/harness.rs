@@ -201,6 +201,8 @@ pub struct Harness {
     pub unanswered_lease: Arc<AtomicUsize>,
     /// Hold a parsed lease reply after the broker has decided whether to book it.
     pub lease_reply_gate: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Delay release acknowledgement after a broker refuses the lease request.
+    pub release_reply_gate: Arc<tokio::sync::watch::Sender<bool>>,
     pub tasks: Vec<JoinHandle<()>>,
 }
 impl Drop for Harness {
@@ -848,6 +850,7 @@ impl Harness {
         let release_admitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let unanswered_lease = Arc::new(AtomicUsize::new(0));
         let lease_reply_gate = Arc::new(tokio::sync::watch::Sender::new(true));
+        let release_reply_gate = Arc::new(tokio::sync::watch::Sender::new(true));
         let http_task = tokio::spawn({
             let timeline = timeline.clone();
             let broker = broker.clone();
@@ -866,6 +869,7 @@ impl Harness {
             let release_admitted = release_admitted.clone();
             let unanswered_lease = unanswered_lease.clone();
             let lease_reply_gate = lease_reply_gate.clone();
+            let release_reply_gate = release_reply_gate.clone();
             let run_gate = run_gate.clone();
             async move {
                 // Connections of unanswered requests, kept open until the
@@ -1079,6 +1083,9 @@ impl Harness {
                         timeline.mark("lease reply ready");
                         let mut gate = lease_reply_gate.subscribe();
                         gate.wait_for(|open| *open).await.unwrap();
+                    } else if path.ends_with("/release") {
+                        let mut gate = release_reply_gate.subscribe();
+                        gate.wait_for(|open| *open).await.unwrap();
                     }
                     let body = serde_json::to_vec(&reply.body).unwrap();
                     timeline.mark(format!("broker reply {path} status={}", reply.status));
@@ -1126,6 +1133,7 @@ impl Harness {
             drop_follow,
             unanswered_lease,
             lease_reply_gate,
+            release_reply_gate,
             tasks: vec![host_task, http_task],
         }
     }

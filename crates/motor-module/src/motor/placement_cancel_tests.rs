@@ -76,6 +76,13 @@ async fn cancel_during_capacity_retry_stops_without_waiting_for_retry() {
         logs.text().contains("hosted broker retry wait")
     })
     .await;
+    let status = motor.job_status(id).await.unwrap();
+    assert_eq!(status.state, "queued");
+    assert_eq!(status.queue_wait_ms, None);
+    assert_eq!(
+        status.waiting_on.as_deref(),
+        Some("a free Linux server (the broker has no free capacity)")
+    );
     motor.cancel(CancelRequest::new(id)).await.unwrap();
     assert_cancelled(&motor, &h, id, stream).await;
     assert_eq!(h.lease_bodies.lock().unwrap().len(), 1);

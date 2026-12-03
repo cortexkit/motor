@@ -100,6 +100,7 @@ pub(crate) fn waiting_on(label: &str) -> Option<ProgressWaitingOn> {
 pub(crate) struct Reporter {
     phase: watch::Sender<Option<Phase>>,
     queue: watch::Sender<QueueState>,
+    hosted_lease_wait_reason: watch::Sender<Option<String>>,
     enabled: bool,
     vcpus: u32,
     job_id: Option<motor_protocol::Uuid>,
@@ -122,6 +123,7 @@ impl Reporter {
         Self {
             phase,
             queue,
+            hosted_lease_wait_reason: watch::Sender::new(None),
             enabled,
             vcpus,
             job_id: None,
@@ -159,6 +161,14 @@ impl Reporter {
 
     pub(super) fn windows_memory_detail(&self) -> Option<String> {
         self.phase.borrow().as_ref()?.windows_memory_detail.clone()
+    }
+
+    pub(crate) fn report_hosted_lease_refusal(&self, reason: String) {
+        self.hosted_lease_wait_reason.send_replace(Some(reason));
+    }
+
+    pub(super) fn hosted_lease_wait_reason(&self) -> Option<String> {
+        self.hosted_lease_wait_reason.borrow().clone()
     }
 
     pub(super) fn phase_with_windows_memory_detail(

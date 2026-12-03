@@ -94,6 +94,7 @@ async fn polled_queue_status_returns_when_upload_updates_stop() {
 struct PollingClient {
     polls: AtomicUsize,
     owners: [Uuid; 2],
+    hosted_waiting: bool,
 }
 
 #[allow(clippy::double_must_use)]
@@ -109,6 +110,16 @@ impl ExecClient for PollingClient {
         assert_eq!(secret, "private");
         let poll = self.polls.fetch_add(1, Ordering::SeqCst);
         let mut reply = queued(id, self.owners[usize::from(poll >= 2)]);
+        if self.hosted_waiting {
+            reply.blocker = None;
+            reply.queue_wait_ms = None;
+            reply.waiting_on = Some(if poll < 2 {
+                "a free Linux server".into()
+            } else {
+                "a free Linux server (the broker has no free capacity)".into()
+            });
+            return Ok(reply);
+        }
         if poll >= 4 {
             reply.state = "running".into();
         }
@@ -124,6 +135,7 @@ async fn run_polls_live_status_until_started_without_heartbeat_spam() {
     let client = PollingClient {
         polls: AtomicUsize::new(0),
         owners: [Uuid::now_v7(), Uuid::now_v7()],
+        hosted_waiting: false,
     };
     let id = Uuid::now_v7();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -176,10 +188,91 @@ async fn run_polls_live_status_until_started_without_heartbeat_spam() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn run_reports_hosted_lease_wait_before_acceptance_once_per_change() {
+    let client = PollingClient {
+        polls: AtomicUsize::new(0),
+        owners: [Uuid::now_v7(), Uuid::now_v7()],
+        hosted_waiting: true,
+    };
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-hosted-lease-wait");
+    let secret_file = SecretFile::create(&scratch.join("secret")).unwrap();
+    let id = Uuid::now_v7();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let send = |value| tx.send(Ok(serde_json::to_vec(&value).unwrap())).unwrap();
+        let placement = |ms| {
+            let progress = Progress::new(
+                ProgressPhase::PlacementWait,
+                ms,
+                Some("waiting for a host with 2 free vCPUs".into()),
+            )
+            .unwrap()
+            .with_job_id(id);
+            let mut value = serde_json::json!(StreamRecord::Progress(progress));
+            value["hosted"] = serde_json::json!(crate::HostedJobState::default());
+            value
+        };
+        let mut initial = placement(0);
+        initial["direct_job"] = serde_json::json!({"job_id":id,"secret":"private"});
+        send(initial);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        send(placement(6000));
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        send(serde_json::json!(StreamRecord::Accepted(
+            motor_protocol::Accepted::new(id, 0),
+        )));
+        send(serde_json::json!(StreamRecord::Started(
+            motor_protocol::Started::new(0, 0, 1),
+        )));
+        send(serde_json::json!(StreamRecord::Terminal(
+            TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0),
+        )));
+    });
+    let (_, mut interrupts) = mpsc::channel(1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = consume(
+        &client,
+        Box::new(QueuedStream(rx)),
+        Session {
+            records: None,
+            returns: returned_files::Returns::new(
+                None,
+                None,
+                cortexkit_exec_remote_types::RETURN_CHUNKED_MAX_BYTES_CAP,
+            ),
+            job_id: None,
+            secret: None,
+            secret_file: Some(secret_file),
+            secret_for_attach: None,
+            default_secret_directory: None,
+            default_secret_file: None,
+        },
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(client.polls.load(Ordering::SeqCst), 4);
+    let err = String::from_utf8(err).unwrap();
+    let mut lines = err.lines();
+    assert!(lines.next().unwrap().starts_with("ck motor run: job_id="));
+    assert_eq!(
+        lines.collect::<Vec<_>>(),
+        [
+            "ck motor run: queued: waiting for a free Linux server",
+            "ck motor run: queued: waiting for a free Linux server (the broker has no free capacity)",
+            "ck motor run: started",
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn run_renders_stream_upload_before_polled_queue_status() {
     let client = PollingClient {
         polls: AtomicUsize::new(0),
         owners: [Uuid::now_v7(), Uuid::now_v7()],
+        hosted_waiting: false,
     };
     let id = Uuid::now_v7();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -256,6 +349,7 @@ async fn a_job_that_finishes_promptly_reads_no_status_and_prints_nothing_new() {
     let client = PollingClient {
         polls: AtomicUsize::new(0),
         owners: [Uuid::now_v7(), Uuid::now_v7()],
+        hosted_waiting: false,
     };
     let id = Uuid::now_v7();
     let (tx, rx) = mpsc::unbounded_channel();

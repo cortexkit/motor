@@ -847,6 +847,39 @@ impl Motor {
         result
     }
 
+    pub(super) fn hosted_lease_wait_status(
+        &self,
+        id: Uuid,
+        job: Option<&crate::storage::Job>,
+    ) -> Option<JobStatusReply> {
+        let job = job?;
+        let state = job.hosted_route()?;
+        // A fresh booking clears the attempt flag and the granted placement,
+        // but the new booking ID still identifies a retry of the original job.
+        if state.run_sent
+            || state.placement.is_some()
+            || !(state.lease_attempted || state.runner_id(id) != id)
+            || state.terminal.is_some()
+            || job.local_terminal.is_some()
+            || job.remote_terminal.is_some()
+        {
+            return None;
+        }
+        // After a restart there is no placement owner to receive a grant.
+        let active = self.health_progress.lock().unwrap();
+        let (_, reporter) = active.get(&id)?;
+        let reason = reporter.hosted_lease_wait_reason();
+        let waiting_on = match reason {
+            Some(reason) => format!("{} ({reason})", crate::hosted::LEASE_WAIT_LABEL),
+            None => crate::hosted::LEASE_WAIT_LABEL.into(),
+        };
+        Some(JobStatusReply {
+            state: "queued".into(),
+            waiting_on: Some(waiting_on),
+            ..empty_status(id)
+        })
+    }
+
     pub(super) async fn hosted_result_status(&self, id: Uuid, now: u64) -> JobStatusReply {
         let (owner, elected) = self.ensure_hosted_result_entry(id, Some(now), None);
         let already_owned = !elected;

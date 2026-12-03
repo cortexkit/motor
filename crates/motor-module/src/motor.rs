@@ -4190,6 +4190,10 @@ impl Motor {
 
     async fn job_status_inner(&self, id: Uuid) -> io::Result<JobStatusReply> {
         self.storage.retain_job(id, None)?;
+        let job = self.storage.job(id);
+        if let Some(reply) = self.hosted_lease_wait_status(id, job.as_ref()) {
+            return Ok(reply);
+        }
         if self.hosted_state(id).is_some_and(|state| {
             state.run_sent || self.hosted_results.lock().unwrap().contains_key(&id)
         }) {
@@ -4214,11 +4218,8 @@ impl Motor {
                 .hosted_result_status(id, crate::hosted::now_s().saturating_mul(1000))
                 .await);
         }
-        // A hosted refusal before Run has no runner job to inspect. Keep its
-        // recorded result after restart, as direct clients do after runner eviction.
-        // Other callers still inspect the runner for unit and route diagnostics.
+        // Use the stored pre-Run refusal when no runner received the job.
         let hosted_never_sent = self.hosted_state(id).is_some_and(|route| !route.run_sent);
-        let job = self.storage.job(id);
         if let Some(terminal) = job
             .as_ref()
             .filter(|job| {

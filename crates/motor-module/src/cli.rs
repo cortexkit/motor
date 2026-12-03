@@ -1492,6 +1492,7 @@ async fn consume<C: ExecClient + ?Sized>(
     };
     let mut job_id = session.job_id;
     let mut admitted = false;
+    let mut hosted_placement_pending = false;
     let mut received = false;
     let mut last_output_seq = None;
     let mut recovery_deadline: Option<Instant> = None;
@@ -1512,11 +1513,16 @@ async fn consume<C: ExecClient + ?Sized>(
             status = async {
                 status_tick.tick().await;
                 tokio::time::timeout(Duration::from_secs(2), client.status(job_id.unwrap(), session.secret.as_deref().unwrap())).await
-            // A progress record can give us the ID before acceptance. Poll
-            // only after admission, and not while reattach owns the connection.
-            }, if name == "run" && admitted && job_id.is_some() && session.secret.is_some() && !queue_display.started && recovery_deadline.is_none() => {
+            // Hosted placement happens before Accepted, but the initial progress
+            // record already gives the CLI the job's ID and secret.
+            }, if name == "run" && (admitted || hosted_placement_pending) && job_id.is_some() && session.secret.is_some() && !queue_display.started && recovery_deadline.is_none() => {
                 if let Ok(Ok(status)) = status {
-                    queue_display.observe(&status, err);
+                    // Before Accepted, only show a wait reported by ck-motor itself.
+                    if admitted || status.waiting_on.as_deref().is_some_and(|waiting| {
+                        waiting.starts_with(crate::hosted::LEASE_WAIT_LABEL)
+                    }) {
+                        queue_display.observe(&status, err);
+                    }
                 }
                 continue;
             }
@@ -1699,6 +1705,9 @@ async fn consume<C: ExecClient + ?Sized>(
             .as_object_mut()
             .and_then(|record| record.remove("hosted"))
             .and_then(|v| serde_json::from_value::<crate::HostedJobState>(v).ok());
+        hosted_placement_pending = hosted
+            .as_ref()
+            .is_some_and(|state| !state.run_sent && state.placement.is_none());
         if let Some(cap) = value
             .as_object_mut()
             .and_then(|record| record.remove("return_cap_bytes"))
