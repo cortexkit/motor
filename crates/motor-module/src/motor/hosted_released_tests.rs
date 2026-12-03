@@ -462,10 +462,21 @@ async fn broker_ended_reply_during_live_submission_is_not_final(unknown: bool, s
     assert!(!motor.hosted_state(id).unwrap().run_sent);
     let mut attached = motor.attach(AttachRequest::new(id, 0)).unwrap();
     if status_probe {
-        // Remove only the result-owner reservation so status probes the broker.
-        // The live submission stays registered and run_sent is unchanged.
+        // While its placement owner is live, a lease-waiting job is answered
+        // locally and never reaches the broker.
+        let local = motor.job_status(id).await.unwrap();
+        assert_eq!(local.state, "queued");
+        assert_eq!(
+            local.waiting_on.as_deref(),
+            Some(crate::hosted::LEASE_WAIT_LABEL)
+        );
+        // Remove the result-owner reservation and the placement reporter so
+        // status probes the broker, as it does after a restart. The live
+        // submission stays registered and run_sent is unchanged.
         let owner = motor.hosted_results.lock().unwrap().remove(&id).unwrap();
+        let reporter = motor.health_progress.lock().unwrap().remove(&id).unwrap();
         let status = motor.job_status(id).await;
+        motor.health_progress.lock().unwrap().insert(id, reporter);
         motor.hosted_results.lock().unwrap().insert(id, owner);
         let error = status.unwrap_err();
         assert!(error.to_string().contains("Provisioning(1000)"), "{error}");
