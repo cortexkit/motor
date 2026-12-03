@@ -47,12 +47,20 @@ pub enum BillingStatus {
     Unavailable,
 }
 
+/// What ck-motor knows about delivery of a hosted job's Run frame.
+/// The store writes `false` for an unsent job. Reading that explicit value
+/// after a restart proves the preceding process did not send Run; a missing
+/// field provides no such evidence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RunDelivery {
+    /// Run has not been sent by the process that owns this booking.
     #[default]
     Unsent,
+    /// The preceding process persisted `false` before it stopped.
     RecoveredUnsent,
+    /// The process committed to sending Run; the runner may have received it.
     Sent,
+    /// A legacy record did not persist a send marker.
     Unknown,
 }
 

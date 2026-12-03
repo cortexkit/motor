@@ -1,3 +1,4 @@
+use crate::transport::{Channel, HandshakeContext};
 use crate::*;
 use cortexkit_test_support::ScratchDir;
 use motor_protocol::*;
@@ -795,7 +796,7 @@ async fn interrupted(cut: Cut) {
     assert!(f.jobs().iter().all(|j| j["state"] != "AwaitingBundles"));
     f.absent_from_mirrors(&run);
     // Replay run itself, not just attach: a duplicate cannot replace the proof.
-    let channel = crate::transport::Channel::open(&f.proxy.clone(), id)
+    let channel = Channel::open(&f.proxy.clone(), id, HandshakeContext::TEST)
         .await
         .unwrap();
     channel.send(Frame::Run(run)).await.unwrap();
@@ -895,7 +896,7 @@ async fn queued_job_restart_returns_lost_to_restart_promptly_without_resubmissio
 #[tokio::test]
 async fn drain_barrier_returns_typed_safe_refusal_to_client() {
     let f = Fixture::new(Cut::None, 28).await;
-    let mut channel = crate::transport::Channel::open(&f.proxy.clone(), Uuid::now_v7())
+    let mut channel = Channel::open(&f.proxy.clone(), Uuid::now_v7(), HandshakeContext::TEST)
         .await
         .unwrap();
     channel
@@ -990,7 +991,7 @@ async fn cancel_before_seen_survives_module_restart_and_attach_cancel() {
     let records = collect(restarted.attach(AttachRequest::new(id, 0)).unwrap()).await;
     assert_eq!(terminal(&records).outcome, Outcome::Cancelled);
     assert!(!f.remote_key.join("marker").exists());
-    let channel = crate::transport::Channel::open(&f.proxy.clone(), id)
+    let channel = Channel::open(&f.proxy.clone(), id, HandshakeContext::TEST)
         .await
         .unwrap();
     channel.send(Frame::Run(f.recorded_run())).await.unwrap();
@@ -1152,7 +1153,7 @@ async fn queue_depth_counts_sixty_four_awaiting_bundles() {
     for _ in 0..64 {
         let mut r = template.clone();
         r.job_id = Uuid::now_v7();
-        let mut c = crate::transport::Channel::open(&f.proxy.clone(), r.job_id)
+        let mut c = Channel::open(&f.proxy.clone(), r.job_id, HandshakeContext::TEST)
             .await
             .unwrap();
         c.send(Frame::Run(r)).await.unwrap();
@@ -1165,7 +1166,7 @@ async fn queue_depth_counts_sixty_four_awaiting_bundles() {
     assert_eq!(f.runner.status().queue_depth, 64);
     let mut r = template;
     r.job_id = Uuid::now_v7();
-    let mut c = crate::transport::Channel::open(&f.proxy.clone(), r.job_id)
+    let mut c = Channel::open(&f.proxy.clone(), r.job_id, HandshakeContext::TEST)
         .await
         .unwrap();
     c.send(Frame::Run(r)).await.unwrap();

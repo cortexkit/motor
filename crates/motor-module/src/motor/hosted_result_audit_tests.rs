@@ -1,6 +1,7 @@
 use super::*;
 use crate::hosted::tests::harness::{Behavior, Harness, NoSsh};
 use crate::hosted_salt::tests::{motor as test_motor, storage as test_storage};
+use crate::transport::HandshakeContext;
 use motor_protocol::{BytePayload, Outcome, Output, OutputStream, Ran};
 use std::sync::atomic::AtomicUsize;
 
@@ -295,7 +296,7 @@ fn audit_02_ownerless_boat_auth_retirement_releases_registry_before_recovery() {
             .storage
             .hosted_update(id, |state| state.retry_iat = Some(0))
             .unwrap();
-        let result = motor.open_job_channel_at(id, u64::MAX).await;
+        let result = motor.open_job_channel_at(id, u64::MAX, "test").await;
         assert!(matches!(result, Err(crate::hosted::Error::AttachAuth)));
         motor.close().await;
         let _ = finished.send(());
@@ -908,7 +909,7 @@ async fn audit_12_streamed_terminal_waits_for_usage_before_consuming_cancel() {
     let (_root, motor, id) = fixture();
     motor.storage.cancel(id, true).unwrap();
     let (release, ready) = tokio::sync::watch::channel(false);
-    let channel = Channel::open(&TerminalBeforeUsage(ready), id)
+    let channel = Channel::open(&TerminalBeforeUsage(ready), id, HandshakeContext::TEST)
         .await
         .unwrap();
     let (tx, mut records) = mpsc::channel(32);
@@ -940,7 +941,7 @@ async fn audit_12_streamed_terminal_waits_for_usage_before_consuming_cancel() {
 async fn first_party_result_is_published_while_same_owner_collects_late_usage() {
     let (_root, motor, id) = fixture();
     let (release, ready) = tokio::sync::watch::channel(false);
-    let channel = Channel::open(&TerminalBeforeUsage(ready), id)
+    let channel = Channel::open(&TerminalBeforeUsage(ready), id, HandshakeContext::TEST)
         .await
         .unwrap();
     let owner = motor.reserve_hosted_result(id, 0);
@@ -1123,7 +1124,9 @@ async fn assert_status_and_attach_terminal(motor: &Motor, id: Uuid, terminal: &T
 #[tokio::test(start_paused = true)]
 async fn late_cancel_terminal_survives_timeout_status_attach_and_journal_reopen() {
     let (root, motor, id) = fixture();
-    let channel = Channel::open(&SilentStatus, id).await.unwrap();
+    let channel = Channel::open(&SilentStatus, id, HandshakeContext::TEST)
+        .await
+        .unwrap();
     channel.send(Frame::JobStatus { job_id: id }).await.unwrap();
     motor
         .storage

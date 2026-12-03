@@ -100,7 +100,9 @@ impl FakeSsh {
     }
 
     async fn open(&self, id: Uuid) -> Channel {
-        let channel = Channel::open_with_cause(&self.route(), id).await.unwrap();
+        let channel = Channel::open_with_cause(&self.route(), id, HandshakeContext::TEST)
+            .await
+            .unwrap();
         assert_eq!(channel.platforms, ["fake-macos"]);
         channel
     }
@@ -146,7 +148,9 @@ impl FakeSsh {
     ) -> JoinHandle<Result<Channel, (RefusalReason, String)>> {
         fs::write(self.scratch.join(format!("stall-{id}")), "").unwrap();
         let route = self.route();
-        let stuck = tokio::spawn(async move { Channel::open_with_cause(&route, id).await });
+        let stuck = tokio::spawn(async move {
+            Channel::open_with_cause(&route, id, HandshakeContext::TEST).await
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             while !self.scratch.join(format!("stalled-{id}")).exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

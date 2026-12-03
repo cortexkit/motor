@@ -1,7 +1,7 @@
 //! Operator benchmark requests against objects already held in a runner mirror.
 //! Snapshot capture is intentionally omitted; framing, Hello negotiation and
 //! stream handling use the same transport as the production Motor client.
-use crate::transport::{Channel, Incoming};
+use crate::transport::{Channel, HandshakeContext, Incoming};
 use crate::Connector;
 use motor_protocol::{Frame, GitDependency};
 use std::{
@@ -111,9 +111,13 @@ impl Client {
     async fn exchange(&self, request: Frame, id: Uuid) -> io::Result<Vec<Frame>> {
         // A completed operation closes its server session. Never retain this
         // channel for the next status poll or reader job.
-        let mut channel = Channel::open(self.connector.as_ref(), id)
-            .await
-            .map_err(|reason| io::Error::other(format!("runner Hello failed: {reason:?}")))?;
+        let mut channel = Channel::open(
+            self.connector.as_ref(),
+            id,
+            HandshakeContext::new("benchmark", "benchmark-runner"),
+        )
+        .await
+        .map_err(|reason| io::Error::other(format!("runner Hello failed: {reason:?}")))?;
         channel.send(request).await?;
         let mut rows = Vec::new();
         loop {

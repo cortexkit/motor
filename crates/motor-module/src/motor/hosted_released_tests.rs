@@ -482,7 +482,7 @@ async fn broker_ended_reply_during_live_submission_is_not_final(unknown: bool, s
         assert!(error.to_string().contains("Provisioning(1000)"), "{error}");
     } else {
         assert_eq!(
-            motor.open_job_channel(id).await.err(),
+            motor.open_job_channel(id, "test").await.err(),
             Some(if unknown {
                 crate::hosted::Error::ReattachUnknown
             } else {
@@ -675,7 +675,7 @@ async fn unknown_booking_with_run_sent_remains_may_have_run() {
         })
         .unwrap();
     assert_eq!(
-        motor.open_job_channel_at(id, u64::MAX).await.err(),
+        motor.open_job_channel_at(id, u64::MAX, "test").await.err(),
         Some(crate::hosted::Error::ReattachUnknown)
     );
     let result = terminal(motor.attach(AttachRequest::new(id, 0)).unwrap()).await;

@@ -825,7 +825,7 @@ impl Motor {
         }
         let mut failure = None;
         let probe = async {
-            let mut channel = match self.open_job_channel_at(id, now).await {
+            let mut channel = match self.open_job_channel_at(id, now, "job_status").await {
                 Ok(channel) => channel,
                 Err(error) => {
                     failure = Some(error);

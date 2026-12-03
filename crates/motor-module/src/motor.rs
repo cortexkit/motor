@@ -1786,10 +1786,17 @@ impl Motor {
                 }
             } else {
                 progress.phase(ProgressPhase::Connect);
+                let connector = connector.as_deref().unwrap();
+                let initiator = if windows {
+                    "windows_placement"
+                } else if macos {
+                    "macos_placement"
+                } else {
+                    "direct_placement"
+                };
                 let opened = async {
                     let mut channel =
-                        open_for_request(connector.as_ref().unwrap().as_ref(), build_server_id)
-                            .await?;
+                        open_for_request(connector, build_server_id, initiator).await?;
                     if probe_windows_capacity {
                         let status = probe_windows_status(&mut channel)
                             .await
@@ -1803,9 +1810,7 @@ impl Motor {
                             ));
                         }
                         drop(channel);
-                        channel =
-                            open_for_request(connector.as_ref().unwrap().as_ref(), build_server_id)
-                                .await?;
+                        channel = open_for_request(connector, build_server_id, initiator).await?;
                     }
                     Ok(channel)
                 };
@@ -2587,7 +2592,7 @@ impl Motor {
         let elapsed_ms = || started.elapsed().as_millis() as u64;
         let build_server_id = self.build_server_id(id);
         let mut channel = self
-            .open_job_channel(id)
+            .open_job_channel(id, "job_cancel")
             .await
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         tracing::info!(job_id = %id, elapsed_ms = elapsed_ms(), "cancel connection opened");
@@ -2710,14 +2715,19 @@ impl Motor {
     pub fn return_result(&self, id: Uuid) -> Option<ReturnResult> {
         self.storage.job(id).and_then(|j| j.return_result)
     }
-    async fn open_job_channel(&self, id: Uuid) -> Result<Channel, crate::hosted::Error> {
-        self.open_job_channel_at(id, crate::hosted::now_s().saturating_mul(1000))
+    async fn open_job_channel(
+        &self,
+        id: Uuid,
+        initiator: &'static str,
+    ) -> Result<Channel, crate::hosted::Error> {
+        self.open_job_channel_at(id, crate::hosted::now_s().saturating_mul(1000), initiator)
             .await
     }
     async fn open_job_channel_at(
         &self,
         id: Uuid,
         now: u64,
+        initiator: &'static str,
     ) -> Result<Channel, crate::hosted::Error> {
         if self.storage.job(id).is_some_and(|job| job.health_retired()) {
             return Err(crate::hosted::Error::Finished);
@@ -2814,9 +2824,13 @@ impl Motor {
             let connector = self
                 .connector_for_job(id)
                 .map_err(|_| crate::hosted::Error::Connect)?;
-            Channel::open(connector.as_ref(), self.build_server_id(id))
-                .await
-                .map_err(|_| crate::hosted::Error::Connect)
+            Channel::open(
+                connector.as_ref(),
+                self.build_server_id(id),
+                connector.handshake_context(initiator),
+            )
+            .await
+            .map_err(|_| crate::hosted::Error::Connect)
         }
     }
     async fn finish_hosted(
@@ -3351,7 +3365,7 @@ impl Motor {
                     owner.trace_transport_for_test("channel open starting");
                 }
                 let opened = tokio::select! {
-                    result = self.open_job_channel_at(id, now) => result,
+                    result = self.open_job_channel_at(id, now, "job_follow") => result,
                     _ = tokio::time::sleep(Duration::from_secs(60)), if completed_replay => {
                         return self.hosted_history_expired(id, tx).await.map(|_| false);
                     },
@@ -4085,11 +4099,13 @@ impl Motor {
                 health: None,
             });
         }
-        self.direct_runner_status_for(platform).await
+        self.direct_runner_status_for(platform, "runner_status")
+            .await
     }
     async fn direct_runner_status_for(
         &self,
         platform: Option<&Platform>,
+        initiator: &'static str,
     ) -> io::Result<RunnerStatusReply> {
         let target = self.config.target(platform);
         #[cfg(any(test, feature = "operator-direct-probe"))]
@@ -4100,14 +4116,21 @@ impl Motor {
                 target
             };
         let connector = self.connector_for_target(target?);
-        Self::status_from_connector(connector.as_ref()).await
+        Self::status_from_connector(connector.as_ref(), initiator).await
     }
-    async fn status_from_connector(connector: &dyn Connector) -> io::Result<RunnerStatusReply> {
-        let mut channel = Channel::open_with_cause(connector, Uuid::now_v7())
-            .await
-            .map_err(|(reason, cause)| {
-                io::Error::other(format!("connect to runner: {reason:?}: {cause}"))
-            })?;
+    async fn status_from_connector(
+        connector: &InstanceConnector,
+        initiator: &'static str,
+    ) -> io::Result<RunnerStatusReply> {
+        let mut channel = Channel::open_with_cause(
+            connector,
+            Uuid::now_v7(),
+            connector.handshake_context(initiator),
+        )
+        .await
+        .map_err(|(reason, cause)| {
+            io::Error::other(format!("connect to runner: {reason:?}: {cause}"))
+        })?;
         channel
             .send(Frame::Status)
             .await
@@ -4141,7 +4164,7 @@ impl Motor {
             let connector = self.connector_for_target(target);
             let status = tokio::time::timeout(
                 WINDOWS_PROBE_TIMEOUT,
-                Self::status_from_connector(connector.as_ref()),
+                Self::status_from_connector(connector.as_ref(), "health_probe"),
             )
             .await
             .ok()
@@ -4161,7 +4184,7 @@ impl Motor {
         &self,
         platform: Option<&Platform>,
     ) -> io::Result<RunnerHealth> {
-        self.direct_runner_status_for(platform)
+        self.direct_runner_status_for(platform, "health_probe")
             .await?
             .health
             .map(|health| *health)
@@ -4288,7 +4311,7 @@ impl Motor {
                 queue_wait_ms: None,
             });
         }
-        let mut channel = match self.open_job_channel(id).await {
+        let mut channel = match self.open_job_channel(id, "job_status").await {
             Ok(channel) => channel,
             Err(crate::hosted::Error::Finished | crate::hosted::Error::Released)
                 if self.hosted_state(id).is_some() =>
@@ -4366,13 +4389,13 @@ impl Motor {
         Ok(prepare_refused(id, RefusalReason::RequestRejected)
             .with_refusal_detail("hosted_prepare_unsupported: hosted_no_fallback"))
     }
-    fn connector_for_target(&self, target: crate::config::RunnerTarget) -> Arc<dyn Connector> {
+    fn connector_for_target(&self, target: crate::config::RunnerTarget) -> Arc<InstanceConnector> {
         Arc::new(InstanceConnector {
             connector: self.connector.clone(),
             target,
         })
     }
-    fn connector_for_job(&self, id: Uuid) -> io::Result<Arc<dyn Connector>> {
+    fn connector_for_job(&self, id: Uuid) -> io::Result<Arc<InstanceConnector>> {
         let job = self.storage.job(id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "job not recorded by this client")
         })?;
@@ -4482,16 +4505,19 @@ fn request_refusal_fields(reason: RefusalReason) -> (RefusalReason, Option<Strin
 /// caller-facing detail code and the connector's `retry_after_ms` hint for
 /// that code, which only a transient signing failure carries.
 async fn open_for_request(
-    connector: &dyn Connector,
+    connector: &InstanceConnector,
     id: Uuid,
+    initiator: &'static str,
 ) -> Result<Channel, (RefusalReason, Option<String>, Option<u64>)> {
-    Channel::open(connector, id).await.map_err(|reason| {
-        let (reason, detail) = request_refusal_fields(reason);
-        let retry_after_ms = detail
-            .as_deref()
-            .and_then(|code| connector.retry_after_ms(code));
-        (reason, detail, retry_after_ms)
-    })
+    Channel::open(connector, id, connector.handshake_context(initiator))
+        .await
+        .map_err(|reason| {
+            let (reason, detail) = request_refusal_fields(reason);
+            let retry_after_ms = detail
+                .as_deref()
+                .and_then(|code| connector.retry_after_ms(code));
+            (reason, detail, retry_after_ms)
+        })
 }
 
 fn prepare_refused(id: Uuid, reason: RefusalReason) -> PrepareReply {
