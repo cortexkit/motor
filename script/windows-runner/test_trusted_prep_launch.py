@@ -31,9 +31,12 @@ class RunnerTlsDependencyTests(unittest.TestCase):
         self.assertIn("schannel", packages)
         self.assertIn("ed25519-dalek", packages)
 
-    def test_linux_metrics_keeps_reqwest_rustls_tls(self):
+    def test_linux_metrics_uses_reqwest_rustls_with_hybrid_tls(self):
+        # Linux keeps rustls, on aws-lc with the hybrid post-quantum key
+        # exchange offered first; reqwest gets no built-in provider of its own.
         tree = self.cargo_tree("x86_64-unknown-linux-gnu", "features")
-        self.assertIn('reqwest feature "rustls-tls"', tree)
+        self.assertIn('reqwest feature "rustls-tls-webpki-roots-no-provider"', tree)
+        self.assertIn('rustls feature "prefer-post-quantum"', tree)
 
 
 class TrustedPrepDiagnosticTests(unittest.TestCase):
