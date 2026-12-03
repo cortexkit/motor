@@ -153,6 +153,9 @@ pub(crate) const RETURN_CAPABILITY: &str = "exec-remote-return/v1";
 pub(crate) const RETURN_CHUNKED_CAPABILITY: &str =
     cortexkit_exec_remote_types::RETURN_CHUNKED_CAPABILITY;
 
+/// The name the CortexKit apps and `ck` show for this module instead of its id.
+pub const DISPLAY_NAME: &str = "Remote Builds";
+
 pub fn manifest(module_id: &str) -> ModuleManifest {
     manifest_with_config(module_id, &Config::default())
 }
@@ -191,6 +194,8 @@ pub fn manifest_with_config(module_id: &str, config: &Config) -> ModuleManifest 
         provides.push(MACOS_CAPABILITY.into());
     }
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
+        .display_name(Some(DISPLAY_NAME.into()))
+        .expect("the display name is a valid constant")
         .trust_tier(Some(TrustTier::FirstParty))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .capabilities(Some(CapabilityDeclarations {
