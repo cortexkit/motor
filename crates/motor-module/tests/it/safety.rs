@@ -416,7 +416,7 @@ async fn transport_spy_filters_names_and_values_before_serialization() {
     assert!(run.env.keys().all(|k| motor_runner::allowed_env(k)));
 }
 #[test]
-fn test_control_fields_are_refused_at_main_config_load_even_if_disabled() {
+fn test_control_fields_are_refused_at_main_dev_config_load_even_if_disabled() {
     let scratch = ScratchDir::new("motor-config");
     let path = scratch.join("config.jsonc");
     for field in [
@@ -430,20 +430,23 @@ fn test_control_fields_are_refused_at_main_config_load_even_if_disabled() {
             serde_json::json!(false)
         };
         fs::write(&path, serde_json::json!({field: value}).to_string()).unwrap();
-        assert!(Config::load(&path).is_err(), "main accepted {field}");
+        assert!(
+            crate::DevConfig::load(&path).is_err(),
+            "main accepted {field}"
+        );
         fs::write(
             &path,
             serde_json::json!({"runner_instance":"e2e",field: value}).to_string(),
         )
         .unwrap();
-        Config::load(&path).unwrap();
+        crate::DevConfig::load(&path).unwrap();
     }
     fs::write(&path, "{\"runner_instance\":\"bad;command\"}").unwrap();
-    assert!(Config::load(&path).is_err());
-    fs::write(&path, "{\"direct_exec_max_timeout_secs\":\"wrong type\"}").unwrap();
-    assert!(Config::load(&path).is_err());
+    assert!(crate::DevConfig::load(&path).is_err());
+    fs::write(&path, "{\"direct_exec_max_timeout_secs\":7200}").unwrap();
+    assert!(crate::DevConfig::load(&path).is_err());
     fs::write(&path, "{\"unknown\":true}").unwrap();
-    assert!(Config::load(&path).is_err());
+    assert!(crate::DevConfig::load(&path).is_err());
 }
 #[tokio::test]
 async fn rejected_workspace_has_no_snapshot_and_unreachable_has_hash_within_bound() {

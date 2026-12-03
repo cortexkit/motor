@@ -43,10 +43,6 @@ async fn hosted_fence_probe_is_direct_only_and_uses_the_account_bearer() {
     let config = Config {
         broker_url: broker.config().broker_url,
         broker_token_source: crate::config::BrokerTokenSource::CkAccount,
-        hosted_repositories_placement_hint: Some(motor_lease::Placement {
-            host: "configured-canary-host".into(),
-            vm: Some("test-vm".into()),
-        }),
         ..direct_config(&f)
     };
     let daemon = Daemon::start_with_tokens(&f, config, "motor", Some(vault.client())).await;
@@ -58,7 +54,7 @@ async fn hosted_fence_probe_is_direct_only_and_uses_the_account_bearer() {
                 .request(
                     AFT_CHANNEL,
                     "hosted.fence_probe",
-                    json!({"mode":mode, "host":"test-host"}),
+                    json!({"mode":mode, "placement":{"host":"test-host", "vm":"test-vm"}}),
                 )
                 .await,
         );
@@ -70,7 +66,7 @@ async fn hosted_fence_probe_is_direct_only_and_uses_the_account_bearer() {
         .request(
             DIRECT_CHANNEL,
             "hosted.fence_probe",
-            json!({"mode":"release", "host":"test-host"}),
+            json!({"mode":"release", "placement":{"host":"test-host", "vm":"test-vm"}}),
         )
         .await;
     assert_eq!(reply.header.ty, FrameType::Response);
@@ -276,6 +272,7 @@ impl Daemon {
             )
         })
         .await;
+        let manifest = module::manifest_with_config(module_id, &config);
         let handler = Handler::new(config)
             .with_module_id(module_id)
             .with_motor(motor);
@@ -284,9 +281,8 @@ impl Daemon {
         } else {
             handler
         };
-        let module_id = module_id.to_owned();
         let boot = tokio::spawn(async move {
-            subc_client_rs::serve_with_handle(&path, module::manifest(&module_id), handler).await
+            subc_client_rs::serve_with_handle(&path, manifest, handler).await
         });
         let (mut stream, _) = listener.accept().await.unwrap();
         authenticate_server(
@@ -301,6 +297,7 @@ impl Daemon {
         let hello = read_frame(&mut stream).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: PROTOCOL_VERSION,
             subc_ops: Vec::new(),
             subc_capabilities: Vec::new(),
@@ -2040,6 +2037,65 @@ async fn cli_returns_the_timeout_code_when_the_runner_stops_the_command() {
         "{:?}",
         terminal.lines()
     );
+}
+
+#[tokio::test]
+async fn pinned_run_flag_sends_hint_and_disables_overflow_and_fallback() {
+    use crate::hosted::tests::harness::{Behavior, Harness};
+    let f = Fixture::new(Cut::None, 28).await;
+    let broker = Harness::new(Behavior::CompleteRun).await;
+    broker.lease_replies.lock().unwrap().push_back((
+        422,
+        json!({"error":"no_host_fits","max_vcpus":0,"max_mem_mib":0}),
+        "0",
+    ));
+    let config = Config {
+        admit_direct_exec: true,
+        ..broker.config()
+    };
+    let daemon = Daemon::start(&f, config).await;
+    assert_eq!(
+        daemon.bind(DIRECT_CHANNEL, direct()).await.header.ty,
+        FrameType::Response
+    );
+    let args = ["--placement", "canary-host/canary-vm", "--", "true"].map(str::to_owned);
+    let cli::Invocation::Run(args) = cli::parse_args(&args).unwrap() else {
+        panic!("expected a run")
+    };
+    let request = timed(&f, "true", 60);
+    let params = cli::run_params(
+        &request,
+        args.allow_spill,
+        args.hosted,
+        args.boat_only,
+        args.placement.as_ref(),
+    );
+    let mut frames = daemon
+        .send(DIRECT_CHANNEL, json!({"op":"exec.run", "params":params}))
+        .await;
+    let terminal = loop {
+        let frame = next(&mut frames).await;
+        assert_eq!(frame.header.ty, FrameType::StreamData, "{}", body(&frame));
+        if let Ok(StreamRecord::Terminal(terminal)) = serde_json::from_slice(&frame.body) {
+            break terminal;
+        }
+    };
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: motor_protocol::RefusalReason::RequestRejected
+        }
+    );
+    let bodies = broker.lease_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let lease: Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(
+        lease["placement_hint"],
+        json!({"host":"canary-host","vm":"canary-vm"})
+    );
+    assert_eq!(lease["allow_spill"], false);
+    assert_eq!(broker.runs.load(Ordering::SeqCst), 0);
+    assert!(f.proxy.frames.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

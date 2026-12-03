@@ -20,7 +20,7 @@ async fn terminal(mut stream: JobStream) -> TerminalRecord {
 }
 
 async fn rebook_wait_survives_restart(settle_at_shutdown: bool) {
-    let _clock = super::repository_routing_tests::HeldClock::new();
+    let _clock = super::pinned_routing_tests::HeldClock::new();
     let h = Harness::new(Behavior::Refuse("host_full")).await;
     let (scratch, repo) = committed_repo();
     let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
@@ -29,12 +29,12 @@ async fn rebook_wait_survives_restart(settle_at_shutdown: bool) {
     request.queue_wait_limit_s = Some(300);
     let stream = motor.run(request).unwrap();
     let id = stream.job_id;
-    super::repository_routing_tests::until("persisted re-book wait", || {
+    super::pinned_routing_tests::until("persisted re-book wait", || {
         motor.hosted_state(id).unwrap().runner_id(id) != id
     })
     .await;
     let fresh = motor.hosted_state(id).unwrap().runner_id(id);
-    super::repository_routing_tests::until("old booking released during re-book wait", || {
+    super::pinned_routing_tests::until("old booking released during re-book wait", || {
         motor.hosted_state(id).unwrap().pending_releases.is_empty()
     })
     .await;

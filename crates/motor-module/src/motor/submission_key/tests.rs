@@ -1,6 +1,6 @@
 use super::*;
+use crate::motor::pinned_routing_tests::{until, HeldClock};
 use crate::motor::queue_tests::{fixture_repo, ResubmitPeer};
-use crate::motor::repository_routing_tests::{until, HeldClock};
 use crate::transport::{Connector, Duplex};
 use crate::{Config, MacosRunner, WindowsRunner};
 use cortexkit_test_support::ScratchDir;

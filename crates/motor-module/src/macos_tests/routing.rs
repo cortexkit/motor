@@ -288,31 +288,21 @@ fn no_placement(h: &Harness) {
 }
 
 #[tokio::test]
-async fn macos_routes_directly_despite_all_hosted_settings_and_does_not_reserve_local_slots() {
+async fn macos_routes_directly_and_does_not_reserve_local_slots() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
-    for mode in 0..4 {
+    {
         let peer = Arc::new(Peer::new());
         let config = Config {
             macos_runner: Some(runner()),
-
-            hosted_repositories: if mode == 1 || mode == 3 {
-                vec![repo.to_str().unwrap().into()]
-            } else {
-                vec![]
-            },
 
             ..h.config()
         };
         let endpoint = config.macos_runner.clone().unwrap();
         let vault = crate::hosted_salt::tests::FakeVault::new(None);
-        let motor = Motor::with_connector(
-            config,
-            &scratch.0.join(format!("state-{mode}")),
-            peer.clone(),
-        )
-        .unwrap()
-        .with_module_secrets(vault.clone());
+        let motor = Motor::with_connector(config, &scratch.0.join("state"), peer.clone())
+            .unwrap()
+            .with_module_secrets(vault.clone());
         // The runner, not ck-motor, owns macOS admission. More than two concurrent
         // submissions must reach it rather than a local capacity refusal.
         let mut streams = Vec::new();
@@ -356,7 +346,6 @@ async fn macos_hosted_test_is_refused_without_placement_or_direct_connection() {
     let config = Config {
         macos_runner: Some(runner()),
 
-        hosted_repositories: vec![repo.to_str().unwrap().into()],
         ..h.config()
     };
     let motor = Motor::with_connector(config, &scratch.0.join("state"), peer.clone()).unwrap();

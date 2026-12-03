@@ -4,8 +4,9 @@
 //! when the broker's view goes stale.
 use crate::hosted_salt::tests::motor as test_motor;
 
-use super::repository_routing_tests::{
-    lease_bodies, lease_settlement_requests, request, terminal_without_more_time, until, HeldClock,
+use super::pinned_routing_tests::{
+    control_placement, lease_bodies, lease_settlement_requests, request,
+    terminal_without_more_time, until, HeldClock,
 };
 use super::*;
 use crate::hosted::{
@@ -563,8 +564,7 @@ async fn invalid_fleet_timeouts_and_no_host_fits_are_typed_without_a_direct_prob
 /// The runbook's 21-vCPU canary against the 78 GiB guest. Stopped, tenant 1
 /// advertises 79,872 - 2,048 = 77,824 MiB, and the broker's per-job rule
 /// needs `memory_max_mib(21)` = 75,264 MiB, so 21 is the largest placeable
-/// size. The canary, sent through a temporary `hosted_repositories` entry with
-/// `allow_spill: false`, is placed on the tenant cold, and again warm at an
+/// size. The pinned canary cannot overflow and is placed on the tenant cold, and again warm at an
 /// advertisement of exactly 75,264 MiB. At one MiB less the broker answers
 /// `no_capacity`, and the canary fails without any Run when its queue budget
 /// ends: the warm canary's failure outcome.
@@ -588,8 +588,7 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
     assert!(model.qualifies(21) && !model.qualifies(22));
     *tenant(&h) = Some(model);
     let (scratch, repo) = committed_repo();
-    let mut config = config(&h);
-    config.hosted_repositories = vec![repo.to_str().unwrap().into()];
+    let config = config(&h);
     let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
     let motor = test_motor(config, &scratch.0.join("state"), peer.clone()).unwrap();
     for (free_mem_mib, placed) in [
@@ -605,7 +604,20 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
         canary.weight_hint = Some(21);
         canary.timeout = Some(600);
         canary.queue_wait_limit_s = Some(1);
-        let stream = motor.run(canary).unwrap();
+        // Use the ordinary queue budget to exercise expiration at the boundary.
+        let stream = motor
+            .run_classified_keyed(
+                canary,
+                (None, None),
+                false,
+                false,
+                false,
+                false,
+                Some(control_placement()),
+                Default::default(),
+                (None, "direct".into()),
+            )
+            .unwrap();
         let id = stream.job_id;
         let job = tokio::spawn(records(stream));
         if !placed {

@@ -248,6 +248,7 @@ impl HealthCache {
             detail.push_str("; job state not confirmed yet");
         }
         HealthReport {
+            summary: None,
             status: if refusal.is_some() {
                 HealthStatus::Failing
             } else if degraded {

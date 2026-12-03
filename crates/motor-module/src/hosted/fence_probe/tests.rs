@@ -31,10 +31,6 @@ fn assert_broker_released(
 
 fn config(h: &Harness) -> Config {
     Config {
-        hosted_repositories_placement_hint: Some(Placement {
-            host: "configured-canary-host".into(),
-            vm: Some("test-vm".into()),
-        }),
         broker_token_source: crate::config::BrokerTokenSource::CkAccount,
         ..h.config()
     }
@@ -43,7 +39,10 @@ fn config(h: &Harness) -> Config {
 fn request(mode: Mode) -> Request {
     Request {
         mode,
-        host: "test-host".into(),
+        placement: Placement {
+            host: "test-host".into(),
+            vm: Some("test-vm".into()),
+        },
     }
 }
 
@@ -271,11 +270,9 @@ async fn pending_deadline_still_releases_original() {
 #[tokio::test]
 async fn invalid_vm_refuses_without_booking() {
     let h = Harness::new(Behavior::ConnectFailure).await;
-    let mut config = config(&h);
-    config.hosted_repositories_placement_hint = None;
-    let report = run(config, Some(tokens()), request(Mode::Release))
-        .await
-        .unwrap();
+    let mut request = request(Mode::Release);
+    request.placement.vm = None;
+    let report = run(config(&h), Some(tokens()), request).await.unwrap();
     assert_eq!(report.status, "refused");
     assert!(h.requests.lock().unwrap().is_empty());
 }

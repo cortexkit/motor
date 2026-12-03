@@ -1,4 +1,4 @@
-use super::repository_routing_tests::{request, until, HeldClock};
+use super::pinned_routing_tests::{request, until, HeldClock};
 use super::*;
 use crate::hosted::{
     boat_tests::committed_repo,
@@ -49,10 +49,7 @@ async fn hosted_wait(opt_in: bool) -> Vec<StreamRecord> {
         "30",
     ));
     let (scratch, repo) = committed_repo();
-    let config = Config {
-        hosted_repositories: vec![repo.to_str().unwrap().into()],
-        ..h.config()
-    };
+    let config = h.config();
     let root = scratch.0.join("state");
     let motor = test_motor(config.clone(), &root, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();
     let mut request = request(&repo).with_progress(opt_in);
@@ -179,10 +176,7 @@ async fn timed_progress_carries_the_assigned_job_id() {
     ));
     let (scratch, repo) = committed_repo();
     let motor = test_motor(
-        Config {
-            hosted_repositories: vec![repo.to_str().unwrap().into()],
-            ..h.config()
-        },
+        h.config(),
         &scratch.0.join("state"),
         Arc::new(NoSsh(AtomicUsize::new(0))),
     )
@@ -212,10 +206,7 @@ async fn fast_hosted_run_reports_id_immediately() {
     let _clock = HeldClock::new();
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
-    let config = Config {
-        hosted_repositories: vec![repo.to_str().unwrap().into()],
-        ..h.config()
-    };
+    let config = h.config();
     let motor = test_motor(
         config,
         &scratch.0.join("state"),
@@ -819,10 +810,7 @@ async fn hosted_heartbeats_reach_the_caller_as_queue_wait() {
         heartbeat(queued("memory", None)),
     ];
     let (scratch, repo) = committed_repo();
-    let config = Config {
-        hosted_repositories: vec![repo.to_str().unwrap().into()],
-        ..h.config()
-    };
+    let config = h.config();
     let motor = test_motor(
         config,
         &scratch.0.join("state"),

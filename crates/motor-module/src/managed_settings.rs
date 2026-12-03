@@ -1,0 +1,336 @@
+use std::{io, path::PathBuf};
+
+use serde::Deserialize;
+use serde_json::Value;
+use subc_client_rs::config::{
+    ConfigDeclareRequest, ConfigLayerSnapshot, ConfigReviewRefusal, ConfigReviewReply,
+    ConfigReviewRequest,
+};
+use subc_config::{
+    ApplyKind, FieldChange, Layer, LayerValue, RecordedValue, ReviewedTuple, Schema,
+    ValidationContext,
+};
+
+use crate::{config::SettingsError, Config, MacosRunner, WindowsRunner};
+
+pub(crate) struct Declaration {
+    user_file: String,
+    document: Value,
+    schema: Schema,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    admit_direct_exec: bool,
+    direct_exec_max_timeout_secs: u64,
+    network_routing: bool,
+    memory_sizes: bool,
+    allow_named_ignored_files: bool,
+    worktree_roots: Vec<PathBuf>,
+    windows_runners: Vec<WindowsRunner>,
+    macos_runner: Option<MacosRunner>,
+}
+
+impl Declaration {
+    pub(crate) fn new(user_file: PathBuf, default_worktree_roots: &[PathBuf]) -> io::Result<Self> {
+        let user_file = user_file
+            .into_os_string()
+            .into_string()
+            .map_err(|_| io::Error::other("the managed settings path must be valid UTF-8"))?;
+        let mut document: Value =
+            serde_json::from_str(include_str!("managed_settings.schema.json"))
+                .expect("the embedded settings schema is JSON");
+        document["properties"]["worktree_roots"]["default"] =
+            serde_json::to_value(default_worktree_roots).map_err(io::Error::other)?;
+        let schema = Schema::new(document.clone()).map_err(|error| {
+            io::Error::other(format!(
+                "invalid managed settings schema at {}: {:?}",
+                error.path, error.code
+            ))
+        })?;
+        Ok(Self {
+            user_file,
+            document,
+            schema,
+        })
+    }
+
+    pub(crate) fn request(&self) -> ConfigDeclareRequest {
+        ConfigDeclareRequest::new(self.document.clone(), &self.user_file, vec![])
+    }
+
+    pub(crate) fn candidate(
+        &self,
+        module: &str,
+        effective: Value,
+        launch: &Config,
+    ) -> Result<Config, Vec<String>> {
+        let validated = self
+            .tuple(module, &[LayerValue::new(Layer::User, effective)])
+            .map_err(|error| error.reasons)?;
+        config(validated.effective, launch).map_err(|error| vec![error.reason.to_string()])
+    }
+
+    pub(crate) fn review(
+        &self,
+        module: &str,
+        request: &ConfigReviewRequest,
+        launch: &Config,
+    ) -> ConfigReviewReply {
+        let result = (|| {
+            let layers = request
+                .layers
+                .iter()
+                .filter_map(|layer| layer.bytes.as_ref().map(|bytes| parse_layer(layer, bytes)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let tuple = self.tuple(module, &layers)?;
+            config(tuple.effective.clone(), launch).map_err(|error| {
+                ConfigReviewRefusal::new(
+                    "value_invalid",
+                    error.paths.into_iter().map(str::to_owned).collect(),
+                    vec![error.reason.to_string()],
+                )
+            })?;
+            Ok(review_fields(module, request, &tuple))
+        })();
+        match result {
+            Ok(fields) => ConfigReviewReply::new(fields, vec![]),
+            Err(error) => ConfigReviewReply::new(vec![], vec![error]),
+        }
+    }
+
+    fn tuple(
+        &self,
+        module: &str,
+        layers: &[LayerValue],
+    ) -> Result<ReviewedTuple, ConfigReviewRefusal> {
+        self.schema
+            .review_tuple(layers, &ValidationContext::new(module, None))
+            .map_err(|error| {
+                let reason = format!(
+                    "settings do not match the schema at {}: {:?}",
+                    error.path, error.code
+                );
+                ConfigReviewRefusal::new("value_invalid", vec![error.path], vec![reason])
+            })
+    }
+}
+
+fn config(effective: Value, launch: &Config) -> Result<Config, SettingsError> {
+    let settings: Settings = serde_json::from_value(effective).map_err(|error| SettingsError {
+        paths: vec![],
+        reason: io::Error::other(error),
+    })?;
+    let config = Config {
+        admit_direct_exec: settings.admit_direct_exec,
+        direct_exec_max_timeout_secs: settings.direct_exec_max_timeout_secs,
+        network_routing: settings.network_routing,
+        memory_sizes: settings.memory_sizes,
+        allow_named_ignored_files: settings.allow_named_ignored_files,
+        worktree_roots: settings.worktree_roots,
+        windows_runners: settings.windows_runners,
+        macos_runner: settings.macos_runner,
+        ..launch.clone()
+    };
+    config.validate_settings()?;
+    Ok(config)
+}
+
+fn parse_layer(
+    layer: &ConfigLayerSnapshot,
+    bytes: &[u8],
+) -> Result<LayerValue, ConfigReviewRefusal> {
+    let invalid =
+        |reason: &str| ConfigReviewRefusal::new("value_invalid", vec![], vec![reason.into()]);
+    let layer = layer
+        .layer
+        .known_layer()
+        .ok_or_else(|| invalid("unknown settings layer"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("settings must be valid UTF-8"))?;
+    let json = subc_jsonc::jsonc_to_json(text).map_err(|_| invalid("invalid JSONC settings"))?;
+    let value = serde_json::from_str(&json).map_err(|_| invalid("invalid JSON settings"))?;
+    Ok(LayerValue::new(layer, value))
+}
+
+fn review_fields(
+    module: &str,
+    request: &ConfigReviewRequest,
+    tuple: &ReviewedTuple,
+) -> Vec<FieldChange> {
+    use ApplyKind::{Live, ModuleRestart};
+    // Arrays are replaced as one field; the optional Mac's members are separate leaves.
+    let paths = [
+        ("/admit_direct_exec", Live),
+        ("/direct_exec_max_timeout_secs", Live),
+        ("/network_routing", Live),
+        ("/memory_sizes", Live),
+        ("/allow_named_ignored_files", Live),
+        ("/worktree_roots", Live),
+        ("/windows_runners", ModuleRestart),
+        ("/macos_runner/host", ModuleRestart),
+        ("/macos_runner/port", ModuleRestart),
+        ("/macos_runner/user", ModuleRestart),
+        ("/macos_runner/host_key", ModuleRestart),
+        ("/macos_runner/instance", ModuleRestart),
+        ("/macos_runner/state_root", ModuleRestart),
+    ];
+    paths
+        .into_iter()
+        .filter_map(|(path, apply)| {
+            let base = request.base.as_ref();
+            let old = base.and_then(|base| base.effective.pointer(path));
+            let new = tuple.effective.pointer(path);
+            let old_source = base
+                .and_then(|base| base.sources.get(path))
+                .copied()
+                .unwrap_or(Layer::Default);
+            let new_source = tuple.sources.get(path).copied().unwrap_or(Layer::Default);
+            if old == new && old_source == new_source {
+                return None;
+            }
+            let mut field = FieldChange::new(
+                module,
+                path,
+                RecordedValue::new(old.cloned().unwrap_or(Value::Null)),
+                RecordedValue::new(new.cloned().unwrap_or(Value::Null)),
+                apply,
+            );
+            field.old_source = old_source;
+            field.new_source = new_source;
+            Some(field)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use subc_client_rs::config::{ConfigLayer, ConfigStatus, ConfigView};
+
+    const HOST_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOQbca4geGC+qIj32MrwVGGuBxvSCm8EsEMRT41+YEW8";
+
+    fn declaration() -> Declaration {
+        Declaration::new(
+            "/config/cortexkit/motor.jsonc".into(),
+            &["/data/agent/worktrees".into()],
+        )
+        .unwrap()
+    }
+
+    fn review(
+        declaration: &Declaration,
+        user: Value,
+        base: Option<ConfigView>,
+    ) -> ConfigReviewReply {
+        declaration.review(
+            "motor",
+            &ConfigReviewRequest::new(
+                0,
+                vec![ConfigLayerSnapshot::file(
+                    "motor",
+                    ConfigLayer::User,
+                    &declaration.user_file,
+                    Some(serde_json::to_vec(&user).unwrap()),
+                )],
+                base,
+            ),
+            &Config::default(),
+        )
+    }
+
+    fn windows_runner() -> Value {
+        json!({"name":"desk","host":"desk.example","user":"runner","host_key":HOST_KEY,"instance":"win","state_root":"C:/runner/state"})
+    }
+
+    #[test]
+    fn review_distinguishes_live_settings_from_restart_fields_and_reports_sources() {
+        let declaration = declaration();
+        let default = declaration.tuple("motor", &[]).unwrap();
+        assert_eq!(
+            default.effective["worktree_roots"],
+            json!(["/data/agent/worktrees"])
+        );
+        assert!(default.effective.get("macos_runner").is_none());
+        let base = ConfigView::new(
+            0,
+            default.effective,
+            default.sources,
+            vec![],
+            ConfigStatus::Unstamped,
+        );
+        let response = review(
+            &declaration,
+            json!({
+                "allow_named_ignored_files":false,
+                "windows_runners":[windows_runner()],
+                "macos_runner":{"host":"mac.example","user":"motor","host_key":HOST_KEY,"instance":"mac","state_root":"/runner/state"},
+            }),
+            Some(base),
+        );
+        assert!(response.refusals.is_empty(), "{:?}", response.refusals);
+        let these: Vec<_> = response
+            .fields
+            .iter()
+            .map(|field| (field.path.as_str(), field.apply, field.new_source))
+            .collect();
+        assert_eq!(
+            these,
+            [
+                ("/allow_named_ignored_files", ApplyKind::Live, Layer::User),
+                ("/windows_runners", ApplyKind::ModuleRestart, Layer::User),
+                ("/macos_runner/host", ApplyKind::ModuleRestart, Layer::User),
+                (
+                    "/macos_runner/port",
+                    ApplyKind::ModuleRestart,
+                    Layer::Default
+                ),
+                ("/macos_runner/user", ApplyKind::ModuleRestart, Layer::User),
+                (
+                    "/macos_runner/host_key",
+                    ApplyKind::ModuleRestart,
+                    Layer::User
+                ),
+                (
+                    "/macos_runner/instance",
+                    ApplyKind::ModuleRestart,
+                    Layer::User
+                ),
+                (
+                    "/macos_runner/state_root",
+                    ApplyKind::ModuleRestart,
+                    Layer::User
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_and_apply_reject_the_same_cross_field_violation_and_unknown_keys() {
+        let declaration = declaration();
+        let collision = json!({
+            "windows_runners":[windows_runner()],
+            "macos_runner":{"host":"mac.example","user":"motor","host_key":HOST_KEY,"instance":"win","state_root":"/runner/state"},
+        });
+        for (settings, paths) in [
+            (
+                collision,
+                &["/windows_runners", "/macos_runner/instance"][..],
+            ),
+            (
+                json!({"broker_url":"https://example.invalid"}),
+                &["/broker_url"][..],
+            ),
+        ] {
+            let response = review(&declaration, settings.clone(), None);
+            assert!(response.fields.is_empty());
+            assert_eq!(response.refusals.len(), 1);
+            assert_eq!(response.refusals[0].paths, paths);
+            assert!(declaration
+                .candidate("motor", settings, &Config::default())
+                .is_err());
+        }
+    }
+}

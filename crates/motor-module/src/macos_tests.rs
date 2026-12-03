@@ -92,10 +92,6 @@ fn macos_config_validates_account_endpoint_and_distinct_instances() {
     invalid.runner_instance = instance.clone();
     assert!(invalid.validate().is_err());
     let mut invalid = config.clone();
-    invalid.windows_runner_instance = Some(instance.clone());
-    invalid.windows_runner_state_root = Some("/windows".into());
-    assert!(invalid.validate().is_err());
-    let mut invalid = config.clone();
     let macos = config.macos_runner.as_ref().unwrap();
     invalid.windows_runners.push(crate::WindowsRunner {
         name: "windows".into(),

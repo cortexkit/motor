@@ -114,16 +114,14 @@ pub struct HostedJobState {
     /// stored lease body that older clients decode with a strict schema.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) boat_only: bool,
-    /// Selected by hosted_repositories, rather than a spill or manual test.
-    /// Persist the decision so retries and restarts cannot enable local fallback.
+    /// A pinned hosted route. Keep the serialized field name so older modules
+    /// continue to enforce this route's placement and no-overflow rules.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) repository_routed: bool,
-    /// The configured placement for a repository-routed job. Save it before
-    /// leasing so a restart or config change cannot unpin the job or enable
-    /// the no_host_fits correction to the build server.
+    /// The pinned placement, persisted before leasing with its original field name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) repository_placement_hint: Option<Placement>,
-    /// Selected by the global fleet route. Persist alongside repository routing
+    /// Selected by the global fleet route. Persist alongside pinned routing
     /// so capacity waits and pre-Run correction survive configuration changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) fleet_routed: bool,
@@ -864,6 +862,19 @@ pub(crate) fn valid_hint(placement: &Placement) -> bool {
         .strip_prefix("boat:")
         .unwrap_or(&placement.host);
     motor_lease::valid_name(host) && placement.vm.as_deref().is_some_and(motor_lease::valid_name)
+}
+
+pub(crate) fn parse_placement(value: &str) -> Result<Placement, String> {
+    let invalid = || format!("expected a broker placement HOST/VM, got {value:?}");
+    let (host, vm) = value.split_once('/').ok_or_else(invalid)?;
+    let placement = Placement {
+        host: host.into(),
+        vm: Some(vm.into()),
+    };
+    if !valid_hint(&placement) {
+        return Err(invalid());
+    }
+    Ok(placement)
 }
 /// The first member of a lease body that CLOUD's lease parser refuses with
 /// 400 `bad_request`, or `None` when it accepts the body. It mirrors the

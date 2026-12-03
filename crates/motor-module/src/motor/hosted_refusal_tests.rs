@@ -1,4 +1,4 @@
-use super::repository_routing_tests::until;
+use super::pinned_routing_tests::until;
 use super::*;
 use crate::hosted::boat_tests::{committed_repo, records};
 use crate::hosted::tests::harness::{Behavior, Harness, NoSsh};
@@ -18,10 +18,7 @@ async fn hosted_status_reports_held_lease_and_no_host_fits_without_connecting() 
     ));
     let (scratch, repo) = committed_repo();
     let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
-    let config = Config {
-        hosted_repositories: vec![repo.to_str().unwrap().into()],
-        ..h.config()
-    };
+    let config = h.config();
     let motor = test_motor(config, &scratch.0.join("state"), ssh.clone()).unwrap();
     let stream = motor.run(Harness::request(&repo)).unwrap();
     let id = stream.job_id;

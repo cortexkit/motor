@@ -1,6 +1,6 @@
 use motor_module::{
-    module::{manifest_with_config, Handler, DEFAULT_MODULE_ID},
-    Config,
+    module::{manifest, Handler, DEFAULT_MODULE_ID},
+    DevConfig,
 };
 use std::{io, path::PathBuf, sync::Arc};
 
@@ -61,7 +61,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut args = args.into_iter();
     let mut connection = None;
-    let mut config_path = std::env::var_os("CK_MOTOR_CONFIG").map(PathBuf::from);
+    let mut config_path = None;
+    let mut dev_config_path = None;
     let mut print = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -72,29 +73,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ))
             }
             "--config" => {
+                // The daemon registration passes this argument for rollback.
+                // Only the daemon reads the managed settings file.
                 config_path = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| io::Error::other("--config needs a path"))?,
                 ))
+            }
+            "--dev-config" => {
+                dev_config_path =
+                    Some(PathBuf::from(args.next().ok_or_else(|| {
+                        io::Error::other("--dev-config needs a path")
+                    })?))
             }
             "--print-manifest" => print = true,
             _ => return Err(io::Error::other(format!("unknown option {arg}")).into()),
         }
     }
     let id = std::env::var("SUBC_MODULE_ID").unwrap_or_else(|_| DEFAULT_MODULE_ID.into());
-    let config = match config_path.as_deref() {
-        Some(path) => Config::load(path)?,
-        None => Config::default(),
-    };
-    let manifest = manifest_with_config(&id, &config);
+    let manifest = manifest(&id);
     if print {
         println!("{}", serde_json::to_string(&manifest)?);
         return Ok(());
     }
-    let connection = connection
-        .ok_or_else(|| io::Error::other("usage: ck-motor --subc FILE [--config FILE]"))?;
+    let user_file =
+        PathBuf::from(cortexkit_store_types::resolve_config_home()).join("cortexkit/motor.jsonc");
+    validate_config_path(config_path.as_deref(), &user_file)?;
+    let connection = connection.ok_or_else(|| {
+        io::Error::other("usage: ck-motor --subc FILE [--config FILE] [--dev-config FILE]")
+    })?;
+    let dev_config = match dev_config_path.as_deref() {
+        Some(path) if path == user_file => {
+            return Err(io::Error::other(
+                "--dev-config must not name the daemon-managed settings file",
+            )
+            .into())
+        }
+        Some(path) => DevConfig::load(path)?,
+        None => DevConfig::default(),
+    };
     let resolver = Arc::new(motor_module::vault::VaultResolver::new(connection.clone()));
-    let handler = Handler::new(config)
+    let handler = Handler::new(dev_config.into_config())
+        .with_managed_settings(user_file)?
         .with_module_id(id.clone())
         .with_credentials(resolver.clone())
         .with_module_secrets(resolver)
@@ -102,7 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             connection.clone(),
             id.clone(),
         )))
-        .with_engram_catalog(config_path);
+        .with_engram_catalog();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let result = tokio::select! {
@@ -117,6 +137,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The SDK's end hook covers normal GOODBYE/EOF; this also covers wire errors.
     handler.shutdown().await;
     result?;
+    Ok(())
+}
+
+fn validate_config_path(
+    path: Option<&std::path::Path>,
+    user_file: &std::path::Path,
+) -> io::Result<()> {
+    if !user_file.is_absolute() {
+        return Err(io::Error::other(
+            "Remote Builds requires an absolute CortexKit config home",
+        ));
+    }
+    if let Some(path) = path.filter(|path| *path != user_file) {
+        return Err(io::Error::other(format!(
+            "--config names {}, but the daemon-managed settings file is {}",
+            path.display(),
+            user_file.display(),
+        )));
+    }
     Ok(())
 }
 

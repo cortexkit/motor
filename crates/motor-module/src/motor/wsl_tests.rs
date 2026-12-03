@@ -22,17 +22,14 @@ async fn wsl_agent_exec_run_refuses_every_field_before_all_route_states() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
-    for route in ["off", "hosted", "fleet", "repository", "forced"] {
+    for route in ["fleet", "pinned", "forced"] {
         for probe in [
             Probe::Interop,
             Probe::InteropLate,
             Probe::DistroName,
             Probe::Release,
         ] {
-            let mut config = h.config();
-            if route == "repository" {
-                config.hosted_repositories = vec![repo.display().to_string()];
-            }
+            let config = h.config();
             let state = scratch.0.join(format!("wsl-{route}-{probe:?}"));
             let mut motor = Motor::with_connector(config, &state, peer.clone()).unwrap();
             motor.wsl = Checks::test(probe).with_canonicalize(aliases);
@@ -50,6 +47,16 @@ async fn wsl_agent_exec_run_refuses_every_field_before_all_route_states() {
                     let stream = if route == "forced" {
                         motor
                             .run_direct_hosted(request, None, Default::default())
+                            .unwrap()
+                    } else if route == "pinned" {
+                        motor
+                            .run_direct_pinned(
+                                request,
+                                None,
+                                Default::default(),
+                                None,
+                                super::pinned_routing_tests::control_placement(),
+                            )
                             .unwrap()
                     } else {
                         // Use the same request parsing and agent entry point as exec.run.
@@ -143,11 +150,8 @@ async fn wsl_non_drive_paths_use_normal_validation_including_fleet_path_refusals
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
-    for route in ["off", "hosted", "fleet", "repository", "forced"] {
-        let mut config = h.config();
-        if route == "repository" {
-            config.hosted_repositories = vec![repo.display().to_string()];
-        }
+    for route in ["fleet", "pinned", "forced"] {
+        let config = h.config();
         let state = scratch.0.join(format!("wsl-negative-{route}"));
         let mut motor = Motor::with_connector(config, &state, peer.clone()).unwrap();
         for (path, probe) in [
@@ -162,6 +166,16 @@ async fn wsl_non_drive_paths_use_normal_validation_including_fleet_path_refusals
             let stream = if route == "forced" {
                 motor
                     .run_direct_hosted(request, None, Default::default())
+                    .unwrap()
+            } else if route == "pinned" {
+                motor
+                    .run_direct_pinned(
+                        request,
+                        None,
+                        Default::default(),
+                        None,
+                        super::pinned_routing_tests::control_placement(),
+                    )
                     .unwrap()
             } else {
                 let returns = take_return_request(&mut request).unwrap();

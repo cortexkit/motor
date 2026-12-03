@@ -300,7 +300,7 @@ The credential vault controls Remote Builds' use of the runner signing key. If t
 
 ## Settings
 
-Remote Builds reads its settings from `motor.jsonc` in the CortexKit config folder: `~/.config/cortexkit/motor.jsonc` on macOS and Linux, and the same path inside your WSL2 Linux environment on Windows. The file is JSONC, so comments are allowed. Every setting is optional. A key Remote Builds doesn't recognise stops the file from loading, so check spelling carefully. Settings are read when the module starts.
+The CortexKit daemon manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit config folder: `~/.config/cortexkit/motor.jsonc` on macOS and Linux, and the same path inside your WSL2 Linux environment on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart, except the Windows and macOS runner settings, which apply when Remote Builds restarts. An invalid change is refused and the previous settings stay in effect.
 
 An example that turns on direct runs and network jobs, and adds a Windows runner:
 
@@ -376,7 +376,7 @@ The Windows machines Remote Builds can send Windows jobs to, in the order to try
 - `state_root`: the runner's state folder on that machine, as an absolute path or a drive-letter path with forward slashes, such as `C:/ProgramData/MotorRunner/state`.
 - `max_concurrent`: how many jobs to send to this runner at once. Default `1`.
 
-Default: empty, so Windows jobs are refused as `platform_unsupported`.
+Default: empty, so Windows jobs are refused as `platform_unsupported`. Changes apply after Remote Builds restarts.
 
 Set it when you have installed a Windows runner and want agents or `ck motor run --platform windows` to use it. The runner's account must accept Remote Builds' signing key; see [Set up the runner key](#set-up-the-runner-key). Copy `host_key` from the machine itself, not from a first connection you haven't verified.
 
@@ -391,7 +391,7 @@ The Mac Remote Builds sends macOS jobs to. It has:
 - `instance`: the runner instance name used when the runner was installed. It must differ from every Windows runner's `instance`.
 - `state_root`: the runner's state folder on the Mac, as an absolute path.
 
-Default: not set, so macOS jobs are refused as `platform_unsupported`.
+Default: not set, so macOS jobs are refused as `platform_unsupported`. Changes apply after Remote Builds restarts.
 
 Set it when you have installed motor's macOS runner on a Mac and want agents or `ck motor run --platform macos` to use it. The `motor` account must accept Remote Builds' signing key; see [Set up the runner key](#set-up-the-runner-key).
 

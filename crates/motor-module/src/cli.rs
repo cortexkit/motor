@@ -238,6 +238,7 @@ pub struct RunArgs {
     pub allow_spill: bool,
     pub hosted: bool,
     pub boat_only: bool,
+    pub placement: Option<motor_lease::Placement>,
 }
 
 /// Parse the words after `ck motor run`. An option takes its value as the
@@ -260,6 +261,17 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
             }
             if parsed.hosted && parsed.allow_spill {
                 return Err("--hosted and --allow-spill cannot be combined".into());
+            }
+            if parsed.placement.is_some() {
+                if parsed.hosted || parsed.boat_only || parsed.allow_spill {
+                    return Err("--placement cannot be combined with --hosted, --boat-only, or --allow-spill".into());
+                }
+                if !matches!(
+                    parsed.platform,
+                    None | Some(motor_protocol::Platform::Linux)
+                ) {
+                    return Err("--placement requires a Linux job".into());
+                }
             }
             if parsed.boat_only {
                 if parsed.net {
@@ -332,6 +344,7 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                 | "--record-file"
                 | "--return-path"
                 | "--return-max-bytes"
+                | "--placement"
         ) {
             return Err(if word.starts_with('-') {
                 format!("unknown option {word}")
@@ -347,6 +360,7 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                 .ok_or_else(|| format!("{name} needs a value"))?,
         };
         match name {
+            "--placement" => parsed.placement = Some(crate::hosted::parse_placement(&value)?),
             "--platform" => {
                 parsed.platform = Some(match value.as_str() {
                     "linux" => motor_protocol::Platform::Linux,
@@ -2101,6 +2115,7 @@ pub struct SubcClient {
     allow_spill: bool,
     hosted: bool,
     boat_only: bool,
+    placement: Option<motor_lease::Placement>,
 }
 
 struct ClientRoute {
@@ -2136,6 +2151,7 @@ impl SubcClient {
             allow_spill: false,
             hosted: false,
             boat_only: false,
+            placement: None,
         })
     }
 
@@ -2252,17 +2268,13 @@ impl ExecClient for SubcClient {
         self.return_workspace.as_deref()
     }
     async fn run(&self, request: &RunRequest) -> Result<Box<dyn RecordStream>, SubmitError> {
-        let mut params = serde_json::to_value(request.clone().with_progress(true))
-            .expect("serializable request");
-        if self.allow_spill {
-            params["allow_spill"] = json!(true);
-        }
-        if self.hosted {
-            params["hosted"] = json!(true);
-        }
-        if self.boat_only {
-            params["boat_only"] = json!(true);
-        }
+        let params = run_params(
+            request,
+            self.allow_spill,
+            self.hosted,
+            self.boat_only,
+            self.placement.as_ref(),
+        );
         self.subscribe("exec.run", params, None).await
     }
 
@@ -2315,6 +2327,30 @@ impl ExecClient for SubcClient {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+}
+
+pub(crate) fn run_params(
+    request: &RunRequest,
+    allow_spill: bool,
+    hosted: bool,
+    boat_only: bool,
+    placement: Option<&motor_lease::Placement>,
+) -> serde_json::Value {
+    let mut params =
+        serde_json::to_value(request.clone().with_progress(true)).expect("serializable request");
+    for (flag, enabled) in [
+        ("allow_spill", allow_spill),
+        ("hosted", hosted),
+        ("boat_only", boat_only),
+    ] {
+        if enabled {
+            params[flag] = json!(true);
+        }
+    }
+    if let Some(placement) = placement {
+        params["placement"] = json!(placement);
+    }
+    params
 }
 
 pub(crate) struct QueuedStream(pub(crate) mpsc::UnboundedReceiver<Result<Vec<u8>, StreamFailure>>);
@@ -2406,6 +2442,7 @@ async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
     client.allow_spill = args.allow_spill;
     client.hosted = args.hosted;
     client.boat_only = args.boat_only;
+    client.placement = args.placement;
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     drive_run_recorded(
@@ -2477,20 +2514,25 @@ pub async fn hosted_check_main(args: &[String]) -> u8 {
 pub async fn hosted_fence_probe_main(args: &[String]) -> u8 {
     use crate::hosted::fence_probe::{Mode, Report, Request, CALL_TIMEOUT};
     let request = match args {
-        [mode, host]
-            if matches!(mode.as_str(), "release" | "replace") && motor_lease::valid_name(host) =>
-        {
+        [mode, placement] if matches!(mode.as_str(), "release" | "replace") => {
+            let placement = match crate::hosted::parse_placement(placement) {
+                Ok(placement) if motor_lease::valid_name(&placement.host) => placement,
+                _ => {
+                    eprintln!("hosted-fence-probe: expected a tenant placement HOST/VM");
+                    return EXIT_USAGE;
+                }
+            };
             Request {
                 mode: if mode == "release" {
                     Mode::Release
                 } else {
                     Mode::Replace
                 },
-                host: host.clone(),
+                placement,
             }
         }
         _ => {
-            eprintln!("usage: ck motor hosted-fence-probe release|replace HOST");
+            eprintln!("usage: ck motor hosted-fence-probe release|replace HOST/VM");
             return EXIT_USAGE;
         }
     };
@@ -3098,6 +3140,7 @@ mod tests {
                 allow_spill: false,
                 hosted: false,
                 boat_only: false,
+                placement: None,
             }
         );
         assert_eq!(command_line(&args.command), "cargo test -p x");

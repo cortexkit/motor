@@ -15,6 +15,7 @@ mod health_cache;
 mod hosted;
 mod hosted_salt;
 pub mod logging;
+mod managed_settings;
 pub mod module;
 mod motor;
 mod return_paths;
@@ -25,7 +26,7 @@ mod transport;
 pub mod vault;
 mod wsl;
 
-pub use config::{BrokerTokenSource, Config, MacosRunner, WindowsRunner};
+pub use config::{BrokerTokenSource, Config, DevConfig, MacosRunner, WindowsRunner};
 pub use hosted::account::AccountTokens;
 pub use hosted::{BillingStatus, HostedJobState};
 pub use motor::{JobStream, Motor};

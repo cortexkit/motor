@@ -13,20 +13,20 @@ components. They do not ship in this repository.
 
 ## Placement
 
-- Module ID `ck-motor`, installed as a reserved module, not a shell-accessible
+- Module ID `motor`, installed as a reserved module, not a shell-accessible
   provider.
 - Program: the absolute installed path of the `ck-motor` binary, built with
   `scripts/build-ck-motor-card.sh`. Do not point
   the placement at a binary inside a development checkout.
-- Arguments: `--subc <daemon-connection-file>`, and optionally
-  `--config <JSONC file>`. `CK_MOTOR_CONFIG` names the config file when
-  `--config` is absent.
-- Environment: the daemon supplies `SUBC_MODULE_ID=ck-motor` and the launch
+- Arguments: `--subc <daemon-connection-file>`. The daemon also passes
+  `--config <config home>/cortexkit/motor.jsonc` for rollback. The current module
+  checks the path but never opens it.
+- Environment: the daemon supplies `SUBC_MODULE_ID=motor` and the launch
   nonce. `PATH` must reach `ssh` and `git`. `HOME` and `XDG_DATA_HOME` locate the
   development storage fallback. No runner secret is passed in the environment.
-- The manifest's `capabilities.provides` is `["exec-remote/v1", "flow-scopes/v1",
-  "exec-remote-return/v1", "exec-remote-return/v2"]`, plus `exec-remote-windows/v1` when a Windows runner
-  is configured and `exec-remote-net/v1` when `network_routing` is on.
+- The module registers not ready with a settings-independent manifest. It
+  publishes settings-dependent capabilities in a catalog update and becomes
+  ready once it has applied its first settings view and opened storage.
 - Operations: `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`,
   `workspace.prepare` and `workspace.drop`.
 - Requires SubC daemon **0.36.35 or newer**. The module uses subc-client-rs
@@ -212,24 +212,22 @@ Envelope and telemetry coverage:
 
 ## Configuration
 
-The config file is JSONC. Unknown keys are refused. All keys are optional.
+The daemon manages `<config home>/cortexkit/motor.jsonc` and sends complete
+settings views to ck-motor. All eight keys are optional and user-wide. Invalid
+changes are refused without replacing the current settings. If the daemon does
+not advertise support for managed settings, ck-motor stays not ready and does
+not read the file itself.
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `runner_instance` | `main` | Storage namespace and legacy runner instance for follow-ups to persisted pre-cutover direct jobs; never selects a runner for a new Linux job. |
-| `windows_runner_instance`, `windows_runner_state_root` | absent | Legacy Windows runner instance and absolute state root. Set both or neither; the instance must differ from `runner_instance`. Used when `windows_runners` is empty. |
-| `windows_runners` | `[]` (omitted) | Ordered Windows endpoints: `name`, `host`, `port` (22), `user`, pinned OpenSSH `host_key`, `instance`, `state_root` (absolute POSIX or drive-letter path), `max_concurrent` (1). Takes precedence over the legacy pair. See [windows-jobs.md](windows-jobs.md). |
-| `worktree_roots` | `cortexkit/alfonso/worktrees` under the data home, or `[]` without a data home | Absolute roots under which linked worktrees are recognised as task workspaces. |
-| `hosted_repositories` | `[]` (omitted) | Absolute main-checkout repository roots whose Linux leases use repository-specific placement policy. See [repository routing](#hosted-repository-routing). |
-| `hosted_repositories_placement_hint` | absent (omitted) | Optional `{ "host": "control-host", "vm": "t1" }` placement hint for repository-routed leases only. Both names must follow the broker grammar; `vm` cannot be null. Hinted jobs never fall back to the build server. |
-| `hosted_repositories_placement_hints` | `{}` (omitted) | Map from absolute repository roots listed in `hosted_repositories` to `{ "host": "control-host", "vm": "t1" }` placement hints. Each entry overrides `hosted_repositories_placement_hint` for that repository, with the same name requirements. |
-| `network_routing` | `false` | Forward a caller's request for outbound network. When off, such requests are refused with `network_unsupported`. |
-| `memory_sizes` | `false` (omitted) | Accept Linux and Windows `memory_mib` requests and list `exec-remote-memory/v1`. |
-| `allow_named_ignored_files` | `false` (omitted) | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). This is a user setting with no per-project override. When enabled, `ck-motor` advertises `named_ignored_files`. |
-| `admit_direct_exec` | `false` | Admit direct local callers (`ck motor run`) for their own jobs. |
-| `direct_exec_max_timeout_secs` | `7200` | Longest timeout a direct run may ask for. |
-| `ssh_config_override` | absent | Test control: an SSH config file used instead of the vault-backed identity. |
-| `inject_tree_hash_mismatch`, `inject_snapshot_failure` | `false` | Test controls that force a tree-hash mismatch or a snapshot failure. |
+| Key | Default | Applies | Meaning |
+| --- | --- | --- | --- |
+| `admit_direct_exec` | `false` | Live | Admit direct local callers (`ck motor run`) for their own jobs. |
+| `direct_exec_max_timeout_secs` | `7200` | Live | Longest timeout a direct run may ask for. |
+| `network_routing` | `false` | Live | Allow outbound network when a Linux job asks for it. |
+| `memory_sizes` | `false` | Live | Accept Linux and Windows `memory_mib` requests. |
+| `allow_named_ignored_files` | `false` | Live | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). |
+| `worktree_roots` | `cortexkit/alfonso/worktrees` under the data home, or `[]` without a data home | Live | Absolute roots under which linked worktrees are recognised as task workspaces. |
+| `windows_runners` | `[]` | Module restart | Ordered Windows endpoints: `name`, `host`, `port` (22), `user`, pinned OpenSSH `host_key`, `instance`, `state_root` (absolute POSIX or drive-letter path), `max_concurrent` (1). See [windows-jobs.md](windows-jobs.md). |
+| `macos_runner` | Not set | Module restart | Optional Mac endpoint: `host`, `port` (22), `user` (`motor`), pinned OpenSSH `host_key`, `instance`, and absolute `state_root`. |
 
 The data home is the absolute `$XDG_DATA_HOME`, or `$HOME/.local/share` if
 `$XDG_DATA_HOME` is unset, empty or relative (as required by the XDG
@@ -237,8 +235,14 @@ specification). With neither variable set to an absolute path, ck-motor has
 no default worktree root and refuses to open its default storage, naming both
 variables in the error.
 
-The three test controls are refused when `runner_instance` is `main`, so a
-production configuration cannot weaken authentication or fake failures.
+Development launches may pass `--dev-config FILE`, a separate JSONC file with
+`runner_instance` (default `main`), `broker_url` (default the production broker),
+`broker_token_source` (default `ck_account`), and the test controls
+`ssh_config_override`, `inject_tree_hash_mismatch` and `inject_snapshot_failure`.
+The test controls and `broker_token_source: fake` are refused on instance
+`main`. Production launches do not pass `--dev-config`. Operator commands use
+the running module's launch configuration; `hosted-fence-probe` requires an
+explicit broker URL and takes a `HOST/VM` placement argument.
 
 An ordinary job's explicit `queue_wait_limit_s` always wins. Without one, the
 budget is 30 minutes regardless of the job's execution timeout. The execution
@@ -247,13 +251,9 @@ Gate jobs keep their fixed 30-minute budget regardless of the request's queue
 limit or execution timeout. The resolved budget is stored per job and reused
 after restart. Test: `ordinary_two_vcpu_linux_job_defaults_to_thirty_minutes`.
 
-The legacy config keys `hosted_runners`, `hosted_fleet_routing`,
-`spill_to_hosted`, `spill_after_s`, `spill_max_vcpus`, `spill_avoid_host` and
-`queue_wait_limit_s` are accepted but ignored and never serialized, as is
-`shadow_to_hosted`. Every new Linux job requires a hosted lease; a refusal
-retains its typed reason rather than selecting a direct runner. Unrecognized
-keys still fail loading. Test:
-`legacy_direct_linux_config_keys_load_but_cannot_select_a_runner`.
+Every new Linux job requires a hosted lease; a refusal retains its typed
+reason rather than selecting a direct runner. To pin an operator canary rather
+than a checkout, see [pinned hosted runs](#pinned-hosted-runs).
 
 Source: `crates/motor-module/src/config.rs`.
 
@@ -725,8 +725,7 @@ stores the checkout elsewhere
 
 **Chunked returned files.** A request that also sets `return_chunked` defaults
 to 10 MiB of files (64 paths at most) instead of 256 KiB. `return_max_bytes`
-then defaults to 10,485,760. With ck-motor's `return_large` switch on (off by
-default), callers may request up to 128 MiB (134,217,728 bytes) on Linux,
+then defaults to 10,485,760. Callers may request up to 128 MiB (134,217,728 bytes) on Linux,
 Windows and macOS when the runner chosen for the job advertises it. Above
 262,144 bytes, `return_max_bytes` is allowed only with `return_chunked`.
 Instead of `return_result`, the stream
@@ -761,8 +760,8 @@ existing 256 KiB cap and job-history retention.
 ck-motor lists `exec-remote-return/v2` next to v1, and a caller sets
 `return_chunked` only for a module that lists it. The runner advertises
 support with `return_chunked` in its Hello and its ceiling with
-`return_chunked_max_bytes` (absent means 10 MiB). With `return_large` on,
-ck-motor also lists `exec-remote-return/v3`. If the runner chosen for the job
+`return_chunked_max_bytes` (absent means 10 MiB). ck-motor also lists
+`exec-remote-return/v3`. If the runner chosen for the job
 advertises a smaller ceiling than requested, the job is refused before Run,
 never reduced to a smaller limit. A runner without chunked support gets no
 Run: the job is refused before start as
@@ -993,150 +992,23 @@ file. CLI unit tests: `secret_file_is_private_new_and_never_overwrites`,
 `cancel_never_accepts_an_argv_secret_or_echoes_it`,
 `cancel_line_names_each_way_a_job_can_have_ended`.
 
-## Hosted repository routing
+## Pinned hosted runs
 
-`hosted_repositories` selects repository-specific placement policy for Linux
-leases. All other Linux jobs also require hosted leases. Matching uses the resolved `repository_root`, not
-the workspace key: the main checkout, linked worker worktrees and linked gate
-checkouts share that identity. Independent clones have different identities and
-must be listed separately. Paths are canonicalized for comparison; entries must
-be absolute. The empty default is omitted from serialized Config so older clients
-with closed schemas can still read it.
+For an operator canary, use `ck motor run --placement HOST/VM -- COMMAND...`.
+The flag applies to one Linux run. The job requests a hosted lease with that
+exact `{host, vm}` placement hint and `allow_spill: false`; it cannot overflow
+or fall back to another runner. Other jobs in the same checkout use normal fleet
+placement. The broker name grammar applies to both names.
 
-Both agent and direct jobs for a listed repository request a lease. The lease
-sends `avoid_host: null` and `allow_spill: false`, restricting placement to registered
-hosts rather than Boat. A hosted refusal never falls back to a direct Linux
-runner. Windows stays on its direct runner. Outbound-network jobs can use
-hosted leases: the request's `net` flag must match the signed lease claim, and
-`network_routing` must still be enabled. Unlisted ordinary jobs use fleet leases;
-the broker decides whether their capacity can overflow to Boat.
+The hint is saved with the job before leasing. Capacity and provisioning replies
+retry the same booking within the queue-wait budget, and a pinned placement never
+becomes a warm hint for other jobs. A `no_host_fits` reply refuses the run before
+it starts. The request's network flag must still match the signed lease, and
+outbound network requests require `network_routing`.
 
-Set `hosted_repositories_placement_hint` to send exactly that `{host, vm}` hint
-on repository-routed leases, overriding any cached warm placement. The setting
-is omitted from serialized Config when unset, so older clients with closed
-schemas can still read the default config. Fleet-routing leases
-never inherit the setting, and placements from hinted jobs are not cached as warm
-hints for other jobs. The hint is saved with the job's route before leasing, so
-retries and restarts retain it even if the config changes. With a broker host
-marked `explicit_only`, only a hint naming that host admits the job there; if it
-does not fit, the broker returns retryable `no_capacity` rather than choosing
-another host. Such a refusal waits and retries within the normal queue budget.
-A hinted repository job never corrects to the build server, even on
-`no_host_fits`, and still sends `allow_spill: false` so it cannot run on Boat.
-
-Use `hosted_repositories_placement_hints` to give individual repositories their
-own `{host, vm}` hints. Keys must be absolute roots listed in
-`hosted_repositories`. An entry overrides `hosted_repositories_placement_hint`
-for its repository; listed repositories without an entry keep the shared hint.
-The map is omitted from serialized Config when empty. Jobs from repositories
-not listed in `hosted_repositories` ignore it; the broker places those as
-usual.
-
-For a repository-routed job, broker `503 no_capacity` responses wait for
-`Retry-After` (seconds, clamped to 1–30 seconds; missing or invalid means one
-second) before retrying the identical request, including its job ID. Capacity
-and `202 provisioning` retries share one queue-wait deadline. Exhaustion yields
-a typed retryable refusal, never local execution. The broker can grant a lease
-from a stale view of the host, which then refuses the job as full (`host_full`,
-or `capacity`). When a registered host refuses the job as full before Run,
-ck-motor releases the refused booking and re-books an unpinned job under a fresh
-lease job ID after a short placement wait. A fresh lease job ID is needed because
-the broker never places a job ID again on a host it was moved away from. The new
-lease carries the same queue key as the first, so the job keeps its place in the
-broker's queue. The request is otherwise unchanged, including `allow_spill` and
-`avoid_host`; normal fresh-lease rules may select any eligible host or Boat.
-Callers keep their original job ID for status, attach, secrets and cancel. All
-re-books share the original queue-wait deadline. Old bookings are released durably
-in the background, including after restart; a stalled release does not block the
-new booking or its terminal.
-Repository-pinned jobs continue waiting on the same server and lease ID. Capacity
-waits do not consume transport-placement attempts. Exhaustion reports `runner_full`
-with the last capacity cause and `ran: none`, so it is safe to resubmit. After a
-module restart, an unsent submission is instead settled and retired with
-`LostToRestart` (`ran: none`), not resumed with a new key.
-Broker connection failures and timeouts on lease creation retry with backoff for
-up to 60 seconds, capped by the remaining queue-wait budget, while reporting
-placement-wait progress.
-An exhausted transport retry window gives `hosted_broker_unreachable`
-(`unreachable`). Cancellation ends the retry wait at once; a request already in
-flight is awaited first so any grant can be released. These cases are covered by
-`broker_connect_outage_recovers_and_runs_with_placement_progress`,
-`broker_connect_outage_exhausts_sixty_second_bound`,
-`broker_connect_outage_is_capped_by_queue_budget`,
-`broker_connect_outage_cancel_interrupts_backoff`,
-`lease_timeout_retries_the_exact_stored_body`, and
-`rebook_timeout_replays_only_the_fresh_lease_body`.
-When answers were mixed, the refusal uses the last definite
-answer and says so in its detail, which includes the final cause. A broker that has not answered
-the job's first lease request when the deadline passes gives
-`hosted_provisioning` (unreachable). Before the durable `run_sent`
-marker, refusals identify repository-selected routing with the exact detail text
-`hosted stage-1 routing (hosted_repositories)`.
-After that marker the existing hosted reattach/finish path governs an ambiguous
-submission.
-
-A broker answer of `no_host_fits` (HTTP 422, `{"error":"no_host_fits",
-"max_vcpus":N,"max_mem_mib":M}`) means no eligible host can hold the job's
-shape, so retrying cannot succeed. The refusal reason is `request_rejected`;
-the job is not rerouted to a direct Linux runner. Its detail begins with
-`hosted_no_host_fits` and describes whichever limits are valid, with memory
-rounded down to whole GiB. The vCPU limit is for hosts that fit the job's memory;
-the memory limit is the largest memory a host can hold.
-Each repository-selected job logs `routed to hosted (hosted_repositories)` with
-`job_id` and `repo` fields.
-
-A lease refused with HTTP 403 `{"error":"account_closed"}` means the hosted
-account was closed for good: none of its jobs may run anywhere. On every route
-(fleet, repository-routed or an explicit hosted test) the
-lease is not retried and the job is refused before start with
-`RequestRejected` and detail `hosted_account_closed: hosted account closed`,
-with no retry delay and no local or direct fallback. Only lease
-creation carries this code; a 403 elsewhere stays `hosted_auth`. A job the
-broker placed before the closure keeps its normal answers. Tests:
-`cloud_account_closed_lease_is_one_final_request_on_every_route`,
-`closed_account_rerequest_of_a_placed_job_still_runs_but_a_new_job_is_refused`,
-`spilled_account_closed_is_refused_and_never_resubmitted`.
-
-Tests: `listed_main_and_linked_agent_and_direct_jobs_use_hosted_without_avoiding_a_host`,
-`unlisted_linux_uses_fleet_and_windows_keeps_the_direct_path`,
-`stage1_pre_run_failures_are_typed_and_never_submit_directly`,
-`stage1_lost_run_ack_reattaches_without_direct_fallback`,
-`stage1_no_capacity_retries_the_identical_body_then_runs_on_the_host`,
-`stage1_no_capacity_and_provisioning_share_one_bounded_queue_deadline`,
-`stage1_host_full_waits_and_asks_again_until_the_host_admits_the_job`,
-`stage1_host_full_until_the_queue_budget_ends_refuses_like_no_capacity`,
-`stage1_queue_budget_ending_during_a_lease_request_refuses_for_what_the_job_waited_on`,
-`linux_exec_refusals_and_followups_never_reach_a_direct_runner`,
-`stage1_no_host_fits_decision_survives_restart_and_attaches_to_the_build_server`.
-Placement-hint coverage:
-`repository_placement_hint_config_roundtrips_absent_null_and_present`,
-`repository_placement_hint_rejects_invalid_names_and_null_vm`,
-`repository_routed_lease_carries_the_configured_hint_without_caching_it_for_other_routes`,
-`hinted_no_capacity_retries_the_identical_body_then_runs_without_fallback`,
-`hinted_no_capacity_exhausts_the_queue_budget_without_fallback`,
-`hinted_no_host_fits_refuses_without_build_server_correction`, and
-`fleet_linux_default_platform_jobs_allow_hosted_spill`.
-The canonical `no-spill-lease.json` fixture from `cortexkit-cloud` is pinned under
-`crates/motor-lease/contracts/cloud/`. Tests
-`cloud_no_spill_request_serializes_to_the_exact_canonical_bytes_and_hash`,
-`stage1_cloud_no_spill_reply_honors_retry_after_and_preserves_the_stored_request`,
-and `stored_allow_spill_presence_and_value_survive_lease_re_requests` check its
-hash projection, capacity reply, and stable re-request policy. Requester keys are
-excluded from the lease hash; an absent `allow_spill` and either explicit boolean
-have distinct hashes, so the stored request preserves presence as well as value.
-`non_null_hint_keeps_the_pinned_broker_canonical_member_order` checks a non-null
-hint derived from the no-spill vector. The `cortexkit-cloud` fixture
-`explicit-only-leases.json` at commit `54042e7` pins two route-generated leases
-with the non-null hint `{"host":"explicit","vm":"warm"}`. Tests
-`cloud_explicit_only_leases_match_their_pinned_hashes` and
-`cloud_explicit_only_lease_bodies_match_the_pinned_hashes` check motor-lease's hash
-projection from the pinned request bytes and ck-motor's generated lease bodies
-against both broker-supplied hashes. The separate tests
-`derived_non_null_placement_hint_matches_the_cross_check_hash` and
-`derived_non_null_placement_hint_lease_body_matches_the_cross_check_hash` cover
-the derived `staging-fra-1`/`t1` body; it is not a route-generated vector.
-CLOUD's `no-host-fits-lease.json` (from `cortexkit-cloud` `916347e`) is pinned
-beside it: `cloud_no_host_fits_reply_bytes_match_fake` checks the fake broker
-gives the same answer.
-`python3 scripts/mixed-version.py` checks the default Config against the pinned
-older client.
+Tests: `pinned_run_flag_sends_hint_and_disables_overflow_and_fallback`,
+`pinned_no_capacity_retries_the_identical_body_then_runs_without_fallback`, and
+`pinned_no_host_fits_refuses_without_build_server_correction`. The broker's
+canonical lease fixtures are pinned under `crates/motor-lease/contracts/cloud/`.
+`python3 scripts/mixed-version.py` checks compatibility with the pinned older
+client and runner.

@@ -1,0 +1,306 @@
+use super::*;
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use subc_client_rs::config::{ConfigGetReply, ConfigStatus};
+use subc_protocol::{Flags, Frame, FrameType, Priority};
+use subc_transport::{authenticate_server, read_frame, write_frame, ConnectionInfo, Endpoint};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::timeout,
+};
+
+const DEADLINE: Duration = Duration::from_secs(8);
+
+struct Daemon {
+    handler: Handler,
+    wire: TcpStream,
+    serve: JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
+    _scratch: cortexkit_test_support::ScratchDir,
+}
+
+impl Daemon {
+    async fn start(gate: bool) -> Self {
+        let scratch = cortexkit_test_support::ScratchDir::new("motor-managed-settings");
+        let path = scratch.join("connection.json");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connection = ConnectionInfo {
+            schema: subc_transport::SCHEMA_VERSION,
+            wire_version: None,
+            endpoints: vec![Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: subc_transport::generate_key().unwrap(),
+            daemon_id: subc_transport::generate_daemon_id().unwrap(),
+            pid: std::process::id(),
+            daemon_ver: "motor-test".into(),
+        };
+        fs::write(&path, serde_json::to_vec(&connection).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let config = Config {
+            worktree_roots: vec![scratch.join("worktrees")],
+            runner_instance: "test-settings".into(),
+            broker_token_source: crate::BrokerTokenSource::Fake,
+            broker_url: Some("http://127.0.0.1:1".into()),
+            ..Default::default()
+        };
+        let handler = Handler::new(config)
+            .with_module_id("motor")
+            .with_managed_settings(scratch.join("cortexkit/motor.jsonc"))
+            .unwrap();
+        let serving = handler.clone();
+        let register = tokio::spawn(async move {
+            subc_client_rs::serve_with_handle(&path, manifest("motor"), serving)
+                .await
+                .unwrap()
+        });
+        let (mut wire, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+        authenticate_server(
+            &mut wire,
+            &connection.key,
+            &connection.daemon_id,
+            &connection.daemon_ver,
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+        let hello = timeout(DEADLINE, read_frame(&mut wire))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let body: Value = serde_json::from_slice(&hello.body).unwrap();
+        assert_eq!(body["manifest"]["ready"], false);
+        assert!(!body.to_string().contains(NETWORK_CAPABILITY));
+        assert!(handler
+            .health()
+            .await
+            .detail
+            .unwrap()
+            .contains("waiting for settings from the daemon"));
+        let descriptor = StorageDescriptor {
+            module_id: "motor".into(),
+            storage_namespace: "motor".into(),
+            isolation: cortexkit_store_types::Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: scratch.join("motor.db").to_str().unwrap().into(),
+            },
+        };
+        let ack = ModuleHelloAckBody {
+            resume_token: None,
+            negotiated_ver: subc_protocol::PROTOCOL_VERSION,
+            subc_ops: vec!["catalog.update".into()],
+            subc_capabilities: if gate {
+                vec!["config.gate".into()]
+            } else {
+                vec![]
+            },
+            storage: Some(serde_json::to_value(descriptor).unwrap()),
+            machine_id: None,
+        };
+        send(
+            &mut wire,
+            FrameType::HelloAck,
+            hello.header.corr,
+            json!(ack),
+        )
+        .await;
+        let (handle, serve) = timeout(DEADLINE, register).await.unwrap().unwrap();
+        handler.set_module_handle(handle);
+        Self {
+            handler,
+            wire,
+            serve: tokio::spawn(serve),
+            _scratch: scratch,
+        }
+    }
+
+    async fn request(&mut self, op: &str) -> (u64, Value) {
+        let frame = timeout(DEADLINE, read_frame(&mut self.wire))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.header.ty, FrameType::Request);
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["op"], op, "{body}");
+        (frame.header.corr, body)
+    }
+
+    async fn reply(&mut self, corr: u64, body: Value) {
+        send(&mut self.wire, FrameType::Response, corr, body).await;
+    }
+
+    async fn deliver(&mut self, effective: Value, generation: u64) {
+        let (corr, _) = self.request("config.get").await;
+        let mut view = ConfigView::new(
+            generation,
+            effective,
+            Default::default(),
+            vec![],
+            if generation == 0 {
+                ConfigStatus::Unstamped
+            } else {
+                ConfigStatus::Pending
+            },
+        );
+        let reply = if generation == 0 {
+            ConfigGetReply::new(Some(view), None)
+        } else {
+            view.attempt = Some(generation + 100);
+            ConfigGetReply::new(None, Some(view))
+        };
+        self.reply(corr, json!(reply)).await;
+    }
+
+    async fn changed(&mut self, generation: u64) {
+        send(
+            &mut self.wire,
+            FrameType::Push,
+            0,
+            json!({"op":"config.changed","generation":generation,"fields":[]}),
+        )
+        .await;
+    }
+
+    async fn finish(mut self) {
+        write_frame(
+            &mut self.wire,
+            &Frame::build(
+                FrameType::Goodbye,
+                Flags::new(false, Priority::Passive, false),
+                0,
+                0,
+                0,
+                vec![],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        drop(self.wire);
+        timeout(DEADLINE, self.serve)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+async fn send(wire: &mut TcpStream, ty: FrameType, corr: u64, body: Value) {
+    write_frame(
+        wire,
+        &Frame::build(
+            ty,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_settings() {
+    let mut daemon = Daemon::start(true).await;
+    let (corr, declaration) = daemon.request("config.declare").await;
+    assert_eq!(
+        declaration["schema"]["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(
+        declaration["schema"]["properties"]
+            .as_object()
+            .unwrap()
+            .len(),
+        8
+    );
+    assert!(declaration["user_file"]
+        .as_str()
+        .unwrap()
+        .ends_with("/cortexkit/motor.jsonc"));
+    daemon.reply(corr, json!({"op":"config.declare"})).await;
+
+    daemon
+        .deliver(json!({"memory_sizes":true,"admit_direct_exec":true}), 0)
+        .await;
+    let (corr, update) = daemon.request("catalog.update").await;
+    let provides = update["capabilities"]["provides"].as_array().unwrap();
+    assert!(provides.contains(&json!(MEMORY_CAPABILITY)));
+    assert!(!provides.contains(&json!(NETWORK_CAPABILITY)));
+    daemon.reply(corr, json!({"op":"catalog.update"})).await;
+    let (corr, ready) = daemon.request("catalog.update").await;
+    assert_eq!(ready["ready"], true);
+    daemon.reply(corr, json!({"op":"catalog.update"})).await;
+    assert!(daemon.handler.current_config().admit_direct_exec);
+
+    daemon.changed(1).await;
+    daemon
+        .deliver(
+            json!({"network_routing":true,"worktree_roots":["relative/path"]}),
+            1,
+        )
+        .await;
+    let (corr, refusal) = daemon.request("config.applied").await;
+    assert_eq!(refusal["result"], "nack");
+    assert!(refusal["reasons"][0]
+        .as_str()
+        .unwrap()
+        .contains("worktree_roots must be absolute"));
+    daemon.reply(corr, json!({"op":"config.applied"})).await;
+    let retained = daemon.handler.current_config();
+    assert!(retained.admit_direct_exec && retained.memory_sizes && !retained.network_routing);
+
+    daemon.changed(2).await;
+    daemon.deliver(json!({"network_routing":true,"windows_runners":[{
+        "name":"win","host":"win.example","user":"runner","instance":"win","state_root":"C:/runner/state",
+        "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOQbca4geGC+qIj32MrwVGGuBxvSCm8EsEMRT41+YEW8"
+    }]}), 2).await;
+    let (corr, update) = daemon.request("catalog.update").await;
+    let provides = update["capabilities"]["provides"].as_array().unwrap();
+    assert!(provides.contains(&json!(NETWORK_CAPABILITY)));
+    assert!(!provides.contains(&json!(MEMORY_CAPABILITY)));
+    assert!(!provides.contains(&json!(WINDOWS_CAPABILITY)));
+    daemon.reply(corr, json!({"op":"catalog.update"})).await;
+    let (corr, applied) = daemon.request("config.applied").await;
+    assert_eq!(applied["result"], "ack");
+    daemon.reply(corr, json!({"op":"config.applied"})).await;
+    let config = daemon.handler.current_config();
+    assert!(config.network_routing && !config.admit_direct_exec);
+    assert!(config.windows_runners.is_empty());
+    let health = daemon.handler.health().await.metrics.unwrap();
+    assert_eq!(
+        health["settings"]["pending_restart"],
+        json!(["/windows_runners"])
+    );
+    daemon.finish().await;
+}
+
+#[tokio::test]
+async fn daemon_without_config_gate_stays_not_ready() {
+    let daemon = Daemon::start(false).await;
+    timeout(DEADLINE, async {
+        loop {
+            if daemon
+                .handler
+                .health()
+                .await
+                .detail
+                .unwrap()
+                .contains("daemon too old for managed settings")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(daemon.handler.motor.get().is_none());
+    daemon.finish().await;
+}

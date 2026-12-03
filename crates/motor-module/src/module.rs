@@ -1,4 +1,6 @@
-use crate::{storage::JobAttribution, Config, JobStream, Motor, SshConnector};
+use crate::{
+    managed_settings::Declaration, storage::JobAttribution, Config, JobStream, Motor, SshConnector,
+};
 use cortexkit_claustrum_client::{CredentialResolver, UnavailableCredentialResolver};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use motor_protocol::*;
@@ -16,9 +18,13 @@ use std::{
 #[cfg(test)]
 use subc_client_rs::HealthStatus;
 use subc_client_rs::{
-    async_trait, BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, ModuleHandle,
-    ModuleHandler, RequestClass, RequestCtx, RequestPool, RequestPools, RouteBindRequest,
-    RouteHandle,
+    async_trait,
+    config::{
+        ConfigDeclareRequest, ConfigError, ConfigReviewReply, ConfigReviewRequest, ConfigState,
+        ConfigView,
+    },
+    BindDecision, ConnectionEnd, HandlerOutcome, HealthReport, ModuleHandle, ModuleHandler,
+    RequestClass, RequestCtx, RequestPool, RequestPools, RouteBindRequest, RouteHandle,
 };
 use subc_protocol::{
     manifest::{
@@ -29,6 +35,9 @@ use subc_protocol::{
     scope::FLOW_SCOPES_CAPABILITY,
     ModuleHelloAckBody, Principal,
 };
+
+#[cfg(test)]
+mod managed_settings_tests;
 
 pub const CAPABILITY: &str = "exec-remote/v1";
 pub const DEFAULT_MODULE_ID: &str = "ck-motor";
@@ -157,15 +166,21 @@ pub(crate) const RETURN_CHUNKED_CAPABILITY: &str =
 pub const DISPLAY_NAME: &str = "Remote Builds";
 
 pub fn manifest(module_id: &str) -> ModuleManifest {
-    manifest_with_config(module_id, &Config::default())
+    build_manifest(module_id, None)
 }
 
+#[doc(hidden)]
 pub fn manifest_with_config(module_id: &str, config: &Config) -> ModuleManifest {
+    build_manifest(module_id, Some(config))
+}
+
+fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
     let mut provides = vec![
         CAPABILITY.into(),
         FLOW_SCOPES_CAPABILITY.into(),
         RETURN_CAPABILITY.into(),
         RETURN_CHUNKED_CAPABILITY.into(),
+        motor_protocol::RETURN_LARGE_CAPABILITY.into(),
         motor_protocol::SUBMISSION_KEY_CAPABILITY.into(),
         motor_protocol::PROGRESS_CAPABILITY.into(),
         // Route admission uses the principal; attribution uses the session and
@@ -173,38 +188,39 @@ pub fn manifest_with_config(module_id: &str, config: &Config) -> ModuleManifest 
         // can omit them.
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
     ];
-    if config.return_large {
-        provides.push(motor_protocol::RETURN_LARGE_CAPABILITY.into());
+    if let Some(config) = config {
+        if config.memory_sizes {
+            provides.push(motor_protocol::MEMORY_CAPABILITY.into());
+        }
+        if config.allow_named_ignored_files {
+            provides.push(cortexkit_exec_remote_types::NAMED_IGNORED_FILES_CAPABILITY.into());
+        }
+        if !config.windows_runners.is_empty() {
+            provides.push(WINDOWS_CAPABILITY.into());
+        }
+        if config.network_routing {
+            provides.push(NETWORK_CAPABILITY.into());
+        }
+        if config.macos_runner.is_some() {
+            provides.push(MACOS_CAPABILITY.into());
+        }
     }
-    if config.memory_sizes {
-        provides.push(motor_protocol::MEMORY_CAPABILITY.into());
+    // Flow scopes are routed only to modules that say they can handle them.
+    CapabilityDeclarations {
+        provides,
+        requires: vec![],
+        must_never_reach: vec![],
     }
-    if config.allow_named_ignored_files {
-        provides.push(cortexkit_exec_remote_types::NAMED_IGNORED_FILES_CAPABILITY.into());
-    }
-    if !config.windows_runners.is_empty()
-        || (config.windows_runner_instance.is_some() && config.windows_runner_state_root.is_some())
-    {
-        provides.push(WINDOWS_CAPABILITY.into());
-    }
-    if config.network_routing {
-        provides.push(NETWORK_CAPABILITY.into());
-    }
-    if config.macos_runner.is_some() {
-        provides.push(MACOS_CAPABILITY.into());
-    }
+}
+
+fn build_manifest(module_id: &str, config: Option<&Config>) -> ModuleManifest {
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .display_name(Some(DISPLAY_NAME.into()))
         .expect("the display name is a valid constant")
         .trust_tier(Some(TrustTier::FirstParty))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
-        .capabilities(Some(CapabilityDeclarations {
-            // The daemon routes a flow's requests (scheduled automation run by
-            // Basal) only to modules that declare they handle flow scopes.
-            provides,
-            requires: Vec::new(),
-            must_never_reach: Vec::new(),
-        }))
+        .capabilities(Some(capabilities(config)))
+        .ready(config.is_some())
         .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
@@ -324,6 +340,7 @@ mod provenance_tests {
 #[derive(Clone)]
 pub struct Handler {
     config: Config,
+    managed: Option<Arc<Managed>>,
     module_id: String,
     motor: Arc<OnceLock<Motor>>,
     ssh: Arc<OnceLock<Arc<SshConnector>>>,
@@ -351,7 +368,19 @@ pub struct Handler {
     health_cache: Arc<Mutex<crate::health_cache::HealthCache>>,
     health_sampler: Arc<Mutex<crate::health_cache::Sampler>>,
     write_engram_catalog: bool,
-    engram_config_path: Option<PathBuf>,
+}
+
+struct Managed {
+    declaration: Declaration,
+    storage_root: OnceLock<PathBuf>,
+    applied: Mutex<Option<AppliedSettings>>,
+    delivery_error: Mutex<Option<String>>,
+    catalog: tokio::sync::Mutex<()>,
+}
+
+struct AppliedSettings {
+    config: Config,
+    pending_restart: Vec<&'static str>,
 }
 pub(crate) fn module_data_dir(module_id: &str) -> io::Result<PathBuf> {
     Ok(crate::config::data_home()?
@@ -411,6 +440,7 @@ impl Handler {
         let health_cache = crate::health_cache::HealthCache::new(config.clone());
         Self {
             config,
+            managed: None,
             module_id: DEFAULT_MODULE_ID.into(),
             motor: Arc::new(OnceLock::new()),
             ssh: Arc::new(OnceLock::new()),
@@ -432,12 +462,35 @@ impl Handler {
             health_cache: Arc::new(Mutex::new(health_cache)),
             health_sampler: Arc::new(Mutex::new(crate::health_cache::Sampler::default())),
             write_engram_catalog: false,
-            engram_config_path: None,
         }
     }
-    pub fn with_engram_catalog(mut self, config_path: Option<PathBuf>) -> Self {
+    pub fn with_managed_settings(mut self, user_file: PathBuf) -> io::Result<Self> {
+        self.managed = Some(Arc::new(Managed {
+            declaration: Declaration::new(user_file, &self.config.worktree_roots)?,
+            storage_root: OnceLock::new(),
+            applied: Mutex::new(None),
+            delivery_error: Mutex::new(None),
+            catalog: tokio::sync::Mutex::new(()),
+        }));
+        Ok(self)
+    }
+
+    fn current_config(&self) -> Config {
+        self.managed
+            .as_ref()
+            .and_then(|managed| {
+                managed
+                    .applied
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|settings| settings.config.clone())
+            })
+            .unwrap_or_else(|| self.config.clone())
+    }
+
+    pub fn with_engram_catalog(mut self) -> Self {
         self.write_engram_catalog = true;
-        self.engram_config_path = config_path;
         self
     }
     #[cfg(test)]
@@ -550,16 +603,35 @@ impl Handler {
         tracing::warn!(%detail, "ck-motor storage unavailable");
         *self.startup_error.lock().unwrap() = Some(detail);
     }
-    async fn initialize_storage(&self, root: PathBuf, catalog_data_dir: io::Result<PathBuf>) {
+    fn start_storage(&self, root: PathBuf, config: Config) {
+        let mut task = self.startup_task.lock().unwrap();
+        if self.motor.get().is_some() || task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        self.storage_state.send_replace(StorageState::Opening);
+        let handler = self.clone();
+        *task = Some(tokio::spawn(async move {
+            handler
+                .initialize_storage(root, module_data_dir(&handler.module_id), config)
+                .await;
+        }));
+    }
+
+    async fn initialize_storage(
+        &self,
+        root: PathBuf,
+        catalog_data_dir: io::Result<PathBuf>,
+        config: Config,
+    ) {
         #[cfg(test)]
         if let Some(gate) = &self.storage_gate {
             let _ = gate.acquire().await;
         }
         let mut backoff = std::time::Duration::from_millis(100);
         loop {
-            let config = self.config.clone();
+            let open_config = config.clone();
             let path = root.clone();
-            let opened = tokio::task::spawn_blocking(move || Motor::open(config, &path)).await;
+            let opened = tokio::task::spawn_blocking(move || Motor::open(open_config, &path)).await;
             match opened.unwrap_or_else(|error| Err(io::Error::other(error))) {
                 Ok(mut motor) => {
                     if let Some(resolver) = &self.module_secrets {
@@ -575,12 +647,8 @@ impl Handler {
                     // The lease must be held before initialization can replace an
                     // earlier process's private SSH agent directory.
                     let ssh = Arc::new(
-                        SshConnector::initialize(
-                            self.config.clone(),
-                            &root,
-                            Arc::clone(&self.resolver),
-                        )
-                        .await,
+                        SshConnector::initialize(config.clone(), &root, Arc::clone(&self.resolver))
+                            .await,
                     );
                     motor.set_connector(ssh.clone());
                     if self.write_engram_catalog {
@@ -588,13 +656,11 @@ impl Handler {
                         let module_id = self.module_id.clone();
                         let data_dir = catalog_data_dir;
                         let catalog_root = root.clone();
-                        let config_path = self.engram_config_path.clone();
                         drop(tokio::task::spawn_blocking(move || {
                             crate::engram_catalog::write_best_effort(
                                 &module_id,
                                 data_dir,
                                 &catalog_root,
-                                config_path.as_deref(),
                             )
                         }));
                     }
@@ -603,6 +669,16 @@ impl Handler {
                     self.start_health_sampler();
                     *self.startup_error.lock().unwrap() = None;
                     self.storage_state.send_replace(StorageState::Ready);
+                    if let Some(managed) = &self.managed {
+                        let _catalog = managed.catalog.lock().await;
+                        if let Some(handle) = self.handle_for_catalog() {
+                            if let Err(error) = handle.set_ready(true).await {
+                                self.startup_failed(format!(
+                                    "could not advertise Remote Builds readiness: {error}"
+                                ));
+                            }
+                        }
+                    }
                     return;
                 }
                 Err(error) => {
@@ -623,6 +699,10 @@ impl Handler {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
         }
+    }
+
+    fn handle_for_catalog(&self) -> Option<ModuleHandle> {
+        self.module_handle.lock().unwrap().clone()
     }
     #[cfg(test)]
     pub(crate) fn start_health_sampler_for_test(&self) {
@@ -749,6 +829,7 @@ impl Handler {
         &self,
         ctx: RequestCtx,
         envelope: Envelope,
+        config: Config,
     ) -> io::Result<HandlerOutcome> {
         let route = ctx.route_handle();
         let op = envelope.op.as_str();
@@ -800,6 +881,7 @@ impl Handler {
                     /// Operator-only placement, ignored by the agent route.
                     #[serde(default)]
                     boat_only: bool,
+                    placement: Option<motor_lease::Placement>,
                 }
                 let spill: SpillOptions = parse(envelope.params.clone())?;
                 let returns: crate::ReturnOptions = parse(envelope.params.clone())?;
@@ -812,10 +894,23 @@ impl Handler {
                         })
                     }
                 };
-                let motor = self.initialized()?;
-                if let Some(refusal) = return_cap_refusal(&self.config, &request) {
+                if let Some(refusal) = return_cap_refusal(&request) {
                     return Ok(refusal);
                 }
+                if spill.placement.as_ref().is_some_and(|placement| {
+                    !crate::hosted::valid_hint(placement)
+                        || !matches!(request.platform, None | Some(Platform::Linux))
+                        || spill.hosted
+                        || spill.boat_only
+                        || spill.allow_spill
+                }) {
+                    return Ok(HandlerOutcome::Error {
+                        code: "invalid_params".into(),
+                        message: "placement requires a valid HOST/VM and a Linux job without other placement flags".into(),
+                    });
+                }
+                let max_timeout = config.direct_exec_max_timeout_secs;
+                let motor = self.initialized()?.with_request_config(config);
                 let secret = crate::direct_secret::DirectSecret::mint()?;
                 if request.submission_key.is_some() {
                     let stream = motor.refuse_authorized(
@@ -842,10 +937,7 @@ impl Handler {
                         });
                     }
                 }
-                if let Some(detail) = direct_timeout_refusal(
-                    request.timeout,
-                    self.config.direct_exec_max_timeout_secs,
-                ) {
+                if let Some(detail) = direct_timeout_refusal(request.timeout, max_timeout) {
                     let stream = motor.refuse_authorized(
                         RefusalReason::RequestRejected,
                         Some(format!("{DIRECT_TIMEOUT_REFUSED}: {detail}")),
@@ -855,7 +947,15 @@ impl Handler {
                     pump_direct_secret(&ctx, stream, Some(secret)).await?;
                     return Ok(HandlerOutcome::Streamed);
                 }
-                let stream = if spill.boat_only {
+                let stream = if let Some(placement) = spill.placement {
+                    motor.run_direct_pinned(
+                        request,
+                        self.attribution(route, envelope.preset),
+                        returns,
+                        Some(secret.hash()),
+                        placement,
+                    )?
+                } else if spill.boat_only {
                     motor.run_direct_boat_only_authorized(
                         request,
                         self.attribution(route, envelope.preset),
@@ -1037,22 +1137,119 @@ impl ModuleHandler for Handler {
                 return;
             }
         };
-        let mut task = self.startup_task.lock().unwrap();
-        if self.motor.get().is_some() || task.as_ref().is_some_and(|task| !task.is_finished()) {
-            return;
+        if let Some(managed) = &self.managed {
+            let _ = managed.storage_root.set(root);
+        } else {
+            self.start_storage(root, self.config.clone());
         }
-        // The SDK reads no frames, route binds included, until this returns, so
-        // storage opens in the background. Requests that need it wait in
-        // `ready`; binds are answered at once.
-        self.storage_state.send_replace(StorageState::Opening);
-        let handler = self.clone();
-        *task = Some(tokio::spawn(async move {
-            handler
-                .initialize_storage(root, module_data_dir(&handler.module_id))
-                .await
-        }));
     }
+
+    fn config_declaration(&self) -> Option<ConfigDeclareRequest> {
+        self.managed
+            .as_ref()
+            .map(|settings| settings.declaration.request())
+    }
+
+    async fn config_review(&self, request: ConfigReviewRequest) -> ConfigReviewReply {
+        match &self.managed {
+            Some(settings) => settings
+                .declaration
+                .review(&self.module_id, &request, &self.config),
+            None => ConfigReviewReply::new(vec![], vec![]),
+        }
+    }
+
+    async fn config_apply(&self, view: ConfigView) -> Result<(), Vec<String>> {
+        let managed = self
+            .managed
+            .as_ref()
+            .ok_or_else(|| vec!["managed settings are not enabled".into()])?;
+        let mut config =
+            managed
+                .declaration
+                .candidate(&self.module_id, view.effective, &self.config)?;
+        let root = managed
+            .storage_root
+            .get()
+            .ok_or_else(|| vec!["module storage is unavailable".into()])?;
+        let _catalog = managed.catalog.lock().await;
+        let (first, old_capabilities, pending_restart) = {
+            let applied = managed.applied.lock().unwrap();
+            let mut pending = Vec::new();
+            if let Some(current) = &*applied {
+                // Connectors and Windows placement slots belong to the process
+                // that opened storage, so keep its endpoints until restart.
+                if config.windows_runners != current.config.windows_runners {
+                    pending.push("/windows_runners");
+                    config
+                        .windows_runners
+                        .clone_from(&current.config.windows_runners);
+                }
+                if config.macos_runner != current.config.macos_runner {
+                    pending.push("/macos_runner");
+                    config.macos_runner.clone_from(&current.config.macos_runner);
+                }
+            }
+            (
+                applied.is_none(),
+                capabilities(applied.as_ref().map(|current| &current.config)),
+                pending,
+            )
+        };
+        let new_capabilities = capabilities(Some(&config));
+        if old_capabilities != new_capabilities {
+            let handle = self
+                .handle_for_catalog()
+                .ok_or_else(|| vec!["missing module connection for catalog update".into()])?;
+            handle
+                .catalog_update_with_capabilities(
+                    manifest(&self.module_id).provides,
+                    new_capabilities,
+                )
+                .await
+                .map_err(|error| {
+                    vec![format!(
+                        "could not advertise Remote Builds capabilities: {error}"
+                    )]
+                })?;
+        }
+        self.health_cache.lock().unwrap().config = config.clone();
+        *managed.applied.lock().unwrap() = Some(AppliedSettings {
+            config: config.clone(),
+            pending_restart,
+        });
+        if first {
+            self.start_storage(root.clone(), config);
+        }
+        Ok(())
+    }
+
+    async fn config_files(&self) {
+        self.startup_failed("daemon too old for managed settings".into());
+    }
+
+    async fn on_config_state(&self, state: ConfigState) {
+        if let Some(managed) = &self.managed {
+            *managed.delivery_error.lock().unwrap() = match state {
+                ConfigState::Failed { reasons, .. } => Some(reasons.join("; ")),
+                ConfigState::ConfigGated { refusal, .. }
+                | ConfigState::NotDeliveryTarget { refusal, .. }
+                | ConfigState::AnchorPending { refusal, .. } => Some(refusal.message),
+                _ => None,
+            };
+        }
+    }
+
+    async fn on_config_error(&self, error: ConfigError) {
+        if let Some(managed) = &self.managed {
+            *managed.delivery_error.lock().unwrap() = Some(error.to_string());
+        }
+    }
+
     async fn on_bind(&self, request: &RouteBindRequest) -> BindDecision {
+        if self.managed.is_some() && self.motor.get().is_none() {
+            return BindDecision::reject("motor_unavailable", "Remote Builds is not ready");
+        }
         if matches!(&request.call_mode, subc_client_rs::CallMode::Unknown(_)) {
             return BindDecision::reject(
                 "motor_call_mode_unsupported",
@@ -1062,7 +1259,7 @@ impl ModuleHandler for Handler {
         match request.principal.as_ref() {
             Some(Principal::Reserved { module_id })
                 if module_id == "aft" || is_prefrontal(module_id) => {}
-            Some(Principal::Direct) if self.config.admit_direct_exec => {}
+            Some(Principal::Direct) if self.current_config().admit_direct_exec => {}
             Some(Principal::Direct) => {
                 return BindDecision::reject(
                     "motor_direct_refused",
@@ -1103,20 +1300,26 @@ impl ModuleHandler for Handler {
         self.direct_jobs.lock().unwrap().clear();
     }
     async fn health(&self) -> HealthReport {
-        let reason = if self.motor.get().is_none() {
-            Some(
-                self.startup_error
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(|| "module_not_initialized".into()),
-            )
-        } else {
+        let startup_error = self.startup_error.lock().unwrap().clone();
+        let reason = startup_error.or_else(|| {
+            if self.motor.get().is_none() {
+                return Some(
+                    if self
+                        .managed
+                        .as_ref()
+                        .is_some_and(|settings| settings.applied.lock().unwrap().is_none())
+                    {
+                        "waiting for settings from the daemon".into()
+                    } else {
+                        "module_not_initialized".into()
+                    },
+                );
+            }
             self.ssh
                 .get()
                 .and_then(|ssh| ssh.health_refusal())
                 .map(str::to_owned)
-        };
+        });
         let mut report = {
             let cache = self.health_cache.lock().unwrap();
             let now = std::time::Instant::now();
@@ -1127,6 +1330,14 @@ impl ModuleHandler for Handler {
         };
         // These counters describe this machine's module, not remote hosts.
         if let Some(serde_json::Value::Object(metrics)) = report.metrics.as_mut() {
+            if let Some(settings) = &self.managed {
+                let applied = settings.applied.lock().unwrap();
+                metrics.insert("settings".into(), json!({
+                    "applied": applied.is_some(),
+                    "pending_restart": applied.as_ref().map_or(&[][..], |settings| &settings.pending_restart),
+                    "error": *settings.delivery_error.lock().unwrap(),
+                }));
+            }
             metrics.insert("request_pools".into(), self.pool_metrics());
             metrics.insert(
                 "unreachable_refusals_since_boot".into(),
@@ -1138,6 +1349,7 @@ impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let result = async {
             let envelope: Envelope = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let config = self.current_config();
             let principal = self
                 .routes
                 .lock()
@@ -1149,9 +1361,9 @@ impl ModuleHandler for Handler {
                 // on_bind admits a direct route only while the switch is on;
                 // the check is repeated so a route bound under another
                 // configuration can't act.
-                Some(Principal::Direct) if self.config.admit_direct_exec => {
+                Some(Principal::Direct) if config.admit_direct_exec => {
                     self.record_pool_fallback(&envelope.op, &body);
-                    return self.handle_direct(ctx, envelope).await;
+                    return self.handle_direct(ctx, envelope, config).await;
                 }
                 _ => {
                     return Ok(HandlerOutcome::Error {
@@ -1180,7 +1392,7 @@ impl ModuleHandler for Handler {
                 });
             }
             self.record_pool_fallback(&envelope.op, &body);
-            let motor = self.ready().await?;
+            let motor = self.ready().await?.with_request_config(config);
             let principal = format!("reserved:{module_id}");
             if matches!(
                 envelope.op.as_str(),
@@ -1211,7 +1423,7 @@ impl ModuleHandler for Handler {
                             })
                         }
                     };
-                    if let Some(refusal) = return_cap_refusal(&self.config, &request) {
+                    if let Some(refusal) = return_cap_refusal(&request) {
                         return Ok(refusal);
                     }
                     if request.submission_key.is_some() {
@@ -1275,7 +1487,7 @@ impl ModuleHandler for Handler {
                         .cancel(serde_json::from_value(envelope.params).map_err(io::Error::other)?)
                         .await?,
                 ),
-                "exec.status" => status_reply(motor, &envelope.params).await,
+                "exec.status" => status_reply(&motor, &envelope.params).await,
                 "workspace.prepare" => response(
                     motor
                         .prepare(serde_json::from_value(envelope.params).map_err(io::Error::other)?)
@@ -1308,15 +1520,9 @@ impl ModuleHandler for Handler {
         }
     }
 }
-fn return_cap_refusal(config: &Config, request: &RunRequest) -> Option<HandlerOutcome> {
-    // The rollout switch applies the same return-size ceiling on every platform.
-    // The runner chosen for a job must still advertise a sufficient maximum before execution.
-    let max = if config.return_large {
-        motor_protocol::RETURN_LARGE_MAX_BYTES_CAP
-    } else {
-        motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP
-    };
-    motor_protocol::check_return_cap(request, max)
+fn return_cap_refusal(request: &RunRequest) -> Option<HandlerOutcome> {
+    // The selected runner must still advertise a sufficient maximum before Run.
+    motor_protocol::check_return_cap(request, motor_protocol::RETURN_LARGE_MAX_BYTES_CAP)
         .err()
         .map(|detail| HandlerOutcome::ErrorWithDetail {
             code: "invalid_params".into(),
@@ -1330,62 +1536,29 @@ mod return_large_tests {
     use super::*;
 
     #[test]
-    fn windows_large_returns_obey_rollout_switch_and_ceiling() {
-        let mut config = Config::default();
-        let mut request = RunRequest::new("task", "/repo", "/repo", "true")
-            .with_return_chunked(true)
-            .with_return_max_bytes(134_217_728);
-        request.platform = Some(motor_protocol::Platform::Windows);
-        assert!(return_cap_refusal(&config, &request).is_some());
-
-        config.return_large = true;
-        assert!(return_cap_refusal(&config, &request).is_none());
-        let request = request.with_return_max_bytes(134_217_729);
-        let Some(HandlerOutcome::ErrorWithDetail { code, detail, .. }) =
-            return_cap_refusal(&config, &request)
-        else {
-            panic!("Windows must enforce the large-return ceiling")
-        };
-        assert_eq!(code, "invalid_params");
-        assert_eq!(
-            detail,
-            serde_json::json!({"field":"return_max_bytes","max_bytes":134217728})
-        );
-    }
-
-    #[test]
-    fn large_return_submit_refusal_has_exact_detail_and_no_job_id() {
-        let mut config = Config::default();
-        let request = RunRequest::new("task", "/repo", "/repo", "true")
-            .with_return_chunked(true)
-            .with_return_max_bytes(134_217_728);
-        let Some(HandlerOutcome::ErrorWithDetail { code, detail, .. }) =
-            return_cap_refusal(&config, &request)
-        else {
-            panic!("v2 must refuse")
-        };
-        assert_eq!(code, "invalid_params");
-        assert_eq!(
-            detail,
-            serde_json::json!({"field":"return_max_bytes","max_bytes":10485760})
-        );
-        config.return_large = true;
-        assert!(return_cap_refusal(&config, &request).is_none());
-        let request = request.with_return_max_bytes(134_217_729);
-        let Some(HandlerOutcome::ErrorWithDetail { code, detail, .. }) =
-            return_cap_refusal(&config, &request)
-        else {
-            panic!("ceiling must refuse")
-        };
-        assert_eq!(code, "invalid_params");
-        assert_eq!(
-            detail,
-            serde_json::json!({"field":"return_max_bytes","max_bytes":134217728})
-        );
-        assert!(serde_json::to_value(Config::default())
+    fn large_returns_are_available_up_to_the_same_limit_on_every_platform() {
+        for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
+            let request = RunRequest::new("task", "/repo", "/repo", "true")
+                .with_platform(platform)
+                .with_return_chunked(true)
+                .with_return_max_bytes(134_217_728);
+            assert!(return_cap_refusal(&request).is_none());
+            let Some(HandlerOutcome::ErrorWithDetail { code, detail, .. }) =
+                return_cap_refusal(&request.with_return_max_bytes(134_217_729))
+            else {
+                panic!("expected a refusal for larger requests");
+            };
+            assert_eq!(code, "invalid_params");
+            assert_eq!(
+                detail,
+                json!({"field": "return_max_bytes", "max_bytes": 134217728})
+            );
+        }
+        assert!(manifest("motor")
+            .capabilities
             .unwrap()
-            .get("return_large")
-            .is_none());
+            .provides
+            .contains(&RETURN_LARGE_CAPABILITY.into()));
     }
 }
 
@@ -1839,9 +2012,10 @@ mod startup_tests {
             .build()
             .unwrap();
         let ready = runtime.block_on(async {
-            let handler = Handler::new(Config::default()).with_engram_catalog(None);
+            let config = Config::default();
+            let handler = Handler::new(config.clone()).with_engram_catalog();
             handler
-                .initialize_storage(storage_root, Ok(data_dir.clone()))
+                .initialize_storage(storage_root, Ok(data_dir.clone()), config)
                 .await;
             let ready = handler.ready().await.is_ok();
             handler.shutdown().await;
@@ -1919,6 +2093,7 @@ mod startup_tests {
         let scratch = cortexkit_test_support::ScratchDir::new("motor-storage-fallback");
         let data_home = scratch.join("xdg-data");
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: subc_protocol::PROTOCOL_VERSION,
             subc_ops: Vec::new(),
             subc_capabilities: Vec::new(),
@@ -1988,6 +2163,7 @@ mod startup_tests {
             },
         };
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: subc_protocol::PROTOCOL_VERSION,
             subc_ops: Vec::new(),
             subc_capabilities: Vec::new(),
@@ -2033,6 +2209,7 @@ mod startup_tests {
     async fn invalid_descriptor_leaves_startup_unavailable_without_panicking() {
         let handler = Handler::new(Config::default());
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: subc_protocol::PROTOCOL_VERSION,
             subc_ops: Vec::new(),
             subc_capabilities: Vec::new(),

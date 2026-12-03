@@ -22,9 +22,14 @@ const QUEUED_UNTIL_CANCEL: usize = 22;
 mod queue_move;
 
 fn configured(mut config: Config) -> Config {
-    config.windows_runner_instance = Some("windows".into());
-    config.windows_runner_state_root = Some(WINDOWS_ROOT.into());
+    config.windows_runners = vec![configured_runner()];
     config
+}
+
+fn configured_runner() -> crate::WindowsRunner {
+    let mut entry = posix_windows_entry();
+    entry["state_root"] = json!(WINDOWS_ROOT);
+    serde_json::from_value(entry).unwrap()
 }
 
 #[derive(Clone, Debug)]
@@ -2069,7 +2074,7 @@ async fn ordered_windows_health_reports_each_runner_reachability_and_busy_state(
 }
 
 #[test]
-fn ordered_windows_config_defaults_are_omitted_and_legacy_pair_still_routes() {
+fn ordered_windows_config_defaults_are_omitted_and_first_runner_routes() {
     let config = Config::default();
     assert!(serde_json::to_value(&config)
         .unwrap()
@@ -2085,7 +2090,7 @@ fn ordered_windows_config_defaults_are_omitted_and_legacy_pair_still_routes() {
         decoded.target(Some(&Platform::Windows)).unwrap().instance,
         "windows"
     );
-    let new = ordered(old);
+    let new = ordered(Config::default());
     new.validate().unwrap();
     assert_eq!(
         new.target(Some(&Platform::Windows)).unwrap().instance,
@@ -2234,6 +2239,9 @@ fn write_job(peer: &RoutingPeer, id: Uuid, instance: Option<&str>, pending: bool
     let mut job = json!({"queue_wait_limit_s":900,"pending_cancel":pending,"local_terminal":null});
     if let Some(instance) = instance {
         job["runner_instance"] = json!(instance);
+        if instance == "windows" {
+            job["windows_runner"] = json!(configured_runner());
+        }
     }
     fs::write(
         peer.module_state.join("state.json"),
@@ -2307,48 +2315,6 @@ async fn assert_unsent_status_json(motor: &Motor, id: Uuid, waiting_on: &str) {
             "{absent} in {status}"
         );
     }
-}
-
-#[test]
-fn windows_config_load_requires_safe_distinct_paired_keys() {
-    let scratch = cortexkit_test_support::ScratchDir::new("motor-routing-config");
-    let path = scratch.join("config.json");
-    let base = Config {
-        runner_instance: "linux-test".into(),
-        ..Config::default()
-    };
-    for (instance, root) in [
-        (Some("windows"), None),
-        (None, Some(WINDOWS_ROOT)),
-        (Some(""), Some(WINDOWS_ROOT)),
-        (Some("win.dows"), Some(WINDOWS_ROOT)),
-        (Some("win/dows"), Some(WINDOWS_ROOT)),
-        (Some("win;dows"), Some(WINDOWS_ROOT)),
-        (Some("wíndows"), Some(WINDOWS_ROOT)),
-        (Some("linux-test"), Some(WINDOWS_ROOT)),
-        (Some("windows"), Some("relative/state")),
-        (Some("windows"), Some("/srv/state root")),
-        (Some("windows"), Some("/srv/state;echo")),
-        (Some("windows"), Some("/srv/$HOME")),
-        (Some("windows"), Some("/srv/é")),
-        (Some("windows"), Some("/srv/a\n")),
-    ] {
-        let mut config = base.clone();
-        config.windows_runner_instance = instance.map(str::to_owned);
-        config.windows_runner_state_root = root.map(str::to_owned);
-        assert!(config.validate().is_err(), "{instance:?} {root:?}");
-        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-        assert!(Config::load(&path).is_err(), "{instance:?} {root:?}");
-    }
-    let mut config = configured(base);
-    config.windows_runner_instance = Some("Windows_2-test".into());
-    config.windows_runner_state_root = Some("/srv/build/motor_windows-2/state.v1".into());
-    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-    Config::load(&path).unwrap();
-    Config::default().validate().unwrap();
-    let legacy_config = serde_json::to_value(Config::default()).unwrap();
-    assert!(legacy_config.get("windows_runner_instance").is_none());
-    assert!(legacy_config.get("windows_runner_state_root").is_none());
 }
 
 #[test]
@@ -2866,19 +2832,9 @@ async fn windows_reports_error_when_unconfigured_or_unreachable_without_linux_fa
 }
 
 #[test]
-fn manifest_advertises_windows_only_with_both_routing_keys() {
-    let instance_only = Config {
-        windows_runner_instance: Some("windows".into()),
-        ..Config::default()
-    };
-    let root_only = Config {
-        windows_runner_state_root: Some(WINDOWS_ROOT.into()),
-        ..Config::default()
-    };
+fn applied_capabilities_advertise_windows_only_with_configured_runners() {
     for (config, expected) in [
         (Config::default(), false),
-        (instance_only, false),
-        (root_only, false),
         (configured(Config::default()), true),
     ] {
         for network_routing in [false, true] {
@@ -2915,20 +2871,20 @@ fn manifest_advertises_windows_only_with_both_routing_keys() {
 
 #[test]
 fn network_routing_defaults_off_and_omits_the_legacy_config_key() {
-    let scratch = cortexkit_test_support::ScratchDir::new("motor-network-config");
-    let path = scratch.join("config.json");
     let mut value = serde_json::to_value(Config {
         runner_instance: "network-config-test".into(),
         ..Config::default()
     })
     .unwrap();
     assert!(value.get("network_routing").is_none());
-    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-    assert!(!Config::load(&path).unwrap().network_routing);
+    assert!(
+        !serde_json::from_value::<Config>(value.clone())
+            .unwrap()
+            .network_routing
+    );
     for enabled in [false, true] {
         value["network_routing"] = json!(enabled);
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let config = Config::load(&path).unwrap();
+        let config: Config = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(config.network_routing, enabled);
         let serialized = serde_json::to_value(config).unwrap();
         assert_eq!(

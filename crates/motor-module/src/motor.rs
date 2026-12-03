@@ -240,6 +240,14 @@ mod hosted_cleanup;
 mod hosted_released_tests;
 mod hosted_result;
 impl Motor {
+    /// Keep a request's settings through queueing and execution while sharing
+    /// the original store, connectors and job coordination state.
+    pub(crate) fn with_request_config(&self, config: Config) -> Self {
+        Self {
+            config,
+            ..self.clone()
+        }
+    }
     pub fn with_module_secrets(self, resolver: Arc<dyn crate::vault::ModuleSecrets>) -> Self {
         self.storage.hosted_salt.set_resolver(resolver);
         self
@@ -387,8 +395,7 @@ impl Motor {
         self.run_classified(request, (None, None), false, false, false, returns)
     }
     /// Send one direct job straight to a hosted lease, to test the hosted
-    /// path. It needs neither `hosted_runners` nor spill, and changes neither
-    /// for any other job. The lease avoids no host, is not retried for
+    /// path. The lease avoids no host, is not retried for
     /// capacity, and a lease that can't be granted or connected refuses the
     /// job instead of falling back to the build server.
     #[cfg(test)]
@@ -432,16 +439,38 @@ impl Motor {
             .is_some_and(|s| s > crate::hosted::BOAT_MAX_TIMEOUT_S)
         {
             Some("--boat-only timeout exceeds ck-motor's spill-eligible timeout limit")
-        } else if std::fs::canonicalize(&request.repository_root).is_ok_and(|root| {
-            self.config
-                .hosted_repositories
-                .iter()
-                .any(|listed| std::fs::canonicalize(listed).is_ok_and(|listed| listed == root))
-        }) {
-            Some("--boat-only cannot submit a repository-routed job")
         } else {
             None
         }
+    }
+
+    pub(crate) fn run_direct_pinned(
+        &self,
+        request: RunRequest,
+        attribution: Option<JobAttribution>,
+        returns: crate::ReturnOptions,
+        secret_hash: Option<[u8; 32]>,
+        placement: motor_lease::Placement,
+    ) -> io::Result<JobStream> {
+        if !matches!(request.platform, None | Some(Platform::Linux))
+            || !crate::hosted::valid_hint(&placement)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "placement requires a Linux job and a valid HOST/VM",
+            ));
+        }
+        self.run_classified_keyed(
+            request,
+            (attribution, secret_hash),
+            true,
+            false,
+            false,
+            false,
+            Some(placement),
+            returns,
+            (None, "direct".into()),
+        )
     }
 
     pub(crate) fn run_direct_boat_only_authorized(
@@ -463,6 +492,7 @@ impl Motor {
             false,
             true,
             true,
+            None,
             returns,
             (None, "direct".into()),
         )
@@ -516,6 +546,7 @@ impl Motor {
             _allow_gate_spill,
             hosted_test,
             false,
+            None,
             returns,
             (None, "direct".into()),
         )
@@ -529,6 +560,7 @@ impl Motor {
         _allow_gate_spill: bool,
         hosted_test: bool,
         boat_only: bool,
+        placement: Option<motor_lease::Placement>,
         returns: crate::ReturnOptions,
         (key, caller): (Option<submission_key::KeyRecord>, String),
     ) -> io::Result<JobStream> {
@@ -571,21 +603,6 @@ impl Motor {
         // Filter before the request can enter storage, logging, or a wire frame.
         request.env.retain(|name, _| allowed_env(name));
         let id = Uuid::now_v7();
-        // repository_root is resolved by the caller from Git's common directory,
-        // not the workspace key, which changes for each linked worktree.
-        let repository = (wsl_refusal.is_none()
-            && !hosted_test
-            && matches!(request.platform, None | Some(Platform::Linux)))
-        .then(|| {
-            std::fs::canonicalize(&request.repository_root)
-                .ok()
-                .and_then(|root| {
-                    self.config.hosted_repositories.iter().find(|listed| {
-                        std::fs::canonicalize(listed).is_ok_and(|listed| listed == root)
-                    })
-                })
-        })
-        .flatten();
         let wait = if gate_job {
             30 * 60
         } else {
@@ -646,19 +663,13 @@ impl Motor {
             route.boat_only = boat_only;
             route.hosted_no_fallback = true;
             self.storage.hosted_route(id, route)?;
-        } else if let Some(repository) = repository {
+        } else if let Some(placement) = placement.filter(|_| wsl_refusal.is_none()) {
             let mut route = crate::HostedJobState::new(&self.config);
             route.repository_routed = true;
             route.hosted_no_fallback = true;
-            route.repository_placement_hint = self
-                .config
-                .hosted_repositories_placement_hints
-                .get(repository)
-                .or(self.config.hosted_repositories_placement_hint.as_ref())
-                .cloned();
+            route.repository_placement_hint = Some(placement);
             self.storage.hosted_route(id, route)?;
-            tracing::info!(job_id = %id, repo = %request.repository_root,
-                "routed to hosted (hosted_repositories)");
+            tracing::info!(job_id = %id, "routed to a pinned hosted placement");
         } else if linux {
             let mut route = crate::HostedJobState::new(&self.config);
             route.fleet_routed = true;
@@ -1111,7 +1122,7 @@ impl Motor {
             .is_some_and(|s| s.repository_routed && !s.run_sent)
         {
             Some(format!(
-                "hosted stage-1 routing (hosted_repositories): {}",
+                "hosted pinned placement: {}",
                 detail.as_deref().unwrap_or("request refused")
             ))
         } else {
@@ -1821,13 +1832,6 @@ impl Motor {
                         None
                     } else if let Some(runner) = &windows_runner {
                         Some(("Windows", runner.name.as_str(), WINDOWS_PROBE_TIMEOUT))
-                    } else if windows {
-                        self.config
-                            .windows_runner_instance
-                            .as_deref()
-                            .map(|instance| {
-                                ("Windows", instance, crate::transport::HANDSHAKE_TIMEOUT)
-                            })
                     } else if request.platform == Some(Platform::Macos) {
                         self.config.macos_runner.as_ref().map(|runner| {
                             (
@@ -1881,29 +1885,9 @@ impl Motor {
                 }
             };
             if windows && !windows_memory_fits(channel.job_vm_memory_mib, request.memory_mib) {
-                if explicit_windows {
-                    // The runner may have restarted with a different VM size
-                    // between discovery and the job channel's handshake.
-                    return Ok(true);
-                }
-                let name = self
-                    .config
-                    .windows_runner_instance
-                    .as_deref()
-                    .unwrap_or("windows");
-                return self
-                    .refused(
-                        id,
-                        RefusalReason::RequestRejected,
-                        Some(snapshots.main.tree_hash.clone()),
-                        Some(windows_memory_refusal(
-                            request.memory_mib.expect("a stated memory did not fit"),
-                            [(name, channel.job_vm_memory_mib)],
-                        )),
-                        tx,
-                    )
-                    .await
-                    .map(|_| false);
+                // The runner may have restarted with a different VM size
+                // between discovery and the job channel's handshake.
+                return Ok(true);
             }
             // Bundle bytes move only after Accepted. Preparing local manifests
             // is not an upload phase and must not extend the connect phase.
@@ -4277,10 +4261,7 @@ impl Motor {
                 .unwrap_or_else(|| {
                     let instance = job.runner_instance.as_deref();
                     let platform = active.map(|(platform, _)| platform.clone()).or_else(|| {
-                        if job.windows_runner.is_some()
-                            || instance.is_some()
-                                && instance == self.config.windows_runner_instance.as_deref()
-                        {
+                        if job.windows_runner.is_some() {
                             Some(Platform::Windows)
                         } else {
                             self.config
@@ -4621,7 +4602,7 @@ mod fleet_routing_tests;
 #[cfg(test)]
 mod hosted_refusal_tests;
 #[cfg(test)]
-mod repository_routing_tests;
+mod pinned_routing_tests;
 #[cfg(test)]
 mod workspace_tests;
 #[cfg(test)]

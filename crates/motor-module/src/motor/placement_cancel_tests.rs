@@ -1,4 +1,4 @@
-use super::repository_routing_tests::{request, until, HeldClock};
+use super::pinned_routing_tests::{request, until, HeldClock};
 use super::*;
 use crate::hosted::{
     boat_tests::committed_repo,
@@ -17,17 +17,10 @@ async fn terminal(mut stream: JobStream) -> TerminalRecord {
     panic!("missing terminal");
 }
 
-fn motor(h: &Harness, root: &Path, repo: &Path) -> Motor {
-    Motor::with_connector(
-        Config {
-            hosted_repositories: vec![repo.to_str().unwrap().into()],
-            ..h.config()
-        },
-        root,
-        Arc::new(NoSsh(AtomicUsize::new(0))),
-    )
-    .unwrap()
-    .with_module_secrets(crate::hosted_salt::tests::FakeVault::new(Some(vec![7; 32])))
+fn motor(h: &Harness, root: &Path) -> Motor {
+    Motor::with_connector(h.config(), root, Arc::new(NoSsh(AtomicUsize::new(0))))
+        .unwrap()
+        .with_module_secrets(crate::hosted_salt::tests::FakeVault::new(Some(vec![7; 32])))
 }
 
 async fn assert_cancelled(motor: &Motor, h: &Harness, id: Uuid, stream: JobStream) {
@@ -69,7 +62,7 @@ async fn cancel_during_capacity_retry_stops_without_waiting_for_retry() {
         "30",
     ));
     let (scratch, repo) = committed_repo();
-    let motor = motor(&h, &scratch.0.join("state"), &repo);
+    let motor = motor(&h, &scratch.0.join("state"));
     let stream = motor.run(request(&repo)).unwrap();
     let id = stream.job_id;
     until("capacity retry sleep", || {
@@ -101,7 +94,7 @@ async fn cancel_in_flight(grant: bool) {
         ));
     }
     let (scratch, repo) = committed_repo();
-    let motor = motor(&h, &scratch.0.join("state"), &repo);
+    let motor = motor(&h, &scratch.0.join("state"));
     let stream = motor.run(request(&repo)).unwrap();
     let id = stream.job_id;
     until("broker decision before its reply", || {
@@ -138,7 +131,7 @@ async fn cancel_after_grant(fresh_request_retry: bool) {
     let h = Harness::new(Behavior::CompleteRun).await;
     h.host_refusals.lock().unwrap().push_back("host_full");
     let (scratch, repo) = committed_repo();
-    let motor = motor(&h, &scratch.0.join("state"), &repo);
+    let motor = motor(&h, &scratch.0.join("state"));
     let stream = motor.run(request(&repo)).unwrap();
     let id = stream.job_id;
     until("durable fresh booking", || {

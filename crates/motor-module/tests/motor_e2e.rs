@@ -193,7 +193,7 @@ impl Bus {
         authenticate_client(&mut socket, &conn, Duration::from_secs(5))
             .await
             .unwrap();
-        let request = json!({"op":"route.open", "target":{"kind":"management_surface", "module_id":"ck-motor"},
+        let request = json!({"op":"route.open", "target":{"kind":"management_surface", "module_id":"motor"},
             "identity":{"project_root":self.root, "harness":"motor-e2e", "session":"motor-e2e"},
             "consumer_identity":{"module_id":"aft", "launch_nonce":self.nonce}});
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -851,7 +851,8 @@ impl Rig {
             .await;
     }
     fn control(&self, name: Option<&str>) {
-        let mut config = json!({"runner_instance":"e2e","worktree_roots":[self.worktrees],"ssh_config_override":self.parent.join("ssh-live")});
+        let mut config =
+            json!({"runner_instance":"e2e","ssh_config_override":self.parent.join("ssh-live")});
         match name {
             Some("unreachable") => {
                 config["ssh_config_override"] = json!(self.parent.join("ssh-dead"))
@@ -859,11 +860,11 @@ impl Rig {
             Some(field) => config[field] = json!(true),
             None => {}
         }
-        write_json(&self.parent.join("motor.json"), &config);
+        write_json(&self.parent.join("motor-dev.json"), &config);
         let mut command = Command::new("pgrep");
         command.args(["-f", "--"]).arg(format!(
-            "--config {}",
-            self.parent.join("motor.json").display()
+            "--dev-config {}",
+            self.parent.join("motor-dev.json").display()
         ));
         let output = checked(command);
         for pid in String::from_utf8(output.stdout).unwrap().split_whitespace() {
@@ -898,7 +899,7 @@ impl Rig {
     }
     async fn healthy_after_caller_detach(&self, log_offset: usize, id: Uuid) {
         let health = self
-            .daemon_rpc(json!({"op":"supervisor.health_probe","module_id":"ck-motor"}))
+            .daemon_rpc(json!({"op":"supervisor.health_probe","module_id":"motor"}))
             .await;
         assert_eq!(
             health["status"], "ok",
@@ -906,7 +907,7 @@ impl Rig {
         );
         let log = fs::read(
             self.parent
-                .join("daemon/data/cortexkit/run/logs/ck-motor.stderr.log"),
+                .join("daemon/data/cortexkit/run/logs/motor.stderr.log"),
         )
         .expect("supervised ck-motor stderr capture");
         assert!(
@@ -951,7 +952,7 @@ impl Rig {
             FrameType::Request,
             0,
             0,
-            json!({"op":"supervisor.restart","module_id":"ck-motor"}),
+            json!({"op":"supervisor.restart","module_id":"motor"}),
         )
         .await;
         let reply = timeout(Duration::from_secs(60), receive(&mut socket))
@@ -1526,7 +1527,7 @@ async fn cancellation(rig: &Rig) {
     for bus_cancel in [false, true] {
         let log_offset = fs::read(
             rig.parent
-                .join("daemon/data/cortexkit/run/logs/ck-motor.stderr.log"),
+                .join("daemon/data/cortexkit/run/logs/motor.stderr.log"),
         )
         .expect("supervised module log exists before cancellation")
         .len();
@@ -1802,7 +1803,7 @@ async fn refusals(rig: &Rig) {
     assert_eq!(full_status["queue_depth"], json!(queue_limit));
     assert_no_base(&full_status);
     let health = rig
-        .daemon_rpc(json!({"op":"supervisor.health_probe","module_id":"ck-motor"}))
+        .daemon_rpc(json!({"op":"supervisor.health_probe","module_id":"motor"}))
         .await;
     assert_eq!(
         health["status"], "ok",
@@ -2479,12 +2480,16 @@ async fn motor_e2e() {
     );
     if std::env::var_os("CK_MOTOR_E2E_RECOVER").is_some() {
         assert!(
-            parent.join("motor.json").is_file(),
+            parent.join("motor-dev.json").is_file(),
             "only recover a previous harness-owned scratch parent"
         );
         let config: Value =
-            serde_json::from_slice(&fs::read(parent.join("motor.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(parent.join("motor-dev.json")).unwrap()).unwrap();
         assert_eq!(config["runner_instance"], "e2e");
+        let config: Value = serde_json::from_slice(
+            &fs::read(parent.join("daemon/config/cortexkit/motor.jsonc")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(config["worktree_roots"], json!([parent.join("worktrees")]));
         Cleanup {
             parent: parent.clone(),
@@ -2525,17 +2530,19 @@ async fn motor_e2e() {
     }
     ssh_configs(&parent, &home);
     write_json(
-        &parent.join("motor.json"),
-        &json!({"runner_instance":"e2e","worktree_roots":[worktrees],"ssh_config_override":parent.join("ssh-live")}),
+        &parent.join("motor-dev.json"),
+        &json!({"runner_instance":"e2e","ssh_config_override":parent.join("ssh-live")}),
     );
     let daemon_root = parent.join("daemon");
     fs::create_dir_all(daemon_root.join("config/cortexkit")).unwrap();
+    let managed_file = daemon_root.join("config/cortexkit/motor.jsonc");
+    write_json(&managed_file, &json!({"worktree_roots":[worktrees]}));
     // subc appends --subc FILE. Consume those daemon arguments before execing
     // libtest, which accepts only its own test-runner flags.
     let wrapper = parent.join("consumer.sh");
     fs::write(&wrapper, format!("#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n case \"$1\" in\n  --subc) export CK_MOTOR_E2E_CONNECTION=\"$2\"; shift 2;;\n  *) echo \"unexpected consumer argument: $1\" >&2; exit 2;;\n esac\ndone\nexec {} --exact motor_e2e --ignored --nocapture\n", quote(std::env::current_exe().unwrap().to_str().unwrap()))).unwrap();
     let config = json!({"version":1,"storage":{"backend":"sqlite","data_home":daemon_root.join("data")},"modules":{
-        "ck-motor":{"program":cortexkit_test_support::ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-motor"))),"args":["--config",parent.join("motor.json")]},
+        "motor":{"program":cortexkit_test_support::ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-motor"))),"args":["--config",managed_file,"--dev-config",parent.join("motor-dev.json")]},
         "aft":{"reserved":true,"program":"/bin/sh","args":[wrapper],
             "env":{CHILD:parent,"CARGO_TARGET_TMPDIR":env!("CARGO_TARGET_TMPDIR"),"CK_MOTOR_E2E_LOCAL_HOME":home,
                 "CK_MOTOR_E2E_LOCAL_TMPDIR":cortexkit_test_support::scratch_root(),

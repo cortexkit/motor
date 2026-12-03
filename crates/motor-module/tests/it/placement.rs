@@ -306,7 +306,7 @@ impl Rig {
         let serving = tokio::spawn(async move {
             let (handle, serving) = subc_client_rs::serve_with_handle(
                 &path,
-                crate::module::manifest(&manifest_module_id),
+                crate::module::manifest_with_config(&manifest_module_id, &Config::default()),
                 h.clone(),
             )
             .await?;
@@ -334,6 +334,7 @@ impl Rig {
             },
         };
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: PROTOCOL_VERSION,
             subc_ops: Vec::new(),
             subc_capabilities: Vec::new(),

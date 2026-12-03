@@ -67,8 +67,10 @@ fn busy_platform_is_healthy_without_host_telemetry() {
 fn windows_aggregates_all_endpoints_without_names_or_limits() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.config.windows_runner_instance = Some("windows".into());
-    cache.config.windows_runner_state_root = Some("state".into());
+    cache
+        .config
+        .windows_runners
+        .push(crate::WindowsRunner::default());
     cache.update(true, now);
     cache.windows = vec![
         json!({"name": "Ally", "reachable": false, "busy": null, "max_concurrent": 97}),
@@ -103,8 +105,10 @@ fn windows_aggregates_all_endpoints_without_names_or_limits() {
 fn windows_health_explains_qualification_hold_without_exposing_endpoint_names() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.config.windows_runner_instance = Some("windows".into());
-    cache.config.windows_runner_state_root = Some("state".into());
+    cache
+        .config
+        .windows_runners
+        .push(crate::WindowsRunner::default());
     cache.update(true, now);
     cache.windows = vec![
         json!({"name": "private-endpoint", "reachable": true, "busy": true,
@@ -394,8 +398,7 @@ fn linux_health_never_mentions_a_direct_runner() {
     let mut cache = HealthCache::default();
     cache.update(true, now);
     cache.account = Some(json!({"sign_in": "signed in", "broker": "ok"}));
-    for repositories in [Vec::new(), vec!["repository".into()]] {
-        cache.config.hosted_repositories = repositories;
+    {
         let report = cache.report(now);
         // The caller's hostname may itself contain "runner"; inspect only the summary.
         let detail = report.detail.unwrap();

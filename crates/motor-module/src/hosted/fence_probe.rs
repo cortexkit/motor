@@ -22,7 +22,7 @@ pub(crate) enum Mode {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub mode: Mode,
-    pub host: String,
+    pub placement: Placement,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -102,13 +102,7 @@ async fn probe(
         report.refuse("broker_not_configured");
         return report;
     }
-    let hint = Placement {
-        host: request.host,
-        vm: config
-            .hosted_repositories_placement_hint
-            .as_ref()
-            .and_then(|hint| hint.vm.clone()),
-    };
+    let hint = request.placement;
     if !motor_lease::valid_name(&hint.host) || !super::valid_hint(&hint) {
         report.refuse("invalid_probe_placement");
         return report;

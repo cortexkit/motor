@@ -156,11 +156,7 @@ impl Motor {
                     .get(id)
                     .map(|(platform, _)| platform_name(platform))
                     .unwrap_or_else(|| {
-                        if job.windows_runner.is_some()
-                            || job.runner_instance.as_ref().is_some_and(|instance| {
-                                self.config.windows_runner_instance.as_ref() == Some(instance)
-                            })
-                        {
+                        if job.windows_runner.is_some() {
                             "windows"
                         } else if job.runner_instance.as_ref().is_some_and(|instance| {
                             self.config

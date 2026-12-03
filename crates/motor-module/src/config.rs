@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
 };
@@ -8,38 +7,6 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Ignored legacy switches. All Linux jobs now use hosted leases, including
-    /// gate jobs, and a lease refusal never selects a direct Linux runner.
-    #[serde(skip_serializing)]
-    pub hosted_runners: serde::de::IgnoredAny,
-    #[serde(skip_serializing)]
-    pub hosted_fleet_routing: serde::de::IgnoredAny,
-    /// Main-checkout repository identities using repository-specific lease placement.
-    /// Workspace paths are deliberately not matched: linked worktrees share the
-    /// resolved repository_root of their main checkout. Windows and macOS stay direct.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hosted_repositories: Vec<String>,
-    /// Pin repository-routed leases to this broker placement hint. Spill and
-    /// fleet routes ignore it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hosted_repositories_placement_hint: Option<motor_lease::Placement>,
-    /// Per-repository overrides for the shared repository placement hint.
-    /// Keys must be roots listed in hosted_repositories.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub hosted_repositories_placement_hints: BTreeMap<String, motor_lease::Placement>,
-    /// Ignored legacy keys: Linux jobs now require a hosted lease and never
-    /// queue on a direct Linux runner before spilling to hosted capacity.
-    #[serde(skip_serializing)]
-    pub spill_to_hosted: serde::de::IgnoredAny,
-    /// Ignored; kept so existing configs still parse.
-    #[serde(skip_serializing)]
-    pub shadow_to_hosted: serde::de::IgnoredAny,
-    #[serde(skip_serializing)]
-    pub spill_after_s: serde::de::IgnoredAny,
-    #[serde(skip_serializing)]
-    pub spill_max_vcpus: serde::de::IgnoredAny,
-    #[serde(skip_serializing)]
-    pub spill_avoid_host: serde::de::IgnoredAny,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broker_url: Option<String>,
     #[serde(skip_serializing_if = "BrokerTokenSource::is_default")]
@@ -47,18 +14,12 @@ pub struct Config {
     /// Storage namespace and endpoint for persisted pre-cutover direct jobs.
     /// New Linux jobs never select this instance.
     pub runner_instance: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub windows_runner_instance: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub windows_runner_state_root: Option<String>,
-    /// Ordered Windows endpoints. An empty list keeps the legacy instance pair.
+    /// Ordered Windows endpoints.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub windows_runners: Vec<WindowsRunner>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macos_runner: Option<MacosRunner>,
     pub worktree_roots: Vec<PathBuf>,
-    #[serde(skip_serializing)]
-    pub queue_wait_limit_s: serde::de::IgnoredAny,
     pub ssh_config_override: Option<PathBuf>,
     pub inject_tree_hash_mismatch: bool,
     pub inject_snapshot_failure: bool,
@@ -77,10 +38,6 @@ pub struct Config {
     // pinned production ck-motor can load a config written by this version.
     #[serde(skip_serializing_if = "is_false")]
     pub admit_direct_exec: bool,
-    /// Enable only after every selectable runner advertises 128 MiB returns
-    /// and has sufficient disk reservation budget.
-    #[serde(skip_serializing_if = "is_false")]
-    pub return_large: bool,
     /// Allow Linux memory sizes and advertise support for them.
     #[serde(skip_serializing_if = "is_false")]
     pub memory_sizes: bool,
@@ -93,6 +50,81 @@ pub struct Config {
     /// run with no timeout or a longer one before anything is uploaded.
     #[serde(skip_serializing_if = "is_default_direct_timeout")]
     pub direct_exec_max_timeout_secs: u64,
+}
+
+/// Local launch overrides, never part of the daemon-managed settings.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DevConfig {
+    pub broker_url: Option<String>,
+    pub broker_token_source: BrokerTokenSource,
+    pub runner_instance: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_config_override: Option<PathBuf>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub inject_tree_hash_mismatch: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub inject_snapshot_failure: bool,
+}
+
+impl Default for DevConfig {
+    fn default() -> Self {
+        Self {
+            broker_url: None,
+            broker_token_source: BrokerTokenSource::default(),
+            runner_instance: "main".into(),
+            ssh_config_override: None,
+            inject_tree_hash_mismatch: false,
+            inject_snapshot_failure: false,
+        }
+    }
+}
+
+impl DevConfig {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let json = subc_jsonc::jsonc_to_json(&text).map_err(io::Error::other)?;
+        let value: serde_json::Value = serde_json::from_str(&json).map_err(io::Error::other)?;
+        let config: Self = serde_json::from_value(value.clone()).map_err(io::Error::other)?;
+        if config.runner_instance == "main"
+            && [
+                "ssh_config_override",
+                "inject_tree_hash_mismatch",
+                "inject_snapshot_failure",
+            ]
+            .iter()
+            .any(|name| value.get(*name).is_some())
+        {
+            return Err(io::Error::other(
+                "test control fields are forbidden for runner_instance main",
+            ));
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn into_config(self) -> Config {
+        Config {
+            broker_url: self.broker_url,
+            broker_token_source: self.broker_token_source,
+            runner_instance: self.runner_instance,
+            ssh_config_override: self.ssh_config_override,
+            inject_tree_hash_mismatch: self.inject_tree_hash_mismatch,
+            inject_snapshot_failure: self.inject_snapshot_failure,
+            ..Config::default()
+        }
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        validate_launch(
+            &self.runner_instance,
+            self.broker_token_source,
+            self.broker_url.as_deref(),
+            self.ssh_config_override.is_some()
+                || self.inject_tree_hash_mismatch
+                || self.inject_snapshot_failure,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,34 +342,20 @@ pub(crate) fn data_home() -> io::Result<PathBuf> {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hosted_runners: serde::de::IgnoredAny,
-            hosted_fleet_routing: serde::de::IgnoredAny,
-            hosted_repositories: Vec::new(),
-            hosted_repositories_placement_hint: None,
-            hosted_repositories_placement_hints: BTreeMap::new(),
-            spill_to_hosted: serde::de::IgnoredAny,
-            shadow_to_hosted: serde::de::IgnoredAny,
-            spill_after_s: serde::de::IgnoredAny,
-            spill_max_vcpus: serde::de::IgnoredAny,
-            spill_avoid_host: serde::de::IgnoredAny,
             broker_url: None,
             broker_token_source: BrokerTokenSource::CkAccount,
             runner_instance: "main".into(),
-            windows_runner_instance: None,
-            windows_runner_state_root: None,
             windows_runners: Vec::new(),
             macos_runner: None,
             worktree_roots: data_home()
                 .into_iter()
                 .map(|data| data.join("cortexkit/alfonso/worktrees"))
                 .collect(),
-            queue_wait_limit_s: serde::de::IgnoredAny,
             ssh_config_override: None,
             inject_tree_hash_mismatch: false,
             inject_snapshot_failure: false,
             network_routing: false,
             admit_direct_exec: false,
-            return_large: false,
             memory_sizes: false,
             allow_named_ignored_files: false,
             direct_exec_max_timeout_secs: DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS,
@@ -346,36 +364,31 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> io::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        let json = subc_jsonc::jsonc_to_json(&text).map_err(io::Error::other)?;
-        let value: serde_json::Value = serde_json::from_str(&json).map_err(io::Error::other)?;
-        let config: Self = serde_json::from_value(value.clone()).map_err(io::Error::other)?;
-        if config.runner_instance == "main"
-            && [
-                "ssh_config_override",
-                "inject_tree_hash_mismatch",
-                "inject_snapshot_failure",
-            ]
-            .iter()
-            .any(|name| value.get(*name).is_some())
-        {
-            return Err(io::Error::other(
-                "test control fields are forbidden for runner_instance main",
-            ));
-        }
-        config.validate()?;
-        Ok(config)
-    }
     pub fn validate(&self) -> io::Result<()> {
+        validate_launch(
+            &self.runner_instance,
+            self.broker_token_source,
+            self.broker_url.as_deref(),
+            self.ssh_config_override.is_some()
+                || self.inject_tree_hash_mismatch
+                || self.inject_snapshot_failure,
+        )?;
+        self.validate_settings().map_err(|error| error.reason)
+    }
+
+    pub(crate) fn validate_settings(&self) -> Result<(), SettingsError> {
         if let Some(runner) = &self.macos_runner {
-            runner.validate()?;
-            if runner.instance == self.runner_instance
-                || Some(&runner.instance) == self.windows_runner_instance.as_ref()
-            {
-                return Err(io::Error::other(
-                    "macos_runner instance must differ from Linux and Windows instances",
-                ));
+            runner.validate().map_err(|reason| SettingsError {
+                paths: vec!["/macos_runner"],
+                reason,
+            })?;
+            if runner.instance == self.runner_instance {
+                return Err(SettingsError {
+                    paths: vec!["/macos_runner/instance"],
+                    reason: io::Error::other(
+                        "macos_runner instance must differ from the Linux instance",
+                    ),
+                });
             }
             if let Some((index, windows)) = self
                 .windows_runners
@@ -383,133 +396,34 @@ impl Config {
                 .enumerate()
                 .find(|(_, windows)| windows.instance == runner.instance)
             {
-                return Err(io::Error::other(format!(
-                    "windows_runners[{index}] ({}): instance must differ from macos_runner.instance",
-                    windows.name
-                )));
+                return Err(SettingsError {
+                    paths: vec!["/windows_runners", "/macos_runner/instance"],
+                    reason: io::Error::other(format!(
+                        "windows_runners[{index}] ({}): instance must differ from macos_runner.instance",
+                        windows.name
+                    )),
+                });
             }
         }
         let mut names = std::collections::HashSet::new();
         for (index, runner) in self.windows_runners.iter().enumerate() {
-            let error = |message| {
-                io::Error::other(format!(
+            let error = |message| SettingsError {
+                paths: vec!["/windows_runners"],
+                reason: io::Error::other(format!(
                     "windows_runners[{index}] ({}): {message}",
                     runner.name
-                ))
+                )),
             };
             runner.validate().map_err(|e| error(e.to_string()))?;
             if !names.insert(&runner.name) {
                 return Err(error("name must be unique".into()));
             }
         }
-        if self.runner_instance == "main" && self.broker_token_source == BrokerTokenSource::Fake {
-            return Err(io::Error::other(
-                "fake broker is forbidden for runner_instance main",
-            ));
-        }
-        if let Some(url) = &self.broker_url {
-            let url = reqwest::Url::parse(url).map_err(io::Error::other)?;
-            if !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || (url.scheme() != "https"
-                    && !(self.broker_token_source == BrokerTokenSource::Fake
-                        && url.scheme() == "http"
-                        && url.host_str().is_some_and(|h| {
-                            h == "localhost"
-                                || h.parse::<std::net::IpAddr>()
-                                    .is_ok_and(|ip| ip.is_loopback())
-                        })))
-            {
-                return Err(io::Error::other(
-                    "broker_url requires HTTPS (loopback HTTP is allowed only for fake)",
-                ));
-            }
-        }
-        if self.runner_instance.is_empty()
-            || !self
-                .runner_instance
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(io::Error::other(
-                "runner_instance must be a plain instance name",
-            ));
-        }
-        if self.runner_instance == "main"
-            && (self.ssh_config_override.is_some()
-                || self.inject_snapshot_failure
-                || self.inject_tree_hash_mismatch)
-        {
-            return Err(io::Error::other(
-                "test controls are forbidden for runner_instance main",
-            ));
-        }
-        match (
-            &self.windows_runner_instance,
-            &self.windows_runner_state_root,
-        ) {
-            (None, None) => {}
-            (Some(instance), Some(root)) => {
-                if instance.is_empty()
-                    || !instance
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                {
-                    return Err(io::Error::other(
-                        "windows_runner_instance must be a plain instance name",
-                    ));
-                }
-                if instance == &self.runner_instance {
-                    return Err(io::Error::other(
-                        "windows_runner_instance must differ from runner_instance",
-                    ));
-                }
-                if !root.starts_with('/')
-                    || !root
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-                {
-                    return Err(io::Error::other("windows_runner_state_root must be absolute and contain only ASCII alphanumerics, /, ., _, -"));
-                }
-            }
-            _ => return Err(io::Error::other(
-                "windows_runner_instance and windows_runner_state_root must be configured together",
-            )),
-        }
         if self.worktree_roots.iter().any(|p| !p.is_absolute()) {
-            return Err(io::Error::other("worktree_roots must be absolute"));
-        }
-        if self
-            .hosted_repositories
-            .iter()
-            .any(|p| !Path::new(p).is_absolute())
-        {
-            return Err(io::Error::other(
-                "hosted_repositories must be absolute repository roots",
-            ));
-        }
-        if self
-            .hosted_repositories_placement_hint
-            .as_ref()
-            .is_some_and(|hint| !crate::hosted::valid_hint(hint))
-        {
-            return Err(io::Error::other(
-                "hosted_repositories_placement_hint requires a valid host and non-null vm in the broker name grammar",
-            ));
-        }
-        for (root, hint) in &self.hosted_repositories_placement_hints {
-            if !Path::new(root).is_absolute() || !self.hosted_repositories.contains(root) {
-                return Err(io::Error::other(
-                    "hosted_repositories_placement_hints keys must be absolute repository roots listed in hosted_repositories",
-                ));
-            }
-            if !crate::hosted::valid_hint(hint) {
-                return Err(io::Error::other(
-                    "hosted_repositories_placement_hints requires a valid host and non-null vm in the broker name grammar",
-                ));
-            }
+            return Err(SettingsError {
+                paths: vec!["/worktree_roots"],
+                reason: io::Error::other("worktree_roots must be absolute"),
+            });
         }
         Ok(())
     }
@@ -526,20 +440,9 @@ impl Config {
             Some(Platform::Windows) if !self.windows_runners.is_empty() => {
                 Ok(self.windows_runners[0].target())
             }
-            Some(Platform::Windows) => match (
-                &self.windows_runner_instance,
-                &self.windows_runner_state_root,
-            ) {
-                (Some(instance), Some(root)) => Ok(RunnerTarget {
-                    instance: instance.clone(),
-                    state_root: Some(root.clone()),
-                    windows: None,
-                    macos: None,
-                }),
-                _ => Err(io::Error::other(
-                    "requested platform windows is not configured",
-                )),
-            },
+            Some(Platform::Windows) => Err(io::Error::other(
+                "requested platform windows is not configured",
+            )),
             Some(Platform::Macos) => self
                 .macos_runner
                 .as_ref()
@@ -566,19 +469,64 @@ impl Config {
                 macos: None,
             });
         }
-        if instance == self.windows_runner_instance.as_deref() {
-            return Ok(RunnerTarget {
-                instance: instance.unwrap().into(),
-                state_root: self.windows_runner_state_root.clone(),
-                windows: None,
-                macos: None,
-            });
-        }
         Err(io::Error::other(format!(
             "stored runner instance {} is no longer configured",
             instance.unwrap()
         )))
     }
+}
+
+pub(crate) struct SettingsError {
+    pub paths: Vec<&'static str>,
+    pub reason: io::Error,
+}
+
+fn validate_launch(
+    runner_instance: &str,
+    token_source: BrokerTokenSource,
+    broker_url: Option<&str>,
+    has_test_controls: bool,
+) -> io::Result<()> {
+    if runner_instance == "main" && token_source == BrokerTokenSource::Fake {
+        return Err(io::Error::other(
+            "fake broker is forbidden for runner_instance main",
+        ));
+    }
+    if let Some(url) = broker_url {
+        let url = reqwest::Url::parse(url).map_err(io::Error::other)?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || (url.scheme() != "https"
+                && !(token_source == BrokerTokenSource::Fake
+                    && url.scheme() == "http"
+                    && url.host_str().is_some_and(|h| {
+                        h == "localhost"
+                            || h.parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                    })))
+        {
+            return Err(io::Error::other(
+                "broker_url requires HTTPS (loopback HTTP is allowed only for fake)",
+            ));
+        }
+    }
+    if runner_instance.is_empty()
+        || !runner_instance
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(io::Error::other(
+            "runner_instance must be a plain instance name",
+        ));
+    }
+    if runner_instance == "main" && has_test_controls {
+        return Err(io::Error::other(
+            "test controls are forbidden for runner_instance main",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -651,75 +599,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_shadow_config_loads_but_is_ignored_and_not_serialized() {
-        let scratch = cortexkit_test_support::ScratchDir::new("ignored-config");
-        let path = scratch.join("config.jsonc");
-        for value in [
-            serde_json::json!({"enabled": true, "sample_rate": 1.0, "max_concurrent": 2}),
-            serde_json::json!({"enabled": false, "sample_rate": -1.0, "max_concurrent": 0}),
-            serde_json::json!(false),
-            serde_json::json!(true),
+    fn dev_config_refuses_test_controls_on_main_without_reading_managed_settings() {
+        let scratch = cortexkit_test_support::ScratchDir::new("motor-dev-config");
+        let path = scratch.join("dev.jsonc");
+        for (contents, reason) in [
+            (
+                r#"{"runner_instance":"main","inject_snapshot_failure":false}"#,
+                "test control fields",
+            ),
+            (
+                r#"{"runner_instance":"main","broker_token_source":"fake"}"#,
+                "fake broker",
+            ),
         ] {
-            let legacy = serde_json::json!({"shadow_to_hosted": value});
-            std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-            let config = Config::load(&path).unwrap();
-            assert_eq!(
-                serde_json::to_value(config).unwrap(),
-                serde_json::to_value(Config::default()).unwrap(),
-            );
+            std::fs::write(&path, contents).unwrap();
+            assert!(DevConfig::load(&path)
+                .unwrap_err()
+                .to_string()
+                .contains(reason));
         }
-        assert!(serde_json::from_str::<Config>(r#"{"unknown_config_key":true}"#).is_err());
-    }
-
-    #[test]
-    fn legacy_direct_linux_config_keys_load_but_cannot_select_a_runner() {
-        let scratch = cortexkit_test_support::ScratchDir::new("legacy-linux-config");
-        let path = scratch.join("config.jsonc");
         std::fs::write(
             &path,
-            r#"{
-            // Former direct-Linux routing settings remain loadable.
-            "runner_instance": "main",
-            "hosted_runners": false,
-            "hosted_fleet_routing": false,
-            "spill_to_hosted": true,
-            "spill_after_s": 45,
-            "spill_max_vcpus": 8,
-            "spill_avoid_host": "unused-host",
-            "queue_wait_limit_s": 300
-        }"#,
+            r#"{"runner_instance":"test","inject_snapshot_failure":true}"#,
         )
         .unwrap();
-        let old_config = Config::load(&path).unwrap();
-        assert_eq!(
-            serde_json::to_value(old_config).unwrap(),
-            serde_json::to_value(Config::default()).unwrap()
-        );
-        for value in [
-            serde_json::json!(false),
-            serde_json::json!({"obsolete": true}),
-        ] {
-            let legacy = serde_json::json!({
-                "hosted_runners": value,
-                "hosted_fleet_routing": value,
-                "spill_to_hosted": value,
-                "spill_after_s": value,
-                "spill_max_vcpus": value,
-                "spill_avoid_host": value,
-                "queue_wait_limit_s": value,
-            });
-            std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-            let config = Config::load(&path).unwrap();
-            assert_eq!(
-                serde_json::to_value(&config).unwrap(),
-                serde_json::to_value(Config::default()).unwrap()
-            );
-            assert!(config.target(None).is_err());
-            assert!(config
-                .target(Some(&motor_protocol::Platform::Linux))
-                .is_err());
-        }
-        std::fs::write(&path, r#"{"hosted_runner_typo":true}"#).unwrap();
-        assert!(Config::load(&path).is_err());
+        assert!(DevConfig::load(&path).unwrap().inject_snapshot_failure);
     }
 }

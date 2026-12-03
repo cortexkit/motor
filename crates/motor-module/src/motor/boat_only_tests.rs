@@ -1,4 +1,4 @@
-use super::repository_routing_tests::{lease_bodies, request};
+use super::pinned_routing_tests::{lease_bodies, request};
 use super::*;
 use crate::hosted::{
     boat_tests::{committed_repo, records},
@@ -86,24 +86,6 @@ async fn boat_only_is_one_job_only_and_rejects_ineligible_jobs_without_submissio
     assert!(lease_bodies(&h)[1].get("placement").is_none());
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);
     motor.close().await;
-
-    let repository = test_motor(
-        Config {
-            hosted_repositories: vec![repo.to_str().unwrap().into()],
-            ..h.config()
-        },
-        &scratch.0.join("repository-state"),
-        peer,
-    )
-    .unwrap();
-    assert!(repository
-        .run_direct_boat_only_authorized(request(&repo), None, Default::default(), [9; 32])
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("repository-routed"));
-    assert_eq!(lease_bodies(&h).len(), 2);
-    repository.close().await;
 }
 
 #[tokio::test]

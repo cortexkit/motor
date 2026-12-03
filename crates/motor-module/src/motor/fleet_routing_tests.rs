@@ -1,4 +1,4 @@
-use super::repository_routing_tests::{control_placement, lease_bodies, request, DirectPeer};
+use super::pinned_routing_tests::{control_placement, lease_bodies, request, DirectPeer};
 use super::*;
 use crate::hosted::{
     boat_tests::{committed_repo, records},
@@ -54,8 +54,7 @@ async fn fleet_linux_default_platform_jobs_allow_hosted_spill() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let peer = Arc::new(DirectPeer(AtomicUsize::new(0)));
-    let mut config = config(&h);
-    config.hosted_repositories_placement_hint = Some(control_placement());
+    let config = config(&h);
     let motor = test_motor(config, &scratch.0.join("state"), peer.clone()).unwrap();
     for (platform, timeout) in [(None, 10), (Some(Platform::Linux), 7200)] {
         let mut request = request(&repo);
@@ -239,8 +238,19 @@ async fn fleet_non_linux_platforms_never_request_a_lease() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let mut config = config(&h);
-    config.windows_runner_instance = Some("windows-test".into());
-    config.windows_runner_state_root = Some("/home/test/windows".into());
+    config.windows_runners.push(crate::WindowsRunner {
+        name: "windows-test".into(),
+        host: "windows.example.invalid".into(),
+        user: "motor".into(),
+        host_key: ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .to_openssh()
+            .unwrap(),
+        instance: "windows-test".into(),
+        state_root: "/home/test/windows".into(),
+        ..Default::default()
+    });
     config.macos_runner = Some(crate::MacosRunner {
         host: "macos.example.invalid".into(),
         port: 2222,
@@ -376,15 +386,22 @@ async fn absent_fleet_key_preserves_global_hosted_validation_refusals() {
 }
 
 #[tokio::test]
-async fn explicit_repository_route_keeps_precedence_over_the_fleet_route() {
+async fn pinned_placement_takes_precedence_over_the_fleet_route() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
-    let mut config = config(&h);
-    config.hosted_repositories = vec![repo.to_str().unwrap().into()];
+    let config = config(&h);
     let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
     let motor = test_motor(config, &scratch.0.join("state"), peer.clone()).unwrap();
     for timeout in [9, 600] {
-        let stream = motor.run(request(&repo).with_timeout(timeout)).unwrap();
+        let stream = motor
+            .run_direct_pinned(
+                request(&repo).with_timeout(timeout),
+                None,
+                Default::default(),
+                None,
+                control_placement(),
+            )
+            .unwrap();
         let id = stream.job_id;
         let (_, terminal) = records(stream).await;
         let route = motor.hosted_state(id).unwrap();

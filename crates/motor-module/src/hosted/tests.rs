@@ -230,16 +230,12 @@ async fn hosted_internal_failure_is_not_retried_before_or_after_lease_ok() {
 }
 
 #[test]
-fn hosted_cutover_config_is_opt_in_and_roundtrips_without_changing_ssh_defaults() {
+fn explicit_broker_roundtrips_without_changing_ssh_defaults() {
     let config: Config = serde_json::from_value(serde_json::json!({
-        "hosted_runners": true, "broker_url": "https://runners.cortexkit.io"
+        "broker_url": "https://runners.cortexkit.io"
     }))
     .unwrap();
     config.validate().unwrap();
-    assert!(serde_json::to_value(&config)
-        .unwrap()
-        .get("hosted_runners")
-        .is_none());
     assert_eq!(config.broker_token_source, BrokerTokenSource::CkAccount);
     let mut off = config.clone();
     off.broker_url = None;

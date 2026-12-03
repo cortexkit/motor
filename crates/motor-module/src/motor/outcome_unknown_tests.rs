@@ -15,10 +15,7 @@ use std::sync::atomic::AtomicUsize;
 async fn runner_reported_outcome_unknown_logs_its_cause() {
     let h = Harness::new(Behavior::UnknownTerminal).await;
     let (scratch, repo) = committed_repo();
-    let config = Config {
-        hosted_repositories: vec![repo.to_str().unwrap().into()],
-        ..h.config()
-    };
+    let config = h.config();
     let motor = Motor::with_connector(
         config,
         &scratch.0.join("state"),

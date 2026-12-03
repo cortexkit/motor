@@ -113,7 +113,7 @@ pub(crate) struct Job {
     /// refusal: the refusing runner retains the old ID and would replay it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_server_job_id: Option<Uuid>,
-    /// Why a job first routed to hosted runners by `hosted_repositories` was
+    /// Why a legacy repository-routed job was
     /// sent to the build server instead, before any hosted placement. Set
     /// together with removing the job's hosted route, so a restart or a later
     /// attach treats it as an ordinary build-server job. The only reason so
