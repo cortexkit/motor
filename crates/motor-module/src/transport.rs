@@ -4,7 +4,7 @@ use cortexkit_claustrum_client::{CredentialErrorClass, CredentialResolver};
 use motor_protocol::*;
 use std::{
     any::Any,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::OsStr,
     future::Future,
     io,
@@ -13,9 +13,9 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -1425,6 +1425,83 @@ impl<'a> HandshakeContext<'a> {
         initiator: "test",
         endpoint: "test-runner",
     };
+
+    fn is_background(self) -> bool {
+        matches!(
+            self.initiator,
+            "health_probe" | "runner_status" | "windows_placement" | "windows_queue_move"
+        )
+    }
+}
+
+#[derive(Default)]
+enum EndpointReachability {
+    #[default]
+    Unknown,
+    Reachable,
+    Unreachable {
+        since: Instant,
+        failed_attempts: u64,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HandshakeFailureLog {
+    Warn,
+    Debug,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HandshakeRecovery {
+    failed_attempts: u64,
+    down_for_ms: u64,
+}
+
+#[derive(Default)]
+struct HandshakeReachability(HashMap<String, EndpointReachability>);
+
+impl HandshakeReachability {
+    fn failed(&mut self, context: HandshakeContext<'_>, now: Instant) -> HandshakeFailureLog {
+        let state = self.0.entry(context.endpoint.to_owned()).or_default();
+        match state {
+            EndpointReachability::Unknown | EndpointReachability::Reachable => {
+                *state = EndpointReachability::Unreachable {
+                    since: now,
+                    failed_attempts: 1,
+                };
+                HandshakeFailureLog::Warn
+            }
+            EndpointReachability::Unreachable {
+                failed_attempts, ..
+            } => {
+                *failed_attempts += 1;
+                if context.is_background() {
+                    HandshakeFailureLog::Debug
+                } else {
+                    HandshakeFailureLog::Warn
+                }
+            }
+        }
+    }
+
+    fn succeeded(&mut self, endpoint: &str, now: Instant) -> Option<HandshakeRecovery> {
+        let state = self.0.entry(endpoint.to_owned()).or_default();
+        match std::mem::replace(state, EndpointReachability::Reachable) {
+            EndpointReachability::Unreachable {
+                since,
+                failed_attempts,
+            } => Some(HandshakeRecovery {
+                failed_attempts,
+                down_for_ms: now.duration_since(since).as_millis() as u64,
+            }),
+            EndpointReachability::Unknown | EndpointReachability::Reachable => None,
+        }
+    }
+}
+
+fn handshake_reachability() -> &'static StdMutex<HandshakeReachability> {
+    static REACHABILITY: OnceLock<StdMutex<HandshakeReachability>> = OnceLock::new();
+    REACHABILITY.get_or_init(StdMutex::default)
 }
 
 struct HandshakeAttempt<'a> {
@@ -1439,6 +1516,26 @@ struct HandshakeAttempt<'a> {
 }
 
 impl HandshakeAttempt<'_> {
+    fn succeeded(&mut self) {
+        self.in_flight = false;
+        let recovery = handshake_reachability()
+            .lock()
+            .expect("handshake reachability lock poisoned")
+            .succeeded(self.context.endpoint, Instant::now());
+        if let Some(HandshakeRecovery {
+            failed_attempts,
+            down_for_ms,
+        }) = recovery
+        {
+            tracing::info!(
+                endpoint = self.context.endpoint,
+                failed_attempts,
+                down_for_ms,
+                "runner handshake recovered"
+            );
+        }
+    }
+
     fn failed(&mut self, cause: &dyn std::fmt::Display) {
         self.in_flight = false;
         self.macos = None;
@@ -1449,17 +1546,30 @@ impl HandshakeAttempt<'_> {
         let elapsed_ms = self
             .hello_sent_at
             .map(|sent| sent.elapsed().as_millis() as u64);
-        tracing::warn!(
-            job_or_workspace_id = %self.id,
-            attempt = self.number,
-            step = self.step.label(),
-            cause = %cause,
-            initiator = self.context.initiator,
-            elapsed_ms,
-            endpoint = self.context.endpoint,
-            ssh_stderr_tail = ?tail,
-            "runner handshake attempt failed"
-        );
+        let decision = handshake_reachability()
+            .lock()
+            .expect("handshake reachability lock poisoned")
+            .failed(self.context, Instant::now());
+        macro_rules! log_failure {
+            ($level:expr) => {
+                tracing::event!(
+                    $level,
+                    job_or_workspace_id = %self.id,
+                    attempt = self.number,
+                    step = self.step.label(),
+                    cause = %cause,
+                    initiator = self.context.initiator,
+                    elapsed_ms,
+                    endpoint = self.context.endpoint,
+                    ssh_stderr_tail = ?tail,
+                    "runner handshake attempt failed"
+                )
+            };
+        }
+        match decision {
+            HandshakeFailureLog::Warn => log_failure!(tracing::Level::WARN),
+            HandshakeFailureLog::Debug => log_failure!(tracing::Level::DEBUG),
+        }
     }
 }
 
@@ -1660,7 +1770,7 @@ impl Channel {
 
                 match result {
                     Ok(channel) => {
-                        attempt.in_flight = false;
+                        attempt.succeeded();
                         return Ok(channel);
                     }
                     Err(AttemptFailure::VersionMismatch(protocol_version)) => {

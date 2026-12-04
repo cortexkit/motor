@@ -357,6 +357,9 @@ on the refusal line. When a handshake attempt fails, `ck-motor` logs the
 handshake step and a bounded, sanitized tail of any SSH stderr it collected.
 That tail may include SSH errors or, on macOS, timing messages from
 `motor-runner connect`.
+Background polls (health checks, Windows placement and queue moves) warn once
+when a runner stops answering and log its recovery at INFO; repeats in between
+log at DEBUG. A handshake for a specific job warns on every failed attempt.
 
 Keep the storage root path short: the agent socket's absolute path must fit the
 Unix socket limit (103 bytes on macOS), with room for OpenSSH's temporary

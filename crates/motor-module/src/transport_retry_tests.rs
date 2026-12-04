@@ -1,6 +1,8 @@
 use super::*;
 use crate::diagnostics::{count, UnreachableStep};
+use motor_protocol::logging::LineSubscriber;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tracing::{span, Event, Metadata, Subscriber};
 
 struct HelloConnector {
     connects: AtomicUsize,
@@ -91,6 +93,131 @@ impl Connector for HelloConnector {
             Ok(Box::new(client) as Box<dyn Duplex>)
         })
     }
+}
+
+#[test]
+fn background_handshake_failures_are_tracked_per_endpoint_and_outage() {
+    use HandshakeFailureLog::{Debug, Warn};
+
+    let mut reachability = HandshakeReachability::default();
+    let start = Instant::now();
+    let health = HandshakeContext::new("health_probe", "first-runner");
+    let other = HandshakeContext::new("health_probe", "second-runner");
+    assert_eq!(reachability.succeeded("unused-runner", start), None);
+    assert_eq!(reachability.failed(health, start), Warn);
+    let next = start + Duration::from_millis(100);
+    assert_eq!(reachability.failed(health, next), Debug);
+    for initiator in ["runner_status", "windows_placement", "windows_queue_move"] {
+        let context = HandshakeContext::new(initiator, health.endpoint);
+        assert_eq!(reachability.failed(context, next), Debug, "{initiator}");
+    }
+    assert_eq!(reachability.failed(other, next), Warn);
+
+    let recovered = start + Duration::from_millis(1250);
+    assert_eq!(
+        reachability.succeeded(health.endpoint, recovered),
+        Some(HandshakeRecovery {
+            failed_attempts: 5,
+            down_for_ms: 1250,
+        })
+    );
+    assert_eq!(reachability.succeeded(health.endpoint, recovered), None);
+    assert_eq!(reachability.failed(other, recovered), Debug);
+    assert_eq!(reachability.failed(health, recovered), Warn);
+}
+
+#[test]
+fn job_handshake_failures_warn_and_count_toward_the_outage() {
+    use HandshakeFailureLog::{Debug, Warn};
+
+    let mut reachability = HandshakeReachability::default();
+    let endpoint = "job-runner";
+    let start = Instant::now();
+    let cancel = HandshakeContext::new("job_cancel", endpoint);
+    let status = HandshakeContext::new("job_status", endpoint);
+    let health = HandshakeContext::new("health_probe", endpoint);
+    assert_eq!(reachability.failed(cancel, start), Warn);
+    let next = start + Duration::from_millis(100);
+    assert_eq!(reachability.failed(health, next), Debug);
+    assert_eq!(reachability.failed(status, next), Warn);
+    assert_eq!(
+        reachability.succeeded(endpoint, next),
+        Some(HandshakeRecovery {
+            failed_attempts: 3,
+            down_for_ms: 100,
+        })
+    );
+}
+
+// Reuse the production formatter without its INFO filter to see both failures.
+struct UnfilteredLines(LineSubscriber);
+
+impl Subscriber for UnfilteredLines {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, attributes: &span::Attributes<'_>) -> span::Id {
+        self.0.new_span(attributes)
+    }
+
+    fn record(&self, span: &span::Id, values: &span::Record<'_>) {
+        self.0.record(span, values);
+    }
+
+    fn record_follows_from(&self, span: &span::Id, follows: &span::Id) {
+        self.0.record_follows_from(span, follows);
+    }
+
+    fn event(&self, event: &Event<'_>) {
+        self.0.event(event);
+    }
+
+    fn enter(&self, span: &span::Id) {
+        self.0.enter(span);
+    }
+
+    fn exit(&self, span: &span::Id) {
+        self.0.exit(span);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_handshake_warns_once_then_debug_until_recovery() {
+    let connector = HelloConnector::new(2, PROTOCOL_VERSION);
+    let context = HandshakeContext::new("health_probe", "background-retry-runner");
+    let log = crate::logging::Captured::default();
+    let _guard = tracing::subscriber::set_default(UnfilteredLines(LineSubscriber::new(
+        "[ck-motor]",
+        log.clone(),
+    )));
+
+    Channel::open(&connector, Uuid::now_v7(), context)
+        .await
+        .unwrap();
+
+    let text = log.text();
+    let failures: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("runner handshake attempt failed"))
+        .collect();
+    assert_eq!(failures.len(), 2, "{text}");
+    for (line, level) in failures.into_iter().zip([" WARN ", " DEBUG "]) {
+        assert!(line.contains(level), "expected {level:?} in {line}");
+        assert!(line.contains("initiator=health_probe"), "{line}");
+        assert!(line.contains("endpoint=background-retry-runner"), "{line}");
+    }
+    let recovered: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("runner handshake recovered"))
+        .collect();
+    assert_eq!(recovered.len(), 1, "{text}");
+    assert!(recovered[0].contains(" INFO "), "{}", recovered[0]);
+    assert!(
+        recovered[0].contains("endpoint=background-retry-runner failed_attempts=2 down_for_ms="),
+        "{}",
+        recovered[0]
+    );
 }
 
 #[tokio::test(start_paused = true)]
