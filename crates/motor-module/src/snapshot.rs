@@ -234,7 +234,10 @@ pub(crate) struct SnapshotCapture {
 impl SnapshotCapture {
     pub(crate) fn reopen(self, parent: &Path, id: Uuid) -> io::Result<Snapshots> {
         for snapshot in std::iter::once(&self.main).chain(&self.siblings) {
-            for commit in [&snapshot.head, &snapshot.commit].into_iter().chain(&snapshot.tip) {
+            for commit in [&snapshot.head, &snapshot.commit]
+                .into_iter()
+                .chain(&snapshot.tip)
+            {
                 if !valid_dependency_commit(commit)
                     || !git(&snapshot.path, &["cat-file", "-t", commit])
                         .is_ok_and(|kind| kind == "commit")

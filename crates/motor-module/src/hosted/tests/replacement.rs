@@ -717,7 +717,7 @@ async fn restart_after_old_release_retires_unsent_fresh_request_without_releasin
     {
         let storage = stored(&scratch, id, h.route.clone());
         let client = Client::new(h.route.clone());
-        let (_, lease) = client
+        client
             .run(id, &Harness::request(&scratch.0), &storage)
             .await
             .unwrap();
@@ -729,7 +729,7 @@ async fn restart_after_old_release_retires_unsent_fresh_request_without_releasin
             .lease_request
             .unwrap();
         client
-            .rebook(id, &mut body, &lease, &storage, false)
+            .rebook(id, &mut body, &storage, false, false)
             .unwrap();
         client.release_booking(id).await.unwrap();
         storage

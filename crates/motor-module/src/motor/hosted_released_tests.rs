@@ -45,6 +45,8 @@ async fn rebook_wait_survives_restart(settle_at_shutdown: bool) {
         "the fresh lease is still in its pre-send wait"
     );
     assert_eq!(h.lease_bodies.lock().unwrap().len(), 1);
+    // Keep testing the fallback for a job recorded without a saved snapshot.
+    motor.storage.save_resume(id, None).unwrap();
     if settle_at_shutdown {
         motor.shutdown_hosted().await;
         assert!(motor.hosted_state(id).unwrap().finish_done);

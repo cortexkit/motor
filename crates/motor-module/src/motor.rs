@@ -115,6 +115,7 @@ struct Submission {
 struct SubmissionSignals {
     ready: watch::Sender<()>,
     windows_placement: Option<Arc<WindowsPlacement>>,
+    restarting: bool,
 }
 impl Drop for Submission {
     fn drop(&mut self) {
@@ -334,15 +335,10 @@ impl Motor {
     }
     pub fn with_account_tokens(mut self, tokens: Arc<crate::AccountTokens>) -> Self {
         self.account_tokens = Some(tokens);
-        let motor = self.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                motor.resume_finishes().await;
-            });
-        }
         self
     }
-    async fn resume_finishes(&self) {
+    pub(crate) async fn resume_finishes(&self) {
+        self.restart_hosted_placement();
         // A stored unknown terminal can still have unconfirmed cancellation.
         // Resume it before settlement closes the Boat runner's attach endpoint.
         for id in self.storage.pending_hosted_cancels() {
@@ -701,13 +697,13 @@ impl Motor {
         if track_direct_run || self.hosted_state(id).is_some() {
             self.storage.save_resume(
                 id,
-                serde_json::to_value(restart::ResumeData {
+                Some(serde_json::to_value(restart::ResumeData {
                     request: &request,
                     returns: &returns,
                     caller: &caller,
                     submitted_at_ms,
                     capture: None,
-                })?,
+                })?),
             )?;
         }
         let (mut stream, caller_tx, caller_wake) = self.stream(id);
@@ -810,7 +806,7 @@ impl Motor {
                     id,
                     (request, returns, caller),
                     env_not_forwarded,
-                    (wait, false),
+                    (wait, None),
                     &tx,
                     rx,
                 )
@@ -906,6 +902,7 @@ impl Motor {
             SubmissionSignals {
                 ready,
                 windows_placement: None,
+                restarting: false,
             },
         );
         Submission {
@@ -1176,7 +1173,7 @@ impl Motor {
         id: Uuid,
         (request, returns): (RunRequest, crate::ReturnOptions),
         env_not_forwarded: Vec<String>,
-        budget: (u64, bool),
+        (wait, _spill): (u64, bool),
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
     ) -> io::Result<()> {
@@ -1184,7 +1181,7 @@ impl Motor {
             id,
             (request, returns, "direct".into()),
             env_not_forwarded,
-            budget,
+            (wait, None),
             tx,
             wake,
         )
@@ -1195,7 +1192,7 @@ impl Motor {
         id: Uuid,
         submission: (RunRequest, crate::ReturnOptions, String),
         env_not_forwarded: Vec<String>,
-        (wait, spill): (u64, bool),
+        budget: (u64, Option<restart::Restored>),
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
     ) -> io::Result<()> {
@@ -1216,7 +1213,7 @@ impl Motor {
                     id,
                     submission,
                     env_not_forwarded,
-                    (wait, spill),
+                    budget,
                     tx,
                     wake,
                     &progress,
@@ -1230,7 +1227,7 @@ impl Motor {
                     id,
                     submission,
                     env_not_forwarded,
-                    (wait, spill),
+                    budget,
                     &records,
                     wake,
                     &progress,
@@ -1246,12 +1243,13 @@ impl Motor {
         id: Uuid,
         submission: (RunRequest, crate::ReturnOptions, String),
         env_not_forwarded: Vec<String>,
-        (wait, spill): (u64, bool),
+        (wait, restored): (u64, Option<restart::Restored>),
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
         progress: &progress::Reporter,
     ) -> io::Result<()> {
         let (request, returns, caller) = submission;
+        let resume_deadline = restored.as_ref().map(|saved| saved.deadline);
         let hosted = self.hosted_state(id).is_some();
         if let Err(code) = validate_return_request(
             &request.workspace_key,
@@ -1322,7 +1320,10 @@ impl Motor {
                     matches!(request.platform, Some(Platform::Windows | Platform::Macos))
                 }) {
                     let now = tokio::time::Instant::now();
-                    signing_retry = Some((now + Duration::from_secs(wait), now + delay));
+                    signing_retry = Some((
+                        resume_deadline.unwrap_or(now + Duration::from_secs(wait)),
+                        now + delay,
+                    ));
                 } else {
                     return self
                         .refused_with_retry(id, reason, None, detail, retry_after_ms, tx)
@@ -1330,94 +1331,105 @@ impl Motor {
                 }
             }
         }
-        let config = self.config.clone();
-        let r = request.clone();
-        let valid = tokio::task::spawn_blocking(move || {
-            snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)
-        })
-        .await
-        .map_err(io::Error::other)?;
-        if let Err(error) = valid {
-            tracing::warn!(job_id = %id, check = %error, "workspace key refused");
-            return self
-                .refused(
-                    id,
-                    RefusalReason::WorkspaceKeyRejected,
-                    None,
-                    Some(error.to_string()),
-                    tx,
-                )
-                .await;
-        }
-        let config = self.config.clone();
-        let r = request.clone();
-        let parent = self.spool_root.clone();
-        let storage = self.storage.clone();
-        let cache = self.git_dependency_cache.clone();
-        let snapshots = tokio::task::spawn_blocking(move || {
-            // Use the captured checkout because the caller selected files there,
-            // not in the main checkout behind a linked worktree.
-            let named =
-                snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
-            Ok::<_, String>(
-                Snapshots::build_with_named(
-                    &config,
-                    &r.workspace_key,
-                    &r.repository_root,
-                    &r.siblings,
-                    &parent,
-                    id,
-                    None,
-                    &storage,
-                    &named,
-                )
-                .and_then(|snapshots| {
-                    snapshots
-                        .with_fetched_git_dependencies(&cache, r.network == Some(Network::Outbound))
-                }),
-            )
-        })
-        .await
-        .map_err(io::Error::other)?;
-        let snapshots = match snapshots {
-            Ok(Ok(s)) => s,
-            Err(detail) => {
+        let snapshots = if let Some(saved) = restored {
+            saved.snapshots
+        } else {
+            let config = self.config.clone();
+            let r = request.clone();
+            let valid = tokio::task::spawn_blocking(move || {
+                snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            if let Err(error) = valid {
+                tracing::warn!(job_id = %id, check = %error, "workspace key refused");
                 return self
                     .refused(
                         id,
-                        RefusalReason::NamedIgnoredFileRejected,
+                        RefusalReason::WorkspaceKeyRejected,
                         None,
-                        Some(detail),
+                        Some(error.to_string()),
                         tx,
                     )
                     .await;
             }
-            Ok(Err(f)) => {
-                let detail = snapshot_refusal_detail(
-                    f.check,
-                    &self.spool_root,
-                    request.env.values().cloned(),
-                );
-                tracing::warn!(job_id = %id, check = detail, "snapshot refused");
-                return self
-                    .refused(
+            let config = self.config.clone();
+            let r = request.clone();
+            let parent = self.spool_root.clone();
+            let storage = self.storage.clone();
+            let cache = self.git_dependency_cache.clone();
+            let snapshots = tokio::task::spawn_blocking(move || {
+                // Use the captured checkout because the caller selected files there,
+                // not in the main checkout behind a linked worktree.
+                let named =
+                    snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
+                Ok::<_, String>(
+                    Snapshots::build_with_named(
+                        &config,
+                        &r.workspace_key,
+                        &r.repository_root,
+                        &r.siblings,
+                        &parent,
                         id,
-                        RefusalReason::SnapshotFailed,
-                        f.tree_hash,
-                        Some(detail),
-                        tx,
+                        None,
+                        &storage,
+                        &named,
                     )
-                    .await;
-            }
+                    .and_then(|snapshots| {
+                        snapshots.with_fetched_git_dependencies(
+                            &cache,
+                            r.network == Some(Network::Outbound),
+                        )
+                    }),
+                )
+            })
+            .await
+            .map_err(io::Error::other)?;
+            let snapshots = match snapshots {
+                Ok(Ok(s)) => s,
+                Err(detail) => {
+                    return self
+                        .refused(
+                            id,
+                            RefusalReason::NamedIgnoredFileRejected,
+                            None,
+                            Some(detail),
+                            tx,
+                        )
+                        .await;
+                }
+                Ok(Err(f)) => {
+                    let detail = snapshot_refusal_detail(
+                        f.check,
+                        &self.spool_root,
+                        request.env.values().cloned(),
+                    );
+                    tracing::warn!(job_id = %id, check = detail, "snapshot refused");
+                    return self
+                        .refused(
+                            id,
+                            RefusalReason::SnapshotFailed,
+                            f.tree_hash,
+                            Some(detail),
+                            tx,
+                        )
+                        .await;
+                }
+            };
+            self.storage
+                .save_snapshot(id, serde_json::to_value(snapshots.capture())?)?;
+            snapshots
         };
-        self.storage
-            .save_snapshot(id, serde_json::to_value(snapshots.capture())?)?;
         let snapshots = Arc::new(snapshots);
         let mut placement_queue =
             matches!(request.platform, Some(Platform::Windows | Platform::Macos)).then(|| {
                 PlacementQueue {
                     deadline: signing_retry.map_or_else(
-                        || tokio::time::Instant::now() + Duration::from_secs(wait),
+                        || {
+                            resume_deadline.unwrap_or_else(|| {
+                                tokio::time::Instant::now() + Duration::from_secs(wait)
+                            })
+                        },
                         |(deadline, _)| deadline,
                     ),
                     retry_at: signing_retry.map(|(_, retry_at)| retry_at),
@@ -1537,7 +1549,7 @@ impl Motor {
                     (request.clone(), returns.clone()),
                     env_not_forwarded.clone(),
                     wait,
-                    spill,
+                    resume_deadline,
                     snapshots.clone(),
                     tx,
                     wake.clone(),
@@ -1625,7 +1637,7 @@ impl Motor {
             submission,
             env_not_forwarded,
             wait,
-            false,
+            None,
             snapshots,
             tx,
             wake,
@@ -1642,7 +1654,7 @@ impl Motor {
         submission: (RunRequest, crate::ReturnOptions),
         env_not_forwarded: Vec<String>,
         wait: u64,
-        _spill: bool,
+        resume_deadline: Option<tokio::time::Instant>,
         snapshots: Arc<Snapshots>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
@@ -1686,7 +1698,6 @@ impl Motor {
             .unwrap_or(u64::MAX)
             .min(wait)
         });
-        let wire_wait = wait;
         let connector = if hosted {
             None
         } else {
@@ -1743,7 +1754,7 @@ impl Motor {
                     .with_progress(progress.clone())
                     .with_cancellation(id, self.storage.clone(), wake.clone());
                 match client
-                    .run_for_caller(id, &request, &self.storage, caller)
+                    .run_for_caller(id, &request, &self.storage, caller, resume_deadline)
                     .await
                 {
                     Err(crate::hosted::Error::Shutdown) => {
@@ -1760,6 +1771,14 @@ impl Motor {
                             && self.hosted_state(id).is_some_and(|state| !state.run_sent())
                         {
                             return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
+                        }
+                        if resume_deadline
+                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                        {
+                            return self
+                                .restart_refusal(id, "the original queue-wait budget expired", tx)
+                                .await
+                                .map(|_| false);
                         }
                         if spilled && matches!(error, crate::hosted::Error::Provisioning(_)) {
                             let waited_ms = u64::try_from(spill_started.elapsed().as_millis())
@@ -2115,6 +2134,19 @@ impl Motor {
                 return Err(error);
             }
         };
+        let wire_wait = if let Some(deadline) = resume_deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                drop(channel);
+                return self
+                    .restart_refusal(id, "the original queue-wait budget expired", tx)
+                    .await
+                    .map(|_| false);
+            }
+            (remaining.as_millis().div_ceil(1000) as u64).min(wait)
+        } else {
+            wait
+        };
         let run = Run {
             return_chunked: returns.return_chunked && !returns.return_paths.is_empty(),
             return_paths: returns.return_paths,
@@ -2165,7 +2197,7 @@ impl Motor {
         // A cancellation recorded while the lease was provisioning belongs to
         // the destination job too, including a newly minted resubmission ID.
         // Install its tombstone before Run so an empty upload cannot race it.
-        if windows_placement.is_none() && self.pending(id) {
+        if resume_deadline.is_none() && windows_placement.is_none() && self.pending(id) {
             self.send_cancel(id)
                 .await
                 .inspect_err(|error| self.log_hosted_failure(id, "cancel_before_run", error))?;
@@ -2188,7 +2220,7 @@ impl Motor {
                 return self.cancel_windows_placement(id, tx).await.map(|_| false);
             }
         } else {
-            let _booking_open = if hosted {
+            let booking_open = if hosted {
                 let open = self.hosted_cleanup.booking_open.lock().unwrap();
                 if !*open {
                     return Err(io::Error::other("hosted Run stopped during shutdown"));
@@ -2197,9 +2229,19 @@ impl Motor {
             } else {
                 None
             };
-            self.storage
-                .run_sent(id, hosted)
+            let committed = self
+                .storage
+                .commit_run(id, hosted, resume_deadline.is_some())
                 .inspect_err(|error| self.log_hosted_failure(id, "persist_run", error))?;
+            drop(booking_open);
+            if !committed {
+                drop(channel);
+                return if hosted {
+                    self.cancel_hosted_before_run(id, tx).await.map(|_| false)
+                } else {
+                    self.cancel_windows_placement(id, tx).await.map(|_| false)
+                };
+            }
         }
         if let Some(queue) = placement_queue.as_mut() {
             queue.run_sent = true;
@@ -3770,6 +3812,18 @@ impl Motor {
                         ));
                     }
                     terminal.job_id = id;
+                    if !completed_replay
+                        && hosted
+                        && self
+                            .hosted_state(id)
+                            .is_some_and(|route| route.interrupted_upload(&terminal))
+                    {
+                        drop(channel.take());
+                        return self
+                            .restart_interrupted_upload(id, &terminal, tx, wake)
+                            .await
+                            .map(|_| false);
+                    }
                     if completed_replay {
                         let state = self.hosted_state(id).unwrap();
                         let terminal = state.received_terminal(terminal);
@@ -4244,6 +4298,20 @@ impl Motor {
     async fn job_status_inner(&self, id: Uuid) -> io::Result<JobStatusReply> {
         self.storage.retain_job(id, None)?;
         let job = self.storage.job(id);
+        if self.restarting(id)
+            && job.as_ref().is_some_and(|job| {
+                job.local_terminal.is_none()
+                    && job.hosted_route().is_some_and(|route| {
+                        route.terminal.is_none() && (!route.run_sent() || job.interrupted_upload())
+                    })
+            })
+        {
+            return Ok(JobStatusReply {
+                state: "queued".into(),
+                waiting_on: Some(restart::NOTICE.into()),
+                ..hosted_result::empty_status(id)
+            });
+        }
         if let Some(reply) = self.hosted_lease_wait_status(id, job.as_ref()) {
             return Ok(reply);
         }

@@ -527,7 +527,7 @@ async fn restart_cut_queued_upload_is_lost_to_restart() {
         terminal.refusal_detail.as_deref(),
         Some(
             format!(
-                "ck-motor restarted before this job's upload finished; the command never started: {detail}"
+                "ck-motor restarted before this job's upload finished; the command never started; the saved run request is missing: {detail}"
             )
             .as_str(),
         ),

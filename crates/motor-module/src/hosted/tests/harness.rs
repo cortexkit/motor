@@ -53,6 +53,7 @@ impl Connector for NoSsh {
 pub enum Behavior {
     Normal,
     CompleteRun,
+    InterruptedAttach,
     ConnectFailure,
     DropHave,
     DropHaveThenRefuse(&'static str),
@@ -574,6 +575,7 @@ impl Harness {
                                                     if !matches!(
                                                         behavior,
                                                         Behavior::CompleteRun
+                                                            | Behavior::InterruptedAttach
                                                             | Behavior::UnknownTerminal
                                                     ) {
                                                         r.commits.clear();
@@ -624,7 +626,9 @@ impl Harness {
                                     }
                                     if matches!(
                                         behavior,
-                                        Behavior::CompleteRun | Behavior::UnknownTerminal
+                                        Behavior::CompleteRun
+                                            | Behavior::InterruptedAttach
+                                            | Behavior::UnknownTerminal
                                     ) {
                                         let mut accepted = Accepted::new(id, 0);
                                         accepted.network = run.network;
@@ -671,7 +675,10 @@ impl Harness {
                                                 .await
                                                 .unwrap();
                                         }
-                                        if matches!(behavior, Behavior::CompleteRun) {
+                                        if matches!(
+                                            behavior,
+                                            Behavior::CompleteRun | Behavior::InterruptedAttach
+                                        ) {
                                             // The job has ended, so free its capacity before
                                             // waiting for the client to consume its final frames.
                                             drop(_claim);
@@ -699,6 +706,28 @@ impl Harness {
                                 Frame::Attach(attach) => {
                                     timeline
                                         .mark(format!("host Attach from_seq={}", attach.from_seq));
+                                    if matches!(behavior, Behavior::InterruptedAttach)
+                                        && runs.load(Ordering::SeqCst) == 0
+                                    {
+                                        motor_protocol::write_frame_async(
+                                            &mut tls,
+                                            &Frame::Terminal(
+                                                TerminalRecord::new(
+                                                    id,
+                                                    Outcome::RefusedBeforeStart {
+                                                        reason: RefusalReason::TransferInterrupted,
+                                                    },
+                                                    0,
+                                                    0,
+                                                    0,
+                                                )
+                                                .with_ran(Ran::None),
+                                            ),
+                                        )
+                                        .await
+                                        .unwrap();
+                                        return;
+                                    }
                                     if attach_history_expired.load(Ordering::SeqCst) {
                                         motor_protocol::write_frame_async(
                                             &mut tls,

@@ -657,6 +657,7 @@ impl Handler {
                             .await,
                     );
                     motor.set_connector(ssh.clone());
+                    motor.resume_finishes().await;
                     if self.write_engram_catalog {
                         // Catalog I/O must not delay readiness on a slow data volume.
                         let module_id = self.module_id.clone();

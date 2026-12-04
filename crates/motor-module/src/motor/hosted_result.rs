@@ -207,6 +207,18 @@ impl Owner {
         self.state.lock().unwrap().live = live;
     }
 
+    pub(super) fn restart_upload(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.cursor = 0;
+        state.accepted = None;
+        state.reply = None;
+        state.reconnecting = false;
+        state.boat_drain = None;
+        state.boat_drain_expired = false;
+        drop(state);
+        self.changed.send_replace(());
+    }
+
     /// Records whether the follower currently holds an open host connection.
     /// Unlike `live`, which also covers an open attempt in flight, this stays
     /// unset from the moment a connection is lost until a new one opens.
@@ -460,7 +472,9 @@ impl Motor {
                                 }
                                 cursor = seq.saturating_add(1);
                                 records.push(record.clone());
-                            } else if original {
+                            } else if original
+                                || matches!(record, StreamRecord::Progress(p) if p.detail() == Some(super::restart::NOTICE))
+                            {
                                 records.push(record.clone());
                             }
                         }
@@ -698,6 +712,23 @@ impl Motor {
             }
             if let Some(now) = probe_at {
                 let reply = motor.probe_hosted_result(id, now, &owner).await;
+                if let Some(terminal) = reply
+                    .as_ref()
+                    .and_then(|reply| reply.terminal.as_ref())
+                    .filter(|terminal| {
+                        motor
+                            .hosted_state(id)
+                            .is_some_and(|s| s.interrupted_upload(terminal))
+                    })
+                {
+                    if let Err(error) = motor
+                        .restart_interrupted_upload(id, terminal, &tx, owner.wake.subscribe())
+                        .await
+                    {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                    return;
+                }
                 owner.state.lock().unwrap().reply = Some(reply.unwrap_or_else(|| empty_status(id)));
                 owner.changed.send_replace(());
             }
@@ -845,8 +876,13 @@ impl Motor {
                             return None;
                         }
                         terminal.job_id = id;
-                        *terminal = self.persist_hosted_terminal(id, terminal.clone()).ok()?;
-                        owner.state.lock().unwrap().probe_settlement = true;
+                        if !self
+                            .hosted_state(id)
+                            .is_some_and(|s| s.interrupted_upload(terminal))
+                        {
+                            *terminal = self.persist_hosted_terminal(id, terminal.clone()).ok()?;
+                            owner.state.lock().unwrap().probe_settlement = true;
+                        }
                     }
                     Some(reply)
                 }
@@ -982,7 +1018,7 @@ impl Motor {
     }
 }
 
-fn empty_status(id: Uuid) -> JobStatusReply {
+pub(super) fn empty_status(id: Uuid) -> JobStatusReply {
     JobStatusReply {
         blocker: None,
         job_id: id,

@@ -136,6 +136,9 @@ impl Motor {
     /// error delivering a pre-Run cancel must not abandon a granted booking.
     pub(super) fn recover_hosted(&self, id: Uuid) {
         self.recover_hosted_releases(id);
+        if self.restarting(id) && !*self.hosted_cleanup.shutdown.borrow() {
+            return;
+        }
         let Some(job) = self.storage.job(id) else {
             return;
         };
@@ -365,6 +368,7 @@ impl Motor {
             return Ok(true);
         }
         let active_route = job.hosted_route().is_some();
+        let interrupted_upload = job.interrupted_upload();
         let Some(state) = job.hosted else {
             return Ok(true);
         };
@@ -380,6 +384,15 @@ impl Motor {
             return Ok(true);
         }
         let client = self.hosted_client(state.clone());
+        if interrupted_upload {
+            // Shutdown may take over during a restart re-book. Finishing the
+            // old Boat booking must not turn its refusal into the job's outcome.
+            if boat || state.pending_finish.is_some() {
+                client.finish_never_ran(id, &self.storage).await?;
+                return Ok(self.hosted_state(id).is_none_or(|s| s.finish_done));
+            }
+            return Ok(true);
+        }
         if !state.run_sent()
             && !state.lease_attempted
             && state.placement.is_none()

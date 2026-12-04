@@ -245,6 +245,23 @@ impl HostedJobState {
         self.run_delivery = RunDelivery::Sent;
     }
 
+    pub(crate) fn can_recover_sent_upload(&self) -> bool {
+        self.run_delivery == RunDelivery::RecoveredSent
+            && self.started_at_ms.is_none()
+            && (self.terminal.is_none() || self.awaiting_cancel_terminal())
+    }
+
+    pub(crate) fn interrupted_upload(&self, terminal: &TerminalRecord) -> bool {
+        self.can_recover_sent_upload()
+            && terminal.ran == Some(Ran::None)
+            && matches!(
+                terminal.outcome,
+                Outcome::RefusedBeforeStart {
+                    reason: RefusalReason::TransferInterrupted,
+                }
+            )
+    }
+
     /// Interpret a runner terminal using the saved route. A synthesized
     /// summary cannot prove what the runner emitted or why a connection ended.
     pub(crate) fn received_terminal(&self, mut terminal: TerminalRecord) -> TerminalRecord {
@@ -1636,7 +1653,8 @@ impl Client {
         request: &RunRequest,
         storage: &Arc<Storage>,
     ) -> Result<(Channel, Lease), Error> {
-        self.run_for_caller(id, request, storage, "direct").await
+        self.run_for_caller(id, request, storage, "direct", None)
+            .await
     }
     pub(crate) async fn run_for_caller(
         &self,
@@ -1644,14 +1662,16 @@ impl Client {
         request: &RunRequest,
         storage: &Arc<Storage>,
         caller: &str,
+        resume_deadline: Option<tokio::time::Instant>,
     ) -> Result<(Channel, Lease), Error> {
         *self.wait_answers.lock().unwrap() = WaitAnswers::default();
         self.progress
             .phase(motor_protocol::ProgressPhase::PlacementWait);
         let job = storage.job(id).ok_or(Error::Broker)?;
         let placement_started = tokio::time::Instant::now();
-        let provisioning_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(spill_wait_budget_ms(&job));
+        let provisioning_deadline = resume_deadline.unwrap_or_else(|| {
+            placement_started + Duration::from_millis(spill_wait_budget_ms(&job))
+        });
         let salt = storage.hosted_salt.get().await.map_err(Error::Vault)?;
         let avoid_host = job
             .hosted
@@ -1734,9 +1754,8 @@ impl Client {
         // transport failure the cut-off causes.
         let mut cut_off = Error::Provisioning(MIN_PROVISIONING_RETRY_MS);
         let mut boat_host_full = false;
-        // Keep retries and fresh bookings bound to this submission's requester;
-        // only the lease job ID changes on a capacity re-book. After a restart,
-        // an unsent job is retired as never ran, not placed with a new key.
+        // Keep retries and fresh bookings bound to this submission's requester.
+        // Restart recovery rotates the booking ID before entering this loop.
         let key = requester()?;
         body.requester_jwk = RequesterJwk::from_key(&key.verifying_key());
         storage
@@ -1927,7 +1946,7 @@ impl Client {
                 {
                     return Err(Error::BoatHostFull);
                 }
-                self.rebook(id, &mut body, &lease, storage, true)?;
+                self.rebook(id, &mut body, storage, true, false)?;
                 boat_host_full = true;
                 cut_off = Error::BoatHostFull;
                 self.wait_rebook(provisioning_deadline, cut_off).await?;
@@ -1938,7 +1957,7 @@ impl Client {
                 && !state.run_sent()
                 && state.repository_placement_hint.is_none()
             {
-                self.rebook(id, &mut body, &lease, storage, false)?;
+                self.rebook(id, &mut body, storage, false, false)?;
                 cut_off = connected.err().unwrap().error;
                 self.wait_rebook(provisioning_deadline, cut_off).await?;
                 continue 'lease_requests;
@@ -1996,13 +2015,56 @@ impl Client {
             }
         }
     }
+    pub(crate) async fn rebook_after_restart(
+        &self,
+        id: Uuid,
+        storage: &Storage,
+    ) -> Result<(), Error> {
+        let Some(mut body) = self.route.lease_request.clone() else {
+            // Placement had not yet saved a lease request, so there is no
+            // earlier booking to release and the caller's ID is still fresh.
+            return if self.route.booked_or_attempted() || self.route.run_sent() {
+                Err(Error::Broker)
+            } else {
+                Ok(())
+            };
+        };
+        let attempted = self.route.booked_or_attempted();
+        let mut settled = self.route.finish_done || !attempted;
+        if !settled
+            && (self.route.pending_finish.is_some()
+                || self
+                    .route
+                    .placement
+                    .as_ref()
+                    .is_some_and(|p| p.host.starts_with("boat:")))
+        {
+            self.finish_never_ran(id, storage)
+                .await
+                .map_err(|_| Error::Broker)?;
+            settled = storage
+                .job(id)
+                .and_then(|job| job.hosted)
+                .is_some_and(|s| s.finish_done);
+            if !settled {
+                return Err(Error::Broker);
+            }
+        }
+        body.queue_key = self
+            .route
+            .lease_queue_key
+            .clone()
+            .or_else(|| Some(id.to_string()));
+        self.rebook(id, &mut body, storage, settled, true)
+    }
+
     fn rebook(
         &self,
         id: Uuid,
         body: &mut LeaseRequest,
-        lease: &Lease,
         storage: &Storage,
         settled: bool,
+        restarting: bool,
     ) -> Result<(), Error> {
         let gate = self.booking_open.as_ref().map(|gate| gate.lock().unwrap());
         if gate.as_ref().is_some_and(|open| !**open) {
@@ -2013,13 +2075,17 @@ impl Client {
         // Transfer ownership before releasing or sending HTTP. A crash can now
         // recover the refused booking without confusing it with the fresh one.
         storage
-            .hosted_update(id, |s| {
+            .hosted_rebook(id, |s| {
                 if !settled {
                     s.pending_releases.push(old_id);
                     // Capacity waits are not failed transport attempts.
                     s.placement_attempts = s.placement_attempts.saturating_sub(1);
                 }
                 s.lease_request = Some(body.clone());
+                s.lease_queue_key.clone_from(&body.queue_key);
+                if restarting {
+                    s.placement_attempts = 0;
+                }
                 // A fresh booking did not lose its connection in the restart.
                 s.run_delivery = RunDelivery::Unsent;
                 s.placement = None;
@@ -2039,7 +2105,7 @@ impl Client {
             recover(id);
         }
         tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
-            host = %lease.placement.host, "hosted capacity refusal; re-booking");
+            restarting, "re-booking hosted job");
         Ok(())
     }
     async fn wait_rebook(

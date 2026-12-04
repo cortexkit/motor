@@ -190,6 +190,15 @@ impl PartialEq for Job {
     }
 }
 impl Job {
+    pub(crate) fn interrupted_upload(&self) -> bool {
+        self.hosted_route()
+            .is_some_and(|s| s.can_recover_sent_upload())
+            && self
+                .resume
+                .as_ref()
+                .and_then(|r| r["interrupted_upload"].as_bool())
+                == Some(true)
+    }
     pub(crate) fn hosted_complete(&self) -> bool {
         self.hosted_route().is_some() && self.hosted_booking_complete()
     }
@@ -270,7 +279,8 @@ impl Job {
             self.remote_terminal.as_ref(),
             self.hosted.as_ref().and_then(|s| s.terminal.as_ref()),
         ];
-        self.build_server_job_id.is_none()
+        self.resume.is_none()
+            && self.build_server_job_id.is_none()
             && self.hosted.as_ref().is_some_and(|s| !s.run_sent())
             && (self.settled_before_run() || terminals.iter().any(Option::is_some))
             && terminals.into_iter().flatten().all(|terminal| {
@@ -681,10 +691,29 @@ impl Storage {
                 let on_hosted_route = job.hosted_route().is_some();
                 if let Some(state) = job.hosted.as_mut() {
                     f(state);
-                    if on_hosted_route && (state.started_at_ms.is_some() || state.terminal.is_some()) {
+                    if on_hosted_route
+                        && (state.started_at_ms.is_some() || state.terminal.is_some())
+                    {
                         job.resume = None;
                     }
                 }
+            }
+        })
+    }
+    pub(crate) fn hosted_rebook(
+        &self,
+        id: Uuid,
+        f: impl FnOnce(&mut crate::hosted::HostedJobState),
+    ) -> io::Result<()> {
+        self.update(|s| {
+            let job = Arc::make_mut(s.jobs.get_mut(&id).expect("booking exists"));
+            f(job.hosted.as_mut().expect("hosted booking exists"));
+            if let Some(resume) = job
+                .resume
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                resume.remove("interrupted_upload");
             }
         })
     }
@@ -1005,10 +1034,13 @@ impl Storage {
             Arc::make_mut(state.jobs.entry(id).or_default()).submission = Some(record)
         })
     }
-    pub(crate) fn save_resume(&self, id: Uuid, resume: serde_json::Value) -> io::Result<()> {
+    pub(crate) fn save_resume(
+        &self,
+        id: Uuid,
+        resume: Option<serde_json::Value>,
+    ) -> io::Result<()> {
         self.update(|state| {
-            Arc::make_mut(state.jobs.get_mut(&id).expect("submitted job exists")).resume =
-                Some(resume);
+            Arc::make_mut(state.jobs.get_mut(&id).expect("submitted job exists")).resume = resume;
         })
     }
     pub(crate) fn save_snapshot(&self, id: Uuid, capture: serde_json::Value) -> io::Result<()> {
@@ -1020,12 +1052,61 @@ impl Storage {
             },
         )
     }
+    pub(crate) fn save_interrupted_upload(&self, id: Uuid) -> io::Result<()> {
+        self.update(|state| {
+            let job = Arc::make_mut(state.jobs.get_mut(&id).expect("recovered job exists"));
+            if let Some(resume) = job
+                .resume
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                resume.insert("interrupted_upload".into(), true.into());
+            }
+        })
+    }
+
+    pub(crate) fn settle_restart(&self, id: Uuid, cause: &str) -> io::Result<TerminalRecord> {
+        let mut result = None;
+        self.update(|state| {
+            let job = Arc::make_mut(state.jobs.get_mut(&id).expect("recovered job exists"));
+            let mut terminal = if job.pending_cancel {
+                TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0)
+            } else {
+                TerminalRecord::new(
+                    id,
+                    Outcome::RefusedBeforeStart {
+                        reason: RefusalReason::LostToRestart,
+                    },
+                    0,
+                    0,
+                    0,
+                )
+                .with_refusal_detail(crate::motor::bounded_detail(cause.to_owned()))
+            };
+            terminal = terminal.with_ran(Ran::None);
+            if let Some(route) = job.hosted.as_mut() {
+                route.terminal = Some(terminal.clone());
+                route.hosted_no_fallback = true;
+                if !route.booked_or_attempted() {
+                    route.finish_done = true;
+                    route.billing = crate::BillingStatus::Unavailable;
+                }
+            }
+            job.record_placement_terminal(terminal.clone());
+            result = Some(terminal);
+        })?;
+        Ok(result.expect("terminal persisted"))
+    }
     pub(crate) fn started(&self, id: Uuid, hosted: bool, at_ms: u64) -> io::Result<()> {
         self.update_when(
             |state| {
                 state.jobs.get(&id).is_some_and(|job| {
                     job.resume.is_some()
-                        || (hosted && job.hosted.as_ref().is_some_and(|s| s.started_at_ms.is_none()))
+                        || (hosted
+                            && job
+                                .hosted
+                                .as_ref()
+                                .is_some_and(|s| s.started_at_ms.is_none()))
                 })
             },
             |state| {
@@ -1042,18 +1123,27 @@ impl Storage {
     /// server keeps its hosted record, and marking that record as sent would make
     /// hosted settlement treat the build-server run as a hosted one.
     pub(crate) fn run_sent(&self, id: Uuid, hosted: bool) -> io::Result<()> {
-        self.update(|state| {
-            let job = Arc::make_mut(state.jobs.entry(id).or_default());
-            if let Some(route) = job.hosted.as_mut().filter(|_| hosted) {
-                route.mark_run_sent();
-            }
-            if !hosted && job.direct_run_committed.is_some() {
-                job.direct_run_committed = Some(true);
-            }
-            if let Some(record) = job.submission.as_mut() {
-                record.run_sent = true;
-            }
-        })
+        self.commit_run(id, hosted, false).map(|_| ())
+    }
+    pub(crate) fn commit_run(&self, id: Uuid, hosted: bool, cancel_wins: bool) -> io::Result<bool> {
+        let mut committed = false;
+        self.update_when(
+            |state| !cancel_wins || state.jobs.get(&id).is_some_and(|job| !job.pending_cancel),
+            |state| {
+                let job = Arc::make_mut(state.jobs.entry(id).or_default());
+                if let Some(route) = job.hosted.as_mut().filter(|_| hosted) {
+                    route.mark_run_sent();
+                }
+                if !hosted && job.direct_run_committed.is_some() {
+                    job.direct_run_committed = Some(true);
+                }
+                if let Some(record) = job.submission.as_mut() {
+                    record.run_sent = true;
+                }
+                committed = true;
+            },
+        )?;
+        Ok(committed)
     }
     pub(crate) fn submission_accepted(
         &self,
