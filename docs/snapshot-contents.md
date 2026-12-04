@@ -330,8 +330,9 @@ by Git. Tests: `no_bundle_when_runner_holds_a_snapshot_with_the_tip_behind_it`,
 7.2. Git dependencies pinned in `Cargo.lock` are sent as separate bundles when
 the runner advertises support; older runners receive none. `ck-motor` uses
 commits the runner already holds or bundles them from the caller's Cargo Git
-cache or ck-motor Git cache. If a required commit is missing and the job has no
-network access, `ck-motor` fetches it on the caller's computer before uploading.
+cache or ck-motor Git cache. If a required commit is missing from both caches
+and the job has no network access, `ck-motor` fetches it on the caller's computer
+before it requests a lease or connects to the runner.
 It accepts HTTPS and SSH URLs and gives each fetch up to 120 seconds. Bare
 repositories live in `git-deps/` under ck-motor's storage root. At startup,
 `ck-motor` removes entries unused for 30 days, except ones a job is using at

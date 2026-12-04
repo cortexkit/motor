@@ -12,6 +12,13 @@ use std::{
 fn git(path: &Path, args: &[&str]) -> String {
     snapshot::git(path, args).unwrap()
 }
+
+fn seed_motor_cache(f: &Fixture, url: &str, source: &Path) {
+    let cache = Cache::new(&f.scratch.join("module-state")).repository(url);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    git(source, &["clone", "--bare", ".", cache.to_str().unwrap()]);
+}
+
 fn lock(sources: &[String]) -> String {
     sources
         .iter()
@@ -253,8 +260,11 @@ async fn cached_tip_dependency_is_offered_without_changing_snapshot() {
         }
         if cold {
             assert_eq!(bytes(&tip_cargo_home()), cache_before);
-            // The second job must rely on Have, not on the client's cache.
-            fs::remove_dir_all(tip_cargo_home().join("git/db/commons-test")).unwrap();
+            // The caller must find the required commit locally before asking
+            // the runner. Supply it from ck-motor's cache instead of Cargo's.
+            let cargo = tip_cargo_home().join("git/db/commons-test");
+            seed_motor_cache(&f, TIP_URL, &cargo);
+            fs::remove_dir_all(cargo).unwrap();
         }
     }
     assert!(snapshot::cached_commit(&tip_cargo_home(), TIP_URL, &b).is_none());
@@ -482,12 +492,10 @@ async fn locked_git_fetch_failure_refuses_before_upload() {
     );
     {
         let frames = f.proxy.frames.lock().unwrap();
-        assert!(frames
-            .iter()
-            .any(|frame| matches!(frame, Frame::Have { .. })));
-        assert!(!frames
-            .iter()
-            .any(|frame| matches!(frame, Frame::Run(_) | Frame::BundleChunk { .. })));
+        assert!(
+            frames.is_empty(),
+            "fetch failed after contacting the runner"
+        );
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), contacted)
         .await
@@ -590,12 +598,12 @@ async fn legacy_runner_capability_suppresses_run_dependency_frames() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new(Cut::None, 28).await;
     f.proxy.legacy_have.store(true, Ordering::SeqCst);
+    let url = "https://example.invalid/private.git";
+    let commit = git(&f.key, &["rev-parse", "HEAD"]);
+    seed_motor_cache(&f, url, &f.key);
     fs::write(
         f.key.join("Cargo.lock"),
-        lock(&[format!(
-            "git+https://example.invalid/private.git#{}",
-            "a".repeat(40)
-        )]),
+        lock(&[format!("git+{url}#{commit}")]),
     )
     .unwrap();
     git(&f.key, &["add", "Cargo.lock"]);
@@ -615,7 +623,9 @@ async fn legacy_runner_capability_suppresses_run_dependency_frames() {
     let records = collect(motor.run(f.request("true")).unwrap()).await;
     assert_eq!(terminal(&records).outcome, Outcome::Exit { code: 0 });
     let frames = f.proxy.frames.lock().unwrap();
-    assert!(frames.iter().any(|frame| matches!(frame, Frame::Have { git_dependencies, .. } if git_dependencies == &["https://example.invalid/private.git"])));
+    assert!(frames.iter().any(
+        |frame| matches!(frame, Frame::Have { git_dependencies, .. } if git_dependencies == &[url])
+    ));
     let manifests = frames
         .iter()
         .find_map(|frame| match frame {

@@ -23,17 +23,29 @@ pub(crate) struct Cache {
     waiting: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
-pub(crate) struct Cached {
-    pub path: PathBuf,
-    // Keep maintenance from removing the repository while it supplies a bundle.
-    _lock: File,
-}
-
 #[derive(Debug)]
 pub(crate) struct FetchFailure {
     url: String,
     commit: String,
     reason: io::Error,
+}
+
+impl FetchFailure {
+    fn with_reason(url: &str, commit: &str, reason: io::Error) -> io::Error {
+        io::Error::other(Self {
+            url: display_url(url),
+            commit: commit.into(),
+            reason,
+        })
+    }
+
+    pub(crate) fn missing(url: &str, commit: &str) -> io::Error {
+        Self::with_reason(
+            url,
+            commit,
+            io::Error::other("commit is missing from both local Git caches"),
+        )
+    }
 }
 
 impl std::fmt::Display for FetchFailure {
@@ -65,23 +77,28 @@ impl Cache {
         self
     }
 
-    fn repository(&self, url: &str) -> PathBuf {
+    pub(crate) fn repository(&self, url: &str) -> PathBuf {
         let digest = format!("{:x}", Sha256::digest(url));
         self.root.join(format!("{}.git", &digest[..16]))
     }
 
-    pub fn find(&self, url: &str, commit: &str, fetch: bool) -> io::Result<Option<Cached>> {
+    #[cfg(test)]
+    pub(crate) fn hold_fetch_lock(&mut self, url: &str) -> (File, std::sync::mpsc::Receiver<()>) {
+        fs::create_dir_all(&self.root).unwrap();
+        let file = open_lock(&self.repository(url)).unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let (waiting, arrived) = std::sync::mpsc::sync_channel(1);
+        self.waiting = Some(waiting);
+        (file, arrived)
+    }
+
+    pub fn find(&self, url: &str, commit: &str, fetch: bool) -> io::Result<Option<PathBuf>> {
         match self.find_inner(url, commit, fetch) {
             Ok(cached) => Ok(cached),
             Err(reason) => {
-                let url = display_url(url);
-                tracing::warn!(url, commit, %reason, "locked git dependency unavailable");
+                tracing::warn!(url = display_url(url), commit, %reason, "locked git dependency unavailable");
                 if fetch {
-                    Err(io::Error::other(FetchFailure {
-                        url,
-                        commit: commit.into(),
-                        reason,
-                    }))
+                    Err(FetchFailure::with_reason(url, commit, reason))
                 } else {
                     Ok(None)
                 }
@@ -89,25 +106,24 @@ impl Cache {
         }
     }
 
-    fn find_inner(&self, url: &str, commit: &str, fetch: bool) -> io::Result<Option<Cached>> {
-        if fetch {
-            self.check_transport(url)?;
-        }
+    fn find_inner(&self, url: &str, commit: &str, fetch: bool) -> io::Result<Option<PathBuf>> {
         let path = self.repository(url);
-        if !path.is_dir() {
-            if !fetch {
-                return Ok(None);
+        if !fetch {
+            // Fetches add objects without removing existing commits. The
+            // caller refreshes required entries before it contacts the runner,
+            // so startup cleanup won't remove them during a transfer.
+            if has_commit(&path, commit) {
+                touch(&path)?;
+                return Ok(Some(path));
             }
-            fs::create_dir_all(&self.root)?;
+            return Ok(None);
         }
+        self.check_transport(url)?;
+        fs::create_dir_all(&self.root)?;
         let file = open_lock(&path)?;
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // Network jobs and tip-only dependencies need not wait for a fetch.
-                if !fetch {
-                    return Ok(None);
-                }
                 #[cfg(test)]
                 if let Some(waiting) = &self.waiting {
                     waiting.send(()).unwrap();
@@ -118,13 +134,10 @@ impl Cache {
         }
 
         if !has_commit(&path, commit) {
-            if !fetch {
-                return Ok(None);
-            }
             self.fetch(&path, url, commit)?;
         }
-        File::open(&path)?.set_times(FileTimes::new().set_modified(SystemTime::now()))?;
-        Ok(Some(Cached { path, _lock: file }))
+        touch(&path)?;
+        Ok(Some(path))
     }
 
     fn check_transport(&self, url: &str) -> io::Result<&'static str> {
@@ -232,6 +245,10 @@ fn has_commit(path: &Path, commit: &str) -> bool {
         && git(path, &["--git-dir=.", "cat-file", "-t", commit]).is_ok_and(|t| t == "commit")
 }
 
+fn touch(path: &Path) -> io::Result<()> {
+    File::open(path)?.set_times(FileTimes::new().set_modified(SystemTime::now()))
+}
+
 fn open_lock(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -313,7 +330,6 @@ fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::R
 mod tests {
     use super::*;
     use cortexkit_test_support::ScratchDir;
-    use std::sync::mpsc;
 
     #[test]
     fn unsupported_urls_are_refused_before_starting_git() {
@@ -364,24 +380,25 @@ mod tests {
         let url = reqwest::Url::from_file_path(&source).unwrap().to_string();
         let cache = Cache::new(&scratch).with_file_urls();
         let path = cache.repository(&url);
-        fs::create_dir(&cache.root).unwrap();
-        let lock = open_lock(&path).unwrap();
-        FileExt::lock_exclusive(&lock).unwrap();
-
-        let (waiting, arrived) = mpsc::sync_channel(1);
         let mut second = cache.clone();
-        second.waiting = Some(waiting);
+        let (lock, arrived) = second.hold_fetch_lock(&url);
         thread::scope(|scope| {
             let waiter = scope.spawn(|| second.find(&url, &commit, true));
             arrived.recv_timeout(Duration::from_secs(5)).unwrap();
             let fetched = cache.fetch(&path, &url, &commit);
+            let reused = cache.find(&url, &commit, false).unwrap();
             let removed = fs::remove_dir_all(&source);
             drop(lock);
             fetched.unwrap();
             removed.unwrap();
+            assert_eq!(
+                reused.as_ref(),
+                Some(&path),
+                "lookup must not wait for the fetch lock"
+            );
             let result = waiter.join().unwrap().unwrap().expect("cached commit");
-            assert_eq!(result.path, path);
-            assert!(has_commit(&result.path, &commit));
+            assert_eq!(result, path);
+            assert!(has_commit(&result, &commit));
         });
     }
 

@@ -1392,6 +1392,22 @@ impl Snapshots {
         Ok(manifests)
     }
 
+    pub fn with_fetched_git_dependencies(
+        self,
+        cache: &crate::git_dependency_cache::Cache,
+        network: bool,
+    ) -> Result<Self, Failure> {
+        if !network && !self.git_dependencies.is_empty() {
+            cargo_home()
+                .and_then(|home| fetch_locked_git_dependencies(&self, &home, cache))
+                .map_err(|error| Failure {
+                    tree_hash: Some(self.main.tree_hash.clone()),
+                    check: error.to_string(),
+                })?;
+        }
+        Ok(self)
+    }
+
     pub fn transfer_bundles(
         &self,
         id: Uuid,
@@ -1571,6 +1587,27 @@ pub(crate) fn cached_commit(home: &Path, url: &str, commit: &str) -> Option<Path
         .find(|p| git(p, &["cat-file", "-t", commit]).is_ok_and(|t| t == "commit"))
 }
 
+fn fetch_locked_git_dependencies(
+    snapshots: &Snapshots,
+    home: &Path,
+    cache: &crate::git_dependency_cache::Cache,
+) -> io::Result<()> {
+    for (url, commits) in &snapshots.git_dependencies {
+        for commit in commits {
+            if snapshots
+                .tip_only_dependencies
+                .contains(&(url.clone(), commit.clone()))
+                || cached_commit(home, url, commit).is_some()
+                || cache.find(url, commit, false)?.is_some()
+            {
+                continue;
+            }
+            cache.find(url, commit, true)?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dependency_bundles(
     sources: &BTreeMap<String, Vec<String>>,
@@ -1600,13 +1637,11 @@ pub(crate) fn dependency_bundles(
                 .any(|h| h.url == *url && h.commits.contains(commit));
             let cargo = cached_commit(home, url, commit);
             let motor = if cargo.is_none() && !runner_held {
-                cache.find(url, commit, !optional && !network)?
+                cache.find(url, commit, false)?
             } else {
                 None
             };
-            let cached = cargo
-                .as_deref()
-                .or_else(|| motor.as_ref().map(|repo| repo.path.as_path()));
+            let cached = cargo.as_deref().or(motor.as_deref());
             if let Some(cache) = cached {
                 if let Some(warning) = submodule_warning(cache, url, commit) {
                     tracing::warn!(job_id = %id, url, "{warning}");
@@ -1635,6 +1670,10 @@ pub(crate) fn dependency_bundles(
                 } else if network {
                     tracing::info!(job_id = %id, url, commit, "skipping uncached locked git dependency; the job's Cargo will fetch it");
                     continue;
+                } else {
+                    return Err(crate::git_dependency_cache::FetchFailure::missing(
+                        url, commit,
+                    ));
                 }
             }
             declarations.push(dependency);
@@ -2365,19 +2404,38 @@ mod tests {
         ));
         for cold in [true, false] {
             let snapshots = build_snapshots(&checkout, &checkout, &spool);
+            let declare = |upload: &mut Vec<BundleManifest>| {
+                dependency_bundles(
+                    &snapshots.git_dependencies,
+                    &snapshots.tip_only_dependencies,
+                    Some(&[]),
+                    &home,
+                    &cache,
+                    &snapshots.spool.0,
+                    upload,
+                    Uuid::now_v7(),
+                    false,
+                )
+            };
             let mut upload = Vec::new();
-            let deps = dependency_bundles(
-                &snapshots.git_dependencies,
-                &snapshots.tip_only_dependencies,
-                Some(&[]),
-                &home,
-                &cache,
-                &snapshots.spool.0,
-                &mut upload,
-                Uuid::now_v7(),
-                false,
-            )
-            .unwrap();
+            if cold {
+                let detail = declare(&mut upload).unwrap_err().to_string();
+                assert!(
+                    detail.starts_with(&format!("locked git dependency {url} at {commit}")),
+                    "{detail}"
+                );
+                assert!(
+                    detail.contains("commit is missing from both local Git caches"),
+                    "{detail}"
+                );
+                assert!(
+                    !cache_repo.exists(),
+                    "transfer must not fetch a missing commit"
+                );
+                assert!(upload.is_empty());
+            }
+            fetch_locked_git_dependencies(&snapshots, &home, &cache).unwrap();
+            let deps = declare(&mut upload).unwrap();
             assert_eq!(deps.len(), 1);
             assert_eq!(deps[0].url, url);
             assert_eq!(deps[0].commits, std::slice::from_ref(&commit));

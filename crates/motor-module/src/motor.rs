@@ -1335,22 +1335,29 @@ impl Motor {
         let r = request.clone();
         let parent = self.spool_root.clone();
         let storage = self.storage.clone();
+        let cache = self.git_dependency_cache.clone();
         let snapshots = tokio::task::spawn_blocking(move || {
             // Use the captured checkout because the caller selected files there,
             // not in the main checkout behind a linked worktree.
             let named =
                 snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
-            Ok::<_, String>(Snapshots::build_with_named(
-                &config,
-                &r.workspace_key,
-                &r.repository_root,
-                &r.siblings,
-                &parent,
-                id,
-                None,
-                &storage,
-                &named,
-            ))
+            Ok::<_, String>(
+                Snapshots::build_with_named(
+                    &config,
+                    &r.workspace_key,
+                    &r.repository_root,
+                    &r.siblings,
+                    &parent,
+                    id,
+                    None,
+                    &storage,
+                    &named,
+                )
+                .and_then(|snapshots| {
+                    snapshots
+                        .with_fetched_git_dependencies(&cache, r.network == Some(Network::Outbound))
+                }),
+            )
         })
         .await
         .map_err(io::Error::other)?;
