@@ -10,7 +10,7 @@ import parity
 
 HERE = Path(__file__).resolve().parent
 PENDING = "pending measurement"
-AGENT_COMMIT = "9e6dab5c99b3c5e8715dc731d4146a95878570a5"
+AGENT_COMMIT = "d2a2c65eaf0ed8fa5e3e31459205bcde60d85568"
 
 
 def seed(server):
