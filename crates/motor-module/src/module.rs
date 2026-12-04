@@ -165,6 +165,10 @@ pub(crate) const RETURN_CHUNKED_CAPABILITY: &str =
 /// The name the CortexKit apps and `ck` show for this module instead of its id.
 pub const DISPLAY_NAME: &str = "Remote Builds";
 
+/// The project's own name, which the desktop Settings page shows under
+/// [`DISPLAY_NAME`].
+pub const MODULE_NAME: &str = "Motor";
+
 pub fn manifest(module_id: &str) -> ModuleManifest {
     build_manifest(module_id, None)
 }
@@ -217,6 +221,8 @@ fn build_manifest(module_id: &str, config: Option<&Config>) -> ModuleManifest {
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .display_name(Some(DISPLAY_NAME.into()))
         .expect("the display name is a valid constant")
+        .module_name(Some(MODULE_NAME.into()))
+        .expect("the module name is a valid constant")
         .trust_tier(Some(TrustTier::FirstParty))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .capabilities(Some(capabilities(config)))
