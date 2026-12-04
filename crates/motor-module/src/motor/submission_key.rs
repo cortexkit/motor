@@ -150,13 +150,21 @@ impl Motor {
     ) -> io::Result<JobStream> {
         let from = cursor.map_or(0, |seq| seq.saturating_add(1));
         let mut source = self.attach(AttachRequest::new(id, from))?;
+        let mut progress = Vec::new();
         let first = if accepted.is_none() {
-            let first = source.records.recv().await.transpose()?.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "attach closed before its first record",
-                )
-            })?;
+            let first = loop {
+                let record = source.records.recv().await.transpose()?.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "attach closed before its first result",
+                    )
+                })?;
+                if matches!(record, StreamRecord::Progress(_)) {
+                    progress.push(record);
+                } else {
+                    break record;
+                }
+            };
             accepted = self
                 .storage
                 .job(id)
@@ -187,6 +195,11 @@ impl Motor {
         tokio::spawn(async move {
             if tx.send(Ok(StreamRecord::Accepted(accepted))).await.is_err() {
                 return;
+            }
+            for record in progress {
+                if tx.send(Ok(record)).await.is_err() {
+                    return;
+                }
             }
             if let Some(first) = first {
                 if after_cursor(&first, cursor) && tx.send(Ok(first)).await.is_err() {

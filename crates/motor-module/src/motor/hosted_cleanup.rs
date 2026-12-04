@@ -369,6 +369,7 @@ impl Motor {
         }
         let active_route = job.hosted_route().is_some();
         let interrupted_upload = job.interrupted_upload();
+        let resume_saved = job.resume.is_some();
         let Some(state) = job.hosted else {
             return Ok(true);
         };
@@ -378,7 +379,7 @@ impl Motor {
             .is_some_and(|p| p.host.starts_with("boat:"));
         if state.settlement_done() && (!state.run_sent() || state.has_real_terminal()) {
             self.storage.record_hosted_settlement_terminal(id)?;
-            if active_route {
+            if active_route && (state.run_sent() || !resume_saved) {
                 self.storage.cancel(id, false)?;
             }
             return Ok(true);
@@ -482,7 +483,7 @@ impl Motor {
             if self.storage.job(id).is_some_and(|j| {
                 j.hosted_cancel_complete()
                     || j.hosted_route().is_some_and(|state| {
-                        (!state.run_sent() && state.finish_done)
+                        (!state.run_sent() && state.finish_done && j.resume.is_none())
                             || state
                                 .host_deadline_s()
                                 .or(legacy_deadline)

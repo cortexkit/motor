@@ -1946,7 +1946,7 @@ impl Client {
                 {
                     return Err(Error::BoatHostFull);
                 }
-                self.rebook(id, &mut body, storage, true, false)?;
+                self.rebook(id, &mut body, storage, true, Some(&lease.placement.host))?;
                 boat_host_full = true;
                 cut_off = Error::BoatHostFull;
                 self.wait_rebook(provisioning_deadline, cut_off).await?;
@@ -1957,7 +1957,7 @@ impl Client {
                 && !state.run_sent()
                 && state.repository_placement_hint.is_none()
             {
-                self.rebook(id, &mut body, storage, false, false)?;
+                self.rebook(id, &mut body, storage, false, Some(&lease.placement.host))?;
                 cut_off = connected.err().unwrap().error;
                 self.wait_rebook(provisioning_deadline, cut_off).await?;
                 continue 'lease_requests;
@@ -2032,6 +2032,34 @@ impl Client {
         let attempted = self.route.booked_or_attempted();
         let mut settled = self.route.finish_done || !attempted;
         if !settled
+            && !self.route.run_sent()
+            && self.route.pending_finish.is_none()
+            && !self
+                .route
+                .placement
+                .as_ref()
+                .is_some_and(|p| p.host.starts_with("boat:"))
+        {
+            // A lease reply may have been lost. The broker knows whether it
+            // reserved first-party capacity or already admitted a Boat job.
+            match self.release_stored(id, storage).await {
+                Ok(()) | Err(Error::Released | Error::Finished | Error::NotGranted) => {
+                    settled = true
+                }
+                Err(Error::Admitted) => self
+                    .finish_never_ran(id, storage)
+                    .await
+                    .map_err(|_| Error::Broker)?,
+                Err(error) => return Err(error),
+            }
+            settled |= storage
+                .job(id)
+                .and_then(|job| job.hosted)
+                .is_some_and(|s| s.finish_done);
+            if !settled {
+                return Err(Error::Broker);
+            }
+        } else if !settled
             && (self.route.pending_finish.is_some()
                 || self
                     .route
@@ -2055,7 +2083,7 @@ impl Client {
             .lease_queue_key
             .clone()
             .or_else(|| Some(id.to_string()));
-        self.rebook(id, &mut body, storage, settled, true)
+        self.rebook(id, &mut body, storage, settled, None)
     }
 
     fn rebook(
@@ -2064,7 +2092,7 @@ impl Client {
         body: &mut LeaseRequest,
         storage: &Storage,
         settled: bool,
-        restarting: bool,
+        capacity_host: Option<&str>,
     ) -> Result<(), Error> {
         let gate = self.booking_open.as_ref().map(|gate| gate.lock().unwrap());
         if gate.as_ref().is_some_and(|open| !**open) {
@@ -2083,7 +2111,7 @@ impl Client {
                 }
                 s.lease_request = Some(body.clone());
                 s.lease_queue_key.clone_from(&body.queue_key);
-                if restarting {
+                if capacity_host.is_none() {
                     s.placement_attempts = 0;
                 }
                 // A fresh booking did not lose its connection in the restart.
@@ -2104,8 +2132,13 @@ impl Client {
         if let Some(recover) = &self.release_recovery {
             recover(id);
         }
-        tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
-            restarting, "re-booking hosted job");
+        if let Some(host) = capacity_host {
+            tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
+                host, "hosted capacity refusal; re-booking");
+        } else {
+            tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
+                "re-booking hosted job after restart");
+        }
         Ok(())
     }
     async fn wait_rebook(

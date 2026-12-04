@@ -155,10 +155,11 @@ impl Spool {
         };
         for entry in entries {
             let entry = entry?;
-            if entry.file_name().to_str().is_some_and(|name| {
-                name.strip_prefix("transfer-")
-                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
-            }) && entry.file_type()?.is_dir()
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("transfer-"))
+                && entry.file_type()?.is_dir()
             {
                 fs::remove_dir_all(entry.path())?;
             }

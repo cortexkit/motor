@@ -549,10 +549,12 @@ impl Motor {
                         let mut state = owner.state.lock().unwrap();
                         if state.terminal.is_some()
                             && state.subscribers.is_empty()
-                            && motor
-                                .storage
-                                .job(id)
-                                .is_some_and(|job| job.hosted_complete())
+                            && motor.storage.job(id).is_some_and(|job| {
+                                job.hosted_complete()
+                                    // An unsent job has no remote output to retain.
+                                    // Booking cleanup can finish without a result owner.
+                                    || job.hosted_route().is_some_and(|route| !route.run_sent())
+                            })
                         {
                             state.closing = true;
                         }
@@ -744,6 +746,23 @@ impl Motor {
                 .follow(id, cursor, None, &tx, owner.wake.subscribe())
                 .await
             {
+                if let Some(interruption) = error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<super::restart::InterruptedUpload>())
+                {
+                    if let Err(error) = motor
+                        .restart_interrupted_upload(
+                            id,
+                            &interruption.0,
+                            &tx,
+                            owner.wake.subscribe(),
+                        )
+                        .await
+                    {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                    return;
+                }
                 let _ = tx.send(Err(error)).await;
             }
         })

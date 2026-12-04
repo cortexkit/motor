@@ -3,6 +3,17 @@ use tokio::time::Instant;
 
 pub(super) const NOTICE: &str = "resuming after a Remote Builds restart";
 
+#[derive(Debug)]
+pub(super) struct InterruptedUpload(pub TerminalRecord);
+
+impl std::fmt::Display for InterruptedUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("host confirmed an interrupted upload before the command started")
+    }
+}
+
+impl std::error::Error for InterruptedUpload {}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ResumeData<R = RunRequest, O = crate::ReturnOptions, C = String> {
     pub request: R,
@@ -54,8 +65,63 @@ impl Motor {
             .is_some_and(|s| s.restarting)
     }
 
+    pub(super) fn restart_direct_placement(&self) {
+        for (id, job) in self.storage.health_jobs() {
+            if !job.direct_awaiting_placement() || job.build_server_job_id.is_some() {
+                continue;
+            }
+            let Some(submission) = self.restart_submission(id) else {
+                continue;
+            };
+            // Serialize cancellation with sending Run on both direct platforms,
+            // even when placement has only one runner to choose from.
+            self.submissions
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .windows_placement = Some(Arc::new(WindowsPlacement::new()));
+            let motor = self.clone();
+            let mut shutdown = self.hosted_cleanup.shutdown.subscribe();
+            let (tx, mut records) = mpsc::channel(32);
+            let (_signal, wake) = watch::channel(false);
+            tokio::spawn(async move {
+                let _submission = submission;
+                // The caller can reattach independently once placement is done.
+                // Drain the producer even before any caller has reattached.
+                let drain = async { while records.recv().await.is_some() {} };
+                let run = async {
+                    if let Err(error) = motor.run_restarted(id, &tx, wake).await {
+                        tracing::warn!(job_id = %id, %error, "could not recover direct placement");
+                    }
+                    drop(tx);
+                };
+                tokio::select! {
+                    _ = shutdown.wait_for(|stopping| *stopping) => {},
+                    _ = async { tokio::join!(drain, run); } => {},
+                }
+            });
+        }
+    }
+
+    pub(super) fn direct_restart_notice(&self, id: Uuid) -> bool {
+        self.restarting(id)
+            && self
+                .storage
+                .job(id)
+                .and_then(|job| job.resume)
+                .and_then(|mut data| data.get_mut("request").map(serde_json::Value::take))
+                .and_then(|request| serde_json::from_value::<RunRequest>(request).ok())
+                .is_some_and(|request| request.progress())
+    }
+
     pub(super) fn restart_hosted_placement(&self) {
         for (id, job) in self.storage.health_jobs() {
+            // Legacy jobs without saved data can use the existing release and
+            // retirement path. No placement task could recover their request.
+            if job.resume.is_none() && !job.pending_cancel {
+                continue;
+            }
             if !job.hosted_route().is_some_and(|route| {
                 route.run_delivery == crate::hosted::RunDelivery::RecoveredUnsent
                     || job.interrupted_upload()
@@ -215,8 +281,25 @@ impl Motor {
                         .await
                 }
             }
+        } else {
+            let platform = request.platform.as_ref();
+            let target = match self.config.target(platform) {
+                Ok(target) if matches!(platform, Some(Platform::Windows | Platform::Macos)) => {
+                    target
+                }
+                _ => {
+                    return self
+                        .restart_refusal(id, "the direct runner is no longer configured", tx)
+                        .await
+                }
+            };
+            let windows = (platform == Some(&Platform::Windows))
+                .then(|| self.config.windows_runners.first().cloned())
+                .flatten();
+            self.storage
+                .reset_direct_placement(id, target.instance, windows)?;
         }
-        self.run_job_for_caller(
+        Box::pin(self.run_job_for_caller(
             id,
             (request, returns, caller),
             Vec::new(),
@@ -229,7 +312,7 @@ impl Motor {
             ),
             tx,
             wake,
-        )
+        ))
         .await
     }
 }
@@ -245,7 +328,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn save_capture(motor: &Motor, id: Uuid, repo: &Path, submitted_at_ms: u64) -> String {
-        let request = Harness::request(repo).with_progress(true);
+        save_request(
+            motor,
+            id,
+            Harness::request(repo).with_progress(true),
+            submitted_at_ms,
+        )
+    }
+
+    fn save_request(motor: &Motor, id: Uuid, request: RunRequest, submitted_at_ms: u64) -> String {
         let snapshots = Snapshots::build(
             &motor.config,
             &request.workspace_key,
@@ -274,6 +365,214 @@ mod tests {
             )
             .unwrap();
         snapshots.main.commit.clone()
+    }
+
+    type TestConnect<'a> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = io::Result<Box<dyn crate::transport::Duplex>>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    struct DirectPeer {
+        platform: Platform,
+        allow_have: watch::Sender<bool>,
+        runs: Arc<std::sync::Mutex<Vec<(Uuid, String)>>>,
+    }
+
+    impl Connector for DirectPeer {
+        fn connect(&self, _: Uuid) -> TestConnect<'_> {
+            panic!("a resumed direct job must use its platform endpoint")
+        }
+
+        fn connect_to<'a>(
+            &'a self,
+            id: Uuid,
+            instance: &'a str,
+            _: Option<&'a str>,
+        ) -> TestConnect<'a> {
+            use motor_protocol::{read_frame_async as read, write_frame_async as write};
+            assert_eq!(
+                instance,
+                if self.platform == Platform::Windows {
+                    "windows"
+                } else {
+                    "macos"
+                }
+            );
+            let platform = self.platform.clone();
+            let mut allow_have = self.allow_have.subscribe();
+            let runs = self.runs.clone();
+            Box::pin(async move {
+                let (client, mut peer) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    assert!(matches!(
+                        read(&mut peer).await.unwrap(),
+                        Some(Frame::Hello { .. })
+                    ));
+                    write(
+                        &mut peer,
+                        &Frame::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            started: true,
+                            default_branch_tip: false,
+                            gate_jobs: true,
+                            platforms: vec![if platform == Platform::Windows {
+                                "windows".into()
+                            } else {
+                                "macos".into()
+                            }],
+                            return_paths: true,
+                            return_chunked_max_bytes: None,
+                            job_vm_memory_mib: None,
+                            return_chunked: false,
+                            queue_move: false,
+                            sibling_paths: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let terminal = Frame::Terminal(TerminalRecord::new(
+                        id,
+                        Outcome::Exit { code: 23 },
+                        1,
+                        0,
+                        0,
+                    ));
+                    while let Ok(Some(frame)) = read(&mut peer).await {
+                        match frame {
+                            Frame::Have { repositories, .. } => {
+                                let _ = allow_have.wait_for(|ready| *ready).await;
+                                write(
+                                    &mut peer,
+                                    &Frame::HaveReply {
+                                        repositories,
+                                        git_dependencies: Some(Vec::new()),
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                            }
+                            Frame::Run(run) => {
+                                assert_eq!(run.platform, Some(platform.clone()));
+                                runs.lock().unwrap().push((run.job_id, run.snapshot_commit));
+                                let mut accepted = Accepted::new(id, 0);
+                                accepted.platform = Some(platform.clone());
+                                write(&mut peer, &Frame::Accepted(accepted)).await.unwrap();
+                                write(
+                                    &mut peer,
+                                    &Frame::Started {
+                                        job_id: id,
+                                        seq: 0,
+                                        queue_wait_ms: 0,
+                                        started_at_ms: 1,
+                                        path_mapping: None,
+                                    },
+                                )
+                                .await
+                                .unwrap();
+                                write(&mut peer, &terminal).await.unwrap();
+                            }
+                            Frame::Attach(_) => {
+                                write(&mut peer, &terminal).await.unwrap();
+                                break;
+                            }
+                            Frame::Heartbeat { .. } => {}
+                            other => panic!("unexpected direct frame: {other:?}"),
+                        }
+                    }
+                });
+                Ok(Box::new(client) as Box<dyn crate::transport::Duplex>)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unsent_windows_job_restarts_direct_placement() {
+        assert_direct_restart(Platform::Windows).await;
+    }
+
+    #[tokio::test]
+    async fn unsent_macos_job_restarts_direct_placement() {
+        assert_direct_restart(Platform::Macos).await;
+    }
+
+    async fn assert_direct_restart(platform: Platform) {
+        let host_key =
+            ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .to_openssh()
+                .unwrap();
+        let config = Config {
+            windows_runners: vec![crate::WindowsRunner {
+                name: "windows".into(),
+                host: "windows.example.invalid".into(),
+                user: "runner".into(),
+                host_key: host_key.clone(),
+                instance: "windows".into(),
+                state_root: "C:/motor/state".into(),
+                ..Default::default()
+            }],
+            macos_runner: Some(crate::MacosRunner {
+                host: "macos.example.invalid".into(),
+                user: "motor".into(),
+                host_key,
+                instance: "macos".into(),
+                state_root: "/Users/runner/state".into(),
+                ..Default::default()
+            }),
+            ..Config::default()
+        };
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        let peer = Arc::new(DirectPeer {
+            platform: platform.clone(),
+            allow_have: watch::channel(false).0,
+            runs: Arc::default(),
+        });
+        let before = Motor::with_connector(config.clone(), &root, peer.clone()).unwrap();
+        let id = Uuid::now_v7();
+        before
+            .storage
+            .create_authorized(
+                id,
+                120,
+                None,
+                (Some("previous-endpoint".into()), true),
+                false,
+                None,
+            )
+            .unwrap();
+        let mut request = Harness::request(&repo).with_progress(true);
+        request.platform = Some(platform);
+        let snapshot = save_request(&before, id, request, crate::storage::now_ms());
+        before.storage.shutdown().unwrap();
+        drop(before);
+
+        let after = Motor::with_connector(config, &root, peer.clone()).unwrap();
+        after.resume_finishes().await;
+        let mut stream = after.attach(AttachRequest::new(id, 0)).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.records.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first, StreamRecord::Progress(ref p) if p.detail() == Some(NOTICE)),
+            "{first:?}"
+        );
+        let queued = after.job_status(id).await.unwrap();
+        assert_eq!(queued.state, "queued");
+        assert_eq!(queued.waiting_on.as_deref(), Some(NOTICE));
+        peer.allow_have.send_replace(true);
+        let (_, terminal) = records(stream).await;
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
+        assert_eq!(terminal.job_id, id);
+        assert_eq!(*peer.runs.lock().unwrap(), [(id, snapshot)]);
+        assert!(after.storage.job(id).unwrap().resume.is_none());
+        after.close().await;
     }
 
     fn hosted_job(motor: &Motor, wait: u64) -> (Uuid, crate::HostedJobState) {
@@ -372,6 +671,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_resume_request_keeps_only_the_filtered_environment() {
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let mut request = Harness::request(&repo);
+        request.env.insert("CI".into(), "true".into());
+        request.env.insert(
+            "CARGO_REGISTRY_TOKEN".into(),
+            "must-not-be-persisted".into(),
+        );
+        let stream = motor.run(request).unwrap();
+        let saved = motor.storage.job(stream.job_id).unwrap().resume.unwrap();
+        assert_eq!(saved["request"]["env"], serde_json::json!({"CI": "true"}));
+        assert!(!saved.to_string().contains("must-not-be-persisted"));
+        drop(stream);
+        motor.close().await;
+    }
+
+    #[tokio::test]
     async fn interrupted_hosted_upload_rebooks_after_restart() {
         assert_hosted_restart(true).await;
     }
@@ -432,7 +755,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_cancel_wins_even_with_an_expired_budget_and_missing_snapshot() {
-        assert_recovery_fallback(true, 0, true, None).await;
+        assert_recovery_fallback(true, 120, true, None).await;
     }
 
     #[tokio::test]
@@ -456,18 +779,30 @@ mod tests {
         let root = scratch.0.join("state");
         let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
         let before = test_motor(h.config(), &root, ssh.clone()).unwrap();
-        let (id, _) = hosted_job(&before, wait);
+        let (id, route) = hosted_job(&before, wait);
         save_capture(
             &before,
             id,
             &repo,
-            crate::storage::now_ms().saturating_sub(2000),
+            if cancel {
+                0
+            } else {
+                crate::storage::now_ms().saturating_sub(2000)
+            },
         );
         if cancel {
+            let (channel, _) = before
+                .hosted_client(route)
+                .run(id, &Harness::request(&repo), &before.storage)
+                .await
+                .unwrap();
+            drop(channel);
             before.storage.cancel(id, true).unwrap();
+            before.close().await;
+        } else {
+            before.storage.shutdown().unwrap();
+            drop(before);
         }
-        before.storage.shutdown().unwrap();
-        drop(before);
         if remove_repo {
             std::fs::remove_dir_all(&repo).unwrap();
         }
@@ -494,7 +829,7 @@ mod tests {
             assert_eq!(terminal.outcome, Outcome::Cancelled);
         }
         assert!(after.storage.job(id).unwrap().resume.is_none());
-        assert!(h.lease_bodies.lock().unwrap().is_empty());
+        assert_eq!(h.lease_bodies.lock().unwrap().len(), usize::from(cancel));
         after.close().await;
     }
 
@@ -504,10 +839,10 @@ mod tests {
         let old_upload = snapshot::Spool::new(&dir, Uuid::now_v7()).unwrap();
         let old_prepare = snapshot::Spool::new(&dir, Uuid::now_v7()).unwrap();
         std::fs::write(old_upload.0.join("bundle-0"), "interrupted upload").unwrap();
-        std::fs::create_dir(dir.join("transfer-unrecognized")).unwrap();
+        std::fs::create_dir(dir.join("unrelated")).unwrap();
         snapshot::Spool::sweep(&dir).unwrap();
         assert!(!old_upload.0.exists());
         assert!(!old_prepare.0.exists());
-        assert!(dir.join("transfer-unrecognized").is_dir());
+        assert!(dir.join("unrelated").is_dir());
     }
 }

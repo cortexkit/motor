@@ -306,7 +306,7 @@ impl Job {
             0,
         )
         .with_ran(Ran::None)
-        .with_refusal_detail("never started: the hosted submission ended before Run was sent");
+        .with_refusal_detail("never started: the hosted submission ended before Run was sent; the saved run request is missing");
         let hosted = self.hosted.as_mut().unwrap();
         hosted.terminal = Some(terminal.clone());
         hosted.hosted_no_fallback = true;
@@ -797,6 +797,7 @@ impl Storage {
                         // record the refusal for a command that was never sent.
                         hosted.terminal.is_none()
                             && (!hosted.finish_done
+                                || job.interrupted_upload()
                                 || (!hosted.run_sent() && job.build_server_job_id.is_none()))
                     })
             })
@@ -995,6 +996,19 @@ impl Storage {
             // Keep both durable Run markers. A rebind never erases a prior
             // commitment, even after a refusal allows another attempt.
             job.queue_wait_limit_s = remaining_s;
+        })
+    }
+
+    pub(crate) fn reset_direct_placement(
+        &self,
+        id: Uuid,
+        instance: String,
+        windows: Option<crate::WindowsRunner>,
+    ) -> io::Result<()> {
+        self.update(|state| {
+            let job = Arc::make_mut(state.jobs.get_mut(&id).expect("recovered job exists"));
+            job.runner_instance = Some(instance);
+            job.windows_runner = windows;
         })
     }
 
@@ -1558,9 +1572,11 @@ impl Storage {
                 0,
             )
             .with_ran(Ran::None)
-            .with_refusal_detail(
-                "health_retired: never started: the caller detached while it waited for a host",
-            );
+            .with_refusal_detail(if job.resume.is_some() {
+                "health_retired: never started: the caller detached while it waited for a host"
+            } else {
+                "health_retired: never started: the saved run request is missing"
+            });
             // `hosted.run_sent` is persisted before sending Run. With no submission
             // owner, an unset flag proves nothing ran, even if a lease reply was lost.
             // Leave attempted bookings for the usual release/never-ran finish.

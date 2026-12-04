@@ -1067,6 +1067,103 @@ fn rollback_offline_checkpoint_exports_crash_suffix_for_222d833() {
     assert_old_client(&crash, id, &expected);
 }
 
+#[tokio::test]
+#[ignore = "mixed-version gate builds the real rollback client"]
+async fn rollback_ignores_restart_request_and_upload_interruption_marker() {
+    use crate::hosted::{
+        boat_tests::committed_repo,
+        tests::harness::{Behavior, Harness},
+        Client,
+    };
+    use motor_protocol::{Outcome, Ran, StreamRecord};
+    use std::sync::atomic::Ordering;
+
+    let helper = std::env::var_os("MOTOR_ROLLBACK_CLIENT")
+        .expect("run python3 scripts/mixed-version.py for the real 222d833 client");
+    let h = Harness::new(Behavior::InterruptedAttach).await;
+    let (scratch, repo) = committed_repo();
+    let root = scratch.0.join("state");
+    let storage = Arc::new(crate::hosted_salt::tests::storage(&root).unwrap());
+    let id = Uuid::now_v7();
+    storage.create(id, 120, None, None, false).unwrap();
+    storage.hosted_route(id, h.route.clone()).unwrap();
+    let request = Harness::request(&repo);
+    let (channel, _) = Client::new(h.route.clone())
+        .run(id, &request, &storage)
+        .await
+        .unwrap();
+    drop(channel);
+    storage.run_sent(id, true).unwrap();
+    // This booking uses the caller's ID. Omit the lease body so the archived
+    // reader is tested on resume data, not on newer lease request fields.
+    storage
+        .hosted_update(id, |route| route.lease_request = None)
+        .unwrap();
+    storage
+        .save_resume(
+            id,
+            Some(serde_json::json!({
+                "request": request,
+                "returns": crate::ReturnOptions::default(),
+                "caller": "direct",
+                "submitted_at_ms": now_ms(),
+            })),
+        )
+        .unwrap();
+    storage.save_interrupted_upload(id).unwrap();
+    storage.shutdown().unwrap();
+    drop(storage);
+    let disk: Value = serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
+    assert_eq!(
+        disk["jobs"][id.to_string()]["resume"]["interrupted_upload"],
+        true
+    );
+
+    let config = scratch.0.join("rollback-config.json");
+    fs::write(&config, serde_json::to_vec(&h.config()).unwrap()).unwrap();
+    let mut command = tokio::process::Command::new(helper);
+    command
+        .env("MOTOR_FAKE_BROKER_TOKEN", "hosted-test-bearer")
+        .args([
+            "127.0.0.1:1",
+            config.to_str().unwrap(),
+            root.to_str().unwrap(),
+            "attach",
+            &id.to_string(),
+            "0",
+        ])
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let terminal = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(
+            |line| match serde_json::from_str::<StreamRecord>(line).unwrap() {
+                StreamRecord::Terminal(terminal) => Some(terminal),
+                _ => None,
+            },
+        )
+        .expect("archived client did not report a terminal");
+    assert_eq!(terminal.job_id, id);
+    match terminal.outcome {
+        Outcome::RefusedBeforeStart { .. } => assert_eq!(terminal.ran, Some(Ran::None)),
+        // The archive predates hosted upload recovery. It may decline to
+        // interpret the result, but must never book or send another Run.
+        Outcome::OutcomeUnknown => {}
+        _ => panic!("archived reader reported an unexpected outcome: {terminal:?}"),
+    }
+    assert_eq!(h.lease_bodies.lock().unwrap().len(), 1);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn failed_rotation_cannot_append_behind_an_unpublished_segment() {
     let root = ScratchDir::new("motor-rotation-failure");

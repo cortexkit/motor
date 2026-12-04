@@ -242,6 +242,8 @@ mod hosted_cleanup;
 mod hosted_released_tests;
 mod hosted_result;
 mod restart;
+mod run_capture;
+use run_capture::snapshot_refusal_detail;
 impl Motor {
     /// Keep a request's settings through queueing and execution while sharing
     /// the original store, connectors and job coordination state.
@@ -339,6 +341,7 @@ impl Motor {
     }
     pub(crate) async fn resume_finishes(&self) {
         self.restart_hosted_placement();
+        self.restart_direct_placement();
         // A stored unknown terminal can still have unconfirmed cancellation.
         // Resume it before settlement closes the Boat runner's attach endpoint.
         for id in self.storage.pending_hosted_cancels() {
@@ -870,6 +873,9 @@ impl Motor {
         }
         let motor = self.clone();
         tokio::spawn(async move {
+            if motor.direct_restart_notice(id) && emit(&tx, restart::notice(id)).await.is_err() {
+                return;
+            }
             if !motor.wait_for_submission(id, &tx).await {
                 return;
             }
@@ -1331,94 +1337,12 @@ impl Motor {
                 }
             }
         }
-        let snapshots = if let Some(saved) = restored {
-            saved.snapshots
-        } else {
-            let config = self.config.clone();
-            let r = request.clone();
-            let valid = tokio::task::spawn_blocking(move || {
-                snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)
-            })
-            .await
-            .map_err(io::Error::other)?;
-            if let Err(error) = valid {
-                tracing::warn!(job_id = %id, check = %error, "workspace key refused");
-                return self
-                    .refused(
-                        id,
-                        RefusalReason::WorkspaceKeyRejected,
-                        None,
-                        Some(error.to_string()),
-                        tx,
-                    )
-                    .await;
-            }
-            let config = self.config.clone();
-            let r = request.clone();
-            let parent = self.spool_root.clone();
-            let storage = self.storage.clone();
-            let cache = self.git_dependency_cache.clone();
-            let snapshots = tokio::task::spawn_blocking(move || {
-                // Use the captured checkout because the caller selected files there,
-                // not in the main checkout behind a linked worktree.
-                let named =
-                    snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
-                Ok::<_, String>(
-                    Snapshots::build_with_named(
-                        &config,
-                        &r.workspace_key,
-                        &r.repository_root,
-                        &r.siblings,
-                        &parent,
-                        id,
-                        None,
-                        &storage,
-                        &named,
-                    )
-                    .and_then(|snapshots| {
-                        snapshots.with_fetched_git_dependencies(
-                            &cache,
-                            r.network == Some(Network::Outbound),
-                        )
-                    }),
-                )
-            })
-            .await
-            .map_err(io::Error::other)?;
-            let snapshots = match snapshots {
-                Ok(Ok(s)) => s,
-                Err(detail) => {
-                    return self
-                        .refused(
-                            id,
-                            RefusalReason::NamedIgnoredFileRejected,
-                            None,
-                            Some(detail),
-                            tx,
-                        )
-                        .await;
-                }
-                Ok(Err(f)) => {
-                    let detail = snapshot_refusal_detail(
-                        f.check,
-                        &self.spool_root,
-                        request.env.values().cloned(),
-                    );
-                    tracing::warn!(job_id = %id, check = detail, "snapshot refused");
-                    return self
-                        .refused(
-                            id,
-                            RefusalReason::SnapshotFailed,
-                            f.tree_hash,
-                            Some(detail),
-                            tx,
-                        )
-                        .await;
-                }
-            };
-            self.storage
-                .save_snapshot(id, serde_json::to_value(snapshots.capture())?)?;
-            snapshots
+        let snapshots = match restored {
+            Some(saved) => saved.snapshots,
+            None => match self.capture_for_run(id, &request, tx).await? {
+                Some(snapshots) => snapshots,
+                None => return Ok(()),
+            },
         };
         let snapshots = Arc::new(snapshots);
         let mut placement_queue =
@@ -3705,9 +3629,9 @@ impl Motor {
                     path_mapping,
                 })) if job_id == build_server_id => {
                     placement_queue = None;
+                    self.storage.started(id, hosted, started_at_ms)?;
                     self.submission_ready(id);
                     self.report_queue_started(id);
-                    self.storage.started(id, hosted, started_at_ms)?;
                     queue_deadline = None;
                     if seq < cursor {
                         continue;
@@ -3818,11 +3742,8 @@ impl Motor {
                             .hosted_state(id)
                             .is_some_and(|route| route.interrupted_upload(&terminal))
                     {
-                        drop(channel.take());
-                        return self
-                            .restart_interrupted_upload(id, &terminal, tx, wake)
-                            .await
-                            .map(|_| false);
+                        // Return the proof to the owner after releasing this transport.
+                        return Err(io::Error::other(restart::InterruptedUpload(terminal)));
                     }
                     if completed_replay {
                         let state = self.hosted_state(id).unwrap();
@@ -4068,7 +3989,8 @@ impl Motor {
             return Ok(CancelReply::new(id));
         }
         let build_server = self.hosted_state(id).is_none();
-        if build_server {
+        let placement = self.windows_placement(id);
+        if build_server && placement.is_none() {
             self.connector_for_job(id)?;
         }
         if self.hosted_state(id).is_some_and(|s| s.terminal.is_some()) {
@@ -4080,7 +4002,7 @@ impl Motor {
         // Mark the delivery before the intent is persisted, so the job's
         // stream never acts on a pending cancel this call is about to send.
         let _delivering = build_server.then(|| self.deliver_cancel(id));
-        let local_placement_cancel = if let Some(placement) = self.windows_placement(id) {
+        let local_placement_cancel = if let Some(placement) = placement {
             placement.request_cancel(&self.storage, id)?
         } else {
             self.storage.cancel(id, true)?;
@@ -4417,7 +4339,11 @@ impl Motor {
                 blocker: None,
                 job_id: id,
                 state: "queued".into(),
-                waiting_on: Some(waiting_on),
+                waiting_on: Some(if self.restarting(id) {
+                    restart::NOTICE.into()
+                } else {
+                    waiting_on
+                }),
                 terminal: None,
                 unit: None,
                 unit_alive: None,
@@ -4643,36 +4569,6 @@ pub(crate) fn bounded_detail(mut detail: String) -> String {
     }
     detail.truncate(end);
     detail
-}
-
-fn snapshot_refusal_detail(
-    mut detail: String,
-    spool_root: &Path,
-    environment_values: impl IntoIterator<Item = String>,
-) -> String {
-    // Skip short environment values such as "0" so redaction does not replace
-    // unrelated diagnostic text.
-    let mut redactions: Vec<_> = environment_values
-        .into_iter()
-        .chain(std::env::vars_os().filter_map(|(_, value)| value.into_string().ok()))
-        .filter(|value| value.len() >= 8)
-        .map(|value| (value, "client environment"))
-        .collect();
-    for path in [Some(spool_root), spool_root.parent()]
-        .into_iter()
-        .flatten()
-    {
-        if path != Path::new("/") && !path.as_os_str().is_empty() {
-            redactions.push((path.to_string_lossy().into_owned(), "snapshot state"));
-        }
-    }
-    redactions.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
-    for (value, replacement) in redactions {
-        detail = detail.replace(&value, replacement);
-    }
-    // Redact before taking a line or truncating so a multiline secret cannot
-    // leave an exposed prefix in the diagnostic.
-    bounded_detail(detail.lines().next().unwrap_or_default().to_owned())
 }
 
 #[cfg(test)]
