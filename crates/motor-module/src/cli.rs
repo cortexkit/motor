@@ -32,6 +32,10 @@ use tokio::{
     time::Instant,
 };
 
+mod commands;
+pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
+use commands::{has_help, unknown_option, OptionKey};
+
 #[cfg(test)]
 mod queue_tests;
 mod records;
@@ -64,64 +68,20 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 /// line on stdout and exit status 0 from `ck-motor --ck-domain`.
 pub const HEADLINE: &str = "run a command on the remote build server (ck motor run --help)";
 
-/// What `ck motor`, `ck motor --help` and `ck motor help` print.
-pub const TOP_HELP: &str = "\
-usage: ck motor run [OPTIONS] -- COMMAND...
-       ck motor attach JOB_ID [--secret-file PATH] [--status]
-       ck motor cancel JOB_ID [--secret-file PATH]
-        ck motor hosted-check
-        ck motor hosted-fence-probe release|replace HOST
-        ck-motor store-checkpoint --root STORE_DIR
-
-Runs COMMAND on the remote build server and streams its output here.
-One word after -- is a verbatim bash command; multiple words are an argv,
-shell-quoted so bash preserves each word:
-  ck motor run -- sh -c 'cargo test -p x 2>&1 | grep FAILED'
-See `ck motor run --help` for the options and exit statuses.";
-
-pub const HELP: &str = "\
-usage: ck motor run [--vcpus N] [--memory N] [--sibling PATH]... [--env NAME=VALUE]...
-                    [--timeout SECONDS] [--cwd PATH] [--secret-file PATH]
-                    [--platform linux|windows|macos] [--net]
-                    [--allow-spill | --hosted | --boat-only] -- COMMAND...
-
+const RUN_DETAILS: &str = "\
 Runs COMMAND on the remote build server against a snapshot of the git checkout
 that contains --cwd (default: the current directory), and streams its stdout
 and stderr here as they arrive.
 
-  --vcpus N           vCPUs to reserve (the runner's default when omitted)
-  --memory N          Linux: the job's memory limit in GiB (server default if
-                      omitted); a job that exceeds its limit is stopped.
-                      Windows: minimum job VM size in GiB. Not supported on macOS.
-  --platform NAME     linux (default), windows or macos; macos is direct-only
-  --net               allow outbound IPv4 internet (package and tool fetches);
-                      jobs are offline without it
-  --sibling PATH      also send this sibling repository (repeatable)
-  --env NAME=VALUE    set an environment variable for the job (repeatable).
-                      Nothing is inherited from this shell; ck-motor forwards
-                      only build variables (RUST_*, CARGO_*, NEXTEST_*, CI,
-                      NO_COLOR, ...), plus RUSTUP_TOOLCHAIN (no other RUSTUP_*).
-                      Names containing TOKEN, SECRET, PASSWORD, KEY or CREDENTIAL
-                      are not forwarded. A name that would be dropped refuses
-                      the run before submission or upload; set it inside the
-                      command instead.
-  --timeout SECONDS   stop the command after this long (default 3600, at most
-                      7200; ck-motor may be configured with a lower cap)
-  --cwd PATH          directory to run in; its git checkout is the workspace
-  --return-path PATH  return this absolute workspace file (repeatable, at most 64)
-  --return-max-bytes N  cap total returned raw bytes (default 10485760, at most
-                       134217728 when ck-motor offers large returns;
-                       legacy runners are capped at 262144)
-  --secret-file PATH  save the reattach secret in this new 0600 file (optional)
-  --record-file PATH  save Accepted/Started/Output/Terminal JSONL to a new 0600
-                      file, without route credentials (output may be sensitive)
-  --allow-spill       allow this gate job to spill to hosted capacity when configured
-  --hosted            operator test of the hosted path: run this one job on a
-                      hosted runner, never on the build server; a lease that
-                      can't be granted or connected refuses (200). Needs a
-                      broker configured in ck-motor (else 204)
-  --boat-only         operator parity test: send one spill-eligible job straight
-                      to Boat; requires an account allowed Boat-only leases
+Nothing is inherited from this shell. With --env, ck-motor forwards only build
+variables (RUST_*, CARGO_*, NEXTEST_*, CI, NO_COLOR, ...), plus RUSTUP_TOOLCHAIN
+(no other RUSTUP_*). Names containing TOKEN, SECRET, PASSWORD, KEY or CREDENTIAL
+are not forwarded. A name that would be dropped refuses the run before submission
+or upload; set it inside the command instead.
+
+With --hosted, if the lease can't be granted or connected, the job is refused
+(exit 200). If the broker is not configured, the exit status is 204.
+--record-file captures Accepted, Started, Output and Terminal without route credentials.
 
 One word after -- is passed verbatim to bash -c on the runner:
   ck motor run -- 'cargo test 2>&1 | tail -n 20'
@@ -157,9 +117,7 @@ pub enum Invocation {
     Run(RunArgs),
 }
 
-pub const CANCEL_HELP: &str = "\
-usage: ck motor cancel JOB_ID [--force] [--secret-file PATH]
-
+const CANCEL_DETAILS: &str = "\
 Uses the saved default secret for JOB_ID when available, otherwise reads one
 line of stdin; --secret-file PATH selects an explicit secret file. A job started
 with --secret-file has its secret only in that file, so pass the same path.
@@ -190,7 +148,7 @@ pub struct CancelArgs {
 }
 
 pub fn parse_cancel_args(args: &[String]) -> Result<Option<CancelArgs>, String> {
-    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
+    if has_help(args, Command::Cancel) {
         return Ok(None);
     }
     let mut job_id = None;
@@ -198,18 +156,17 @@ pub fn parse_cancel_args(args: &[String]) -> Result<Option<CancelArgs>, String> 
     let mut force = false;
     let mut words = args.iter();
     while let Some(word) = words.next() {
-        match word.as_str() {
-            "--force" if !force => force = true,
-            "--secret-file" if secret_file.is_none() => {
-                secret_file = Some(words.next().ok_or("--secret-file needs a path")?.into());
-            }
-            _ if word.starts_with("--secret-file=") && secret_file.is_none() => {
-                secret_file = Some(word[14..].into());
+        let (option, inline) = split_option(word);
+        match Command::Cancel.option(option).map(|spec| spec.key) {
+            Some(OptionKey::Force) if !force && inline.is_none() => force = true,
+            Some(OptionKey::SecretFile) if secret_file.is_none() => {
+                secret_file = Some(secret_path(inline, &mut words)?);
             }
             _ if job_id.is_none() && word.parse::<Uuid>().is_ok() => {
                 job_id = word.parse().ok();
             }
-            // Do not echo an unrecognized word: it might be a misplaced secret.
+            _ if word.starts_with('-') => return Err(unknown_option(word)),
+            // An unrecognized positional argument may be a misplaced secret.
             _ => return Err("cancel accepts only JOB_ID, --force and --secret-file PATH".into()),
         }
     }
@@ -218,6 +175,26 @@ pub fn parse_cancel_args(args: &[String]) -> Result<Option<CancelArgs>, String> 
         secret_file,
         force,
     }))
+}
+
+fn split_option(word: &str) -> (&str, Option<&str>) {
+    match word.split_once('=') {
+        Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+        _ => (word, None),
+    }
+}
+
+fn secret_path<'a>(
+    inline: Option<&'a str>,
+    words: &mut std::slice::Iter<'a, String>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = inline {
+        return Ok(path.into());
+    }
+    words
+        .next()
+        .map(PathBuf::from)
+        .ok_or_else(|| "--secret-file needs a path".into())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -248,6 +225,9 @@ pub fn parse_args(args: &[String]) -> Result<Invocation, String> {
 }
 
 fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invocation, String> {
+    if has_help(args, Command::Run) {
+        return Ok(Invocation::Help);
+    }
     let mut parsed = RunArgs {
         timeout: DEFAULT_TIMEOUT_SECS,
         ..RunArgs::default()
@@ -308,60 +288,42 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
             }
             return Ok(Invocation::Run(parsed));
         }
-        if word == "-h" || word == "--help" {
-            return Ok(Invocation::Help);
-        }
-        if word == "--net" {
-            parsed.net = true;
-            continue;
-        }
-        if word == "--allow-spill" {
-            parsed.allow_spill = true;
-            continue;
-        }
-        if word == "--hosted" {
-            parsed.hosted = true;
-            continue;
-        }
-        if word == "--boat-only" {
-            parsed.boat_only = true;
-            continue;
-        }
-        let (name, inline) = match word.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
-            _ => (word.as_str(), None),
-        };
-        if !matches!(
-            name,
-            "--vcpus"
-                | "--memory"
-                | "--platform"
-                | "--sibling"
-                | "--env"
-                | "--timeout"
-                | "--cwd"
-                | "--secret-file"
-                | "--record-file"
-                | "--return-path"
-                | "--return-max-bytes"
-                | "--placement"
-        ) {
+        let (name, inline) = split_option(word);
+        let Some(option) = Command::Run.option(name) else {
             return Err(if word.starts_with('-') {
-                format!("unknown option {word}")
+                unknown_option(word)
             } else {
                 format!("unexpected {word:?}; put the command after --")
             });
+        };
+        if option.value.is_none() {
+            if inline.is_some() {
+                return Err(format!("{name} does not take a value"));
+            }
+            match option.key {
+                OptionKey::Net => parsed.net = true,
+                OptionKey::AllowSpill => parsed.allow_spill = true,
+                OptionKey::Hosted => parsed.hosted = true,
+                OptionKey::BoatOnly => parsed.boat_only = true,
+                _ => unreachable!("not a run switch"),
+            }
+            continue;
         }
         let value = match inline {
-            Some(value) => value,
+            Some(value) => value.to_owned(),
             None => words
                 .next()
                 .cloned()
                 .ok_or_else(|| format!("{name} needs a value"))?,
         };
-        match name {
-            "--placement" => parsed.placement = Some(crate::hosted::parse_placement(&value)?),
-            "--platform" => {
+        match option.key {
+            OptionKey::Placement => {
+                parsed.placement = Some(
+                    crate::hosted::parse_placement(&value)
+                        .map_err(|message| format!("--placement: {message}"))?,
+                );
+            }
+            OptionKey::Platform => {
                 parsed.platform = Some(match value.as_str() {
                     "linux" => motor_protocol::Platform::Linux,
                     "windows" => motor_protocol::Platform::Windows,
@@ -373,7 +335,7 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                     }
                 });
             }
-            "--vcpus" => {
+            OptionKey::Vcpus => {
                 parsed.vcpus = Some(
                     value
                         .parse()
@@ -384,7 +346,7 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                         })?,
                 )
             }
-            "--timeout" => {
+            OptionKey::Timeout => {
                 parsed.timeout = value
                     .parse()
                     .ok()
@@ -393,7 +355,7 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                         format!("--timeout needs a positive number of seconds, got {value:?}")
                     })?
             }
-            "--memory" => {
+            OptionKey::Memory => {
                 parsed.memory_mib = Some(
                     value
                         .parse::<u64>()
@@ -405,23 +367,24 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                         })?,
                 )
             }
-            "--sibling" => parsed.siblings.push(PathBuf::from(value)),
-            "--cwd" => parsed.cwd = Some(PathBuf::from(value)),
-            "--secret-file" => parsed.secret_file = Some(PathBuf::from(value)),
-            "--record-file" => parsed.record_file = Some(PathBuf::from(value)),
-            "--return-path" => parsed.return_paths.push(value),
-            "--return-max-bytes" => {
+            OptionKey::Sibling => parsed.siblings.push(PathBuf::from(value)),
+            OptionKey::Cwd => parsed.cwd = Some(PathBuf::from(value)),
+            OptionKey::SecretFile => parsed.secret_file = Some(PathBuf::from(value)),
+            OptionKey::RecordFile => parsed.record_file = Some(PathBuf::from(value)),
+            OptionKey::ReturnPath => parsed.return_paths.push(value),
+            OptionKey::ReturnMaxBytes => {
                 parsed.return_max_bytes = Some(value.parse().map_err(|_| {
                     format!("--return-max-bytes needs a nonnegative integer, got {value:?}")
                 })?)
             }
-            _ => {
+            OptionKey::Env => {
                 let (key, val) = value
                     .split_once('=')
                     .filter(|(key, _)| !key.is_empty())
                     .ok_or_else(|| format!("--env needs NAME=VALUE, got {value:?}"))?;
                 parsed.env.insert(key.into(), val.into());
             }
+            _ => unreachable!("not a run option with a value"),
         }
     }
     Err("missing -- before the command".into())
@@ -488,9 +451,7 @@ fn return_cap(args: &RunArgs) -> u64 {
         })
 }
 
-pub const ATTACH_HELP: &str = "\
-usage: ck motor attach JOB_ID [--secret-file PATH] [--status]
-
+const ATTACH_DETAILS: &str = "\
 Uses the saved default secret for JOB_ID when available, otherwise reads one
 line of stdin; --secret-file PATH selects an explicit secret file. A job started
 with --secret-file has its secret only in that file, so pass the same path.
@@ -511,8 +472,11 @@ pub struct AttachArgs {
 }
 
 pub fn parse_attach_args(args: &[String]) -> Result<Option<AttachArgs>, String> {
-    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
+    if has_help(args, Command::Attach) {
         return Ok(None);
+    }
+    if let Some(word) = args.first().filter(|word| word.starts_with('-')) {
+        return Err(unknown_option(word));
     }
     let mut parsed = AttachArgs {
         job_id: args
@@ -524,15 +488,14 @@ pub fn parse_attach_args(args: &[String]) -> Result<Option<AttachArgs>, String> 
     };
     let mut words = args[1..].iter();
     while let Some(word) = words.next() {
-        match word.as_str() {
-            "--status" if !parsed.status => parsed.status = true,
-            "--secret-file" if parsed.secret_file.is_none() => {
-                parsed.secret_file = Some(words.next().ok_or("--secret-file needs a path")?.into());
+        let (option, inline) = split_option(word);
+        match Command::Attach.option(option).map(|spec| spec.key) {
+            Some(OptionKey::Status) if !parsed.status && inline.is_none() => parsed.status = true,
+            Some(OptionKey::SecretFile) if parsed.secret_file.is_none() => {
+                parsed.secret_file = Some(secret_path(inline, &mut words)?);
             }
-            _ if word.starts_with("--secret-file=") && parsed.secret_file.is_none() => {
-                parsed.secret_file = Some(word[14..].into());
-            }
-            // Do not echo an unrecognized word: it might be a misplaced secret.
+            _ if word.starts_with('-') => return Err(unknown_option(word)),
+            // An unrecognized positional argument may be a misplaced secret.
             _ => return Err("attach accepts only JOB_ID, --secret-file PATH and --status".into()),
         }
     }
@@ -1029,7 +992,7 @@ const REFUSED_BEFORE_JOB: &[&str] = &[
 ];
 
 /// Run one job to its end: write its output to `out`/`err` as it arrives and
-/// return the exit status described in [`HELP`]. Each message on `interrupts`
+/// return the exit status described in `ck motor run --help`. Each message on `interrupts`
 /// is a Ctrl-C or SIGTERM: the first cancels the job (as soon as its ID is
 /// known) and keeps waiting for the terminal, the second stops waiting.
 pub async fn drive<C: ExecClient + ?Sized>(
@@ -2404,22 +2367,18 @@ pub async fn main(args: &[String]) -> u8 {
 async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
     let args = match parse_args_checked(args, wsl) {
         Ok(Invocation::Help) => {
-            println!("{HELP}");
+            print!("{}", Command::Run.help());
             return 0;
         }
         Ok(Invocation::Run(args)) => args,
-        Err(message) => {
-            eprintln!("ck motor run: {message}\n\n{HELP}");
-            return EXIT_USAGE;
-        }
+        Err(message) => return Command::Run.usage_error(message),
     };
     // ck-motor enforces its configured cap; this local check uses the default
     // cap so an over-long timeout fails before anything is snapshotted.
     if let Some(message) =
         direct_timeout_refusal(Some(args.timeout), DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS)
     {
-        eprintln!("ck motor run: {message}");
-        return EXIT_USAGE;
+        return Command::Run.usage_error(format_args!("--timeout: {message}"));
     }
     let request = match build_request_checked(&args, wsl) {
         Ok(request) => request,
@@ -2493,9 +2452,13 @@ async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
 
 /// Ask the running module to mint a vault token, without enabling hosted jobs.
 pub async fn hosted_check_main(args: &[String]) -> u8 {
+    let command = Command::HostedCheck;
+    if has_help(args, command) {
+        print!("{}", command.help());
+        return 0;
+    }
     if !args.is_empty() {
-        eprintln!("usage: ck motor hosted-check");
-        return EXIT_USAGE;
+        return command.usage_error(unexpected_args(args, "unexpected argument"));
     }
     let workspace = match std::env::current_dir() {
         Ok(path) => path,
@@ -2547,13 +2510,18 @@ pub async fn hosted_check_main(args: &[String]) -> u8 {
 /// Exercise releasing or replacing an unconnected hosted booking through the local module.
 pub async fn hosted_fence_probe_main(args: &[String]) -> u8 {
     use crate::hosted::fence_probe::{Mode, Report, Request, CALL_TIMEOUT};
+    let command = Command::HostedFenceProbe;
+    if has_help(args, command) {
+        print!("{}", command.help());
+        return 0;
+    }
     let request = match args {
         [mode, placement] if matches!(mode.as_str(), "release" | "replace") => {
             let placement = match crate::hosted::parse_placement(placement) {
                 Ok(placement) if motor_lease::valid_name(&placement.host) => placement,
                 _ => {
-                    eprintln!("hosted-fence-probe: expected a tenant placement HOST/VM");
-                    return EXIT_USAGE;
+                    return command
+                        .usage_error(unexpected_args(args, "expected a tenant placement HOST/VM"))
                 }
             };
             Request {
@@ -2566,8 +2534,10 @@ pub async fn hosted_fence_probe_main(args: &[String]) -> u8 {
             }
         }
         _ => {
-            eprintln!("usage: ck motor hosted-fence-probe release|replace HOST/VM");
-            return EXIT_USAGE;
+            return command.usage_error(unexpected_args(
+                args,
+                "expected release or replace followed by HOST/VM",
+            ))
         }
     };
     let workspace = match std::env::current_dir() {
@@ -2648,13 +2618,10 @@ pub async fn attach_main(args: &[String]) -> u8 {
     let args = match parse_attach_args(args) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            println!("{ATTACH_HELP}");
+            print!("{}", Command::Attach.help());
             return 0;
         }
-        Err(message) => {
-            eprintln!("ck motor attach: {message}\n\n{ATTACH_HELP}");
-            return EXIT_USAGE;
-        }
+        Err(message) => return Command::Attach.usage_error(message),
     };
     let found = local_reattach_secret(
         args.job_id,
@@ -2700,13 +2667,10 @@ pub async fn cancel_main(args: &[String]) -> u8 {
     let args = match parse_cancel_args(args) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            println!("{CANCEL_HELP}");
+            print!("{}", Command::Cancel.help());
             return 0;
         }
-        Err(message) => {
-            eprintln!("ck motor cancel: {message}\n\n{CANCEL_HELP}");
-            return EXIT_USAGE;
-        }
+        Err(message) => return Command::Cancel.usage_error(message),
     };
     let found = local_reattach_secret(
         args.job_id,
@@ -3030,10 +2994,11 @@ mod tests {
         }
         assert!(parse_cancel_args(&words(&[&id, "--force", "--force"])).is_err());
         // The usage ck prints must list every verb, cancel included.
+        let help = Command::Top.help();
         for verb in ["run", "attach JOB_ID", "cancel JOB_ID", "hosted-check"] {
             assert!(
-                format!(" {TOP_HELP}").contains(&format!(" ck motor {verb}")),
-                "TOP_HELP is missing {verb}"
+                help.contains(&format!(" ck motor {verb}")),
+                "top help is missing {verb}"
             );
         }
     }
@@ -3524,9 +3489,19 @@ mod tests {
 
     #[test]
     fn help_describes_the_memory_limit() {
-        assert!(HELP.contains("[--memory N]"));
-        let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        let help = Command::Run.help();
+        assert!(help.contains("\n  --memory N  "));
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(help.contains("--memory N Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. Not supported on macOS."));
+    }
+
+    #[test]
+    fn run_passes_help_and_json_flags_after_the_delimiter_to_the_job() {
+        let args = ["--", "program", "--help", "-h", "--json"].map(str::to_owned);
+        let Invocation::Run(run) = parse_args(&args).unwrap() else {
+            panic!("expected a run, not CLI help");
+        };
+        assert_eq!(run.command, ["program", "--help", "-h", "--json"]);
     }
 
     #[test]
@@ -4655,18 +4630,23 @@ mod hosted_cli_tests {
 
 /// Export the complete durable store before placing a journal-unaware binary.
 pub fn store_checkpoint_main(args: &[String]) -> u8 {
-    if args == ["--help"] || args == ["-h"] {
-        println!("usage: ck-motor store-checkpoint --root STORE_DIR");
+    let command = Command::StoreCheckpoint;
+    if has_help(args, command) {
+        print!("{}", command.help());
         return 0;
     }
-    let [flag, root] = args else {
-        eprintln!("usage: ck-motor store-checkpoint --root STORE_DIR");
-        return EXIT_USAGE;
+    let [flag, rest @ ..] = args else {
+        return command.usage_error("--root needs a store directory");
     };
-    if flag != "--root" || root.is_empty() {
-        eprintln!("usage: ck-motor store-checkpoint --root STORE_DIR");
-        return EXIT_USAGE;
+    match command.option(flag).map(|spec| spec.key) {
+        Some(OptionKey::Root) => (),
+        _ if flag.starts_with('-') => return command.usage_error(unknown_option(flag)),
+        _ => return command.usage_error("expected --root STORE_DIR"),
     }
+    let root = match rest {
+        [root] if !root.is_empty() => root,
+        _ => return command.usage_error(unexpected_args(rest, "--root needs one store directory")),
+    };
     match crate::storage::Storage::open_for_checkpoint(Path::new(root))
         .and_then(|store| store.shutdown())
     {

@@ -1,0 +1,314 @@
+use std::{fs, os::unix::fs::OpenOptionsExt, path::Path, process::Output, time::Duration};
+
+use cortexkit_test_support::{ckdev_binary, ScratchDir};
+use tokio::{net::TcpListener, process::Command};
+
+const JOB: &str = "00000000-0000-4000-8000-000000000001";
+
+struct Cli {
+    scratch: ScratchDir,
+    listener: TcpListener,
+}
+
+impl Cli {
+    async fn new() -> Self {
+        let scratch = ScratchDir::new("ck-motor-cli");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info = subc_transport::ConnectionInfo {
+            schema: subc_transport::SCHEMA_VERSION,
+            wire_version: None,
+            endpoints: vec![subc_transport::Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: subc_transport::generate_key().unwrap(),
+            daemon_id: subc_transport::generate_daemon_id().unwrap(),
+            pid: std::process::id(),
+            daemon_ver: "motor-cli-test".into(),
+        };
+        let connection = fs::OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(scratch.path().join("connection.json"))
+            .unwrap();
+        serde_json::to_writer(connection, &info).unwrap();
+        Self { scratch, listener }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let home = self.scratch.path();
+        let mut command = Command::new(ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-motor"))));
+        command
+            .args(args)
+            .current_dir(home)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .env("SUBC_CONNECTION_FILE", home.join("connection.json"))
+            .env_remove("SUBC_LAUNCH_NONCE")
+            .env_remove("SUBC_LAUNCH_NONCE_FD")
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn offline(&self, args: &[&str]) -> Output {
+        tokio::select! {
+            biased;
+            connection = self.listener.accept() => panic!("{args:?} contacted the daemon: {connection:?}"),
+            output = tokio::time::timeout(Duration::from_secs(10), self.command(args).output()) => {
+                output.unwrap_or_else(|_| panic!("{args:?} did not exit")).unwrap()
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn help_walks_every_command_path_without_contacting_the_daemon() {
+    let cli = Cli::new().await;
+    let connection_path = cli.scratch.path().join("connection.json");
+    let connection = connection_path.to_str().unwrap();
+    let paths: &[(&[&str], &str, &[&str])] = &[
+        (&["hosted-check"], "ck motor hosted-check", &["--json"]),
+        (
+            &["hosted-fence-probe"],
+            "ck motor hosted-fence-probe",
+            &["--json"],
+        ),
+        (
+            &["run"],
+            "ck motor run",
+            &["--net", "--placement", "--record-file"],
+        ),
+        (
+            &["attach"],
+            "ck motor attach",
+            &["--secret-file", "--status"],
+        ),
+        (
+            &["cancel"],
+            "ck motor cancel",
+            &["--secret-file", "--force"],
+        ),
+        (&[], "ck motor [", &[]),
+        (
+            &["store-checkpoint"],
+            "ck-motor store-checkpoint",
+            &["--root"],
+        ),
+        (&["--manifest"], "ck-motor --manifest", &["--json"]),
+        (
+            &["--print-manifest"],
+            "ck-motor --print-manifest",
+            &["--json"],
+        ),
+        (&["--version"], "ck-motor --version", &[]),
+        (&["--ck-domain"], "ck-motor --ck-domain", &[]),
+        (&["--check-settings"], "ck-motor --check-settings", &[]),
+        (
+            &["--subc", connection],
+            "ck-motor --subc",
+            &["--config", "--dev-config"],
+        ),
+        (&["--config"], "ck-motor --subc", &["--subc", "--config"]),
+        (
+            &["--dev-config"],
+            "ck-motor --subc",
+            &["--subc", "--dev-config"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (path, usage, options) in paths {
+        for help in ["--help", "-h"] {
+            for trailing in [vec![help], vec!["--bogus", help, "extra"]] {
+                let args: Vec<_> = path.iter().copied().chain(trailing).collect();
+                let output = cli.offline(&args).await;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !output.status.success()
+                    || !stderr.is_empty()
+                    || !stdout.starts_with(&format!("usage: {usage}"))
+                {
+                    failures.push(format!(
+                        "{args:?}: status {:?}; stdout begins {:?}; stderr begins {:?}",
+                        output.status.code(),
+                        stdout.lines().next(),
+                        stderr.lines().next()
+                    ));
+                    continue;
+                }
+                for option in options.iter().copied().chain(["-h, --help"]) {
+                    assert!(
+                        stdout.lines().any(|line| line.starts_with("  ")
+                            && line.trim_start().starts_with(option)
+                            && line.trim_start().contains("  ")),
+                        "{args:?}: missing description for {option}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn assert_usage_error(args: &[&str], output: Output, help: &str, message: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(204), "{args:?}: {stderr}");
+    assert!(output.stdout.is_empty(), "{args:?}: unexpected stdout");
+    assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr}");
+    assert!(stderr.contains(message), "{args:?}: {stderr}");
+    assert!(
+        stderr.ends_with(&format!("Try '{help} --help'.\n")),
+        "{args:?}: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn bad_arguments_name_the_option_or_command_and_point_to_its_help() {
+    let cli = Cli::new().await;
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["--bogus"], "ck motor", "--bogus"),
+        (&["frobnicate"], "ck motor", "frobnicate"),
+        (&["run", "--bogus", "--", "true"], "ck motor run", "--bogus"),
+        (
+            &["run", "--timeout", "bad", "--", "true"],
+            "ck motor run",
+            "--timeout",
+        ),
+        (
+            &["hosted-check", "--bogus"],
+            "ck motor hosted-check",
+            "--bogus",
+        ),
+        (
+            &["hosted-fence-probe", "release", "host/vm", "--bogus"],
+            "ck motor hosted-fence-probe",
+            "--bogus",
+        ),
+        (&["attach", JOB, "--bogus"], "ck motor attach", "--bogus"),
+        (&["cancel", "--bogus"], "ck motor cancel", "--bogus"),
+        (
+            &["store-checkpoint", "--bogus"],
+            "ck-motor store-checkpoint",
+            "--bogus",
+        ),
+        (
+            &["--subc", "connection.json", "--bogus"],
+            "ck-motor --subc",
+            "--bogus",
+        ),
+        (
+            &["--check-settings", "settings.jsonc", "--bogus"],
+            "ck-motor --check-settings",
+            "--bogus",
+        ),
+        (&["--manifest", "--bogus"], "ck-motor --manifest", "--bogus"),
+        (
+            &["--version", "extra"],
+            "ck-motor --version",
+            "unexpected argument",
+        ),
+    ];
+    for (args, help, message) in cases {
+        assert_usage_error(args, cli.offline(args).await, help, message);
+    }
+}
+
+#[tokio::test]
+async fn unsupported_json_is_refused_by_name_in_both_positions() {
+    let cli = Cli::new().await;
+    for (command, tail, help) in [
+        ("run", &["--", "true"][..], "ck motor run"),
+        ("attach", &[JOB], "ck motor attach"),
+        ("cancel", &[JOB], "ck motor cancel"),
+        (
+            "store-checkpoint",
+            &["--root", "missing"],
+            "ck-motor store-checkpoint",
+        ),
+        ("--version", &[], "ck-motor --version"),
+        ("--ck-domain", &[], "ck-motor --ck-domain"),
+        (
+            "--check-settings",
+            &["no-settings"],
+            "ck-motor --check-settings",
+        ),
+        ("--subc", &["connection.json"], "ck-motor --subc"),
+    ] {
+        for prefix in [["--json", command], [command, "--json"]] {
+            let args: Vec<_> = prefix.into_iter().chain(tail.iter().copied()).collect();
+            let output = cli.offline(&args).await;
+            if command == "attach" {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("--status"));
+            }
+            assert_usage_error(&args, output, help, "--json is not supported");
+        }
+    }
+    let args = ["--json"];
+    assert_usage_error(
+        &args,
+        cli.offline(&args).await,
+        "ck motor",
+        "--json is not supported",
+    );
+}
+
+#[tokio::test]
+async fn binary_queries_work_without_the_daemon() {
+    let cli = Cli::new().await;
+    for command in ["--manifest", "--print-manifest"] {
+        let output = cli.offline(&[command]).await;
+        assert!(output.status.success());
+        let expected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(expected["provenance"].is_object());
+        for args in [["--json", command], [command, "--json"]] {
+            let output = cli.offline(&args).await;
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty());
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                expected
+            );
+        }
+    }
+    let output = cli.offline(&["--version"]).await;
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with(env!("CARGO_PKG_VERSION")));
+    let output = cli.offline(&["--ck-domain"]).await;
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn hosted_json_aliases_reach_the_daemon_like_the_default_mode() {
+    let cli = Cli::new().await;
+    for (command, tail) in [
+        ("hosted-check", &[][..]),
+        ("hosted-fence-probe", &["release", "host/vm"][..]),
+    ] {
+        for prefix in [
+            vec![command],
+            vec!["--json", command],
+            vec![command, "--json"],
+        ] {
+            let args: Vec<_> = prefix.into_iter().chain(tail.iter().copied()).collect();
+            // Closing the connection before the handshake gives the normal
+            // module-unavailable result without running a daemon or a booking.
+            let output = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut child = cli.command(&args);
+                let (output, _) = tokio::join!(child.output(), async {
+                    let (stream, _) = cli.listener.accept().await.unwrap();
+                    drop(stream);
+                });
+                output.unwrap()
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{args:?} did not reach the daemon and exit"));
+            assert_eq!(output.status.code(), Some(200), "{args:?}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr).trim_end(),
+                format!("{command}: module unavailable")
+            );
+        }
+    }
+}

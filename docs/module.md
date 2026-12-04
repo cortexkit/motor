@@ -49,6 +49,14 @@ variables report `unknown commit` and the existing unknown manifest provenance.
 `ck motor attach JOB_ID` reconnects to it, and `ck motor cancel JOB_ID` stops it;
 see [Direct runs](#direct-runs).
 
+Run `ck motor --help` or `ck-motor --help` to list the commands, module-launch
+flags, and standalone modes. Each command or mode has its own `--help` (also
+`-h`), for example `ck motor hosted-check -h` or `ck-motor --manifest --help`.
+The launch flags `--subc`, `--config`, and `--dev-config` share one help page.
+Help prints usage and option descriptions to stdout and exits 0 without
+contacting the daemon, even if other arguments are invalid. An argument error
+prints one line to stderr with a pointer to the relevant help and exits 204.
+
 ### Dispatch capacity and route ordering
 
 The SDK has two independent handler pools: 256 long-held slots for `exec.run`
@@ -795,6 +803,13 @@ swapped for a symlink), and in
 `agent_over_cap_return_max_bytes_is_invalid_params_and_never_runs`.
 
 ## Direct runs
+
+`--json` may go before or after a command name. `hosted-check` and
+`hosted-fence-probe` already print JSON, as do `ck-motor --manifest` and its
+legacy spelling `--print-manifest`; `--json` leaves that output unchanged.
+Other commands refuse `--json` by name. Use `ck motor attach JOB_ID --status`
+for JSON job status. Words after `ck motor run --` go to the job, including
+`--help`, `-h`, or `--json`.
 
 `ck motor run [--vcpus N] [--memory N] [--sibling PATH]... [--env NAME=VALUE]... [--timeout SECONDS] [--cwd PATH] [--secret-file PATH] [--hosted | --boat-only] -- COMMAND...`
 runs one command on the runner from a script with no agent behind it, streams

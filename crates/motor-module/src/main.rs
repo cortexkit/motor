@@ -1,75 +1,113 @@
 use motor_module::{
+    cli::{self, Command, HEADLINE},
     module::{manifest, Handler, DEFAULT_MODULE_ID},
     DevConfig,
 };
-use std::{io, path::PathBuf, sync::Arc};
+use std::{io, path::PathBuf, process::ExitCode, sync::Arc};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if version_requested(&args) {
-        println!("{}", binary_version());
-        return Ok(());
-    }
-    if print_manifest(&args, &mut io::stdout().lock())? {
-        return Ok(());
-    }
-    // `ck motor ...` runs this binary as a command-line tool. The daemon
-    // starts the module with `--subc FILE`, never with these first words, so
-    // the module start below is unchanged.
-    match args.first().map(String::as_str) {
-        Some("--ck-domain") if args.len() == 1 => {
-            println!("{}", motor_module::cli::HEADLINE);
-            return Ok(());
+fn main() -> ExitCode {
+    let (command, args) = match cli::dispatch(std::env::args().skip(1).collect()) {
+        Ok(invocation) => invocation,
+        Err(status) => return ExitCode::from(status),
+    };
+    match execute(command, &args) {
+        Ok(status) => ExitCode::from(status),
+        Err(error) => {
+            eprintln!("ck-motor: {error}");
+            ExitCode::FAILURE
         }
-        Some("store-checkpoint") => {
+    }
+}
+
+fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
+    match command {
+        Command::Top => unreachable!("top-level help exits before dispatch"),
+        Command::Domain | Command::Version | Command::Manifest => {
+            if !args.is_empty() {
+                return Ok(command.usage_error(cli::unexpected_args(args, "unexpected argument")));
+            }
+            match command {
+                Command::Domain => println!("{HEADLINE}"),
+                Command::Version => println!("{}", binary_version()),
+                Command::Manifest => print_manifest(&mut io::stdout().lock())?,
+                _ => unreachable!(),
+            }
+            Ok(0)
+        }
+        Command::StoreCheckpoint => {
             let _ = motor_module::logging::init();
-            std::process::exit(motor_module::cli::store_checkpoint_main(&args[1..]).into())
+            Ok(cli::store_checkpoint_main(args))
         }
-        Some("run") => std::process::exit(motor_module::cli::main(&args[1..]).await.into()),
-        Some("hosted-check") => std::process::exit(
-            motor_module::cli::hosted_check_main(&args[1..])
-                .await
-                .into(),
-        ),
-        Some("hosted-fence-probe") => std::process::exit(
-            motor_module::cli::hosted_fence_probe_main(&args[1..])
-                .await
-                .into(),
-        ),
-        Some("attach") => {
-            std::process::exit(motor_module::cli::attach_main(&args[1..]).await.into())
-        }
-        Some("cancel") => {
-            std::process::exit(motor_module::cli::cancel_main(&args[1..]).await.into())
-        }
-        // Checks a candidate settings file before it replaces the managed one.
-        Some("--check-settings") => {
-            let [_, path] = args.as_slice() else {
-                return Err(io::Error::other("usage: ck-motor --check-settings FILE").into());
+        Command::CheckSettings => {
+            let [path] = args else {
+                return Ok(command.usage_error(cli::unexpected_args(
+                    args,
+                    "--check-settings needs one file",
+                )));
             };
             match motor_module::check_settings_file(std::path::Path::new(path)) {
                 Ok(()) => {
                     println!("settings ok");
-                    return Ok(());
+                    Ok(0)
                 }
                 Err(reasons) => {
                     for reason in reasons {
                         eprintln!("{reason}");
                     }
-                    std::process::exit(1);
+                    Ok(1)
                 }
             }
         }
-        // `ck motor`, `ck motor --help` and `ck motor help` all land here; the
-        // daemon always passes --subc, so none of these can be a module start.
-        None | Some("--help" | "-h" | "help") if args.len() <= 1 => {
-            println!("{}", motor_module::cli::TOP_HELP);
-            return Ok(());
+        Command::Launch | Command::PrintManifest => {
+            let launch = match cli::parse_launch_args(args) {
+                Ok(launch) => launch,
+                Err(message) => return Ok(command.usage_error(message)),
+            };
+            if launch.print_manifest {
+                print_manifest(&mut io::stdout().lock())?;
+                return Ok(0);
+            }
+            let user_file = PathBuf::from(cortexkit_store_types::resolve_config_home())
+                .join("cortexkit/motor.jsonc");
+            // The daemon passes --config so older binaries still find their settings
+            // when reinstalled. This build checks the path but gets settings from the daemon.
+            if let Err(message) = validate_config_path(launch.config_path.as_deref(), &user_file) {
+                return Ok(command.usage_error(message));
+            }
+            if launch.dev_config_path.as_deref() == Some(user_file.as_path()) {
+                return Ok(command
+                    .usage_error("--dev-config must not name the daemon-managed settings file"));
+            }
+            serve(launch, user_file)?;
+            Ok(0)
         }
-        _ => {}
+        Command::Run
+        | Command::Attach
+        | Command::Cancel
+        | Command::HostedCheck
+        | Command::HostedFenceProbe => Ok(execute_motor_command(command, args)),
     }
+}
+
+#[tokio::main]
+async fn execute_motor_command(command: Command, args: &[String]) -> u8 {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    match command {
+        Command::Run => cli::main(args).await,
+        Command::HostedCheck => cli::hosted_check_main(args).await,
+        Command::HostedFenceProbe => cli::hosted_fence_probe_main(args).await,
+        Command::Attach => cli::attach_main(args).await,
+        Command::Cancel => cli::cancel_main(args).await,
+        _ => unreachable!("not a motor command"),
+    }
+}
+
+#[tokio::main]
+async fn serve(
+    launch: cli::LaunchArgs,
+    user_file: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Consume the daemon nonce pipe before spawning git or SSH children.
     let _ = subc_os::launch_nonce()?;
     // Without a subscriber every tracing event (including the unreachable
@@ -78,58 +116,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(error) = motor_module::logging::init() {
         eprintln!("[ck-motor] logging unavailable: {error}");
     }
-    let mut args = args.into_iter();
-    let mut connection = None;
-    let mut config_path = None;
-    let mut dev_config_path = None;
-    let mut print = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--subc" => {
-                connection = Some(PathBuf::from(
-                    args.next()
-                        .ok_or_else(|| io::Error::other("--subc needs a path"))?,
-                ))
-            }
-            "--config" => {
-                // The daemon's registration still passes the settings file so
-                // that rolling back to an earlier ck-motor, which reads it,
-                // keeps working. This build only checks that it names the
-                // managed file; the daemon reads the file and sends settings.
-                config_path = Some(PathBuf::from(
-                    args.next()
-                        .ok_or_else(|| io::Error::other("--config needs a path"))?,
-                ))
-            }
-            "--dev-config" => {
-                dev_config_path =
-                    Some(PathBuf::from(args.next().ok_or_else(|| {
-                        io::Error::other("--dev-config needs a path")
-                    })?))
-            }
-            "--print-manifest" => print = true,
-            _ => return Err(io::Error::other(format!("unknown option {arg}")).into()),
-        }
-    }
     let id = std::env::var("SUBC_MODULE_ID").unwrap_or_else(|_| DEFAULT_MODULE_ID.into());
     let manifest = manifest(&id);
-    if print {
-        println!("{}", serde_json::to_string(&manifest)?);
-        return Ok(());
-    }
-    let user_file =
-        PathBuf::from(cortexkit_store_types::resolve_config_home()).join("cortexkit/motor.jsonc");
-    validate_config_path(config_path.as_deref(), &user_file)?;
-    let connection = connection.ok_or_else(|| {
-        io::Error::other("usage: ck-motor --subc FILE [--config FILE] [--dev-config FILE]")
-    })?;
-    let dev_config = match dev_config_path.as_deref() {
-        Some(path) if path == user_file => {
-            return Err(io::Error::other(
-                "--dev-config must not name the daemon-managed settings file",
-            )
-            .into())
-        }
+    let connection = launch.connection.expect("launch arguments require --subc");
+    let dev_config = match launch.dev_config_path.as_deref() {
         Some(path) => DevConfig::load(path)?,
         None => DevConfig::default(),
     };
@@ -180,10 +170,6 @@ fn validate_config_path(
     Ok(())
 }
 
-fn version_requested(args: &[String]) -> bool {
-    args.len() == 1 && args[0] == "--version"
-}
-
 fn binary_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
@@ -195,29 +181,20 @@ fn binary_version() -> &'static str {
     })
 }
 
-fn print_manifest(
-    args: &[String],
-    output: &mut impl io::Write,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    if args != ["--manifest"] {
-        return Ok(false);
-    }
+fn print_manifest(output: &mut impl io::Write) -> Result<(), Box<dyn std::error::Error>> {
     let module_id = std::env::var("SUBC_MODULE_ID").unwrap_or_else(|_| DEFAULT_MODULE_ID.into());
-    let manifest = motor_module::module::manifest(&module_id);
+    let manifest = manifest(&module_id);
     serde_json::to_writer(&mut *output, &manifest)?;
     writeln!(output)?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{binary_version, print_manifest, version_requested};
+    use super::{binary_version, print_manifest};
 
     #[test]
-    fn version_argument_is_recognized_without_daemon_arguments() {
-        assert!(version_requested(&["--version".into()]));
-        assert!(!version_requested(&[]));
-        assert!(!version_requested(&["--version".into(), "extra".into()]));
+    fn version_includes_package_version_and_build_commit() {
         let commit = option_env!("MOTOR_BUILD_COMMIT").unwrap_or("unknown commit");
         assert_eq!(
             binary_version(),
@@ -228,7 +205,7 @@ mod tests {
     #[test]
     fn manifest_option_prints_valid_json_with_provenance() {
         let mut output = Vec::new();
-        assert!(print_manifest(&["--manifest".into()], &mut output).unwrap());
+        print_manifest(&mut output).unwrap();
 
         let manifest: serde_json::Value = serde_json::from_slice(&output).unwrap();
         let provenance = manifest["provenance"].as_object().unwrap();
@@ -236,6 +213,5 @@ mod tests {
             provenance.contains_key("build_git_sha")
                 || provenance.contains_key("build_git_sha_absence_reason")
         );
-        assert!(!print_manifest(&[], &mut Vec::new()).unwrap());
     }
 }

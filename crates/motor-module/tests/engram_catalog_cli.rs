@@ -1,5 +1,8 @@
 use std::{fs, path::Path, process::Command};
 
+#[path = "it/command_line.rs"]
+mod command_line;
+
 #[test]
 fn cli_commands_do_not_write_the_module_backup_catalog() {
     let scratch = cortexkit_test_support::ScratchDir::new("ck-motor-engram-cli");
