@@ -328,18 +328,24 @@ by Git. Tests: `no_bundle_when_runner_holds_a_snapshot_with_the_tip_behind_it`,
 (`crates/motor-module/src/snapshot.rs`).
 
 7.2. Git dependencies pinned in `Cargo.lock` are sent as separate bundles when
-the runner advertises support; older runners receive none. The client's verified
-default-branch tip also contributes locked Git dependencies when the runner
-already holds them or the local Cargo Git cache can supply a bundle. Unavailable
-tip-only dependencies are omitted without blocking the job. For jobs without
-network access, dependencies locked by the captured snapshots remain required.
-For jobs with network access, if neither the runner nor the submitting machine's
-Cargo Git cache can supply a locked Git dependency, it is left to the job's own
-Cargo to fetch. A job VM can then hand the tip's
-dependencies to a trusted cache fill, which builds the base new worktrees start
-from. Tests:
+the runner advertises support; older runners receive none. `ck-motor` uses
+commits the runner already holds or bundles them from the caller's Cargo Git
+cache or ck-motor Git cache. If a required commit is missing from both caches
+and the job has no network access, `ck-motor` fetches it on the caller's computer
+before it requests a lease or connects to the runner.
+It accepts HTTPS and SSH URLs and gives each fetch up to 120 seconds. Bare
+repositories live in `git-deps/` under ck-motor's storage root. At startup,
+`ck-motor` removes entries unused for 30 days, except ones a job is using at
+that moment. If the fetch fails or the URL is unsupported, the job is refused
+before upload. The refusal names the dependency and suggests running `cargo fetch`
+in the checkout or running the job with network access. A missing commit needed
+only for the default-branch tip never triggers a fetch or blocks the job. For
+jobs with network access, missing commits are left to the job's Cargo to fetch.
+When the runner fills its cache for the default-branch tip, it uses the Git
+dependencies locked at that tip. Tests:
 `run_lockfile_source_is_commit_not_worktree`,
 `old_runner_without_capability_receives_no_dependency_chunks`,
 `cached_tip_dependency_is_offered_without_changing_snapshot`,
-`missing_tip_only_dependency_does_not_block_job`
-(`git_dependencies.rs`).
+`missing_tip_only_dependency_does_not_block_job`, and
+`locked_git_fetch_failure_refuses_before_upload` (`git_dependencies.rs`);
+`offline_locked_git_dependency_is_fetched_and_reused` (`snapshot.rs`).

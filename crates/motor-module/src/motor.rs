@@ -63,6 +63,7 @@ pub struct Motor {
     storage: Arc<Storage>,
     connector: Arc<dyn Connector>,
     spool_root: PathBuf,
+    git_dependency_cache: crate::git_dependency_cache::Cache,
     account_tokens: Option<Arc<crate::AccountTokens>>,
     windows_slots: Arc<Vec<Arc<tokio::sync::Semaphore>>>,
     /// Build-server jobs whose cancel `cancel` is delivering on its own
@@ -265,6 +266,9 @@ impl Motor {
         connector: Arc<dyn Connector>,
     ) -> io::Result<Self> {
         config.validate()?;
+        let storage = Arc::new(Storage::open(storage_root)?);
+        let git_dependency_cache = crate::git_dependency_cache::Cache::new(storage_root);
+        git_dependency_cache.cleanup();
         let windows_slots = Arc::new(
             config
                 .windows_runners
@@ -274,9 +278,10 @@ impl Motor {
         );
         Ok(Self {
             config,
-            storage: Arc::new(Storage::open(storage_root)?),
+            storage,
             connector,
             spool_root: storage_root.join("spools"),
+            git_dependency_cache,
             account_tokens: None,
             windows_slots,
             cancels_in_flight: Arc::default(),
@@ -1330,22 +1335,29 @@ impl Motor {
         let r = request.clone();
         let parent = self.spool_root.clone();
         let storage = self.storage.clone();
+        let cache = self.git_dependency_cache.clone();
         let snapshots = tokio::task::spawn_blocking(move || {
             // Use the captured checkout because the caller selected files there,
             // not in the main checkout behind a linked worktree.
             let named =
                 snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
-            Ok::<_, String>(Snapshots::build_with_named(
-                &config,
-                &r.workspace_key,
-                &r.repository_root,
-                &r.siblings,
-                &parent,
-                id,
-                None,
-                &storage,
-                &named,
-            ))
+            Ok::<_, String>(
+                Snapshots::build_with_named(
+                    &config,
+                    &r.workspace_key,
+                    &r.repository_root,
+                    &r.siblings,
+                    &parent,
+                    id,
+                    None,
+                    &storage,
+                    &named,
+                )
+                .and_then(|snapshots| {
+                    snapshots
+                        .with_fetched_git_dependencies(&cache, r.network == Some(Network::Outbound))
+                }),
+            )
         })
         .await
         .map_err(io::Error::other)?;
@@ -2041,8 +2053,15 @@ impl Motor {
         let hash = snapshots.main.tree_hash.clone();
         let transfer_snapshots = snapshots.clone();
         let network = request.network == Some(Network::Outbound);
+        let git_dependency_cache = self.git_dependency_cache.clone();
         let bundles = tokio::task::spawn_blocking(move || {
-            transfer_snapshots.transfer_bundles(id, &held.0, held.1.as_deref(), network)
+            transfer_snapshots.transfer_bundles(
+                id,
+                &held.0,
+                held.1.as_deref(),
+                &git_dependency_cache,
+                network,
+            )
         })
         .await
         .map_err(io::Error::other)
@@ -2051,9 +2070,19 @@ impl Motor {
             Ok(b) => b,
             Err(error) => {
                 self.log_hosted_failure(id, "transfer_bundles", &error);
+                let detail = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<crate::git_dependency_cache::FetchFailure>())
+                    .map(|failure| {
+                        snapshot_refusal_detail(
+                            failure.to_string(),
+                            &self.spool_root,
+                            request.env.values().cloned(),
+                        )
+                    });
                 drop(channel);
                 return self
-                    .refused(id, RefusalReason::SnapshotFailed, Some(hash), None, tx)
+                    .refused(id, RefusalReason::SnapshotFailed, Some(hash), detail, tx)
                     .await
                     .map(|_| false);
             }
@@ -4563,31 +4592,8 @@ fn snapshot_refusal_detail(
 }
 
 #[cfg(test)]
-mod snapshot_detail_tests {
-    use super::*;
+mod snapshot_detail_tests;
 
-    #[test]
-    fn snapshot_refusal_keeps_first_error_line_and_redacts_before_bounding() {
-        let secret = "private-first-line\nprivate-second-line";
-        let state = Path::new("/snapshot-test-state/spools");
-        let detail = snapshot_refusal_detail(
-            format!("snapshot capture failed: fatal: {secret} at /snapshot-test-state/spools/index\nsecond stderr line"),
-            state,
-            [secret.to_owned()],
-        );
-        assert_eq!(
-            detail,
-            "snapshot capture failed: fatal: client environment at snapshot state/index"
-        );
-        let long = snapshot_refusal_detail(
-            format!("snapshot capture failed: {}", "é".repeat(1000)),
-            state,
-            [],
-        );
-        assert!(long.len() <= REFUSAL_DETAIL_MAX_BYTES);
-        assert!(long.len() >= REFUSAL_DETAIL_MAX_BYTES - 1);
-    }
-}
 fn runner_refusal_fields(refusal: &Refusal) -> (RefusalReason, Option<String>) {
     if let Some(full) = &refusal.disk_full {
         (RefusalReason::RunnerDiskFull, Some(full.diagnostic()))

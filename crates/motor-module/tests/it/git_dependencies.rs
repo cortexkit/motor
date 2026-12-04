@@ -1,4 +1,5 @@
 use super::recovery::{Cut, Fixture};
+use crate::git_dependency_cache::Cache;
 use crate::snapshot::{self, Snapshots};
 use cortexkit_test_support::ScratchDir;
 use motor_protocol::*;
@@ -11,6 +12,13 @@ use std::{
 fn git(path: &Path, args: &[&str]) -> String {
     snapshot::git(path, args).unwrap()
 }
+
+fn seed_motor_cache(f: &Fixture, url: &str, source: &Path) {
+    let cache = Cache::new(&f.scratch.join("module-state")).repository(url);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    git(source, &["clone", "--bare", ".", cache.to_str().unwrap()]);
+}
+
 fn lock(sources: &[String]) -> String {
     sources
         .iter()
@@ -252,8 +260,11 @@ async fn cached_tip_dependency_is_offered_without_changing_snapshot() {
         }
         if cold {
             assert_eq!(bytes(&tip_cargo_home()), cache_before);
-            // The second job must rely on Have, not on the client's cache.
-            fs::remove_dir_all(tip_cargo_home().join("git/db/commons-test")).unwrap();
+            // The caller must find the required commit locally before asking
+            // the runner. Supply it from ck-motor's cache instead of Cargo's.
+            let cargo = tip_cargo_home().join("git/db/commons-test");
+            seed_motor_cache(&f, TIP_URL, &cargo);
+            fs::remove_dir_all(cargo).unwrap();
         }
     }
     assert!(snapshot::cached_commit(&tip_cargo_home(), TIP_URL, &b).is_none());
@@ -368,7 +379,13 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
         snapshot::cached_commit(&home, url, &commit),
         Some(cache.clone())
     );
-    let sources = BTreeMap::from([(url.into(), vec![commit.clone(), "a".repeat(40)])]);
+    let remote_only = "a".repeat(40);
+    let sources = BTreeMap::from([(url.into(), vec![commit.clone(), remote_only.clone()])]);
+    let held = [GitDependencyCandidates {
+        url: url.into(),
+        commits: vec![remote_only.clone()],
+    }];
+    let motor_cache = Cache::new(&scratch);
     let before = bytes(&home);
     let spool = scratch.join("spool");
     fs::create_dir(&spool).unwrap();
@@ -376,8 +393,9 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
     let deps = snapshot::dependency_bundles(
         &sources,
         &BTreeSet::new(),
-        Some(&[]),
+        Some(&held),
         &home,
+        &motor_cache,
         &spool,
         &mut upload,
         Uuid::now_v7(),
@@ -386,6 +404,7 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
     .unwrap();
     assert_eq!(bytes(&home), before);
     assert_eq!(deps.len(), 2);
+    assert_eq!(deps[1].commits, std::slice::from_ref(&remote_only));
     assert!(deps[1].bundle.is_none());
     assert_eq!(upload.len(), 1);
     let bundle = spool.join("bundle-0");
@@ -409,13 +428,14 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
     let mut upload = vec![];
     let held = [GitDependencyCandidates {
         url: url.into(),
-        commits: vec![commit],
+        commits: vec![commit, remote_only],
     }];
     assert!(snapshot::dependency_bundles(
         &sources,
         &BTreeSet::new(),
         Some(&held),
         &home,
+        &motor_cache,
         &spool,
         &mut upload,
         Uuid::now_v7(),
@@ -425,6 +445,62 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
     .iter()
     .all(|d| d.bundle.is_none()));
     assert!(upload.is_empty());
+}
+
+#[tokio::test]
+async fn locked_git_fetch_failure_refuses_before_upload() {
+    use super::recovery::{collect, terminal};
+
+    let remote = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/unreachable.git", remote.local_addr().unwrap());
+    let contacted = tokio::spawn(async move {
+        // Close before TLS can start. The port belongs to the test for the
+        // whole attempt; it cannot be claimed by an unrelated server.
+        let (connection, _) = remote.accept().await.unwrap();
+        drop(connection);
+    });
+    let f = Fixture::new(Cut::None, 28).await;
+    let commit = "a".repeat(40);
+    fs::write(
+        f.key.join("Cargo.lock"),
+        lock(&[format!("git+{url}#{commit}")]),
+    )
+    .unwrap();
+    let records = collect(f.motor().run(f.request("true")).unwrap()).await;
+    let result = terminal(&records);
+    assert_eq!(
+        result.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::SnapshotFailed
+        }
+    );
+    assert_eq!(result.ran, Some(Ran::None));
+    let detail = result
+        .refusal_detail
+        .as_deref()
+        .expect("dependency refusal detail");
+    assert!(
+        detail.starts_with(&format!("locked git dependency {url} at {commit}")),
+        "{detail}"
+    );
+    assert!(detail.contains("git fetch failed"), "{detail}");
+    assert!(
+        detail.ends_with(
+            "fetch it with `cargo fetch` in this checkout, or run the job with network access"
+        ),
+        "{detail}"
+    );
+    {
+        let frames = f.proxy.frames.lock().unwrap();
+        assert!(
+            frames.is_empty(),
+            "fetch failed after contacting the runner"
+        );
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), contacted)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -452,12 +528,14 @@ fn old_runner_without_capability_receives_no_dependency_chunks() {
     );
     let commit = git(&cache, &["rev-parse", "HEAD"]);
     let sources = BTreeMap::from([("https://example.invalid/private.git".into(), vec![commit])]);
+    let motor_cache = Cache::new(&scratch);
     let mut upload = vec![];
     assert!(snapshot::dependency_bundles(
         &sources,
         &BTreeSet::new(),
         None,
         &home,
+        &motor_cache,
         &spool,
         &mut upload,
         Uuid::now_v7(),
@@ -472,6 +550,7 @@ fn old_runner_without_capability_receives_no_dependency_chunks() {
             &BTreeSet::new(),
             Some(&[]),
             &home,
+            &motor_cache,
             &spool,
             &mut upload,
             Uuid::now_v7(),
@@ -519,12 +598,12 @@ async fn legacy_runner_capability_suppresses_run_dependency_frames() {
     use std::sync::atomic::Ordering;
     let f = Fixture::new(Cut::None, 28).await;
     f.proxy.legacy_have.store(true, Ordering::SeqCst);
+    let url = "https://example.invalid/private.git";
+    let commit = git(&f.key, &["rev-parse", "HEAD"]);
+    seed_motor_cache(&f, url, &f.key);
     fs::write(
         f.key.join("Cargo.lock"),
-        lock(&[format!(
-            "git+https://example.invalid/private.git#{}",
-            "a".repeat(40)
-        )]),
+        lock(&[format!("git+{url}#{commit}")]),
     )
     .unwrap();
     git(&f.key, &["add", "Cargo.lock"]);
@@ -544,7 +623,9 @@ async fn legacy_runner_capability_suppresses_run_dependency_frames() {
     let records = collect(motor.run(f.request("true")).unwrap()).await;
     assert_eq!(terminal(&records).outcome, Outcome::Exit { code: 0 });
     let frames = f.proxy.frames.lock().unwrap();
-    assert!(frames.iter().any(|frame| matches!(frame, Frame::Have { git_dependencies, .. } if git_dependencies == &["https://example.invalid/private.git"])));
+    assert!(frames.iter().any(
+        |frame| matches!(frame, Frame::Have { git_dependencies, .. } if git_dependencies == &[url])
+    ));
     let manifests = frames
         .iter()
         .find_map(|frame| match frame {
