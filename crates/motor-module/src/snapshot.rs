@@ -1,5 +1,6 @@
 use crate::{storage::Storage, Config};
 use motor_protocol::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -145,6 +146,26 @@ impl Spool {
         Ok(Self(path))
     }
 
+    /// Run under the storage lease, before this process can start any uploads.
+    pub(crate) fn sweep(parent: &Path) -> io::Result<()> {
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("transfer-")
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            }) && entry.file_type()?.is_dir()
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     fn clear_bundles(&self) -> io::Result<()> {
         for entry in fs::read_dir(&self.0)? {
             let entry = entry?;
@@ -185,7 +206,7 @@ impl Drop for Index {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     pub path: PathBuf,
     pub repository: String,
@@ -200,6 +221,39 @@ pub(crate) struct Snapshots {
     pub spool: Spool,
     pub git_dependencies: BTreeMap<String, Vec<String>>,
     tip_only_dependencies: BTreeSet<(String, String)>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SnapshotCapture {
+    main: Snapshot,
+    siblings: Vec<Snapshot>,
+    git_dependencies: BTreeMap<String, Vec<String>>,
+    tip_only_dependencies: BTreeSet<(String, String)>,
+}
+
+impl SnapshotCapture {
+    pub(crate) fn reopen(self, parent: &Path, id: Uuid) -> io::Result<Snapshots> {
+        for snapshot in std::iter::once(&self.main).chain(&self.siblings) {
+            for commit in [&snapshot.head, &snapshot.commit].into_iter().chain(&snapshot.tip) {
+                if !valid_dependency_commit(commit)
+                    || !git(&snapshot.path, &["cat-file", "-t", commit])
+                        .is_ok_and(|kind| kind == "commit")
+                {
+                    return Err(io::Error::other(format!(
+                        "saved snapshot commit {commit} is unavailable in {}",
+                        snapshot.path.display()
+                    )));
+                }
+            }
+        }
+        Ok(Snapshots {
+            main: self.main,
+            siblings: self.siblings,
+            spool: Spool::new(parent, id)?,
+            git_dependencies: self.git_dependencies,
+            tip_only_dependencies: self.tip_only_dependencies,
+        })
+    }
 }
 #[derive(Debug)]
 pub(crate) struct Failure {
@@ -1061,6 +1115,15 @@ fn snapshot_with_hook_and_timeout(
 }
 
 impl Snapshots {
+    pub(crate) fn capture(&self) -> SnapshotCapture {
+        SnapshotCapture {
+            main: self.main.clone(),
+            siblings: self.siblings.clone(),
+            git_dependencies: self.git_dependencies.clone(),
+            tip_only_dependencies: self.tip_only_dependencies.clone(),
+        }
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn build(

@@ -240,6 +240,7 @@ mod hosted_cleanup;
 #[cfg(test)]
 mod hosted_released_tests;
 mod hosted_result;
+mod restart;
 impl Motor {
     /// Keep a request's settings through queueing and execution while sharing
     /// the original store, connectors and job coordination state.
@@ -267,6 +268,10 @@ impl Motor {
     ) -> io::Result<Self> {
         config.validate()?;
         let storage = Arc::new(Storage::open(storage_root)?);
+        let spool_root = storage_root.join("spools");
+        if let Err(error) = snapshot::Spool::sweep(&spool_root) {
+            tracing::warn!(%error, "could not sweep old transfer spools");
+        }
         let git_dependency_cache = crate::git_dependency_cache::Cache::new(storage_root);
         git_dependency_cache.cleanup();
         let windows_slots = Arc::new(
@@ -280,7 +285,7 @@ impl Motor {
             config,
             storage,
             connector,
-            spool_root: storage_root.join("spools"),
+            spool_root,
             git_dependency_cache,
             account_tokens: None,
             windows_slots,
@@ -569,6 +574,7 @@ impl Motor {
         returns: crate::ReturnOptions,
         (key, caller): (Option<submission_key::KeyRecord>, String),
     ) -> io::Result<JobStream> {
+        let submitted_at_ms = crate::storage::now_ms();
         let (attribution, secret_hash) = identity;
         let memory_refusal = memory_platform_refusal(request.memory_mib, request.platform.as_ref())
             .or((request.memory_mib.is_some() && !self.config.memory_sizes)
@@ -691,6 +697,18 @@ impl Motor {
         }
         if !returns.return_paths.is_empty() {
             self.storage.return_cap(id, returns.return_max_bytes)?;
+        }
+        if track_direct_run || self.hosted_state(id).is_some() {
+            self.storage.save_resume(
+                id,
+                serde_json::to_value(restart::ResumeData {
+                    request: &request,
+                    returns: &returns,
+                    caller: &caller,
+                    submitted_at_ms,
+                    capture: None,
+                })?,
+            )?;
         }
         let (mut stream, caller_tx, caller_wake) = self.stream(id);
         let owner = self
@@ -1392,6 +1410,8 @@ impl Motor {
                     .await;
             }
         };
+        self.storage
+            .save_snapshot(id, serde_json::to_value(snapshots.capture())?)?;
         let snapshots = Arc::new(snapshots);
         let mut placement_queue =
             matches!(request.platform, Some(Platform::Windows | Platform::Macos)).then(|| {
@@ -3645,11 +3665,7 @@ impl Motor {
                     placement_queue = None;
                     self.submission_ready(id);
                     self.report_queue_started(id);
-                    if hosted {
-                        self.storage.hosted_update(id, |state| {
-                            state.started_at_ms.get_or_insert(started_at_ms);
-                        })?;
-                    }
+                    self.storage.started(id, hosted, started_at_ms)?;
                     queue_deadline = None;
                     if seq < cursor {
                         continue;

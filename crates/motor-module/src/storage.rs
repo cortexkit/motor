@@ -37,7 +37,7 @@ const FAILED_TIP_TTL: Duration = Duration::from_secs(60);
 /// The stored `routed_direct_reason` of a job the broker answered `no_host_fits`.
 const NO_HOST_FITS: &str = "no_host_fits";
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -48,6 +48,9 @@ fn now_ms() -> u64 {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Job {
+    // Keep bad resume data from making the job (or the rest of the store) unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resume: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<crate::motor::submission_key::KeyRecord>,
     #[serde(skip)]
@@ -132,6 +135,7 @@ pub(crate) struct Job {
 impl PartialEq for Job {
     fn eq(&self, other: &Self) -> bool {
         let Self {
+            resume,
             submission,
             legacy_shape: _,
             hosted,
@@ -158,7 +162,8 @@ impl PartialEq for Job {
             routed_direct_reason,
             routed_direct_hosted_max_vcpus,
         } = self;
-        submission == &other.submission
+        resume == &other.resume
+            && submission == &other.submission
             && hosted == &other.hosted
             && return_result == &other.return_result
             && return_cwd == &other.return_cwd
@@ -228,6 +233,7 @@ impl Job {
         })
     }
     fn record_placement_terminal(&mut self, terminal: TerminalRecord) {
+        self.resume = None;
         self.local_terminal = Some(terminal);
         self.pending_cancel = false;
         self.terminal_observed_at_ms.get_or_insert_with(now_ms);
@@ -303,6 +309,7 @@ impl Job {
             self.remote_terminal = Some(terminal.clone());
         }
         self.local_terminal = Some(terminal);
+        self.resume = None;
         self.terminal_observed_at_ms.get_or_insert(now);
         self.retain_until_ms = Some(
             self.retain_until_ms
@@ -328,7 +335,8 @@ impl Job {
             .then_some(self.routed_direct_hosted_max_vcpus)
     }
     fn lacks_newer_fields(&self) -> bool {
-        self.hosted.is_none()
+        self.resume.is_none()
+            && self.hosted.is_none()
             && self.return_result.is_none()
             && self.return_cwd.is_none()
             && self.return_requested.is_none()
@@ -668,12 +676,15 @@ impl Storage {
         f: impl FnOnce(&mut crate::hosted::HostedJobState),
     ) -> io::Result<()> {
         self.update(|s| {
-            if let Some(state) = s
-                .jobs
-                .get_mut(&id)
-                .and_then(|j| Arc::make_mut(j).hosted.as_mut())
-            {
-                f(state);
+            if let Some(job) = s.jobs.get_mut(&id) {
+                let job = Arc::make_mut(job);
+                let on_hosted_route = job.hosted_route().is_some();
+                if let Some(state) = job.hosted.as_mut() {
+                    f(state);
+                    if on_hosted_route && (state.started_at_ms.is_some() || state.terminal.is_some()) {
+                        job.resume = None;
+                    }
+                }
             }
         })
     }
@@ -993,6 +1004,38 @@ impl Storage {
         self.update(|state| {
             Arc::make_mut(state.jobs.entry(id).or_default()).submission = Some(record)
         })
+    }
+    pub(crate) fn save_resume(&self, id: Uuid, resume: serde_json::Value) -> io::Result<()> {
+        self.update(|state| {
+            Arc::make_mut(state.jobs.get_mut(&id).expect("submitted job exists")).resume =
+                Some(resume);
+        })
+    }
+    pub(crate) fn save_snapshot(&self, id: Uuid, capture: serde_json::Value) -> io::Result<()> {
+        self.update_when(
+            |state| state.jobs.get(&id).is_some_and(|job| job.resume.is_some()),
+            |state| {
+                let job = Arc::make_mut(state.jobs.get_mut(&id).unwrap());
+                job.resume.as_mut().unwrap()["capture"] = capture;
+            },
+        )
+    }
+    pub(crate) fn started(&self, id: Uuid, hosted: bool, at_ms: u64) -> io::Result<()> {
+        self.update_when(
+            |state| {
+                state.jobs.get(&id).is_some_and(|job| {
+                    job.resume.is_some()
+                        || (hosted && job.hosted.as_ref().is_some_and(|s| s.started_at_ms.is_none()))
+                })
+            },
+            |state| {
+                let job = Arc::make_mut(state.jobs.get_mut(&id).unwrap());
+                if let Some(route) = job.hosted.as_mut().filter(|_| hosted) {
+                    route.started_at_ms.get_or_insert(at_ms);
+                }
+                job.resume = None;
+            },
+        )
     }
     /// Records that a Run frame is about to be sent. `hosted` says whether it
     /// goes to the job's hosted route: a spilled job that came back to the build
@@ -1317,6 +1360,7 @@ impl Storage {
                 }
             }
             job.terminal_observed_at_ms.get_or_insert_with(now_ms);
+            job.resume = None;
             if job.hosted_cancel_complete() {
                 job.pending_cancel = false;
             }
@@ -1327,6 +1371,7 @@ impl Storage {
         self.update(|s| {
             let job = Arc::make_mut(s.jobs.entry(id).or_default());
             job.local_terminal = Some(t);
+            job.resume = None;
             job.terminal_observed_at_ms.get_or_insert(now_ms());
         })
     }
@@ -1368,6 +1413,7 @@ impl Storage {
         self.update(|s| {
             let job = Arc::make_mut(s.jobs.entry(terminal.job_id).or_default());
             job.remote_terminal = Some(terminal);
+            job.resume = None;
             job.terminal_observed_at_ms.get_or_insert(now_ms());
         })
     }
@@ -1434,6 +1480,7 @@ impl Storage {
             hosted.terminal = Some(terminal.clone());
             hosted.hosted_no_fallback = true;
             job.local_terminal = Some(terminal);
+            job.resume = None;
             job.terminal_observed_at_ms = Some(now);
             job.retain_until_ms = Some(now.saturating_add(RETENTION_MS));
             retired = true;
@@ -1503,6 +1550,7 @@ impl Storage {
             // already ended it, so an undelivered cancel is moot.
             job.pending_cancel = false;
             job.local_terminal = Some(terminal);
+            job.resume = None;
             job.terminal_observed_at_ms = Some(now);
             job.retain_until_ms = Some(now.saturating_add(RETENTION_MS));
             retired = true;
