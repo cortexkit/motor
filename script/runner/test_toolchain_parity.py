@@ -1834,7 +1834,8 @@ class InstallerTests(unittest.TestCase):
             result = subprocess.run(['bash', str(script), 'boat'], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             bins = root / 'cargo-home/bin'
-            self.assertIn('--locked --version =0.9.138 cargo-nextest', (bins / 'cargo-nextest').read_text())
+            nextest = next(t['version'] for t in manifest['cargo_installs'] if t['crate'] == 'cargo-nextest')
+            self.assertIn(f'--locked --version ={nextest} cargo-nextest', (bins / 'cargo-nextest').read_text())
             default = bins / 'ckdev-mutate'
             default_rev = next(t['rev'] for t in manifest['cargo_installs'] if t.get('default'))
             self.assertEqual(default.read_bytes(), (bins / ('ckdev-mutate-' + default_rev[:8])).read_bytes())

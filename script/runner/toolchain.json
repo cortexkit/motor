@@ -231,7 +231,7 @@
       "proxy": true
     },
     "cargo-nextest": {
-      "version": "cargo-nextest 0.9.138 (fc97e97bb 2026-06-21)"
+      "version": "cargo-nextest 0.9.152 (26ebeda79 2026-11-13)"
     },
     "ckdev-mutate": {
       "matches": "ckdev-mutate-5d005f45",
@@ -325,7 +325,7 @@
         "cargo-nextest"
       ],
       "crate": "cargo-nextest",
-      "version": "0.9.138"
+      "version": "0.9.152"
     },
     {
       "bins": [
