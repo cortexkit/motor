@@ -180,10 +180,46 @@ impl Connector for HostConnector {
     }
 }
 
-#[tokio::test]
-async fn queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_start() {
+struct QueuedUpload {
+    scratch: ScratchDir,
+    broker: Http,
+    config: Config,
+    connector: Arc<HostConnector>,
+    id: Uuid,
+    snapshots: Snapshots,
+    bundle: BundleManifest,
+}
+
+impl QueuedUpload {
+    fn reopen(&self) -> Motor {
+        let mut motor = Motor::open(self.config.clone(), &self.scratch.join("state")).unwrap();
+        motor.hosted_connector = Some(self.connector.clone());
+        motor
+    }
+
+    async fn wait_for_connections_to_close(&self) {
+        let tasks = std::mem::take(&mut *self.connector.tasks.lock().unwrap());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for task in tasks {
+                let _ = task.await.unwrap();
+            }
+        })
+        .await
+        .expect("the host must finish handling the disconnected upload");
+    }
+
+    fn host_terminal(&self) -> TerminalRecord {
+        let host = self.connector.runtime.host.lock().unwrap();
+        let job = self.id.to_string();
+        assert!(!host.snapshot.per_job.executions[&job].boot_started);
+        assert!(!host.snapshot.leases[&job].delivered);
+        serde_json::from_value(host.snapshot.billing[&job].terminal.clone().unwrap()).unwrap()
+    }
+}
+
+async fn queued_upload(length: u64) -> (QueuedUpload, Motor, Channel, Accepted) {
     std::env::set_var("MOTOR_FAKE_BROKER_TOKEN", "hosted-test-bearer");
-    let scratch = ScratchDir::new("queued-upload-cancel");
+    let scratch = ScratchDir::new("queued-hosted-upload");
     let root = scratch.join("host");
     std::fs::create_dir_all(&root).unwrap();
     let (journal, snapshot) = motor_host::journal::FileJournal::open(&root).unwrap();
@@ -320,7 +356,6 @@ async fn queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_star
         &motor.storage,
     )
     .unwrap();
-    let length = motor_host::jobs::SPOOL_LIMIT + 65536;
     std::fs::create_dir_all(&snapshots.spool.0).unwrap();
     std::fs::File::create(snapshots.spool.0.join("bundle-0"))
         .unwrap()
@@ -343,8 +378,36 @@ async fn queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_star
     motor.storage.run_sent(id, true).unwrap();
     channel.send(Frame::Run(run)).await.unwrap();
     let Incoming::Frame(Frame::Accepted(accepted)) = channel.next().await.unwrap() else {
-        panic!("job must be accepted before cancellation")
+        panic!("the queued job must accept Run")
     };
+    (
+        QueuedUpload {
+            scratch,
+            broker,
+            config,
+            connector,
+            id,
+            snapshots,
+            bundle,
+        },
+        motor,
+        channel,
+        accepted,
+    )
+}
+
+#[tokio::test]
+async fn queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_start() {
+    let (fixture, motor, channel, accepted) =
+        queued_upload(motor_host::jobs::SPOOL_LIMIT + 65536).await;
+    let id = fixture.id;
+    let connector = &fixture.connector;
+    let runtime = &connector.runtime;
+    let root = fixture.scratch.join("host");
+    // Keep the host and broker alive while the producer takes the upload files.
+    let QueuedUpload {
+        snapshots, bundle, ..
+    } = fixture;
     let (mut caller, caller_tx, _) = motor.stream(id);
     let owner = motor.reserve_hosted_result(id, 0);
     caller.wake = owner.wake.clone();
@@ -416,4 +479,150 @@ async fn queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_star
     assert!(!host.snapshot.per_job.executions[&id.to_string()].boot_started);
     assert!(host.snapshot.per_job.executions[&id.to_string()].ended);
     assert!(!host.snapshot.leases[&id.to_string()].delivered);
+}
+
+async fn cut_partial_upload(channel: Channel) {
+    channel
+        .send(Frame::BundleChunk {
+            index: 0,
+            offset: 0,
+            data: BytePayload(vec![0; 1024]),
+        })
+        .await
+        .unwrap();
+    // Drop the transport with part of the promised bundle still unsent.
+}
+
+#[tokio::test]
+async fn restart_cut_queued_upload_is_lost_to_restart() {
+    let (fixture, motor, channel, _) = queued_upload(2048).await;
+    assert!(motor.hosted_state(fixture.id).unwrap().terminal.is_none());
+    cut_partial_upload(channel).await;
+    motor.close().await;
+    fixture.wait_for_connections_to_close().await;
+    let host = fixture.host_terminal();
+    assert_eq!(
+        host.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::TransferInterrupted,
+        },
+    );
+    let detail = host.refusal_detail.unwrap();
+    assert!(detail.starts_with("queued upload interrupted:"), "{detail}");
+
+    let recovered = fixture.reopen();
+    let (_, terminal) = crate::hosted::boat_tests::records(
+        recovered.attach(AttachRequest::new(fixture.id, 0)).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::LostToRestart,
+        },
+        "{terminal:?}",
+    );
+    assert_eq!(terminal.ran, Some(Ran::None));
+    assert_eq!(
+        terminal.refusal_detail.as_deref(),
+        Some(
+            format!(
+                "ck-motor restarted before this job's upload finished; the command never started: {detail}"
+            )
+            .as_str(),
+        ),
+    );
+    assert_eq!(
+        recovered.job_status(fixture.id).await.unwrap().terminal,
+        Some(terminal),
+    );
+    assert!(fixture
+        .broker
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(path, _)| path.ends_with("/reattach")));
+    recovered.close().await;
+}
+
+#[tokio::test]
+async fn queued_upload_cut_in_same_process_keeps_transfer_interrupted() {
+    let (fixture, motor, channel, _) = queued_upload(2048).await;
+    cut_partial_upload(channel).await;
+    fixture.wait_for_connections_to_close().await;
+    let host = fixture.host_terminal();
+    assert_eq!(
+        host.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::TransferInterrupted,
+        },
+    );
+    let (_, terminal) = crate::hosted::boat_tests::records(
+        motor.attach(AttachRequest::new(fixture.id, 0)).unwrap(),
+    )
+    .await;
+    assert_eq!(terminal.outcome, host.outcome);
+    assert_eq!(terminal.refusal_detail, host.refusal_detail);
+    assert_eq!(terminal.ran, Some(Ran::None));
+    motor.close().await;
+}
+
+#[tokio::test]
+async fn restart_after_completed_upload_keeps_other_host_refusal() {
+    let (fixture, motor, mut channel, _) = queued_upload(2048).await;
+    motor
+        .upload(
+            &mut channel,
+            &fixture.snapshots,
+            std::slice::from_ref(&fixture.bundle),
+            None,
+        )
+        .await
+        .unwrap();
+    // The host's queued spool includes a whole bundle frame once it has read
+    // the upload; its frame overhead makes it larger than the bundle itself.
+    let spool = fixture.scratch.join("host").join(fixture.id.to_string());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !std::fs::metadata(&spool).is_ok_and(|m| m.len() > fixture.bundle.length) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the host must read the full upload before refusing it");
+    let expected = TerminalRecord::new(
+        fixture.id,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::BundleRejected,
+        },
+        0,
+        0,
+        0,
+    )
+    .with_ran(Ran::None)
+    .with_refusal_detail("bundle failed verification");
+    fixture
+        .connector
+        .runtime
+        .host
+        .lock()
+        .unwrap()
+        .job_refused(
+            &fixture.id.to_string(),
+            serde_json::to_value(Frame::Terminal(expected.clone())).unwrap(),
+            unix_ms(),
+        )
+        .unwrap();
+    assert!(motor.hosted_state(fixture.id).unwrap().terminal.is_none());
+    drop(channel);
+    motor.close().await;
+    fixture.wait_for_connections_to_close().await;
+
+    let recovered = fixture.reopen();
+    let (_, terminal) = crate::hosted::boat_tests::records(
+        recovered.attach(AttachRequest::new(fixture.id, 0)).unwrap(),
+    )
+    .await;
+    assert_eq!(terminal, expected);
+    recovered.close().await;
 }

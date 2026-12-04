@@ -977,8 +977,10 @@ interrupt stops waiting (201). A lost connection does not cancel the job.
 After ck-motor restarts, if the job record proves that its `Run` was never sent
 and the hosted server reports an interrupted transfer or that execution ended
 before Run delivery, ck-motor reports `refused_before_start` with reason
-`lost_to_restart`, retaining the server's detail. Other refusals and jobs that
-may have started keep their original outcome.
+`lost_to_restart`, retaining the server's detail. A recovered hosted job also
+reports `lost_to_restart` if its `Run` was sent before ck-motor restarted and
+the host reports that the upload was interrupted before the command started.
+Other refusals and jobs that may have started keep their original outcome.
 
 The route that submitted the job can still attach, check and cancel without a secret. A new
 direct route sends `direct_secret` beside `op` and `params` in ck-motor's JSON

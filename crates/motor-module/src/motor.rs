@@ -4523,7 +4523,7 @@ async fn open_for_request(
 fn prepare_refused(id: Uuid, reason: RefusalReason) -> PrepareReply {
     PrepareReply::new(id, PrepareOutcome::RefusedBeforeStart { reason })
 }
-fn bounded_detail(mut detail: String) -> String {
+pub(crate) fn bounded_detail(mut detail: String) -> String {
     let mut end = detail.len().min(REFUSAL_DETAIL_MAX_BYTES);
     while !detail.is_char_boundary(end) {
         end -= 1;

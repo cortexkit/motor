@@ -68,6 +68,8 @@ pub(crate) enum RunDelivery {
     RecoveredUnsent,
     /// The process committed to sending Run; the runner may have received it.
     Sent,
+    /// The preceding process persisted `true` before it stopped.
+    RecoveredSent,
     /// A legacy record did not persist a send marker.
     Unknown,
 }
@@ -81,16 +83,20 @@ impl RunDelivery {
         matches!(self, Self::Unknown)
     }
 
+    const fn is_sent(self) -> bool {
+        matches!(self, Self::Sent | Self::RecoveredSent)
+    }
+
     fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(if bool::deserialize(deserializer)? {
-            Self::Sent
+            Self::RecoveredSent
         } else {
             Self::RecoveredUnsent
         })
     }
 
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(*self == Self::Sent)
+        serializer.serialize_bool(self.is_sent())
     }
 }
 
@@ -183,7 +189,7 @@ pub struct HostedJobState {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) replacement_hosts: std::collections::BTreeSet<String>,
     /// Written as `true` before sending Run. Distinguish an explicit stored
-    /// `false` from a live unsent route or a legacy route with no send record.
+    /// boolean read on recovery from a live route or a legacy missing record.
     #[serde(
         rename = "run_sent",
         default = "RunDelivery::missing",
@@ -232,7 +238,7 @@ fn stored_lease_request<'de, D: serde::Deserializer<'de>>(
 }
 impl HostedJobState {
     pub(crate) fn run_sent(&self) -> bool {
-        self.run_delivery == RunDelivery::Sent
+        self.run_delivery.is_sent()
     }
 
     pub(crate) fn mark_run_sent(&mut self) {
@@ -263,6 +269,38 @@ impl HostedJobState {
             terminal.outcome = Outcome::RefusedBeforeStart {
                 reason: RefusalReason::LostToRestart,
             };
+        }
+        if self.run_delivery == RunDelivery::RecoveredSent
+            && self.started_at_ms.is_none()
+            && terminal.ran == Some(Ran::None)
+            && matches!(
+                terminal.outcome,
+                Outcome::RefusedBeforeStart {
+                    reason: RefusalReason::TransferInterrupted,
+                },
+            )
+        {
+            let outcome = Outcome::RefusedBeforeStart {
+                reason: RefusalReason::LostToRestart,
+            };
+            let mut detail =
+                "ck-motor restarted before this job's upload finished; the command never started"
+                    .to_owned();
+            if let Some(host_detail) = &terminal.refusal_detail {
+                detail.push_str(": ");
+                detail.push_str(host_detail);
+            }
+            let detail = crate::motor::bounded_detail(detail);
+            // Keep a refusal already recorded by the preceding process as-is.
+            // If it was relabeled during recovery, replay that same interpretation.
+            if !self.has_real_terminal()
+                || self.terminal.as_ref().is_some_and(|stored| {
+                    stored.outcome == outcome && stored.refusal_detail.as_ref() == Some(&detail)
+                })
+            {
+                terminal.outcome = outcome;
+                terminal.refusal_detail = Some(detail);
+            }
         }
         if terminal.last_seq().is_none()
             && terminal.ran != Some(motor_protocol::Ran::None)

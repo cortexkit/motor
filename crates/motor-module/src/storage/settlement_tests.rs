@@ -2,15 +2,16 @@ use super::*;
 use crate::hosted::RunDelivery;
 
 #[test]
-fn recovered_hosted_terminal_relabels_only_connection_loss_before_run() {
+fn recovered_hosted_terminal_relabels_connection_loss_with_restart_evidence() {
     let scratch = cortexkit_test_support::ScratchDir::new("hosted-restart-refusal");
     let old = Storage::open(&scratch).unwrap();
     let mut cases = Vec::new();
-    for (reason, detail, ran, connection_loss) in [
+    for (reason, detail, ran, relabel_if_unsent, relabel_if_sent) in [
         (
             RefusalReason::TransferInterrupted,
             "queued upload interrupted: Connection reset by peer (os error 104)",
             Ran::None,
+            true,
             true,
         ),
         (
@@ -18,11 +19,13 @@ fn recovered_hosted_terminal_relabels_only_connection_loss_before_run() {
             "execution ended before Run delivery",
             Ran::None,
             true,
+            false,
         ),
         (
             RefusalReason::Unknown("internal_failure".into()),
             "a different server error",
             Ran::None,
+            false,
             false,
         ),
         (
@@ -30,11 +33,13 @@ fn recovered_hosted_terminal_relabels_only_connection_loss_before_run() {
             "execution ended before Run delivery",
             Ran::None,
             false,
+            false,
         ),
         (
             RefusalReason::TransferInterrupted,
             "inconsistent terminal: reports a run",
             Ran::Remote,
+            false,
             false,
         ),
     ] {
@@ -61,41 +66,58 @@ fn recovered_hosted_terminal_relabels_only_connection_loss_before_run() {
             )
             .with_ran(ran.clone())
             .with_refusal_detail(detail);
-            cases.push((id, terminal, marker, connection_loss));
+            cases.push((id, terminal, marker, relabel_if_unsent, relabel_if_sent));
         }
     }
-    let live = Uuid::now_v7();
-    old.create(live, 60, None, None, false).unwrap();
-    old.hosted_route(live, Default::default()).unwrap();
-    let mut terminal = cases[0].1.clone();
-    terminal.job_id = live;
-    old.hosted_terminal(live, terminal.clone()).unwrap();
-    assert_eq!(
-        old.job(live).unwrap().hosted.unwrap().terminal,
-        Some(terminal)
-    );
+    let mut sent_live = None;
+    for run_sent in [false, true] {
+        let live = Uuid::now_v7();
+        old.create(live, 60, None, None, false).unwrap();
+        old.hosted_route(live, Default::default()).unwrap();
+        if run_sent {
+            old.run_sent(live, true).unwrap();
+        }
+        let mut terminal = cases[0].1.clone();
+        terminal.job_id = live;
+        old.hosted_terminal(live, terminal.clone()).unwrap();
+        assert_eq!(
+            old.job(live).unwrap().hosted.unwrap().terminal.as_ref(),
+            Some(&terminal)
+        );
+        if run_sent {
+            sent_live = Some(terminal);
+        }
+    }
     drop(old);
 
     let recovered = Storage::open(&scratch).unwrap();
-    for (id, terminal, marker, connection_loss) in cases {
+    for (id, terminal, marker, relabel_if_unsent, relabel_if_sent) in cases {
         recovered.hosted_terminal(id, terminal.clone()).unwrap();
         let route = recovered.job(id).unwrap().hosted.unwrap();
-        let mut expected = terminal;
-        if marker == Some(false) && connection_loss {
+        let mut expected = terminal.clone();
+        let cut_upload = marker == Some(true) && relabel_if_sent;
+        if cut_upload || (marker == Some(false) && relabel_if_unsent) {
             expected.outcome = Outcome::RefusedBeforeStart {
                 reason: RefusalReason::LostToRestart,
             };
         }
+        if cut_upload {
+            expected.refusal_detail = Some("ck-motor restarted before this job's upload finished; the command never started: queued upload interrupted: Connection reset by peer (os error 104)".into());
+        }
         assert_eq!(
-            route.terminal,
-            Some(expected),
+            route.terminal.as_ref(),
+            Some(&expected),
             "stored run_sent: {marker:?}"
         );
+        assert_eq!(route.received_terminal(terminal), expected);
         assert_eq!(
             serde_json::to_value(&route).unwrap().get("run_sent"),
             marker.map(serde_json::Value::Bool).as_ref(),
         );
     }
+    let terminal = sent_live.unwrap();
+    let route = recovered.job(terminal.job_id).unwrap().hosted.unwrap();
+    assert_eq!(route.received_terminal(terminal.clone()), terminal);
 }
 
 #[test]
@@ -234,10 +256,12 @@ fn reopen_restores_no_run_records_without_replacing_real_terminals() {
             assert_eq!(reopened.retain_until_ms, job.retain_until_ms);
         } else {
             let route = original.hosted.as_mut().unwrap();
-            if route.run_delivery == RunDelivery::Unsent {
-                // Reopening retains the boolean and marks that it came from disk.
-                route.run_delivery = RunDelivery::RecoveredUnsent;
-            }
+            // Reopening retains the boolean and marks that it came from disk.
+            route.run_delivery = match route.run_delivery {
+                RunDelivery::Unsent => RunDelivery::RecoveredUnsent,
+                RunDelivery::Sent => RunDelivery::RecoveredSent,
+                saved => saved,
+            };
             assert!(job == original, "startup must preserve {case}");
         }
     }

@@ -229,6 +229,10 @@ for policy. Tests: `queue_wait_refusal_names_permit_holders_and_their_start_time
 `setup_refusal_detail_is_bounded_redacted_and_not_part_of_the_reason`,
 `oldest_production_client_keeps_typed_queue_and_setup_refusal_details`.
 
+When ck-motor recovers a hosted job whose `Run` was sent before the restart and
+the host reports an interrupted upload before the command started, ck-motor
+reports `lost_to_restart` to the caller without changing the host's terminal.
+
 Several diagnostic codes share an existing typed reason:
 
 | Code retained in detail | Typed wire reason | Produced when |
