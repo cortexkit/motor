@@ -974,13 +974,16 @@ It exits 0 while running or with the terminal exit code when complete. Ctrl-C
 or SIGTERM requests cancellation and waits for the terminal (203); a second
 interrupt stops waiting (201). A lost connection does not cancel the job.
 
-After ck-motor restarts, if the job record proves that its `Run` was never sent
-and the hosted server reports an interrupted transfer or that execution ended
-before Run delivery, ck-motor reports `refused_before_start` with reason
-`lost_to_restart`, retaining the server's detail. A recovered hosted job also
-reports `lost_to_restart` if its `Run` was sent before ck-motor restarted and
-the host reports that the upload was interrupted before the command started.
-Other refusals and jobs that may have started keep their original outcome.
+When ck-motor restarts, a job whose command provably never started continues as
+the same job: ck-motor queues it again and uploads the snapshot it captured at
+submission. This covers jobs not yet sent to a server or runner, and Linux jobs
+whose server confirms the upload was cut before the command started. A cancel
+that arrived first still cancels the job. If the job's queue-wait budget has run
+out, or ck-motor can no longer read the saved request or the snapshot's commits,
+the job ends `lost_to_restart` and can be resubmitted safely. A job that may have
+started is never sent again. If `ck motor run` loses its connection because
+ck-motor restarted, it waits up to 60 seconds for ck-motor to return and
+reattaches. If that fails, it prints the attach command.
 
 The route that submitted the job can still attach, check and cancel without a secret. A new
 direct route sends `direct_secret` beside `op` and `params` in ck-motor's JSON
