@@ -546,12 +546,12 @@ if ($LASTEXITCODE -ne 0 -or $runeTargets -notcontains 'wasm32-unknown-unknown') 
 
 # Jobs are offline; install the verified Windows release beside Cargo before
 # the toolchain tree is made read-only for the job user.
-# SHA-256 source: https://github.com/cortexkit/aft/blob/main/.github/actions/setup-nextest/action.yml
-$nextestVersion = '0.9.138'
-$nextestSha256 = 'e4606198dd067299f16863dcf5b9be007b9cae041e468c417884fc224760c0f4'
+# SHA-256 of the official release archive downloaded below, measured when the pin was set.
+$nextestVersion = '0.9.152'
+$nextestSha256 = '0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941'
 $nextestArchive = Join-Path $motor 'cargo-nextest-x86_64-pc-windows-msvc.tar.gz'
 try {
-    Invoke-WebRequest 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.138/cargo-nextest-0.9.138-x86_64-pc-windows-msvc.tar.gz' -OutFile $nextestArchive -UseBasicParsing
+    Invoke-WebRequest 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz' -OutFile $nextestArchive -UseBasicParsing
     if ((Get-FileHash -LiteralPath $nextestArchive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $nextestSha256) {
         throw 'cargo-nextest archive SHA-256 mismatch'
     }

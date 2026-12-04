@@ -463,7 +463,7 @@ fn windows_qualification_baseline_machine_wide_toolchain_and_msvc_build() {
     assert!(
         output
             .lines()
-            .any(|line| line.starts_with("cargo-nextest 0.9.138 ")),
+            .any(|line| line.starts_with("cargo-nextest 0.9.152 ")),
         "{output}"
     );
     assert!(

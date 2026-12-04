@@ -339,7 +339,7 @@ try {
 Write-Output 'cache drive aliases reach the same volume; native jq verified'
 """
 CACHE_DRIVE_CHECK = "pwsh -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(CACHE_DRIVE_SCRIPT.encode("utf-16le")).decode("ascii")
-NEXTEST_VERSION_CHECK = "nextest_version=$(cargo nextest --version) && printf '%s\\n' \"$nextest_version\" && [[ \"$nextest_version\" == 'cargo-nextest 0.9.138 '* ]]"
+NEXTEST_VERSION_CHECK = "nextest_version=$(cargo nextest --version) && printf '%s\\n' \"$nextest_version\" && [[ \"$nextest_version\" == 'cargo-nextest 0.9.152 '* ]]"
 PYTHON_CHECK = (
     "python_version=$(python3 --version) && printf '%s\\n' \"$python_version\" && test \"${python_version%$'\\r'}\" = 'Python 3.14.8' && "
     "python_version=$(python --version) && test \"${python_version%$'\\r'}\" = 'Python 3.14.8' && "

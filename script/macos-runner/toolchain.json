@@ -245,7 +245,7 @@
         "cargo-nextest"
       ],
       "crate": "cargo-nextest",
-      "version": "0.9.138"
+      "version": "0.9.152"
     },
     {
       "bins": [

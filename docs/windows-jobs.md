@@ -314,7 +314,7 @@ Git Bash may prepend its own normal shell directories. A caller cannot replace
 repositories can select the preinstalled 1.100.0 offline with `rust-toolchain.toml`
 or `+1.100.0`. Jobs can't add toolchains or targets: `rustup target add` and
 `rustup toolchain install` fail inside a job, so a check needing another target,
-such as `x86_64-pc-windows-gnu`, runs on Linux instead. The baseline also includes cargo-nextest 0.9.138, MSVC Build
+such as `x86_64-pc-windows-gnu`, runs on Linux instead. The baseline also includes cargo-nextest 0.9.152, MSVC Build
 Tools, Git, Bun and PowerShell 7.6.7 at `C:\Program Files\PowerShell\7`.
 `cargo-nextest.exe` is installed beside Cargo at `C:\rust\cargo\bin` so
 `cargo nextest` works offline. The job can read and execute the

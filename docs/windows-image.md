@@ -113,7 +113,7 @@ administrator, randomizes local passwords and runs, in order:
    right and `SeCreateSymbolicLinkPrivilege`, machine-wide Rust 1.99.0 and 1.100.0
    toolchains for `x86_64-pc-windows-msvc` under `C:\rust` (read-only to the job
    user, each with clippy, rustfmt and the `aarch64-pc-windows-msvc` target;
-   default and `stable` remain 1.99.0), cargo-nextest 0.9.138, the virtio-serial driver, and the
+   default and `stable` remain 1.99.0), cargo-nextest 0.9.152, the virtio-serial driver, and the
    guest agent built from the seed's source with
    `cargo build --release --locked --target x86_64-pc-windows-msvc` and
    installed as an automatic LocalSystem service at
@@ -122,7 +122,7 @@ administrator, randomizes local passwords and runs, in order:
 
 Windows Error Reporting keeps up to 10 VM-local minidumps in `C:\CrashDumps`, readable by the job account.
 
-The baseline downloads the official x86_64 Windows cargo-nextest 0.9.138
+The baseline downloads the official x86_64 Windows cargo-nextest 0.9.152
 `tar.gz` release while the image has network access, verifies its pinned SHA-256
 before extraction, and installs `cargo-nextest.exe` beside Cargo at
 `C:\rust\cargo\bin` on machine `PATH`. The URL and checksum are pinned in
@@ -231,7 +231,7 @@ binary must come from the same commit. The lane runs, from
 
 | Test | Checks |
 | --- | --- |
-| `windows_qualification_baseline_machine_wide_toolchain_and_msvc_build` | Standard-user PowerShell 7.6.7 and cargo-nextest 0.9.138 execution and recursive write denial for PowerShell and Bun; a long-checkout MSVC build uses `C:\t` and is readable through checkout `target/`. |
+| `windows_qualification_baseline_machine_wide_toolchain_and_msvc_build` | Standard-user PowerShell 7.6.7 and cargo-nextest 0.9.152 execution and recursive write denial for PowerShell and Bun; a long-checkout MSVC build uses `C:\t` and is readable through checkout `target/`. |
 | `windows_qualification_standard_user_environment` | Windows' full machine `PATHEXT`, PowerShell on machine `PATH`, native command lookup from Git Bash and PowerShell, writable user application-data folders, and accepted request overrides. |
 | `windows_qualification_symlinks_do_not_escape_collection_or_cache` | Standard-user file/directory symlinks to absolute system/agent and UNC targets, inside and outside the workspace; link-only collection, no Linux link creation, and an explained cache inventory on the next job. |
 | `windows_qualification_no_network_but_loopback_works` | No network beyond loopback. |

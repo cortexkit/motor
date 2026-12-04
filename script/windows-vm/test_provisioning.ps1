@@ -69,16 +69,16 @@ Write-Host 'PASS nextest_hash_guard_rejects_mismatch'
 
 $nextestVersionGuard = $ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text.Contains('$nextestOutput | Select-Object -First 1) -notmatch')}, $true)
 Assert ($null -ne $nextestVersionGuard) 'missing nextest version guard'
-$nextestVersion = '0.9.138'
-# The first case is nextest 0.9.138's real `--version` output: five lines.
-$realOutput = @('cargo-nextest 0.9.138 (fc97e97bb 2026-06-21)', 'release: 0.9.138', 'commit-hash: fc97e97bbe0a3927482a694247da00c099f4269e', 'commit-date: 2026-06-21', 'host: x86_64-pc-windows-msvc')
+$nextestVersion = '0.9.152'
+# The first case is nextest 0.9.152's `--version` output: five lines.
+$realOutput = @('cargo-nextest 0.9.152 (26ebeda79 2026-11-13)', 'release: 0.9.152', 'commit-hash: 26ebeda79b9ae1d008cf64ddb01984bcaa6e1239', 'commit-date: 2026-11-13', 'host: x86_64-pc-windows-msvc')
 foreach ($case in @(
     @{Version=$realOutput; Code=0; Reject=$false},
-    @{Version=@('cargo-nextest 0.9.138 (fc97e97bb 2026-06-21)'); Code=0; Reject=$false},
-    @{Version=@("cargo-nextest 0.9.138 (fc97e97bb 2026-06-21)`r"); Code=0; Reject=$false},
-    @{Version=@('cargo-nextest 0.9.137 (old)', 'release: 0.9.137'); Code=0; Reject=$true},
-    @{Version=@('release: 0.9.138', 'cargo-nextest 0.9.138 (fc97e97bb 2026-06-21)'); Code=0; Reject=$true},
-    @{Version=@('cargo-nextest 0.9.1380 (wrong)'); Code=0; Reject=$true},
+    @{Version=@('cargo-nextest 0.9.152 (26ebeda79 2026-11-13)'); Code=0; Reject=$false},
+    @{Version=@("cargo-nextest 0.9.152 (26ebeda79 2026-11-13)`r"); Code=0; Reject=$false},
+    @{Version=@('cargo-nextest 0.9.151 (old)', 'release: 0.9.151'); Code=0; Reject=$true},
+    @{Version=@('release: 0.9.152', 'cargo-nextest 0.9.152 (26ebeda79 2026-11-13)'); Code=0; Reject=$true},
+    @{Version=@('cargo-nextest 0.9.1520 (wrong)'); Code=0; Reject=$true},
     @{Version=@(); Code=127; Reject=$true},
     @{Version=$realOutput; Code=1; Reject=$true}
 )) {
@@ -555,7 +555,7 @@ $items = [ordered]@{
     machine_llvm = @("`$llvmVersion = '21.1.8'", 'llvmorg-21.1.8/LLVM-21.1.8-win64.exe', 'https://api.github.com/repos/llvm/llvm-project/releases/assets/329799346', '7a5386c26497db1691f320121e5b113364dd0274b98e55f15f4dbc00c0450113', "`$llvmInstall = 'C:\Program Files\LLVM'", 'Start-Process -FilePath $llvmInstaller -ArgumentList "/S /D=$llvmInstall" -Wait -PassThru', '& icacls "$llvmInstall\*" /reset /T /C /L /Q', '& icacls $llvmInstall /setowner', 'SetEnvironmentVariable(''Path'', "$llvmBin;$machinePath", ''Machine'')', 'SetEnvironmentVariable(''LIBCLANG_PATH'', $llvmBin, ''Machine'')', 'Test-Path -LiteralPath "$llvmBin\libclang.dll" -PathType Leaf', '& "$llvmBin\clang.exe" --version')
     machine_toolchain = @("`$toolchain = '1.99.0'", "`$hostTriple = 'x86_64-pc-windows-msvc'", "`$env:RUSTUP_HOME = 'C:\rust\rustup'", "`$env:CARGO_HOME = 'C:\rust\cargo'", '--default-toolchain $toolchain --default-host $hostTriple --no-modify-path', "SetEnvironmentVariable('RUSTUP_HOME'", "SetEnvironmentVariable('Path'", "'C:\rust' /inheritance:r", ':(OI)(CI)RX')
     machine_bun = @("`$bunVersion = '1.4.4'", 'bun-v1.4.4/bun-windows-x64.zip', 'bun-v1.4.4/SHASUMS256.txt', 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5', 'Get-FileHash -LiteralPath $bunArchive -Algorithm SHA256', 'throw ''Bun archive SHA-256 mismatch''', "`$bunInstall = 'C:\Program Files\Bun'", '& icacls $bunInstall /inheritance:r', '*S-1-5-32-545:(OI)(CI)RX', '& icacls $bunInstall /setowner', 'SetEnvironmentVariable(''Path'', "$bunInstall;$machinePath", ''Machine'')', '& "$bunInstall\bun.exe" --version', '$installedBunVersion -cne $bunVersion')
-    machine_nextest = @("`$nextestVersion = '0.9.138'", 'cargo-nextest-0.9.138/cargo-nextest-0.9.138-x86_64-pc-windows-msvc.tar.gz', 'e4606198dd067299f16863dcf5b9be007b9cae041e468c417884fc224760c0f4', '-xzf $nextestArchive -C ''C:\rust\cargo\bin'' cargo-nextest.exe', "if (`$LASTEXITCODE -ne 0) { throw 'cargo-nextest extraction failed' }", 'Remove-Item -LiteralPath $nextestArchive -Force', '& ''C:\rust\cargo\bin\cargo.exe'' nextest --version')
+    machine_nextest = @("`$nextestVersion = '0.9.152'", 'cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz', '0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941', '-xzf $nextestArchive -C ''C:\rust\cargo\bin'' cargo-nextest.exe', "if (`$LASTEXITCODE -ne 0) { throw 'cargo-nextest extraction failed' }", 'Remove-Item -LiteralPath $nextestArchive -Force', '& ''C:\rust\cargo\bin\cargo.exe'' nextest --version')
     virtio_serial = @('vioserial\2k22\amd64\vioser.inf', '& pnputil /add-driver', '/install')
     standard_job_user = @("`$jobUser = 'motor-job'", 'New-LocalUser $jobUser', 'Remove-LocalGroupMember $admins', 'SeBatchLogonRight', 'SeCreateSymbolicLinkPrivilege', 'Job SID missing from $right', 'Job baseline must not enable Developer Mode', 'CreateProfile($jobSid', 'job-password.txt', '$credential /inheritance:r')
     service = @('build --release --locked', 'New-Service -Name motor-winagent', '-StartupType Automatic', "StartName -ne 'LocalSystem'", 'Get-FileHash', 'SHA256')

@@ -30,7 +30,7 @@ jobs:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest@0.9.138
+          tool: cargo-nextest@0.9.152
       # The runner's JavaScript install tests drive real package managers.
       # Pin the versions the build server runs (script/runner/tools.txt).
       - uses: actions/setup-node@v4

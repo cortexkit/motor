@@ -465,9 +465,9 @@ class BaselineInputsTests(unittest.TestCase):
         source = (HERE / "setup-job-baseline.ps1").read_text()
         catalogue = json.loads((HERE.parent / "runner/toolchain.json").read_text())
         version = next(tool["version"] for tool in catalogue["cargo_installs"] if tool["crate"] == "cargo-nextest")
-        self.assertEqual(version, "0.9.138")
+        self.assertEqual(version, "0.9.152")
         for expected in (f"$nextestVersion = '{version}'",
-                         "$nextestSha256 = 'e4606198dd067299f16863dcf5b9be007b9cae041e468c417884fc224760c0f4'",
+                         "$nextestSha256 = '0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941'",
                          f"Invoke-WebRequest 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-{version}/cargo-nextest-{version}-x86_64-pc-windows-msvc.tar.gz' -OutFile $nextestArchive",
                          "if ((Get-FileHash -LiteralPath $nextestArchive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $nextestSha256) {\n        throw 'cargo-nextest archive SHA-256 mismatch'\n    }",
                          r"""& "$env:SystemRoot\System32\tar.exe" -xzf $nextestArchive -C 'C:\rust\cargo\bin' cargo-nextest.exe""",
@@ -488,7 +488,7 @@ class BaselineInputsTests(unittest.TestCase):
     def test_windows_image_qualification_requires_nextest_version(self):
         operator = (HERE.parent.parent / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
         self.assertIn("cargo --version; cargo nextest --version; git --version", operator)
-        self.assertIn('line.starts_with("cargo-nextest 0.9.138 ")', operator)
+        self.assertIn('line.starts_with("cargo-nextest 0.9.152 ")', operator)
 
     def test_baseline_installs_checksum_pinned_machine_wide_python_on_path(self):
         source = (HERE / "setup-job-baseline.ps1").read_text()
