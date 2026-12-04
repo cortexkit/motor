@@ -509,6 +509,7 @@ struct PlacementClient {
     wrong_secret: bool,
     unknown_job: bool,
     pause_on_close: bool,
+    eof_on_close: bool,
 }
 
 impl PlacementClient {
@@ -527,6 +528,7 @@ impl PlacementClient {
             wrong_secret: false,
             unknown_job: false,
             pause_on_close: false,
+            eof_on_close: false,
         }
     }
 
@@ -549,12 +551,16 @@ struct CloseAfterOutput {
     stream: Box<dyn RecordStream>,
     close: bool,
     pause_on_close: bool,
+    eof_on_close: bool,
 }
 
 #[subc_client_rs::async_trait]
 impl RecordStream for CloseAfterOutput {
     async fn next(&mut self) -> Result<Option<Vec<u8>>, StreamFailure> {
         if self.close {
+            if self.eof_on_close {
+                return Ok(None);
+            }
             if self.pause_on_close {
                 tokio::time::pause();
                 self.pause_on_close = false;
@@ -588,6 +594,7 @@ impl ExecClient for PlacementClient {
             stream: original.run(request).await?,
             close: false,
             pause_on_close: self.pause_on_close,
+            eof_on_close: self.eof_on_close,
         }))
     }
 
@@ -1262,6 +1269,59 @@ async fn cli_run_reattaches_without_resubmitting_or_reprinting_output() {
         .iter()
         .all(|seen| seen == secret.trim()));
     assert!(!terminal.text("err").contains(secret.trim()));
+}
+
+#[tokio::test]
+async fn cli_run_reconnects_after_eof_and_delivers_cancel_requested_in_the_gap() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let daemon = Daemon::start(&f, direct_config(&f)).await;
+    daemon.bind(DIRECT_CHANNEL, direct()).await;
+    daemon.bind(OTHER_DIRECT_CHANNEL, direct()).await;
+    let mut client = PlacementClient::new(daemon, u64::MAX);
+    client.eof_on_close = true;
+    let terminal = Terminal::default();
+    let path = f.scratch.join("eof-reattach.key");
+    let (interrupt, mut interrupts) = mpsc::channel(1);
+    let request = timed(&f, "printf 'ready\\n'; sleep 60", 60);
+    let mut out = Side("out", terminal.clone());
+    let mut err = Side("err", terminal.clone());
+    let run = cli::drive_run(
+        &client,
+        &request,
+        Some(cli::SecretFile::create(&path).unwrap()),
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    );
+    let during_gap = async {
+        while !terminal.text("err").contains("waiting for ck-motor") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        interrupt.send(()).await.unwrap();
+        while !terminal.text("err").contains("cancelling; waiting") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        client.missing.store(0, Ordering::SeqCst);
+    };
+    let code = tokio::time::timeout(Duration::from_secs(10), async {
+        let (code, ()) = tokio::join!(run, during_gap);
+        code
+    })
+    .await
+    .expect("CLI never cancelled the reattached job");
+    assert_eq!(code, cli::EXIT_CANCELLED);
+    assert_eq!(client.runs.load(Ordering::SeqCst), 1);
+    assert!(client.attaches.load(Ordering::SeqCst) >= 2);
+    assert_eq!(terminal.text("out"), "ready\n");
+    assert!(!terminal
+        .text("err")
+        .contains("reattach with `ck motor attach"));
+    assert!(client
+        .secrets
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|secret| { secret == fs::read_to_string(&path).unwrap().trim() }));
 }
 
 #[tokio::test]

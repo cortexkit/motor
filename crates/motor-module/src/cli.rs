@@ -1548,12 +1548,73 @@ async fn consume<C: ExecClient + ?Sized>(
                 cancel_wanted = true;
                 let _ = writeln!(err, "ck motor {name}: cancelling; waiting for the job to stop (interrupt again to stop waiting)");
                 if let Some(id) = job_id {
-                    cancel_sent = true;
-                    send_cancel(client, id, session.secret.as_deref(), name, err).await;
+                    cancel_sent = send_cancel(client, id, session.secret.as_deref(), name, err).await;
                 }
                 continue;
             }
         };
+        let route_lost = match &next {
+            Ok(None) => true,
+            Err(failure) => matches!(
+                failure.code.as_deref(),
+                Some("outcome_unknown" | "route_closed")
+            ),
+            Ok(Some(_)) => false,
+        };
+        if name == "run" && route_lost {
+            if let (Some(id), Some(secret)) = (job_id, session.secret.as_deref()) {
+                let retry_at = Instant::now()
+                    + if recovery_deadline.is_some() {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::ZERO
+                    };
+                let deadline = *recovery_deadline.get_or_insert(Instant::now() + CAPABILITY_WAIT);
+                loop {
+                    let result = tokio::select! {
+                        biased;
+                        Some(()) = interrupts.recv() => None,
+                        result = async {
+                            tokio::time::sleep_until(retry_at.min(deadline)).await;
+                            wait_for_motor_until(|| client.attach(id, secret), err, deadline, &mut recovery_announced).await
+                        } => Some(result),
+                    };
+                    match result {
+                        Some(Ok(replacement)) => {
+                            stream = replacement;
+                            session.returns.restart();
+                            received = false;
+                            if cancel_wanted && !cancel_sent {
+                                cancel_sent =
+                                    send_cancel(client, id, Some(secret), name, err).await;
+                            }
+                            break;
+                        }
+                        Some(Err(failure)) => {
+                            attach_failure(failure, "attach", err);
+                            reattach_hint(job_id, session.secret_file.as_ref(), err);
+                            return EXIT_UNKNOWN;
+                        }
+                        None if cancel_wanted => {
+                            let _ = writeln!(
+                                err,
+                                "ck motor {name}: stopped waiting; a cancel was requested. {}",
+                                job_hint(job_id)
+                            );
+                            reattach_hint(job_id, session.secret_file.as_ref(), err);
+                            return EXIT_UNKNOWN;
+                        }
+                        None => {
+                            // Deliver the cancel once we have a live route and the
+                            // same job's secret. Do not send it to the stale route.
+                            cancel_wanted = true;
+                            let _ = writeln!(err, "ck motor {name}: cancelling; waiting for the job to stop (interrupt again to stop waiting)");
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let bytes = match next {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
@@ -1603,43 +1664,6 @@ async fn consume<C: ExecClient + ?Sized>(
                         failure.message
                     );
                     return EXIT_USAGE;
-                }
-                if name == "run"
-                    && matches!(
-                        failure.code.as_deref(),
-                        Some("outcome_unknown" | "route_closed")
-                    )
-                {
-                    if let (Some(id), Some(secret)) = (job_id, session.secret.as_deref()) {
-                        if let Some(deadline) = recovery_deadline {
-                            tokio::time::sleep_until(
-                                deadline.min(Instant::now() + Duration::from_secs(1)),
-                            )
-                            .await;
-                        }
-                        let deadline =
-                            *recovery_deadline.get_or_insert(Instant::now() + CAPABILITY_WAIT);
-                        match wait_for_motor_until(
-                            || client.attach(id, secret),
-                            err,
-                            deadline,
-                            &mut recovery_announced,
-                        )
-                        .await
-                        {
-                            Ok(replacement) => {
-                                stream = replacement;
-                                session.returns.restart();
-                                received = false;
-                                continue;
-                            }
-                            Err(failure) => {
-                                attach_failure(failure, "attach", err);
-                                reattach_hint(job_id, session.secret_file.as_ref(), err);
-                                return EXIT_UNKNOWN;
-                            }
-                        }
-                    }
                 }
                 let _ = writeln!(
                     err,
@@ -1797,8 +1821,7 @@ async fn consume<C: ExecClient + ?Sized>(
                     );
                 }
                 if cancel_wanted && !cancel_sent {
-                    cancel_sent = true;
-                    send_cancel(
+                    cancel_sent = send_cancel(
                         client,
                         accepted.job_id,
                         session.secret.as_deref(),
@@ -2027,13 +2050,15 @@ async fn send_cancel<C: ExecClient + ?Sized>(
     secret: Option<&str>,
     name: &str,
     err: &mut dyn Write,
-) {
+) -> bool {
     if let Err(error) = client.cancel(id, secret).await {
         let _ = writeln!(
             err,
             "ck motor {name}: cancel request for job_id={id} failed: {error}"
         );
+        return false;
     }
+    true
 }
 
 fn job_hint(job_id: Option<Uuid>) -> String {
@@ -2195,7 +2220,16 @@ impl SubcClient {
                 SubscribeOptions::default(),
             )
             .await
-            .map_err(|error| submit_error(error, &route.module_id))?;
+            .map_err(|error| {
+                if op == "exec.attach"
+                    && (matches!(error, CallError::StaleRouteHandle(_))
+                        || error.close_reason().is_some())
+                {
+                    SubmitError::CapabilityUnavailable(error.to_string())
+                } else {
+                    submit_error(error, &route.module_id)
+                }
+            })?;
         // Drain the SDK's bounded channel even when the terminal's stdout is slow.
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
