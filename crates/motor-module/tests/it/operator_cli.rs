@@ -2160,8 +2160,9 @@ async fn boat_only_is_direct_only_and_checks_eligibility_before_submission() {
 }
 
 #[tokio::test]
-async fn hosted_runs_are_direct_only_and_need_a_configured_broker() {
-    // No broker URL, and a broker URL whose account token source is missing.
+async fn hosted_runs_are_direct_only_and_need_a_broker_token_source() {
+    // With and without a broker URL, an account token source that is missing
+    // refuses the run before anything is submitted.
     for broker_url in [None, Some("https://runners.example".to_string())] {
         let f = Fixture::new(Cut::None, 28).await;
         let config = Config {

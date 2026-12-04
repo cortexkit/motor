@@ -801,20 +801,23 @@ fn direct_job_not_found(module_id: &str) -> HandlerOutcome {
 
 impl Handler {
     /// Why this ck-motor can't send a direct job straight to a hosted lease,
-    /// or `None` when it can: that needs a configured broker URL and a broker
-    /// token source able to mint a bearer (the account vault, or the fake
-    /// token outside the main runner instance).
+    /// or `None` when it can. It needs a broker token source able to mint a
+    /// bearer. The account vault works with the production broker, which is
+    /// used when no `broker_url` is set, the same as ordinary Linux routing.
+    /// The fake token works only outside the main runner instance and with an
+    /// explicit `broker_url`, so a test instance never sends a fake bearer to
+    /// the production broker.
     fn hosted_test_unavailable(&self) -> Option<String> {
-        if self.config.broker_url.is_none() {
-            return Some(format!(
-                "{} has no broker_url configured, so it cannot run a job on a hosted runner",
-                self.module_id
-            ));
-        }
         match self.config.broker_token_source {
             crate::config::BrokerTokenSource::CkAccount if self.account_tokens.is_none() => {
                 Some(format!(
                     "{} has no account token source, so it cannot run a job on a hosted runner",
+                    self.module_id
+                ))
+            }
+            crate::config::BrokerTokenSource::Fake if self.config.broker_url.is_none() => {
+                Some(format!(
+                    "{} uses the fake broker token but has no broker_url configured, so it cannot run a job on a hosted runner",
                     self.module_id
                 ))
             }
@@ -1808,6 +1811,46 @@ fn log_caller_detached(stream: &JobStream) {
         stream.job_id,
         caller_detached_message(stream.hosted_state().as_ref())
     );
+}
+
+#[cfg(test)]
+mod hosted_test_tests {
+    use super::*;
+
+    // Managed settings carry no broker_url, so production relies on the
+    // default broker; --hosted and --boat-only must still be available there.
+    #[test]
+    fn hosted_runs_use_the_default_broker_when_no_broker_url_is_set() {
+        let config = Config::default();
+        assert!(config.broker_url.is_none());
+        assert!(Handler::new(config.clone())
+            .hosted_test_unavailable()
+            .is_some());
+        let handler =
+            Handler::new(config).with_account_tokens(Arc::new(crate::AccountTokens::new(
+                PathBuf::from("/nonexistent/connection.json"),
+                "motor".into(),
+            )));
+        assert_eq!(handler.hosted_test_unavailable(), None);
+    }
+
+    #[test]
+    fn the_fake_token_needs_an_explicit_broker_url() {
+        let config = Config {
+            broker_token_source: crate::config::BrokerTokenSource::Fake,
+            runner_instance: "test".into(),
+            ..Config::default()
+        };
+        let message = Handler::new(config.clone())
+            .hosted_test_unavailable()
+            .unwrap();
+        assert!(message.contains("no broker_url configured"), "{message}");
+        let configured = Config {
+            broker_url: Some("http://127.0.0.1:9".into()),
+            ..config
+        };
+        assert_eq!(Handler::new(configured).hosted_test_unavailable(), None);
+    }
 }
 
 #[cfg(test)]

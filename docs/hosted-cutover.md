@@ -117,9 +117,11 @@ No other job changes route.
 
 - Only a direct caller can ask for it, and only while `admit_direct_exec` is
   on. The agent's and scheduler's routes cannot: their requests ignore the key.
-- ck-motor needs `broker_url` and a usable broker token source (the account
-  vault, which the installed module always has). Without them the command
-  creates no job and exits 204 with `--hosted unavailable:` and the reason.
+- ck-motor needs a usable broker token source: the account vault, which the
+  installed module always has. It uses the production broker unless a
+  development launch config names another `broker_url`; a fake token needs
+  that explicit `broker_url`. Without a usable token source the command creates
+  no job and exits 204 with `--hosted unavailable:` and the reason.
 - The lease avoids no host (`avoid_host` is null) and is not retried for
   capacity: a `no_capacity` or `host_full` answer refuses at once.
 - The result returns as for any direct job: the command's exit code, with the
@@ -194,10 +196,10 @@ jobs do not begin on a direct build-server runner.
 3. Install the host agent and tenant VM. Keep caches on the persistent tenant
    disk; allow for a one-time rebuild. Complete the
    operator-only isolation and recovery qualification before taking real jobs.
-4. In that machine's ck-motor config, set `broker_url` to the production HTTPS
-   broker origin. Leave
-   `broker_token_source` absent (the default is `ck_account`). Reload/restart the
-   module using the normal deployment process. Never put the JWT in the config.
+4. ck-motor uses the production broker and the account vault by default, so
+   its managed settings need nothing for this. Only a development instance
+   names another broker, with `broker_url` in its `--dev-config` file. Never
+   put the JWT in any config.
 5. Run a small Linux job. Check the saved hosted route, placement, runtime cap,
    real command result and billing state. Confirm an account refusal returns a
    before-start terminal without SSH or local execution. Confirm Windows still
