@@ -715,8 +715,10 @@ mod tests {
             .unwrap();
         drop(connection);
         before.storage.run_sent(id, true).unwrap();
-        // The intermediate process observed TransferInterrupted, journaled that
-        // proof, and finished the old booking before it could persist the re-book.
+        // Simulate a process that crashed mid-recovery: the server had confirmed
+        // the upload was cut before the command started, that process saved the
+        // proof and finished the old booking, then stopped before saving the new
+        // booking.
         before.storage.save_interrupted_upload(id).unwrap();
         before
             .hosted_client(before.hosted_state(id).unwrap())

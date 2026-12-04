@@ -146,7 +146,9 @@ impl Spool {
         Ok(Self(path))
     }
 
-    /// Run under the storage lease, before this process can start any uploads.
+    /// Deletes every leftover transfer folder. Call it only at startup, while
+    /// this process holds the job store's exclusive lock and before it starts
+    /// any upload, so no folder still in use can be removed.
     pub(crate) fn sweep(parent: &Path) -> io::Result<()> {
         let entries = match fs::read_dir(parent) {
             Ok(entries) => entries,
