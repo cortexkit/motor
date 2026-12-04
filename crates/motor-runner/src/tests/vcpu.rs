@@ -312,15 +312,15 @@ fn cpu_reservations_release_on_terminal() {
                 .finish(request.job_id, Err(io::Error::other("unit lost")))
                 .unwrap(),
             "cancel" | "refusal" => {
-                runner
-                    .core
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .jobs
-                    .get_mut(&request.job_id)
-                    .unwrap()
-                    .state = JobState::Queued;
+                {
+                    let mut inner = runner.core.inner.lock().unwrap();
+                    let job = inner.jobs.get_mut(&request.job_id).unwrap();
+                    job.state = JobState::Queued;
+                    // The runner's dispatcher is live. A weight over the cap
+                    // keeps it from starting this queued job, and placing new
+                    // CPUs, before the cancel or refusal below reaches it.
+                    job.weight = 100;
+                }
                 if path == "cancel" {
                     runner.cancel(request.job_id).unwrap();
                 } else {
