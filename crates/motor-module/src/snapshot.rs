@@ -1397,6 +1397,7 @@ impl Snapshots {
         id: Uuid,
         held: &[RepositoryCandidates],
         dependency_capability: Option<&[GitDependencyCandidates]>,
+        cache: &crate::git_dependency_cache::Cache,
         network: bool,
     ) -> io::Result<(Vec<BundleManifest>, Vec<GitDependency>, Vec<BundleManifest>)> {
         // Retries reuse the job's spool, but each runner can need different bundles.
@@ -1409,6 +1410,7 @@ impl Snapshots {
             &self.tip_only_dependencies,
             dependency_capability,
             &cargo_home()?,
+            cache,
             &self.spool.0,
             &mut upload,
             id,
@@ -1575,6 +1577,7 @@ pub(crate) fn dependency_bundles(
     tip_only: &BTreeSet<(String, String)>,
     capability: Option<&[GitDependencyCandidates]>,
     home: &Path,
+    cache: &crate::git_dependency_cache::Cache,
     spool: &Path,
     upload: &mut Vec<BundleManifest>,
     id: Uuid,
@@ -1592,18 +1595,26 @@ pub(crate) fn dependency_bundles(
                 commits: vec![commit.clone()],
                 bundle: None,
             };
-            let cache = cached_commit(home, url, commit);
-            if let Some(cache) = &cache {
+            let runner_held = held
+                .iter()
+                .any(|h| h.url == *url && h.commits.contains(commit));
+            let cargo = cached_commit(home, url, commit);
+            let motor = if cargo.is_none() && !runner_held {
+                cache.find(url, commit, !optional && !network)?
+            } else {
+                None
+            };
+            let cached = cargo
+                .as_deref()
+                .or_else(|| motor.as_ref().map(|repo| repo.path.as_path()));
+            if let Some(cache) = cached {
                 if let Some(warning) = submodule_warning(cache, url, commit) {
                     tracing::warn!(job_id = %id, url, "{warning}");
                 }
             }
-            if !held
-                .iter()
-                .any(|h| h.url == *url && h.commits.contains(commit))
-            {
-                if let Some(cache) = cache {
-                    match dependency_bundle(&cache, url, commit, spool, upload.len() as u32) {
+            if !runner_held {
+                if let Some(cache) = cached {
+                    match dependency_bundle(cache, url, commit, spool, upload.len() as u32) {
                         Ok(manifest) => {
                             dependency.bundle = Some(manifest.clone());
                             upload.push(manifest);
@@ -2334,6 +2345,86 @@ mod tests {
     }
 
     #[test]
+    fn offline_locked_git_dependency_is_fetched_and_reused() {
+        let (_source_scratch, source, _, parent) = repository();
+        fs::write(source.join("source.txt"), "second revision").unwrap();
+        let commit = prepare_commit(&source, &parent);
+        git(&source, &["update-ref", "refs/heads/fetched", &commit]).unwrap();
+        let url = reqwest::Url::from_file_path(&source).unwrap().to_string();
+
+        let (scratch, checkout, spool, _) = repository();
+        fs::write(
+            checkout.join("Cargo.lock"),
+            format!("version=4\n[[package]]\nname='dependency'\nversion='0.1.0'\nsource='git+{url}#{commit}'\n"),
+        ).unwrap();
+        let home = scratch.join("empty-cargo-home");
+        let cache = crate::git_dependency_cache::Cache::new(&scratch).with_file_urls();
+        let cache_repo = scratch.join("git-deps").join(format!(
+            "{}.git",
+            &format!("{:x}", Sha256::digest(&url))[..16]
+        ));
+        for cold in [true, false] {
+            let snapshots = build_snapshots(&checkout, &checkout, &spool);
+            let mut upload = Vec::new();
+            let deps = dependency_bundles(
+                &snapshots.git_dependencies,
+                &snapshots.tip_only_dependencies,
+                Some(&[]),
+                &home,
+                &cache,
+                &snapshots.spool.0,
+                &mut upload,
+                Uuid::now_v7(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(deps.len(), 1);
+            assert_eq!(deps[0].url, url);
+            assert_eq!(deps[0].commits, std::slice::from_ref(&commit));
+            let bundle = deps[0].bundle.as_ref().expect("offline dependency bundle");
+            assert_eq!(upload, std::slice::from_ref(bundle));
+            assert_eq!(
+                git(&cache_repo, &["rev-parse", "--is-bare-repository"]).unwrap(),
+                "true"
+            );
+            assert_eq!(
+                git(&cache_repo, &["cat-file", "-t", &commit]).unwrap(),
+                "commit"
+            );
+
+            let empty = snapshots.spool.0.join("empty.git");
+            fs::create_dir(&empty).unwrap();
+            git(&empty, &["init", "--bare"]).unwrap();
+            let path = snapshots.spool.0.join(format!("bundle-{}", bundle.index));
+            git(&empty, &["bundle", "verify", text(&path).unwrap()]).unwrap();
+            git(
+                &empty,
+                &[
+                    "fetch",
+                    text(&path).unwrap(),
+                    &format!("refs/ck-motor/dep/{commit}"),
+                ],
+            )
+            .unwrap();
+            assert_eq!(git(&empty, &["rev-parse", "FETCH_HEAD^1"]).unwrap(), parent);
+            assert!(!home.exists(), "fetch wrote into Cargo's home");
+            if cold {
+                // There is no runner-held commit, and the second build can no
+                // longer fetch from the source. It must bundle the local copy.
+                fs::remove_dir_all(&source).unwrap();
+                File::open(&cache_repo)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+                    .unwrap();
+            } else {
+                assert!(
+                    fs::metadata(&cache_repo).unwrap().modified().unwrap() > std::time::UNIX_EPOCH
+                );
+            }
+        }
+    }
+
+    #[test]
     fn uncached_locked_git_dependency_is_left_to_network_jobs_cargo() {
         let (scratch, checkout, spool, commit) = repository();
         let url = "https://example.invalid/uncached.git";
@@ -2345,16 +2436,23 @@ mod tests {
         let snapshots = build_snapshots(&checkout, &checkout, &spool);
         assert!(snapshots.tip_only_dependencies.is_empty());
         let home = scratch.join("empty-cargo-home");
+        let cache = crate::git_dependency_cache::Cache::new(&scratch);
         let id = Uuid::now_v7();
         let captured = crate::logging::Captured::default();
         let _guard = crate::logging::scoped(captured.clone());
-        let declare = |held: &[GitDependencyCandidates], network| {
+        let declare = |held: &[GitDependencyCandidates], optional, network| {
             let mut upload = Vec::new();
+            let tip_only = if optional {
+                BTreeSet::from([(url.to_owned(), commit.clone())])
+            } else {
+                BTreeSet::new()
+            };
             let declarations = dependency_bundles(
                 &snapshots.git_dependencies,
-                &snapshots.tip_only_dependencies,
+                &tip_only,
                 Some(held),
                 &home,
+                &cache,
                 &snapshots.spool.0,
                 &mut upload,
                 id,
@@ -2366,20 +2464,28 @@ mod tests {
         };
 
         assert!(
-            declare(&[], true).is_empty(),
+            declare(&[], false, true).is_empty(),
             "network job declared uncached locked history"
         );
-        let offline = declare(&[], false);
-        assert_eq!(offline.len(), 1);
-        assert_eq!(offline[0].url, url);
-        assert_eq!(offline[0].commits, std::slice::from_ref(&commit));
-        assert!(offline[0].bundle.is_none());
+        assert!(
+            declare(&[], true, false).is_empty(),
+            "offline job declared uncached tip-only history"
+        );
         let held = [GitDependencyCandidates {
             url: url.into(),
             commits: vec![commit.clone()],
         }];
-        let network = declare(&held, true);
+        let offline = declare(&held, false, false);
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].url, url);
+        assert_eq!(offline[0].commits, std::slice::from_ref(&commit));
+        assert!(offline[0].bundle.is_none());
+        let network = declare(&held, false, true);
         assert_eq!(network, offline, "runner-held history is still declared");
+        assert!(
+            !scratch.join("git-deps").exists(),
+            "an ineligible dependency started a fetch"
+        );
 
         let output = captured.text();
         let skips: Vec<_> = output
@@ -2448,6 +2554,7 @@ mod tests {
             &tip_only,
             Some(&[]),
             &home,
+            &crate::git_dependency_cache::Cache::new(&scratch),
             &spool,
             &mut upload,
             Uuid::now_v7(),
@@ -2530,8 +2637,9 @@ mod tests {
         .unwrap_or_else(|failure| panic!("{}", failure.check));
         // Only the captured lockfile may select dependencies, not later caller edits.
         fs::write(sibling.join("Cargo.lock"), "invalid later lockfile").unwrap();
+        let motor_cache = crate::git_dependency_cache::Cache::new(&spool);
         let (_, dependencies, upload) = snapshots
-            .transfer_bundles(Uuid::now_v7(), &[], Some(&[]), false)
+            .transfer_bundles(Uuid::now_v7(), &[], Some(&[]), &motor_cache, false)
             .unwrap();
         assert_eq!(dependencies.len(), 1, "sibling dependency was not declared");
         assert_eq!(dependencies[0].url, url);
@@ -2549,7 +2657,7 @@ mod tests {
             commits: vec![commit],
         }];
         let (_, dependencies, _) = snapshots
-            .transfer_bundles(Uuid::now_v7(), &[], Some(&held), false)
+            .transfer_bundles(Uuid::now_v7(), &[], Some(&held), &motor_cache, false)
             .unwrap();
         assert!(dependencies[0].bundle.is_none());
     }
@@ -2603,6 +2711,7 @@ mod tests {
             &snapshots.tip_only_dependencies,
             Some(&[]),
             &home,
+            &crate::git_dependency_cache::Cache::new(&scratch),
             &snapshots.spool.0,
             &mut upload,
             Uuid::now_v7(),
@@ -2676,8 +2785,9 @@ mod tests {
         .unwrap();
         let snapshots = build_snapshots(&checkout, &checkout, &spool);
         let id = Uuid::now_v7();
+        let motor_cache = crate::git_dependency_cache::Cache::new(&scratch);
         let (workspace, dependencies, upload) = snapshots
-            .transfer_bundles(id, &[], Some(&[]), false)
+            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false)
             .unwrap();
         assert_eq!(workspace.len(), 1);
         assert_eq!(dependencies.len(), 1);
@@ -2705,7 +2815,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, spool.join("dependency-98.git")).unwrap();
 
         let (workspace, dependencies, upload) = snapshots
-            .transfer_bundles(id, &[], Some(&[]), false)
+            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false)
             .expect("a second transfer must regenerate the job's bundles");
         assert_eq!(workspace.len(), 1);
         assert_eq!(dependencies.len(), 1);

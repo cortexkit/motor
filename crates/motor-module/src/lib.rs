@@ -11,6 +11,7 @@ mod config;
 mod default_tip;
 mod diagnostics;
 mod engram_catalog;
+mod git_dependency_cache;
 mod health_cache;
 mod hosted;
 mod hosted_salt;
