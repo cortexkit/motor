@@ -151,12 +151,13 @@ async fn boat_finish_nonretry_statuses_and_restart_resume() {
         .is_some());
     drop(storage);
     status.store(200, Ordering::SeqCst);
-    // Reopening the real Motor and installing account credentials performs the
-    // same restart recovery used by the module, even with hosted routing off.
+    // Reopen the real Motor and run the restart recovery the module runs at
+    // startup once its connector is set, even with hosted routing off.
     let vault = crate::hosted::account::tests::FakeVault::new(vec![]);
     let motor = crate::Motor::open(config, &root)
         .unwrap()
         .with_account_tokens(vault.client());
+    motor.resume_finishes().await;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if motor.hosted_state(id).unwrap().finish_done {
