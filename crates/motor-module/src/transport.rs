@@ -1457,6 +1457,10 @@ struct HandshakeRecovery {
     down_for_ms: u64,
 }
 
+/// Per-endpoint handshake reachability, shared by every connection in this
+/// process. Background polls hit a down runner every few seconds, so only the
+/// first failure of an outage warns and the first success after it logs the
+/// recovery; handshakes for a specific job warn on every failure.
 #[derive(Default)]
 struct HandshakeReachability(HashMap<String, EndpointReachability>);
 
