@@ -674,7 +674,7 @@ async fn collect(
                 tokio::task::spawn_blocking(move || runtime.stop_job(&job, false, true))
                     .await?
                     .context("stop job VM after runner admission refusal")?;
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<bool, anyhow::Error>(false);
             }
             if terminal {
                 // Once acknowledged, the guest drains its reports, unmounts
@@ -686,7 +686,7 @@ async fn collect(
                     .expect("host lock")
                     .job_stop_intent(&claims.jti, false)
                     .context("record clean job VM stop before terminal acknowledgement")?;
-                let acknowledged = tokio::time::timeout(TERMINAL_ACK_TIMEOUT, async {
+                let ack_written = tokio::time::timeout(TERMINAL_ACK_TIMEOUT, async {
                     write_frame(
                         &mut *write.lock().await,
                         &json!({"type":"terminal_stored","jti":claims.jti}),
@@ -695,7 +695,7 @@ async fn collect(
                 })
                 .await
                 .is_ok_and(|result| result.is_ok());
-                if !acknowledged {
+                if !ack_written {
                     // The committed terminal still wins; a hard stop only
                     // quarantines the unfinished disk cleanup.
                     let runtime = runtime.clone();
@@ -704,7 +704,7 @@ async fn collect(
                         .await?
                         .context("stop job VM after terminal acknowledgement failed")?;
                 }
-                return Ok::<(), anyhow::Error>(());
+                return Ok(ack_written);
             }
         }
     };
@@ -716,12 +716,33 @@ async fn collect(
     };
     #[cfg(not(test))]
     let crashed = std::future::pending::<()>();
-    tokio::select! {
-        result = upload => result,
-        result = receive => result,
-        result = handover_notice => result,
-        _ = crashed => Ok(()),
+    let ack_written = tokio::select! {
+        result = upload => return result,
+        result = receive => result?,
+        result = handover_notice => return result,
+        _ = crashed => return Ok(()),
+    };
+    if ack_written {
+        drop(commands);
+        drop(pending);
+        // A successful Unix socket write only queues TerminalStored for
+        // Firecracker. If we close now, an in-flight guest heartbeat can hit
+        // EPIPE and reset the vsock before the acknowledgement reaches the
+        // runner. Let the runner close the stream after it reads the ack.
+        let _ = tokio::io::copy(&mut read, &mut tokio::io::sink()).await;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn collect_for_test(
+    runtime: &Arc<Runtime>,
+    claims: &Claims,
+    guest: std::os::unix::net::UnixStream,
+) -> Result<()> {
+    let store = runtime.job_stream(&claims.jti)?;
+    let (_tx, rx) = mpsc::channel(1);
+    collect(runtime, claims, &store, Some(guest), None, rx).await
 }
 
 // Host settlement can be committed before the collector drains its final

@@ -719,6 +719,55 @@ fn replay_quarantine_releases_final_hold_and_survives_restart() {
 }
 
 #[tokio::test]
+async fn terminal_ack_keeps_relay_open_for_an_in_flight_guest_heartbeat() {
+    let (runtime, _, _) = fixture();
+    let c = claims(JOB);
+    let id = claim(&runtime, &c);
+    let now = unix_ms();
+    {
+        let mut host = runtime.host.lock().unwrap();
+        boot_at(&mut host, JOB, now);
+        host.job_runner_hello(JOB).unwrap();
+        host.delivered(id).unwrap();
+    }
+    let (relay, guest) = UnixStream::pair().unwrap();
+    guest.set_nonblocking(true).unwrap();
+    let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+    let records = records();
+    let mut terminal = crate::replay::decode(&records[5]).unwrap();
+    terminal["last_seq"] = json!(0);
+    guest.write_all(&records[0]).await.unwrap();
+    write_frame(&mut guest, &terminal).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let collector = stream::collect_for_test(&runtime, &c, relay);
+        tokio::pin!(collector);
+        // Poll the collector first, on the same thread, so if it returns and
+        // closes the relay when it writes the ack, that happens before the
+        // simulated Firecracker peer reads the ack or forwards a heartbeat.
+        let (ack, collector_finished) = tokio::select! {
+            biased;
+            result = &mut collector => {
+                result.unwrap();
+                (guest_frame(&mut guest).await, true)
+            }
+            ack = guest_frame(&mut guest) => (ack, false),
+        };
+        assert_eq!(ack, json!({"type":"terminal_stored","jti":JOB}));
+        // Hold the ack at the proxy while forwarding an already queued guest
+        // write. Firecracker would reset the vsock if this write got EPIPE.
+        write_frame(&mut guest, &json!({"type":"heartbeat"}))
+            .await
+            .expect("the relay must still accept guest writes before the runner consumes the ack");
+        assert!(!collector_finished);
+        drop(guest);
+        collector.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn detached_caller_retains_raw_output_returns_terminal_and_one_usage_across_poweroff_and_restart(
 ) {
     let (runtime, fake, storage) = fixture();
