@@ -1,10 +1,20 @@
-use super::{
-    open_for_request, probe_windows_status, windows_busy, Motor, PlacementQueue, WindowsMove,
-    WINDOWS_PROBE_TIMEOUT,
+use super::{open_for_request, Motor, PlacementQueue, WindowsMove};
+use crate::transport::{Channel, Incoming};
+use motor_protocol::{
+    Frame, RefusalReason, RunnerStatusReply, Uuid, WithdrawOutcome, QUEUE_MOVE_REASON,
 };
-use crate::transport::Incoming;
-use motor_protocol::{Frame, RefusalReason, Uuid, WithdrawOutcome, QUEUE_MOVE_REASON};
-use std::io;
+use std::{io, time::Duration};
+
+pub(crate) const WINDOWS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl PlacementQueue {
+    pub(super) fn last_windows_runner(&self, configured: usize) -> Option<usize> {
+        match &self.windows_memory {
+            Some(memory) => memory.candidates.last().copied(),
+            None => configured.checked_sub(1),
+        }
+    }
+}
 
 impl Motor {
     pub(super) fn windows_placement_memory(
@@ -216,6 +226,48 @@ impl Motor {
 
 pub(super) fn windows_memory_fits(reported_mib: Option<u64>, requested_mib: Option<u64>) -> bool {
     requested_mib.is_none_or(|requested| reported_mib.is_some_and(|reported| reported >= requested))
+}
+
+// A before-start refusal releases this destination, not the job's shared wait
+// budget. Treat the last runner like every other runner so a later pass can
+// use capacity that freed up elsewhere.
+pub(super) fn windows_retryable_refusal(reason: &RefusalReason, detail: Option<&str>) -> bool {
+    matches!(
+        reason,
+        RefusalReason::Unreachable | RefusalReason::RunnerDraining | RefusalReason::RunnerFull
+    ) || (*reason == RefusalReason::WorkspaceSetupFailed && windows_slot_busy(detail))
+}
+
+fn windows_slot_busy(detail: Option<&str>) -> bool {
+    detail.is_some_and(|detail| {
+        detail == "windows_slot_busy"
+            || detail.starts_with("windows_slot_busy:")
+            || detail.ends_with(": windows_slot_busy")
+            || detail.contains(": windows_slot_busy:")
+    })
+}
+
+pub(super) fn windows_busy(status: &RunnerStatusReply, max_concurrent: usize) -> bool {
+    status
+        .health
+        .as_ref()
+        .is_some_and(|health| health.admission_blocked.is_some())
+        || status
+            .running_jobs
+            .len()
+            .saturating_add(status.queue_depth as usize)
+            >= max_concurrent
+        || status.health.as_ref().is_some_and(
+            |h| matches!((h.permits_held, h.permits_cap), (Some(held), Some(cap)) if held >= cap),
+        )
+}
+
+pub(super) async fn probe_windows_status(channel: &mut Channel) -> io::Result<RunnerStatusReply> {
+    channel.send(Frame::Status).await?;
+    match channel.next().await {
+        Ok(Incoming::Frame(Frame::StatusReply(status))) => Ok(status),
+        _ => Err(io::Error::other("Windows runner status unavailable")),
+    }
 }
 
 pub(super) fn windows_memory_refusal<'a>(
