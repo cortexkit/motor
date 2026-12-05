@@ -3,9 +3,44 @@ use crate::transport::{Channel, Incoming};
 use motor_protocol::{
     Frame, RefusalReason, RunnerStatusReply, Uuid, WithdrawOutcome, QUEUE_MOVE_REASON,
 };
-use std::{io, time::Duration};
+use std::{collections::BTreeMap, io, time::Duration};
 
 pub(crate) const WINDOWS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy)]
+pub(super) enum WindowsRunnerWait {
+    Busy,
+    Unreachable,
+    Unavailable,
+}
+
+impl WindowsRunnerWait {
+    pub(super) fn from_refusal(reason: &RefusalReason, detail: Option<&str>) -> Self {
+        match reason {
+            RefusalReason::RunnerFull => Self::Busy,
+            RefusalReason::WorkspaceSetupFailed if windows_slot_busy(detail) => Self::Busy,
+            RefusalReason::Unreachable => Self::Unreachable,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+fn bounded_windows_slot_detail(reports: &str) -> String {
+    const LIMIT: usize = 119;
+    let mut detail = format!("waiting for a Windows runner ({reports})");
+    if detail.len() > LIMIT {
+        // Prefer dropping whole entries to cutting off a runner's state.
+        let cutoff = detail.floor_char_boundary(LIMIT - "; ...)".len());
+        if let Some(end) = detail[..cutoff].rfind("; ") {
+            detail.truncate(end);
+            detail.push_str("; ...)");
+        } else {
+            detail.truncate(cutoff);
+            detail.push_str("...)");
+        }
+    }
+    detail
+}
 
 impl PlacementQueue {
     pub(super) fn last_windows_runner(&self, configured: usize) -> Option<usize> {
@@ -14,9 +49,43 @@ impl PlacementQueue {
             None => configured.checked_sub(1),
         }
     }
+
+    pub(super) fn note_windows_wait(&mut self, index: Option<usize>, wait: WindowsRunnerWait) {
+        if let Some(index) = index {
+            self.windows_wait.insert(index, wait);
+        }
+    }
 }
 
 impl Motor {
+    pub(super) fn windows_slot_wait_detail(
+        &self,
+        reports: BTreeMap<usize, WindowsRunnerWait>,
+    ) -> Option<String> {
+        if !reports.values().any(|wait| {
+            matches!(
+                wait,
+                WindowsRunnerWait::Busy | WindowsRunnerWait::Unreachable
+            )
+        }) {
+            return None;
+        }
+        let reports = reports
+            .into_iter()
+            .map(|(index, wait)| {
+                let name = &self.config.windows_runners[index].name;
+                let state = match wait {
+                    WindowsRunnerWait::Busy => "busy",
+                    WindowsRunnerWait::Unreachable => "not answering",
+                    WindowsRunnerWait::Unavailable => "unavailable",
+                };
+                format!("{name} {state}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(bounded_windows_slot_detail(&reports))
+    }
+
     pub(super) fn windows_placement_memory(
         &self,
         request: &motor_protocol::RunRequest,
@@ -283,4 +352,20 @@ pub(super) fn windows_memory_refusal<'a>(
         .collect::<Vec<_>>()
         .join(", ");
     format!("no Windows runner fits the requested {requested_mib} MiB (reported job VM memory: {reports})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_windows_slot_detail;
+
+    #[test]
+    fn slot_wait_detail_truncates_at_a_runner_boundary() {
+        let reports = (1..=8)
+            .map(|index| format!("runner-{index} not answering"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let detail = bounded_windows_slot_detail(&reports);
+        assert_eq!(detail, "waiting for a Windows runner (runner-1 not answering; runner-2 not answering; runner-3 not answering; ...)");
+        assert!(detail.len() < 120);
+    }
 }

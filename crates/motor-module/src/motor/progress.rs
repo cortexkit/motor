@@ -20,7 +20,13 @@ struct Phase {
     kind: ProgressPhase,
     started: Instant,
     upload: Option<UploadCount>,
-    windows_memory_detail: Option<String>,
+    windows_placement_detail: Option<WindowsPlacementDetail>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum WindowsPlacementDetail {
+    Memory(String),
+    Slots(String),
 }
 
 #[derive(Clone)]
@@ -141,7 +147,7 @@ impl Reporter {
                 kind: ProgressPhase::PlacementWait,
                 started: Instant::now(),
                 upload: None,
-                windows_memory_detail,
+                windows_placement_detail: windows_memory_detail.map(WindowsPlacementDetail::Memory),
             },
             None,
         )
@@ -156,11 +162,28 @@ impl Reporter {
     }
 
     pub(crate) fn phase(&self, kind: ProgressPhase) {
-        self.phase_with_windows_memory_detail(kind, None);
+        self.phase_with_windows_placement_detail(kind, None);
+    }
+
+    pub(super) fn windows_placement_detail(&self) -> Option<WindowsPlacementDetail> {
+        self.phase
+            .borrow()
+            .as_ref()?
+            .windows_placement_detail
+            .clone()
     }
 
     pub(super) fn windows_memory_detail(&self) -> Option<String> {
-        self.phase.borrow().as_ref()?.windows_memory_detail.clone()
+        match self
+            .phase
+            .borrow()
+            .as_ref()?
+            .windows_placement_detail
+            .as_ref()?
+        {
+            WindowsPlacementDetail::Memory(detail) => Some(detail.clone()),
+            WindowsPlacementDetail::Slots(_) => None,
+        }
     }
 
     pub(crate) fn report_hosted_lease_refusal(&self, reason: String) {
@@ -171,15 +194,15 @@ impl Reporter {
         self.hosted_lease_wait_reason.borrow().clone()
     }
 
-    pub(super) fn phase_with_windows_memory_detail(
+    pub(super) fn phase_with_windows_placement_detail(
         &self,
         kind: ProgressPhase,
-        windows_memory_detail: Option<String>,
+        windows_placement_detail: Option<WindowsPlacementDetail>,
     ) {
         self.phase.send_if_modified(|current| {
             if let Some(phase) = current.as_mut().filter(|phase| phase.kind == kind) {
-                if phase.windows_memory_detail != windows_memory_detail {
-                    phase.windows_memory_detail = windows_memory_detail;
+                if phase.windows_placement_detail != windows_placement_detail {
+                    phase.windows_placement_detail = windows_placement_detail;
                     return true;
                 }
                 return false;
@@ -188,7 +211,7 @@ impl Reporter {
                 kind,
                 started: Instant::now(),
                 upload: None,
-                windows_memory_detail,
+                windows_placement_detail,
             });
             true
         });
@@ -211,7 +234,7 @@ impl Reporter {
                 sent: sent.clone(),
                 total,
             }),
-            windows_memory_detail: None,
+            windows_placement_detail: None,
         }));
         Some(Upload {
             reporter: self,
@@ -279,11 +302,16 @@ impl Reporter {
 
     fn record(&self, phase: &Phase, upload: Option<(u64, u64)>) -> StreamRecord {
         let elapsed = u64::try_from(phase.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // Placement details use configured runner names and memory counts, not
+        // Placement details use configured runner names and observed states, not
         // endpoints or caller-supplied text.
         let detail = phase
-            .windows_memory_detail
-            .clone()
+            .windows_placement_detail
+            .as_ref()
+            .map(|detail| match detail {
+                WindowsPlacementDetail::Memory(text) | WindowsPlacementDetail::Slots(text) => {
+                    text.clone()
+                }
+            })
             .or_else(|| match phase.kind {
                 ProgressPhase::PlacementWait => {
                     Some(format!("waiting for a host with {} free vCPUs", self.vcpus))

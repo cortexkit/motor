@@ -1174,6 +1174,59 @@ async fn windows_no_memory_placement_progress_still_names_vcpus() {
     assert_windows_placement_cancelled(&motor, stream).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn ordered_windows_placement_progress_names_busy_then_unreachable() {
+    assert_windows_placement_progress(
+        5,
+        1,
+        "waiting for a Windows runner (ally busy; narli not answering)",
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordered_windows_placement_progress_names_unreachable_then_busy() {
+    assert_windows_placement_progress(
+        1,
+        2,
+        "waiting for a Windows runner (ally not answering; narli busy)",
+    )
+    .await;
+}
+
+async fn assert_windows_placement_progress(ally_behavior: usize, last_behavior: usize, wait: &str) {
+    let f = Fixture::new(Cut::None, 28).await;
+    let peer = RoutingPeer::new(&f);
+    peer.ally_behavior.store(ally_behavior, Ordering::SeqCst);
+    peer.last_behavior.store(last_behavior, Ordering::SeqCst);
+    let mut config = ordered(f.config.clone());
+    config.windows_runners[1].name = "narli".into();
+    let motor = peer.motor(config);
+    let mut request = f
+        .request("true")
+        .with_platform(Platform::Windows)
+        .with_progress(true);
+    // The test handshake takes three seconds, but display updates are
+    // rate-limited across phases. Allow several placement backoffs so one is reported.
+    request.queue_wait_limit_s = Some(30);
+    let records = collect(motor.run(request).unwrap()).await;
+    let progress: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            StreamRecord::Progress(progress) => Some((progress.phase(), progress.detail())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        progress.contains(&(&ProgressPhase::Connect, Some("connecting to a runner"))),
+        "missing connection progress: {progress:?}"
+    );
+    assert!(
+        progress.contains(&(&ProgressPhase::PlacementWait, Some(wait))),
+        "missing placement detail {wait:?}: {progress:?}"
+    );
+}
+
 #[tokio::test]
 async fn ordered_windows_local_slot_reservation_falls_through_and_last_runner_queues() {
     let f = Fixture::new(Cut::None, 28).await;

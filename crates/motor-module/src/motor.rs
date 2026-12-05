@@ -8,6 +8,7 @@ use crate::{
 };
 use motor_protocol::*;
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -105,10 +106,11 @@ mod upload_activity_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod upload_cancel_tests;
 mod windows_placement;
+use progress::WindowsPlacementDetail;
 pub(crate) use windows_placement::WINDOWS_PROBE_TIMEOUT;
 use windows_placement::{
     probe_windows_status, windows_busy, windows_memory_fits, windows_memory_refusal,
-    windows_retryable_refusal,
+    windows_retryable_refusal, WindowsRunnerWait,
 };
 
 struct Submission {
@@ -146,6 +148,7 @@ struct PlacementQueue {
     retry_delay: Duration,
     windows_move: Option<WindowsMove>,
     windows_memory: Option<WindowsMemoryPlacement>,
+    windows_wait: BTreeMap<usize, WindowsRunnerWait>,
 }
 
 struct WindowsMemoryPlacement {
@@ -1365,6 +1368,7 @@ impl Motor {
                             requested_mib,
                             candidates: Vec::new(),
                         }),
+                    windows_wait: BTreeMap::new(),
                 }
             });
         // A zero queue budget still permits one immediate admission attempt.
@@ -1373,9 +1377,9 @@ impl Motor {
             if let Some(queue) = &mut placement_queue {
                 let delayed = queue.retry_at.is_some();
                 if let Some(retry_at) = queue.retry_at.take() {
-                    progress.phase_with_windows_memory_detail(
+                    progress.phase_with_windows_placement_detail(
                         ProgressPhase::PlacementWait,
-                        progress.windows_memory_detail(),
+                        progress.windows_placement_detail(),
                     );
                     tokio::select! {
                         biased;
@@ -1405,9 +1409,11 @@ impl Motor {
                     .as_mut()
                     .filter(|memory| memory.candidates.is_empty())
                 {
-                    progress.phase_with_windows_memory_detail(
+                    progress.phase_with_windows_placement_detail(
                         ProgressPhase::Connect,
-                        progress.windows_memory_detail(),
+                        progress
+                            .windows_memory_detail()
+                            .map(WindowsPlacementDetail::Memory),
                     );
                     let reports = tokio::select! {
                         biased;
@@ -1445,9 +1451,11 @@ impl Motor {
                                 .await;
                         }
                         // A nonresponse is not evidence that the runner is too small.
-                        progress.phase_with_windows_memory_detail(
+                        progress.phase_with_windows_placement_detail(
                             ProgressPhase::PlacementWait,
-                            Some(self.windows_memory_wait_detail(requested_mib, &reports)),
+                            Some(WindowsPlacementDetail::Memory(
+                                self.windows_memory_wait_detail(requested_mib, &reports),
+                            )),
                         );
                         queue.retry_at = Some(tokio::time::Instant::now() + queue.retry_delay);
                         first_attempt = false;
@@ -1520,6 +1528,16 @@ impl Motor {
                 }
                 queue.run_sent = false;
                 if queue.windows_move.is_none() && (windows_last || !queue.cycle_windows) {
+                    let reports = std::mem::take(&mut queue.windows_wait);
+                    if let Some(detail) = self.windows_slot_wait_detail(reports) {
+                        progress.phase_with_windows_placement_detail(
+                            ProgressPhase::PlacementWait,
+                            Some(match progress.windows_placement_detail() {
+                                Some(memory @ WindowsPlacementDetail::Memory(_)) => memory,
+                                _ => WindowsPlacementDetail::Slots(detail),
+                            }),
+                        );
+                    }
                     // Back off between Windows passes, or before retrying a
                     // single endpoint. A signing hint can extend this delay.
                     let backoff = tokio::time::Instant::now() + queue.retry_delay;
@@ -1635,6 +1653,9 @@ impl Motor {
         let windows_runner_index = windows_runner
             .as_ref()
             .and_then(|runner| self.windows_runner_named(&runner.name));
+        if let Some(queue) = placement_queue.as_mut() {
+            queue.note_windows_wait(windows_runner_index, WindowsRunnerWait::Unavailable);
+        }
         let configured = self.config.windows_runners.len();
         let last_windows_runner = placement_queue.as_ref().map_or_else(
             || configured.checked_sub(1),
@@ -1657,6 +1678,9 @@ impl Motor {
             match self.windows_slots[index].clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
                 Err(_) => {
+                    if let Some(queue) = placement_queue.as_mut() {
+                        queue.note_windows_wait(Some(index), WindowsRunnerWait::Busy);
+                    }
                     return Ok(true);
                 }
             }
@@ -1845,6 +1869,12 @@ impl Motor {
                         && (has_next_windows_runner
                             || windows_retryable_refusal(&reason, detail.as_deref()))
                     {
+                        if let Some(queue) = placement_queue.as_mut() {
+                            queue.note_windows_wait(
+                                windows_runner_index,
+                                WindowsRunnerWait::from_refusal(&reason, detail.as_deref()),
+                            );
+                        }
                         return Ok(true);
                     }
                     return self
@@ -1992,6 +2022,12 @@ impl Motor {
                 }
                 Err(_) => {
                     if explicit_windows {
+                        if let Some(queue) = placement_queue.as_mut() {
+                            queue.note_windows_wait(
+                                windows_runner_index,
+                                WindowsRunnerWait::Unreachable,
+                            );
+                        }
                         return Ok(true);
                     }
                     return self
@@ -2228,6 +2264,9 @@ impl Motor {
                     self.log_hosted_failure(id, "admission", "accepted platform mismatch");
                     self.cancel(CancelRequest::new(id)).await?;
                 }
+                if let Some(queue) = placement_queue.as_mut() {
+                    queue.windows_wait.clear();
+                }
                 // The caller already holds this job's acceptance from its first
                 // build-server submission. Neither a spill to a hosted runner
                 // nor a resubmission is a second job.
@@ -2270,6 +2309,10 @@ impl Motor {
                     && windows_retryable_refusal(&reason, detail.as_deref())
                 {
                     if let Some(queue) = placement_queue.as_mut() {
+                        queue.note_windows_wait(
+                            windows_runner_index,
+                            WindowsRunnerWait::from_refusal(&reason, detail.as_deref()),
+                        );
                         queue.retry_delay = queue
                             .retry_delay
                             .max(Duration::from_millis(refusal.retry_after_ms.unwrap_or(0)));
@@ -3757,18 +3800,36 @@ impl Motor {
                             .await
                             .map(|_| false);
                     }
-                    if terminal.ran == Some(Ran::None)
-                        && matches!(&terminal.outcome, Outcome::RefusedBeforeStart { reason }
-                            if windows_retryable_refusal(reason, terminal.refusal_detail.as_deref()))
-                    {
-                        if let Some(queue) = placement_queue.as_mut().filter(|queue| {
-                            queue.cycle_windows && (queue.windows.is_some() || !self.pending(id))
-                        }) {
-                            queue.retry_delay = queue
-                                .retry_delay
-                                .max(Duration::from_millis(terminal.retry_after_ms.unwrap_or(0)));
-                            return Ok(true);
+                    let windows_refusal = match &terminal.outcome {
+                        Outcome::RefusedBeforeStart { reason }
+                            if terminal.ran == Some(Ran::None)
+                                && windows_retryable_refusal(
+                                    reason,
+                                    terminal.refusal_detail.as_deref(),
+                                ) =>
+                        {
+                            Some(reason)
                         }
+                        _ => None,
+                    };
+                    if let Some((queue, reason)) = placement_queue
+                        .as_mut()
+                        .zip(windows_refusal)
+                        .filter(|(queue, _)| {
+                            queue.cycle_windows && (queue.windows.is_some() || !self.pending(id))
+                        })
+                    {
+                        queue.note_windows_wait(
+                            self.windows_runner_index(id),
+                            WindowsRunnerWait::from_refusal(
+                                reason,
+                                terminal.refusal_detail.as_deref(),
+                            ),
+                        );
+                        queue.retry_delay = queue
+                            .retry_delay
+                            .max(Duration::from_millis(terminal.retry_after_ms.unwrap_or(0)));
+                        return Ok(true);
                     }
                     // A retry is safe only when the runner proves the command never started.
                     if !matches!(terminal.outcome, Outcome::RefusedBeforeStart { .. }) {
