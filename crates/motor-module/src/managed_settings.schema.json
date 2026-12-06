@@ -1,58 +1,69 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Remote Builds",
   "type": "object",
   "unevaluatedProperties": false,
   "x-ck-apply": "live",
   "x-ck-layers": ["user"],
   "properties": {
     "admit_direct_exec": {
+      "title": "Direct runs from local programs",
       "type": "boolean",
       "description": "Allow local programs running as your user, including terminals and scripts, to start remote jobs. A caller can follow and cancel only jobs it started or whose secret it holds.",
       "default": false
     },
     "direct_exec_max_timeout_secs": {
+      "title": "Longest direct-run timeout (seconds)",
       "type": "integer",
       "description": "The longest timeout, in seconds, a direct run can request. Runs with a longer timeout are refused before uploading files.",
       "minimum": 0,
       "default": 7200
     },
     "network_routing": {
+      "title": "Internet access for Linux jobs",
       "type": "boolean",
       "description": "Allow Linux jobs that ask for outbound internet access to use it. A job with network access can send anything it can read to the internet.",
       "default": false
     },
     "memory_sizes": {
+      "title": "Job memory sizes",
       "type": "boolean",
       "description": "Let Linux and Windows jobs ask for a memory size in whole GiB. On Windows this picks a runner with enough memory rather than resizing it.",
       "default": false
     },
     "allow_named_ignored_files": {
+      "title": "Named Git-ignored files",
       "type": "boolean",
       "description": "Let callers explicitly name files Git ignores for a job to include. Ignored files that aren't named are never sent.",
       "default": false
     },
     "worktree_roots": {
+      "title": "Task worktree folders",
       "type": "array",
       "description": "Absolute paths to folders that hold short-lived task worktrees. A remote copy of a checkout under one of these folders is removed sooner when idle.",
       "default": [],
       "items": {
+        "title": "Worktree folder",
         "type": "string",
         "description": "An absolute path to a folder containing task worktrees.",
         "x-ck-required": true
       }
     },
     "windows_runners": {
+      "title": "Windows runners",
       "type": "array",
       "description": "Windows machines to send jobs to, in the order to try them. Changes apply when Remote Builds restarts.",
       "default": [],
       "x-ck-apply": "module_restart",
       "items": {
+        "title": "Windows runner",
         "type": "object",
         "description": "A Windows runner.",
         "x-ck-required": true,
         "unevaluatedProperties": false,
         "properties": {
           "name": {
+            "title": "Name",
             "type": "string",
             "description": "A unique runner name using letters, digits, dots, underscores or hyphens.",
             "x-ck-required": true
@@ -60,6 +71,7 @@
           "host": { "$ref": "#/$defs/host" },
           "port": { "$ref": "#/$defs/port" },
           "user": {
+            "title": "Runner account",
             "type": "string",
             "description": "The dedicated runner account on the Windows machine.",
             "x-ck-required": true
@@ -67,11 +79,13 @@
           "host_key": { "$ref": "#/$defs/host_key" },
           "instance": { "$ref": "#/$defs/instance" },
           "state_root": {
+            "title": "State folder",
             "type": "string",
             "description": "The runner's state folder, as an absolute path or a drive-letter path with forward slashes, such as C:/ProgramData/MotorRunner/state.",
             "x-ck-required": true
           },
           "max_concurrent": {
+            "title": "Jobs at once",
             "type": "integer",
             "description": "How many jobs to send to this runner at once.",
             "minimum": 1,
@@ -81,6 +95,7 @@
       }
     },
     "macos_runner": {
+      "title": "macOS runner",
       "type": "object",
       "description": "The Mac to send macOS jobs to. Changes apply when Remote Builds restarts.",
       "x-ck-required": false,
@@ -90,6 +105,7 @@
         "host": { "$ref": "#/$defs/host" },
         "port": { "$ref": "#/$defs/port" },
         "user": {
+          "title": "Runner account",
           "type": "string",
           "description": "The motor account created by the macOS runner installer.",
           "enum": ["motor"],
@@ -98,6 +114,7 @@
         "host_key": { "$ref": "#/$defs/host_key" },
         "instance": { "$ref": "#/$defs/instance" },
         "state_root": {
+          "title": "State folder",
           "type": "string",
           "description": "The runner's state folder on the Mac, as an absolute path.",
           "x-ck-required": true
@@ -107,11 +124,13 @@
   },
   "$defs": {
     "host": {
+      "title": "Host",
       "type": "string",
       "description": "The runner machine's host name or address.",
       "x-ck-required": true
     },
     "port": {
+      "title": "SSH port",
       "type": "integer",
       "description": "The machine's SSH port.",
       "minimum": 1,
@@ -119,11 +138,13 @@
       "default": 22
     },
     "host_key": {
+      "title": "SSH host key",
       "type": "string",
       "description": "The runner machine's SSH host public key as one OpenSSH line. A machine presenting a different key is refused.",
       "x-ck-required": true
     },
     "instance": {
+      "title": "Instance name",
       "type": "string",
       "description": "The runner instance name used during installation, using letters, digits, underscores or hyphens. The macOS instance must differ from each Windows instance.",
       "x-ck-required": true
