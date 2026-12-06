@@ -8,12 +8,14 @@
   "properties": {
     "admit_direct_exec": {
       "title": "Direct runs from local programs",
+      "x-ck-level": "advanced",
       "type": "boolean",
       "description": "Allow local programs running as your user, including terminals and scripts, to start remote jobs. A caller can follow and cancel only jobs it started or whose secret it holds.",
       "default": false
     },
     "direct_exec_max_timeout_secs": {
       "title": "Longest direct-run timeout (seconds)",
+      "x-ck-level": "advanced",
       "type": "integer",
       "description": "The longest timeout, in seconds, a direct run can request. Runs with a longer timeout are refused before uploading files.",
       "minimum": 0,
@@ -21,24 +23,28 @@
     },
     "network_routing": {
       "title": "Internet access for Linux jobs",
+      "x-ck-level": "simple",
       "type": "boolean",
       "description": "Allow Linux jobs that ask for outbound internet access to use it. A job with network access can send anything it can read to the internet.",
       "default": false
     },
     "memory_sizes": {
       "title": "Job memory sizes",
+      "x-ck-level": "advanced",
       "type": "boolean",
       "description": "Let Linux and Windows jobs ask for a memory size in whole GiB. On Windows this picks a runner with enough memory rather than resizing it.",
       "default": false
     },
     "allow_named_ignored_files": {
       "title": "Named Git-ignored files",
+      "x-ck-level": "advanced",
       "type": "boolean",
       "description": "Let callers explicitly name files Git ignores for a job to include. Ignored files that aren't named are never sent.",
       "default": false
     },
     "worktree_roots": {
       "title": "Task worktree folders",
+      "x-ck-level": "advanced",
       "type": "array",
       "description": "Absolute paths to folders that hold short-lived task worktrees. A remote copy of a checkout under one of these folders is removed sooner when idle.",
       "default": [],
@@ -51,6 +57,7 @@
     },
     "windows_runners": {
       "title": "Windows runners",
+      "x-ck-level": "expert",
       "type": "array",
       "description": "Windows machines to send jobs to, in the order to try them. Changes apply when Remote Builds restarts.",
       "default": [],
@@ -96,6 +103,7 @@
     },
     "macos_runner": {
       "title": "macOS runner",
+      "x-ck-level": "expert",
       "type": "object",
       "description": "The Mac to send macOS jobs to. Changes apply when Remote Builds restarts.",
       "x-ck-required": false,
