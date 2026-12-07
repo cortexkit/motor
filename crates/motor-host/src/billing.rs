@@ -1134,10 +1134,12 @@ impl Host {
             accept_until_ms: snapshot.accept_until_ms,
         };
         next.nonces.retain(|_, until| *until >= now_s);
-        // A removed tenant's closure record names its account; it goes on
-        // the same schedule as that account's billing records.
-        next.closed
-            .retain(|_, c| c.removed_ms.is_none_or(|removed| removed >= cutoff));
+        // A removed shared tenant's binding is gone. Per-job closure records
+        // have no binding to remove and must keep fencing new Run claims.
+        next.closed.retain(|key, c| {
+            crate::closure::account_closure_key(key)
+                || c.removed_ms.is_none_or(|removed| removed >= cutoff)
+        });
         for job in &expired {
             if let Some(execution) = next.per_job.executions.get_mut(job) {
                 execution.final_replay_reservation_bytes = None;

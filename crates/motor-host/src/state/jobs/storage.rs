@@ -29,6 +29,9 @@ pub struct Disk {
     pub growth_reservation_bytes: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub evicting: bool,
+    /// Closure owns the retry schedule for this deletion intent, not eviction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closure_deletion: bool,
 }
 impl Disk {
     pub fn new(cap_bytes: u64, last_used_ms: u64) -> Self {
@@ -37,7 +40,29 @@ impl Disk {
             last_used_ms,
             growth_reservation_bytes: cap_bytes,
             evicting: false,
+            closure_deletion: false,
         }
+    }
+}
+
+impl WorkspaceDisk {
+    pub(crate) fn workspace_deletion_pending(&self) -> bool {
+        !self.deleted || self.storage.as_ref().is_some_and(|s| s.evicting)
+    }
+
+    pub(crate) fn workspace_deletion_idle(&self) -> bool {
+        self.attached_job.is_none() && self.queue.is_empty() && self.recovery.is_none()
+    }
+}
+
+pub(crate) struct WorkspaceDeletion {
+    account: String,
+    disk_id: String,
+}
+
+impl WorkspaceDeletion {
+    pub(crate) fn delete(&self, control: &dyn crate::helper::Control) -> anyhow::Result<()> {
+        control.delete_workspace(&self.account, &self.disk_id)
     }
 }
 
@@ -325,11 +350,10 @@ impl Host {
             .filter(|(id, disk)| {
                 id.as_str() != protected
                     && !attempted.contains(id.as_str())
-                    && (!disk.deleted || disk.storage.as_ref().is_some_and(|s| s.evicting))
-                    && disk.attached_job.is_none()
-                    && disk.queue.is_empty()
+                    && disk.workspace_deletion_pending()
+                    && disk.workspace_deletion_idle()
+                    && !disk.storage.as_ref().is_some_and(|s| s.closure_deletion)
                     && !disk.quarantined
-                    && disk.recovery.is_none()
                     && !self
                         .snapshot
                         .per_job
@@ -338,47 +362,29 @@ impl Host {
                         .any(|e| !e.ended && e.disk_id == **id)
             })
             .min_by_key(|(id, disk)| (disk.storage.as_ref().map_or(0, |s| s.last_used_ms), *id));
-        let Some((id, disk)) = idle else {
+        let Some((id, _)) = idle else {
             return Ok(false);
         };
-        let (id, account) = (id.clone(), disk.sub.clone());
+        let id = id.clone();
         attempted.insert(id.clone());
         let before = control
             .available_bytes()
             .map_err(|_| RefusalCause::Storage)?;
-        let mut intent = self.snapshot.clone();
-        let disk = intent.per_job.disks.get_mut(&id).unwrap();
-        disk.deleted = true;
-        disk.have.clear();
-        let storage = disk.storage.get_or_insert_with(|| Disk::new(0, 0));
-        storage.evicting = true;
-        storage.growth_reservation_bytes = 0;
-        // Fence selection and have replies before the helper deletes anything.
-        // A crash leaves an idempotent deletion intent, never a reusable disk.
-        self.save(intent)?;
+        let deletion = self.begin_workspace_deletion(&id, false)?;
         next.per_job
             .disks
             .insert(id.clone(), self.snapshot.per_job.disks[&id].clone());
-        if let Err(error) = control.delete_workspace(&account, &id) {
+        if let Err(error) = deletion.delete(control) {
             // The helper may still hold a VM the host has not re-adopted.
             // Try other safe victims, but keep this disk marked deleted and
             // evicting so deletion can be retried.
             tracing::warn!(disk_id = id, %error, "workspace_disk_eviction_deferred");
             return Ok(true);
         }
-        let mut done = self.snapshot.clone();
-        done.per_job
-            .disks
-            .get_mut(&id)
-            .unwrap()
-            .storage
-            .as_mut()
-            .unwrap()
-            .evicting = false;
+        self.finish_workspace_deletion(&deletion)?;
         next.per_job
             .disks
-            .insert(id.clone(), done.per_job.disks[&id].clone());
-        self.save(done)?;
+            .insert(id.clone(), self.snapshot.per_job.disks[&id].clone());
         let after = control
             .available_bytes()
             .map_err(|_| RefusalCause::Storage)?;
@@ -388,5 +394,60 @@ impl Host {
             "workspace_disk_evicted"
         );
         Ok(true)
+    }
+
+    pub(crate) fn begin_closed_workspace_deletion(
+        &mut self,
+        account: &str,
+        id: &str,
+    ) -> Result<Option<WorkspaceDeletion>, Error> {
+        if !self.snapshot.per_job.disks.get(id).is_some_and(|d| {
+            d.sub == account && d.workspace_deletion_pending() && d.workspace_deletion_idle()
+        }) {
+            return Ok(None);
+        }
+        self.begin_workspace_deletion(id, true).map(Some)
+    }
+
+    fn begin_workspace_deletion(
+        &mut self,
+        id: &str,
+        closure_deletion: bool,
+    ) -> Result<WorkspaceDeletion, Error> {
+        let mut intent = self.snapshot.clone();
+        let disk = intent.per_job.disks.get_mut(id).unwrap();
+        let deletion = WorkspaceDeletion {
+            account: disk.sub.clone(),
+            disk_id: id.into(),
+        };
+        disk.deleted = true;
+        disk.quarantined = false;
+        disk.have.clear();
+        let storage = disk.storage.get_or_insert_with(|| Disk::new(0, 0));
+        storage.evicting = true;
+        storage.closure_deletion = closure_deletion;
+        storage.growth_reservation_bytes = 0;
+        // Fence selection and have replies before the helper deletes anything.
+        // A crash leaves an idempotent deletion intent, never a reusable disk.
+        self.save(intent)?;
+        Ok(deletion)
+    }
+
+    pub(crate) fn finish_workspace_deletion(
+        &mut self,
+        deletion: &WorkspaceDeletion,
+    ) -> Result<(), Error> {
+        let mut done = self.snapshot.clone();
+        let storage = done
+            .per_job
+            .disks
+            .get_mut(&deletion.disk_id)
+            .unwrap()
+            .storage
+            .as_mut()
+            .unwrap();
+        storage.evicting = false;
+        storage.closure_deletion = false;
+        self.save(done)
     }
 }

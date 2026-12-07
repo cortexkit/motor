@@ -501,7 +501,7 @@ impl Runtime {
         })
     }
 
-    pub(super) fn tick_jobs(&self, now_ms: u64) -> Result<()> {
+    pub(super) fn tick_jobs(self: &Arc<Self>, now_ms: u64) -> Result<()> {
         if !self.per_job() {
             return Ok(());
         }
@@ -810,6 +810,11 @@ impl Runtime {
         let result = self.host.lock().expect("host lock").retention_tick(now_ms);
         tick_step(&mut failure, "retention", result);
         tick_step(&mut failure, "recoveries", self.tick_recoveries(now_ms));
+        tick_step(
+            &mut failure,
+            "account_removals",
+            self.start_removals(now_ms),
+        );
         self.tick_balloon(now_ms);
         if let Some(error) = failure {
             return Err(error);

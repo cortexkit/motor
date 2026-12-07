@@ -1045,6 +1045,7 @@ fn legacy_loader_opens_job_claim_lease_and_ignores_boot_timestamp() {
             forked_from: None,
             forked: false,
             storage: Some(crate::state::jobs::storage::Disk {
+                closure_deletion: false,
                 cap_bytes: 1024,
                 last_used_ms: 123,
                 growth_reservation_bytes: 512,

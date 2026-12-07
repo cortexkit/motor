@@ -1349,7 +1349,9 @@ unless a tenant the heartbeat reports (a warm entry, or the owner of a running
 job) belongs to a closed account. Closure is permanent. A reply without the
 member, from a broker older than account closure, closes nothing. The broker
 also refuses the closed account's new leases (403 `account_closed`), while its
-placed jobs run to their end. motor-host maps each subject to a
+placed jobs run to their end.
+
+**Shared-tenant VM mode.** motor-host maps each subject to a
 tenant only through its binding map (`/etc/motor-host/tenants.json`), ignores
 subjects bound to no tenant, records the closure in its journal and refuses
 new jobs for the tenant (`auth`). Once the tenant has no open lease or
@@ -1365,6 +1367,16 @@ days have passed since the closure with the tenant still present,
 `tenant_removal_overdue` is logged once as an error, and each later failed
 attempt logs `tenant_removal_failed_overdue` as an error.
 Logs: `tenant_account_closed`, `tenant_removed` (with the quarantine folder).
+
+**One VM per job.** The host records a reported closure if it has a checkout
+disk or execution for the account. It refuses new `Run` claims. It still
+accepts matching `Attach` claims for existing executions. Once all executions
+have ended, the host deletes the account's checkout disks 24 hours after its
+last job ended. The host stops advertising deleted disks as warm. Attached,
+queued, or recovering disks wait until idle. Quarantined disks are also
+deleted. Deleted disks do not go into quarantine. Failed deletions use the
+same retry backoff and overdue alarm as tenant removal. Ordinary low-disk
+eviction still runs independently.
 
 **By hand.** With both services stopped, as for `switch-image`:
 

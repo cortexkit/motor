@@ -1285,28 +1285,7 @@ impl Runtime {
                     .remove(&tenant);
             });
         }
-        // A removal stops the VM and waits on the helper, so it runs on its
-        // own thread rather than holding up this tick's cancels and expiry.
-        let due = self.host.lock().expect("host lock").removals_due(now_ms)?;
-        for tenant in due {
-            if !self
-                .removal_workers
-                .lock()
-                .expect("removal workers")
-                .insert(tenant.clone())
-            {
-                continue;
-            }
-            let runtime = self.clone();
-            std::thread::spawn(move || {
-                runtime.remove_closed(&tenant, now_ms);
-                runtime
-                    .removal_workers
-                    .lock()
-                    .expect("removal workers")
-                    .remove(&tenant);
-            });
-        }
+        self.start_removals(now_ms)?;
         if !candidates.is_empty() {
             match self.control.available_bytes() {
                 Ok(available) => {
@@ -1326,6 +1305,89 @@ impl Runtime {
             None => Ok(()),
         }
     }
+
+    fn start_removals(self: &Arc<Self>, now_ms: u64) -> Result<()> {
+        // The helper may be slow. Give each tenant or account one worker so
+        // removals cannot hold up admission or this tick's other work.
+        let due = self.host.lock().expect("host lock").removals_due(now_ms)?;
+        for key in due {
+            if !self
+                .removal_workers
+                .lock()
+                .expect("removal workers")
+                .insert(key.clone())
+            {
+                continue;
+            }
+            let runtime = self.clone();
+            std::thread::spawn(move || {
+                if crate::closure::account_closure_key(&key) {
+                    runtime.remove_closed_account(&key, now_ms);
+                } else {
+                    runtime.remove_closed(&key, now_ms);
+                }
+                runtime
+                    .removal_workers
+                    .lock()
+                    .expect("removal workers")
+                    .remove(&key);
+            });
+        }
+        Ok(())
+    }
+
+    fn remove_closed_account(&self, subject: &str, now_ms: u64) {
+        let disks: Vec<_> = {
+            let host = self.host.lock().expect("host lock");
+            if !host.account_removal_ready(subject, now_ms) {
+                return;
+            }
+            host.snapshot
+                .per_job
+                .disks
+                .iter()
+                .filter(|(_, disk)| {
+                    disk.sub == subject
+                        && disk.workspace_deletion_pending()
+                        && disk.workspace_deletion_idle()
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let result = (|| -> Result<()> {
+            let mut failed = None;
+            for id in disks {
+                let deletion = self
+                    .host
+                    .lock()
+                    .expect("host lock")
+                    .begin_closed_workspace_deletion(subject, &id)?;
+                let Some(deletion) = deletion else {
+                    continue;
+                };
+                // The durable intent fences reuse while the helper runs off-lock.
+                if let Err(error) = deletion.delete(&*self.control) {
+                    failed
+                        .get_or_insert_with(|| error.context(format!("delete checkout disk {id}")));
+                    continue;
+                }
+                self.host
+                    .lock()
+                    .expect("host lock")
+                    .finish_workspace_deletion(&deletion)?;
+            }
+            failed.map_or(Ok(()), Err)
+        })();
+        let mut host = self.host.lock().expect("host lock");
+        let recorded = match result {
+            Ok(()) => host.finish_account_removal(subject, now_ms),
+            Err(error) => host.removal_failed(subject, now_ms, &format!("{error:#}")),
+        };
+        if let Err(error) = recorded {
+            tracing::error!(subject, %error, "tenant_removal_record_failed");
+        }
+    }
+
     /// Removes a closed tenant once it is ready: under the tenant's operation
     /// lock (so no wake, suspend or relay setup runs meanwhile) it rechecks
     /// that no lease or connection is open, stops the VM cleanly, and has the

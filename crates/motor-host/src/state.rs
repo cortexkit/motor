@@ -97,7 +97,7 @@ pub struct Snapshot {
     pub counter: u64,
     #[serde(default)]
     pub last_alive: u64,
-    /// Tenants whose accounts the broker reported closed, by tenant name.
+    /// Broker-reported closures, by tenant name or by subject in per-job mode.
     #[serde(default)]
     pub closed: Table<crate::closure::ClosedTenant>,
     /// Keep fleet placement paused across host and helper restarts during an update.

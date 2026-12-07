@@ -9,6 +9,7 @@ use std::sync::Condvar;
 mod admin_tests;
 mod cache_write_tests;
 mod close_tests;
+mod closure_tests;
 mod deadline_tests;
 mod fork_tests;
 mod heartbeat_tests;
@@ -77,6 +78,7 @@ struct Fake {
     fail_cache_write: AtomicBool,
     readiness: Mutex<Option<motor_vm_helper::images::Readiness>>,
     capacity_available: AtomicBool,
+    workspace_free: Mutex<Option<u64>>,
     slice_headroom_mib: Mutex<Option<u64>>,
     fail_ensure: AtomicBool,
     ensured_caps: Mutex<Vec<u64>>,
@@ -564,7 +566,7 @@ impl Control for Fake {
         unreachable!()
     }
     fn available_bytes(&self) -> Result<u64> {
-        Ok(u64::MAX)
+        Ok(self.workspace_free.lock().unwrap().unwrap_or(u64::MAX))
     }
 }
 

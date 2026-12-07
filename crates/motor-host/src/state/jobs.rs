@@ -464,6 +464,9 @@ impl Host {
         if now_ms / 1000 >= claims.exp {
             return Err(Refusal::Expired.into());
         }
+        if claims.purpose == Purpose::Run && self.is_closed(&claims.sub) {
+            return Err(refuse("account_closed"));
+        }
         let ledger = &self.snapshot.per_job;
         if let Some(execution) = ledger.executions.get(&claims.jti) {
             if !self.snapshot.leases.contains_key(&claims.jti) {
