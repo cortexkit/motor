@@ -61,14 +61,7 @@ async fn fleet_linux_default_platform_jobs_allow_hosted_spill() {
         request.platform = platform;
         request.timeout = Some(timeout);
         let stream = motor
-            .run_classified(
-                request,
-                (None, None),
-                false,
-                false,
-                false,
-                Default::default(),
-            )
+            .run_classified(request, (None, None), false, false, Default::default())
             .unwrap();
         let id = stream.job_id;
         let (_, terminal) = records(stream).await;
@@ -139,7 +132,6 @@ async fn home_and_users_requests_select_hosted_routes_without_direct_contact() {
                         request,
                         None,
                         Default::default(),
-                        true,
                         false,
                         [7; 32],
                     ),
@@ -210,7 +202,7 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
     let mut request = request(&repo);
     request.queue_wait_limit_s = Some(1);
     let stream = motor
-        .run_direct_authorized(request, None, Default::default(), true, false, [7; 32])
+        .run_direct_authorized(request, None, Default::default(), false, [7; 32])
         .unwrap();
     let id = stream.job_id;
     let (_, terminal) = records(stream).await;
@@ -318,14 +310,7 @@ async fn fleet_invalid_linux_requests_are_refused_without_direct_fallback() {
             request.platform = platform;
             let (_, terminal) = records(
                 motor
-                    .run_classified(
-                        request,
-                        (None, None),
-                        gate,
-                        false,
-                        false,
-                        Default::default(),
-                    )
+                    .run_classified(request, (None, None), gate, false, Default::default())
                     .unwrap(),
             )
             .await;
@@ -537,14 +522,7 @@ async fn linux_exec_refusals_and_followups_never_reach_a_direct_runner() {
             let mut request = request(&repo);
             request.platform = Some(Platform::Linux);
             let stream = if gate {
-                motor.run_direct_authorized(
-                    request,
-                    None,
-                    Default::default(),
-                    false,
-                    false,
-                    [7; 32],
-                )
+                motor.run_direct_authorized(request, None, Default::default(), false, [7; 32])
             } else {
                 motor.run(request)
             }

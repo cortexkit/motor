@@ -67,14 +67,7 @@ async fn boat_only_is_one_job_only_and_rejects_ineligible_jobs_without_submissio
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
 
     let ordinary = motor
-        .run_direct_authorized(
-            request(&repo),
-            None,
-            Default::default(),
-            false,
-            true,
-            [8; 32],
-        )
+        .run_direct_authorized(request(&repo), None, Default::default(), true, [8; 32])
         .unwrap();
     let ordinary_id = ordinary.job_id;
     assert_eq!(

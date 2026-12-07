@@ -151,7 +151,6 @@ async fn hosted_runner_refusals_preserve_typed_code_reason_and_detail() {
                 (Harness::request(&repo), crate::ReturnOptions::default()),
                 Vec::new(),
                 30,
-                false,
                 snapshots,
                 &tx,
                 wake,

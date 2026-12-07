@@ -977,7 +977,6 @@ impl Handler {
                         request,
                         self.attribution(route, envelope.preset),
                         returns,
-                        spill.allow_spill,
                         spill.hosted,
                         secret.hash(),
                     )?

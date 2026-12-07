@@ -375,7 +375,6 @@ impl Motor {
             (attribution, None),
             false,
             false,
-            false,
             crate::ReturnOptions::default(),
         )
     }
@@ -390,7 +389,6 @@ impl Motor {
             (attribution, None),
             true,
             false,
-            false,
             crate::ReturnOptions::default(),
         )
     }
@@ -399,7 +397,7 @@ impl Motor {
         request: RunRequest,
         returns: crate::ReturnOptions,
     ) -> io::Result<JobStream> {
-        self.run_classified(request, (None, None), false, false, false, returns)
+        self.run_classified(request, (None, None), false, false, returns)
     }
     /// Send one direct job straight to a hosted lease, to test the hosted
     /// path. The lease avoids no host, is not retried for
@@ -412,14 +410,13 @@ impl Motor {
         attribution: Option<JobAttribution>,
         returns: crate::ReturnOptions,
     ) -> io::Result<JobStream> {
-        self.run_classified(request, (attribution, None), true, false, true, returns)
+        self.run_classified(request, (attribution, None), true, true, returns)
     }
     pub(crate) fn run_direct_authorized(
         &self,
         request: RunRequest,
         attribution: Option<JobAttribution>,
         returns: crate::ReturnOptions,
-        allow_spill: bool,
         hosted: bool,
         secret_hash: [u8; 32],
     ) -> io::Result<JobStream> {
@@ -427,7 +424,6 @@ impl Motor {
             request,
             (attribution, Some(secret_hash)),
             true,
-            allow_spill,
             hosted,
             returns,
         )
@@ -473,7 +469,6 @@ impl Motor {
             true,
             false,
             false,
-            false,
             Some(placement),
             returns,
             (None, "direct".into()),
@@ -495,7 +490,6 @@ impl Motor {
         self.run_classified_keyed(
             request,
             (attribution, Some(secret_hash)),
-            false,
             false,
             true,
             true,
@@ -542,7 +536,6 @@ impl Motor {
         request: RunRequest,
         identity: (Option<JobAttribution>, Option<[u8; 32]>),
         gate_job: bool,
-        _allow_gate_spill: bool,
         hosted_test: bool,
         returns: crate::ReturnOptions,
     ) -> io::Result<JobStream> {
@@ -550,7 +543,6 @@ impl Motor {
             request,
             identity,
             gate_job,
-            _allow_gate_spill,
             hosted_test,
             false,
             None,
@@ -564,7 +556,6 @@ impl Motor {
         mut request: RunRequest,
         identity: (Option<JobAttribution>, Option<[u8; 32]>),
         gate_job: bool,
-        _allow_gate_spill: bool,
         hosted_test: bool,
         boat_only: bool,
         placement: Option<motor_lease::Placement>,
@@ -1133,7 +1124,7 @@ impl Motor {
                 })
             }
         } else {
-            self.with_spill_attempt(id, detail)
+            detail
         };
         let detail = if self
             .hosted_state(id)
@@ -1170,7 +1161,7 @@ impl Motor {
         id: Uuid,
         (request, returns): (RunRequest, crate::ReturnOptions),
         env_not_forwarded: Vec<String>,
-        (wait, _spill): (u64, bool),
+        wait: u64,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
     ) -> io::Result<()> {
@@ -1564,7 +1555,6 @@ impl Motor {
         submission: (RunRequest, crate::ReturnOptions),
         env_not_forwarded: Vec<String>,
         wait: u64,
-        _spill: bool,
         snapshots: Arc<Snapshots>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
@@ -1614,13 +1604,12 @@ impl Motor {
         let windows = request.platform == Some(Platform::Windows);
         let macos = request.platform == Some(Platform::Macos);
         let build_server_id = self.build_server_id(id);
-        // A resubmitted spill gets one spill attempt only.
+        // Windows retries also use this persisted ID, but have their own placement queue.
         let resubmitted = !windows
             && self
                 .storage
                 .job(id)
                 .is_some_and(|j| j.build_server_job_id.is_some());
-        let spill_after = None;
         let wait = placement_queue.as_ref().map_or(wait, |queue| {
             u64::try_from(
                 queue
@@ -1725,15 +1714,7 @@ impl Motor {
                                     .is_some_and(|s| s.capacity_routed() && !s.run_sent()) =>
                             {
                                 return self
-                                    .follow_attempt(
-                                        id,
-                                        0,
-                                        None,
-                                        tx,
-                                        wake,
-                                        spill_after,
-                                        placement_queue.as_mut(),
-                                    )
+                                    .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
                                     .await
                             }
                             crate::hosted::Error::SandboxLost
@@ -1998,7 +1979,7 @@ impl Motor {
                         .is_some_and(|p| p.host.starts_with("boat:")) =>
                 {
                     drop(channel);
-                    return self.follow_inner(id, 0, None, tx, wake, None).await;
+                    return self.follow_inner(id, 0, None, tx, wake).await;
                 }
                 Err(_)
                     if hosted
@@ -2195,7 +2176,7 @@ impl Motor {
             drop(channel);
             drop(snapshots);
             return self
-                .follow_attempt(id, 0, None, tx, wake, spill_after, placement_queue.as_mut())
+                .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
                 .await;
         }
         if hosted {
@@ -2269,15 +2250,7 @@ impl Motor {
                     drop(channel);
                     drop(snapshots);
                     return self
-                        .follow_attempt(
-                            id,
-                            0,
-                            None,
-                            tx,
-                            wake,
-                            spill_after,
-                            placement_queue.as_mut(),
-                        )
+                        .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
                         .await;
                 }
             }
@@ -2326,7 +2299,6 @@ impl Motor {
                 } else {
                     detail
                 };
-                let detail = self.with_spill_attempt(id, detail);
                 let mut terminal =
                     TerminalRecord::new(id, Outcome::RefusedBeforeStart { reason }, 0, 0, 0)
                         .with_ran(Ran::None)
@@ -2345,7 +2317,7 @@ impl Motor {
                 drop(channel);
                 drop(snapshots);
                 return self
-                    .follow_attempt(id, 0, None, tx, wake, spill_after, placement_queue.as_mut())
+                    .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
                     .await;
             }
         };
@@ -2355,7 +2327,7 @@ impl Motor {
         drop(snapshots);
         let Some(channel) = channel else {
             return self
-                .follow_attempt(id, 0, None, tx, wake, spill_after, placement_queue.as_mut())
+                .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
                 .await;
         };
         if let Err(error) = &uploaded {
@@ -2373,37 +2345,22 @@ impl Motor {
                 // stream may still carry the queued job's real terminal and host
                 // settlement; keep draining it before resorting to reattach.
                 return self
-                    .follow_attempt(
-                        id,
-                        0,
-                        Some(channel),
-                        tx,
-                        wake,
-                        spill_after,
-                        placement_queue.as_mut(),
-                    )
+                    .follow_attempt(id, 0, Some(channel), tx, wake, placement_queue.as_mut())
                     .await;
             }
             drop(channel);
             return self
-                .follow_attempt(id, 0, None, tx, wake, spill_after, placement_queue.as_mut())
+                .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
                 .await;
         }
-        // The first build-server submission can still spill while queued. A
-        // hosted or resubmitted Run cannot move again once its upload completes.
+        // Keep the submission open for direct jobs while the runner queues them,
+        // including Windows jobs that can still move between runners. Hosted
+        // jobs and legacy resubmissions are ready to attach after upload.
         if hosted || resubmitted {
             self.submission_ready(id);
         }
-        self.follow_attempt(
-            id,
-            0,
-            Some(channel),
-            tx,
-            wake,
-            spill_after,
-            placement_queue.as_mut(),
-        )
-        .await
+        self.follow_attempt(id, 0, Some(channel), tx, wake, placement_queue.as_mut())
+            .await
     }
     async fn have(
         &self,
@@ -2710,37 +2667,6 @@ impl Motor {
         }
         runner.truncate(end);
         Some(runner + &hosted)
-    }
-    /// Name the earlier spill attempt in the refusal detail of a job that a
-    /// spill sent back to the build server. Such a job could not be placed on
-    /// a hosted runner and went back to the build-server queue under a new ID;
-    /// when it is then refused there, the caller learns that the hosted route
-    /// was already tried and why it failed (the broker code stored when the
-    /// job was resubmitted, such as `hosted_provisioning`), which bears on
-    /// whether to try again. `spill_attempted=<code>` goes after the build
-    /// server's own detail; if appending it would exceed the detail size
-    /// limit, the build server's detail is shortened to leave room for it.
-    /// Jobs never sent back keep the detail unchanged.
-    fn with_spill_attempt(&self, id: Uuid, detail: Option<String>) -> Option<String> {
-        let Some(code) = self.storage.job(id).and_then(|job| {
-            job.build_server_job_id?;
-            job.hosted?.hosted_code
-        }) else {
-            return detail;
-        };
-        let note = format!("spill_attempted={code}");
-        let Some(mut detail) = detail.filter(|d| !d.is_empty()) else {
-            return Some(bounded_detail(note));
-        };
-        let separator = "; ";
-        let mut end = detail
-            .len()
-            .min(REFUSAL_DETAIL_MAX_BYTES.saturating_sub(note.len() + separator.len()));
-        while !detail.is_char_boundary(end) {
-            end -= 1;
-        }
-        detail.truncate(end);
-        Some(bounded_detail(detail + separator + &note))
     }
     /// Resolve the runner ID for the common frame/record translation used by
     /// bounced spills, Windows retries and fresh hosted bookings alike.
@@ -3088,7 +3014,7 @@ impl Motor {
         wake: watch::Receiver<bool>,
     ) -> io::Result<()> {
         let result = self
-            .follow_inner(id, cursor, channel, tx, wake, None)
+            .follow_inner(id, cursor, channel, tx, wake)
             .await
             .inspect_err(|error| self.log_hosted_failure(id, "follow", error))
             .map(|_| ());
@@ -3102,12 +3028,10 @@ impl Motor {
         channel: Option<Channel>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
-        _spill_after: Option<u64>,
     ) -> io::Result<bool> {
-        self.follow_attempt(id, cursor, channel, tx, wake, None, None)
+        self.follow_attempt(id, cursor, channel, tx, wake, None)
             .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn follow_attempt(
         &self,
         id: Uuid,
@@ -3115,25 +3039,14 @@ impl Motor {
         channel: Option<Channel>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
-        spill_after: Option<u64>,
         placement_queue: Option<&mut PlacementQueue>,
     ) -> io::Result<bool> {
         // The transport loop owns enough async state that embedding it in every
         // caller can exhaust a Tokio worker's stack when reconnecting. Keep its
         // state on the heap, including when the initial Run enters this path.
-        Box::pin(self.follow_attempt_inner(
-            id,
-            cursor,
-            channel,
-            tx,
-            wake,
-            spill_after,
-            placement_queue,
-        ))
-        .await
+        Box::pin(self.follow_attempt_inner(id, cursor, channel, tx, wake, placement_queue)).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn follow_attempt_inner(
         &self,
         id: Uuid,
@@ -3141,7 +3054,6 @@ impl Motor {
         mut channel: Option<Channel>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         mut wake: watch::Receiver<bool>,
-        _spill_after: Option<u64>,
         mut placement_queue: Option<&mut PlacementQueue>,
     ) -> io::Result<bool> {
         let hosted = self.hosted_state(id).is_some();
@@ -3818,10 +3730,6 @@ impl Motor {
                         terminal.retry_after_ms = None;
                     }
                     terminal.refusal_detail = terminal.refusal_detail.map(bounded_detail);
-                    if !hosted && matches!(terminal.outcome, Outcome::RefusedBeforeStart { .. }) {
-                        terminal.refusal_detail =
-                            self.with_spill_attempt(id, terminal.refusal_detail.take());
-                    }
                     if hosted {
                         terminal = self.persist_hosted_terminal_with_sequence(
                             id,

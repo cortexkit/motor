@@ -106,14 +106,11 @@ pub(crate) struct Job {
     pub retain_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_key: Option<String>,
-    /// Set when a job spilled to a hosted runner, its hosted route failed
-    /// before any Run frame reached a hosted runner, and ck-motor resubmitted
-    /// it to the build server. The build server
-    /// keeps the withdrawn first submission as a tombstone under the caller's
-    /// job ID and never admits that ID again, so the resubmission runs there
-    /// under this ID. The caller keeps using its original job ID throughout.
-    /// Also names the destination of a Windows retry after a proven before-start
-    /// refusal: the refusing runner retains the old ID and would replay it.
+    /// Runner job ID for a Windows retry after a withdrawal or a proven
+    /// before-start refusal. The runner retains the old ID and would replay
+    /// its outcome; the caller continues to use the original job ID.
+    /// Older records also used this field for Linux jobs resubmitted after
+    /// a failed attempt to spill to a hosted runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_server_job_id: Option<Uuid>,
     /// Why a legacy repository-routed job was

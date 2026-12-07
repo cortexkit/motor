@@ -1,6 +1,5 @@
 use super::*;
 use crate::hosted_salt::tests::{direct_motor as test_direct_motor, motor as test_motor};
-use crate::storage::legacy_fixtures::{seed_direct_route, DirectRoute};
 use crate::transport::{Duplex, HandshakeContext};
 use cortexkit_test_support::ScratchDir;
 use std::{
@@ -856,7 +855,6 @@ async fn direct_hosted_run_with_a_resolved_tip(
                 (request, crate::ReturnOptions::default()),
                 Vec::new(),
                 30,
-                false,
                 Arc::new(snapshots),
                 &tx,
                 wake,
@@ -942,7 +940,7 @@ pub(crate) async fn run_hosted(
             id,
             (request, crate::ReturnOptions::default()),
             Vec::new(),
-            (wait, false),
+            wait,
             &tx,
             wake,
         )
@@ -1056,65 +1054,6 @@ async fn boat_lease_stating_sandbox_memory_runs_on_boat() {
     assert_eq!(boat.runs.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// The spill note keeps within the refusal detail size limit: a build-server
-/// detail that, with the note appended, would exceed the limit is shortened to
-/// leave room for the whole note. The note
-/// stands alone when the build server gave no detail, and a job that was not
-/// sent back to the build server, routed hosted or never spilled, keeps its
-/// detail.
-#[tokio::test]
-async fn spill_attempt_note_keeps_within_the_refusal_detail_limit() {
-    let scratch = ScratchDir::new("motor-spill-attempted-limit");
-    let config = spill_config("http://127.0.0.1:1");
-    let motor = test_direct_motor(
-        config.clone(),
-        &scratch.join("state"),
-        Arc::new(ResubmitPeer::new()),
-    )
-    .unwrap();
-    let (resubmitted, hosted, plain) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-    for id in [resubmitted, hosted, plain] {
-        motor
-            .storage
-            .create(id, 30, None, Some("test".into()), false)
-            .unwrap();
-    }
-    for id in [resubmitted, hosted] {
-        let mut route = crate::HostedJobState::new(&config);
-        route.hosted_code = Some("hosted_provisioning".into());
-        motor.storage.hosted_route(id, route).unwrap();
-    }
-    seed_direct_route(
-        &motor.storage,
-        resubmitted,
-        DirectRoute::SpillReturn {
-            runner_job_id: Uuid::now_v7(),
-            hosted_code: "hosted_provisioning",
-        },
-    )
-    .unwrap();
-    let note = "; spill_attempted=hosted_provisioning";
-
-    let long = "é".repeat(REFUSAL_DETAIL_MAX_BYTES);
-    let detail = motor
-        .with_spill_attempt(resubmitted, Some(long.clone()))
-        .unwrap();
-    assert!(detail.len() <= REFUSAL_DETAIL_MAX_BYTES, "{}", detail.len());
-    assert!(detail.ends_with(note), "{detail}");
-    assert!(long.starts_with(detail.strip_suffix(note).unwrap()));
-    assert_eq!(
-        motor.with_spill_attempt(resubmitted, None).as_deref(),
-        Some("spill_attempted=hosted_provisioning")
-    );
-    for id in [hosted, plain] {
-        assert_eq!(
-            motor.with_spill_attempt(id, Some("waiting_on=permits".into())),
-            Some("waiting_on=permits".into())
-        );
-        assert_eq!(motor.with_spill_attempt(id, None), None);
-    }
-}
-
 /// A build server whose job waits in its queue, with a heartbeat each second
 /// as the runner sends one. The runner's queue clock runs while a job waits
 /// for capacity, whether for free permits or behind a queue head that waits
@@ -1215,8 +1154,8 @@ impl Connector for QueuedPeer {
     }
 }
 
-/// Follows a spill-watched job with a 300-second queue-wait budget and a
-/// 45-second spill wait on a `QueuedPeer` for up to `seconds` seconds.
+/// Follows a direct job with a 300-second queue-wait budget on a `QueuedPeer`
+/// for up to `seconds` seconds.
 /// Returns the peer's withdrawals, the second the first one arrived, the
 /// stream's result if it ended, and the job's hosted route.
 async fn follow_queued(
@@ -1229,7 +1168,7 @@ async fn follow_queued(
     Option<io::Result<bool>>,
     Option<crate::HostedJobState>,
 ) {
-    let scratch = ScratchDir::new("motor-spill-queue-head");
+    let scratch = ScratchDir::new("motor-queue-head");
     let withdraws = Arc::new(std::sync::Mutex::new(Vec::new()));
     let config = Config {
         ..Config::default()
@@ -1256,11 +1195,8 @@ async fn follow_queued(
     let (tx, _records) = mpsc::channel(32);
     let (_wake, wake) = watch::channel(false);
     let follower = motor.clone();
-    let follow = tokio::spawn(async move {
-        follower
-            .follow_inner(id, 0, Some(channel), &tx, wake, Some(45))
-            .await
-    });
+    let follow =
+        tokio::spawn(async move { follower.follow_inner(id, 0, Some(channel), &tx, wake).await });
     let mut first_withdraw = None;
     for second in 1..=seconds {
         advance_and_drain(Duration::from_secs(1)).await;
@@ -1282,12 +1218,11 @@ async fn follow_queued(
 }
 
 /// A job waiting for its own workspace owner, or for a sibling user of its
-/// checkout, needs that job to finish and release the checkout, which a
-/// hosted runner cannot do for it. The runner pauses its queue clock, so its
-/// heartbeat wait never reaches the spill wait: ck-motor neither withdraws it
-/// nor spills it, however long the wait lasts.
+/// checkout, needs that job to finish and release the checkout. The runner
+/// pauses its queue clock, so the client does not withdraw the waiting job
+/// even if the wall-clock wait exceeds its queue budget.
 #[tokio::test(start_paused = true)]
-async fn checkout_waits_never_spill() {
+async fn checkout_waits_do_not_trigger_queue_withdrawal() {
     for label in ["workspace owner", "sibling user of this checkout"] {
         let (withdraws, first, result, route) = follow_queued(label, false, 400).await;
         assert!(withdraws.is_empty(), "{label}: {withdraws:?}");

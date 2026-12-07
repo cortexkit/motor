@@ -506,7 +506,7 @@ async fn audit_12_hosted_terminal_before_runner_terminal_keeps_cancel_pending() 
     let (_wake, wake) = watch::channel(false);
     let _ = tokio::time::timeout(
         Duration::from_millis(50),
-        motor.follow_inner(id, 0, None, &tx, wake, None),
+        motor.follow_inner(id, 0, None, &tx, wake),
     )
     .await;
     assert!(

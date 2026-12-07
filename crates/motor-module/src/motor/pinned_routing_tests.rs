@@ -419,7 +419,7 @@ async fn legacy_no_host_fits_route_reattaches_to_the_original_runner() {
                 id,
                 (request(&repo), Default::default()),
                 Vec::new(),
-                (30, false),
+                30,
                 &tx,
                 wake,
             )

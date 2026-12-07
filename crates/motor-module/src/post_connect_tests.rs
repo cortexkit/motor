@@ -75,7 +75,6 @@ async fn post_connect_refusals_and_admission_failure_log_the_cause() {
                 (request, returns),
                 Vec::new(),
                 30,
-                false,
                 Arc::new(snapshots),
                 &tx,
                 wake,
@@ -186,7 +185,7 @@ async fn post_connect_detach_cancel_and_invalid_terminal_log_the_cause() {
     let captured = logging::Captured::default();
     let _logs = logging::scoped(captured.clone());
     assert!(motor
-        .follow_inner(id, 0, Some(channel), &tx, wake, None)
+        .follow_inner(id, 0, Some(channel), &tx, wake)
         .await
         .is_err());
     assert_cause(&captured.text(), id, "follow", "caller detached");
@@ -226,7 +225,7 @@ async fn post_connect_detach_cancel_and_invalid_terminal_log_the_cause() {
     let (tx, _rx) = mpsc::channel(32);
     let (_wake, wake) = watch::channel(false);
     assert!(motor
-        .follow_inner(id, 0, Some(channel), &tx, wake, None)
+        .follow_inner(id, 0, Some(channel), &tx, wake)
         .await
         .is_err());
     assert_cause(&captured.text(), id, "terminal", "terminal job ID mismatch");

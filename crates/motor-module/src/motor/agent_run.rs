@@ -38,7 +38,6 @@ impl Motor {
                 false,
                 false,
                 false,
-                false,
                 None,
                 crate::ReturnOptions::default(),
                 (key, caller.into()),
@@ -47,7 +46,6 @@ impl Motor {
         let stream = self.run_classified_keyed(
             request,
             (attribution, None),
-            false,
             false,
             false,
             false,

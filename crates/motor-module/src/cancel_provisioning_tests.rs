@@ -90,7 +90,7 @@ async fn start_hosted(motor: &Motor, repo: &Path, wait: u64) -> JobStream {
                 id,
                 (request, crate::ReturnOptions::default()),
                 Vec::new(),
-                (wait, false),
+                wait,
                 &tx,
                 wake,
             )

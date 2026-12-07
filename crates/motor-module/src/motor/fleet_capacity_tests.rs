@@ -612,7 +612,6 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
                 false,
                 false,
                 false,
-                false,
                 Some(control_placement()),
                 Default::default(),
                 (None, "direct".into()),

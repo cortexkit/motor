@@ -539,7 +539,7 @@ impl Job {
                 id,
                 (request, crate::ReturnOptions::default()),
                 Vec::new(),
-                (300, false),
+                300,
                 &tx,
                 wake,
             )

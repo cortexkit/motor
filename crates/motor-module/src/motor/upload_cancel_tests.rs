@@ -424,7 +424,7 @@ async fn queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_star
             .upload_submission(id, channel, &snapshots, &[bundle], &wake)
             .await;
         if let Err(error) = producer_motor
-            .follow_attempt(id, 0, channel, &producer_tx, wake, None, None)
+            .follow_attempt(id, 0, channel, &producer_tx, wake, None)
             .await
         {
             let _ = producer_tx.send(Err(error)).await;
