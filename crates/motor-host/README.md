@@ -253,9 +253,10 @@ present from the broker, sorted, empty when none of the reported tenants is
 closed. A reply without the member (a broker older than account closure)
 closes nothing and still confirms the heartbeat.
 In shared-tenant VM mode, the host closes only tenants its binding map binds to
-a listed subject. See `docs/hosted-host.md` for per-job closure. The host
-refuses new jobs for a closed tenant and removes the tenant through the helper
-once its last job has drained; see `docs/hosted-host.md`.
+a listed subject. It refuses new jobs for a closed tenant and removes the
+tenant through the helper once its last job has drained. In one-VM-per-job
+mode it deletes the account's checkout disks instead. `docs/hosted-host.md`
+describes both.
 
 A job in a heartbeat reply's `ignored` list no longer belongs to this host.
 The host records its revocation before acknowledging the heartbeat, refuses

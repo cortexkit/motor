@@ -427,8 +427,9 @@ impl Host {
         storage.evicting = true;
         storage.closure_deletion = closure_deletion;
         storage.growth_reservation_bytes = 0;
-        // Fence selection and have replies before the helper deletes anything.
-        // A crash leaves an idempotent deletion intent, never a reusable disk.
+        // Save this before the helper deletes anything, so neither placement
+        // nor `have` replies can pick the disk again. A crash leaves an
+        // idempotent deletion intent, never a reusable disk.
         self.save(intent)?;
         Ok(deletion)
     }

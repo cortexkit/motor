@@ -1134,8 +1134,9 @@ impl Host {
             accept_until_ms: snapshot.accept_until_ms,
         };
         next.nonces.retain(|_, until| *until >= now_s);
-        // A removed shared tenant's binding is gone. Per-job closure records
-        // have no binding to remove and must keep fencing new Run claims.
+        // A removed shared tenant's binding is gone, so its record can expire.
+        // A per-job closure record is the only thing that refuses that
+        // account's new Run claims, so it is kept for good.
         next.closed.retain(|key, c| {
             crate::closure::account_closure_key(key)
                 || c.removed_ms.is_none_or(|removed| removed >= cutoff)
