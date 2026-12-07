@@ -16,6 +16,7 @@
     "direct_exec_max_timeout_secs": {
       "title": "Longest direct-run timeout (seconds)",
       "x-ck-level": "advanced",
+      "x-ck-shown-when": { "setting": "/admit_direct_exec", "equals": true },
       "type": "integer",
       "description": "The longest timeout, in seconds, a direct run can request. Runs with a longer timeout are refused before uploading files.",
       "minimum": 0,
