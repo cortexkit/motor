@@ -1,5 +1,5 @@
 //! Recovery of persisted hosted jobs and pre-cutover direct resubmissions.
-use super::queue_tests::{run_spilled, ResubmitPeer};
+use super::queue_tests::{run_hosted, ResubmitPeer};
 use super::*;
 use crate::hosted::tests::harness::{Behavior, Harness};
 use crate::hosted_salt::tests::motor as test_motor;
@@ -598,10 +598,10 @@ async fn configured_hosted_no_capacity_keeps_typed_refusal() {
 /// Once the Run frame may have reached a hosted runner, a lost acknowledgement
 /// is followed by reattaching to that runner, never by a second submission.
 #[tokio::test]
-async fn spill_whose_run_reached_hosted_runner_reattaches_not_resubmits() {
+async fn run_that_reached_hosted_runner_reattaches_not_resubmits() {
     let h = Harness::new(Behavior::DropRunAck).await;
     h.broker.lock().unwrap().knobs.max_s = Some(30);
-    let scratch = ScratchDir::new("motor-spill-run-reached");
+    let scratch = ScratchDir::new("motor-hosted-run-reached");
     let (_repo_scratch, repo) = crate::hosted::boat_tests::committed_repo();
     let peer = ResubmitPeer::new();
     let log = peer.log.clone();
@@ -612,7 +612,7 @@ async fn spill_whose_run_reached_hosted_runner_reattaches_not_resubmits() {
     )
     .unwrap();
     let id = Uuid::now_v7();
-    let records = run_spilled(&motor, id, &repo, 30, Duration::from_secs(60)).await;
+    let records = run_hosted(&motor, id, &repo, 30, Duration::from_secs(60)).await;
     assert!(
         matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.job_id == id && t.outcome == Outcome::Exit { code: 23 }),
         "{records:?}"
@@ -646,7 +646,6 @@ async fn restart_between_resubmit_and_run_attaches_build_server_id() {
                 .create(id, 30, None, Some("test".into()), false)
                 .unwrap();
             let mut route = crate::HostedJobState::new(&config);
-            route.spill_wait_ms = Some(45_000);
             route.lease_attempted = true;
             route.placement_attempts = 1;
             motor.storage.hosted_route(id, route).unwrap();
@@ -701,13 +700,12 @@ async fn restart_between_resubmit_and_run_attaches_build_server_id() {
     assert!(log.runs.is_empty(), "a restart never submits again");
 }
 
-/// A spilled job whose lease CLOUD refuses with 403 `account_closed` is not
+/// A hosted job whose lease request is refused with 403 `account_closed` is not
 /// sent back to the build server: a closed account must not run anything
 /// anywhere. The caller gets one typed refusal that says not to repeat the
-/// request, and nothing falls back. (`no_capacity` still sends a spill back:
-/// `spilled_no_capacity_resubmits_to_build_server_as_one_stream`.)
+/// request, and nothing falls back.
 #[tokio::test]
-async fn spilled_account_closed_is_refused_and_never_resubmitted() {
+async fn hosted_account_closed_is_refused_without_direct_submission() {
     let (status, body) = crate::hosted::tests::cloud_account_closed_reply();
     let broker = crate::hosted::test_http::Http::new(move |path, _| {
         if path == "/v1/leases" {
@@ -717,7 +715,7 @@ async fn spilled_account_closed_is_refused_and_never_resubmitted() {
         }
     })
     .await;
-    let scratch = ScratchDir::new("motor-spill-account-closed");
+    let scratch = ScratchDir::new("motor-hosted-account-closed");
     let (_repo_scratch, repo) = crate::hosted::boat_tests::committed_repo();
     let peer = ResubmitPeer::new();
     let log = peer.log.clone();
@@ -728,7 +726,7 @@ async fn spilled_account_closed_is_refused_and_never_resubmitted() {
     )
     .unwrap();
     let id = Uuid::now_v7();
-    let records = run_spilled(&motor, id, &repo, 30, Duration::from_secs(30)).await;
+    let records = run_hosted(&motor, id, &repo, 30, Duration::from_secs(30)).await;
     let Some(StreamRecord::Terminal(terminal)) = records.last() else {
         panic!("{records:?}")
     };
@@ -745,8 +743,7 @@ async fn spilled_account_closed_is_refused_and_never_resubmitted() {
         terminal.refusal_detail.as_deref(),
         Some("hosted_account_closed: hosted account closed")
     );
-    // The build server saw only the first submission, which the spill
-    // withdrew; nothing was submitted again.
+    // Nothing was submitted to the build server or withdrawn from it.
     let log = log.lock().unwrap();
     assert!(log.runs.is_empty());
     assert!(log.withdraws.is_empty());

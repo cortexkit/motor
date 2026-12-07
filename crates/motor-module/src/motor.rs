@@ -1048,13 +1048,6 @@ impl Motor {
         if self.hosted_state(id).is_some() {
             tracing::warn!(job_id = %id, step = "refused_before_start", ?reason,
                 cause = detail.as_deref().unwrap_or("no refusal detail"), "hosted job stopped");
-            if self
-                .hosted_state(id)
-                .is_some_and(|state| state.spill_wait_ms.is_some())
-            {
-                tracing::info!(job_id = %id, outcome = "refused", ?reason,
-                    cause = detail.as_deref().unwrap_or("no refusal detail"), "spill outcome");
-            }
         }
         let runner_refusal = runner_code.is_some();
         let detail = if self.hosted_state(id).is_some() {
@@ -1627,9 +1620,6 @@ impl Motor {
                 .storage
                 .job(id)
                 .is_some_and(|j| j.build_server_job_id.is_some());
-        let spilled = self
-            .hosted_state(id)
-            .is_some_and(|route| route.spill_wait_ms.is_some());
         let spill_after = None;
         let wait = placement_queue.as_ref().map_or(wait, |queue| {
             u64::try_from(
@@ -1694,8 +1684,6 @@ impl Motor {
         } else {
             None
         };
-        // Measures how long a spilled job spent on its hosted route.
-        let spill_started = tokio::time::Instant::now();
         let mut caller_placement = None;
         let (mut channel, held) = loop {
             let opened = if let Some(state) = self.hosted_state(id) {
@@ -1729,12 +1717,6 @@ impl Motor {
                                 .restart_refusal(id, "the original queue-wait budget expired", tx)
                                 .await
                                 .map(|_| false);
-                        }
-                        if spilled && matches!(error, crate::hosted::Error::Provisioning(_)) {
-                            let waited_ms = u64::try_from(spill_started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX);
-                            tracing::info!(job_id = %id, outcome = "provisioning_budget_exhausted",
-                                waited_ms, "spill provisioning budget exhausted");
                         }
                         match error {
                             crate::hosted::Error::Admitted
@@ -2236,9 +2218,6 @@ impl Motor {
                 self.storage.submission_accepted(id, caller_accepted)?;
                 if hosted {
                     tracing::info!(job_id = %id, step = "admission", cause = "runner accepted Run", "hosted Run accepted");
-                    if spilled {
-                        tracing::info!(job_id = %id, outcome = "placed", "spill outcome");
-                    }
                 }
                 // Older runners may accept the job but ignore its network request.
                 // Cancel before uploading, rather than silently running it offline.
@@ -2274,13 +2253,9 @@ impl Motor {
                 if let Some(queue) = placement_queue.as_mut() {
                     queue.windows_wait.clear();
                 }
-                // The caller already holds this job's acceptance from its first
-                // build-server submission. Neither a spill to a hosted runner
-                // nor a resubmission is a second job.
-                if !resubmitted
-                    && !spilled
-                    && !placement_queue.as_ref().is_some_and(|queue| queue.accepted)
-                {
+                // The caller may already hold this job's acceptance from its
+                // first submission or from placement queueing.
+                if !resubmitted && !placement_queue.as_ref().is_some_and(|queue| queue.accepted) {
                     emit(tx, StreamRecord::Accepted(accepted))
                         .await
                         .inspect_err(|error| {

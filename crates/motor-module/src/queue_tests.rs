@@ -916,57 +916,25 @@ async fn direct_first_party_submission_sends_the_resolved_fill_tip() {
     )));
 }
 
-/// Runs a spill-eligible job with the given queue-wait limit in seconds and
+/// Runs a hosted job with the given queue-wait limit in seconds and
 /// returns every record the caller received, up to and including its terminal.
-pub(crate) async fn run_spilled(
+pub(crate) async fn run_hosted(
     motor: &Motor,
     id: Uuid,
     repo: &Path,
     wait: u64,
     limit: Duration,
-) -> Vec<StreamRecord> {
-    run_spilled_with_timeout(motor, id, repo, wait, limit, 30).await
-}
-
-/// [`run_spilled`] for a job with the given timeout in seconds.
-async fn run_spilled_with_timeout(
-    motor: &Motor,
-    id: Uuid,
-    repo: &Path,
-    wait: u64,
-    limit: Duration,
-    timeout: u64,
-) -> Vec<StreamRecord> {
-    run_job_records(motor, id, repo, wait, limit, timeout, true).await
-}
-
-/// Runs a job with the given queue-wait limit and timeout in seconds, spill
-/// eligible or not, and returns every record the caller received, up to and
-/// including its terminal.
-async fn run_job_records(
-    motor: &Motor,
-    id: Uuid,
-    repo: &Path,
-    wait: u64,
-    limit: Duration,
-    timeout: u64,
-    spill: bool,
 ) -> Vec<StreamRecord> {
     motor
         .storage
         .create(id, wait, None, Some("test".into()), false)
         .unwrap();
-    let mut route = crate::HostedJobState::new(&motor.config);
-    route.spill_wait_ms = Some(0);
+    let route = crate::HostedJobState::new(&motor.config);
     motor.storage.hosted_route(id, route).unwrap();
     let path = repo.to_str().unwrap();
-    let mut request = RunRequest::new(path, path, path, "true").with_timeout(timeout);
+    let mut request = RunRequest::new(path, path, path, "true").with_timeout(30);
     request.queue_wait_limit_s = Some(wait);
     let (tx, mut rx) = mpsc::channel(32);
-    // A persisted spill already delivered its original acceptance before moving to hosted capacity.
-    tx.send(Ok(StreamRecord::Accepted(Accepted::new(id, 0))))
-        .await
-        .unwrap();
     let (_wake, wake) = watch::channel(false);
     let job = motor.clone();
     let task = tokio::spawn(async move {
@@ -974,7 +942,7 @@ async fn run_job_records(
             id,
             (request, crate::ReturnOptions::default()),
             Vec::new(),
-            (wait, spill),
+            (wait, false),
             &tx,
             wake,
         )
@@ -1061,7 +1029,7 @@ async fn hosted_lease_log_names_caller_and_only_repository_folder() {
 
 /// The same Boat lease with the sandbox's measured memory (13444 MiB, the
 /// production large size) is accepted and the job runs on Boat. The caller
-/// sees one acceptance, not a second one from the Boat runner.
+/// sees one acceptance.
 #[tokio::test]
 async fn boat_lease_stating_sandbox_memory_runs_on_boat() {
     let boat = crate::hosted::boat_tests::Boat::new(0, false).await;
@@ -1074,7 +1042,7 @@ async fn boat_lease_stating_sandbox_memory_runs_on_boat() {
     let motor =
         test_direct_motor(boat.config.clone(), &scratch.join("state"), Arc::new(peer)).unwrap();
     let id = Uuid::now_v7();
-    let records = run_spilled(&motor, id, &repo, 30, Duration::from_secs(60)).await;
+    let records = run_hosted(&motor, id, &repo, 30, Duration::from_secs(60)).await;
     let accepted = records
         .iter()
         .filter(|r| matches!(r, StreamRecord::Accepted(_)))
@@ -1113,7 +1081,6 @@ async fn spill_attempt_note_keeps_within_the_refusal_detail_limit() {
     }
     for id in [resubmitted, hosted] {
         let mut route = crate::HostedJobState::new(&config);
-        route.spill_wait_ms = Some(45_000);
         route.hosted_code = Some("hosted_provisioning".into());
         motor.storage.hosted_route(id, route).unwrap();
     }
@@ -1334,7 +1301,7 @@ async fn checkout_waits_never_spill() {
 }
 
 #[tokio::test]
-async fn spilled_deliberate_refusals_stay_final() {
+async fn hosted_deliberate_refusals_stay_final() {
     for (status, code, reason, detail) in [
         (
             403,
@@ -1357,7 +1324,7 @@ async fn spilled_deliberate_refusals_stay_final() {
             }
         })
         .await;
-        let scratch = ScratchDir::new("motor-spill-final-refusal");
+        let scratch = ScratchDir::new("motor-hosted-final-refusal");
         let (_repo_scratch, repo) = crate::hosted::boat_tests::committed_repo();
         let peer = ResubmitPeer::new();
         let log = peer.log.clone();
@@ -1370,7 +1337,7 @@ async fn spilled_deliberate_refusals_stay_final() {
         let id = Uuid::now_v7();
         let captured = crate::logging::Captured::default();
         let _log = crate::logging::scoped(captured.clone());
-        let records = run_spilled(&motor, id, &repo, 30, Duration::from_secs(30)).await;
+        let records = run_hosted(&motor, id, &repo, 30, Duration::from_secs(30)).await;
         let terminal = match records.last().unwrap() {
             StreamRecord::Terminal(terminal) => terminal,
             other => panic!("expected terminal, got {other:?}"),
@@ -1394,13 +1361,13 @@ async fn spilled_deliberate_refusals_stay_final() {
             .iter()
             .any(|(path, _)| path.ends_with("/reattach")));
         let text = captured.text();
-        let outcomes: Vec<_> = text
+        let stops: Vec<_> = text
             .lines()
-            .filter(|line| line.contains("spill outcome"))
+            .filter(|line| line.contains("hosted job stopped"))
             .collect();
-        assert_eq!(outcomes.len(), 1, "{text}");
+        assert_eq!(stops.len(), 1, "{text}");
         assert!(
-            outcomes[0].contains("outcome=refused") && outcomes[0].contains(detail),
+            stops[0].contains("step=refused_before_start") && stops[0].contains(detail),
             "{text}"
         );
         assert!(!text.contains("outcome=returned_to_build_server"), "{text}");
@@ -1418,10 +1385,10 @@ async fn spilled_deliberate_refusals_stay_final() {
 }
 
 #[tokio::test]
-async fn spilled_lost_run_ack_reattaches_without_resubmitting() {
+async fn hosted_lost_run_ack_reattaches_without_resubmitting() {
     use crate::hosted::tests::harness::{Behavior, Harness};
     let hosted = Harness::new(Behavior::DropRunAck).await;
-    let scratch = ScratchDir::new("motor-spill-lost-run-ack");
+    let scratch = ScratchDir::new("motor-hosted-lost-run-ack");
     let (_repo_scratch, repo) = crate::hosted::boat_tests::committed_repo();
     let peer = ResubmitPeer::new();
     let log = peer.log.clone();
@@ -1429,7 +1396,7 @@ async fn spilled_lost_run_ack_reattaches_without_resubmitting() {
     let captured = crate::logging::Captured::default();
     let _log = crate::logging::scoped(captured.clone());
     let id = Uuid::now_v7();
-    let records = run_spilled(&motor, id, &repo, 30, Duration::from_secs(30)).await;
+    let records = run_hosted(&motor, id, &repo, 30, Duration::from_secs(30)).await;
     let terminal = match records.last().unwrap() {
         StreamRecord::Terminal(terminal) => terminal,
         other => panic!("expected terminal, got {other:?}"),
@@ -1467,7 +1434,7 @@ async fn boat_lease_failing_client_checks_refuses_without_direct_fallback() {
     let id = Uuid::now_v7();
     let captured = crate::logging::Captured::default();
     let _log = crate::logging::scoped(captured.clone());
-    let records = run_spilled(&motor, id, &repo, 30, Duration::from_secs(60)).await;
+    let records = run_hosted(&motor, id, &repo, 30, Duration::from_secs(60)).await;
     assert!(
         matches!(records.last(), Some(StreamRecord::Terminal(terminal)) if terminal.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::RunnerAuthenticationFailed } && terminal.refusal_detail.as_deref() == Some("hosted_auth")),
         "{records:?}"

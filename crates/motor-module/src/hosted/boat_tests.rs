@@ -829,7 +829,7 @@ async fn cloud_boat_unknown_success_shape_is_a_typed_broker_error() {
 }
 
 #[tokio::test]
-async fn cloud_boat_provisioning_budget_exhaustion_is_retryable_and_bounded() {
+async fn cloud_boat_provisioning_deadline_returns_a_retryable_error() {
     let vector: serde_json::Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/boat-lease.json"
     ))
@@ -843,24 +843,14 @@ async fn cloud_boat_provisioning_budget_exhaustion_is_retryable_and_bounded() {
 
         ..Config::default()
     };
-    let route = HostedJobState {
-        spill_wait_ms: Some(9_500),
-        ..HostedJobState::default()
-    };
-    let job = crate::storage::Job {
-        queue_wait_limit_s: 10,
-        hosted: Some(route),
-        ..crate::storage::Job::default()
-    };
-    let budget_ms = spill_wait_budget_ms(&job);
-    assert_eq!(budget_ms, 500);
+    let budget = Duration::from_millis(500);
     let started = tokio::time::Instant::now();
     let result = Client::new(HostedJobState::new(&config))
         .post_ready_authorized::<_, placement::Lease>(
             "/v1/leases",
             &vector["provisioning"]["request"]["body"],
             "hosted-test-bearer".into(),
-            started + Duration::from_millis(budget_ms),
+            started + budget,
             Error::Provisioning(MIN_PROVISIONING_RETRY_MS),
         )
         .await;
@@ -873,7 +863,7 @@ async fn cloud_boat_provisioning_budget_exhaustion_is_retryable_and_bounded() {
     assert_eq!(error.code(), "hosted_provisioning");
     assert_eq!(error.reason(), RefusalReason::Unreachable);
     assert_eq!(error.retry_after_ms(), Some(5_000));
-    assert!(elapsed >= Duration::from_millis(budget_ms));
+    assert!(elapsed >= budget);
     assert_eq!(http.requests.lock().unwrap().len(), 1);
 }
 
@@ -984,11 +974,11 @@ fn avoided(requests: &test_http::Requests) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
-async fn spilled_lease_avoids_the_build_server_and_every_re_request_repeats_it() {
+async fn lease_retries_repeat_the_stored_avoid_host() {
     let scratch = cortexkit_test_support::ScratchDir::new("boat-avoid-host");
     let path = scratch.to_str().unwrap();
     let request = RunRequest::new(path, path, path, "true").with_timeout(30);
-    // An ordinary hosted route avoids no host, even when the spill key is set.
+    // A hosted route with no stored exclusion avoids no host.
     let ordinary = Boat::new(0, true).await;
     let config = Config {
         ..ordinary.config.clone()
@@ -1004,17 +994,16 @@ async fn spilled_lease_avoids_the_build_server_and_every_re_request_repeats_it()
         .unwrap();
     assert_eq!(avoided(&ordinary.requests), [serde_json::Value::Null]);
 
-    // A spilled route carries the build server's host id. The broker answers
-    // provisioning twice, so the first run sends three lease requests.
+    // A saved host exclusion applies to all three lease requests when the
+    // broker answers provisioning twice before granting a lease.
     let boat = Boat::new(2, true).await;
     let config = Config {
         ..boat.config.clone()
     };
-    let storage = Arc::new(test_storage(&scratch.join("spilled")).unwrap());
+    let storage = Arc::new(test_storage(&scratch.join("avoiding")).unwrap());
     let id = Uuid::now_v7();
     storage.create(id, 300, None, None, false).unwrap();
     let mut route = HostedJobState::new(&config);
-    route.spill_wait_ms = Some(45_000);
     route.avoid_host = Some("build-server-1".into());
     storage.hosted_route(id, route.clone()).unwrap();
     let (channel, _) = Client::new(route)
@@ -1026,7 +1015,7 @@ async fn spilled_lease_avoids_the_build_server_and_every_re_request_repeats_it()
     // After a restart the job's stored lease body is sent again, unchanged,
     // whatever the configuration says now.
     drop(storage);
-    let storage = Arc::new(test_storage(&scratch.join("spilled")).unwrap());
+    let storage = Arc::new(test_storage(&scratch.join("avoiding")).unwrap());
     let route = storage.job(id).unwrap().hosted.unwrap();
     Client::new(route)
         .run(id, &request, &storage)
@@ -1187,7 +1176,6 @@ async fn explicit_hosted_test_does_not_disable_fleet_for_other_linux_jobs() {
     );
     let state = motor.hosted_state(id).unwrap();
     assert!(state.hosted_test && state.hosted_no_fallback);
-    assert_eq!(state.spill_wait_ms, None);
     assert_eq!(state.avoid_host, None);
     assert_eq!(
         state.hosted_code.as_deref(),

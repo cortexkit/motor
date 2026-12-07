@@ -129,7 +129,7 @@ async fn refused_lease_release_job_unknown_is_not_unreachable() {
     let scratch = Scratch::new();
     let id = Uuid::now_v7();
     let mut route = h.route.clone();
-    route.spill_wait_ms = Some(0);
+    route.hosted_test = true;
     let storage = stored(&scratch, id, route.clone());
     let client = Client::new(route);
     assert_eq!(
@@ -278,31 +278,6 @@ fn stored(scratch: &Scratch, id: Uuid, route: HostedJobState) -> Arc<Storage> {
         .unwrap();
     storage.hosted_route(id, route).unwrap();
     storage
-}
-
-#[test]
-fn spill_provisioning_budget_caps_only_spills_and_respects_remaining_wait() {
-    let scratch = Scratch::new();
-    let storage = test_storage(&scratch.0.join("state")).unwrap();
-    for (limit_s, spill_wait_ms, expected_ms) in [
-        (300, Some(45_000), 180_000),
-        (120, Some(45_000), 75_000),
-        (30, Some(45_000), 0),
-        (300, None, 300_000),
-    ] {
-        let id = Uuid::now_v7();
-        storage.create(id, limit_s, None, None, false).unwrap();
-        storage
-            .hosted_route(
-                id,
-                HostedJobState {
-                    spill_wait_ms,
-                    ..HostedJobState::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(spill_wait_budget_ms(&storage.job(id).unwrap()), expected_ms);
-    }
 }
 
 #[tokio::test]
@@ -1990,7 +1965,7 @@ pub(crate) fn cloud_account_closed_reply() -> (u16, serde_json::Value) {
 }
 
 /// A 403 `account_closed` lease refusal is final whatever routed the job
-/// hosted (configuration, a spill, repository routing or a direct hosted
+/// hosted (configuration, the fleet, repository routing or a direct hosted
 /// test): one lease request, a typed refusal that tells the caller not to
 /// repeat the request, no retry delay. A 403 on any other broker route is
 /// still an authentication failure, since the contract sends `account_closed`
@@ -2007,13 +1982,18 @@ async fn cloud_account_closed_lease_is_one_final_request_on_every_route() {
     })
     .await;
     let h = Harness::new(Behavior::Normal).await;
-    for kind in ["configured", "spilled", "repository_routed", "hosted_test"] {
+    for kind in [
+        "configured",
+        "fleet_routed",
+        "repository_routed",
+        "hosted_test",
+    ] {
         let scratch = Scratch::new();
         let id = Uuid::now_v7();
         let mut route = h.route.clone();
         route.broker_url = broker.url.clone();
         match kind {
-            "spilled" => route.spill_wait_ms = Some(0),
+            "fleet_routed" => route.fleet_routed = true,
             "repository_routed" => route.repository_routed = true,
             "hosted_test" => route.hosted_test = true,
             _ => {}

@@ -1,4 +1,4 @@
-//! A caller cancel can land while a spilled job's lease request is still
+//! A caller cancel can land while a hosted job's lease request is still
 //! pending. Whatever the broker answers afterwards, every booking it grants
 //! must be settled with exactly one finish or release, and the caller keeps
 //! the result it was already given.
@@ -9,7 +9,7 @@ use crate::hosted_salt::tests::motor as test_motor;
 use cortexkit_test_support::ScratchDir;
 use std::sync::atomic::Ordering;
 
-fn spill_config(broker_url: &str) -> Config {
+fn broker_config(broker_url: &str) -> Config {
     std::env::set_var("MOTOR_FAKE_BROKER_TOKEN", "hosted-test-bearer");
     Config {
         runner_instance: "test".into(),
@@ -70,14 +70,13 @@ async fn detach_after(mut stream: JobStream) -> (Option<TerminalRecord>, usize) 
     (last, terminals)
 }
 
-async fn start_spill(motor: &Motor, repo: &Path, wait: u64) -> JobStream {
+async fn start_hosted(motor: &Motor, repo: &Path, wait: u64) -> JobStream {
     let id = Uuid::now_v7();
     motor
         .storage
         .create(id, wait, None, Some("test".into()), false)
         .unwrap();
-    let mut route = crate::HostedJobState::new(&motor.config);
-    route.spill_wait_ms = Some(0);
+    let route = crate::HostedJobState::new(&motor.config);
     motor.storage.hosted_route(id, route).unwrap();
     let path = repo.to_str().unwrap();
     let request = RunRequest::new(path, path, path, "sleep 7200").with_timeout(7_200);
@@ -91,7 +90,7 @@ async fn start_spill(motor: &Motor, repo: &Path, wait: u64) -> JobStream {
                 id,
                 (request, crate::ReturnOptions::default()),
                 Vec::new(),
-                (wait, true),
+                (wait, false),
                 &tx,
                 wake,
             )
@@ -114,12 +113,12 @@ async fn cancel_without_a_granted_lease_settles_the_never_ran_booking_once() {
     let scratch = ScratchDir::new("cancel-no-lease");
     let (_repo_scratch, repo) = crate::hosted::boat_tests::committed_repo();
     let motor = test_motor(
-        spill_config(boat.config.broker_url.as_ref().unwrap()),
+        broker_config(boat.config.broker_url.as_ref().unwrap()),
         &scratch.join("state"),
         Arc::new(ResubmitPeer::new()),
     )
     .unwrap();
-    let stream = start_spill(&motor, &repo, 30).await;
+    let stream = start_hosted(&motor, &repo, 30).await;
     let id = stream.job_id;
     wait_until("the lease request", || lease_requests(&boat.requests) == 1).await;
     motor.cancel(CancelRequest::new(id)).await.unwrap();

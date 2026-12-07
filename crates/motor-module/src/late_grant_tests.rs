@@ -525,8 +525,7 @@ impl Job {
             .storage
             .create(id, 300, None, Some("test".into()), false)
             .unwrap();
-        let mut route = crate::HostedJobState::new(&motor.config);
-        route.spill_wait_ms = Some(0);
+        let route = crate::HostedJobState::new(&motor.config);
         motor.storage.hosted_route(id, route).unwrap();
         let path = repo.to_str().unwrap();
         let request = RunRequest::new(path, path, path, "sleep 7200").with_timeout(7200);
@@ -540,7 +539,7 @@ impl Job {
                 id,
                 (request, crate::ReturnOptions::default()),
                 Vec::new(),
-                (300, true),
+                (300, false),
                 &tx,
                 wake,
             )

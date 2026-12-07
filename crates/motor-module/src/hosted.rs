@@ -136,8 +136,6 @@ pub struct HostedJobState {
     #[serde(default)]
     pub(crate) finish_done: bool,
     #[serde(default)]
-    pub spill_wait_ms: Option<u64>,
-    #[serde(default)]
     pub(crate) lease_attempted: bool,
     #[serde(default)]
     pub(crate) placement_attempts: u8,
@@ -565,10 +563,6 @@ impl RequestField {
         std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated ASCII field")
     }
 }
-/// A spill has already surrendered its build-server queue slot. Healthy Boat
-/// starts take about 110 seconds; allow some headroom, but return a stuck start
-/// to the build server instead of spending the entire remaining queue budget.
-const SPILL_PROVISIONING_BUDGET: Duration = Duration::from_secs(180);
 const MIN_PROVISIONING_RETRY_MS: u64 = 1_000;
 const MAX_PROVISIONING_RETRY_MS: u64 = 30_000;
 const BROKER_TRANSPORT_BUDGET: Duration = Duration::from_secs(60);
@@ -889,27 +883,6 @@ fn keyed_hash_input(salt: &[u8; 32], input: &str) -> String {
     motor_lease::base64url(&mac.finalize().into_bytes())
 }
 
-fn spill_wait_budget_ms(job: &crate::storage::Job) -> u64 {
-    // Local permit waiting has already spent part of the job's queue-wait allowance.
-    let waited_ms = job
-        .hosted
-        .as_ref()
-        .and_then(|state| state.spill_wait_ms)
-        .unwrap_or(0);
-    let remaining = job
-        .queue_wait_limit_s
-        .saturating_mul(1000)
-        .saturating_sub(waited_ms);
-    if job
-        .hosted
-        .as_ref()
-        .is_some_and(|state| state.spill_wait_ms.is_some())
-    {
-        remaining.min(SPILL_PROVISIONING_BUDGET.as_millis() as u64)
-    } else {
-        remaining
-    }
-}
 #[cfg(test)]
 fn validate_replacement(
     previous: &Lease,
@@ -1670,7 +1643,7 @@ impl Client {
         let job = storage.job(id).ok_or(Error::Broker)?;
         let placement_started = tokio::time::Instant::now();
         let provisioning_deadline = resume_deadline.unwrap_or_else(|| {
-            placement_started + Duration::from_millis(spill_wait_budget_ms(&job))
+            placement_started + Duration::from_millis(job.queue_wait_limit_s.saturating_mul(1000))
         });
         let salt = storage.hosted_salt.get().await.map_err(Error::Vault)?;
         let avoid_host = job
@@ -1683,9 +1656,7 @@ impl Client {
                 .as_ref()
                 .is_some_and(|state| state.repository_routed || state.fleet_no_spill);
         let route = job.hosted.as_ref().map_or("hosted", |state| {
-            if state.spill_wait_ms.is_some() {
-                "spill"
-            } else if state.repository_routed {
+            if state.repository_routed {
                 "repository_routed"
             } else if state.fleet_routed {
                 "fleet_routed"
@@ -1790,7 +1761,6 @@ impl Client {
                 }
             }
             let attempt = state.placement_attempts;
-            let spilled = state.spill_wait_ms.is_some();
             let hosted_test = state.hosted_test;
             let capacity_routed = state.capacity_routed();
             let runner_id = state.runner_id(id);
@@ -1827,7 +1797,7 @@ impl Client {
                 // A prefix of the salted hash the broker already receives: enough to
                 // follow one workspace across hosts in the log, and reveals no path.
                 workspace = %body.workspace_key_hash.get(..8).unwrap_or_default(),
-                spilled, queue_key = if body.queue_key.is_some() { "yes" } else { "no" },
+                queue_key = if body.queue_key.is_some() { "yes" } else { "no" },
                 "hosted lease requested");
             let request_cut_off =
                 std::mem::replace(&mut cut_off, Error::Provisioning(MIN_PROVISIONING_RETRY_MS));
@@ -1865,10 +1835,6 @@ impl Client {
                         // The account is closed for good; asking again is
                         // refused the same way.
                         Error::AccountClosed => return Err(error),
-                        // A broker without capacity for a spilled job will not
-                        // gain it within seconds (its Boat start cap is hourly);
-                        // the build server is the better place to retry.
-                        Error::Capacity if spilled => return Err(error),
                         // A direct hosted test reports the broker's answer at
                         // once rather than waiting for capacity to appear.
                         Error::Capacity | Error::HostFull if hosted_test => return Err(error),

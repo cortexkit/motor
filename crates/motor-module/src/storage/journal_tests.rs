@@ -47,6 +47,59 @@ fn terminal(id: Uuid) -> TerminalRecord {
 }
 
 #[test]
+fn retired_spill_marker_is_compatible_across_store_rewrites() {
+    #[derive(Deserialize)]
+    struct OldHostedState {
+        hosted_code: Option<String>,
+        #[serde(default)]
+        spill_wait_ms: Option<u64>,
+    }
+
+    let scratch = ScratchDir::new("retired-spill-marker");
+    let path = scratch.join("state.json");
+    let id = Uuid::now_v7();
+    let mut hosted = crate::HostedJobState::new(&crate::Config::default());
+    hosted.hosted_code = Some("hosted_provisioning".into());
+    let mut old_job = serde_json::to_value(Job {
+        hosted: Some(hosted),
+        local_terminal: Some(terminal(id)),
+        ..Job::default()
+    })
+    .unwrap();
+    old_job["hosted"]["spill_wait_ms"] = json!(45_000);
+    let old: OldHostedState = serde_json::from_value(old_job["hosted"].clone()).unwrap();
+    assert_eq!(old.spill_wait_ms, Some(45_000));
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({"jobs": {id.to_string(): old_job}, "snapshots": {}})).unwrap(),
+    )
+    .unwrap();
+
+    let storage = Storage::open(scratch.path()).unwrap();
+    let recovered = storage.job(id).unwrap().hosted.unwrap();
+    assert_eq!(
+        recovered.hosted_code.as_deref(),
+        Some("hosted_provisioning")
+    );
+    storage
+        .hosted_update(id, |state| {
+            state.hosted_code = Some("hosted_capacity".into())
+        })
+        .unwrap();
+
+    let from_journal = durable_value(scratch.path()).unwrap();
+    drop(storage);
+    let from_checkpoint: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    for saved in [from_journal, from_checkpoint] {
+        let hosted = &saved["jobs"][id.to_string()]["hosted"];
+        assert!(hosted.get("spill_wait_ms").is_none());
+        let old: OldHostedState = serde_json::from_value(hosted.clone()).unwrap();
+        assert_eq!(old.spill_wait_ms, None);
+        assert_eq!(old.hosted_code.as_deref(), Some("hosted_capacity"));
+    }
+}
+
+#[test]
 fn direct_run_commit_survives_windows_rebind_and_reopen() {
     let scratch = ScratchDir::new("direct-run-rebind");
     let storage = Storage::open(scratch.path()).unwrap();
