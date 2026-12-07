@@ -1403,8 +1403,8 @@ Creates count against the tenant's hourly start limit: its operator-set account 
 otherwise `BOAT_MAX_STARTS_PER_HOUR` (6). A fresh claim holds a persisted start reservation;
 admission includes reservations plus sent starts in the last hour. The send fence counts the
 start and releases its reservation. Unsent claims ending release their reservation. A sent create
-is never refunded on failure or a lost reply, but exact-key replays count only once. Daily D1
-start reporting counts sent creates as well.
+is never refunded on failure or a lost reply, but exact-key replays count only once. D1 records
+sent creates by UTC calendar day for spend reporting, not admission.
 
 `BOAT_MAX_STARTS_PER_DAY` is also an admission limit, for the whole Boat account rather than one
 tenant: sent starts in the last 24 hours plus live start reservations, across all tenants, may not
@@ -1427,11 +1427,13 @@ aggregate. This includes a create whose reply was lost: Boat may have started th
 `hydrated`, then through setup), the answer is **202** with exactly
 `{"status":"provisioning","retry_after_ms":5000}`. A re-request with the same `job_id` and lease
 hash joins the record and answers from broker state; a different body is 409 `job_conflict`. A
-record lives 180 seconds; after that, or after Boat refuses to start the sandbox (answered once as
-503 `no_capacity` with Boat's wait), the next re-request starts over. A re-request after the record
-expired is a new lease in every respect: registered hosts are tried first, so its answer can be an
-ordinary host reply (201, no `provider`) for the same `job_id`, and Boat is used only if no host
-fits.
+record has a 360-second deadline from the claim: the sandbox's 300-second start window plus
+60 seconds for the create request and timeout handling. If the sandbox times out before the
+record expires, the next request ends the record and answers once with 503 `no_capacity` and
+`Retry-After: 60`. A start refused by Boat is likewise answered once with 503 `no_capacity` and
+Boat's wait. After expiry or that refusal reply, the next request starts over: for a lease not
+restricted to Boat, registered hosts are tried first, so the same `job_id` can get an ordinary
+host reply (201, no `provider`).
 
 **Booking.** The reservation is booked in the request that returns the lease, in one transaction
 that re-checks the budget (counting the record's own hold as available) and that the record is
