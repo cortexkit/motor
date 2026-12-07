@@ -123,8 +123,8 @@ line of stdin; --secret-file PATH selects an explicit secret file. A job started
 with --secret-file has its secret only in that file, so pass the same path.
 Secrets are never accepted as arguments or from environment variables.
 
-Run from the job's submitting checkout, or pass --force to skip the checkout
-check. A different or unknown checkout is refused with exit status 204.
+By default, run from the job's submitting checkout, or pass --force to skip the
+checkout check. A different or unknown checkout is refused with exit status 204.
 
 Asks ck-motor to stop the job. Its acknowledgement means the cancel is durable;
 it does not wait for the job to end. The result is printed as one line:
@@ -1314,8 +1314,8 @@ fn attach_failure(failure: SubmitError, name: &str, err: &mut dyn Write) -> u8 {
 /// `ck motor cancel JOB_ID`: ask ck-motor to stop a direct job found through its
 /// reattach secret, then report the job's state as one line on `out`. Only the
 /// caller that started the job, or one holding its secret, is admitted; a wrong
-/// secret is refused exactly like an unknown job ID. Unless `--force` is set,
-/// the current checkout must match the job's saved submitting checkout.
+/// secret is refused exactly like an unknown job ID. If the module requires a
+/// checkout match, use `--force` to cancel from a different checkout.
 pub async fn drive_cancel<C: ExecClient + ?Sized>(
     client: &C,
     args: &CancelArgs,
@@ -1329,7 +1329,15 @@ pub async fn drive_cancel<C: ExecClient + ?Sized>(
             .await
             .ok();
         let checkout = status.as_ref().and_then(status_checkout);
-        if checkout.is_none() || client.local_workspace() != checkout.map(Path::new) {
+        // Only a successful status reply with an explicit false disables the guard.
+        let requires_force = status
+            .as_ref()
+            .and_then(|status| status.get(crate::module::CANCEL_CHECKOUT_FORCE_FIELD))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        if requires_force
+            && (checkout.is_none() || client.local_workspace() != checkout.map(Path::new))
+        {
             let _ = writeln!(
                 err,
                 "ck motor cancel: job checkout: {}; run the cancel from that checkout or pass --force; no cancel sent",
@@ -3914,6 +3922,7 @@ mod hosted_cli_tests {
     struct CheckoutCancelClient {
         workspace: Option<PathBuf>,
         checkout: Option<PathBuf>,
+        force_setting: Result<Option<serde_json::Value>, &'static str>,
         cancels: AtomicUsize,
     }
 
@@ -3949,6 +3958,13 @@ mod hosted_cli_tests {
             let mut value = serde_json::to_value(self.status(job_id, secret).await?).unwrap();
             if let Some(checkout) = &self.checkout {
                 value["checkout"] = json!(checkout);
+            }
+            let force_setting = self
+                .force_setting
+                .as_ref()
+                .map_err(|message| SubmitError::Unknown((*message).into()))?;
+            if let Some(force_setting) = force_setting {
+                value[crate::module::CANCEL_CHECKOUT_FORCE_FIELD] = force_setting.clone();
             }
             Ok(value)
         }
@@ -3995,6 +4011,7 @@ mod hosted_cli_tests {
         let client = CheckoutCancelClient {
             workspace: Some(workspace_root(Some(&linked)).unwrap()),
             checkout: Some(main.clone()),
+            force_setting: Ok(None),
             cancels: AtomicUsize::new(0),
         };
         let args = parse_cancel_args(&[Uuid::now_v7().to_string()])
@@ -4012,6 +4029,44 @@ mod hosted_cli_tests {
     }
 
     #[tokio::test]
+    async fn cancel_honors_the_live_checkout_guard_and_fails_closed() {
+        let (_scratch, main, linked) = cancel_checkouts();
+        let args = parse_cancel_args(&[Uuid::now_v7().to_string()])
+            .unwrap()
+            .unwrap();
+        for (force_setting, expected) in [
+            (Ok(Some(json!(false))), 0),
+            (Ok(Some(json!(true))), EXIT_USAGE),
+            (Ok(None), EXIT_USAGE),
+            (Ok(Some(json!("false"))), EXIT_USAGE),
+            (Err("status unavailable"), EXIT_USAGE),
+        ] {
+            let client = CheckoutCancelClient {
+                workspace: Some(linked.clone()),
+                checkout: Some(main.clone()),
+                force_setting,
+                cancels: AtomicUsize::new(0),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                drive_cancel(&client, &args, "private", None, &mut out, &mut err).await,
+                expected,
+                "status field {:?}",
+                client.force_setting,
+            );
+            if expected == 0 {
+                assert_eq!(client.cancels.load(Ordering::SeqCst), 1);
+                assert_eq!(out, b"cancelled\n");
+                assert!(err.is_empty());
+            } else {
+                assert_eq!(client.cancels.load(Ordering::SeqCst), 0);
+                assert!(out.is_empty());
+                assert!(String::from_utf8_lossy(&err).contains("--force"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn cancel_from_the_submitting_checkout_goes_through() {
         let (_scratch, main, _linked) = cancel_checkouts();
         let nested = main.join("nested");
@@ -4019,6 +4074,7 @@ mod hosted_cli_tests {
         let client = CheckoutCancelClient {
             workspace: Some(workspace_root(Some(&nested)).unwrap()),
             checkout: Some(main),
+            force_setting: Ok(None),
             cancels: AtomicUsize::new(0),
         };
         let args = parse_cancel_args(&[Uuid::now_v7().to_string()])
@@ -4041,6 +4097,7 @@ mod hosted_cli_tests {
             let client = CheckoutCancelClient {
                 workspace,
                 checkout,
+                force_setting: Ok(None),
                 cancels: AtomicUsize::new(0),
             };
             let args = parse_cancel_args(&["--force".into(), Uuid::now_v7().to_string()])
@@ -4068,6 +4125,7 @@ mod hosted_cli_tests {
             let client = CheckoutCancelClient {
                 workspace,
                 checkout: checkout.clone(),
+                force_setting: Ok(None),
                 cancels: AtomicUsize::new(0),
             };
             let args = parse_cancel_args(&[Uuid::now_v7().to_string()])
@@ -4097,6 +4155,7 @@ mod hosted_cli_tests {
             let client = CheckoutCancelClient {
                 workspace: None,
                 checkout: checkout.clone(),
+                force_setting: Ok(None),
                 cancels: AtomicUsize::new(0),
             };
             let args = AttachArgs {

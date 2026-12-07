@@ -28,6 +28,8 @@ struct Settings {
     admit_direct_exec: bool,
     direct_exec_max_timeout_secs: u64,
     network_routing: bool,
+    linux_jobs_online_by_default: bool,
+    cancel_other_checkout_requires_force: bool,
     memory_sizes: bool,
     allow_named_ignored_files: bool,
     worktree_roots: Vec<PathBuf>,
@@ -148,6 +150,8 @@ fn config(effective: Value, launch: &Config) -> Result<Config, SettingsError> {
         admit_direct_exec: settings.admit_direct_exec,
         direct_exec_max_timeout_secs: settings.direct_exec_max_timeout_secs,
         network_routing: settings.network_routing,
+        linux_jobs_online_by_default: settings.linux_jobs_online_by_default,
+        cancel_other_checkout_requires_force: settings.cancel_other_checkout_requires_force,
         memory_sizes: settings.memory_sizes,
         allow_named_ignored_files: settings.allow_named_ignored_files,
         worktree_roots: settings.worktree_roots,
@@ -265,6 +269,39 @@ mod tests {
 
     fn windows_runner() -> Value {
         json!({"name":"desk","host":"desk.example","user":"runner","host_key":HOST_KEY,"instance":"win","state_root":"C:/runner/state"})
+    }
+
+    #[test]
+    fn schema_accepts_ordered_safety_bounds_on_boolean_settings() {
+        let declaration = declaration();
+        for (setting, bound) in [
+            ("network_routing", "lower_only"),
+            ("linux_jobs_online_by_default", "lower_only"),
+            ("cancel_other_checkout_requires_force", "raise_only"),
+            ("allow_named_ignored_files", "lower_only"),
+        ] {
+            let property = &declaration.document["properties"][setting];
+            assert_eq!(property["type"], "boolean", "{setting}");
+            assert_eq!(property["x-ck-bound"], bound, "{setting}");
+            assert_eq!(property["x-ck-ordering"], json!([false, true]), "{setting}");
+        }
+        let defaults = declaration
+            .candidate("motor", json!({}), &Config::default())
+            .unwrap();
+        assert!(!defaults.linux_jobs_online_by_default);
+        assert!(defaults.cancel_other_checkout_requires_force);
+        let changed = declaration
+            .candidate(
+                "motor",
+                json!({
+                    "linux_jobs_online_by_default": true,
+                    "cancel_other_checkout_requires_force": false,
+                }),
+                &defaults,
+            )
+            .unwrap();
+        assert!(changed.linux_jobs_online_by_default);
+        assert!(!changed.cancel_other_checkout_requires_force);
     }
 
     #[test]
