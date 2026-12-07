@@ -1428,6 +1428,7 @@ async fn ordered_windows_busy_slot_terminal_falls_through_for_old_and_new_reason
         let f = Fixture::new(Cut::None, 28).await;
         let peer = RoutingPeer::new(&f);
         peer.ally_behavior.store(behavior, Ordering::SeqCst);
+        peer.last_behavior.store(18, Ordering::SeqCst);
         let motor = peer.motor(ordered(f.config.clone()));
         let stream = motor
             .run(f.request("true").with_platform(Platform::Windows))
@@ -1457,6 +1458,14 @@ async fn ordered_windows_busy_slot_terminal_falls_through_for_old_and_new_reason
             1
         );
         assert!(matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.job_id == id));
+        let history = crate::storage::history::tests::records(&peer.module_state);
+        assert_eq!(history.len(), 1, "the first runner's refusal is not final");
+        let row = &history[0];
+        assert_eq!(row["job_id"], id.to_string());
+        assert_eq!(row["platform"], "windows");
+        assert_eq!(row["place"], "build-server");
+        assert_eq!(row["outcome"], serde_json::json!({"type":"exit","code":0}));
+        println!("history sample: {row}");
     }
 }
 

@@ -1,4 +1,5 @@
 mod compaction;
+pub(crate) mod history;
 mod journal;
 #[cfg(test)]
 mod journal_tests;
@@ -537,6 +538,7 @@ pub(crate) struct Storage {
     root: PathBuf,
     pub(crate) hosted_salt: crate::hosted_salt::HostedSalt,
     state: Arc<Mutex<State>>,
+    history: Arc<Mutex<history::History>>,
     persistence: Arc<compaction::Persistence>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     tip_checks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
@@ -848,13 +850,15 @@ impl Storage {
         let lease = StoreLease(lease);
         let metrics = Arc::new(journal::Metrics::default());
         let (state, backend) = open_journal(root, &metrics)?;
+        let history = Arc::new(Mutex::new(history::History::open(root, &state, now_ms())));
         let state = Arc::new(Mutex::new(state));
         let persistence = Arc::new(compaction::Persistence::new(root, backend, metrics));
-        let worker = compaction::start(state.clone(), persistence.clone())?;
+        let worker = compaction::start(state.clone(), persistence.clone(), history.clone())?;
         let storage = Self {
             root: root.into(),
             hosted_salt: crate::hosted_salt::HostedSalt::new(root),
             state,
+            history,
             persistence,
             worker: Mutex::new(Some(worker)),
             tip_checks: Mutex::new(BTreeMap::new()),
@@ -899,6 +903,14 @@ impl Storage {
         needed: impl Fn(&State) -> bool,
         f: impl FnOnce(&mut State),
     ) -> io::Result<()> {
+        self.update_with_host_expiry(needed, f, None)
+    }
+    fn update_with_host_expiry(
+        &self,
+        needed: impl Fn(&State) -> bool,
+        f: impl FnOnce(&mut State),
+        expired_hosted: Option<Uuid>,
+    ) -> io::Result<()> {
         let mut state = loop {
             let state = self.state.lock().unwrap();
             self.persistence.check_running()?;
@@ -913,8 +925,44 @@ impl Storage {
         };
         let mut next = state.clone();
         f(&mut next);
-        next.prune(now_ms());
+        let now = now_ms();
+        let pruned = next.prune(now);
         self.persistence.append(&state, &next)?;
+        // History is best effort, and must never get ahead of the job journal.
+        // Keep the writer lock so another observer of the same job terminal
+        // cannot race the first history append.
+        let mut history = self.history.lock().unwrap();
+        for (id, job) in &next.jobs {
+            let before = state.jobs.get(id);
+            if expired_hosted != Some(*id) && before.is_some_and(|old| Arc::ptr_eq(old, job)) {
+                continue;
+            }
+            let terminal = history::final_terminal(job).or_else(|| {
+                (expired_hosted == Some(*id))
+                    .then(|| history::hosted_terminal(job))
+                    .flatten()
+            });
+            if let Some(terminal) = terminal {
+                if before
+                    .and_then(|old| history::final_terminal(old))
+                    .is_none()
+                {
+                    history.finish(*id, job, terminal, now);
+                }
+            }
+        }
+        // If a job is pruned before an acknowledgment can be replaced by a
+        // runner result, the stored placeholder is the only result left.
+        if pruned {
+            for (id, job) in &state.jobs {
+                if !next.jobs.contains_key(id) && history::final_terminal(job).is_none() {
+                    if let Some(terminal) = history::hosted_terminal(job) {
+                        history.finish(*id, job, terminal, now);
+                    }
+                }
+            }
+        }
+        drop(history);
         #[cfg(test)]
         self.write_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -922,6 +970,20 @@ impl Storage {
         drop(state);
         self.persistence.request_if_due();
         Ok(())
+    }
+    pub(crate) fn history_pending(&self, id: Uuid, pending: history::Pending) {
+        self.history.lock().unwrap().save_pending(id, pending);
+    }
+    pub(crate) fn history_lease(
+        &self,
+        id: Uuid,
+        placement: &motor_lease::Placement,
+        memory_mib: u64,
+    ) {
+        self.history
+            .lock()
+            .unwrap()
+            .lease(id, placement, memory_mib);
     }
     pub fn tip_check(&self, repository: &str) -> Arc<Mutex<()>> {
         let mut checks = self.tip_checks.lock().unwrap();
@@ -1109,6 +1171,7 @@ impl Storage {
         Ok(result.expect("terminal persisted"))
     }
     pub(crate) fn started(&self, id: Uuid, hosted: bool, at_ms: u64) -> io::Result<()> {
+        self.history.lock().unwrap().started(id, at_ms);
         self.update_when(
             |state| {
                 state.jobs.get(&id).is_some_and(|job| {
@@ -1229,11 +1292,34 @@ impl Storage {
         )
     }
     pub fn terminal_observed(&self, id: Uuid) -> io::Result<()> {
-        self.update(|s| {
-            Arc::make_mut(s.jobs.entry(id).or_default())
-                .terminal_observed_at_ms
-                .get_or_insert(now_ms());
-        })
+        self.terminal_observed_with_host_expiry(id, false)
+    }
+    pub(crate) fn terminal_observed_with_host_expiry(
+        &self,
+        id: Uuid,
+        host_expired: bool,
+    ) -> io::Result<()> {
+        self.update_with_host_expiry(
+            |_| true,
+            |s| {
+                Arc::make_mut(s.jobs.entry(id).or_default())
+                    .terminal_observed_at_ms
+                    .get_or_insert(now_ms());
+            },
+            host_expired.then_some(id),
+        )
+    }
+    pub(crate) fn record_expired_hosted_history(&self, id: Uuid) -> io::Result<()> {
+        self.update_with_host_expiry(
+            |state| {
+                state
+                    .jobs
+                    .get(&id)
+                    .is_some_and(|job| history::hosted_terminal(job).is_some())
+            },
+            |_| {},
+            Some(id),
+        )
     }
     pub fn terminal_delivered(&self, id: Uuid) -> io::Result<()> {
         self.update(|s| {

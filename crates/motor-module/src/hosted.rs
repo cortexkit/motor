@@ -1863,6 +1863,7 @@ impl Client {
                     "hosted lease claims mismatch");
                 return Err(Error::Auth);
             }
+            storage.history_lease(id, &lease.placement, claims.mem_mib);
             storage
                 .hosted_update(id, |state| state.retry_iat = Some(claims.iat))
                 .map_err(|_| Error::Broker)?;

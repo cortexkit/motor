@@ -471,6 +471,14 @@ impl Motor {
                 tracing::info!(job_id = %id, step = "settlement_recovery", cause = if expired { "host deadline passed" } else { "cancellation acknowledged" }, outcome = ?terminal.outcome, "settling hosted outcome");
             }
             client.finish(id, Some(&terminal), &self.storage).await?;
+            if unknown
+                && state
+                    .reattach_deadline_s()
+                    .or(legacy_deadline)
+                    .is_some_and(|deadline| crate::hosted::now_s() >= deadline)
+            {
+                let _ = self.storage.record_expired_hosted_history(id);
+            }
         }
         let settled = self
             .storage

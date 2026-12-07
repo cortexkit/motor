@@ -2,8 +2,7 @@
 use super::{JobStream, Motor};
 use crate::storage::JobAttribution;
 use motor_protocol::{
-    allowed_env, Accepted, AttachRequest, Outcome, Platform, Ran, RefusalReason, RunRequest,
-    StreamRecord,
+    allowed_env, Accepted, AttachRequest, Outcome, Ran, RefusalReason, RunRequest, StreamRecord,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,8 +51,12 @@ impl Motor {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, message))
                 }
                 Err(crate::agent_route::ReturnRequestError::Rejected(detail)) => {
-                    return self
-                        .refuse_before_start(RefusalReason::RequestRejected, Some(detail.into()))
+                    return self.refuse_agent(
+                        RefusalReason::RequestRejected,
+                        Some(detail.into()),
+                        &request,
+                        principal,
+                    )
                 }
             };
             return self.run_agent_recorded(request, attribution, returns, None, principal);
@@ -64,9 +67,11 @@ impl Motor {
             let _admission = self.keyed_admissions.lock().unwrap();
             if let Some((id, job)) = self.storage.keyed_job(principal, &key)? {
                 if job.submission.as_ref().unwrap().digest != digest {
-                    return self.refuse_before_start(
+                    return self.refuse_agent(
                         RefusalReason::RequestRejected,
                         Some("submission_key_mismatch".into()),
+                        &request,
+                        principal,
                     );
                 }
                 Some((id, job))
@@ -84,9 +89,11 @@ impl Motor {
                         return Err(io::Error::new(io::ErrorKind::InvalidInput, message))
                     }
                     Err(crate::agent_route::ReturnRequestError::Rejected(detail)) => {
-                        let stream = self.refuse_before_start(
+                        let stream = self.refuse_agent(
                             RefusalReason::RequestRejected,
                             Some(detail.into()),
+                            &request,
+                            principal,
                         )?;
                         self.storage.record_submission(stream.job_id, record)?;
                         return Ok(stream);
@@ -111,16 +118,16 @@ impl Motor {
                     && terminal.ran == Some(Ran::None)
             })
         {
-            return self.never_accepted();
+            return self.never_accepted(&request, principal);
         }
         // An entry in submissions means run_job can still send Run or move a
         // spill. After that entry is removed, absent acceptance and unset
         // run_sent markers prove that no runner received the command.
         if self.submission_never_sent(id) {
-            return self.never_accepted();
+            return self.never_accepted(&request, principal);
         }
         // The matching digest confirms that the retry requested the same platform.
-        self.attach_submission(id, cursor, record.accepted, request.platform)
+        self.attach_submission(id, cursor, record.accepted, &request, principal)
             .await
     }
 
@@ -137,8 +144,13 @@ impl Motor {
         })
     }
 
-    fn never_accepted(&self) -> io::Result<JobStream> {
-        self.refuse_before_start(RefusalReason::SubmissionNeverAccepted, None)
+    fn never_accepted(&self, request: &RunRequest, principal: &str) -> io::Result<JobStream> {
+        self.refuse_agent(
+            RefusalReason::SubmissionNeverAccepted,
+            None,
+            request,
+            principal,
+        )
     }
 
     async fn attach_submission(
@@ -146,7 +158,8 @@ impl Motor {
         id: Uuid,
         cursor: Option<u64>,
         mut accepted: Option<Accepted>,
-        requested_platform: Option<Platform>,
+        request: &RunRequest,
+        principal: &str,
     ) -> io::Result<JobStream> {
         let from = cursor.map_or(0, |seq| seq.saturating_add(1));
         let mut source = self.attach(AttachRequest::new(id, from))?;
@@ -176,7 +189,7 @@ impl Motor {
                     && terminal.ran == Some(Ran::None)
                 {
                     self.storage.local_terminal(terminal.clone())?;
-                    return self.never_accepted();
+                    return self.never_accepted(request, principal);
                 }
             }
             Some(first)
@@ -185,7 +198,7 @@ impl Motor {
         };
         let mut accepted = accepted.unwrap_or_else(|| {
             let mut accepted = Accepted::new(id, 0);
-            accepted.platform = requested_platform;
+            accepted.platform = request.platform.clone();
             accepted
         });
         accepted.job_id = id;
