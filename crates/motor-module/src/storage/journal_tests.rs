@@ -1079,6 +1079,15 @@ fn assert_old_client(root: &Path, id: Uuid, expected: &Value) {
         .as_object_mut()
         .unwrap()
         .remove("retain_until_ms");
+    // The old binary still has the retired `spill_wait_ms` field and writes
+    // it back as null; the current binary ignores it on read.
+    assert_eq!(
+        actual_job["hosted"]
+            .as_object_mut()
+            .unwrap()
+            .remove("spill_wait_ms"),
+        Some(Value::Null)
+    );
     assert_eq!(
         actual_job, expected_job,
         "old reader/writer must retain every job transition"
