@@ -230,6 +230,7 @@ async fn fleet_non_linux_platforms_never_request_a_lease() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let mut config = config(&h);
+    config.linux_jobs_online_by_default = true;
     config.windows_runners.push(crate::WindowsRunner {
         name: "windows-test".into(),
         host: "windows.example.invalid".into(),
@@ -264,8 +265,17 @@ async fn fleet_non_linux_platforms_never_request_a_lease() {
         let mut request = request(&repo);
         request.platform = platform;
         request.timeout = timeout;
-        let stream = motor.run(request).unwrap();
+        let mut stream = motor.run(request).unwrap();
         let id = stream.job_id;
+        let first = tokio::time::timeout(std::time::Duration::from_secs(30), stream.records.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let StreamRecord::Accepted(accepted) = first else {
+            panic!("expected a direct runner to accept the job: {first:?}");
+        };
+        assert_eq!(accepted.network, None);
         let (_, terminal) = records(stream).await;
         assert_eq!(terminal.outcome, Outcome::Exit { code: 17 });
         assert!(motor.hosted_state(id).is_none());
@@ -478,6 +488,57 @@ async fn fleet_network_keeps_the_opt_in_before_capture_or_contact() {
         }
         assert_eq!(peer.0.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn linux_online_default_reaches_the_lease_and_run_on_both_routes() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let base = config(&h);
+    let motor = test_motor(base.clone(), &scratch.0.join("state"), peer.clone()).unwrap();
+
+    for routing in [true, false] {
+        let motor = motor.with_request_config(Config {
+            network_routing: routing,
+            linux_jobs_online_by_default: true,
+            ..base.clone()
+        });
+        for direct in [false, true] {
+            let mut request = request(&repo);
+            if direct {
+                request.platform = Some(Platform::Linux);
+            }
+            assert_eq!(request.network, None);
+            assert_eq!(motor.boat_only_refusal(&request).is_some(), routing);
+            let stream = if direct {
+                motor.run_direct_authorized(request, None, Default::default(), false, [7; 32])
+            } else {
+                motor.run_agent(request, None, None)
+            }
+            .unwrap();
+            let id = stream.job_id;
+            assert_eq!(records(stream).await.1.outcome, Outcome::Exit { code: 23 });
+
+            let body = lease_bodies(&h)
+                .into_iter()
+                .find(|body| body["job_id"] == id.to_string())
+                .unwrap();
+            assert_eq!(body["net"], routing);
+            assert_eq!(body["allow_spill"], !direct && !routing);
+            let frames = h.frames.lock().unwrap();
+            let frame = frames
+                .iter()
+                .find_map(|frame| match frame {
+                    Frame::Run(run) if run.job_id == id => Some(run),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(frame.network, routing.then_some(Network::Outbound));
+        }
+    }
+    assert_eq!(h.runs.load(Ordering::SeqCst), 4);
+    assert_eq!(peer.0.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

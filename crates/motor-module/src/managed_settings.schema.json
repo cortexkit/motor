@@ -26,8 +26,28 @@
       "title": "Internet access for Linux jobs",
       "x-ck-level": "simple",
       "type": "boolean",
+      "x-ck-bound": "lower_only",
+      "x-ck-ordering": [false, true],
       "description": "Allow Linux jobs that ask for outbound internet access to use it. A job with network access can send anything it can read to the internet.",
       "default": false
+    },
+    "linux_jobs_online_by_default": {
+      "title": "Linux jobs online by default",
+      "x-ck-level": "advanced",
+      "type": "boolean",
+      "x-ck-bound": "lower_only",
+      "x-ck-ordering": [false, true],
+      "description": "Give Linux jobs that don't say otherwise outbound internet access. Needs internet access for Linux jobs to be on. A job with network access can send anything it can read to the internet.",
+      "default": false
+    },
+    "cancel_other_checkout_requires_force": {
+      "title": "Cancelling another checkout's job needs --force",
+      "x-ck-level": "advanced",
+      "type": "boolean",
+      "x-ck-bound": "raise_only",
+      "x-ck-ordering": [false, true],
+      "description": "Ask for --force before cancelling a job that another checkout started.",
+      "default": true
     },
     "memory_sizes": {
       "title": "Job memory sizes",
@@ -40,6 +60,8 @@
       "title": "Named Git-ignored files",
       "x-ck-level": "advanced",
       "type": "boolean",
+      "x-ck-bound": "lower_only",
+      "x-ck-ordering": [false, true],
       "description": "Let callers explicitly name files Git ignores for a job to include. Ignored files that aren't named are never sent.",
       "default": false
     },

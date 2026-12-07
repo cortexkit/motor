@@ -220,8 +220,8 @@ Envelope and telemetry coverage:
 
 ## Configuration
 
-The daemon manages `<config home>/cortexkit/motor.jsonc` and sends complete
-settings views to ck-motor. All eight keys are optional and user-wide. Invalid
+The daemon manages `<config home>/cortexkit/motor.jsonc` and sends ck-motor the
+complete settings. All keys are optional and user-wide. Invalid
 changes are refused without replacing the current settings. If the daemon does
 not advertise support for managed settings, ck-motor stays not ready and does
 not read the file itself.
@@ -237,7 +237,9 @@ the daemon refuses leaves a restarted ck-motor waiting for settings. Test:
 | --- | --- | --- | --- |
 | `admit_direct_exec` | `false` | Live | Admit direct local callers (`ck motor run`) for their own jobs. |
 | `direct_exec_max_timeout_secs` | `7200` | Live | Longest timeout a direct run may ask for. |
-| `network_routing` | `false` | Live | Allow outbound network when a Linux job asks for it. |
+| `network_routing` | `false` | Live | Allow outbound internet access for Linux jobs. |
+| `linux_jobs_online_by_default` | `false` | Live | Give Linux jobs that don't say otherwise outbound internet access. Needs `network_routing` to be on. A job with network access can send anything it can read to the internet. |
+| `cancel_other_checkout_requires_force` | `true` | Live | Ask for `--force` before cancelling a job that another checkout started. |
 | `memory_sizes` | `false` | Live | Accept Linux and Windows `memory_mib` requests. |
 | `allow_named_ignored_files` | `false` | Live | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). |
 | `worktree_roots` | `cortexkit/alfonso/worktrees` under the data home, or `[]` without a data home | Live | Absolute roots under which linked worktrees are recognised as task workspaces. |
@@ -958,12 +960,13 @@ after it was killed, without resubmitting anything. It finds the secret exactly
 as `attach` does: the default file named by the job ID, an explicit
 `--secret-file`, or one line on stdin. It sends the direct `exec.cancel`, which
 ck-motor admits only for the route that started the job or a caller holding the
-job's secret; there is no other fallback, and the secret is never printed. The
-CLI first compares the current Git checkout with the job's saved submitting
-checkout. A different checkout, a command outside a checkout, or an unknown
-submitting checkout is refused with exit status 204; the diagnostic names the
-saved checkout when known. Run the cancel from that checkout, or pass `--force`
-to skip this check. This is an accident guard, not an authentication boundary:
+job's secret; there is no other fallback, and the secret is never printed.
+[By default](#configuration), the CLI first compares the current Git checkout
+with the job's saved submitting checkout. A different checkout, a command
+outside a checkout, or an unknown submitting checkout is refused with exit
+status 204; the diagnostic names the saved checkout when known. Run the cancel
+from that checkout, or pass `--force` to skip this check. This is an accident
+guard, not an authentication boundary:
 every `ck motor` command run by the same OS user on one machine counts as one
 caller and can read the same saved secrets. `--force` keeps the existing
 secret-based cancellation behavior. The result is one line on stdout:

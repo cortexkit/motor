@@ -428,10 +428,19 @@ impl Motor {
             returns,
         )
     }
+    fn effective_network(&self, request: &RunRequest) -> Option<Network> {
+        request.network.clone().or_else(|| {
+            (self.config.network_routing
+                && self.config.linux_jobs_online_by_default
+                && matches!(request.platform, None | Some(Platform::Linux)))
+            .then_some(Network::Outbound)
+        })
+    }
+
     pub(crate) fn boat_only_refusal(&self, request: &RunRequest) -> Option<&'static str> {
         if !matches!(request.platform, None | Some(Platform::Linux)) {
             Some("--boat-only requires a Linux job")
-        } else if request.network.is_some() {
+        } else if self.effective_network(request).is_some() {
             Some("--boat-only requires a network-free job; --net is not spill-eligible")
         } else if request.queue_wait_limit_s.is_some() {
             Some("--boat-only cannot submit a gate job")
@@ -564,6 +573,8 @@ impl Motor {
     ) -> io::Result<JobStream> {
         let submitted_at_ms = crate::storage::now_ms();
         let (attribution, secret_hash) = identity;
+        // Resolve once before placement and save the same network for Run and resume.
+        request.network = self.effective_network(&request);
         let memory_refusal = memory_platform_refusal(request.memory_mib, request.platform.as_ref())
             .or((request.memory_mib.is_some() && !self.config.memory_sizes)
                 .then_some("memory_mib requires exec-remote-memory/v1; memory_sizes is disabled"));
@@ -4744,15 +4755,24 @@ mod delivery_tests {
         assert_eq!(value["placement_wait_ms"], 0);
         assert_eq!(value["runner_queue_wait_ms"], 27);
         assert!(value.get("checkout").is_none(), "agent status is unchanged");
-        let subc_client_rs::HandlerOutcome::Response(bytes) =
-            crate::module::direct_status_reply(&motor, id)
-                .await
-                .unwrap()
-        else {
-            panic!("expected direct status response");
-        };
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["checkout"], checkout.to_str().unwrap());
+        assert!(value
+            .get(crate::module::CANCEL_CHECKOUT_FORCE_FIELD)
+            .is_none());
+        for (requires_force, expected) in [(true, None), (false, Some(false))] {
+            let subc_client_rs::HandlerOutcome::Response(bytes) =
+                crate::module::direct_status_reply(&motor, id, requires_force)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected direct status response");
+            };
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["checkout"], checkout.to_str().unwrap());
+            assert_eq!(
+                value.get(crate::module::CANCEL_CHECKOUT_FORCE_FIELD),
+                expected.map(serde_json::Value::Bool).as_ref()
+            );
+        }
         assert_eq!(peer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -4767,7 +4787,7 @@ mod delivery_tests {
             .local_terminal(TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0))
             .unwrap();
         let subc_client_rs::HandlerOutcome::Response(bytes) =
-            crate::module::direct_status_reply(&motor, id)
+            crate::module::direct_status_reply(&motor, id, true)
                 .await
                 .unwrap()
         else {

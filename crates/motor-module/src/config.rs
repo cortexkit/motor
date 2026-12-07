@@ -27,6 +27,15 @@ pub struct Config {
     /// default so older ck-motor versions that reject unknown keys can load it.
     #[serde(skip_serializing_if = "is_false")]
     pub network_routing: bool,
+    /// Give Linux jobs outbound internet by default when network routing is on.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linux_jobs_online_by_default: bool,
+    /// Require `--force` to cancel a job from another checkout in the CLI.
+    #[serde(
+        default = "default_cancel_other_checkout_requires_force",
+        skip_serializing_if = "is_true"
+    )]
+    pub cancel_other_checkout_requires_force: bool,
     /// Admit plain local clients of the subc daemon (`Principal::Direct`, which
     /// is any process running as this user, agent shells included) for their
     /// own jobs: `exec.run`, and `exec.attach`, `exec.cancel` and `exec.status`
@@ -143,6 +152,14 @@ impl BrokerTokenSource {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn default_cancel_other_checkout_requires_force() -> bool {
+    true
 }
 
 fn is_default_direct_timeout(value: &u64) -> bool {
@@ -355,6 +372,8 @@ impl Default for Config {
             inject_tree_hash_mismatch: false,
             inject_snapshot_failure: false,
             network_routing: false,
+            linux_jobs_online_by_default: false,
+            cancel_other_checkout_requires_force: default_cancel_other_checkout_requires_force(),
             admit_direct_exec: false,
             memory_sizes: false,
             allow_named_ignored_files: false,
@@ -540,6 +559,30 @@ pub(crate) struct RunnerTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safety_settings_omit_defaults_and_round_trip_nondefaults() {
+        let defaults: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!defaults.linux_jobs_online_by_default);
+        assert!(defaults.cancel_other_checkout_requires_force);
+        let serialized = serde_json::to_value(&defaults).unwrap();
+        assert!(serialized.get("linux_jobs_online_by_default").is_none());
+        assert!(serialized
+            .get("cancel_other_checkout_requires_force")
+            .is_none());
+
+        let config = Config {
+            linux_jobs_online_by_default: true,
+            cancel_other_checkout_requires_force: false,
+            ..defaults
+        };
+        let serialized = serde_json::to_value(config).unwrap();
+        assert_eq!(serialized["linux_jobs_online_by_default"], true);
+        assert_eq!(serialized["cancel_other_checkout_requires_force"], false);
+        let config: Config = serde_json::from_value(serialized).unwrap();
+        assert!(config.linux_jobs_online_by_default);
+        assert!(!config.cancel_other_checkout_requires_force);
+    }
 
     #[test]
     fn memory_sizes_defaults_off_omits_false_and_gates_the_capability() {

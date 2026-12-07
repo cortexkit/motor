@@ -1049,7 +1049,12 @@ impl Handler {
                 {
                     return Ok(direct_job_not_found(&self.module_id));
                 }
-                direct_status_reply(self.initialized()?, id).await
+                direct_status_reply(
+                    self.initialized()?,
+                    id,
+                    config.cancel_other_checkout_requires_force,
+                )
+                .await
             }
         }
     }
@@ -1576,9 +1581,12 @@ pub(crate) fn response(value: impl serde::Serialize) -> io::Result<HandlerOutcom
         serde_json::to_vec(&value).map_err(io::Error::other)?,
     ))
 }
+pub(crate) const CANCEL_CHECKOUT_FORCE_FIELD: &str = "cancel_other_checkout_requires_force";
+
 pub(crate) async fn direct_status_reply(
     motor: &Motor,
     id: uuid::Uuid,
+    cancel_other_checkout_requires_force: bool,
 ) -> io::Result<HandlerOutcome> {
     let outcome = status_reply(motor, &json!({"job_id": id})).await?;
     let HandlerOutcome::Response(bytes) = outcome else {
@@ -1587,6 +1595,9 @@ pub(crate) async fn direct_status_reply(
     let mut value: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if let Some(checkout) = motor.direct_checkout(id) {
         value["checkout"] = checkout.into();
+    }
+    if !cancel_other_checkout_requires_force {
+        value[CANCEL_CHECKOUT_FORCE_FIELD] = false.into();
     }
     response(value)
 }

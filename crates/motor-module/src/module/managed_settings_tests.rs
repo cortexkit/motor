@@ -218,7 +218,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
             .as_object()
             .unwrap()
             .len(),
-        8
+        10
     );
     assert!(declaration["user_file"]
         .as_str()
@@ -237,7 +237,10 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     let (corr, ready) = daemon.request("catalog.update").await;
     assert_eq!(ready["ready"], true);
     daemon.reply(corr, json!({"op":"catalog.update"})).await;
-    assert!(daemon.handler.current_config().admit_direct_exec);
+    let initial = daemon.handler.current_config();
+    assert!(initial.admit_direct_exec);
+    assert!(!initial.linux_jobs_online_by_default);
+    assert!(initial.cancel_other_checkout_requires_force);
 
     daemon.changed(1).await;
     daemon
@@ -257,7 +260,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     assert!(retained.admit_direct_exec && retained.memory_sizes && !retained.network_routing);
 
     daemon.changed(2).await;
-    daemon.deliver(json!({"network_routing":true,"windows_runners":[{
+    daemon.deliver(json!({"network_routing":true,"linux_jobs_online_by_default":true,"cancel_other_checkout_requires_force":false,"windows_runners":[{
         "name":"win","host":"win.example","user":"runner","instance":"win","state_root":"C:/runner/state",
         "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOQbca4geGC+qIj32MrwVGGuBxvSCm8EsEMRT41+YEW8"
     }]}), 2).await;
@@ -272,6 +275,8 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     daemon.reply(corr, json!({"op":"config.applied"})).await;
     let config = daemon.handler.current_config();
     assert!(config.network_routing && !config.admit_direct_exec);
+    assert!(config.linux_jobs_online_by_default);
+    assert!(!config.cancel_other_checkout_requires_force);
     assert!(config.windows_runners.is_empty());
     let health = daemon.handler.health().await.metrics.unwrap();
     assert_eq!(
