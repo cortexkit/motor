@@ -528,6 +528,20 @@ The effective checkpoint plus journal holds:
   Tests: `successful_verification_survives_storage_reopen`,
   `verified_tips_keep_only_256_repositories_and_one_tip_each`.
 
+`ck-motor` appends one JSON line per finished job to
+`history/jobs-YYYY-MM-DD.jsonl` under the store, using the UTC finish date.
+History files older than 30 days are removed at startup and once a day. Each
+line records `job_id`, UTC RFC 3339 `finished_at`, `caller` (module ID or
+`direct`), `project` (repository folder name), `platform`, `place` (host and VM
+as `host/vm`, `boat/machine-id`, or a configured runner name), `vcpus`,
+`memory_mib`, `network`, `queued_ms`, `run_ms`, `total_ms`, and `outcome`
+(`type` and any `code` or `reason`). Unknown fields are omitted. Pending
+sidecars in `history/pending/` hold only the job
+metadata needed to write history after a restart. History and its sidecars
+contain job IDs and project folder names, but no commands, output, environment
+values, or paths beyond the repository folder name. A history write failure
+does not change the job result.
+
 Failed tip checks are cached only in memory for 60 seconds, keyed by repository,
 effective origin URL, branch and local commit, with at most 256 entries. Hits
 return no tip without another remote query or warning, and do not extend the

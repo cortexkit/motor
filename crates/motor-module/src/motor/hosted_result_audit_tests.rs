@@ -1167,6 +1167,7 @@ async fn late_cancel_terminal_survives_timeout_status_attach_and_journal_reopen(
         .hosted_update(id, |state| state.billing = crate::BillingStatus::Available)
         .unwrap();
     assert_status_and_attach_terminal(&motor, id, &placeholder).await;
+    assert!(crate::storage::history::tests::records(&root).is_empty());
 
     let mut terminal = real_terminal(id);
     terminal.outcome = Outcome::Exit { code: 143 };
@@ -1179,6 +1180,12 @@ async fn late_cancel_terminal_survives_timeout_status_attach_and_journal_reopen(
         .unwrap();
     assert!(records.try_recv().is_err());
     assert_status_and_attach_terminal(&motor, id, &terminal).await;
+    let rows = crate::storage::history::tests::records(&root);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["outcome"],
+        serde_json::json!({"type":"exit","code":143})
+    );
 
     let crash = cortexkit_test_support::ScratchDir::new("late-cancel-terminal-crash");
     for entry in std::fs::read_dir(&root).unwrap() {

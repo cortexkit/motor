@@ -239,6 +239,7 @@ mod hosted_cleanup;
 #[cfg(test)]
 mod hosted_released_tests;
 mod hosted_result;
+mod refusal;
 mod restart;
 mod run_capture;
 use run_capture::snapshot_refusal_detail;
@@ -656,6 +657,10 @@ impl Motor {
             gate_job,
             secret_hash,
         )?;
+        self.storage.history_pending(
+            id,
+            crate::storage::history::Pending::new(&request, &caller, submitted_at_ms),
+        );
         self.storage.health_deadline(id, request.timeout)?;
         if let Some(key) = key {
             self.storage.record_submission(id, key)?;
@@ -954,35 +959,6 @@ impl Motor {
             }
         }
         true
-    }
-    /// A stream whose only record is a before-start refusal under a fresh job
-    /// ID. Nothing is snapshotted, uploaded or sent to the runner.
-    pub(crate) fn refuse_before_start(
-        &self,
-        reason: RefusalReason,
-        detail: Option<String>,
-    ) -> io::Result<JobStream> {
-        self.refuse_authorized(reason, detail, None)
-    }
-    pub(crate) fn refuse_authorized(
-        &self,
-        reason: RefusalReason,
-        detail: Option<String>,
-        secret_hash: Option<[u8; 32]>,
-    ) -> io::Result<JobStream> {
-        let id = Uuid::now_v7();
-        let mut terminal = TerminalRecord::new(id, Outcome::RefusedBeforeStart { reason }, 0, 0, 0)
-            .with_ran(Ran::None);
-        terminal.refusal_detail = detail.map(bounded_detail);
-        self.storage
-            .refused_authorized(terminal.clone(), secret_hash)?;
-        let (stream, tx, _) = self.stream(id);
-        tokio::spawn(async move {
-            if let Err(error) = emit(&tx, StreamRecord::Terminal(terminal)).await {
-                let _ = tx.send(Err(error)).await;
-            }
-        });
-        Ok(stream)
     }
     fn stream(
         &self,
@@ -3028,7 +3004,8 @@ impl Motor {
         {
             self.storage.cancel(id, false)?;
         }
-        self.storage.terminal_observed(id)?;
+        self.storage
+            .terminal_observed_with_host_expiry(id, host_expired)?;
         if cancel_unconfirmed {
             self.retry_cancel(id);
         }

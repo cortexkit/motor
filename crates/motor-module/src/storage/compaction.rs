@@ -131,6 +131,7 @@ impl Persistence {
 pub(super) fn start(
     state: Arc<Mutex<State>>,
     persistence: Arc<Persistence>,
+    history: Arc<Mutex<super::history::History>>,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().name("motor-store-checkpoint".into()).spawn(move || {
         let mut failed = false;
@@ -148,6 +149,13 @@ pub(super) fn start(
             if control.stop { break; }
             let requested = std::mem::take(&mut control.requested);
             drop(control);
+            {
+                let state = state.lock().unwrap();
+                let mut history = history.lock().unwrap();
+                let now = super::now_ms();
+                history.record_expired_hosts(&state, now);
+                history.sweep(&state, now);
+            }
             let due = persistence.backend.lock().unwrap().due();
             // Also advance the idle timer on an empty log; otherwise an old
             // checkpoint with no mutations would busy-loop at a zero timeout.

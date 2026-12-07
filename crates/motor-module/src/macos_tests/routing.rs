@@ -319,6 +319,18 @@ async fn macos_routes_directly_and_does_not_reserve_local_slots() {
             assert_eq!(crate::cli::exit_code(terminal(&records)), 139);
             assert!(motor.hosted_state(id).is_none());
         }
+        let history = crate::storage::history::tests::records(&scratch.0.join("state"));
+        assert_eq!(history.len(), 4);
+        for row in &history {
+            assert_eq!(row["platform"], "macos");
+            assert_eq!(row["place"], endpoint.instance);
+            assert_eq!(row["project"], repo.file_name().unwrap().to_str().unwrap());
+            assert_eq!(
+                row["outcome"],
+                serde_json::json!({"type":"signal","code":11})
+            );
+        }
+        println!("history sample: {}", history[0]);
         assert_eq!(peer.starts.load(Ordering::SeqCst), 4);
         vault.assert_untouched();
         assert!(peer

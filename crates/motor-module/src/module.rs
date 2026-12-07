@@ -927,6 +927,11 @@ impl Handler {
                         RefusalReason::RequestRejected,
                         Some("submission_key_requires_attested_caller".into()),
                         Some(secret.hash()),
+                        crate::storage::history::Pending::new(
+                            &request,
+                            "direct",
+                            crate::storage::now_ms(),
+                        ),
                     )?;
                     pump_direct_secret(&ctx, stream, Some(secret)).await?;
                     return Ok(HandlerOutcome::Streamed);
@@ -952,6 +957,11 @@ impl Handler {
                         RefusalReason::RequestRejected,
                         Some(format!("{DIRECT_TIMEOUT_REFUSED}: {detail}")),
                         Some(secret.hash()),
+                        crate::storage::history::Pending::new(
+                            &request,
+                            "direct",
+                            crate::storage::now_ms(),
+                        ),
                     )?;
 
                     pump_direct_secret(&ctx, stream, Some(secret)).await?;
@@ -1458,9 +1468,11 @@ impl ModuleHandler for Handler {
                             });
                         }
                         Err(crate::agent_route::ReturnRequestError::Rejected(code)) => {
-                            let stream = motor.refuse_before_start(
+                            let stream = motor.refuse_agent(
                                 RefusalReason::RequestRejected,
                                 Some(code.into()),
+                                &request,
+                                &principal,
                             )?;
                             pump(&ctx, stream, 0).await?;
                             return Ok(HandlerOutcome::Streamed);
