@@ -109,7 +109,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "54ca9cb6c4d21fe26a9f1719d2f188be461524d4f8a00245f115a3802200fb86",
+            "d451a8a44382c4e8c9fadd08ccf23560a7a680a54bcf800454e2502b834cfc4d",
         ),
         (
             "queue-key-lease.json",

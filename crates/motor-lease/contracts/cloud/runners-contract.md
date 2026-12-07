@@ -1406,13 +1406,17 @@ start and releases its reservation. Unsent claims ending release their reservati
 is never refunded on failure or a lost reply, but exact-key replays count only once. D1 records
 sent creates by UTC calendar day for spend reporting, not admission.
 
-`BOAT_MAX_STARTS_PER_DAY` is also an admission limit, for the whole Boat account rather than one
-tenant: sent starts in the last 24 hours plus live start reservations, across all tenants, may not
-exceed it. Boat itself counts starts over a rolling 24 hours, so this limit does too.
-A reservation not sent within 10 minutes stops counting.
+`BOAT_MAX_STARTS_PER_DAY` is an optional admission cap for the whole Boat account: sent starts
+in the last 24 hours plus live start reservations across all tenants may not exceed it. A
+reservation not sent within 10 minutes stops counting. Since 7 December 2026, production runs
+without the broker's daily cap: Boat's plan limits apply and the per-account hourly limit remains
+in force. The daily warning counts only sent starts in the rolling 24-hour window and warns at
+80% of the valid configured cap, or, if unset, the latest daily limit reported by Boat when it is
+a positive safe integer. Without a valid warning limit there is no warning; a set but invalid cap
+does not fall back to the Boat limit.
 
-A ready sandbox may be reused at any limit. Past the hourly or daily limit, with no ready
-sandbox, the lease gets 503 `no_capacity` with Retry-After until a start leaves that window;
+A ready sandbox may be reused at any limit. Past the hourly limit or a configured daily cap, with
+no ready sandbox, the lease gets 503 `no_capacity` with Retry-After until a start leaves that window;
 lack of a cap slot is also 503 `no_capacity`.
 
 **Provisioning hold.** The claiming transaction reserves a provisioning hold of
