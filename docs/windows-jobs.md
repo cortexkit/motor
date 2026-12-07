@@ -491,7 +491,9 @@ at least one runner doesn't answer, the job keeps waiting until its queue limit,
 because the runner that doesn't answer might fit. Progress names the requested
 MiB and, for each runner, the memory its VM has or that it didn't answer. Until
 ck-motor sends the job to a runner, `ck motor attach --status` reports it as
-`queued`, with the same details in `waiting_on`.
+`queued`, with the same details in `waiting_on`. If the queue limit runs out,
+the `queue_wait_exceeded` refusal repeats what the job was still waiting for,
+after "at the queue wait limit:".
 
 Before creating a Hyper-V job VM, the runner checks that the host has enough
 available physical memory for the configured VM RAM plus 1 GiB for the host.

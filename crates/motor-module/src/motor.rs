@@ -1400,8 +1400,15 @@ impl Motor {
                     return emit(tx, StreamRecord::Terminal(terminal)).await;
                 }
                 if (!first_attempt || delayed) && tokio::time::Instant::now() >= queue.deadline {
+                    // Name what the job was still waiting for, so a caller can
+                    // tell a busy runner from one that can never fit the job.
+                    let detail = progress.windows_placement_detail().map(|detail| {
+                        let (WindowsPlacementDetail::Memory(wait)
+                        | WindowsPlacementDetail::Slots(wait)) = detail;
+                        format!("at the queue wait limit: {wait}")
+                    });
                     return self
-                        .refused(id, RefusalReason::QueueWaitExceeded, None, None, tx)
+                        .refused(id, RefusalReason::QueueWaitExceeded, None, detail, tx)
                         .await;
                 }
                 if let Some(memory) = queue

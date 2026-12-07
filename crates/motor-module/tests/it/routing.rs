@@ -1083,9 +1083,20 @@ async fn ordered_windows_memory_unanswered_hello_keeps_placement_wait() {
         .iter()
         .filter(|record| !matches!(record, StreamRecord::Progress(_)))
         .collect();
-    assert!(
-        matches!(non_progress.as_slice(), [StreamRecord::Terminal(t)]
-        if t.ran == Some(Ran::None) && t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded })
+    let [StreamRecord::Terminal(terminal)] = non_progress.as_slice() else {
+        panic!("expected one terminal: {non_progress:?}");
+    };
+    assert_eq!(terminal.ran, Some(Ran::None));
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::QueueWaitExceeded
+        }
+    );
+    // The refusal names what the job was still waiting for at the limit.
+    assert_eq!(
+        terminal.refusal_detail(),
+        Some(format!("at the queue wait limit: {expected}").as_str())
     );
     assert!(peer.frames.lock().unwrap().is_empty());
 }
