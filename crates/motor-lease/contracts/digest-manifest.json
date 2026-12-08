@@ -3,17 +3,33 @@
     "canonical_repository": "cortexkit-cloud",
     "canonical_contract": "docs/runners-contract.md",
     "canonical_vectors": "test-vectors/runners/",
-    "revision": "452142db8610d3d7250e38e78745d2be28d940ea",
+      "revision": "6dae8e2e90303f58e867d8d072b144aa881f981e",
     "kind": "canonical"
   },
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "7cb25eb244e86f3746ab3022ad5ab3ee79161e1068173cf1d808ff9be1430b52",
+      "sha256": "8040dd9a875f33ca5e49742821f1e0276e6c277caa1ec9f313cee50bb1f6c81b",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "452142db8610d3d7250e38e78745d2be28d940ea",
+      "source_commit": "6dae8e2e90303f58e867d8d072b144aa881f981e",
       "source_path": "docs/runners-contract.md",
       "canonical": true
+    },
+    {
+      "path": "cloud/account-deletion/runners.json",
+      "sha256": "854cc9ea84d9fb5c2f4f65ee900353ff08d839e527d4ffd5e0452e7bc3b6f656",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "6dae8e2e90303f58e867d8d072b144aa881f981e",
+      "source_path": "test-vectors/account-deletion/runners.json",
+      "canonical": true
+    },
+    {
+      "path": "cloud/account-deletion/SHA256SUMS",
+      "sha256": "b2cbf211b18af2abeb5ebffac80eb26cbab43c29c3ed617bb07c3a31849d6ed2",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "6dae8e2e90303f58e867d8d072b144aa881f981e",
+      "source_path": "test-vectors/account-deletion/SHA256SUMS",
+      "canonical": false
     },
     {
       "path": "cloud/boat-only-lease.json",

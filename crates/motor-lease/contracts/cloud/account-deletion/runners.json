@@ -1,0 +1,48 @@
+{
+  "cases": [
+    {
+      "name": "heartbeat-unnamed-subject",
+      "request": {
+        "method": "POST",
+        "path": "/v1/hosts/deletion-sample-host/heartbeat",
+        "body": "{\"free_vcpus\":64,\"free_mem_mib\":262144,\"queued\":0,\"healthy\":true,\"warm\":[],\"running\":[]}",
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "deletion-sample-host",
+          "CK-Timestamp": "1769862896789",
+          "CK-Counter": "1",
+          "CK-Signature": "2c23a6a3d53d594807f320984a6a1120c9432938ee1484b7d82d05adf468a2592531193082520e6290931f364cb14f0c25af69251e0f76b9c9c4f724fb57a50c"
+        }
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"ignored\":[],\"closed_subjects\":[\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\"]}"
+      }
+    },
+    {
+      "name": "heartbeat-closed-gone",
+      "request": {
+        "method": "POST",
+        "path": "/v1/hosts/deletion-sample-host/heartbeat",
+        "body": "{\"free_vcpus\":64,\"free_mem_mib\":262144,\"queued\":0,\"healthy\":true,\"warm\":[],\"running\":[],\"closed_gone\":[\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\"]}",
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "deletion-sample-host",
+          "CK-Timestamp": "1769862896789",
+          "CK-Counter": "2",
+          "CK-Signature": "22a4bdaf151d721197330de2daeb1fe62961568f4244f7ad4fc79d928182ba2be4a08f8b927bbe46769414f9dbfb418a7c17ce7ca7da4ccf15817971b5084501"
+        }
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"ignored\":[],\"closed_subjects\":[\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\"]}"
+      }
+    }
+  ]
+}

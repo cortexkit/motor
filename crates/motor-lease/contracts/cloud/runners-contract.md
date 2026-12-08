@@ -878,7 +878,7 @@ The exact body is:
 ```text
 {free_vcpus, free_mem_mib, queued, warm:[{tenant, workspace_key_hash, vm, busy?}],
  running:[{job_id, state, elapsed_ms}], healthy, draining?, revoked_ack?:[job_id,…], accept_until_ms?,
- tenant_disk?:[{tenant, disk_free_gib, disk_total_gib}]}
+ tenant_disk?:[{tenant, disk_free_gib, disk_total_gib}], closed_gone?:[subject,…]}
 ```
 
 Integers are non-negative safe integers. `healthy` is boolean. `warm` and `running` each have at
@@ -887,7 +887,8 @@ the host capacity snapshot, timestamped at broker receive time. `queued` is stor
 affect placement.
 
 The optional member `draining` is boolean; absent and `false` mean the same. Apart from
-`revoked_ack`, `accept_until_ms` and `tenant_disk` described below, every other unknown body member is still refused.
+`revoked_ack`, `accept_until_ms`, `tenant_disk` and `closed_gone` described below, every other
+unknown body member is still refused.
 Only the latest accepted snapshot stored by PlacementDO
 controls draining: a delayed older heartbeat cannot set or clear it. The next accepted heartbeat
 that omits `draining` or sends `false` clears the drain.
@@ -1056,16 +1057,49 @@ unchanged for hosts that never send the field. The echo describes the stored sna
 this heartbeat finished after a newer one. A host waits for the `draining: true` echo before
 waiting for its existing leases to finish. `ignored` lists strings in entry order.
 
-`closed_subjects` lists the closed accounts (see [Account closure](#account-closure)) among the
-tenants this heartbeat's snapshot reports: each `warm` entry's `tenant`, and the owner of each
-`running` job the broker holds a D1 claim for (listed or not in `ignored`). Each is the same
-`acct:<account ULID>` string the broker uses for tenants in placement and `warm` entries, sorted,
-without duplicates; a closed account the snapshot does not report is never listed, and the array
-is empty when none is closed. For each listed subject the host deletes that tenant's data (its
-VM disks, warm state and cached workspaces) once that tenant's last lease on the host has ended;
-it keeps running the tenant's current jobs to their end. Closure is permanent, so a listed
-subject never needs to be undone. A valid heartbeat from a retired host still updates elapsed
-time and snapshots.
+`closed_subjects` lists open erasure orders first, whether or not the heartbeat names the
+subjects. These are sorted by when their order opened, oldest first, then by subject. It then
+lists the other closed subjects among the `warm` entries and owners of `running` jobs with a
+broker claim (including jobs in `ignored`), sorted by subject. Disk samples do not add subjects
+to that second group. The result has no duplicates and is capped at 1,024 entries; without an
+open order, the reply is unchanged. The array is empty when there is nothing to report.
+
+For each listed subject the host deletes that tenant's data (its VM disks, warm state and
+cached workspaces) after the last lease ends. Do not admit new runs for a closed subject.
+Existing runs finish and Attach still works. Closure is permanent. A valid heartbeat from a
+retired host still updates elapsed time and snapshots.
+
+#### Account erasure in heartbeats
+
+`closed_gone`, if present, is an array of at most 1,024 `acct:<ULID>` or `org:<ULID>` strings
+in strictly increasing lexical order, with no duplicates. An invalid array or member returns
+400 `bad_request` with `field: "closed_gone"`. The member is included in the signed request
+body, not in the host snapshot or reply. Omitting it makes no erasure confirmation.
+
+Only report subjects from the last reply's `closed_subjects` that the server holds nothing for:
+no checkout disk awaiting confirmed removal, no warm copy, and no execution still running. A
+server that never held the subject can report it immediately after seeing it listed. Keep the
+last reply's list in memory only, so the first heartbeat after a restart sends no `closed_gone`.
+The next heartbeat can send it. Report a subject in every heartbeat while it is still listed and
+the server holds nothing for it: the member describes a state, and the broker may not count the
+first report. Hosts still remove a closed subject's disks 24 hours after its last job and treat
+removal overdue by seven days as an error.
+
+The broker accepts a confirmation only in a heartbeat from an active server, for an open
+order, that arrives more than 60 seconds after the subject's last run token expires. The 60
+seconds are the clock difference host authentication allows, so the token has expired on the
+server's clock as well. An earlier confirmation is ignored, not refused. Once accepted it is final for that
+server ID, even across a restart or re-registration. Before confirming erasure, the broker
+needs a recorded answer from every placement server that is not marked wiped, including any
+registered while the order is open. Retirement by itself does not count as an answer. Return
+the server to service so it can answer, or [record the wipe](runners.md#record-a-retired-host-wipe).
+Monitor-only hosts do not owe an answer. Once the order is done, the broker stops announcing it
+to every server and removes its saved answers. Ordinary closure replies still apply.
+
+The broker filters erasing and erased subjects from stored `warm` and `tenant_disk` lists. If a
+heartbeat read the account's state before cleanup but arrives at storage after cleanup, both
+lists are discarded, not just entries for the deleted account. Capacity, running jobs and
+draining are unchanged; placement can be cold until the next heartbeat.
 
 #### Host revocation fence
 
@@ -1646,8 +1680,9 @@ When a customer leaves, an operator closes the account (`close-account`, see
   provisioning record holds is stopped and then deleted at once; one under a live lease, or
   claimed by a provisioning record, is stopped and deleted as soon as that lease or record ends.
 - **Hosts delete the tenant's data.** Heartbeat replies list the closed tenants a host reports in
-  `closed_subjects` (see the heartbeat endpoint above). The host deletes each listed tenant's
-  disks after that tenant's last lease on the host ends.
+  `closed_subjects`. Full [account deletion](account-deletion.md) also sends open erasure orders
+  to every placement server. See [account erasure in heartbeats](#account-erasure-in-heartbeats)
+  for how a server reports that it no longer holds anything.
 
 ## Pinned conformance evidence
 

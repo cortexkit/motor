@@ -63,6 +63,8 @@ fn cloud_final_files_match_their_manifest_digests() {
         serde_json::from_slice(&std::fs::read(root.join("digest-manifest.json")).unwrap()).unwrap();
     for path in [
         "cloud/runners-contract.md",
+        "cloud/account-deletion/runners.json",
+        "cloud/account-deletion/SHA256SUMS",
         "cloud/bad-request.json",
         "cloud/no-spill-lease.json",
         "cloud/no-host-fits-lease.json",
@@ -110,7 +112,15 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "7cb25eb244e86f3746ab3022ad5ab3ee79161e1068173cf1d808ff9be1430b52",
+            "8040dd9a875f33ca5e49742821f1e0276e6c277caa1ec9f313cee50bb1f6c81b",
+        ),
+        (
+            "account-deletion/runners.json",
+            "854cc9ea84d9fb5c2f4f65ee900353ff08d839e527d4ffd5e0452e7bc3b6f656",
+        ),
+        (
+            "account-deletion/SHA256SUMS",
+            "b2cbf211b18af2abeb5ebffac80eb26cbab43c29c3ed617bb07c3a31849d6ed2",
         ),
         (
             "queue-key-lease.json",
