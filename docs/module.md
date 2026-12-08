@@ -117,10 +117,12 @@ For broker-leased jobs, `Accepted` includes display-only `placement` with a
 `provider` and optional `host`. Registered hosts use provider `first_party` and
 include the host name (the broker's grant names a provider only for overflow
 sandboxes, so a grant without one is a registered host); overflow sandboxes use
-provider `overflow` and omit the host. Placement is never a routing or retry
-input and is preserved when `Accepted` is re-sent for a keyed submission. It is
-absent for Windows and macOS jobs and after a reattach that has no stored
-`Accepted`.
+provider `overflow` and omit the host. Windows and macOS jobs report
+`first_party` placement with the configured name of the runner that first
+accepted the job; after a queue move, a keyed re-attach shows the runner it moved
+to. Placement is never a routing or retry input and is preserved when `Accepted`
+is re-sent for a keyed submission. It is absent after a reattach that has no
+stored `Accepted`.
 
 `exec.cancel {job_id}` can stop a job that is still waiting for placement. When
 no Run was sent to a runner, the job ends `cancelled` with `ran: none`. An

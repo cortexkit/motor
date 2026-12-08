@@ -6,6 +6,7 @@ use crate::{
     transport::{Channel, Incoming, InstanceConnector},
     Config, Connector, SshConnector,
 };
+use cortexkit_exec_remote_types::Placement;
 use motor_protocol::*;
 use std::{
     collections::BTreeMap,
@@ -1777,6 +1778,19 @@ impl Motor {
                         drop(channel);
                         channel = open_for_request(connector, build_server_id, initiator).await?;
                     }
+                    caller_placement = connector
+                        .target
+                        .windows
+                        .as_ref()
+                        .map(|runner| runner.name.as_str())
+                        .or_else(|| {
+                            connector
+                                .target
+                                .macos
+                                .as_ref()
+                                .map(|runner| runner.instance.as_str())
+                        })
+                        .map(|name| Placement::new("first_party").with_host(name));
                     Ok(channel)
                 };
                 let opened = if explicit_windows {
@@ -2197,6 +2211,8 @@ impl Motor {
                 if request.network.is_none() {
                     caller_accepted.network = None;
                 }
+                // A queue move leaves the first Accepted on the live stream,
+                // but keyed re-attach replays the destination runner's Accepted.
                 self.storage.submission_accepted(id, caller_accepted)?;
                 if hosted {
                     tracing::info!(job_id = %id, step = "admission", cause = "runner accepted Run", "hosted Run accepted");
