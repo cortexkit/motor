@@ -110,7 +110,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "adefb4a8c9576a31e1a861eacb17a7d2f00825a5eef099de953b06728932ae90",
+            "7cb25eb244e86f3746ab3022ad5ab3ee79161e1068173cf1d808ff9be1430b52",
         ),
         (
             "queue-key-lease.json",
@@ -118,7 +118,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
         ),
         (
             "default-memory-lease.json",
-            "bbbc1263553d78140c00b398fce103570475432a30ab82d970a267836d0eace3",
+            "a4ce04855710f86ba6e57299080a1dcf1b52560c67f87eec4518ba317ed6260d",
         ),
         (
             "boat-only-lease.json",

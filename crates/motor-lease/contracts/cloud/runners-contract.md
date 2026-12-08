@@ -1687,7 +1687,8 @@ a `no_host_fits` reply with `max_vcpus: 8` and `max_mem_mib: 16384` for a reques
 ceiling.
 
 `test-vectors/runners/default-memory-lease.json` pins four registered-host lease replies with
-`JOB_DEFAULT_MEM_REDUCED` and `JOB_TOKEN_MEM_BURST` on: unstated 8-vCPU memory, two stated requests
+`JOB_DEFAULT_MEM_REDUCED`, `JOB_TOKEN_MEM_BURST` and `JOB_TOKEN_WORKSPACE_HASH` on, as production
+runs, so each token carries the `workspace_key_hash` a host requires: unstated 8-vCPU memory, two stated requests
 above the smaller default, and an unstated 20-vCPU request on a 32768 MiB-ceiling host. It also
 includes a hand-signed token, not broker output, for the host to refuse because its allocation
 plus burst exceeds the accepted bound by one MiB.

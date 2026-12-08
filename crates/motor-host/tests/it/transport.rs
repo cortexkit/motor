@@ -3218,16 +3218,14 @@ async fn untyped_wake_failure_withdraws_cold_capacity_and_refreshes_the_retry_de
 }
 
 /// CLOUD's `default-memory-lease.json`: four broker replies with the reduced
-/// default and burst emission on, plus one hand-signed overbound token. Each
-/// `job_token` is fed to connect-time verification exactly as recorded, with
-/// the vector's broker key, host id and registry ceiling. The recorded tokens
-/// carry no workspace hash, which current registered-host verification
-/// requires, so verification of each case stops naming only that missing
-/// binding: the broker signature and every earlier check, including stated
-/// memory and the burst allowance, pass. The overbound token is refused for
+/// default, burst emission and workspace hashes on, plus one hand-signed
+/// overbound token. Each `job_token` is fed to connect-time verification
+/// exactly as recorded, with the vector's broker key, host id and registry
+/// ceiling. All four cases are accepted, and the enforced limit is the
+/// token's stated memory plus its burst. The overbound token is refused for
 /// its allowance instead.
 #[test]
-fn default_memory_lease_vectors_reach_only_the_missing_hash_binding() {
+fn default_memory_lease_vectors_authenticate_with_registry_ceiling() {
     use base64::Engine;
     let vector: Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/default-memory-lease.json"
@@ -3283,8 +3281,8 @@ fn default_memory_lease_vectors_reach_only_the_missing_hash_binding() {
         Ok(u64::MAX),
     );
     // The placed tenant's ceiling is the registry bound the broker clamped the
-    // unstated 20-vCPU default to; the missing hash stops verification before
-    // any case reaches that ceiling check.
+    // unstated 20-vCPU default to. The unstated cases match the broker's retained
+    // default formula; the two stated-memory figures must fit under the ceiling.
     {
         let host = runtime.host.lock().unwrap();
         assert_eq!(
@@ -3319,17 +3317,25 @@ fn default_memory_lease_vectors_reach_only_the_missing_hash_binding() {
             "case {name}: vcpus={} mem_mib={} mem_burst_mib={burst} limit={limit}",
             claims.vcpus, claims.mem_mib
         );
+        // The token's workspace hash matches the request's, and the requester
+        // key from the connect frame binds its confirmation.
         assert_eq!(
-            motor_lease::memory_limit_mib(&claims),
-            Some(limit),
+            claims.workspace_key_hash,
+            Some(body.workspace_key_hash.clone()),
             "{name}"
         );
+        assert!(
+            motor_lease::bind_requester(&claims, &body.requester_jwk).is_ok(),
+            "{name}"
+        );
+        let accepted = runtime
+            .authenticate(&reply.job_token, &body.requester_jwk, now)
+            .unwrap();
+        assert_eq!(accepted.mem_mib, claims.mem_mib, "{name}");
+        assert_eq!(accepted.mem_burst_mib, Some(burst), "{name}");
         assert_eq!(
-            runtime
-                .authenticate(&reply.job_token, &body.requester_jwk, now)
-                .unwrap_err()
-                .check,
-            "workspace_key_hash_missing",
+            motor_lease::memory_limit_mib(&accepted),
+            Some(limit),
             "{name}"
         );
     }

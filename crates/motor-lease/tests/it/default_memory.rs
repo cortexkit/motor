@@ -63,29 +63,29 @@ fn default_memory_vectors_verify_and_enforce_mem_plus_burst() {
             "case {name}: vcpus={} mem_mib={} mem_burst_mib={burst} limit={limit}",
             claims.vcpus, claims.mem_mib
         );
-        // The recorded tokens carry no workspace hash, which current
-        // registered-host verification requires. The refusal must name only
-        // that missing binding, proving every earlier check passed: the
-        // broker's signature, the stated memory and the burst allowance.
+        // The recorded tokens carry the request's workspace hash, so
+        // connect-time verification accepts them exactly as recorded.
+        let verified = check_token(
+            &reply.job_token,
+            &keys,
+            "host-a",
+            Some(&reply.job_id),
+            Purpose::Run,
+            now,
+        )
+        .unwrap();
+        assert_eq!(verified.mem_mib, claims.mem_mib, "{name}");
+        assert_eq!(verified.mem_burst_mib, Some(burst), "{name}");
         assert_eq!(
-            check_token(
-                &reply.job_token,
-                &keys,
-                "host-a",
-                Some(&reply.job_id),
-                Purpose::Run,
-                now
-            )
-            .unwrap_err()
-            .check,
-            "workspace_key_hash_missing",
+            verified.workspace_key_hash,
+            Some(request.workspace_key_hash.clone()),
             "{name}"
         );
         assert!(
             bind_requester(&claims, &request.requester_jwk).is_ok(),
             "{name}"
         );
-        assert_eq!(memory_limit_mib(&claims), Some(limit), "{name}");
+        assert_eq!(memory_limit_mib(&verified), Some(limit), "{name}");
     }
 }
 

@@ -3,15 +3,15 @@
     "canonical_repository": "cortexkit-cloud",
     "canonical_contract": "docs/runners-contract.md",
     "canonical_vectors": "test-vectors/runners/",
-    "revision": "11087393dcb89ccdf929d8f249742ba4e683a947",
+    "revision": "452142db8610d3d7250e38e78745d2be28d940ea",
     "kind": "canonical"
   },
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "adefb4a8c9576a31e1a861eacb17a7d2f00825a5eef099de953b06728932ae90",
+      "sha256": "7cb25eb244e86f3746ab3022ad5ab3ee79161e1068173cf1d808ff9be1430b52",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "11087393dcb89ccdf929d8f249742ba4e683a947",
+      "source_commit": "452142db8610d3d7250e38e78745d2be28d940ea",
       "source_path": "docs/runners-contract.md",
       "canonical": true
     },
@@ -209,9 +209,9 @@
     },
     {
       "path": "cloud/default-memory-lease.json",
-      "sha256": "bbbc1263553d78140c00b398fce103570475432a30ab82d970a267836d0eace3",
+      "sha256": "a4ce04855710f86ba6e57299080a1dcf1b52560c67f87eec4518ba317ed6260d",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "11087393dcb89ccdf929d8f249742ba4e683a947",
+      "source_commit": "452142db8610d3d7250e38e78745d2be28d940ea",
       "source_path": "test-vectors/runners/default-memory-lease.json",
       "canonical": true
     }
