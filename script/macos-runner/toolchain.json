@@ -474,8 +474,8 @@
     }
   },
   "agent": {
-    "commit": "d2a2c65eaf0ed8fa5e3e31459205bcde60d85568",
-    "sha256": "d68f83659d66b26a3cee5c6503d9a7daa474ad4125e4b52dac3b0db8ecbf84dc"
+    "commit": "93a8c21111bd7a6248c90b4618ca4e00d8c6413e",
+    "sha256": "9ebeff6780c4adaf57aa6471fe7feed0cab85be51a18a937ce78159dca6c1697"
   },
   "prep_tools": {
     "cargo": {
