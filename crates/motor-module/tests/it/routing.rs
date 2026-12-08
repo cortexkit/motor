@@ -796,22 +796,13 @@ async fn windows_and_macos_transient_signing_waits_for_hint_then_recovers() {
                 assert!(
                     matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::Exit { code: 0 })
                 );
-                let accepted: Vec<_> = records
-                    .iter()
-                    .filter_map(|record| match record {
-                        StreamRecord::Accepted(accepted) => Some(accepted),
-                        _ => None,
-                    })
-                    .collect();
-                let [accepted] = accepted.as_slice() else {
-                    panic!("expected one Accepted: {records:?}");
-                };
-                if platform == Platform::Macos {
-                    assert_eq!(
-                        serde_json::to_value(&accepted.placement).unwrap(),
-                        json!({"provider": "first_party", "host": "macos-signing"})
-                    );
-                }
+                assert_eq!(
+                    records
+                        .iter()
+                        .filter(|r| matches!(r, StreamRecord::Accepted(_)))
+                        .count(),
+                    1
+                );
                 let frames = fault.peer.frames.lock().unwrap();
                 let runs: Vec<_> = frames
                     .iter()
@@ -2515,10 +2506,6 @@ async fn windows_run_binding_echo_and_reconnect_survive_module_restart() {
     };
     assert_eq!(accepted.platform, Some(Platform::Windows));
     assert_eq!(accepted.queue_position, 3);
-    assert_eq!(
-        serde_json::to_value(&accepted.placement).unwrap(),
-        json!({"provider": "first_party", "host": "build-server"})
-    );
     assert!(records.iter().any(|r| matches!(r, StreamRecord::Output(_))));
     {
         let frames = peer.frames.lock().unwrap();

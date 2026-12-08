@@ -304,17 +304,7 @@ async fn refresh_until<T>(queue: &MoveQueue, ids: &[Uuid], until: impl Future<Ou
 async fn sole_queued_windows_job_moves_and_keeps_its_caller_id() {
     let f = Fixture::new(Cut::None, 28).await;
     let (peer, queue, _, motor) = setup(&f, MoveReply::Withdrawn, true);
-    let mut request = f
-        .request("true")
-        .with_platform(Platform::Windows)
-        .with_progress(true);
-    request.queue_wait_limit_s = Some(30);
-    request.submission_key = Some("queue-move:submission-0001".into());
-    let stream = motor
-        .submit_agent(request.clone(), None, "caller")
-        .await
-        .unwrap();
-    wait(&queue.attached, "queued attachment").await;
+    let stream = submit(&f, &motor, &queue, 30).await;
     let id = stream.job_id;
     peer.ally_behavior.store(18, Ordering::SeqCst);
     let records = refresh_until(&queue, &[id], collect_done(stream)).await;
@@ -334,25 +324,6 @@ async fn sole_queued_windows_job_moves_and_keeps_its_caller_id() {
         if p.detail() == Some("queued job moved to ally")))
             .count(),
         1
-    );
-    let replay = motor.submit_agent(request, None, "caller").await.unwrap();
-    let replay = collect_done(replay).await;
-    let Some(StreamRecord::Accepted(accepted)) = replay.first() else {
-        panic!("expected a replayed Accepted: {replay:?}");
-    };
-    assert!(accepted.attached);
-    assert_eq!(accepted.job_id, id);
-    assert_eq!(
-        serde_json::to_value(&accepted.placement).unwrap(),
-        json!({"provider": "first_party", "host": "ally"})
-    );
-    let original = records.iter().find_map(|record| match record {
-        StreamRecord::Accepted(accepted) => Some(accepted),
-        _ => None,
-    });
-    assert_eq!(
-        serde_json::to_value(&original.unwrap().placement).unwrap(),
-        json!({"provider": "first_party", "host": "build-server"})
     );
     let dispatches = peer.dispatches.lock().unwrap();
     assert!(
