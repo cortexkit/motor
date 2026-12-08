@@ -652,6 +652,9 @@ impl Runtime {
             return Err(refuse("placement_vm"));
         }
         bind_requester(&claims, jwk).map_err(|_| refuse("requester_key"))?;
+        if motor_lease::memory_limit_mib(&claims).is_none() {
+            return Err(refuse("mem_burst_mib"));
+        }
         if self.per_job() {
             if uuid::Uuid::parse_str(&claims.jti)
                 .map(|id| id.to_string())
@@ -672,10 +675,11 @@ impl Runtime {
             error,
             ..refuse("binding")
         })?;
-        // Accept the two retained formulas even before a capacity probe; new
-        // sizes require the placed tenant's ceiling. A known ceiling bounds both.
+        // Accept broker formulas even before a capacity probe. Other sizes
+        // require the placed tenant's ceiling, and a known ceiling bounds all sizes.
         let retained = claims.mem_mib == motor_lease::job_memory_mib(claims.vcpus)
-            || claims.mem_mib == motor_lease::memory_max_mib(claims.vcpus);
+            || claims.mem_mib == motor_lease::memory_max_mib(claims.vcpus)
+            || claims.mem_mib == motor_lease::first_party_default_mem_mib(claims.vcpus);
         if identity.is_none()
             && host
                 .stated_memory_ceiling_mib(tenant)

@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::{HostSettings, PerJobSettings};
-use crate::state::jobs::memory_limit_mib;
+use motor_lease::memory_limit_mib;
 
 const MIB: u64 = 1024 * 1024;
 const RETRY_AFTER_FAILURE_MS: u64 = 5000;
@@ -67,6 +67,16 @@ impl Runtime {
                 .collect();
             (settings.clone(), sample, executions)
         };
+        let mut bounded = Vec::with_capacity(executions.len());
+        for execution in executions {
+            let Some(limit) = memory_limit_mib(&execution.claims) else {
+                let job = &execution.claims.jti;
+                tracing::warn!(jti = job, "job_memory_limit_invalid");
+                self.stop_job(job, true, true)?;
+                continue;
+            };
+            bounded.push((execution, limit));
+        }
         if controller
             .after_stop_sample_ms
             .is_some_and(|at| sample.at_ms <= at)
@@ -76,10 +86,10 @@ impl Runtime {
         controller.after_stop_sample_ms = None;
         controller
             .targets
-            .retain(|job, _| executions.iter().any(|e| &e.claims.jti == job));
+            .retain(|job, _| bounded.iter().any(|(e, _)| &e.claims.jti == job));
         controller
             .retry_after_ms
-            .retain(|job, _| executions.iter().any(|e| &e.claims.jti == job));
+            .retain(|job, _| bounded.iter().any(|(e, _)| &e.claims.jti == job));
         // A VM can exit between the lifecycle scan and its balloon request. Pace
         // failed balloon requests per VM without letting them hide an overage at
         // critical pressure.
@@ -93,7 +103,7 @@ impl Runtime {
             // Ending an episode does not deflate until the hysteresis is crossed.
             controller.pending = None;
             if sample.free_mem_mib(settings.host_reserve_mib) > settings.hysteresis_mib {
-                for execution in executions {
+                for (execution, _) in bounded {
                     let job = &execution.claims.jti;
                     // Also reset balloons inherited across a motor-host restart.
                     if balloon_retry_ready(job, controller)
@@ -108,11 +118,11 @@ impl Runtime {
         // Compare the same headroom as the pressure check, before subtracting the reserve.
         let critical = sample.free_mem_mib(0) <= settings.critical_free_mib;
         let mut vms = Vec::new();
-        for execution in executions {
+        for (execution, limit) in bounded {
             let job = &execution.claims.jti;
             if critical || balloon_retry_ready(job, controller) {
                 let resident = self.control.job_memory(job)?;
-                vms.push(vm(&execution, resident, &settings));
+                vms.push(vm(&execution, limit, resident, &settings));
             }
         }
         let largest_overage = || {
@@ -201,9 +211,8 @@ fn log_balloon_request(job: &str, amount_mib: u64, guest_ram_mib: u64) {
     );
 }
 
-fn vm(execution: &Execution, resident_bytes: u64, settings: &PerJobSettings) -> Vm {
+fn vm(execution: &Execution, limit: u64, resident_bytes: u64, settings: &PerJobSettings) -> Vm {
     let stated = execution.claims.mem_mib;
-    let limit = memory_limit_mib(&execution.claims).unwrap_or(stated);
     // Keep the same guest floor that sizing reserves above the job's limit:
     // ceil(limit / 0.75) - limit. It protects the kernel, runner and setup even
     // while the job uses its entire stated allocation. This is not a guest stat.

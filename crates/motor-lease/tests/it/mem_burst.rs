@@ -149,6 +149,40 @@ fn optional_burst_claim_validation_table() {
 }
 
 #[test]
+fn default_memory_burst_acceptance_and_limit() {
+    let mut claims = decode(
+        vector()["registered"][0]["run"]["body"]["job_token"]
+            .as_str()
+            .unwrap(),
+    );
+    let host = claims.aud.clone();
+    for (vcpus, mem, burst, audience, limit) in [
+        (2, 4096, None, host.as_str(), Some(4096)),
+        (3, 5120, Some(4096), &host, Some(9216)),
+        (4, 6144, Some(6144), &host, Some(12288)),
+        (8, 12288, Some(12288), &host, Some(24576)),
+        (8, 16384, Some(8192), &host, Some(24576)),
+        (8, 20480, Some(8192), &host, Some(28672)),
+        (16, 24576, Some(16384), &host, Some(40960)),
+        (8, 12288, Some(12289), &host, None),
+        (8, 12288, Some(u64::MAX), &host, None),
+        (8, 16384, Some(8191), &host, None),
+        (8, 17408, Some(7168), &host, None),
+        (8, 12288, Some(6144), "boat:test", None),
+        (8, 12288, Some(12288), "boat:test", None),
+        (8, 12288, None, "boat:test", Some(12288)),
+    ] {
+        claims.vcpus = vcpus;
+        claims.mem_mib = mem;
+        claims.mem_burst_mib = burst;
+        claims.aud = audience.into();
+        let case = format!("{audience} {vcpus} vCPUs {mem} MiB + {burst:?}");
+        assert_eq!(claims.mem_burst_mib_accepted(), limit.is_some(), "{case}");
+        assert_eq!(memory_limit_mib(&claims), limit, "{case}");
+    }
+}
+
+#[test]
 fn burst_usage_vectors_preserve_canonical_bytes_and_hashes() {
     let vector = vector();
     for report in vector["reports"].as_array().unwrap() {

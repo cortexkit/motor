@@ -1,7 +1,8 @@
 use super::*;
-use motor_host::state::jobs::{guest_ram_mib, memory_limit_mib, HostResources};
+use motor_host::state::jobs::{guest_ram_mib, HostResources};
 use motor_host::state::{Admission, Error, LeaseState, Refusal};
 use motor_host::store::SqliteJournal;
+use motor_lease::memory_limit_mib;
 mod heartbeats;
 mod residency;
 mod storage;
@@ -612,11 +613,53 @@ fn guest_ram_rounds_limit_up_after_contract_burst_not_admission_debit() {
     }
     let mut c = job(JOB);
     c.mem_burst_mib = Some(u64::MAX);
-    assert_eq!(memory_limit_mib(&c), Some(150));
+    assert_eq!(memory_limit_mib(&c), None);
     c.mem_mib = u64::MAX;
     assert_eq!(memory_limit_mib(&c), None);
     c.mem_burst_mib = None;
     assert_eq!(guest_ram_mib(&c), None);
+}
+
+#[test]
+fn smaller_default_debits_less_memory_at_the_same_limit_and_guest_ram() {
+    for (stated, burst) in [(12_288, 12_288), (16_384, 8192)] {
+        let mut h = disk_limit_host();
+        let mut c = job(JOB);
+        c.vcpus = 8;
+        c.mem_mib = stated;
+        c.mem_burst_mib = Some(burst);
+        let before = h.job_free_mem_mib(AT);
+        h.claim(c, AT).unwrap();
+        assert_eq!(before - h.job_free_mem_mib(AT) - 20, stated);
+        let launch = h.begin_job_boot(JOB).unwrap().unwrap();
+        assert_eq!(memory_limit_mib(&launch.claims), Some(24_576));
+        assert_eq!(launch.guest_ram_mib, 32_768);
+        assert_eq!(launch.memory_debit_mib, stated + 20);
+    }
+}
+
+#[test]
+fn invalid_burst_cannot_be_admitted_or_booted() {
+    let mut h = disk_limit_host();
+    let mut c = job(JOB);
+    c.vcpus = 8;
+    c.mem_mib = 12_288;
+    c.mem_burst_mib = Some(12_289);
+    let before = h.job_free_mem_mib(AT);
+    full(h.claim(c.clone(), AT));
+    assert_eq!(h.job_free_mem_mib(AT), before);
+    assert!(h.snapshot.per_job.executions.is_empty());
+
+    c.mem_burst_mib = Some(12_288);
+    h.claim(c, AT).unwrap();
+    // Simulate an invalid recorded claim that did not pass the admission check.
+    let execution = h.snapshot.per_job.executions.get_mut(JOB).unwrap();
+    execution.claims.mem_burst_mib = Some(12_289);
+    assert!(matches!(
+        h.begin_job_boot(JOB),
+        Err(Error::Refused(Refusal::Auth))
+    ));
+    assert!(!h.snapshot.per_job.executions[JOB].boot_started);
 }
 
 #[test]

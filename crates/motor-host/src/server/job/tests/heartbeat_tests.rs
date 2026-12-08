@@ -20,11 +20,13 @@ fn back_to_back_unbooted_claims_reserve_memory_before_later_admission() {
         let mut c = claims(&format!("00000000-0000-7000-8000-{n:012}"));
         c.workspace_key_hash = Some(motor_lease::base64url(&[n; 32]));
         c.mem_mib = 16_384;
+        c.mem_burst_mib = Some(8192);
         host.claim(c, now).unwrap();
     }
     let mut large = claims("00000000-0000-7000-8000-000000000004");
     large.workspace_key_hash = Some(motor_lease::base64url(&[4; 32]));
     large.mem_mib = 49_152;
+    large.mem_burst_mib = Some(8192);
     large.vcpus = 16;
     let logs = crate::test_logs::capture(|| {
         let result = host.claim(large, now);
@@ -65,6 +67,7 @@ fn back_to_back_unbooted_claims_reserve_memory_before_later_admission() {
     let mut small = claims("00000000-0000-7000-8000-000000000005");
     small.workspace_key_hash = Some(motor_lease::base64url(&[5; 32]));
     small.mem_mib = 3_072;
+    small.mem_burst_mib = Some(1536);
     host.claim(small, now).unwrap();
     assert_eq!(host.job_free_mem_mib(now), 874);
 }
@@ -202,6 +205,7 @@ fn boot_ready_waiter_holds_memory_after_one_minute_and_boots_when_memory_frees()
     let mut late = claims("00000000-0000-7000-8000-000000000004");
     late.workspace_key_hash = Some(motor_lease::base64url(&[7; 32]));
     late.mem_mib = 60;
+    late.mem_burst_mib = Some(30);
     assert_eq!(
         host.claim(late, at).unwrap_err().refusal(),
         crate::state::Refusal::HostFull
@@ -245,6 +249,7 @@ fn check_waiter_hold_order(tied: bool) {
     let second_owner = separate_workspace("00000000-0000-7000-8000-000000000003");
     let mut second = separate_workspace(JOB2);
     second.mem_mib = 150;
+    second.mem_burst_mib = Some(75);
     host.claim(claims(JOB), now).unwrap();
     host.claim(second_owner.clone(), now).unwrap();
     if tied {

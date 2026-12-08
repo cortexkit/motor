@@ -1690,6 +1690,39 @@ fn cloud_stated_memory_lease_body_hash_and_stored_bytes_match_vectors() {
 }
 
 #[test]
+fn resource_mismatch_accepts_new_and_old_registered_host_defaults() {
+    use base64::Engine;
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/stated-memory-lease.json"
+    ))
+    .unwrap();
+    let exchange = &vector["raised"];
+    let mut body: LeaseRequest =
+        serde_json::from_value(exchange["request"]["body"].clone()).unwrap();
+    let token = exchange["reply"]["body"]["job_token"].as_str().unwrap();
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1).unwrap())
+        .unwrap();
+    let mut claims: motor_lease::Claims = serde_json::from_slice(&payload).unwrap();
+
+    for (vcpus, new, old) in [(3, 5120, 6144), (8, 12288, 16384)] {
+        body.vcpus = vcpus;
+        claims.vcpus = vcpus;
+        for stated in [None, Some(4096)] {
+            body.mem_mib = stated;
+            for (mem, accepted) in [(new, true), (old, true), (new - 1024, false)] {
+                claims.mem_mib = mem;
+                assert_eq!(
+                    resource_mismatch(&claims, &body, false).map(|m| m.0),
+                    (!accepted).then_some("mem_mib"),
+                    "{vcpus} vCPUs, stated {stated:?}, token {mem} MiB"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn hosted_capabilities_do_not_advertise_memory_enforcement() {
     let manifest = serde_json::to_value(crate::module::manifest("ck-motor")).unwrap();
     assert!(!manifest["capabilities"]["provides"]

@@ -926,10 +926,9 @@ fn resource_mismatch(
             format!("{}..={}", range.start(), range.end()),
         )
     } else if let Some(stated) = body.mem_mib {
-        // The broker raises stated memory to the host's default, 2 GiB per
-        // vCPU clamped to that host's per-job ceiling, which the requester
-        // doesn't know. Accept any whole-GiB figure between the clamped and
-        // unclamped raise.
+        // The broker raises stated memory to the host's default, clamped to
+        // the host's per-job ceiling, which the requester doesn't know. The
+        // upper bound still allows the previous 2 GiB per vCPU default.
         let most = stated.max(2048 * u64::from(body.vcpus));
         let least = stated.max(motor_lease::first_party_mem_floor_mib(body.vcpus));
         (
