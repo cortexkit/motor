@@ -448,6 +448,8 @@ pub struct Heartbeat {
     pub accept_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tenant_disk: Vec<TenantDisk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_gone: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +461,29 @@ pub struct TenantDisk {
 }
 
 pub const REVOKED_LIMIT: usize = 256;
+pub const CLOSED_GONE_LIMIT: usize = 1024;
+
+pub fn valid_erasure_subject(subject: &str) -> bool {
+    let Some(id) = subject
+        .strip_prefix("acct:")
+        .or_else(|| subject.strip_prefix("org:"))
+    else {
+        return false;
+    };
+    id.len() == 26
+        && matches!(id.as_bytes()[0], b'0'..=b'7')
+        && id
+            .bytes()
+            .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c))
+}
+
+pub fn valid_closed_gone(subjects: &[String]) -> bool {
+    subjects.len() <= CLOSED_GONE_LIMIT
+        && subjects.windows(2).all(|pair| pair[0] < pair[1])
+        && subjects
+            .iter()
+            .all(|subject| valid_erasure_subject(subject))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

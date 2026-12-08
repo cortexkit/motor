@@ -1341,12 +1341,13 @@ impl Runtime {
     }
 
     fn remove_closed_account(&self, subject: &str, now_ms: u64) {
-        let disks: Vec<_> = {
+        let (disks, jobs): (Vec<_>, Vec<_>) = {
             let host = self.host.lock().expect("host lock");
             if !host.account_removal_ready(subject, now_ms) {
                 return;
             }
-            host.snapshot
+            let disks = host
+                .snapshot
                 .per_job
                 .disks
                 .iter()
@@ -1356,7 +1357,16 @@ impl Runtime {
                         && disk.workspace_deletion_idle()
                 })
                 .map(|(id, _)| id.clone())
-                .collect()
+                .collect();
+            let jobs = host
+                .snapshot
+                .per_job
+                .executions
+                .iter()
+                .filter(|(_, execution)| execution.claims.sub == subject)
+                .map(|(job, _)| job.clone())
+                .collect();
+            (disks, jobs)
         };
         let result = (|| -> Result<()> {
             let mut failed = None;
@@ -1379,6 +1389,11 @@ impl Runtime {
                     .lock()
                     .expect("host lock")
                     .finish_workspace_deletion(&deletion)?;
+            }
+            for job in jobs {
+                if let Err(error) = self.erase_closed_job_replay(&job) {
+                    failed.get_or_insert_with(|| error.context(format!("delete job replay {job}")));
+                }
             }
             failed.map_or(Ok(()), Err)
         })();

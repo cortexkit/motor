@@ -159,10 +159,16 @@ fn closed_tenant_with_an_open_lease_is_never_removed_by_the_runtime() {
 }
 
 #[test]
-fn unknown_subjects_are_ignored_and_malformed_lists_yield_nothing() {
+fn unbound_subjects_stay_closed_without_scheduling_removal_and_malformed_lists_yield_nothing() {
     let mut h = host();
     assert!(h.close_subjects(&[STRANGER.into()], MS).unwrap().is_empty());
-    assert!(h.snapshot.closed.is_empty());
+    assert!(h.is_closed(STRANGER));
+    assert!(!h.is_closed("tenant"));
+    assert_eq!(h.snapshot.closed.len(), 1);
+    assert!(h.removals_due(MS).unwrap().is_empty());
+    assert!(h
+        .closed_gone(&[STRANGER.to_owned()].into_iter().collect())
+        .is_empty());
     for reply in [
         Value::Null,
         json!("closed_subjects"),
@@ -259,7 +265,8 @@ fn cloud_closure_reply_closes_the_closed_accounts_tenant_and_not_the_open_one() 
     assert!(h.is_closed("tenant-closed"));
     assert!(!h.is_closed("tenant-open"));
     assert_eq!(h.snapshot.closed["tenant-closed"].sub, closed_sub);
-    assert_eq!(h.snapshot.closed.len(), 1);
+    assert!(h.is_closed(&closed_sub));
+    assert_eq!(h.snapshot.closed.len(), 2);
 }
 
 #[test]

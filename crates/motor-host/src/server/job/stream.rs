@@ -179,6 +179,26 @@ impl Stream {
 }
 
 impl Runtime {
+    pub(crate) fn erase_closed_job_replay(&self, job: &str) -> Result<()> {
+        // Serialize with job_stream's open and with existing readers and
+        // writers. Stream operations take the store lock before the host lock.
+        let streams = self.job_streams.lock().expect("job streams");
+        let mut store = streams
+            .get(job)
+            .map(|stream| stream.store.lock().expect("replay store"));
+        let mut host = self.host.lock().expect("host lock");
+        // If deletion is interrupted, the durable quarantine prevents Attach
+        // from reopening a partial store; the removal worker can retry it.
+        host.job_replay_closed(job, ReplayCompletion::Quarantined)?;
+        if let Some(store) = store.as_deref_mut() {
+            *store = Err("closed account replay expired".into());
+        }
+        if let Some(directory) = host.journal_directory() {
+            crate::replay::erase(&directory, job)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn job_stream(&self, job: &str) -> Result<Arc<Stream>> {
         let mut streams = self.job_streams.lock().expect("job streams");
         if let Some(stream) = streams.get(job) {

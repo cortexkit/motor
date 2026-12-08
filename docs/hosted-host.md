@@ -1358,20 +1358,32 @@ the tenant home (`home/`: disk, generation, suspend snapshot, set-aside
 The shared size base under the image is not per tenant and is kept.
 
 **Automatic.** The broker lists closed accounts in its heartbeat reply as
-`closed_subjects` (`["acct:<ULID>", ...]`): always present, sorted, and empty
-unless a tenant the heartbeat reports (a warm entry, or the owner of a running
-job) belongs to a closed account. Closure is permanent. A reply without the
-member, from a broker older than account closure, closes nothing. The broker
-also refuses the closed account's new leases (403 `account_closed`), while its
-placed jobs run to their end.
+`closed_subjects`. It lists open deletion orders first,
+even for accounts the host never held, then other closed accounts with a warm
+entry or a running job on the host. Closure is permanent. A reply without the
+member closes nothing. The broker refuses the closed account's new leases
+(403 `account_closed`), while its placed jobs run to their end.
+
+A per-job host reports a deleted account in `closed_gone` only after all its
+running jobs, checkout disks, warm copies and retained job output are gone.
+It repeats the report while the broker still lists the account. After a host
+restart, it first waits for a new heartbeat reply listing the account.
+A host in shared-tenant VM mode cannot verify its historical disk inventory
+or quarantine purge. After checking its disks are gone, record its wipe with
+the broker.
+
+When replacing a server's hardware, register a new host ID. Retire the old ID
+only after checking its disks are gone and record the wipe. Retirement alone
+does not answer an erasure order: the broker needs an answer from every
+placement server not marked wiped.
 
 **Shared-tenant VM mode.** motor-host maps each subject to a
-tenant only through its binding map (`/etc/motor-host/tenants.json`), ignores
-subjects bound to no tenant, records the closure in its journal and refuses
-new jobs for the tenant (`auth`). Once the tenant has no open lease or
-connection and its last job ended at least 24 hours ago (the runner's result
-retention), motor-host stops the VM cleanly and asks the helper to
-`remove_tenant`. The helper takes the tenant name only: it reads the tenant's
+tenant only through its binding map (`/etc/motor-host/tenants.json`), records
+the closure in its journal and rejects new jobs for the account with `auth`. It
+only schedules removal for tenants with a matching binding. Once the tenant
+has no open lease or connection and its last job ended at least 24 hours ago
+(the runner's result retention), motor-host stops the VM cleanly and asks the
+helper to `remove_tenant`. The helper takes the tenant name only: it reads the tenant's
 own registry entry, refuses an unknown tenant or a VM that is still running,
 reconciles the firewall over the remaining tenants (dropping the tenant's nft
 chains, counter and UFW route grant), deletes its tap, drops its binding,
@@ -1382,11 +1394,11 @@ days have passed since the closure with the tenant still present,
 attempt logs `tenant_removal_failed_overdue` as an error.
 Logs: `tenant_account_closed`, `tenant_removed` (with the quarantine folder).
 
-**One VM per job.** The host records a reported closure if it has a checkout
-disk or execution for the account. It refuses new `Run` claims. It still
-accepts matching `Attach` claims for existing executions. Once all executions
-have ended, the host deletes the account's checkout disks 24 hours after its
-last job ended. The host stops advertising deleted disks as warm. Attached,
+**One VM per job.** The host records every reported closure and refuses new
+`Run` claims for the account. Matching `Attach` claims can still collect
+existing results during retention. Once all executions have ended, the host
+deletes the account's checkout disks and retained replay output 24 hours after
+its last job ended. The host stops advertising deleted disks as warm. Attached,
 queued, or recovering disks wait until idle. Quarantined disks are also
 deleted. Deleted disks do not go into quarantine. Failed deletions use the
 same retry backoff and overdue alarm as tenant removal. Ordinary low-disk

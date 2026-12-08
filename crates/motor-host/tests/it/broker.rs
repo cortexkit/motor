@@ -946,6 +946,13 @@ fn heartbeat_publication_continues_while_a_broker_response_is_blocked() {
 
 /// One broker request: its route and the CK-Timestamp it was signed at.
 fn read_request(stream: &std::net::TcpStream) -> (String, u64) {
+    let (path, headers, _) = read_broker_request(stream);
+    (path, headers["ck-timestamp"].parse().unwrap())
+}
+
+fn read_broker_request(
+    stream: &std::net::TcpStream,
+) -> (String, BTreeMap<String, String>, Vec<u8>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -962,7 +969,7 @@ fn read_request(stream: &std::net::TcpStream) -> (String, u64) {
     }
     let mut body = vec![0; headers["content-length"].parse::<usize>().unwrap()];
     reader.read_exact(&mut body).unwrap();
-    (path, headers["ck-timestamp"].parse().unwrap())
+    (path, headers, body)
 }
 
 /// The sender used to retry a heartbeat the broker refused with 400 about
@@ -1119,8 +1126,120 @@ fn heartbeat_replies_close_bound_accounts_and_malformed_replies_are_harmless() {
     }
     broker.join().unwrap();
     let h = runtime.host.lock().unwrap();
-    assert_eq!(h.snapshot.closed.len(), 1);
     assert_eq!(h.snapshot.closed["tenant"].sub, sub);
+    assert!(h.is_closed(&sub));
+    assert!(h.is_closed("acct:01BX5ZZKBKACTAV9WEVGEMMVRZ"));
+    assert_eq!(h.snapshot.closed.len(), 3);
+}
+
+#[test]
+fn heartbeat_closed_gone_matches_cloud_and_repeats_until_unlisted_or_restarted() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/account-deletion/runners.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert_eq!(cases[0]["name"], "heartbeat-unnamed-subject");
+    assert_eq!(cases[1]["name"], "heartbeat-closed-gone");
+    let seed = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let cloud_host = cases[0]["request"]["headers"]["CK-Host"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = cases[0]["request"]["path"].as_str().unwrap().to_owned();
+    let ms = cases[0]["request"]["headers"]["CK-Timestamp"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let base: motor_lease::Heartbeat =
+        serde_json::from_str(cases[0]["request"]["body"].as_str().unwrap()).unwrap();
+    let listed = cases[0]["reply"]["body"].as_str().unwrap().to_owned();
+    let sub = serde_json::from_str::<Value>(&listed).unwrap()["closed_subjects"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expected = cases
+        .iter()
+        .map(|case| {
+            serde_json::from_str::<Value>(case["request"]["body"].as_str().unwrap()).unwrap()
+        })
+        .collect::<Vec<_>>();
+    // Verify the exact canonical body bytes as well as the shape produced by
+    // the sender, whose equivalent JSON can order object members differently.
+    for (i, case) in cases.iter().enumerate() {
+        let body = case["request"]["body"].as_str().unwrap();
+        let sig = HostHeaders::sign(
+            &cloud_host,
+            "POST",
+            &path,
+            body.as_bytes(),
+            ms,
+            i as u64 + 1,
+            &seed,
+        )
+        .unwrap();
+        assert_eq!(sig.signature, case["request"]["headers"]["CK-Signature"]);
+    }
+    let scratch = scratch();
+    let reopen = || {
+        let mut h = disk_host(scratch.path());
+        h.tenants.clear();
+        h.settings = host_settings()[1].clone();
+        Runtime::new(cloud_host.clone(), h, Arc::new(PerJobHost::default()))
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let broker_host = cloud_host.clone();
+    let broker_seed = seed.clone();
+    let broker = std::thread::spawn(move || {
+        // Expect two repeats, a restart without confirmation, then the broker
+        // stops announcing the subject and the next request must omit it.
+        for (i, version) in [0, 1, 1, 0, 1, 0].into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (route, headers, bytes) = read_broker_request(&stream);
+            assert_eq!(route, path);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                expected[version],
+                "heartbeat {i}"
+            );
+            let sig = HostHeaders::sign(
+                &broker_host,
+                "POST",
+                &path,
+                &bytes,
+                ms,
+                i as u64 + 1,
+                &broker_seed,
+            )
+            .unwrap();
+            assert_eq!(headers["ck-signature"], sig.signature);
+            let reply = if i < 4 {
+                &listed
+            } else {
+                r#"{"ignored":[],"closed_subjects":[]}"#
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        }
+    });
+    for restart in [false, true] {
+        let runtime = reopen();
+        assert_eq!(runtime.host.lock().unwrap().is_closed(&sub), restart);
+        let mut sender = Sender::new(runtime.clone(), seed.clone()).unwrap();
+        sender.test_endpoint(endpoint.clone());
+        for _ in 0..3 {
+            runtime
+                .host
+                .lock()
+                .unwrap()
+                .queue_heartbeat(&cloud_host, &base, ms)
+                .unwrap();
+            sender.send_next(ms).unwrap();
+            assert!(runtime.host.lock().unwrap().snapshot.outbox.is_empty());
+        }
+    }
+    broker.join().unwrap();
 }
 
 /// The account-closure vector's heartbeat reply, served as the bytes the

@@ -2,6 +2,7 @@ use super::*;
 use crate::closure::{closed_subjects, REMOVAL_OVERDUE_MS, REMOVAL_RETRY_MS, RUNNER_RETENTION_MS};
 use crate::state::{Admission, Refusal};
 use crate::store::SqliteJournal;
+use std::collections::BTreeSet;
 
 const SUBJECT: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const OTHER: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -73,9 +74,131 @@ fn reported_closure_refuses_run_but_accepts_attach() {
         logs.iter().any(|line| line.contains("account_closed")),
         "{logs:?}"
     );
-    assert!(!host.is_closed(OTHER));
+    assert!(host.is_closed(OTHER));
     c.purpose = Purpose::Attach;
     assert_eq!(host.claim(c, now).unwrap().1, Admission::Ready);
+}
+
+#[test]
+fn never_held_closed_subject_refuses_first_run_after_restart() {
+    let (runtime, _, storage) = fixture();
+    let now = unix_ms();
+    let settings = {
+        let mut host = runtime.host.lock().unwrap();
+        assert!(host.snapshot.per_job.executions.is_empty());
+        assert!(host.snapshot.per_job.disks.is_empty());
+        report(&mut host, now);
+        host.settings.clone()
+    };
+    drop(runtime);
+    let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
+    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
+    host.settings = settings;
+    sample_at(&mut host, now);
+    let logs = crate::test_logs::capture(|| {
+        assert_eq!(
+            host.claim(claims(JOB), now).unwrap_err().refusal(),
+            Refusal::Auth
+        );
+    });
+    assert!(
+        logs.iter().any(|line| line.contains("account_closed")),
+        "{logs:?}"
+    );
+    let mut open = claims(JOB2);
+    open.sub = OTHER.into();
+    assert!(host.claim(open, now).is_ok());
+}
+
+#[test]
+fn closed_gone_sorts_deduplicates_and_caps_valid_account_and_org_subjects() {
+    let (runtime, _, _) = fixture();
+    let mut host = runtime.host.lock().unwrap();
+    let ordered: Vec<_> = (0..513)
+        .map(|i| format!("acct:{i:026}"))
+        .chain((0..513).map(|i| format!("org:{i:026}")))
+        .collect();
+    let mut reply: Vec<_> = ordered.iter().rev().map(|sub| json!(sub)).collect();
+    reply.extend([
+        json!(ordered[0]),
+        json!(8),
+        json!("acct:80000000000000000000000000"),
+        json!("acct:0000000000000000000000000I"),
+    ]);
+    let subjects = closed_subjects(&json!({"closed_subjects": reply}));
+    host.close_subjects(&subjects, unix_ms()).unwrap();
+    let gone = host.closed_gone(&subjects.into_iter().collect());
+    assert_eq!(gone, ordered[..1024]);
+    assert!(motor_lease::valid_closed_gone(&gone));
+}
+
+#[test]
+fn closed_account_replay_is_erased_without_broker_usage_acceptance() {
+    let (runtime, _, storage) = fixture();
+    let now = unix_ms();
+    let listed = BTreeSet::from([SUBJECT.into()]);
+    {
+        let mut host = runtime.host.lock().unwrap();
+        park(&mut host, claims(JOB), now, false);
+        let mut other = claims(JOB2);
+        other.sub = OTHER.into();
+        park(&mut host, other, now, false);
+        report(&mut host, now);
+        host.billing_tick(now + crate::billing::DELIVERY_GRACE_MS)
+            .unwrap();
+        assert!(host
+            .snapshot
+            .outbox
+            .iter()
+            .any(|r| r.job.as_deref() == Some(JOB)));
+    }
+    let stream = runtime.job_stream(JOB).unwrap();
+    assert!(stream.with_store(|store| Ok(store.ended())).unwrap());
+    assert!(runtime
+        .job_stream(JOB2)
+        .unwrap()
+        .with_store(|store| Ok(store.ended()))
+        .unwrap());
+    let due = now + RUNNER_RETENTION_MS;
+    runtime.remove_closed_account(SUBJECT, due - 1);
+    assert!(crate::replay::present(storage.root.path(), JOB).unwrap());
+    assert!(runtime.host.lock().unwrap().closed_gone(&listed).is_empty());
+
+    // An unexpected entry prevents the directory from being removed. The
+    // failed cleanup must not confirm erasure even after the checkout is gone.
+    let unexpected = storage
+        .root
+        .path()
+        .join("replay")
+        .join(JOB)
+        .join("unexpected");
+    std::fs::write(&unexpected, b"retained").unwrap();
+    runtime.remove_closed_account(SUBJECT, due);
+    {
+        let host = runtime.host.lock().unwrap();
+        assert_eq!(host.snapshot.closed[SUBJECT].attempts, 1);
+        assert!(!host
+            .heartbeat_unlogged(due, 0, true)
+            .warm
+            .iter()
+            .any(|w| w.tenant == SUBJECT));
+        assert!(host.closed_gone(&listed).is_empty());
+    }
+    std::fs::remove_file(unexpected).unwrap();
+    runtime.remove_closed_account(SUBJECT, due + REMOVAL_RETRY_MS);
+    assert!(!crate::replay::present(storage.root.path(), JOB).unwrap());
+    assert!(crate::replay::present(storage.root.path(), JOB2).unwrap());
+    assert!(stream.with_store(|_| Ok(())).is_err());
+    let host = runtime.host.lock().unwrap();
+    assert!(host.snapshot.per_job.executions[JOB]
+        .usage_accepted_at_ms
+        .is_none());
+    assert!(host
+        .snapshot
+        .outbox
+        .iter()
+        .any(|r| r.job.as_deref() == Some(JOB)));
+    assert_eq!(host.closed_gone(&listed), [SUBJECT]);
 }
 
 #[test]
@@ -98,6 +221,9 @@ fn tick_deletes_only_idle_checkout_disks_of_the_closed_account_after_retention()
         host.job_started(JOB3, now).unwrap();
         let latest = host.snapshot.per_job.executions[JOB3].disk_id.clone();
         report(&mut host, now);
+        assert!(host
+            .closed_gone(&BTreeSet::from([SUBJECT.into()]))
+            .is_empty());
         (quarantined, latest, open)
     };
     runtime.start_removals(now).unwrap();
@@ -144,6 +270,44 @@ fn tick_deletes_only_idle_checkout_disks_of_the_closed_account_after_retention()
     host.prune_retention(due + 365 * RUNNER_RETENTION_MS)
         .unwrap();
     assert!(host.is_closed(SUBJECT));
+}
+
+#[test]
+fn a_prior_checkout_removal_is_not_proof_that_replay_was_erased() {
+    let (runtime, fake, storage) = fixture();
+    let now = unix_ms();
+    let due = now + RUNNER_RETENTION_MS;
+    let listed = BTreeSet::from([SUBJECT.into()]);
+    let disk = {
+        let mut host = runtime.host.lock().unwrap();
+        let disk = park(&mut host, claims(JOB), now, false);
+        report(&mut host, now);
+        disk
+    };
+    assert!(runtime
+        .job_stream(JOB)
+        .unwrap()
+        .with_store(|store| Ok(store.ended()))
+        .unwrap());
+    {
+        let mut host = runtime.host.lock().unwrap();
+        // A previous host version completed the closure without touching replay.
+        let deletion = host
+            .begin_closed_workspace_deletion(SUBJECT, &disk)
+            .unwrap()
+            .unwrap();
+        deletion.delete(&*fake).unwrap();
+        host.finish_workspace_deletion(&deletion).unwrap();
+        host.finish_account_removal(SUBJECT, due).unwrap();
+        assert!(host.is_removed(SUBJECT));
+        assert!(host.closed_gone(&listed).is_empty());
+        report(&mut host, due);
+        assert!(!host.is_removed(SUBJECT));
+    }
+    runtime.remove_closed_account(SUBJECT, due);
+    assert!(!crate::replay::present(storage.root.path(), JOB).unwrap());
+    assert_eq!(deletions(&fake), [disk]);
+    assert_eq!(runtime.host.lock().unwrap().closed_gone(&listed), [SUBJECT]);
 }
 
 #[test]

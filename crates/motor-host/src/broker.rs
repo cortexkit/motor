@@ -52,6 +52,7 @@ pub struct Sender {
     client: reqwest::blocking::Client,
     endpoint: String,
     in_flight: Option<Request>,
+    last_closed_subjects: std::collections::BTreeSet<String>,
     /// Consecutive failed attempts, which set how long the next one waits.
     failures: u32,
     /// No request is sent before this time after a failure.
@@ -106,6 +107,7 @@ impl Sender {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             in_flight: None,
+            last_closed_subjects: Default::default(),
             failures: 0,
             retry_at_ms: 0,
             metrics: None,
@@ -167,15 +169,22 @@ impl Sender {
             }
             return Ok(());
         };
-        let headers = {
+        let (headers, body) = {
             let mut host = self.runtime.host.lock().expect("host lock");
-            sign_request(
-                &mut host,
-                &self.runtime.host_id,
-                &request,
-                now_ms,
-                &self.key,
-            )?
+            // Erasure describes current state, not the queued heartbeat's age.
+            // Add it only to the signed bytes, so retries recheck holdings and
+            // a heartbeat restored from the outbox cannot confirm after restart.
+            let mut sent = request.clone();
+            if request.path.ends_with("/heartbeat") {
+                let mut heartbeat: Heartbeat = serde_json::from_slice(&request.body)?;
+                let gone = host.closed_gone(&self.last_closed_subjects);
+                if heartbeat.closed_gone != gone {
+                    heartbeat.closed_gone = gone;
+                    sent.body = serde_json::to_vec(&heartbeat)?;
+                }
+            }
+            let headers = sign_request(&mut host, &self.runtime.host_id, &sent, now_ms, &self.key)?;
+            (headers, sent.body)
         };
         let response = self
             .client
@@ -185,7 +194,7 @@ impl Sender {
             .header("CK-Counter", headers.counter.to_string())
             .header("CK-Signature", headers.signature)
             .header("Content-Type", "application/json")
-            .body(request.body.clone())
+            .body(body)
             .send();
         let response = match response {
             Ok(response) => response,
@@ -325,19 +334,20 @@ impl Sender {
     /// Records the closed accounts a heartbeat reply lists. The heartbeat
     /// already succeeded: a journal failure here is logged, and the broker
     /// lists the same subjects again in its next reply.
-    fn closed_accounts(&self, reply: &Value, now_ms: u64) {
+    fn closed_accounts(&mut self, reply: &Value, now_ms: u64) {
         let subjects = crate::closure::closed_subjects(reply);
-        if subjects.is_empty() {
-            return;
-        }
-        let result = self
-            .runtime
-            .host
-            .lock()
-            .expect("host lock")
-            .close_subjects(&subjects, now_ms);
-        if let Err(error) = result {
-            tracing::error!(%error, "closed_accounts_not_recorded");
+        self.last_closed_subjects.clear();
+        if !subjects.is_empty() {
+            let result = self
+                .runtime
+                .host
+                .lock()
+                .expect("host lock")
+                .close_subjects(&subjects, now_ms);
+            match result {
+                Ok(_) => self.last_closed_subjects.extend(subjects),
+                Err(error) => tracing::error!(%error, "closed_accounts_not_recorded"),
+            }
         }
     }
     fn failed(&mut self, now_ms: u64) {

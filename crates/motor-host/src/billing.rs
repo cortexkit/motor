@@ -775,6 +775,7 @@ impl Host {
                 .accept_until_ms
                 .filter(|_| !self.snapshot.draining),
             tenant_disk: self.tenant_disk(now_ms),
+            closed_gone: Vec::new(),
             revoked_ack: self
                 .snapshot
                 .revocations
@@ -799,8 +800,8 @@ impl Host {
         now_ms: u64,
     ) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
-        // Replace only an unsigned queued heartbeat; the sender owns its in-flight
-        // request separately, so a retry always keeps the original body.
+        // Replace the unsigned snapshot. The sender signs its in-flight copy,
+        // adding current erasure confirmations without storing them here.
         next.outbox.retain(|r| r.job.is_some());
         next.outbox.push(Request {
             path: format!("/v1/hosts/{host_id}/heartbeat"),
@@ -1005,9 +1006,8 @@ impl Host {
     /// many jobs it deleted. A job's records are its lease (which carries the
     /// account identifier), billing state, no-start report, pending cancel,
     /// and every outbox, set-aside or rejected usage request naming it.
-    /// Expired replay nonces, job-less set-aside requests (heartbeats) and
-    /// closure records of tenants removed longer ago than the retention
-    /// period go in the same pass.
+    /// Expired replay nonces, job-less set-aside requests (heartbeats), and
+    /// obsolete tenant records without quarantine evidence go in the same pass.
     ///
     /// A job is kept, whatever its age, while it is unsettled: its lease has
     /// not ended, its usage report is computed but not yet queued, or a queued
@@ -1134,11 +1134,11 @@ impl Host {
             accept_until_ms: snapshot.accept_until_ms,
         };
         next.nonces.retain(|_, until| *until >= now_s);
-        // A removed shared tenant's binding is gone, so its record can expire.
-        // A per-job closure record is the only thing that refuses that
-        // account's new Run claims, so it is kept for good.
+        // A subject stays closed even if none of its bindings or jobs survive.
+        // Keep shared-tenant quarantine records too: removal did not prove purge.
         next.closed.retain(|key, c| {
             crate::closure::account_closure_key(key)
+                || c.quarantine.is_some()
                 || c.removed_ms.is_none_or(|removed| removed >= cutoff)
         });
         for job in &expired {

@@ -2,13 +2,11 @@
 //! their jobs, and once their last job has drained it has the VM helper
 //! remove the shared tenant or delete the account's per-job checkout disks.
 //!
-//! The broker's heartbeat reply carries `closed_subjects`, the account
-//! subjects (`acct:<ULID>`) of the closed accounts among the tenants this
-//! host's heartbeat reported, sorted, and an empty array when none is closed.
-//! A broker older than account closure omits the member; that reads as no
-//! closed accounts, never as a failed heartbeat. Closure is permanent, so a
-//! subject once listed is never reopened. `org:<ULID>` subjects are accepted
-//! too, matching the grammar provisioning accepts for a tenant's subject.
+//! The broker's heartbeat reply lists erasure orders and other closed
+//! subjects (`acct:<ULID>` or `org:<ULID>`) in `closed_subjects`. An older
+//! broker may omit the member. Closure is permanent, even after the broker
+//! stops listing a subject. The sender only confirms erasure for subjects in
+//! its last reply.
 //! In shared-tenant mode only the provisioning bindings map subjects to
 //! tenants. In per-job mode the host checks its checkout disks and executions.
 use crate::{
@@ -17,6 +15,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// How long after a closed tenant's last job ended the host waits before
 /// removing it: the runner keeps a finished job's record and output this long
@@ -63,29 +62,14 @@ pub fn closed_subjects(reply: &Value) -> Vec<String> {
     entries
         .iter()
         .filter_map(Value::as_str)
-        .filter(|subject| valid_subject(subject))
+        .filter(|subject| motor_lease::valid_erasure_subject(subject))
         .map(str::to_owned)
         .collect()
 }
 
-/// `acct:` or `org:` followed by a 26-character Crockford base32 ULID, the
-/// same grammar provisioning accepts for a tenant's subject.
-fn valid_subject(subject: &str) -> bool {
-    let Some(ulid) = subject
-        .strip_prefix("acct:")
-        .or_else(|| subject.strip_prefix("org:"))
-    else {
-        return false;
-    };
-    ulid.len() == 26
-        && ulid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"ILOU".contains(&b)))
-}
-
 /// A subject contains a colon, which cannot occur in a provisioned tenant name.
 pub(crate) fn account_closure_key(key: &str) -> bool {
-    valid_subject(key)
+    motor_lease::valid_erasure_subject(key)
 }
 
 impl Host {
@@ -100,34 +84,36 @@ impl Host {
             return Ok(Vec::new());
         }
         let mut next = self.snapshot.clone();
+        let mut changed = false;
         let mut closed = Vec::new();
         let per_job = matches!(self.settings, HostSettings::PerJob(_));
+        let mut new_per_job = BTreeSet::new();
+        let mut check_replay = BTreeSet::new();
         for subject in subjects {
-            if per_job {
-                if account_closure_key(subject)
-                    && !next.closed.contains_key(subject)
-                    && (next
-                        .per_job
-                        .disks
-                        .values()
-                        .any(|d| d.sub == *subject && d.workspace_deletion_pending())
-                        || next
-                            .per_job
-                            .executions
-                            .values()
-                            .any(|e| e.claims.sub == *subject))
-                {
-                    next.closed.insert(
-                        subject.clone(),
-                        ClosedTenant {
-                            sub: subject.clone(),
-                            since_ms: now_ms,
-                            ..ClosedTenant::default()
-                        },
-                    );
-                    tracing::warn!(subject, "tenant_account_closed");
+            if !account_closure_key(subject) {
+                continue;
+            }
+            if let Some(record) = next.closed.get(subject) {
+                if per_job && record.removed_ms.is_some() {
+                    check_replay.insert(subject.as_str());
+                }
+            } else {
+                next.closed.insert(
+                    subject.clone(),
+                    ClosedTenant {
+                        sub: subject.clone(),
+                        since_ms: now_ms,
+                        ..ClosedTenant::default()
+                    },
+                );
+                changed = true;
+                if per_job {
+                    new_per_job.insert(subject.as_str());
+                    tracing::info!(subject, "tenant_account_closed");
                     closed.push(subject.clone());
                 }
+            }
+            if per_job {
                 continue;
             }
             for tenant in self.tenants.values().filter(|t| &t.sub == subject) {
@@ -142,14 +128,135 @@ impl Host {
                         ..ClosedTenant::default()
                     },
                 );
+                changed = true;
                 tracing::warn!(tenant = tenant.tenant, "tenant_account_closed");
                 closed.push(tenant.tenant.clone());
             }
         }
-        if !closed.is_empty() {
+        // Most deletion orders can name a subject this server never held.
+        // Avoid scheduling a removal worker for every such subject.
+        if !new_per_job.is_empty() {
+            for sub in self
+                .snapshot
+                .per_job
+                .executions
+                .values()
+                .map(|e| e.claims.sub.as_str())
+                .chain(
+                    self.snapshot
+                        .per_job
+                        .disks
+                        .values()
+                        .filter(|d| d.workspace_deletion_pending())
+                        .map(|d| d.sub.as_str()),
+                )
+                .chain(
+                    self.snapshot
+                        .leases
+                        .values()
+                        .filter(|l| l.state != LeaseState::Ended)
+                        .map(|l| l.claims.sub.as_str()),
+                )
+            {
+                new_per_job.remove(sub);
+            }
+            for subject in new_per_job {
+                next.closed.get_mut(subject).unwrap().removed_ms = Some(now_ms);
+            }
+        }
+        // Older hosts marked the checkout removed without deleting job replay.
+        // Reopen cleanup when the broker lists one of those subjects again.
+        for subject in self.subjects_with_replay(&check_replay) {
+            next.closed.get_mut(subject).unwrap().removed_ms = None;
+            changed = true;
+        }
+        if changed {
             self.save(next)?;
         }
         Ok(closed)
+    }
+
+    fn subjects_with_replay<'a>(&'a self, subjects: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+        use crate::state::jobs::storage::ReplayCompletion;
+        if subjects.is_empty() {
+            return BTreeSet::new();
+        }
+        let directory = self.journal_directory();
+        self.snapshot
+            .per_job
+            .executions
+            .iter()
+            .filter_map(|(job, e)| {
+                let sub = e.claims.sub.as_str();
+                if !subjects.contains(sub) {
+                    return None;
+                }
+                // Until the execution is fenced, Attach can reopen the replay.
+                // Quarantine alone is not proof of removal: it can retain files.
+                (e.replay_completion != Some(ReplayCompletion::Quarantined)
+                    || directory
+                        .as_ref()
+                        .is_some_and(|root| crate::replay::present(root, job).unwrap_or(true)))
+                .then_some(sub)
+            })
+            .collect()
+    }
+
+    pub(crate) fn closed_gone(&self, listed: &BTreeSet<String>) -> Vec<String> {
+        // A shared-tenant host cannot verify the helper's purge or reconstruct
+        // its historical inventory. Its operator must record disk wipes instead.
+        if listed.is_empty()
+            || self.provider_managed
+            || !matches!(self.settings, HostSettings::PerJob(_))
+        {
+            return Vec::new();
+        }
+        let mut candidates: BTreeSet<_> = listed
+            .iter()
+            .map(String::as_str)
+            .filter(|sub| self.is_closed(sub))
+            .collect();
+        // Per-job warm entries all come from checkout disks. Use the full
+        // ledger rather than the capped warm list sent to the broker.
+        for disk in self
+            .snapshot
+            .per_job
+            .disks
+            .values()
+            .filter(|d| d.workspace_deletion_pending())
+        {
+            candidates.remove(disk.sub.as_str());
+        }
+        for lease in self
+            .snapshot
+            .leases
+            .values()
+            .filter(|l| l.state != LeaseState::Ended)
+        {
+            candidates.remove(lease.claims.sub.as_str());
+        }
+        for e in self.snapshot.per_job.executions.values() {
+            if !e.ended || !self.is_removed(&e.claims.sub) {
+                candidates.remove(e.claims.sub.as_str());
+            }
+        }
+        // A host can retain shared-tenant quarantine records after switching modes.
+        for (key, tenant) in &self.snapshot.closed {
+            if !account_closure_key(key) {
+                candidates.remove(tenant.sub.as_str());
+            }
+        }
+        for tenant in self.tenants.values() {
+            candidates.remove(tenant.sub.as_str());
+        }
+        for sub in self.subjects_with_replay(&candidates) {
+            candidates.remove(sub);
+        }
+        candidates
+            .into_iter()
+            .take(motor_lease::CLOSED_GONE_LIMIT)
+            .map(str::to_owned)
+            .collect()
     }
     pub fn is_closed(&self, tenant: &str) -> bool {
         self.snapshot.closed.contains_key(tenant)
@@ -192,7 +299,7 @@ impl Host {
                 if per_job {
                     tracing::error!(subject = tenant, since_ms = closed.since_ms,
                         attempts = closed.attempts,
-                        "tenant_removal_overdue: a closed account's checkout removal is still pending");
+                        "tenant_removal_overdue: a closed account's checkout or replay removal is still pending");
                 } else {
                     tracing::error!(
                         tenant,
@@ -285,7 +392,7 @@ impl Host {
         if account_closure_key(tenant) {
             if overdue {
                 tracing::error!(subject = tenant, attempts = closed.attempts, error, retry_in_ms = wait,
-                    "tenant_removal_failed_overdue: a closed account's checkout removal is still pending");
+                    "tenant_removal_failed_overdue: a closed account's checkout or replay removal is still pending");
             } else {
                 tracing::warn!(
                     subject = tenant,

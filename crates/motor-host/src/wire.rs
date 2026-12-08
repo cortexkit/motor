@@ -50,6 +50,9 @@ fn job_id(value: &str) -> bool {
 
 /// The first rule this heartbeat breaks, or None when the broker accepts it.
 pub fn heartbeat_violation(heartbeat: &Heartbeat) -> Option<&'static str> {
+    if !motor_lease::valid_closed_gone(&heartbeat.closed_gone) {
+        return Some("closed_gone must contain at most 1024 acct:<ULID> or org:<ULID> subjects in strictly increasing order");
+    }
     let mut acked = std::collections::BTreeSet::new();
     if heartbeat.revoked_ack.len() > motor_lease::REVOKED_LIMIT
         || heartbeat
@@ -178,6 +181,7 @@ mod tests {
             revoked_ack: Vec::new(),
             accept_until_ms: None,
             tenant_disk: Vec::new(),
+            closed_gone: Vec::new(),
         }
     }
 

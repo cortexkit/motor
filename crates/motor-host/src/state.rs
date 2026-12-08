@@ -802,7 +802,9 @@ impl Host {
             .any(|c| c.job == claims.jti && c.purpose == claims.purpose);
         let mut next = self.snapshot.clone();
         let mut admission = Admission::Ready;
-        if claims.purpose == Purpose::Run && self.is_closed(&tenant.tenant) {
+        if claims.purpose == Purpose::Run
+            && (self.is_closed(&claims.sub) || self.is_closed(&tenant.tenant))
+        {
             // A closed account starts no new job. Attach stays open so a
             // client can still collect a result already running or finished.
             return Err(Refusal::Auth.into());

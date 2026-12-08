@@ -484,6 +484,9 @@ impl FakeBroker {
     }
 
     fn heartbeat(&mut self, host: &str, heartbeat: Heartbeat, now_ms: u64) -> BrokerReply {
+        if !valid_closed_gone(&heartbeat.closed_gone) {
+            return BrokerReply::json(400, json!({"error":"bad_request", "field":"closed_gone"}));
+        }
         let mut acked = BTreeSet::new();
         if heartbeat.revoked_ack.len() > REVOKED_LIMIT
             || heartbeat

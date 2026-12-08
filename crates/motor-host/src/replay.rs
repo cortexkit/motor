@@ -409,26 +409,67 @@ pub(crate) fn allocated_bytes(journal: &Path, job: &str) -> Result<u64> {
     Ok(allocated)
 }
 
-pub(crate) fn remove(journal: &Path, job: &str) -> Result<()> {
+fn missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn replay_directory(journal: &Path, job: &str) -> Result<Option<(File, Option<File>)>> {
     ensure!(
         uuid::Uuid::parse_str(job)?.to_string() == job,
         "invalid replay identity"
     );
     let root = File::open(journal)?;
-    let missing = |error: &anyhow::Error| {
-        error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    };
     let replay = match open(&root, "replay", libc::O_RDONLY | libc::O_DIRECTORY) {
         Ok(directory) => directory,
-        Err(error) if missing(&error) => return Ok(()),
+        Err(error) if missing(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
     let directory = match open(&replay, job, libc::O_RDONLY | libc::O_DIRECTORY) {
-        Ok(directory) => directory,
-        Err(error) if missing(&error) => return Ok(()),
+        Ok(directory) => Some(directory),
+        Err(error) if missing(&error) => None,
         Err(error) => return Err(error),
+    };
+    Ok(Some((replay, directory)))
+}
+
+pub(crate) fn present(journal: &Path, job: &str) -> Result<bool> {
+    Ok(replay_directory(journal, job)?.is_some_and(|(_, job)| job.is_some()))
+}
+
+/// Delete the replay after further opens and writes have been fenced.
+pub(crate) fn erase(journal: &Path, job: &str) -> Result<()> {
+    let Some((replay, directory)) = replay_directory(journal, job)? else {
+        return Ok(());
+    };
+    if let Some(directory) = directory {
+        let store = Store {
+            directory,
+            index: Index::default(),
+            #[cfg(test)]
+            crash_before_index: false,
+        };
+        store.clean_files()?;
+        match store.unlink("index.json") {
+            Ok(()) => store.directory.sync_all()?,
+            Err(error) if missing(&error) => (),
+            Err(error) => return Err(error),
+        }
+        // An unknown entry keeps the directory nonempty and erasure unconfirmed.
+        if unsafe { libc::unlinkat(replay.as_raw_fd(), name(job)?.as_ptr(), libc::AT_REMOVEDIR) }
+            != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    replay.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn remove(journal: &Path, job: &str) -> Result<()> {
+    let Some((_, Some(directory))) = replay_directory(journal, job)? else {
+        return Ok(());
     };
     let store = Store {
         directory,
