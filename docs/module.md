@@ -156,8 +156,8 @@ Platforms that are not set up on the caller's machine say so without counts.
 The machine name appears once, and zero counts are left out. Machine-readable
 status retains `busy (queueing)` and the complete per-platform counts.
 For hosted Linux, **available
-(requests accepted)** means the authenticated broker answers this machine's
-requests, not that capacity is guaranteed: clients do not receive live fleet
+(requests accepted)** means the broker accepts this machine's account bearer,
+not that capacity is guaranteed: clients do not receive live fleet
 inventory. A current placement or capacity wait from this machine makes that
 platform busy. Direct platforms use cached runner reachability and capacity
 samples. Windows endpoints are aggregated, and macOS has its own probe.
@@ -173,9 +173,13 @@ its machine-readable metrics. Tests:
 `machine_counts_only_its_jobs_per_platform_and_live_capacity_waits`,
 `windows_aggregates_all_endpoints_without_names_or_limits`.
 
-Linux availability comes from the authenticated broker check; the sampler does
-not probe a direct Linux runner. Windows and macOS retain their own runner
-samples. The Linux aggregate `exec.status` placeholder is not a health sample.
+Linux availability comes from a read-only `GET /v1/tenant` with the account
+bearer. A successful read confirms that the broker accepts the bearer, not that
+the account is open or that a lease will be granted. The sampler caches the
+account result between checks, which run at most once every five minutes. It
+does not probe a direct Linux runner. Windows, macOS and machine-job samples
+continue on the 15-second schedule. The Linux aggregate `exec.status`
+placeholder is not a health sample.
 Test: `health_sampler_skips_direct_linux_and_keeps_windows_sampling`.
 
 For an admitted caller, Linux `workspace.prepare` returns `request_rejected`

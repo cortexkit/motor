@@ -1,6 +1,16 @@
 use super::*;
 use crate::hosted::account::tests::{refusal, token, FakeVault};
 
+fn probe_jwt() -> String {
+    let payload = motor_lease::base64url(
+        &serde_json::to_vec(&serde_json::json!({
+            "aud": "cortexkit-runners", "account": "account", "iat": 1, "exp": u64::MAX,
+        }))
+        .unwrap(),
+    );
+    format!("secret-header.{payload}.secret-signature")
+}
+
 #[tokio::test]
 async fn hosted_check_maps_vault_refusals_exactly_without_private_text() {
     for (class, expected) in [
@@ -36,7 +46,7 @@ async fn hosted_check_returns_only_nonsecret_claims_with_switch_off() {
     let result = check_with_probe(
         Some(&vault.client()),
         &crate::Config::default(),
-        async |_| Some(400),
+        async |_| Some(200),
     )
     .await;
     assert_eq!(result.status, "ok");
@@ -61,36 +71,30 @@ async fn hosted_check_returns_only_nonsecret_claims_with_switch_off() {
 async fn hosted_check_probes_the_default_broker_used_by_jobs() {
     let config = crate::Config::default();
     assert!(config.broker_url.is_none());
-    let payload = motor_lease::base64url(
-        &serde_json::to_vec(&serde_json::json!({
-            "aud": "cortexkit-runners", "account": "account", "iat": 1, "exp": u64::MAX,
-        }))
-        .unwrap(),
-    );
-    let jwt = format!("header.{payload}.signature");
+    let jwt = probe_jwt();
     let vault = FakeVault::new(vec![Ok(token(&jwt))]);
-    let expected = format!("{}/v1/leases", motor_lease::ISSUER);
+    let expected = format!("{}/v1/tenant", motor_lease::ISSUER);
     let result = check_with_probe(Some(&vault.client()), &config, async |request| {
         let request = request.build().unwrap();
         assert_eq!(request.url().as_str(), expected);
-        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.method(), reqwest::Method::GET);
         assert_eq!(request.headers()["authorization"], format!("Bearer {jwt}"));
-        Some(400)
+        assert!(request.body().is_none());
+        Some(200)
     })
     .await;
-    assert_eq!(result.broker_status, Some(400));
+    assert_eq!(result.broker_status, Some(200));
 }
 
 #[tokio::test]
-async fn hosted_check_probes_invalid_lease_body_and_returns_only_http_status() {
-    let http = crate::hosted::test_http::Http::new(|path, body| {
-        assert_eq!(path, "/v1/leases");
-        assert_eq!(body, &serde_json::json!({}));
-        (400, serde_json::json!({"error":"private-broker-text"}))
+async fn hosted_check_reads_tenant_status_without_parsing_the_body() {
+    let http = crate::hosted::test_http::Http::with_reply_bytes(|path, body| {
+        assert_eq!(path, "/v1/tenant");
+        assert!(body.is_null());
+        (200, b"private-broker-text".to_vec())
     })
     .await;
-    let payload=motor_lease::base64url(&serde_json::to_vec(&serde_json::json!({"aud":"cortexkit-runners","account":"01KXJJHK4V6DB42W1YAN2XD9QN","device":"d","jti":"j","iat":1,"exp":u64::MAX})).unwrap());
-    let jwt = format!("secret-header.{payload}.secret-signature");
+    let jwt = probe_jwt();
     let vault = FakeVault::new(vec![Ok(token(&jwt))]);
     let config = crate::Config {
         runner_instance: "test".into(),
@@ -99,9 +103,27 @@ async fn hosted_check_probes_invalid_lease_body_and_returns_only_http_status() {
         ..crate::Config::default()
     };
     let result = check(Some(&vault.client()), &config).await;
-    assert_eq!(result.broker_status, Some(400));
+    assert_eq!(result.status, "ok");
+    assert_eq!(result.broker_status, Some(200));
     let output = serde_json::to_string(&result).unwrap();
     assert!(!output.contains("private-broker-text"));
     assert!(!output.contains(&jwt));
     assert_eq!(http.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn hosted_check_reports_broker_unavailability_without_refreshing() {
+    for status in [Some(503), None] {
+        let vault = FakeVault::new(vec![Ok(token(&probe_jwt()))]);
+        let result = check_with_probe(
+            Some(&vault.client()),
+            &crate::Config::default(),
+            async |_| status,
+        )
+        .await;
+        assert_eq!(result.status, "ok");
+        assert_eq!(result.broker_status, status);
+        assert!(result.claims.is_some());
+        assert_eq!(vault.requests.lock().unwrap().len(), 1);
+    }
 }

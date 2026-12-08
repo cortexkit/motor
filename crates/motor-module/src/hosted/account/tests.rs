@@ -233,8 +233,9 @@ async fn account_check_401_refetches_once_and_stops_on_second_401() {
     for status in [200, 401] {
         let calls = Arc::new(AtomicUsize::new(0));
         let captured = calls.clone();
-        let http = super::super::test_http::Http::new(move |_, body| {
-            assert_eq!(body, &json!({}));
+        let http = super::super::test_http::Http::new(move |path, body| {
+            assert_eq!(path, "/v1/tenant");
+            assert!(body.is_null());
             let status = if captured.fetch_add(1, Ordering::SeqCst) == 0 {
                 401
             } else {

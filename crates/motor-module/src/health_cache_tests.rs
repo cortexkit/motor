@@ -4,7 +4,7 @@ use super::*;
 fn linux_availability_requires_the_broker_not_a_runner_sample() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     assert_eq!(
         cache.report(now).metrics.unwrap()["platforms"]["linux"]["status"],
         "unavailable"
@@ -25,7 +25,7 @@ fn linux_availability_requires_the_broker_not_a_runner_sample() {
 fn busy_platform_is_healthy_without_host_telemetry() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     cache.account = Some(json!({"sign_in": "signed in", "broker": "ok"}));
     cache.jobs = Some(json!({"linux": {"waiting_for_capacity": 1}}));
     let report = cache.report(now);
@@ -71,7 +71,7 @@ fn windows_aggregates_all_endpoints_without_names_or_limits() {
         .config
         .windows_runners
         .push(crate::WindowsRunner::default());
-    cache.update(true, now);
+    cache.update(Some(true), now);
     cache.windows = vec![
         json!({"name": "Ally", "reachable": false, "busy": null, "max_concurrent": 97}),
         json!({"name": "ovh-2", "reachable": true, "busy": true, "max_concurrent": 53}),
@@ -109,7 +109,7 @@ fn windows_health_explains_qualification_hold_without_exposing_endpoint_names() 
         .config
         .windows_runners
         .push(crate::WindowsRunner::default());
-    cache.update(true, now);
+    cache.update(Some(true), now);
     cache.windows = vec![
         json!({"name": "private-endpoint", "reachable": true, "busy": true,
         "admission_blocked": "runner awaiting qualification"}),
@@ -143,7 +143,7 @@ fn windows_health_explains_qualification_hold_without_exposing_endpoint_names() 
 fn macos_availability_uses_its_own_sample_and_reports_missing_configuration() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     assert_eq!(
         cache.report(now).metrics.unwrap()["platforms"]["macos"]["reason"],
         "not set up on this machine"
@@ -166,7 +166,7 @@ fn macos_availability_uses_its_own_sample_and_reports_missing_configuration() {
 fn hosted_requires_sign_in_and_broker_and_uses_local_capacity_waits() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     assert_eq!(
         cache.report(now).metrics.unwrap()["platforms"]["linux"]["status"],
         "unavailable"
@@ -199,7 +199,7 @@ fn hosted_requires_sign_in_and_broker_and_uses_local_capacity_waits() {
 fn idle_cache_stales_after_two_minutes_and_recovers() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     assert_eq!(
         cache.report(now + Duration::from_secs(119)).status,
         HealthStatus::Ok
@@ -211,18 +211,43 @@ fn idle_cache_stales_after_two_minutes_and_recovers() {
         "unavailable"
     );
     assert!(!stale.detail.unwrap().contains("sample stale"));
-    cache.update(true, now + STALE_AFTER);
+    cache.update(Some(true), now + STALE_AFTER);
     assert_eq!(cache.report(now + STALE_AFTER).status, HealthStatus::Ok);
+}
+
+#[test]
+fn a_fresh_sampler_keeps_the_account_result_until_the_next_check_is_overdue() {
+    let now = Instant::now();
+    let mut cache = HealthCache::default();
+    cache.update(Some(true), now);
+    cache.account = Some(json!({"sign_in": "signed in", "broker": "ok"}));
+
+    let stale_at = now + ACCOUNT_REFRESH_INTERVAL + STALE_AFTER;
+    let before = stale_at - Duration::from_secs(1);
+    cache.update(None, before);
+    let report = cache.report(before);
+    assert_eq!(report.status, HealthStatus::Ok);
+    assert_eq!(report.metrics.unwrap()["connection"]["broker"], "ok");
+
+    let report = cache.report(stale_at);
+    assert_eq!(report.status, HealthStatus::Degraded);
+    assert_eq!(
+        report.metrics.unwrap()["connection"]["broker"],
+        "unavailable"
+    );
 }
 
 #[test]
 fn unreachable_samples_and_three_failures_degrade_and_recover() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     for failure in 1..=3 {
-        cache.update(false, now + Duration::from_secs(15 * failure));
-        let report = cache.report(now + Duration::from_secs(15 * failure));
+        let attempted = now + Duration::from_secs(15 * failure);
+        cache.update(Some(false), attempted);
+        let skipped = attempted + Duration::from_secs(1);
+        cache.update(None, skipped);
+        let report = cache.report(skipped);
         assert_eq!(
             report.status,
             if failure == 3 {
@@ -236,11 +261,9 @@ fn unreachable_samples_and_three_failures_degrade_and_recover() {
             "unavailable"
         );
     }
-    cache.update(true, now + Duration::from_secs(46));
-    assert_eq!(
-        cache.report(now + Duration::from_secs(46)).status,
-        HealthStatus::Ok
-    );
+    let recovered = now + Duration::from_secs(47);
+    cache.update(Some(true), recovered);
+    assert_eq!(cache.report(recovered).status, HealthStatus::Ok);
 }
 
 #[test]
@@ -256,8 +279,17 @@ fn never_sampled_cache_has_startup_grace_but_not_forever() {
 #[test]
 fn account_summary_excludes_claims_and_distinguishes_auth_from_connection() {
     for (status, broker_status, sign_in, broker) in [
-        ("ok", Some(400), "signed in", "ok"),
-        ("ok", Some(403), "not signed in; sign in with ck", "ok"),
+        ("ok", Some(200), "signed in", "ok"),
+        ("ok", Some(204), "signed in", "ok"),
+        ("ok", Some(302), "signed in", "unavailable"),
+        ("ok", Some(400), "signed in", "unavailable"),
+        (
+            "ok",
+            Some(403),
+            "not signed in; sign in with ck",
+            "unavailable",
+        ),
+        ("ok", Some(503), "signed in", "unavailable"),
         ("ok", None, "signed in", "unavailable"),
         (
             "transient",
@@ -294,7 +326,7 @@ fn account_summary_excludes_claims_and_distinguishes_auth_from_connection() {
 fn local_failure_preserves_failing_status_and_marks_platforms_unavailable() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     let report = cache.report_with_refusal(now, Some("storage_lease_busy"));
     assert_eq!(report.status, HealthStatus::Failing);
     assert!(report.detail.unwrap().contains("storage_lease_busy"));
@@ -307,7 +339,7 @@ fn local_failure_preserves_failing_status_and_marks_platforms_unavailable() {
 
 fn hosted_text_cache(now: Instant) -> HealthCache {
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     cache.account = Some(json!({"sign_in": "signed in", "broker": "ok"}));
     cache.jobs = Some(json!({
         "linux": {"running": 0, "waiting_for_capacity": 0, "unknown": 0},
@@ -396,7 +428,7 @@ fn unavailable_connection_text_omits_job_counts_without_hiding_metrics() {
 fn linux_health_never_mentions_a_direct_runner() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
-    cache.update(true, now);
+    cache.update(Some(true), now);
     cache.account = Some(json!({"sign_in": "signed in", "broker": "ok"}));
     {
         let report = cache.report(now);

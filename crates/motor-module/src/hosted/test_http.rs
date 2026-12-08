@@ -94,7 +94,11 @@ impl Http {
                     .unwrap_or(0);
                 let mut body = vec![0; len];
                 socket.read_exact(&mut body).await.unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
+                let body = if body.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body).unwrap()
+                };
                 captured
                     .lock()
                     .unwrap()

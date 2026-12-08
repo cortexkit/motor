@@ -20,6 +20,9 @@ pub(crate) struct Check {
     pub retry_after_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claims: Option<Claims>,
+    /// HTTP status from the tenant read, if the broker replied. A 2xx confirms
+    /// the broker accepted the bearer, not that the account can make leases.
+    /// A second 401 is reported as an invalid account instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broker_status: Option<u16>,
 }
@@ -94,9 +97,8 @@ async fn check_with_probe(
             for attempt in 0..2 {
                 status = probe(
                     client
-                        .post(format!("{}/v1/leases", url.trim_end_matches('/')))
-                        .bearer_auth(&token)
-                        .json(&serde_json::json!({})),
+                        .get(format!("{}/v1/tenant", url.trim_end_matches('/')))
+                        .bearer_auth(&token),
                 )
                 .await;
                 if status != Some(401) {

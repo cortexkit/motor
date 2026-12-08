@@ -727,6 +727,7 @@ impl Handler {
         sampler.0 = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(crate::health_cache::REFRESH_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_account_check = None;
             loop {
                 interval.tick().await;
                 let windows = motor.windows_health().await;
@@ -737,19 +738,34 @@ impl Handler {
                 )
                 .await
                 .ok();
-                let account = tokio::time::timeout(
-                    crate::health_cache::SAMPLE_TIMEOUT,
-                    crate::hosted::check::check(tokens.as_ref(), &config),
-                )
-                .await
-                .ok()
-                .map(crate::health_cache::account_health);
+                let now = tokio::time::Instant::now();
+                let account = if last_account_check.is_none_or(|at| {
+                    now.duration_since(at) >= crate::health_cache::ACCOUNT_REFRESH_INTERVAL
+                }) {
+                    last_account_check = Some(now);
+                    Some(
+                        tokio::time::timeout(
+                            crate::health_cache::SAMPLE_TIMEOUT,
+                            crate::hosted::check::check(tokens.as_ref(), &config),
+                        )
+                        .await
+                        .ok()
+                        .map(crate::health_cache::account_health),
+                    )
+                } else {
+                    None
+                };
                 let mut cache = cache.lock().unwrap();
-                cache.update(account.is_some(), std::time::Instant::now());
+                cache.update(
+                    account.as_ref().map(Option::is_some),
+                    tokio::time::Instant::now(),
+                );
                 cache.windows = windows;
                 cache.macos = macos;
                 cache.jobs = jobs;
-                cache.account = account;
+                if let Some(account) = account {
+                    cache.account = account;
+                }
             }
         }));
     }
@@ -1346,7 +1362,7 @@ impl ModuleHandler for Handler {
         });
         let mut report = {
             let cache = self.health_cache.lock().unwrap();
-            let now = std::time::Instant::now();
+            let now = tokio::time::Instant::now();
             match reason.as_deref() {
                 Some(reason) => cache.report_with_refusal(now, Some(reason)),
                 None => cache.report(now),
@@ -1991,7 +2007,7 @@ mod health_tests {
             .health_cache
             .lock()
             .unwrap()
-            .update(true, std::time::Instant::now());
+            .update(Some(true), tokio::time::Instant::now());
         {
             let mut cache = handler.health_cache.lock().unwrap();
             cache.account = Some(json!({"sign_in":"signed in", "broker":"ok"}));
@@ -2030,6 +2046,47 @@ mod health_tests {
             0,
             "the background sampler must not probe direct Linux"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_sampler_keeps_the_account_result_for_five_minutes() {
+        use crate::hosted::account::tests::{refusal, FakeVault};
+        use std::time::Duration;
+        use tokio::time::{sleep_until, Instant};
+
+        let scratch = cortexkit_test_support::ScratchDir::new("motor-health-account-schedule");
+        let config = Config::default();
+        let motor = Motor::open(config.clone(), &scratch).unwrap();
+        let vault = FakeVault::new(vec![Ok(refusal("auth_required")), Ok(refusal("transient"))]);
+        let handler = Handler::new(config)
+            .with_motor(motor)
+            .with_account_tokens(vault.client());
+
+        let start = Instant::now();
+        handler.start_health_sampler();
+        // Scripted vault refusals give distinguishable results without network I/O.
+        for seconds in [1, 299] {
+            sleep_until(start + Duration::from_secs(seconds)).await;
+            assert_eq!(vault.requests.lock().unwrap().len(), 1, "at {seconds}s");
+            let report = handler.health().await;
+            assert_eq!(report.status, HealthStatus::Ok, "at {seconds}s");
+            let metrics = report.metrics.unwrap();
+            assert_eq!(
+                metrics["connection"]["sign_in"],
+                "not signed in; sign in with ck"
+            );
+            assert_eq!(metrics["machine"]["jobs"]["linux"]["running"], 0);
+        }
+
+        sleep_until(start + Duration::from_secs(301)).await;
+        assert_eq!(vault.requests.lock().unwrap().len(), 2);
+        let report = handler.health().await;
+        assert_eq!(report.status, HealthStatus::Ok);
+        assert_eq!(
+            report.metrics.unwrap()["connection"]["sign_in"],
+            "not confirmed; retry sign-in"
+        );
+        handler.shutdown().await;
     }
 }
 

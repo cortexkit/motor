@@ -1,17 +1,19 @@
 use crate::Config;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use subc_client_rs::{HealthReport, HealthStatus};
+use tokio::time::Instant;
 
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const ACCOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub(crate) const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STALE_AFTER: Duration = Duration::from_secs(120);
 const FAILURE_LIMIT: u32 = 3;
 
 pub(crate) struct HealthCache {
     created: Instant,
-    last_success: Option<Instant>,
+    last_account_success: Option<Instant>,
     last_refresh: Option<Instant>,
     failures: u32,
     pub(crate) config: Config,
@@ -25,7 +27,7 @@ impl Default for HealthCache {
     fn default() -> Self {
         Self {
             created: Instant::now(),
-            last_success: None,
+            last_account_success: None,
             last_refresh: None,
             failures: 0,
             config: Config::default(),
@@ -47,13 +49,16 @@ pub(crate) fn availability(status: &str, reason: Option<&str>) -> Value {
 
 pub(crate) fn account_health(check: crate::hosted::check::Check) -> Value {
     let refused = matches!(check.broker_status, Some(401 | 403));
+    let accepted = check
+        .broker_status
+        .is_some_and(|status| (200..300).contains(&status));
     json!({
         "sign_in": match check.status.as_str() {
             "ok" if !refused => "signed in",
             "transient" => "not confirmed; retry sign-in",
             _ => "not signed in; sign in with ck",
         },
-        "broker": if check.broker_status.is_some_and(|status| (200..500).contains(&status)) { "ok" } else { "unavailable" },
+        "broker": if accepted { "ok" } else { "unavailable" },
     })
 }
 
@@ -65,13 +70,17 @@ impl HealthCache {
         }
     }
 
-    pub(crate) fn update(&mut self, refreshed: bool, now: Instant) {
+    /// A skipped account check advances sampler freshness without changing the
+    /// age or failure count of the last account sample.
+    pub(crate) fn update(&mut self, account_completed: Option<bool>, now: Instant) {
         self.last_refresh = Some(now);
-        if refreshed {
-            self.last_success = Some(now);
-            self.failures = 0;
-        } else {
-            self.failures = self.failures.saturating_add(1);
+        match account_completed {
+            Some(true) => {
+                self.last_account_success = Some(now);
+                self.failures = 0;
+            }
+            Some(false) => self.failures = self.failures.saturating_add(1),
+            None => {}
         }
     }
 
@@ -80,11 +89,16 @@ impl HealthCache {
     }
 
     pub(crate) fn report_with_refusal(&self, now: Instant, refusal: Option<&str>) -> HealthReport {
-        let age = now.saturating_duration_since(self.last_success.unwrap_or(self.created));
-        let degraded = age >= STALE_AFTER || self.failures >= FAILURE_LIMIT;
-        let fresh = self
-            .last_refresh
-            .is_some_and(|at| now.saturating_duration_since(at) < STALE_AFTER);
+        let stalled =
+            now.saturating_duration_since(self.last_refresh.unwrap_or(self.created)) >= STALE_AFTER;
+        let fresh = self.last_refresh.is_some() && !stalled;
+        let account_stale = match self.last_account_success {
+            // The account check is not due on every sampler round. Allow for
+            // its normal interval before applying the same staleness grace.
+            Some(at) => now.saturating_duration_since(at) >= ACCOUNT_REFRESH_INTERVAL + STALE_AFTER,
+            None => now.saturating_duration_since(self.created) >= STALE_AFTER,
+        };
+        let degraded = stalled || account_stale || self.failures >= FAILURE_LIMIT;
         let unavailable = || {
             availability(
                 "unavailable",
@@ -145,18 +159,13 @@ impl HealthCache {
             "broker": "unavailable",
             "sign_in": "not confirmed; sign in with ck",
         });
-        connection["sign_in"] = self
-            .account
-            .as_ref()
-            .filter(|_| fresh)
+        let account = self.account.as_ref().filter(|_| fresh && !account_stale);
+        connection["sign_in"] = account
             .map_or(json!("not confirmed; sign in with ck"), |account| {
                 account["sign_in"].clone()
             });
-        connection["broker"] = self
-            .account
-            .as_ref()
-            .filter(|_| fresh)
-            .map_or(json!("unavailable"), |account| account["broker"].clone());
+        connection["broker"] =
+            account.map_or(json!("unavailable"), |account| account["broker"].clone());
         let linux = if connection["sign_in"] != "signed in" {
             availability("unavailable", Some("sign in with ck, then retry"))
         } else if connection["broker"] != "ok" {
@@ -165,8 +174,8 @@ impl HealthCache {
                 Some("broker connection not confirmed; check network and retry"),
             )
         } else {
-            // The broker does not expose live fleet inventory to clients. A working
-            // connection can accept requests; local placement waits show queueing.
+            // The tenant read confirms the bearer, not fleet capacity or lease
+            // admission. Local placement waits show queueing.
             availability("available", Some("requests accepted"))
         };
         let mut platforms = json!({"linux": linux, "windows": windows, "macos": macos});
