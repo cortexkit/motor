@@ -348,9 +348,11 @@ fn available(path: &Path) -> io::Result<(u64, u64)> {
 /// takes slightly more than the quota from the root disk: about 150 MiB for an
 /// 80 GiB fill on Boat (December 2026), enough to break into the reserve when
 /// the root disk, not XFS, is the smaller of the two. Hold back 1/128 of the
-/// root disk's room above `floor` for it.
+/// root disk's room above `floor` for it, in whole MiB: the free-space samples
+/// are whole filesystem blocks and XFS rounds a project's hard limit to them,
+/// so an unaligned quota would no longer match its lease at launch.
 fn root_for_job_quota(root: u64, floor: u64) -> u64 {
-    root - root.saturating_sub(floor) / 128
+    root.saturating_sub((root.saturating_sub(floor) / 128).next_multiple_of(1 << 20))
 }
 
 fn budget(xfs: u64, root: u64, reserved: u64, cap: u64, floor: u64) -> io::Result<u64> {
@@ -807,6 +809,15 @@ mod tests {
         // Nothing is held back at or below the floor; budget() refuses there.
         assert_eq!(root_for_job_quota(floor, floor), floor);
         assert_eq!(root_for_job_quota(GIB, floor), GIB);
+        // Block-aligned samples give a block-aligned quota; an unaligned one
+        // refused every job on Boat at launch (8 Dec 2026).
+        for root in [
+            floor + 4096,
+            floor + 85_000_000_000 / 4096 * 4096,
+            109_874_712_576,
+        ] {
+            assert_eq!(root_for_job_quota(root, floor) % 4096, 0, "{root}");
+        }
         // On 8 Dec 2026 a full job on Boat left the root disk 150 MiB short of
         // its reserve with 84 GB above it; the holdback now exceeds that.
         let root = 109_874_712_576;
