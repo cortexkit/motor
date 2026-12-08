@@ -1006,8 +1006,9 @@ impl Host {
     /// many jobs it deleted. A job's records are its lease (which carries the
     /// account identifier), billing state, no-start report, pending cancel,
     /// and every outbox, set-aside or rejected usage request naming it.
-    /// Expired replay nonces, job-less set-aside requests (heartbeats), and
-    /// obsolete tenant records without quarantine evidence go in the same pass.
+    /// Expired replay nonces, old heartbeat requests kept only for diagnosis
+    /// (they name no job), and obsolete tenant records without quarantine
+    /// evidence go in the same pass.
     ///
     /// A job is kept, whatever its age, while it is unsettled: its lease has
     /// not ended, its usage report is computed but not yet queued, or a queued
