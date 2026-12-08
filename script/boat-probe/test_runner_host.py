@@ -554,8 +554,15 @@ class RunnerHostTests(unittest.TestCase):
         self.assertNotEqual(digest, host.prepared_image_digest('rev1', dict(inventory, cargo_seed={'manifest_sha256': 'seed2'})))
         ready = host.snapshot_metadata({'name':'image','status':'ready','snapshotId':'artifact-id','sizeBytes':123})
         self.assertEqual((ready['name'],ready['id'],ready['size_bytes']), ('image','artifact-id',123))
+        # Boat's December 2026 reply: ready, with an artifact id but no size.
+        sizeless = host.snapshot_metadata({'name':'image','status':'ready','snapshotId':'artifact-id','type':'large'})
+        self.assertIsNone(sizeless['size_bytes'])
         with self.assertRaises(ValueError):
             host.snapshot_metadata({'name':'image','status':'ready'})
+        with self.assertRaises(ValueError):
+            host.snapshot_metadata({'name':'image','status':'saving','snapshotId':'artifact-id'})
+        with self.assertRaises(ValueError):
+            host.snapshot_metadata({'name':'image','status':'ready','snapshotId':'artifact-id','sizeBytes':'123'})
 
     def test_snapshot_hygiene_removes_probe_authorization_and_identity_but_refuses_cli_config(self):
         namespace = {'__name__':'snapshot_test'}

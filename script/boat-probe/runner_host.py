@@ -1096,9 +1096,12 @@ def sizing_reason(key, record):
 
 
 def snapshot_metadata(snapshot):
-    if snapshot.get('status') != 'ready' or not isinstance(snapshot.get('snapshotId'), str) or type(snapshot.get('sizeBytes')) is not int:
-        raise ValueError('ready named snapshot lacks documented artifact id/size')
-    return {'name':snapshot['name'], 'id':snapshot['snapshotId'], 'size_bytes':snapshot['sizeBytes'], 'state':snapshot}
+    # Boat stopped returning sizeBytes for ready named snapshots in December
+    # 2026; the size is only reported, so it is recorded when present.
+    size = snapshot.get('sizeBytes')
+    if snapshot.get('status') != 'ready' or not isinstance(snapshot.get('snapshotId'), str) or not (size is None or type(size) is int):
+        raise ValueError('ready named snapshot lacks documented artifact id')
+    return {'name':snapshot['name'], 'id':snapshot['snapshotId'], 'size_bytes':size, 'state':snapshot}
 
 
 SNAPSHOT_HYGIENE = r'''
