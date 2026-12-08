@@ -939,6 +939,9 @@ fn place_returns_with(
 #[cfg(target_os = "macos")]
 pub use native::Native;
 
+#[cfg(any(target_os = "macos", test))]
+mod automount;
+
 /// Stands in for the build volume where there is no macOS disk to mount; a job
 /// never runs without its build volume.
 #[cfg(not(target_os = "macos"))]
@@ -1309,8 +1312,8 @@ mod native {
         }
     }
 
-    impl BuildVolume for Native {
-        fn attach(&mut self) -> io::Result<Option<String>> {
+    impl Native {
+        fn attach_disk(&mut self) -> io::Result<Option<String>> {
             let root_directory = open_root()?;
             // The runner made the checkout's target a link to the mount;
             // anything else there is refused before the job runs.
@@ -1357,6 +1360,29 @@ mod native {
                 move || Some(start_unmount_log()),
             ));
             Ok(notice)
+        }
+    }
+
+    impl BuildVolume for Native {
+        fn attach(&mut self) -> io::Result<Option<String>> {
+            // Disk Arbitration rereads this preference on a console-user
+            // change. Set it before either mounting or formatting the disk.
+            let preference = automount::ensure(|args| run(PLUTIL, args, None));
+            let result = self.attach_disk();
+            let Err(error) = preference else {
+                return result;
+            };
+            let mut line = diagnostic_line("automount", &error.to_string());
+            match result {
+                Ok(notice) => {
+                    line.push_str(notice.as_deref().unwrap_or_default());
+                    Ok(Some(line))
+                }
+                Err(error) => {
+                    eprint!("{line}");
+                    Err(error)
+                }
+            }
         }
 
         fn command_started(&mut self) {

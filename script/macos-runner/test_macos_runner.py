@@ -1955,6 +1955,16 @@ class GuestServiceTests(unittest.TestCase):
             receipt = guest_services.verify(self.root, self.policy)
         return receipt, output
 
+    def test_guest_automount_preference_creates_and_merges_the_plist(self):
+        path = self.root / "autodiskmount.plist"
+        key = "AutomountDisksWithoutUserLogin"
+        guest.configure_automount(path)
+        self.assertEqual(plistlib.loads(path.read_bytes()), {key: True})
+
+        path.write_bytes(plistlib.dumps({key: False, "OtherSetting": ["keep"]}, fmt=plistlib.FMT_BINARY))
+        guest.configure_automount(path)
+        self.assertEqual(plistlib.loads(path.read_bytes()), {key: True, "OtherSetting": ["keep"]})
+
     def test_policy_parsing_requires_status_label_and_reason(self):
         self.assertEqual(guest_services.parse("# heading\n\noff com.apple.analyticsd # No uploads\n"
                                              "kept-sip com.apple.locationd # Protected\n"),

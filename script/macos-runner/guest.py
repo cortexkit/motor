@@ -19,10 +19,24 @@ import guest_services
 
 PREFIX = Path("/opt/motor")
 HERE = Path(__file__).resolve().parent
+AUTODISKMOUNT = Path("/Library/Preferences/SystemConfiguration/autodiskmount.plist")
 
 
 def run(*args, env=None, cwd=None):
     subprocess.run([str(value) for value in args], check=True, env=env, cwd=cwd)
+
+
+def configure_automount(path=AUTODISKMOUNT):
+    # Disk Arbitration can unmount external disks when no user is logged in at the console.
+    try:
+        preferences = plistlib.loads(path.read_bytes())
+    except FileNotFoundError:
+        preferences = {}
+    key = "AutomountDisksWithoutUserLogin"
+    if preferences.get(key) is not True:
+        preferences[key] = True
+        path.write_bytes(plistlib.dumps(preferences))
+        path.chmod(0o644)
 
 
 def unpack(archive, destination, include=None):
@@ -221,6 +235,7 @@ def provision(manifest, scratch, measure):
     shutil.copytree(PREFIX / "share/git-core", tools / "share/git-core", symlinks=True)
     tool_sha = {name: parity.digest(tools / spec["path"]) for name, spec in manifest["prep_tools"].items()}
     (PREFIX / "toolchain.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    configure_automount()
     guest_services.apply(PREFIX)
     make_readonly()
     actual = parity.capture(manifest)

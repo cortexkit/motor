@@ -336,6 +336,14 @@ only held while the volume was mounted at `target/` itself.
   mounted with `nobrowse` to keep Spotlight from indexing it. Before handing a
   kept volume to the job, the agent removes any `.Spotlight-V100` directory left
   at its root.
+
+  macOS's disk service (Disk Arbitration) unmounts external volumes when it
+  sees that no user is logged in at the console, and a job VM's display can
+  trigger that event mid-job, even after the guest agent has mounted the build
+  volume. The guest image sets `AutomountDisksWithoutUserLogin` in
+  `/Library/Preferences/SystemConfiguration/autodiskmount.plist` to stop this.
+  The guest agent also sets it before mounting the build volume, so images
+  built before the setting was added are covered too.
 - **While the command runs**, the agent looks at the mount every 100 ms, and
   at `target` without following it (whether it is still the runner's link;
   as root it never resolves a link the job may have changed). If a look finds
