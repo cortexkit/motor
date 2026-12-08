@@ -653,13 +653,15 @@ fn installed_quota_uses_both_disks_above_32gib_without_initial_credit() {
         let lease: Lease =
             serde_json::from_slice(&fs::read(fixture.manifest(id)).unwrap()).unwrap();
         let usage = fixture.system.quota(lease.project, None).unwrap();
-        assert_eq!(lease.blocks * 512, 82_270_666_752);
+        // When the root disk is the smaller one, XFS metadata growth on it is
+        // held back as well (root_for_job_quota).
+        let floor = PROVISIONAL_RESERVE + crate::storage::REPLAY_BYTES;
+        let expected = (xfs.min(root_for_job_quota(root, floor)) - floor) / 512 * 512;
+        assert!(expected > 32 << 30);
+        assert_eq!(lease.blocks * 512, expected);
         assert_eq!(usage.block_hard, lease.blocks);
         assert!(lease.initial_blocks > 0);
-        assert_eq!(
-            lease.growth_bytes,
-            82_270_666_752 - lease.initial_blocks * 512
-        );
+        assert_eq!(lease.growth_bytes, expected - lease.initial_blocks * 512);
         assert_eq!(usage.inode_hard, usage.inodes + INODE_CAP);
         assert!(lease.blocks * 512 + PROVISIONAL_RESERVE + crate::storage::REPLAY_BYTES <= xfs);
         assert!(lease.blocks * 512 + PROVISIONAL_RESERVE + crate::storage::REPLAY_BYTES <= root);

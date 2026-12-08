@@ -342,6 +342,17 @@ fn available(path: &Path) -> io::Result<(u64, u64)> {
     ))
 }
 
+/// The root disk space a job's quota may be sized from. The XFS state mount is
+/// a sparse file on the root disk, and XFS's own metadata in it (log, inode and
+/// extent trees) grows with the data written. So a job that fills its quota
+/// takes slightly more than the quota from the root disk: about 150 MiB for an
+/// 80 GiB fill on Boat (December 2026), enough to break into the reserve when
+/// the root disk, not XFS, is the smaller of the two. Hold back 1/128 of the
+/// root disk's room above `floor` for it.
+fn root_for_job_quota(root: u64, floor: u64) -> u64 {
+    root - root.saturating_sub(floor) / 128
+}
+
 fn budget(xfs: u64, root: u64, reserved: u64, cap: u64, floor: u64) -> io::Result<u64> {
     let result = xfs
         .min(root)
@@ -606,14 +617,8 @@ fn prepare_with(
     // its maximum size in addition to the provisional snapshot reserve.
     // Sparse XFS capacity is not physical capacity: both free-space samples
     // bound the total job allowance, without a separate fixed block ceiling.
-    let bytes = budget(
-        xfs,
-        root,
-        0,
-        u64::MAX,
-        PROVISIONAL_RESERVE + crate::storage::REPLAY_BYTES,
-    )
-    .map_err(|_| {
+    let floor = PROVISIONAL_RESERVE + crate::storage::REPLAY_BYTES;
+    let bytes = budget(xfs, root_for_job_quota(root, floor), 0, u64::MAX, floor).map_err(|_| {
         io::Error::other(ColdCache {
             initial_bytes: None,
             cap_bytes: 0,
@@ -790,6 +795,30 @@ mod tests {
                 PathBuf::from("/state/spools/job")
             ]
         );
+    }
+    #[test]
+    fn job_quota_leaves_room_for_xfs_metadata_on_the_root_disk() {
+        const GIB: u64 = 1 << 30;
+        let floor = 24 * GIB;
+        assert_eq!(
+            root_for_job_quota(floor + 128 * GIB, floor),
+            floor + 127 * GIB
+        );
+        // Nothing is held back at or below the floor; budget() refuses there.
+        assert_eq!(root_for_job_quota(floor, floor), floor);
+        assert_eq!(root_for_job_quota(GIB, floor), GIB);
+        // On 8 Dec 2026 a full job on Boat left the root disk 150 MiB short of
+        // its reserve with 84 GB above it; the holdback now exceeds that.
+        let root = 109_874_712_576;
+        let quota = budget(
+            u64::MAX,
+            root_for_job_quota(root, floor),
+            0,
+            u64::MAX,
+            floor,
+        )
+        .unwrap();
+        assert!(root - quota - floor > 150 << 20);
     }
     #[test]
     fn budget_preserves_reserve_on_both_disks_and_caps_growth() {
