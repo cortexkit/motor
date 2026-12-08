@@ -421,6 +421,8 @@ def verify(pins):
     inventory["sccache_sha256"] = hashlib.sha256((PREFIX / "cargo/bin/sccache").read_bytes()).hexdigest()
     inventory["python"] = run("python3", "--version", capture=True)
     run("python3", "-c", "from PIL import Image, ImageChops", capture=True)
+    run("pkg-config", "--exists", "alsa", capture=True)
+    run("test", "-f", "/usr/include/alsa/asoundlib.h", capture=True)
     inventory["nextest"] = run("cargo", "nextest", "--version", capture=True)
     run("systemd-analyze", "verify", "/etc/systemd/system/motor-tenant-agent.service",
         "/etc/systemd/system/motor-net-rules.service", "/etc/systemd/system/motor-image-check.service",

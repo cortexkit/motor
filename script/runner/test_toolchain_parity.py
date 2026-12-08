@@ -1259,6 +1259,17 @@ class ParityTests(unittest.TestCase):
                 self.assertIn('missing apt package: python3-pil',
                               parity.differences(self.manifest, actual, role=role))
 
+    def test_alsa_dev_and_pkg_config_are_required_on_every_linux_role(self):
+        for package in ('libasound2-dev', 'pkg-config'):
+            self.assertIn(package, self.manifest['apt_packages']['required'])
+            for role in ('build-server', 'boat', 'tenant'):
+                with self.subTest(package=package, role=role):
+                    actual = self.observed_host(role)
+                    self.assertEqual([], parity.differences(self.manifest, actual, role=role))
+                    del actual['apt_packages'][package]
+                    self.assertIn(f'missing apt package: {package}',
+                                  parity.differences(self.manifest, actual, role=role))
+
     def test_python3_venv_is_required_only_on_boat_and_tenant_roles(self):
         manifest = self.manifest
         self.assertNotIn('python3-venv', manifest['apt_packages']['required'])

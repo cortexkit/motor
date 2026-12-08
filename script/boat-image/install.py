@@ -862,6 +862,8 @@ def main():
         "pil": ["python3", "-c", "from PIL import Image, ImageChops"],
         "systemd": ["systemctl", "--version"],
     }.items()}
+    run("pkg-config", "--exists", "alsa", capture=True)
+    run("test", "-f", "/usr/include/alsa/asoundlib.h", capture=True)
     inventory.update(revision=args.revision, runner_sha256=digest("/usr/local/bin/motor-runner"),
                       cargo_seed=seed_inventory, tool_home=home, boat_base_layout=base_layout,
                       root_owned_paths=owned,

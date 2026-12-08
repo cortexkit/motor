@@ -1394,6 +1394,8 @@ class AptInstallTests(unittest.TestCase):
         self.assertIn('cmake', command)
         self.assertIn('gdb', command)
         self.assertIn('elfutils', command)
+        self.assertIn('libasound2-dev', command)
+        self.assertIn('pkg-config', command)
         self.assertIn('python3-pil', command)
         self.assertIn('python3-venv', command)
         for package in manifest['apt_packages']['required'] + manifest['apt_packages']['by_role']['boat']:
@@ -1401,6 +1403,8 @@ class AptInstallTests(unittest.TestCase):
                 self.assertIn(package, command)
         pil_probe = ('python3', '-c', 'from PIL import Image, ImageChops')
         self.assertIn(pil_probe, [call.args for call in run.call_args_list])
+        run.assert_any_call('pkg-config', '--exists', 'alsa', capture=True)
+        run.assert_any_call('test', '-f', '/usr/include/alsa/asoundlib.h', capture=True)
 
 
 class JournalRetentionTests(unittest.TestCase):
