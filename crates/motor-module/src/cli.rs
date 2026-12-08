@@ -1505,6 +1505,7 @@ async fn consume<C: ExecClient + ?Sized>(
                     // Before Accepted, only show a wait reported by ck-motor itself.
                     if admitted || status.waiting_on.as_deref().is_some_and(|waiting| {
                         waiting.starts_with(crate::hosted::LEASE_WAIT_LABEL)
+                            || waiting == crate::hosted::WORKSPACE_BUSY_LABEL
                     }) {
                         queue_display.observe(&status, err);
                     }

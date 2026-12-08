@@ -115,6 +115,8 @@ impl ExecClient for PollingClient {
             reply.queue_wait_ms = None;
             reply.waiting_on = Some(if poll < 2 {
                 "a free Linux server".into()
+            } else if poll == 2 {
+                "an earlier job on this checkout".into()
             } else {
                 "a free Linux server (the broker has no free capacity)".into()
             });
@@ -261,6 +263,7 @@ async fn run_reports_hosted_lease_wait_before_acceptance_once_per_change() {
         lines.collect::<Vec<_>>(),
         [
             "ck motor run: queued: waiting for a free Linux server",
+            "ck motor run: queued: waiting for an earlier job on this checkout",
             "ck motor run: queued: waiting for a free Linux server (the broker has no free capacity)",
             "ck motor run: started",
         ]

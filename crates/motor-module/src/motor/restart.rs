@@ -26,7 +26,13 @@ pub(super) struct ResumeData<R = RunRequest, O = crate::ReturnOptions, C = Strin
 
 pub(super) struct Restored {
     pub snapshots: Snapshots,
+    pub placement: PlacementBudget,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PlacementBudget {
     pub deadline: Instant,
+    pub probe: bool,
 }
 
 pub(super) fn notice(id: Uuid) -> StreamRecord {
@@ -219,9 +225,12 @@ impl Motor {
             .queue_wait_limit_s
             .saturating_mul(1000)
             .saturating_sub(crate::storage::now_ms().saturating_sub(submitted_at_ms));
+        // A checkout wait does not spend the queue budget, but its duration is
+        // not saved. Ask the broker before expiring an unsent hosted job.
+        let probe = remaining == 0 && hosted.as_ref().is_some_and(|route| !route.run_sent());
         let Some(deadline) = Instant::now()
             .checked_add(Duration::from_millis(remaining))
-            .filter(|_| remaining != 0)
+            .filter(|_| remaining != 0 || probe)
         else {
             return self
                 .restart_refusal(id, "the original queue-wait budget expired", tx)
@@ -257,15 +266,23 @@ impl Motor {
                 return self.restart_refusal(id, &detail, tx).await;
             }
         };
-        if self.pending(id) || Instant::now() >= deadline {
+        if self.pending(id) || (!probe && Instant::now() >= deadline) {
             return self
                 .restart_refusal(id, "the original queue-wait budget expired", tx)
                 .await;
         }
         if let Some(state) = hosted {
             let client = self.hosted_client(state);
-            match tokio::time::timeout_at(deadline, client.rebook_after_restart(id, &self.storage))
-                .await
+            let cleanup_deadline = if probe {
+                Instant::now() + crate::hosted::BROKER_TRANSPORT_BUDGET
+            } else {
+                deadline
+            };
+            match tokio::time::timeout_at(
+                cleanup_deadline,
+                client.rebook_after_restart(id, &self.storage),
+            )
+            .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(crate::hosted::Error::Shutdown)) => return Ok(()),
@@ -307,7 +324,7 @@ impl Motor {
                 remaining.div_ceil(1000),
                 Some(Restored {
                     snapshots,
-                    deadline,
+                    placement: PlacementBudget { deadline, probe },
                 }),
             ),
             tx,
@@ -325,6 +342,9 @@ mod tests {
         tests::harness::{Behavior, Harness, NoSsh},
     };
     use crate::hosted_salt::tests::motor as test_motor;
+    use crate::motor::pinned_routing_tests::{
+        lease_bodies, terminal_without_more_time, until, HeldClock,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn save_capture(motor: &Motor, id: Uuid, repo: &Path, submitted_at_ms: u64) -> String {
@@ -760,9 +780,180 @@ mod tests {
         assert_recovery_fallback(true, 120, true, None).await;
     }
 
-    #[tokio::test]
-    async fn exhausted_original_queue_budget_does_not_rebook() {
-        assert_recovery_fallback(false, 1, false, Some("original queue-wait budget expired")).await;
+    async fn expired_hosted_restart(h: &Harness, root: &Path, repo: &Path) -> (Motor, Uuid) {
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let before = test_motor(h.config(), root, ssh.clone()).unwrap();
+        let (id, _) = hosted_job(&before, 1);
+        save_capture(
+            &before,
+            id,
+            repo,
+            crate::storage::now_ms().saturating_sub(2000),
+        );
+        before.storage.shutdown().unwrap();
+        drop(before);
+        let after = test_motor(h.config(), root, ssh).unwrap();
+        after.resume_finishes().await;
+        (after, id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_hosted_restart_probes_and_waits_for_a_busy_checkout() {
+        let _clock = HeldClock::new();
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        h.lease_replies.lock().unwrap().push_back((
+            503,
+            serde_json::json!({"error":"no_capacity", "reason":"workspace_busy"}),
+            "10",
+        ));
+        let (scratch, repo) = committed_repo();
+        let (after, id) = expired_hosted_restart(&h, &scratch.0.join("state"), &repo).await;
+        let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+        until("the recovered checkout wait", || {
+            waits.text().contains("hosted broker retry wait")
+        })
+        .await;
+        let status = after.job_status(id).await.unwrap();
+        assert_eq!(status.state, "queued");
+        assert_eq!(
+            status.waiting_on.as_deref(),
+            Some("an earlier job on this checkout")
+        );
+        assert_eq!(lease_bodies(&h).len(), 1);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(
+            terminal_without_more_time(job).await.outcome,
+            Outcome::Exit { code: 23 }
+        );
+        assert_eq!(lease_bodies(&h).len(), 2);
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+        after.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_hosted_restart_uses_a_grant_without_extra_queue_budget() {
+        let _clock = HeldClock::new();
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let (scratch, repo) = committed_repo();
+        let (after, id) = expired_hosted_restart(&h, &scratch.0.join("state"), &repo).await;
+        let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+        assert_eq!(
+            terminal_without_more_time(job).await.outcome,
+            Outcome::Exit { code: 23 }
+        );
+        assert_eq!(lease_bodies(&h).len(), 1);
+        assert!(h
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| { matches!(frame, Frame::Run(run) if run.queue_wait_limit_s == 0) }));
+        after.close().await;
+    }
+
+    fn assert_expired_restart(terminal: TerminalRecord) {
+        assert_eq!(terminal.ran, Some(Ran::None));
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::LostToRestart
+            }
+        );
+        assert!(terminal
+            .refusal_detail
+            .unwrap()
+            .contains("original queue-wait budget expired"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_hosted_restart_stops_after_one_capacity_refusal() {
+        let _clock = HeldClock::new();
+        let h = Harness::new(Behavior::CompleteRun).await;
+        h.lease_replies.lock().unwrap().push_back((
+            503,
+            serde_json::json!({"error":"no_capacity"}),
+            "5",
+        ));
+        let (scratch, repo) = committed_repo();
+        let (after, id) = expired_hosted_restart(&h, &scratch.0.join("state"), &repo).await;
+        let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+        assert_expired_restart(terminal_without_more_time(job).await);
+        assert_eq!(lease_bodies(&h).len(), 1);
+        assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+        after.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_hosted_restart_polls_provisioning_but_not_ordinary_capacity() {
+        let _clock = HeldClock::new();
+        for granted in [true, false] {
+            let waits = crate::logging::Captured::default();
+            let _logs = crate::logging::scoped(waits.clone());
+            let h = Harness::new(Behavior::CompleteRun).await;
+            h.lease_replies.lock().unwrap().push_back((
+                202,
+                serde_json::json!({"status":"provisioning", "retry_after_ms":5_000}),
+                "",
+            ));
+            if !granted {
+                h.lease_replies.lock().unwrap().push_back((
+                    503,
+                    serde_json::json!({"error":"no_capacity"}),
+                    "5",
+                ));
+            }
+            let (scratch, repo) = committed_repo();
+            let (after, id) = expired_hosted_restart(&h, &scratch.0.join("state"), &repo).await;
+            let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+            until("the recovered provisioning wait", || {
+                waits.text().contains("hosted broker retry wait")
+            })
+            .await;
+            assert_eq!(lease_bodies(&h).len(), 1);
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let terminal = terminal_without_more_time(job).await;
+            if granted {
+                assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
+            } else {
+                assert_expired_restart(terminal);
+            }
+            assert_eq!(lease_bodies(&h).len(), 2);
+            assert_eq!(h.runs.load(Ordering::SeqCst), usize::from(granted));
+            after.close().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_hosted_restart_provisioning_window_does_not_reset() {
+        let _clock = HeldClock::new();
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        h.lease_replies.lock().unwrap().extend(std::iter::repeat_n(
+            (
+                202,
+                serde_json::json!({"status":"provisioning", "retry_after_ms":30_000}),
+                "",
+            ),
+            12,
+        ));
+        let (scratch, repo) = committed_repo();
+        let (after, id) = expired_hosted_restart(&h, &scratch.0.join("state"), &repo).await;
+        for count in 1..=12 {
+            until("the recovered provisioning wait", || {
+                waits.text().matches("hosted broker retry wait").count() == count
+            })
+            .await;
+            assert_eq!(after.job_status(id).await.unwrap().state, "queued");
+            tokio::time::advance(Duration::from_secs(30)).await;
+        }
+        let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+        assert_expired_restart(terminal_without_more_time(job).await);
+        assert_eq!(lease_bodies(&h).len(), 12);
+        assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+        after.close().await;
     }
 
     #[tokio::test]

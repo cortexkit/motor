@@ -790,7 +790,7 @@ async fn cloud_boat_provisioning_response_retries_then_parses_booked_lease() {
             vector["booked"]["request"]["pathname"].as_str().unwrap(),
             &vector["booked"]["request"]["body"],
             "hosted-test-bearer".into(),
-            tokio::time::Instant::now() + Duration::from_secs(30),
+            LeaseDeadline::Fixed(tokio::time::Instant::now() + Duration::from_secs(30)),
             Error::Provisioning(MIN_PROVISIONING_RETRY_MS),
         )
         .await
@@ -850,7 +850,7 @@ async fn cloud_boat_provisioning_deadline_returns_a_retryable_error() {
             "/v1/leases",
             &vector["provisioning"]["request"]["body"],
             "hosted-test-bearer".into(),
-            started + budget,
+            LeaseDeadline::Fixed(started + budget),
             Error::Provisioning(MIN_PROVISIONING_RETRY_MS),
         )
         .await;

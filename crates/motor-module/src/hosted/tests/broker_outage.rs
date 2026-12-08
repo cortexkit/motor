@@ -281,7 +281,7 @@ async fn broker_http_refusals_do_not_enter_transport_backoff() {
                 "/v1/leases",
                 &serde_json::json!({}),
                 "token".into(),
-                tokio::time::Instant::now() + Duration::from_secs(60),
+                LeaseDeadline::Fixed(tokio::time::Instant::now() + Duration::from_secs(60)),
                 Error::Broker,
             ),
         )

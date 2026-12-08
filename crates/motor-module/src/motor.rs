@@ -1224,7 +1224,8 @@ impl Motor {
         progress: &progress::Reporter,
     ) -> io::Result<()> {
         let (request, returns, caller) = submission;
-        let resume_deadline = restored.as_ref().map(|saved| saved.deadline);
+        let resume_placement = restored.as_ref().map(|saved| saved.placement);
+        let resume_deadline = resume_placement.map(|saved| saved.deadline);
         let hosted = self.hosted_state(id).is_some();
         if let Err(code) = validate_return_request(
             &request.workspace_key,
@@ -1454,7 +1455,7 @@ impl Motor {
                     (request.clone(), returns.clone()),
                     env_not_forwarded.clone(),
                     wait,
-                    resume_deadline,
+                    resume_placement,
                     snapshots.clone(),
                     tx,
                     wake.clone(),
@@ -1568,7 +1569,7 @@ impl Motor {
         submission: (RunRequest, crate::ReturnOptions),
         env_not_forwarded: Vec<String>,
         wait: u64,
-        resume_deadline: Option<tokio::time::Instant>,
+        resume_placement: Option<restart::PlacementBudget>,
         snapshots: Arc<Snapshots>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
@@ -1577,6 +1578,9 @@ impl Motor {
         progress: &progress::Reporter,
     ) -> io::Result<bool> {
         let (mut request, mut returns) = submission;
+        let resume_deadline = resume_placement.map(|saved| saved.deadline);
+        let expired_probe = resume_placement.is_some_and(|saved| saved.probe);
+        let mut try_recovery_probe = expired_probe;
         // Routing back to the build server can change the stored queue budget.
         // Use the remaining budget saved with that routing decision.
         let wait = match self.storage.job(id) {
@@ -1661,6 +1665,8 @@ impl Motor {
             None
         };
         let mut caller_placement = None;
+        // A fresh broker booking still belongs to the same submission.
+        let mut hosted_deadline = resume_deadline;
         let (mut channel, held) = loop {
             let opened = if let Some(state) = self.hosted_state(id) {
                 let client = self
@@ -1668,7 +1674,14 @@ impl Motor {
                     .with_progress(progress.clone())
                     .with_cancellation(id, self.storage.clone(), wake.clone());
                 match client
-                    .run_for_caller(id, &request, &self.storage, caller, resume_deadline)
+                    .run_for_caller(
+                        id,
+                        &request,
+                        &self.storage,
+                        caller,
+                        &mut hosted_deadline,
+                        std::mem::take(&mut try_recovery_probe),
+                    )
                     .await
                 {
                     Err(crate::hosted::Error::Shutdown) => {
@@ -1687,6 +1700,7 @@ impl Motor {
                             return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
                         }
                         if resume_deadline
+                            .and(hosted_deadline)
                             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
                         {
                             return self
@@ -2046,9 +2060,9 @@ impl Motor {
                 return Err(error);
             }
         };
-        let wire_wait = if let Some(deadline) = resume_deadline {
+        let wire_wait = if let Some(deadline) = resume_deadline.and(hosted_deadline) {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            if remaining.is_zero() && !expired_probe {
                 drop(channel);
                 return self
                     .restart_refusal(id, "the original queue-wait budget expired", tx)
@@ -4154,7 +4168,13 @@ impl Motor {
     async fn job_status_inner(&self, id: Uuid) -> io::Result<JobStatusReply> {
         self.storage.retain_job(id, None)?;
         let job = self.storage.job(id);
+        let lease_wait = self.hosted_lease_wait_status(id, job.as_ref());
+        // A broker-reported checkout wait is more specific than the restart notice.
         if self.restarting(id)
+            && lease_wait
+                .as_ref()
+                .and_then(|reply| reply.waiting_on.as_deref())
+                != Some(crate::hosted::WORKSPACE_BUSY_LABEL)
             && job.as_ref().is_some_and(|job| {
                 job.local_terminal.is_none()
                     && job.hosted_route().is_some_and(|route| {
@@ -4168,7 +4188,7 @@ impl Motor {
                 ..hosted_result::empty_status(id)
             });
         }
-        if let Some(reply) = self.hosted_lease_wait_status(id, job.as_ref()) {
+        if let Some(reply) = lease_wait {
             return Ok(reply);
         }
         if self.hosted_state(id).is_some_and(|state| {

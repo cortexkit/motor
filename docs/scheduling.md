@@ -152,6 +152,8 @@ so priority can reorder only that tenant's jobs, never another tenant's jobs.
 Explicit repository routes still take precedence. Gates retain their 30-minute
 queue budget; `no_host_fits` returns a typed refusal rather than sending the job
 to a direct runner.
+For any hosted Linux job, waiting for the broker to report that a busy checkout is free again
+does not spend its queue-wait budget, whether the limit is explicit or the 30-minute default.
 Tests: `fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark`,
 `linux_exec_refusals_and_followups_never_reach_a_direct_runner`,
 `relay_preserves_gate_capability_and_run_mark_for_the_tenant`,

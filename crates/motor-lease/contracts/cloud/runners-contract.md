@@ -187,8 +187,9 @@ request bytes, not canonical JSON.
 ### Error catalog
 
 Every error body is exactly `{"error":"<code>"}`, with no other member, except `no_host_fits`,
-which is exactly `{"error":"no_host_fits","max_vcpus":<integer>,"max_mem_mib":<integer>}` in that member order, and
-`bad_request`, which may also carry `field` as described below.
+which is exactly `{"error":"no_host_fits","max_vcpus":<integer>,"max_mem_mib":<integer>}` in that member order,
+`bad_request`, which may also carry `field` as described below, and `no_capacity`,
+which may also carry `reason` as described below.
 
 **The `bad_request` field.** A 400 `bad_request` raised while validating a request body carries an
 optional string member `field`, after `error`, naming what failed:
@@ -216,6 +217,15 @@ diagnostic: the broker doesn't log it, and it never changes what the refusal mea
 accept a 400 `bad_request` without `field`. `test-vectors/runners/bad-request.json` records exact
 request and reply bytes.
 
+**The `no_capacity` reason.** A 503 `no_capacity` reply to `POST /v1/leases` may carry the
+optional string member `reason`, after `error`. Its only value is `workspace_busy`:
+`{"error":"no_capacity","reason":"workspace_busy"}`. It means: at least one server has room
+for this job now, and every server that has room is busy with this job's own tenant and
+workspace. The job waits for its own earlier job, not for capacity. A client must treat a
+`reason` value it does not know as if the member were absent, and must accept `no_capacity`
+without `reason`. No other route sends `reason`.
+`test-vectors/runners/workspace-busy.json` records exact request and reply bytes.
+
 | Status | Code |
 | --- | --- |
 | 400 | `bad_request`, `platform_unsupported` |
@@ -226,7 +236,9 @@ request and reply bytes.
 | 409 | `job_conflict`, `job_admitted`, `job_released`, `job_finished`, `job_settled`, `usage_conflict`, `sandbox_lost` |
 | 422 | `no_host_fits` (lease only; never carries `Retry-After`) |
 | 500 | `internal` |
-| 503 | `no_capacity`, `unavailable`, `replace_pending`; all include `Retry-After`, 15 seconds for `replace_pending`, otherwise 5 seconds unless a Boat refusal or the tenant's Boat start limit names a longer wait |
+| 503 | `no_capacity`, `unavailable`, `replace_pending`; all include `Retry-After`: **10 seconds** for `no_capacity` with `reason: "workspace_busy"`, whatever a Boat refusal or the tenant's Boat start limit would name; 15 seconds for `replace_pending`; otherwise 5 seconds unless a Boat refusal or the tenant's Boat start limit names a longer wait |
+
+The checkout can become free at any moment, so a longer Boat wait must not delay the next request.
 
 Clients treat `usage_conflict`, `job_settled` and `job_unknown` as final for that report, not
 retryable transport failures; so are a usage report's `job_conflict` (the job was replaced away
@@ -344,7 +356,8 @@ Binding refusals apply in this order:
    is **422** `no_host_fits`, with both ceilings computed from that host alone and no `Retry-After`,
    even if its snapshot is full or stale. Unknown ceilings cannot establish a permanent refusal.
 4. Otherwise, a full, stale, unhealthy, wrong-generation or missing snapshot gives **503**
-   `no_capacity` with `Retry-After: 5`.
+   `no_capacity` with `Retry-After: 5`. If the host fits but the workspace is busy, the lease
+   instead gets `reason: "workspace_busy"` and `Retry-After: 10`.
 
 Binding policy is resolved even for retired or wrong-platform registry rows. Ordinary-host and
 unknown-host hints retain their non-binding meaning. Existing jobs and Boat provisioning records
@@ -389,8 +402,17 @@ After authentication and schema validation, checks proceed in this order:
    `true`, Boat spill is enabled, `BOAT_SPILL_ENABLED` is `"true"`, the platform equals
    `BOAT_PLATFORM` and `timeout_s` is at most `BOAT_MAX_TIMEOUT_S`,
    either 400 or 503 refusal is replaced by the
-   spill path in [Boat placements](#boat-placements), and so is `no_host_fits` when a Boat size
-   fits the lease.
+    spill path in [Boat placements](#boat-placements), and so is `no_host_fits` when a Boat size
+    fits the lease.
+
+    A lease that would be refused `workspace_busy` is offered to Boat exactly like a lease
+    refused for capacity: `allow_spill`, the platform, the Boat run limit, a size that fits and
+    the tenant's Boat limits all apply, and `BOAT_SPILL_ENABLED` off means no offer. When Boat
+    takes it, the replies are today's 202 and 201. When Boat does not, the reply is 503
+    `no_capacity` with `reason: "workspace_busy"` and `Retry-After: 10`.
+    A job Boat accepted (202) keeps Boat's ordinary replies from then on, including Boat's own
+    refusal and wait if its sandbox fails to start; only when that record has ended is the lease
+    evaluated afresh.
 
    **Never fits (`no_host_fits`).** The candidates are every `role = 'placement'`, `status = 'active'` host of the
    lease's platform except explicit-only hosts and the one `avoid_host` names. Health, heartbeat
@@ -939,7 +961,7 @@ sample is older than 60 seconds, so stale readings never steer placement. Missin
 hosts without that tenant VM yet, older host builds and stale samples, and impose no disk rule.
 
 For a cold placement for tenant T, the broker skips a host with T's sample below 20% free only
-when another host passes every other eligibility and capacity check for the lease and has either
+when another host that the job can be placed on now has either
 at least 20% free for T or no entry for T. The comparison is exact integer arithmetic:
 `disk_free_gib × 100 < 20 × disk_total_gib`; exactly 20% passes. With no such fitting alternative,
 the broker ignores disk and places as before. Warm or affinity matches for this tenant and
@@ -964,18 +986,22 @@ including `busy` when sent, are covered by the existing host signature. The coun
 is unchanged: an authenticated malformed body consumes its counter too.
 
 For the same tenant and `workspace_key_hash`, placement prefers warm-idle hosts, then other
-fitting hosts that are not busy, and finally busy hosts only if nothing else fits. Within each
-tier the existing order is most effective free vCPUs, then most effective free memory, then
-bytewise host id; a matching non-binding warm hint still wins within the warm-idle tier, never
-over a less-busy tier. A matching entry with `busy: true` makes the workspace busy on the whole
+fitting hosts that are not busy. A host on which the workspace is busy is never chosen, with
+or without a binding hint. When hosts fit the job and every one of them is busy for its
+workspace, the lease is not placed: it is offered to Boat under the ordinary spill rules, and
+otherwise refused 503 `no_capacity` with `reason: "workspace_busy"`.
+
+Within each tier the existing order is most effective free vCPUs, then most effective free memory,
+then bytewise host id; a matching non-binding warm hint still wins within the warm-idle tier.
+A matching entry with `busy: true` makes the workspace busy on the whole
 host, even if another entry for that workspace says false. The broker also treats a workspace
 as busy while its live in-flight ledger entry holds the same tenant and workspace on that host,
 including before the first heartbeat reports it and while it reports `reserved`. A reported
 reservation still intends to run that checkout, so its ledger entry keeps the workspace busy
 even if the warm entry says false or omits `busy`. Admission removes the ledger entry; the host's
 `busy` flag then carries the state. Older entries without workspace identity still hold capacity
-but do not mark any workspace busy. A busy-only fallback is placed rather than refused. Binding
-hints to explicit-only or draining hosts still restrict placement to that host, and `avoid_host`
+but do not mark any workspace busy. Binding hints to explicit-only or draining hosts still
+restrict placement to that host, and `avoid_host`
 still excludes its host unconditionally.
 
 `free_vcpus` and `free_mem_mib` answer one question for placement: can this host take one more job
@@ -1044,8 +1070,10 @@ same in both modes.
 Running entries are processed in order. An unknown, claim-only or other-host job is listed in
 `ignored` without failing siblings or writing `TenantDO` storage. That includes a job
 [replaced](#post-v1leasesjob_idreplace) away from this host. A host must stop a job its reply
-lists in `ignored`, and must never admit it. A settled job placed on this
-host has no effect. A reserved job on this host updates
+lists in `ignored`, and must never admit it. A job placed on this host that the broker settled
+without this host's usage report (settle reason `host_lost` or `released`) is listed in `ignored`.
+The existing rule then applies: the host stops it and never admits it. A job settled by this
+host's own usage report is not listed and has no effect, as today. A reserved job on this host updates
 `last_elapsed_ms = max(last_elapsed_ms, min(elapsed_ms, max_s × 1000))`. States `admitted` and
 `started` permanently mark it admitted; later `reserved` does not clear that flag. This prevents
 lease re-request and replace, but not reattach.
@@ -1228,11 +1256,11 @@ vCPUs and memory (below). Explicit-only hosts are excluded unless named by the b
 described under [POST /v1/leases](#post-v1leases); a binding hint restricts every selection step
 to that one host. Selectable hosts are ordered by most effective free vCPUs, then most effective
 free memory, then bytewise host id. Apply the heartbeat section's workspace-busy tiers: warm-idle,
-other idle, then busy only as a last resort. Prefer a matching warm hint within the warm-idle
+then other idle. Prefer a matching warm hint within the warm-idle
 tier; otherwise use the first host in its tier with its bytewise lowest matching VM id, or
-`vm: null` without a warm match. For a busy fallback, hosts stay in capacity order; if the chosen
-host's warm entries include the hinted VM, that VM is retained. `repo_hash`, `net` and `queued`
-do not affect placement.
+`vm: null` without a warm match. The same rule applies when `/replace` looks for another host:
+a busy host is not a choice, and a replace that finds no other host answers as it does when no
+host fits. `repo_hash`, `net` and `queued` do not affect placement.
 
 **In-flight ledger.** A heartbeat's free figures don't count a job placed on the host since that
 sample. So that a burst of placements inside one heartbeat interval spreads over hosts instead of
@@ -1300,6 +1328,11 @@ requests it had to refuse and reserves a host for the one that has waited longes
   job is placed, or when 90 seconds pass with no retry. At most 256 waiters are kept; when the
   table is full, the one with the oldest `last_seen_ms` is dropped. Without a `queue_key`, a
   client that books again under a new `job_id` starts a new waiter.
+- *Workspace-busy requests.* A request refused with `reason: "workspace_busy"` is not a
+  waiter. The refusal does not create or refresh a waiter record. If a waiter record exists for
+  the same identity (`job_id`, or `(tenant, queue_key)`), it is removed, which ends a
+  reservation it holds. When the workspace is free again the request is placed by the normal
+  rules, or becomes a new waiter if it is then refused for capacity.
 - *Reservation.* When the oldest waiter of a platform (lowest `first_refused_ms`, then bytewise
   `job_id`) has waited at least 120,000 ms and that platform has no reservation, it reserves one
   eligible host. The chosen host has the smallest memory shortfall (`mem_mib` minus effective
@@ -1372,7 +1405,8 @@ the broker's reservation authority. Allowances are lifetime vCPU-ms; a missing r
 
 ## Boat placements
 
-When no registered host fits a lease, the broker can spill it to a Boat (boat.dev) sandbox that it
+When no registered host fits a lease, or every host that fits is busy with its workspace, the
+broker can spill it to a Boat (boat.dev) sandbox that it
 drives through Boat's API. Boat is off unless `BOAT_ENABLED` is `"true"` and every Boat setting
 is configured; with it off no lease goes to Boat, while sandboxes that already exist are still
 stopped and cleaned up. A lease whose platform differs from `BOAT_PLATFORM` never goes to Boat
@@ -1440,10 +1474,11 @@ before real spill is turned on.
   size fits under the eligibility rule below, is **422** `no_host_fits` whose `max_vcpus` and
   `max_mem_mib` count Boat sizes only, computed as in step 3, and is 0 for both when the timeout
   is what fails. Like any `no_host_fits`, it leaves no Boat claim or spill record.
-- **Everything else is a Boat spill.** Budget, breaker, start limits, the sandbox cap, warm reuse,
+- **Everything else is a Boat spill.** Budget, the shared Boat breaker, start limits, the sandbox cap, warm reuse,
   workspace affinity, provisioning hold, booking, billing on the broker's clock with the
   60-second minimum, finish, release and reattach refusals, and replace refusal are exactly as
-  for a spilled lease. Its usage is charged to the tenant like any Boat job.
+  for a spilled lease. Its usage is charged to the tenant like any Boat job. The start-health pause
+  described below does not apply to it.
 - **Record.** D1 `provider_jobs.boat_only` is 1 for such a job and 0 otherwise, so parity runs
   can be separated from real spill. `test-vectors/runners/boat-only-lease.json` pins a granted
   request and its canonical bytes, the 403 for an account without the gate, and the 400 for
@@ -1479,6 +1514,16 @@ free sandbox that last served the same workspace, oldest first; (b) any running,
 sandbox of the right size, oldest first; or (c) a fresh sandbox under the cap. A lease never waits
 on a resume. A ready sandbox whose remaining Boat TTL is insufficient is retired and the lease
 is placed afresh; it is never stopped and restarted. Placement hints never select a sandbox.
+
+**Start-health pause.** The broker records how each Boat machine start ended: it came up, or it was
+not ready within the 5-minute start limit. When at least 4 starts ended in the last 60 minutes and
+more than half of them were not ready in time, the broker starts no new Boat machine for spilled
+leases for 30 minutes. It then admits one such start as a try: if it comes up, spills are normal
+again; if it does not, the pause repeats, for 60 and then 120 minutes. A spilled lease that would
+need a new machine start while this pause holds gets the registered-host answer, 503 `no_capacity`
+with Retry-After `5`, and leaves no Boat claim or spill record. A lease that is booked on a sandbox
+that is already up is not affected. A lease with `placement: "boat"` is never refused by this pause.
+No reply shape changes.
 
 Creates count against the tenant's hourly start limit: its operator-set account limit (1 to 1000),
 otherwise `BOAT_MAX_STARTS_PER_HOUR` (6). A fresh claim holds a persisted start reservation;

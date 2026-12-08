@@ -500,6 +500,7 @@ pub(crate) enum Error {
     BoatHostFull,
     Capacity,
     NoCapacity(u64),
+    WorkspaceBusy(u64),
     /// No registered host can fit the job; valid broker limits are retained.
     NoHostFits(Option<u64>, Option<u64>),
     /// The broker refused a new lease with 403 `account_closed`: the hosted
@@ -565,7 +566,9 @@ impl RequestField {
 }
 const MIN_PROVISIONING_RETRY_MS: u64 = 1_000;
 const MAX_PROVISIONING_RETRY_MS: u64 = 30_000;
-const BROKER_TRANSPORT_BUDGET: Duration = Duration::from_secs(60);
+pub(crate) const BROKER_TRANSPORT_BUDGET: Duration = Duration::from_secs(60);
+// The runners contract's Boat provisioning hold is 360 seconds from claim.
+const BOAT_PROVISIONING_WINDOW: Duration = Duration::from_secs(360);
 /// How long a repository-routed job waits before asking again after the
 /// granted host refused it as full. The host sends no Retry-After, and its
 /// slots free as soon as a running job ends, so this is shorter than the
@@ -574,6 +577,7 @@ const HOST_FULL_RETRY_MS: u64 = 2_000;
 pub(crate) const HOST_LOST_GRACE_S: u64 = 600;
 pub(crate) const CANCEL_ACKNOWLEDGED: &str = "hosted_cancel_acknowledged: awaiting runner terminal";
 pub(crate) const LEASE_WAIT_LABEL: &str = "a free Linux server";
+pub(crate) const WORKSPACE_BUSY_LABEL: &str = "an earlier job on this checkout";
 /// Status `waiting_on` while ck-motor has lost its host connection for a
 /// placed job and keeps reopening it.
 pub(crate) const RECONNECTING_LABEL: &str = "reconnecting to the server";
@@ -617,7 +621,7 @@ impl Error {
             Self::SandboxLost => "hosted_sandbox_lost",
             Self::BrokerRefused => "hosted_broker_refused",
             Self::HostFull | Self::BoatHostFull => "hosted_host_full",
-            Self::Capacity | Self::NoCapacity(_) => "hosted_capacity",
+            Self::Capacity | Self::NoCapacity(_) | Self::WorkspaceBusy(_) => "hosted_capacity",
             Self::NoHostFits(_, _) => "hosted_no_host_fits",
             Self::AccountClosed => "hosted_account_closed",
             Self::BoatOnlyNotAllowed => "boat_only_not_allowed",
@@ -664,6 +668,7 @@ impl Error {
             | Self::BoatHostFull
             | Self::Capacity
             | Self::NoCapacity(_)
+            | Self::WorkspaceBusy(_)
             | Self::StorageFull => RefusalReason::RunnerFull,
             Self::Connect
             | Self::Broker
@@ -714,15 +719,17 @@ impl Error {
         }
     }
 
-    fn lease_wait_reason(self) -> Option<String> {
-        Some(match self {
+    fn lease_wait_label(self) -> Option<String> {
+        let reason: String = match self {
+            Self::WorkspaceBusy(_) => return Some(WORKSPACE_BUSY_LABEL.into()),
             Self::NoHostFits(vcpus, memory_mib) => no_host_fits_limits(vcpus, memory_mib)
                 .unwrap_or_else(|| "no server can fit this job".into()),
             Self::Capacity | Self::NoCapacity(_) => "the broker has no free capacity".into(),
             Self::HostFull => "the server is full".into(),
             Self::StorageFull => "the server's disk is full".into(),
             _ => return None,
-        })
+        };
+        Some(format!("{LEASE_WAIT_LABEL} ({reason})"))
     }
     fn request_field(&self) -> Option<&str> {
         match self {
@@ -741,9 +748,10 @@ impl Error {
     pub(crate) fn retry_after_ms(self) -> Option<u64> {
         match self {
             Self::AccountTransient(delay) => delay,
-            Self::Provisioning(delay) | Self::NoCapacity(delay) | Self::ReplacePending(delay) => {
-                Some(delay)
-            }
+            Self::Provisioning(delay)
+            | Self::NoCapacity(delay)
+            | Self::WorkspaceBusy(delay)
+            | Self::ReplacePending(delay) => Some(delay),
             _ => None,
         }
     }
@@ -1182,6 +1190,22 @@ impl WaitAnswers {
     }
 }
 
+enum LeaseDeadline<'a> {
+    Fixed(tokio::time::Instant),
+    Queue(&'a mut tokio::time::Instant),
+    RecoveryProbe,
+}
+
+impl LeaseDeadline<'_> {
+    fn at(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Fixed(at) => Some(*at),
+            Self::Queue(at) => Some(**at),
+            Self::RecoveryProbe => None,
+        }
+    }
+}
+
 pub(crate) struct Client {
     http: reqwest::Client,
     route: HostedJobState,
@@ -1488,6 +1512,14 @@ impl Client {
                     {
                         Error::ReplacePending(retry_after_ms)
                     }
+                    Some("no_capacity")
+                        if status == 503
+                            && path == "/v1/leases"
+                            && code.as_ref().and_then(|v| v["reason"].as_str())
+                                == Some("workspace_busy") =>
+                    {
+                        Error::WorkspaceBusy(bounded_provisioning_retry_ms(retry_after_ms))
+                    }
                     Some("capacity" | "no_capacity")
                         if status == 503
                             && (path.ends_with("/replace")
@@ -1625,7 +1657,7 @@ impl Client {
         request: &RunRequest,
         storage: &Arc<Storage>,
     ) -> Result<(Channel, Lease), Error> {
-        self.run_for_caller(id, request, storage, "direct", None)
+        self.run_for_caller(id, request, storage, "direct", &mut None, false)
             .await
     }
     pub(crate) async fn run_for_caller(
@@ -1634,14 +1666,15 @@ impl Client {
         request: &RunRequest,
         storage: &Arc<Storage>,
         caller: &str,
-        resume_deadline: Option<tokio::time::Instant>,
+        job_deadline: &mut Option<tokio::time::Instant>,
+        mut recovery_probe: bool,
     ) -> Result<(Channel, Lease), Error> {
         *self.wait_answers.lock().unwrap() = WaitAnswers::default();
         self.progress
             .phase(motor_protocol::ProgressPhase::PlacementWait);
         let job = storage.job(id).ok_or(Error::Broker)?;
         let placement_started = tokio::time::Instant::now();
-        let provisioning_deadline = resume_deadline.unwrap_or_else(|| {
+        let provisioning_deadline = job_deadline.get_or_insert_with(|| {
             placement_started + Duration::from_millis(job.queue_wait_limit_s.saturating_mul(1000))
         });
         let salt = storage.hosted_salt.get().await.map_err(Error::Vault)?;
@@ -1744,13 +1777,18 @@ impl Client {
                 .job(id)
                 .and_then(|j| j.hosted)
                 .ok_or(Error::Broker)?;
+            let preflight_deadline = if recovery_probe {
+                tokio::time::Instant::now() + BROKER_TRANSPORT_BUDGET
+            } else {
+                *provisioning_deadline
+            };
             if state.placement_attempts >= 3 {
                 return Err(Error::Connect);
             }
             if let Some(iat) = state.retry_iat {
                 if self
                     .while_placing(tokio::time::timeout_at(
-                        provisioning_deadline,
+                        preflight_deadline,
                         wait_after_iat(iat),
                     ))
                     .await?
@@ -1766,10 +1804,7 @@ impl Client {
             // Acquire credentials before recording this attempt: a vault refusal
             // means no HTTP request was sent to create a reservation for it.
             let bearer = match self
-                .while_placing(tokio::time::timeout_at(
-                    provisioning_deadline,
-                    self.bearer(),
-                ))
+                .while_placing(tokio::time::timeout_at(preflight_deadline, self.bearer()))
                 .await?
             {
                 Ok(result) => result?,
@@ -1805,7 +1840,11 @@ impl Client {
                     "/v1/leases",
                     &body,
                     bearer,
-                    provisioning_deadline,
+                    if recovery_probe {
+                        LeaseDeadline::RecoveryProbe
+                    } else {
+                        LeaseDeadline::Queue(provisioning_deadline)
+                    },
                     request_cut_off,
                 )
                 .await;
@@ -1824,6 +1863,7 @@ impl Client {
                         );
                     }
                     match error {
+                        error if recovery_probe => return Err(error),
                         Error::NoCapacity(_) | Error::Provisioning(_) if boat_host_full => {
                             return Err(Error::BoatHostFull);
                         }
@@ -1843,6 +1883,7 @@ impl Client {
                     }
                 }
             };
+            recovery_probe = false;
             let boat = lease.ssh.is_some() || lease.placement.host.starts_with("boat:");
             // Record the placement before judging the lease. A booked Boat job
             // can only be settled with finish (release answers job_admitted), so
@@ -1899,7 +1940,7 @@ impl Client {
                 // submission and snapshot, and charge every grant to the same
                 // placement limit and queue deadline.
                 let settled = tokio::time::timeout_at(
-                    provisioning_deadline,
+                    *provisioning_deadline,
                     self.finish_never_ran(id, storage),
                 )
                 .await;
@@ -1915,7 +1956,7 @@ impl Client {
                 self.rebook(id, &mut body, storage, true, Some(&lease.placement.host))?;
                 boat_host_full = true;
                 cut_off = Error::BoatHostFull;
-                self.wait_rebook(provisioning_deadline, cut_off).await?;
+                self.wait_rebook(*provisioning_deadline, cut_off).await?;
                 continue 'lease_requests;
             }
             if !boat
@@ -1925,7 +1966,7 @@ impl Client {
             {
                 self.rebook(id, &mut body, storage, false, Some(&lease.placement.host))?;
                 cut_off = connected.err().unwrap().error;
-                self.wait_rebook(provisioning_deadline, cut_off).await?;
+                self.wait_rebook(*provisioning_deadline, cut_off).await?;
                 continue 'lease_requests;
             }
             match connected.map_err(|failure| failure.error) {
@@ -1959,8 +2000,8 @@ impl Client {
                 Err(e @ (Error::HostFull | Error::Capacity)) if capacity_routed => {
                     let retry_at =
                         tokio::time::Instant::now() + Duration::from_millis(HOST_FULL_RETRY_MS);
-                    if retry_at >= provisioning_deadline {
-                        self.while_placing(tokio::time::sleep_until(provisioning_deadline))
+                    if retry_at >= *provisioning_deadline {
+                        self.while_placing(tokio::time::sleep_until(*provisioning_deadline))
                             .await?;
                         return Err(self.wait_expired(Error::NoCapacity(HOST_FULL_RETRY_MS)));
                     }
@@ -2135,8 +2176,9 @@ impl Client {
     }
     /// Posts until the broker grants or refuses, waiting out `202
     /// provisioning`, retryable `503 no_capacity` and replacement-route
-    /// `replace_pending` answers until `deadline`. A lease-route fence returns
-    /// after Retry-After so the placement loop can switch to replace.
+    /// `replace_pending` answers until the deadline. A busy checkout pauses
+    /// the job's queue budget until the broker gives another answer. A
+    /// lease-route fence returns after Retry-After so placement can switch to replace.
     /// When the deadline passes first, the request in flight is dropped and
     /// the last definite placement or transport answer is returned. Replacement
     /// fences preserve that answer; before any answer, `cut_off` describes the
@@ -2147,18 +2189,28 @@ impl Client {
         path: &str,
         body: &T,
         mut bearer: String,
-        deadline: tokio::time::Instant,
+        mut limit: LeaseDeadline<'_>,
         cut_off: Error,
     ) -> Result<R, Error> {
         let mut pending = cut_off;
         let mut transport_deadline = None;
         let mut transport_backoff = Duration::from_secs(1);
+        let mut busy_since = None;
+        let recovery_probe = matches!(limit, LeaseDeadline::RecoveryProbe);
+        let mut boat_deadline = None;
         loop {
             if self.cancel_pending() {
                 return Err(Error::Cancelled);
             }
             let request_started = tokio::time::Instant::now();
-            let request_deadline = transport_deadline.unwrap_or(deadline).min(deadline);
+            let deadline = limit
+                .at()
+                .filter(|_| busy_since.is_none())
+                .or(boat_deadline);
+            let request_bound = deadline.unwrap_or(request_started + BROKER_TRANSPORT_BUDGET);
+            let request_deadline = transport_deadline
+                .unwrap_or(request_bound)
+                .min(request_bound);
             let request = self.post_authorized(path, body, bearer);
             tokio::pin!(request);
             // Disconnect is not rollback: the broker commits a reservation before
@@ -2177,25 +2229,52 @@ impl Client {
                 }
                 reply => reply,
             };
+            let was_busy = busy_since.is_some();
+            if !matches!(limit, LeaseDeadline::Fixed(_)) {
+                match &reply {
+                    Some(Err(Error::WorkspaceBusy(_))) => {
+                        busy_since.get_or_insert_with(tokio::time::Instant::now);
+                        boat_deadline = None;
+                    }
+                    None | Some(Err(Error::BrokerTransport)) => {}
+                    Some(_) => {
+                        if let (Some(since), LeaseDeadline::Queue(at)) =
+                            (busy_since.take(), &mut limit)
+                        {
+                            **at += since.elapsed();
+                        }
+                    }
+                }
+            }
             if let Some(Err(error)) = &reply {
                 self.wait_answers.lock().unwrap().observe(*error);
-                if let Some(reason) = error.lease_wait_reason() {
-                    self.progress.report_hosted_lease_refusal(reason);
+                let label = error.lease_wait_label();
+                if label.is_some() || (was_busy && busy_since.is_none()) {
+                    self.progress.report_hosted_lease_wait(label);
                 }
+            } else if was_busy && busy_since.is_none() {
+                self.progress.report_hosted_lease_wait(None);
             }
             if self.cancel_pending() && !matches!(&reply, Some(Ok(_))) {
                 return Err(Error::Cancelled);
             }
             match reply {
-                None if request_deadline < deadline => return Err(Error::BrokerTransport),
+                None if deadline != Some(request_deadline) => {
+                    return Err(Error::BrokerTransport);
+                }
                 None => return Err(self.wait_expired(pending)),
+                Some(Err(Error::BrokerTransport))
+                    if recovery_probe && deadline.is_none() && !was_busy =>
+                {
+                    return Err(Error::BrokerTransport);
+                }
                 Some(Err(Error::BrokerTransport)) => {
                     // A lost reply may have booked the lease. Reuse the exact body,
                     // including job_id and requester key, without spending another
                     // host-placement attempt or extending the transport window.
                     let retry_deadline = *transport_deadline
                         .get_or_insert(request_started + BROKER_TRANSPORT_BUDGET);
-                    let retry_deadline = retry_deadline.min(deadline);
+                    let retry_deadline = retry_deadline.min(request_bound);
                     pending = Error::BrokerTransport;
                     self.progress
                         .phase(motor_protocol::ProgressPhase::PlacementWait);
@@ -2206,7 +2285,7 @@ impl Client {
                     self.while_placing(tokio::time::sleep_until(retry_at))
                         .await?;
                     if tokio::time::Instant::now() >= retry_deadline {
-                        return Err(if retry_deadline == deadline {
+                        return Err(if deadline == Some(retry_deadline) {
                             self.wait_expired(pending)
                         } else {
                             pending
@@ -2221,8 +2300,25 @@ impl Client {
                 Some(Err(
                     error @ (Error::Provisioning(_)
                     | Error::NoCapacity(_)
+                    | Error::WorkspaceBusy(_)
                     | Error::ReplacePending(_)),
                 )) => {
+                    let now = tokio::time::Instant::now();
+                    if recovery_probe {
+                        // With no queue budget left, only a busy checkout or an
+                        // accepted Boat claim can justify another request.
+                        match error {
+                            Error::WorkspaceBusy(_) => {}
+                            Error::Provisioning(_) => {
+                                boat_deadline.get_or_insert(now + BOAT_PROVISIONING_WINDOW);
+                            }
+                            _ => return Err(error),
+                        }
+                    }
+                    let deadline = limit
+                        .at()
+                        .filter(|_| busy_since.is_none())
+                        .or(boat_deadline);
                     // A definite broker answer ends the transport outage; capacity
                     // and provisioning retain their independent queue-wait budget.
                     transport_deadline = None;
@@ -2234,17 +2330,18 @@ impl Client {
                     };
                     pending = match error {
                         Error::NoCapacity(_) => Error::NoCapacity(retry_after_ms),
+                        Error::WorkspaceBusy(_) => Error::WorkspaceBusy(retry_after_ms),
                         Error::ReplacePending(_) => Error::ReplacePending(retry_after_ms),
                         _ => Error::Provisioning(retry_after_ms),
                     };
-                    let retry_at = tokio::time::Instant::now()
+                    let retry_at = now
                         .checked_add(Duration::from_millis(retry_after_ms))
-                        .unwrap_or(deadline);
+                        .unwrap_or_else(|| deadline.unwrap_or(now + BROKER_TRANSPORT_BUDGET));
                     // Held-clock tests must observe a parsed reply and a fixed
                     // wake time before advancing time; a server-side send is too early.
                     #[cfg(test)]
                     tracing::info!(path, "hosted broker retry wait");
-                    if retry_at >= deadline {
+                    if let Some(deadline) = deadline.filter(|deadline| retry_at >= *deadline) {
                         self.while_placing(tokio::time::sleep_until(deadline))
                             .await?;
                         return Err(self.wait_expired(pending));
@@ -2254,11 +2351,14 @@ impl Client {
                     if path == "/v1/leases" && matches!(error, Error::ReplacePending(_)) {
                         return Err(pending);
                     }
+                    let bearer_deadline = deadline
+                        .unwrap_or_else(|| tokio::time::Instant::now() + BROKER_TRANSPORT_BUDGET);
                     bearer = match self
-                        .while_placing(tokio::time::timeout_at(deadline, self.bearer()))
+                        .while_placing(tokio::time::timeout_at(bearer_deadline, self.bearer()))
                         .await?
                     {
                         Ok(result) => result?,
+                        Err(_) if deadline.is_none() => return Err(Error::BrokerTransport),
                         Err(_) => return Err(self.wait_expired(pending)),
                     };
                 }

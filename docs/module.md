@@ -840,6 +840,8 @@ its output, and exits with its status. It works only when `admit_direct_exec`
 is `true` in the configuration file ([Configuration](#configuration)).
 While a hosted Linux job waits for a lease, `ck motor run` reports `queued: waiting
 for a free Linux server` on stderr, with the broker's reason when available.
+If the checkout is busy, `ck motor run` instead says `waiting for an earlier job on this checkout`,
+and `ck motor attach --status` shows the same wait in `waiting_on`.
 
 `--return-path PATH` writes a file returned by the job back to the local
 checkout. Returned files from Linux and macOS keep their executable bit.

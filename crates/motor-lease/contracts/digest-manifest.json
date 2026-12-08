@@ -3,16 +3,24 @@
     "canonical_repository": "cortexkit-cloud",
     "canonical_contract": "docs/runners-contract.md",
     "canonical_vectors": "test-vectors/runners/",
-      "revision": "6dae8e2e90303f58e867d8d072b144aa881f981e",
+    "revision": "e443dc513d8e693e53b18b705b06204243625630",
     "kind": "canonical"
   },
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "8040dd9a875f33ca5e49742821f1e0276e6c277caa1ec9f313cee50bb1f6c81b",
+      "sha256": "872279810d9170bb7120be75e920f34bd5df4fa7aab421f33efee84f4666f7f0",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "6dae8e2e90303f58e867d8d072b144aa881f981e",
+      "source_commit": "e443dc513d8e693e53b18b705b06204243625630",
       "source_path": "docs/runners-contract.md",
+      "canonical": true
+    },
+    {
+      "path": "cloud/workspace-busy.json",
+      "sha256": "131e90e641164107484189df9c00512edd1ea52e52bbbbaa65eb24d47c891838",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "e443dc513d8e693e53b18b705b06204243625630",
+      "source_path": "test-vectors/runners/workspace-busy.json",
       "canonical": true
     },
     {

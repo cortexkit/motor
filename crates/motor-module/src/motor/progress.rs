@@ -106,7 +106,7 @@ pub(crate) fn waiting_on(label: &str) -> Option<ProgressWaitingOn> {
 pub(crate) struct Reporter {
     phase: watch::Sender<Option<Phase>>,
     queue: watch::Sender<QueueState>,
-    hosted_lease_wait_reason: watch::Sender<Option<String>>,
+    hosted_lease_wait: watch::Sender<Option<String>>,
     enabled: bool,
     vcpus: u32,
     job_id: Option<motor_protocol::Uuid>,
@@ -129,7 +129,7 @@ impl Reporter {
         Self {
             phase,
             queue,
-            hosted_lease_wait_reason: watch::Sender::new(None),
+            hosted_lease_wait: watch::Sender::new(None),
             enabled,
             vcpus,
             job_id: None,
@@ -186,12 +186,12 @@ impl Reporter {
         }
     }
 
-    pub(crate) fn report_hosted_lease_refusal(&self, reason: String) {
-        self.hosted_lease_wait_reason.send_replace(Some(reason));
+    pub(crate) fn report_hosted_lease_wait(&self, label: Option<String>) {
+        self.hosted_lease_wait.send_replace(label);
     }
 
-    pub(super) fn hosted_lease_wait_reason(&self) -> Option<String> {
-        self.hosted_lease_wait_reason.borrow().clone()
+    pub(super) fn hosted_lease_wait(&self) -> Option<String> {
+        self.hosted_lease_wait.borrow().clone()
     }
 
     pub(super) fn phase_with_windows_placement_detail(

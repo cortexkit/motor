@@ -58,13 +58,141 @@ async fn no_request_until(h: &Harness, ms: u64) {
     tokio::time::advance(Duration::from_millis(1)).await;
 }
 
-/// Waits until ck-motor has parsed `count` broker no_capacity replies and fixed
+/// Waits until ck-motor has parsed `count` retryable broker replies and fixed
 /// when it asks again.
 async fn until_retry_wait(waits: &crate::logging::Captured, count: usize) {
     until("the broker retry wait", || {
         waits.text().matches("hosted broker retry wait").count() == count
     })
     .await;
+}
+
+fn busy_reply() -> (u16, serde_json::Value, &'static str) {
+    (
+        503,
+        serde_json::json!({"error":"no_capacity", "reason":"workspace_busy"}),
+        "10",
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn fleet_workspace_busy_outlasts_queue_limit_and_still_places() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies
+        .lock()
+        .unwrap()
+        .extend([busy_reply(), busy_reply()]);
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        config(&h),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut run_request = request(&repo);
+    run_request.queue_wait_limit_s = Some(5);
+    let started = tokio::time::Instant::now();
+    let stream = motor.run(run_request).unwrap();
+    let id = stream.job_id;
+    let job = tokio::spawn(records(stream));
+
+    for replies in 1..=2 {
+        until_retry_wait(&waits, replies).await;
+        let status = motor.job_status(id).await.unwrap();
+        assert_eq!(status.state, "queued");
+        assert_eq!(
+            status.waiting_on.as_deref(),
+            Some("an earlier job on this checkout")
+        );
+        no_request_until(&h, 10_000).await;
+    }
+    assert_eq!(
+        terminal_without_more_time(job).await.outcome,
+        Outcome::Exit { code: 23 }
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+    let bodies = lease_bodies(&h);
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies.iter().all(|body| body == &bodies[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn fleet_workspace_busy_preserves_capacity_budget_across_rebooking() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.host_refusals.lock().unwrap().push_back("host_full");
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        config(&h),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut run_request = request(&repo);
+    run_request.queue_wait_limit_s = Some(8);
+    let started = tokio::time::Instant::now();
+    let stream = motor.run(run_request).unwrap();
+    let id = stream.job_id;
+    let job = tokio::spawn(records(stream));
+    until("persisted capacity re-book", || {
+        motor.hosted_state(id).unwrap().runner_id(id) != id
+    })
+    .await;
+
+    h.lease_replies.lock().unwrap().extend([
+        (503, serde_json::json!({"error":"no_capacity"}), "2"),
+        busy_reply(),
+        (
+            503,
+            serde_json::json!({"error":"no_capacity", "reason":"future_reason"}),
+            "3",
+        ),
+        busy_reply(),
+        (503, serde_json::json!({"error":"no_capacity"}), "4"),
+    ]);
+    no_request_until(&h, 2_000).await;
+    for (index, (retry_ms, label)) in [
+        (
+            2_000,
+            "a free Linux server (the broker has no free capacity)",
+        ),
+        (10_000, "an earlier job on this checkout"),
+        (
+            3_000,
+            "a free Linux server (the broker has no free capacity)",
+        ),
+        (10_000, "an earlier job on this checkout"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        until_retry_wait(&waits, index + 1).await;
+        assert_eq!(
+            motor.job_status(id).await.unwrap().waiting_on.as_deref(),
+            Some(label)
+        );
+        no_request_until(&h, retry_ms).await;
+    }
+    until_retry_wait(&waits, 5).await;
+    // Two seconds to re-book and five seconds of capacity waits left only one second.
+    no_request_until(&h, 1_000).await;
+    let terminal = terminal_without_more_time(job).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(28));
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::RunnerFull
+        }
+    );
+    assert_eq!(terminal.retry_after_ms, Some(4_000));
+    assert_eq!(lease_bodies(&h).len(), 6);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 0);
 }
 
 /// Broker capacity waits before or after a host refusal share one queue budget.

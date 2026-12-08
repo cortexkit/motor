@@ -151,7 +151,13 @@ async fn probe(
     };
     let result = async {
         let lease: Lease = client
-            .post_ready_authorized("/v1/leases", &body, bearer, deadline, Error::Broker)
+            .post_ready_authorized(
+                "/v1/leases",
+                &body,
+                bearer,
+                super::LeaseDeadline::Fixed(deadline),
+                Error::Broker,
+            )
             .await?;
         report.placement = Some(lease.placement.clone());
         if request.mode == Mode::Replace {
@@ -163,7 +169,7 @@ async fn probe(
                     &format!("/v1/leases/{id}/replace"),
                     &serde_json::json!({}),
                     bearer,
-                    deadline,
+                    super::LeaseDeadline::Fixed(deadline),
                     Error::Broker,
                 )
                 .await?;

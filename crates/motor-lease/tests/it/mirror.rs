@@ -63,6 +63,7 @@ fn cloud_final_files_match_their_manifest_digests() {
         serde_json::from_slice(&std::fs::read(root.join("digest-manifest.json")).unwrap()).unwrap();
     for path in [
         "cloud/runners-contract.md",
+        "cloud/workspace-busy.json",
         "cloud/account-deletion/runners.json",
         "cloud/account-deletion/SHA256SUMS",
         "cloud/bad-request.json",
@@ -112,7 +113,11 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "8040dd9a875f33ca5e49742821f1e0276e6c277caa1ec9f313cee50bb1f6c81b",
+            "872279810d9170bb7120be75e920f34bd5df4fa7aab421f33efee84f4666f7f0",
+        ),
+        (
+            "workspace-busy.json",
+            "131e90e641164107484189df9c00512edd1ea52e52bbbbaa65eb24d47c891838",
         ),
         (
             "account-deletion/runners.json",

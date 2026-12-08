@@ -940,11 +940,9 @@ impl Motor {
         // After a restart there is no placement owner to receive a grant.
         let active = self.health_progress.lock().unwrap();
         let (_, reporter) = active.get(&id)?;
-        let reason = reporter.hosted_lease_wait_reason();
-        let waiting_on = match reason {
-            Some(reason) => format!("{} ({reason})", crate::hosted::LEASE_WAIT_LABEL),
-            None => crate::hosted::LEASE_WAIT_LABEL.into(),
-        };
+        let waiting_on = reporter
+            .hosted_lease_wait()
+            .unwrap_or_else(|| crate::hosted::LEASE_WAIT_LABEL.into());
         Some(JobStatusReply {
             state: "queued".into(),
             waiting_on: Some(waiting_on),

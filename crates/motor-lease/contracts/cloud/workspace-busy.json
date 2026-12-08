@@ -1,0 +1,181 @@
+{
+  "note": "TEST-ONLY bytes from the broker with a busy checkout, an in-memory Boat, and signed heartbeats. Client Authorization is omitted; seeds reproduce the keys.",
+  "key_id": "runner_2026_10",
+  "test_only_job_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "test_only_requester_seed_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "test_only_machine_seed_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "test_only_host_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "clock_ms": 1900000000123,
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "boat_sizes": [
+    {
+      "type": "large",
+      "vcpus": 8,
+      "mem_mib": 14336
+    }
+  ],
+  "lease_refused": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd1",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 100,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": true
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd1\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\",\"repo_hash\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":100,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":true}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "10"
+      },
+      "body": {
+        "error": "no_capacity",
+        "reason": "workspace_busy"
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"reason\":\"workspace_busy\"}"
+    }
+  },
+  "lease_overflow": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd1",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 100,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": true
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd1\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\",\"repo_hash\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":100,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":true}"
+    },
+    "reply": {
+      "status": 202,
+      "headers": {},
+      "body": {
+        "status": "provisioning",
+        "retry_after_ms": 5000
+      },
+      "body_bytes": "{\"status\":\"provisioning\",\"retry_after_ms\":5000}"
+    }
+  },
+  "heartbeat_host_lost": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/hosts/sample-host/heartbeat",
+      "headers": {
+        "Content-Type": "application/json",
+        "CK-Host": "sample-host",
+        "CK-Timestamp": "1900001010000",
+        "CK-Counter": "3",
+        "CK-Signature": "df660d5f4df008bf50d95d3cd7ab7ae3edeabd39eabf2c982c2d398ca9a19b7186683c6612b4b4e27a75cfa8ee5fa798a06621f5ae555c30fe7842b3684d9c04"
+      },
+      "body": {
+        "free_vcpus": 64,
+        "free_mem_mib": 262144,
+        "queued": 0,
+        "healthy": true,
+        "warm": [
+          {
+            "tenant": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+            "vm": "busy-vm",
+            "busy": true
+          }
+        ],
+        "running": [
+          {
+            "job_id": "019e4567-89ab-7cde-8012-3456789abcd3",
+            "state": "started",
+            "elapsed_ms": 1000
+          }
+        ]
+      },
+      "body_bytes": "{\"free_vcpus\":64,\"free_mem_mib\":262144,\"queued\":0,\"healthy\":true,\"warm\":[{\"tenant\":\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"workspace_key_hash\":\"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\",\"vm\":\"busy-vm\",\"busy\":true}],\"running\":[{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd3\",\"state\":\"started\",\"elapsed_ms\":1000}]}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "ignored": [
+          "019e4567-89ab-7cde-8012-3456789abcd3"
+        ],
+        "closed_subjects": []
+      },
+      "body_bytes": "{\"ignored\":[\"019e4567-89ab-7cde-8012-3456789abcd3\"],\"closed_subjects\":[]}"
+    }
+  },
+  "heartbeat_host_reported": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/hosts/sample-host/heartbeat",
+      "headers": {
+        "Content-Type": "application/json",
+        "CK-Host": "sample-host",
+        "CK-Timestamp": "1900001010000",
+        "CK-Counter": "4",
+        "CK-Signature": "dfff8db0d223e828b27766412ad040de27042449c28be3a73f31bcf7f7c268c124d5a160dba08182f57f17efa54ea931484782970eb3c357aa8237d33cf52a07"
+      },
+      "body": {
+        "free_vcpus": 64,
+        "free_mem_mib": 262144,
+        "queued": 0,
+        "healthy": true,
+        "warm": [
+          {
+            "tenant": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+            "vm": "busy-vm",
+            "busy": true
+          }
+        ],
+        "running": [
+          {
+            "job_id": "019e4567-89ab-7cde-8012-3456789abcd2",
+            "state": "started",
+            "elapsed_ms": 1000
+          }
+        ]
+      },
+      "body_bytes": "{\"free_vcpus\":64,\"free_mem_mib\":262144,\"queued\":0,\"healthy\":true,\"warm\":[{\"tenant\":\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"workspace_key_hash\":\"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\",\"vm\":\"busy-vm\",\"busy\":true}],\"running\":[{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd2\",\"state\":\"started\",\"elapsed_ms\":1000}]}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "ignored": [],
+        "closed_subjects": []
+      },
+      "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+    }
+  }
+}

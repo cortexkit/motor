@@ -1,6 +1,44 @@
 use super::*;
 use crate::hosted_salt::tests::{motor as test_motor, storage as test_storage};
 
+#[tokio::test]
+async fn cloud_workspace_busy_reply_and_boat_offer_parse() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/workspace-busy.json"
+    ))
+    .unwrap();
+    let h = harness::Harness::new(harness::Behavior::CompleteRun).await;
+    let route = HostedJobState::new(&h.config());
+    let client = Client::new(route);
+    for (exchange, retry_after, expected) in [
+        ("lease_refused", "10", Error::WorkspaceBusy(10_000)),
+        ("lease_overflow", "", Error::Provisioning(5_000)),
+    ] {
+        let vector = &vectors[exchange];
+        let reply = &vector["reply"];
+        assert_eq!(
+            reply["headers"]["Retry-After"].as_str().unwrap_or(""),
+            retry_after
+        );
+        h.lease_replies.lock().unwrap().push_back((
+            u16::try_from(reply["status"].as_u64().unwrap()).unwrap(),
+            serde_json::from_str(reply["body_bytes"].as_str().unwrap()).unwrap(),
+            retry_after,
+        ));
+        let request = &vector["request"];
+        assert_eq!(
+            client
+                .post_authorized::<_, serde_json::Value>(
+                    request["pathname"].as_str().unwrap(),
+                    &request["body"],
+                    "hosted-test-bearer".into(),
+                )
+                .await,
+            Err(expected),
+        );
+    }
+}
+
 #[test]
 fn hosted_config_defaults_omit_all_keys_and_fake_is_forbidden_on_main() {
     let config = Config::default();
