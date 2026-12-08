@@ -58,12 +58,6 @@
       "type": "boolean",
       "x-ck-bound": "raise_only",
       "x-ck-ordering": [false, true],
-      "x-ck-safety": {
-        "open": { "value": false, "line": "Any checkout can cancel any job" },
-        "balanced": { "value": true, "line": "Cancelling another checkout's job needs --force" },
-        "careful": { "value": true, "line": "Cancelling another checkout's job needs --force" },
-        "locked": { "value": true, "line": "Cancelling another checkout's job needs --force" }
-      },
       "description": "Ask for --force before cancelling a job that another checkout started.",
       "default": true
     },
@@ -80,12 +74,6 @@
       "type": "boolean",
       "x-ck-bound": "lower_only",
       "x-ck-ordering": [false, true],
-      "x-ck-safety": {
-        "open": { "value": true, "line": "Agents may send named Git-ignored files to build machines" },
-        "balanced": { "value": true, "line": "Agents may send named Git-ignored files to build machines" },
-        "careful": { "value": false, "line": "Files Git ignores never leave this computer" },
-        "locked": { "value": false, "line": "Files Git ignores never leave this computer" }
-      },
       "description": "Let callers explicitly name files Git ignores for a job to include. Ignored files that aren't named are never sent.",
       "default": false
     },

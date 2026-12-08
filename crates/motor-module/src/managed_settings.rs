@@ -320,25 +320,14 @@ mod tests {
             json!({"value": true, "line": "Linux build jobs may ask for internet access"});
         let online = json!({"value": true, "line": "Linux build jobs can reach the internet"});
         let opt_in = json!({"value": false, "line": "Linux build jobs reach the internet only when they ask"});
-        let force =
-            json!({"value": true, "line": "Cancelling another checkout's job needs --force"});
-        let send_ignored = json!({"value": true, "line": "Agents may send named Git-ignored files to build machines"});
-        let keep_ignored =
-            json!({"value": false, "line": "Files Git ignores never leave this computer"});
+        // Only the approved levels table's row for Linux build jobs has marks.
+        // The cancel guard and named Git-ignored files stay unmarked settings.
         let expected = json!({
             "network_routing": {
                 "open": network, "balanced": network, "careful": network, "locked": network
             },
             "linux_jobs_online_by_default": {
                 "open": online, "balanced": online, "careful": opt_in, "locked": opt_in
-            },
-            "cancel_other_checkout_requires_force": {
-                "open": {"value": false, "line": "Any checkout can cancel any job"},
-                "balanced": force, "careful": force, "locked": force
-            },
-            "allow_named_ignored_files": {
-                "open": send_ignored, "balanced": send_ignored,
-                "careful": keep_ignored, "locked": keep_ignored
             }
         });
         let marks: serde_json::Map<String, Value> = settings
