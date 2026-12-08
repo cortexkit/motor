@@ -3216,3 +3216,140 @@ async fn untyped_wake_failure_withdraws_cold_capacity_and_refreshes_the_retry_de
     assert_eq!(host.start_retry_at("tenant"), None);
     assert_eq!(host.heartbeat(unix_ms(), 0, true).free_vcpus, 2);
 }
+
+/// CLOUD's `default-memory-lease.json`: four broker replies with the reduced
+/// default and burst emission on, plus one hand-signed overbound token. Each
+/// `job_token` is fed to connect-time verification exactly as recorded, with
+/// the vector's broker key, host id and registry ceiling. The recorded tokens
+/// carry no workspace hash, which current registered-host verification
+/// requires, so verification of each case stops naming only that missing
+/// binding: the broker signature and every earlier check, including stated
+/// memory and the burst allowance, pass. The overbound token is refused for
+/// its allowance instead.
+#[test]
+fn default_memory_lease_vectors_reach_only_the_missing_hash_binding() {
+    use base64::Engine;
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/default-memory-lease.json"
+    ))
+    .unwrap();
+    let seed_hex = vector["test_only_job_seed_hex"].as_str().unwrap();
+    let broker = SigningKey::from_bytes(&std::array::from_fn(|i| {
+        u8::from_str_radix(&seed_hex[i * 2..i * 2 + 2], 16).unwrap()
+    }));
+    let kid = vector["key_id"].as_str().unwrap();
+    let host_id = vector["host"]["host_id"].as_str().unwrap();
+    let ceiling = vector["host_registry"]["max_job_mem_mib"].as_u64().unwrap();
+    let account = format!("acct:{}", vector["account"].as_str().unwrap());
+    let mut tenants = BTreeMap::new();
+    tenants.insert(
+        "warm-vm-1".into(),
+        Tenant {
+            tenant: "tenant".into(),
+            sub: account,
+            vcpu_ceiling: vector["host_registry"]["max_job_vcpus"].as_u64().unwrap() as u32,
+            max_weight: None,
+            guest_ram_mib: ceiling + 2048,
+            idle_suspend_s: 60,
+            host_floor_bytes: 2147483648,
+        },
+    );
+    let runtime = Runtime::new(
+        host_id.into(),
+        Host::new(
+            tenants,
+            Snapshot::default(),
+            Box::<MemoryJournal>::default(),
+        ),
+        Arc::new(Fake::default()),
+    );
+    runtime
+        .keys
+        .write()
+        .unwrap()
+        .refresh(Ok(Jwks {
+            keys: vec![JwksKey::from_key(kid, &broker.verifying_key())],
+        }))
+        .unwrap();
+    runtime.host.lock().unwrap().observe_storage(
+        Ok(motor_host::capacity::Capacity {
+            windows_vm_bytes: 1,
+            host_reserve_bytes: 1,
+            jobs_min_bytes: 1,
+            storage_margin_bytes: 1,
+            growth_allowance_bytes: 1,
+            tenant_memory_reserve_bytes: 2048 * 1024 * 1024,
+        }),
+        Ok(u64::MAX),
+    );
+    // The placed tenant's ceiling is the registry bound the broker clamped the
+    // unstated 20-vCPU default to; the missing hash stops verification before
+    // any case reaches that ceiling check.
+    {
+        let host = runtime.host.lock().unwrap();
+        assert_eq!(
+            host.stated_memory_ceiling_mib(&host.tenants["warm-vm-1"]),
+            Some(ceiling)
+        );
+    }
+    let now = vector["clock_ms"].as_u64().unwrap() / 1000;
+    let cases = vector["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let body: motor_lease::LeaseRequest =
+            serde_json::from_value(case["request"]["body"].clone()).unwrap();
+        let reply: motor_lease::LeaseResponse =
+            serde_json::from_value(case["reply"]["body"].clone()).unwrap();
+        let claims: Claims = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(reply.job_token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        // The connect frame carries the requester key from the vector's
+        // request; it must bind the token's confirmation.
+        assert!(
+            motor_lease::bind_requester(&claims, &body.requester_jwk).is_ok(),
+            "{name}"
+        );
+        let burst = claims.mem_burst_mib.unwrap();
+        let limit = claims.mem_mib.checked_add(burst).unwrap();
+        println!(
+            "case {name}: vcpus={} mem_mib={} mem_burst_mib={burst} limit={limit}",
+            claims.vcpus, claims.mem_mib
+        );
+        assert_eq!(
+            motor_lease::memory_limit_mib(&claims),
+            Some(limit),
+            "{name}"
+        );
+        assert_eq!(
+            runtime
+                .authenticate(&reply.job_token, &body.requester_jwk, now)
+                .unwrap_err()
+                .check,
+            "workspace_key_hash_missing",
+            "{name}"
+        );
+    }
+    // One MiB above the host bound: refused for the allowance, with no limit.
+    let token = vector["host_must_refuse"]["job_token"].as_str().unwrap();
+    let refused: Claims = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let jwk: RequesterJwk =
+        serde_json::from_value(cases[0]["request"]["body"]["requester_jwk"].clone()).unwrap();
+    println!(
+        "host_must_refuse: vcpus={} mem_mib={} mem_burst_mib=12289 limit=None",
+        refused.vcpus, refused.mem_mib
+    );
+    assert_eq!(
+        runtime.authenticate(token, &jwk, now).unwrap_err().check,
+        "mem_burst_mib"
+    );
+    assert_eq!(motor_lease::memory_limit_mib(&refused), None);
+}

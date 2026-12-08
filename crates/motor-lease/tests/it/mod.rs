@@ -3,6 +3,7 @@ mod broker;
 mod cache_write;
 mod cloud;
 mod common;
+mod default_memory;
 mod mem_burst;
 mod mirror;
 mod revoke_fence;

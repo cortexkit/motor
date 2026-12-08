@@ -1723,6 +1723,64 @@ fn resource_mismatch_accepts_new_and_old_registered_host_defaults() {
 }
 
 #[test]
+fn cloud_default_memory_lease_vectors_pass_resource_and_claim_checks() {
+    use base64::Engine;
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/default-memory-lease.json"
+    ))
+    .unwrap();
+    let cases = vector["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let body: motor_lease::LeaseRequest =
+            serde_json::from_value(case["request"]["body"].clone()).unwrap();
+        let mut lease: motor_lease::LeaseResponse =
+            serde_json::from_value(case["reply"]["body"].clone()).unwrap();
+        let claims: motor_lease::Claims = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(lease.job_token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resource_mismatch(&claims, &body, false), None, "{name}");
+        // The client checks the payload against the live clock, so refresh the
+        // broker's timestamps; the requester's private key is not recorded, so
+        // rebind the confirmation to a fresh local key. Resource claims stay
+        // exactly as the broker signed them.
+        let mut live = claims.clone();
+        let requester = SigningKey::from_bytes(&[9; 32]);
+        live.cnf.jkt = motor_lease::RequesterJwk::from_key(&requester.verifying_key())
+            .thumbprint()
+            .unwrap();
+        live.iat = now_s();
+        live.exp = live.iat + 300;
+        lease.job_token = motor_lease::sign_token(&live, "test", &requester).unwrap();
+        lease.token_expires_at_ms = live.exp * 1000;
+        let id = Uuid::parse_str(&live.jti).unwrap();
+        super::tls::claims(id, &lease, &requester, live.purpose).unwrap();
+        let burst = live.mem_burst_mib.unwrap();
+        let limit = live.mem_mib.checked_add(burst).unwrap();
+        assert_eq!(motor_lease::memory_limit_mib(&live), Some(limit), "{name}");
+        println!(
+            "case {name}: vcpus={} mem_mib={} mem_burst_mib={burst} limit={limit}",
+            live.vcpus, live.mem_mib
+        );
+    }
+    // The hand-signed token carries no lease request, but its overbound
+    // allowance still has no usable limit.
+    let token = vector["host_must_refuse"]["job_token"].as_str().unwrap();
+    let refused: motor_lease::Claims = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.split('.').nth(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!refused.mem_burst_mib_accepted());
+    assert_eq!(motor_lease::memory_limit_mib(&refused), None);
+}
+
+#[test]
 fn hosted_capabilities_do_not_advertise_memory_enforcement() {
     let manifest = serde_json::to_value(crate::module::manifest("ck-motor")).unwrap();
     assert!(!manifest["capabilities"]["provides"]

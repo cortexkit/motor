@@ -87,6 +87,7 @@ fn cloud_final_files_match_their_manifest_digests() {
         "cloud/host-revoke-fence-off.json",
         "cloud/host-revoke-fence-on.json",
         "cloud/queue-key-lease.json",
+        "cloud/default-memory-lease.json",
     ] {
         let entry = manifest
             .files
@@ -109,11 +110,15 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "d451a8a44382c4e8c9fadd08ccf23560a7a680a54bcf800454e2502b834cfc4d",
+            "adefb4a8c9576a31e1a861eacb17a7d2f00825a5eef099de953b06728932ae90",
         ),
         (
             "queue-key-lease.json",
             "3beb185c61fad5c1ce6665998592a60538239b80442459bdb1ad7a7a9e053345",
+        ),
+        (
+            "default-memory-lease.json",
+            "bbbc1263553d78140c00b398fce103570475432a30ab82d970a267836d0eace3",
         ),
         (
             "boat-only-lease.json",

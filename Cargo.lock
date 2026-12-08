@@ -1179,6 +1179,7 @@ name = "motor-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "cortexkit-store",
  "cortexkit-test-support",
  "ed25519-dalek",

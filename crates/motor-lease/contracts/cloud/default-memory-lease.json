@@ -1,0 +1,215 @@
+{
+  "note": "TEST-ONLY lease replies produced by the broker with reduced default memory and burst emission enabled. The last case is not broker output.",
+  "key_id": "runner_2026_10",
+  "test_only_job_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "clock_ms": 1792195200123,
+  "lease_id": "12345678-1234-4321-8765-123456789abc",
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "host": {
+    "host_id": "host-a",
+    "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "endpoint": "runner.example:7443",
+    "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "platform": "linux-x64"
+  },
+  "host_registry": {
+    "max_job_vcpus": 28,
+    "max_job_mem_mib": 32768
+  },
+  "switches": {
+    "JOB_DEFAULT_MEM_REDUCED": "true",
+    "JOB_TOKEN_MEM_BURST": "true"
+  },
+  "cases": [
+    {
+      "name": "unstated",
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/leases",
+        "body": {
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb1",
+          "vcpus": 8,
+          "platform": "linux-x64",
+          "net": true,
+          "workspace_key_hash": "Imi8IIGqCis2mp8xyqzsdKUMsLDb63nDcR_3Fc26qQ4",
+          "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+          "placement_hint": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "avoid_host": null,
+          "timeout_s": 100,
+          "requester_jwk": {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+          },
+          "allow_spill": false
+        }
+      },
+      "lease_hash": "be8efd39c631dffd94276938fc5d69a874ad048b562a9e05a5b17d73f334de56",
+      "reply": {
+        "status": 201,
+        "retry_after": null,
+        "body": {
+          "lease_id": "12345678-1234-4321-8765-123456789abc",
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb1",
+          "placement": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "endpoint": "runner.example:7443",
+          "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "job_token": "eyJhbGciOiJFZERTQSIsImtpZCI6InJ1bm5lcl8yMDI2XzEwIiwidHlwIjoiY2stam9iK2p3dCJ9.eyJpc3MiOiJodHRwczovL3J1bm5lcnMuY29ydGV4a2l0LmlvIiwiYXVkIjoiaG9zdC1hIiwic3ViIjoiYWNjdDowMUFSWjNOREVLVFNWNFJSRkZRNjlHNUZBViIsImp0aSI6IjAxOWU0NTY3LTg5YWItN2NkZS04MDEyLTM0NTY3ODlhYmNiMSIsImlhdCI6MTc5MjE5NTIwMCwiZXhwIjoxNzkyMTk1NTAwLCJ2Y3B1cyI6OCwibWVtX21pYiI6MTIyODgsInBsYXRmb3JtIjoibGludXgteDY0IiwibmV0Ijp0cnVlLCJwbGFjZW1lbnQiOnsiaG9zdCI6Imhvc3QtYSIsInZtIjoid2FybS12bS0xIn0sIm1heF9zIjoxMDAsImNuZiI6eyJqa3QiOiJBa1hJWkZ6b25iNTlabUd3eUtnaTNIM0J3TWk2YW1ldnFkS1FpTFpoZHRjIn0sInB1cnBvc2UiOiJydW4iLCJtZW1fYnVyc3RfbWliIjoxMjI4OH0.6zQi0gqS8ccorzFa8oQHh6j5FXCc7_VOv5gNLJFQqR36C9GSwDgdG4R3aIwoFyKoEwvnB_lPYBaenSZzvcb2AA",
+          "token_expires_at_ms": 1792195500000,
+          "max_s": 100,
+          "reserved_vcpu_ms": 800000
+        }
+      }
+    },
+    {
+      "name": "stated_above_original_default",
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/leases",
+        "body": {
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb2",
+          "vcpus": 8,
+          "platform": "linux-x64",
+          "net": true,
+          "workspace_key_hash": "Imi8IIGqCis2mp8xyqzsdKUMsLDb63nDcR_3Fc26qQ4",
+          "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+          "placement_hint": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "avoid_host": null,
+          "timeout_s": 100,
+          "requester_jwk": {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+          },
+          "allow_spill": false,
+          "mem_mib": 20480
+        }
+      },
+      "lease_hash": "23ffd2b12a75e396568facbcfc93ec68bc8dd7e3bccaf96a86fb86eaa41e9dab",
+      "reply": {
+        "status": 201,
+        "retry_after": null,
+        "body": {
+          "lease_id": "12345678-1234-4321-8765-123456789abc",
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb2",
+          "placement": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "endpoint": "runner.example:7443",
+          "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "job_token": "eyJhbGciOiJFZERTQSIsImtpZCI6InJ1bm5lcl8yMDI2XzEwIiwidHlwIjoiY2stam9iK2p3dCJ9.eyJpc3MiOiJodHRwczovL3J1bm5lcnMuY29ydGV4a2l0LmlvIiwiYXVkIjoiaG9zdC1hIiwic3ViIjoiYWNjdDowMUFSWjNOREVLVFNWNFJSRkZRNjlHNUZBViIsImp0aSI6IjAxOWU0NTY3LTg5YWItN2NkZS04MDEyLTM0NTY3ODlhYmNiMiIsImlhdCI6MTc5MjE5NTIwMCwiZXhwIjoxNzkyMTk1NTAwLCJ2Y3B1cyI6OCwibWVtX21pYiI6MjA0ODAsInBsYXRmb3JtIjoibGludXgteDY0IiwibmV0Ijp0cnVlLCJwbGFjZW1lbnQiOnsiaG9zdCI6Imhvc3QtYSIsInZtIjoid2FybS12bS0xIn0sIm1heF9zIjoxMDAsImNuZiI6eyJqa3QiOiJBa1hJWkZ6b25iNTlabUd3eUtnaTNIM0J3TWk2YW1ldnFkS1FpTFpoZHRjIn0sInB1cnBvc2UiOiJydW4iLCJtZW1fYnVyc3RfbWliIjo4MTkyfQ.0BIfm-mPKAbckiV_YizjZpQkxf0b3E4ndIJfyiaqRttAnrN19AbfufLIQZjzSNLdz3UgDGS0zc-zhExBqA28CQ",
+          "token_expires_at_ms": 1792195500000,
+          "max_s": 100,
+          "reserved_vcpu_ms": 800000
+        }
+      }
+    },
+    {
+      "name": "stated_between_defaults",
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/leases",
+        "body": {
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb3",
+          "vcpus": 8,
+          "platform": "linux-x64",
+          "net": true,
+          "workspace_key_hash": "Imi8IIGqCis2mp8xyqzsdKUMsLDb63nDcR_3Fc26qQ4",
+          "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+          "placement_hint": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "avoid_host": null,
+          "timeout_s": 100,
+          "requester_jwk": {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+          },
+          "allow_spill": false,
+          "mem_mib": 14336
+        }
+      },
+      "lease_hash": "9ea831a7f5197994e5be8b85c7389e124f00251583f88aa0aa5b438d09d5b99b",
+      "reply": {
+        "status": 201,
+        "retry_after": null,
+        "body": {
+          "lease_id": "12345678-1234-4321-8765-123456789abc",
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb3",
+          "placement": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "endpoint": "runner.example:7443",
+          "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "job_token": "eyJhbGciOiJFZERTQSIsImtpZCI6InJ1bm5lcl8yMDI2XzEwIiwidHlwIjoiY2stam9iK2p3dCJ9.eyJpc3MiOiJodHRwczovL3J1bm5lcnMuY29ydGV4a2l0LmlvIiwiYXVkIjoiaG9zdC1hIiwic3ViIjoiYWNjdDowMUFSWjNOREVLVFNWNFJSRkZRNjlHNUZBViIsImp0aSI6IjAxOWU0NTY3LTg5YWItN2NkZS04MDEyLTM0NTY3ODlhYmNiMyIsImlhdCI6MTc5MjE5NTIwMCwiZXhwIjoxNzkyMTk1NTAwLCJ2Y3B1cyI6OCwibWVtX21pYiI6MTQzMzYsInBsYXRmb3JtIjoibGludXgteDY0IiwibmV0Ijp0cnVlLCJwbGFjZW1lbnQiOnsiaG9zdCI6Imhvc3QtYSIsInZtIjoid2FybS12bS0xIn0sIm1heF9zIjoxMDAsImNuZiI6eyJqa3QiOiJBa1hJWkZ6b25iNTlabUd3eUtnaTNIM0J3TWk2YW1ldnFkS1FpTFpoZHRjIn0sInB1cnBvc2UiOiJydW4iLCJtZW1fYnVyc3RfbWliIjoxMDI0MH0.iUb6u891ejiJ04K6FF_l7Vde5Afe5U4X7Xw2Mb5zv0OgWzA9A875OYXjcNRVl3yupY8uckjwnul4tQUO0YMGAg",
+          "token_expires_at_ms": 1792195500000,
+          "max_s": 100,
+          "reserved_vcpu_ms": 800000
+        }
+      }
+    },
+    {
+      "name": "unstated_with_ceiling",
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/leases",
+        "body": {
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb4",
+          "vcpus": 20,
+          "platform": "linux-x64",
+          "net": true,
+          "workspace_key_hash": "Imi8IIGqCis2mp8xyqzsdKUMsLDb63nDcR_3Fc26qQ4",
+          "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+          "placement_hint": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "avoid_host": null,
+          "timeout_s": 100,
+          "requester_jwk": {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+          },
+          "allow_spill": false
+        }
+      },
+      "lease_hash": "19e0326b3a8ce660ee27aa34722b6f555f60fe4a8453ddd29ba807a4d414c4c0",
+      "reply": {
+        "status": 201,
+        "retry_after": null,
+        "body": {
+          "lease_id": "12345678-1234-4321-8765-123456789abc",
+          "job_id": "019e4567-89ab-7cde-8012-3456789abcb4",
+          "placement": {
+            "host": "host-a",
+            "vm": "warm-vm-1"
+          },
+          "endpoint": "runner.example:7443",
+          "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "job_token": "eyJhbGciOiJFZERTQSIsImtpZCI6InJ1bm5lcl8yMDI2XzEwIiwidHlwIjoiY2stam9iK2p3dCJ9.eyJpc3MiOiJodHRwczovL3J1bm5lcnMuY29ydGV4a2l0LmlvIiwiYXVkIjoiaG9zdC1hIiwic3ViIjoiYWNjdDowMUFSWjNOREVLVFNWNFJSRkZRNjlHNUZBViIsImp0aSI6IjAxOWU0NTY3LTg5YWItN2NkZS04MDEyLTM0NTY3ODlhYmNiNCIsImlhdCI6MTc5MjE5NTIwMCwiZXhwIjoxNzkyMTk1NTAwLCJ2Y3B1cyI6MjAsIm1lbV9taWIiOjMwNzIwLCJwbGF0Zm9ybSI6ImxpbnV4LXg2NCIsIm5ldCI6dHJ1ZSwicGxhY2VtZW50Ijp7Imhvc3QiOiJob3N0LWEiLCJ2bSI6Indhcm0tdm0tMSJ9LCJtYXhfcyI6MTAwLCJjbmYiOnsiamt0IjoiQWtYSVpGem9uYjU5Wm1Hd3lLZ2kzSDNCd01pNmFtZXZxZEtRaUxaaGR0YyJ9LCJwdXJwb3NlIjoicnVuIiwibWVtX2J1cnN0X21pYiI6MTAyNDB9.9wZJPpYalSdlEzhdeiZ6tTUenbxfqiOIm6bqV_-Q53Xw92z1Xt1qOVK5H1CYk-VlxQeLi4MWQqRr1V1oQWDPAg",
+          "token_expires_at_ms": 1792195500000,
+          "max_s": 100,
+          "reserved_vcpu_ms": 2000000
+        }
+      }
+    }
+  ],
+  "host_must_refuse": {
+    "note": "Hand-signed for the host's negative check: allocation plus allowance is one MiB above the host bound.",
+    "job_token": "eyJhbGciOiJFZERTQSIsImtpZCI6InJ1bm5lcl8yMDI2XzEwIiwidHlwIjoiY2stam9iK2p3dCJ9.eyJpc3MiOiJodHRwczovL3J1bm5lcnMuY29ydGV4a2l0LmlvIiwiYXVkIjoiaG9zdC1hIiwic3ViIjoiYWNjdDowMUFSWjNOREVLVFNWNFJSRkZRNjlHNUZBViIsImp0aSI6IjAxOWU0NTY3LTg5YWItN2NkZS04MDEyLTM0NTY3ODlhYmNiMSIsImlhdCI6MTc5MjE5NTIwMCwiZXhwIjoxNzkyMTk1NTAwLCJ2Y3B1cyI6OCwibWVtX21pYiI6MTIyODgsInBsYXRmb3JtIjoibGludXgteDY0IiwibmV0Ijp0cnVlLCJwbGFjZW1lbnQiOnsiaG9zdCI6Imhvc3QtYSIsInZtIjoid2FybS12bS0xIn0sIm1heF9zIjoxMDAsImNuZiI6eyJqa3QiOiJBa1hJWkZ6b25iNTlabUd3eUtnaTNIM0J3TWk2YW1ldnFkS1FpTFpoZHRjIn0sInB1cnBvc2UiOiJydW4iLCJtZW1fYnVyc3RfbWliIjoxMjI4OX0.1qMOt_2kpZPKtIsrb5q-L2xTAU7KzVyFSPmOaQ_-jtoHuccQb3zadMWT_mmKeuA3v2KGNlbITyrAFzyVZ1NRBw"
+  }
+}

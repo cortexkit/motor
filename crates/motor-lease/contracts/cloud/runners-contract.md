@@ -44,7 +44,7 @@ Payload keys occur in this order, without whitespace:
 | `purpose` | `"run"` from lease; `"attach"` from reattach |
 | `workspace_key_hash` | When enabled by the broker, on registered-host placements only: the lease request's `workspace_key_hash` verbatim (`^[A-Za-z0-9_-]{43}$`); after `purpose`, before `cache_write` and `mem_burst_mib` when those claims are present |
 | `cache_write` | Optional Boolean on eligible registered-host jobs when enabled by the broker; after `workspace_key_hash` when present, otherwise after `purpose`, and before `mem_burst_mib` |
-| `mem_burst_mib` | When enabled by the broker, on registered-host placements only: `min(floor(mem_mib / 2), 8192)` whole MiB, derived from this token's `mem_mib`; always the last payload key |
+| `mem_burst_mib` | When enabled by the broker, on registered-host placements only: the placement's burst allowance in whole MiB, fixed at placement by the memory rules of the lease request; always the last payload key |
 
 The temporary broker rollout switch `JOB_TOKEN_WORKSPACE_HASH` emits `workspace_key_hash` only
 when its value is exactly the string `"true"`. Otherwise the payload and signed token bytes are
@@ -84,11 +84,23 @@ the broker emits it: leave the switch off until MOTOR (the host owner) confirms 
 verifier accepts it. With the switch off, existing payload and signed token bytes are unchanged. With it on,
 registered-host run and attach tokens append the claim after `cache_write` when present,
 otherwise after `workspace_key_hash` when present, or after `purpose` otherwise. Boat placements
-never carry it. Re-requests, re-signs and reattaches use the same stored `mem_mib`; a replacement
-token derives its burst from the allocation on the new host.
+never carry it. The value is the burst allowance stored with the job at placement (see the
+memory rules of the lease request). Re-requests, re-signs and reattaches repeat the stored value;
+a replacement token carries the allowance computed for the new host.
 The host may let the working set exceed `mem_mib` by this bounded amount, but may stop a burst
 job first under host memory pressure. File cache never counts towards the working set. Placement,
 host fit and the in-flight ledger reserve only `mem_mib`, never the burst allowance.
+
+The rollout switch `JOB_DEFAULT_MEM_REDUCED` selects the smaller default allocation `D1` of the
+lease request's memory rules only when its value is exactly the string `"true"`; it ships as
+`"false"`. It requires `JOB_TOKEN_MEM_BURST` to be `"true"`, because without the claim a default
+job would be limited to `D1`; the deploy preflight refuses any other combination. Hosts and
+ck-motor must accept the smaller `mem_mib` and the larger allowance before the broker sends them:
+leave the switch off until MOTOR confirms every live verifier accepts. The code that reads the
+switch and the change of its value are two separate deploys, so that no older broker isolate
+signs a `D1` allocation with the allowance of the earlier rule. With the switch off, allocations,
+allowances and signed token bytes are unchanged. Switching it off again affects new placements
+only: a job keeps its stored allocation and allowance.
 
 `cnf.jkt` is the unpadded base64url SHA-256 RFC 7638 thumbprint of the UTF-8 JSON
 `{"crv":"Ed25519","kty":"OKP","x":"<requester x>"}`. The token is bound to the requester key.
@@ -97,8 +109,11 @@ Hosts check expiration at connect only. They reject any other `alg` or `typ`, un
 `crit` header, wrong `iss` or `aud`, any purpose other than `run` or `attach`, and extra or missing
 claims, except that registered-host readers must accept optional Boolean `cache_write` before
 its emission as described above, and hosts must accept `mem_burst_mib` as optional before its
-rollout and validate
-its whole-MiB value against the formula above when present. Hosts must also accept
+rollout. When it is present, a host accepts a whole-MiB value that equals
+`min(floor(mem_mib / 2), 8192)`, or, when `mem_mib < 2048 × vcpus`, any value with
+`mem_mib + mem_burst_mib ≤ 2048 × vcpus + min(1024 × vcpus, 8192)`. It refuses every other value
+like any other bad claim. The second form admits an allocation below 2048 MiB per vCPU without
+the host having to know which per-job ceiling the broker used. Hosts must also accept
 `workspace_key_hash` as optional during rollout and validate
 it against `^[A-Za-z0-9_-]{43}$` when present. Hosts may require it only after the operator announces
 the switch is on everywhere and confirms no hashless legacy job is still unsettled or inside its
@@ -270,14 +285,42 @@ runs only on a registered host (see [Boat placements](#boat-placements)). `net` 
 Optional `mem_mib` is a positive safe integer multiple of 1024 (whole GiB). A wrong type, zero,
 negative or non-multiple is 400 `bad_request` with `field: "mem_mib"`; the common strict JSON
 rules still reject fractional/exponent spellings and unsafe numbers as `field: "body"` before
-schema validation. For a registered host, the default is `min(2048 × vcpus, max_job_mem_mib)` MiB,
-or `2048 × vcpus` if that host's ceiling is unknown (NULL). When `mem_mib` is stated, effective
-memory is the greater of the stated amount and that host's default. A smaller stated amount is
-raised to the default; a stated amount above the host's ceiling is not reduced and cannot fit.
-The fit check, in-flight ledger, persisted job and token's `mem_mib` all use the selected host's
-effective allocation. Hosts enforce the token's figure as the per-job cap. Re-requests, re-signs
-and reattaches keep the stored allocation, including for older jobs. A move computes the allocation
-anew from the original request and the destination host's ceiling. Boat sizing is unchanged.
+schema validation.
+
+**Memory rules for a registered host.** All values are MiB. `v` is the lease's `vcpus` and `C` is
+the selected host's `max_job_mem_mib`, taken as unbounded when it is unknown (NULL).
+
+- `D0 = min(2048 × v, C)` is the default allocation while `JOB_DEFAULT_MEM_REDUCED` is not
+  `"true"`.
+- `D1 = min(max(4096, ceil(1536 × v / 1024) × 1024), 2048 × v, C)` is the default allocation
+  when it is `"true"`: 1536 per vCPU, rounded up to a whole GiB so that an odd vCPU count does
+  not give a half-GiB allocation, which host verifiers refuse. It is 2048 for 1 vCPU, 4096 for
+  2, 5120 for 3, 6144 for 4, 8192 for 5, 12288 for 8, 17408 for 11 and 24576 for 16, on a host
+  whose ceiling is not below those values. `D1` is never above `D0`.
+- `L = D0 + min(floor(D0 / 2), 8192)` is the memory limit of a default job. It does not depend on
+  the switch.
+
+The effective allocation `m` is the greater of the stated `mem_mib` and the default in force; a
+lease that states none gets the default. A smaller stated amount is raised to the default; a
+stated amount above the host's ceiling is not reduced and cannot fit. The fit check, in-flight
+ledger, persisted job and token's `mem_mib` all use the selected host's effective allocation.
+
+The burst allowance of a placement is `max(min(floor(m / 2), 8192), L − m)`. The limit a host
+enforces is `m + allowance` when the token carries `mem_burst_mib`, so that limit is never below
+`L`: a job on the smaller default is stopped at the same point as a job on the earlier one, and
+stating more memory never lowers the limit. For `m ≥ D0` the allowance is
+`min(floor(m / 2), 8192)`, which is every allocation while the switch is off. Examples with the
+switch on and `C ≥ 16384`, 8 vCPUs: no stated memory gives `m` 12288 and allowance 12288 (limit
+24576, as with the earlier default of 16384 and 8192); 14 GiB stated gives 14336 and 10240;
+20 GiB stated gives 20480 and 8192. The broker computes the allowance with the allocation, at
+placement, and stores both with the job.
+
+Re-requests, re-signs and reattaches keep the stored allocation and allowance. A job stored
+before the allowance was stored uses `min(floor(mem_mib / 2), 8192)` on its stored allocation,
+which is the value its earlier tokens carried. A move computes both anew from the original
+request and the destination host's ceiling, under the switch value at the time of the move. Boat
+sizing has its own rule, under [Boat placements](#boat-placements).
+
 `placement_hint` is JSON `null` or exactly `{host, vm}`, both strings following the common name
 grammar, except that `host` may also carry the `boat:` prefix of a Boat placement, so a client can
 send back the placement it was last given. A matching selectable warm placement is preferred; an
@@ -370,8 +413,9 @@ After authentication and schema validation, checks proceed in this order:
    This reports the host's CPU ceiling at a memory request it can serve; it does not make the
    original oversized request fit. When spill is allowed and Boat is available as above, also
    maximize over Boat sizes: a size contributes the largest
-   `v ≤ size.vcpus` for which `max(stated, 2048 × v) ≤ size.mem_mib` (with `stated` taken as 0
-   when the lease states no memory), or 0 if none.
+   `v ≤ size.vcpus` for which `max(stated, B(v)) ≤ size.mem_mib` (with `stated` taken as 0
+   when the lease states no memory), or 0 if none. `B(v)` is the Boat default of the
+   [eligibility rule](#boat-placements).
    `M` is independently the largest `max_job_mem_mib` among those candidate hosts and, only when
    spill is allowed and Boat is available as above, the largest configured usable `mem_mib` among
    its sizes. Do not filter these memory ceilings by the requested vCPUs or memory; the two
@@ -1376,9 +1420,12 @@ most `BOAT_MAX_TIMEOUT_S` (default 7200; the deploy preflight requires 10 to 720
 own auto-stop is capped at three hours and must outlast the run and its deadline grace), and
 `BOAT_SIZES`
 (the usable `{type, vcpus, mem_mib}` measured inside each Boat size) has a size with
-`vcpus ≥ job.vcpus` and usable `mem_mib ≥ max(stated, 2048 × job.vcpus)`, where `stated` is 0
-when the lease states no memory. So a lease without stated memory fits a size only when
-2048 MiB per vCPU fits its usable memory. The smallest qualifying size is used. The Boat token
+`vcpus ≥ job.vcpus` and usable `mem_mib ≥ max(stated, B(job.vcpus))`, where `stated` is 0
+when the lease states no memory. `B(v)` is the Boat default: `2048 × v`, or
+`min(max(4096, ceil(1536 × v / 1024) × 1024), 2048 × v)` when `JOB_DEFAULT_MEM_REDUCED` is `"true"` (the registered-host
+default `D1` without a ceiling). So a lease without stated memory fits a size only when `B(v)` fits
+its usable memory: with a `large` size of 8 vCPUs and 12800 MiB usable, up to 6 vCPUs with the
+switch off and up to 8 with it on. The smallest qualifying size is used. The Boat token
 keeps that size's configured usable memory, not the registered-host allocation, because the
 job owns the sandbox. No
 fitting size is 503 `no_capacity`, or 422 `no_host_fits` when no registered host could ever fit
@@ -1638,6 +1685,12 @@ lease bytes and hash, the account gate's 403, and the 400 for `allow_spill: fals
 (tokens carry 12288 and 8192 respectively), their lease hashes, a malformed `mem_mib` refusal and
 a `no_host_fits` reply with `max_vcpus: 8` and `max_mem_mib: 16384` for a request above the memory
 ceiling.
+
+`test-vectors/runners/default-memory-lease.json` pins four registered-host lease replies with
+`JOB_DEFAULT_MEM_REDUCED` and `JOB_TOKEN_MEM_BURST` on: unstated 8-vCPU memory, two stated requests
+above the smaller default, and an unstated 20-vCPU request on a 32768 MiB-ceiling host. It also
+includes a hand-signed token, not broker output, for the host to refuse because its allocation
+plus burst exceeds the accepted bound by one MiB.
 
 `test-vectors/runners/account-closure.json` pins a closed account: its lease refused with the
 final 403 `account_closed` (no `Retry-After`), and a signed heartbeat whose snapshot reports warm
