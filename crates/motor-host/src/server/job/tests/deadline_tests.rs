@@ -111,6 +111,201 @@ fn disk_wait_outlives_token_expiry_before_booting() {
     assert_eq!(boot.boot_started_at_ms, Some(after_expiry));
 }
 
+const BILLING_ISSUED_S: u64 = 1_800_000_000;
+const BILLING_BOOT_MS: u64 = 1_234;
+
+fn billing_claim(job: &str, issued_s: u64) -> Claims {
+    let mut c = claims(job);
+    c.iat = issued_s;
+    c.exp = issued_s + 300;
+    c
+}
+
+fn billing_launch(runtime: &Runtime) -> Launch {
+    let mut host = runtime.host.lock().unwrap();
+    let crate::config::HostSettings::PerJob(settings) = &mut host.settings else {
+        unreachable!();
+    };
+    settings.boot_deadline_ms = BILLING_BOOT_MS;
+    let launch = Launch::default();
+    launch.pending.store(true, Ordering::SeqCst);
+    launch
+}
+
+fn assert_billing_window_refusal(host: &Host, job: &str) {
+    let terminal = host.snapshot.billing[job].terminal.as_ref().unwrap();
+    assert_eq!(
+        terminal["outcome"],
+        json!({"type":"refused_before_start","reason":"queue_wait_exceeded"})
+    );
+    assert_eq!(terminal["ran"], "none");
+    assert_eq!(
+        terminal["refusal_detail"],
+        "waited too long to start within its billing window; it never started, resubmit it"
+    );
+    assert!(!host.snapshot.leases[job].delivered);
+    assert!(host.snapshot.per_job.executions[job].ended);
+    assert!(host.snapshot.zero_usage.contains_key(job));
+}
+
+#[test]
+fn billing_window_allows_queued_boot_at_and_just_before_boundary() {
+    for before_ms in [1, 0] {
+        let (runtime, _, _) = fixture();
+        let launch = billing_launch(&runtime);
+        let waiting = billing_claim(JOB2, BILLING_ISSUED_S);
+        let admitted = BILLING_ISSUED_S * 1000;
+        let start = waiting.exp * 1000 + 540_000 - BILLING_BOOT_MS - before_ms;
+        {
+            let mut host = runtime.host.lock().unwrap();
+            memory_sample(&mut host, admitted, 1000);
+            host.claim(billing_claim(JOB, BILLING_ISSUED_S), admitted)
+                .unwrap();
+            host.begin_job_boot_at(JOB, admitted).unwrap().unwrap();
+            host.claim(waiting, admitted).unwrap();
+            assert!(!host.job_boot_disk_ready(JOB2));
+            host.job_stopped_at(JOB, false, start).unwrap();
+            memory_sample(&mut host, start, 1000);
+        }
+        let (boot, _) = runtime
+            .authorize_job_boot(JOB2, &launch, || start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(boot.boot_started_at_ms, Some(start));
+    }
+}
+
+#[test]
+fn billing_window_refuses_overrun_and_advances_checkout_queue() {
+    const NEXT: &str = "00000000-0000-7000-8000-000000000003";
+    let (runtime, fake, storage) = fixture();
+    let launch = billing_launch(&runtime);
+    let waiting = billing_claim(JOB2, BILLING_ISSUED_S);
+    let admitted = BILLING_ISSUED_S * 1000;
+    let last_start = waiting.exp * 1000 + 540_000 - BILLING_BOOT_MS;
+    let ready = last_start - 60_000;
+    let refused_at = last_start + 1;
+    let execution = {
+        let mut host = runtime.host.lock().unwrap();
+        memory_sample(&mut host, admitted, 1000);
+        host.claim(billing_claim(JOB, BILLING_ISSUED_S), admitted)
+            .unwrap();
+        host.begin_job_boot_at(JOB, admitted).unwrap().unwrap();
+        host.claim(waiting.clone(), admitted).unwrap();
+        host.claim(billing_claim(NEXT, BILLING_ISSUED_S + 1), admitted + 1000)
+            .unwrap();
+        assert!(!host.job_boot_disk_ready(JOB2));
+        assert!(!host.job_boot_disk_ready(NEXT));
+        host.job_stopped_at(JOB, false, ready).unwrap();
+        memory_sample(&mut host, ready, 140);
+        host.snapshot.per_job.executions[JOB2].clone()
+    };
+    storage.acquire(&execution).unwrap();
+
+    assert!(runtime
+        .authorize_job_boot(JOB2, &launch, || ready)
+        .unwrap()
+        .is_none());
+    memory_sample(&mut runtime.host.lock().unwrap(), last_start, 140);
+    assert!(runtime
+        .authorize_job_boot(JOB2, &launch, || last_start)
+        .unwrap()
+        .is_none());
+    memory_sample(&mut runtime.host.lock().unwrap(), refused_at, 140);
+    {
+        let host = runtime.host.lock().unwrap();
+        assert_eq!(host.job_placeable_mem_mib(refused_at), 0);
+        assert_eq!(host.job_free_vcpus(refused_at), 6);
+    }
+    let logs = crate::test_logs::capture(|| {
+        assert!(runtime
+            .authorize_job_boot(JOB2, &launch, || refused_at)
+            .unwrap()
+            .is_none());
+    });
+    {
+        let mut host = runtime.host.lock().unwrap();
+        assert!(
+            host.snapshot.per_job.executions[JOB2].ended,
+            "late checkout waiter must end before boot"
+        );
+        assert!(!host.snapshot.per_job.executions[JOB2].boot_started);
+        assert_billing_window_refusal(&host, JOB2);
+        assert_eq!(host.job_placeable_mem_mib(refused_at), 70);
+        assert_eq!(host.job_free_vcpus(refused_at), 7);
+        memory_sample(&mut host, refused_at, 1000);
+    }
+    assert!(
+        fake.calls.lock().unwrap().is_empty(),
+        "refusal must not start or stop a VM"
+    );
+    assert_eq!(storage.releases.lock().unwrap()[JOB2], 1);
+    let deadline = waiting.exp * 1000 + 630_000;
+    let lines: Vec<_> = logs
+        .iter()
+        .filter(|line| line.contains("job_billing_window_refused"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{logs:?}");
+    assert!(lines[0].contains(JOB2));
+    assert!(lines[0].contains(&format!("deadline_ms={deadline}")));
+    assert!(lines[0].contains(&format!("latest_finish_ms={}", deadline + 1)));
+    assert!(runtime
+        .authorize_job_boot(NEXT, &launch, || refused_at)
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn billing_window_rechecked_before_spooled_run_reaches_guest() {
+    let (runtime, fake, storage) = fixture();
+    let launch = billing_launch(&runtime);
+    let c = billing_claim(JOB, BILLING_ISSUED_S);
+    let admitted = BILLING_ISSUED_S * 1000;
+    let last_start = c.exp * 1000 + 540_000 - BILLING_BOOT_MS;
+    let id = {
+        let mut host = runtime.host.lock().unwrap();
+        memory_sample(&mut host, admitted, 1000);
+        let (id, _) = host.claim(c.clone(), admitted).unwrap();
+        memory_sample(&mut host, last_start, 1000);
+        id
+    };
+    let (execution, _) = runtime
+        .authorize_job_boot(JOB, &launch, || last_start)
+        .unwrap()
+        .unwrap();
+    runtime.host.lock().unwrap().job_runner_hello(JOB).unwrap();
+    let assignment = storage.acquire(&execution).unwrap();
+    let mut spool = Spool::create(&assignment.spool).unwrap();
+    let value = run(JOB);
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, &value).await.unwrap();
+    spool.append(&Raw { bytes, value }).await.unwrap();
+    let prelude = Replay {
+        spool,
+        reader: Reader::default(),
+        have_replies: 0,
+        withdraw_replies: 0,
+        hello_len: 0,
+    };
+    let (relay, mut guest) = UnixStream::pair().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        stream::collect_for_test(&runtime, &c, relay, Some((id, prelude)), || last_start + 1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut received = Vec::new();
+    std::io::Read::read_to_end(&mut guest, &mut received).unwrap();
+    assert!(
+        received.is_empty(),
+        "the guest must not receive Run after the window closes"
+    );
+    assert!(fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
+    assert_eq!(storage.releases.lock().unwrap()[JOB], 1);
+    assert_billing_window_refusal(&runtime.host.lock().unwrap(), JOB);
+}
+
 #[tokio::test]
 async fn memory_wait_with_a_full_spool_ends_at_prestart_deadline() {
     let (runtime, fake, storage) = fixture();

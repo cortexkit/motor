@@ -740,7 +740,7 @@ async fn terminal_ack_keeps_relay_open_for_an_in_flight_guest_heartbeat() {
     write_frame(&mut guest, &terminal).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        let collector = stream::collect_for_test(&runtime, &c, relay);
+        let collector = stream::collect_for_test(&runtime, &c, relay, None, unix_ms);
         tokio::pin!(collector);
         // Poll the collector first, on the same thread, so if it returns and
         // closes the relay when it writes the ack, that happens before the

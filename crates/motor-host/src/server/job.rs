@@ -385,6 +385,67 @@ impl Runtime {
         });
     }
 
+    fn refuse_job_past_billing_window(host: &mut Host, job: &str, now_ms: u64) -> Result<bool> {
+        let crate::config::HostSettings::PerJob(settings) = &host.settings else {
+            return Ok(false);
+        };
+        let lease = &host.snapshot.leases[job];
+        if lease.delivered || lease.state == LeaseState::Ended {
+            return Ok(false);
+        }
+        let runtime_ms = u128::from(lease.claims.max_s) * 1000;
+        let deadline_ms = u128::from(lease.claims.exp) * 1000 + runtime_ms + 600_000;
+        let latest_finish_ms =
+            u128::from(now_ms) + u128::from(settings.boot_deadline_ms) + runtime_ms + 60_000;
+        if latest_finish_ms <= deadline_ms {
+            return Ok(false);
+        }
+        host.job_refused(
+            job,
+            refusal(
+                job,
+                "queue_wait_exceeded",
+                "waited too long to start within its billing window; it never started, resubmit it",
+            ),
+            now_ms,
+        )?;
+        tracing::info!(
+            jti = job,
+            deadline_ms,
+            latest_finish_ms,
+            "job_billing_window_refused"
+        );
+        Ok(true)
+    }
+
+    fn authorize_job_boot(
+        &self,
+        job: &str,
+        launch: &Launch,
+        now_ms: impl Fn() -> u64,
+    ) -> Result<Option<(Execution, tokio::time::Instant)>> {
+        let mut host = self.host.lock_for("authorize VM boot").expect("host lock");
+        if !launch.pending.load(Ordering::SeqCst) || !host.job_boot_disk_ready(job) {
+            return Ok(None);
+        }
+        let now = now_ms();
+        launch
+            .boot_ready_at_ms
+            .lock()
+            .expect("boot ready time")
+            .get_or_insert(now);
+        if Self::refuse_job_past_billing_window(&mut host, job, now)? {
+            drop(host);
+            self.stop_job(job, false, false)?;
+            return Ok(None);
+        }
+        Ok(host.begin_job_boot_at(job, now)?.map(|execution| {
+            let deadline =
+                tokio::time::Instant::now() + Self::boot_remaining(&host, &execution, now_ms());
+            (execution, deadline)
+        }))
+    }
+
     fn boot_remaining(host: &Host, execution: &Execution, now_ms: u64) -> Duration {
         let crate::config::HostSettings::PerJob(settings) = &host.settings else {
             return Duration::ZERO;
@@ -1876,26 +1937,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
             };
             starting = Some(Box::pin(async move {
                 let worker = r.clone();
-                let approved = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let mut host = worker
-                        .host
-                        .lock_for("authorize VM boot")
-                        .expect("host lock");
-                    if !launch.pending.load(Ordering::SeqCst) || !host.job_boot_disk_ready(&job) {
-                        return Ok(None);
-                    }
-                    let now_ms = unix_ms();
-                    launch
-                        .boot_ready_at_ms
-                        .lock()
-                        .expect("boot ready time")
-                        .get_or_insert(now_ms);
-                    let approved = host.begin_job_boot_at(&job, now_ms)?;
-                    Ok(approved.map(|execution| {
-                        let deadline = tokio::time::Instant::now()
-                            + Runtime::boot_remaining(&host, &execution, unix_ms());
-                        (execution, deadline)
-                    }))
+                let approved = tokio::task::spawn_blocking(move || {
+                    worker.authorize_job_boot(&job, &launch, unix_ms)
                 })
                 .await??;
                 let Some((execution, deadline)) = approved else {

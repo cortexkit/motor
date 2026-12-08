@@ -336,7 +336,9 @@ impl Runtime {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
-                    .block_on(collect(&runtime, &claims, &stream, guest, prelude, rx))
+                    .block_on(collect(
+                        &runtime, &claims, &stream, guest, prelude, rx, unix_ms,
+                    ))
             })();
             if let Err(error) = result {
                 tracing::warn!(jti = claims.jti, error = %format_args!("{error:#}"), "job_runner_channel_failed");
@@ -369,6 +371,7 @@ async fn collect(
     guest: Option<std::os::unix::net::UnixStream>,
     mut prelude: Option<(u64, Replay)>,
     mut commands: mpsc::Receiver<Input>,
+    now_ms: impl Fn() -> u64,
 ) -> Result<()> {
     let resume = guest.is_none();
     if resume {
@@ -443,15 +446,33 @@ async fn collect(
                     else {
                         unreachable!()
                     };
-                    let mut host = runtime
-                        .host
-                        .lock_for("authorize relay Run")
-                        .expect("host lock");
-                    host.note_job_repository(&claims.jti, &run.repository_root)?;
-                    host.job_relayed_run(&claims.jti, !run.return_paths.is_empty())
-                        .context("record relayed Run")?;
-                    host.delivered(*id)
-                        .context("authorize queued Run delivery")?;
+                    let refused = {
+                        let mut host = runtime
+                            .host
+                            .lock_for("authorize relay Run")
+                            .expect("host lock");
+                        if Runtime::refuse_job_past_billing_window(
+                            &mut host,
+                            &claims.jti,
+                            now_ms(),
+                        )? {
+                            true
+                        } else {
+                            host.note_job_repository(&claims.jti, &run.repository_root)?;
+                            host.job_relayed_run(&claims.jti, !run.return_paths.is_empty())
+                                .context("record relayed Run")?;
+                            host.delivered(*id)
+                                .context("authorize queued Run delivery")?;
+                            false
+                        }
+                    };
+                    if refused {
+                        let runtime = runtime.clone();
+                        let job = claims.jti.clone();
+                        tokio::task::spawn_blocking(move || runtime.stop_job(&job, false, true))
+                            .await??;
+                        return Ok(());
+                    }
                 }
                 upload.observe(&frame.value)?;
                 write.lock().await.write_all(&frame.bytes).await?;
@@ -759,10 +780,12 @@ pub(super) async fn collect_for_test(
     runtime: &Arc<Runtime>,
     claims: &Claims,
     guest: std::os::unix::net::UnixStream,
+    prelude: Option<(u64, Replay)>,
+    now_ms: impl Fn() -> u64,
 ) -> Result<()> {
     let store = runtime.job_stream(&claims.jti)?;
     let (_tx, rx) = mpsc::channel(1);
-    collect(runtime, claims, &store, Some(guest), None, rx).await
+    collect(runtime, claims, &store, Some(guest), prelude, rx, now_ms).await
 }
 
 // Host settlement can be committed before the collector drains its final

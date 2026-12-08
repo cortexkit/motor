@@ -241,6 +241,38 @@ fn cache_write_admission_is_persisted_and_not_changed_by_reconnect_or_attach() {
 }
 
 #[test]
+fn only_the_newest_admitted_run_token_extends_the_persisted_billing_window() {
+    let dir = scratch();
+    let mut h = durable_host(dir.path(), 10_000);
+    h.claim(job(JOB), AT).unwrap();
+    let original = job(JOB2);
+    let (id, _) = h.claim(original.clone(), AT).unwrap();
+    let disk_id = h.snapshot.per_job.executions[JOB2].disk_id.clone();
+    let mut newer = original.clone();
+    newer.iat += 1;
+    newer.exp += 1;
+    auth(h.claim(newer.clone(), AT + 1000));
+    assert_eq!(h.snapshot.leases[JOB2].claims.exp, original.exp);
+    h.close(id).unwrap();
+
+    let (id, _) = h.claim(newer.clone(), AT + 1000).unwrap();
+    assert_eq!(h.snapshot.leases[JOB2].claims.exp, newer.exp);
+    h.close(id).unwrap();
+    let mut attach = newer.clone();
+    attach.purpose = Purpose::Attach;
+    attach.iat += 1;
+    attach.exp += 1;
+    h.claim(attach, AT + 2000).unwrap();
+    h.claim(original, AT + 2000).unwrap();
+    drop(h);
+
+    let h = durable_host(dir.path(), 10_000);
+    assert_eq!(h.snapshot.leases[JOB2].claims.exp, newer.exp);
+    assert_eq!(h.snapshot.leases[JOB2].claims.max_s, newer.max_s);
+    assert_eq!(h.snapshot.per_job.disks[&disk_id].queue, [JOB, JOB2]);
+}
+
+#[test]
 fn reconnect_uses_recorded_disk_and_rejects_another_account_or_hash() {
     let mut h = memory_host(10_000);
     let (id, _) = h.claim(job(JOB), AT).unwrap();

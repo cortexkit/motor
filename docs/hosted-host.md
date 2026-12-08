@@ -448,6 +448,11 @@ and Run delivery, the stored terminal is `refused_before_start` /
 `queue_wait_exceeded`, with `ran: none` and zero usage; boot failures before
 delivery still report `internal_failure`.
 
+In per-job mode, a job waiting for its checkout disk starts only if there is
+enough time left in its billing window to boot the VM, run for the full job
+limit, and report usage. Otherwise the host refuses the job as never started
+(`queue_wait_exceeded`); resubmit it to try again.
+
 For an internal failure before Run delivery, once boot has started the
 connection handler answers the live caller with `lease_refused`; before boot,
 the stored terminal answers it. A later reattach still receives the unchanged

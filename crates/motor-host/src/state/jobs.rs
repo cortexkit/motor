@@ -458,9 +458,9 @@ impl Host {
         let guest_ram_mib = guest_ram_mib(claims).ok_or(RefusalCause::Memory)?;
         let ledger = &self.snapshot.per_job;
         if let Some(execution) = ledger.executions.get(&claims.jti) {
-            if !self.snapshot.leases.contains_key(&claims.jti) {
+            let Some(lease) = self.snapshot.leases.get(&claims.jti) else {
                 return Err(refuse("no_lease"));
-            }
+            };
             if claims.purpose == Purpose::Run
                 && self.connections.iter().any(|connection| {
                     connection.job == claims.jti && connection.purpose == claims.purpose
@@ -478,6 +478,15 @@ impl Host {
             };
             if disk.sub != claims.sub || &disk.workspace_key_hash != hash {
                 return Err(refuse("disk_mismatch"));
+            }
+            // Only a newer Run token extends the billing window. An Attach
+            // token or a replay of an older Run must not change it.
+            if claims.purpose == Purpose::Run && claims.exp > lease.claims.exp {
+                let mut next = self.snapshot.clone();
+                let recorded = &mut next.leases.get_mut(&claims.jti).unwrap().claims;
+                recorded.iat = claims.iat;
+                recorded.exp = claims.exp;
+                self.save(next)?;
             }
         } else {
             if claims.purpose == Purpose::Attach {
