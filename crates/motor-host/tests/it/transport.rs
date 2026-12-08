@@ -405,6 +405,39 @@ fn optional_burst_tokens_are_checked_without_changing_stated_memory() {
 }
 
 #[tokio::test]
+async fn default_burst_is_accepted_before_capacity_probe_but_overbound_connect_is_refused() {
+    let (runtime, fake, broker, requester, mut c) = fixture();
+    c.vcpus = 8;
+    c.mem_mib = 12_288;
+    c.mem_burst_mib = Some(12_288);
+    {
+        let host = runtime.host.lock().unwrap();
+        assert!(host
+            .stated_memory_ceiling_mib(&host.tenants["vm"])
+            .is_none());
+    }
+    let jwk = RequesterJwk::from_key(&requester.verifying_key());
+    let token = motor_lease::sign_token(&c, "key", &broker).unwrap();
+    assert_eq!(runtime.authenticate(&token, &jwk, c.iat).unwrap(), c);
+
+    c.mem_burst_mib = Some(12_289);
+    let token = motor_lease::sign_token(&c, "key", &broker).unwrap();
+    assert_eq!(
+        runtime.authenticate(&token, &jwk, c.iat).unwrap_err().check,
+        "mem_burst_mib"
+    );
+    let (mut client, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(serve(runtime.clone(), server));
+    assert_eq!(
+        hello(&mut client, &broker, &requester, &c).await,
+        json!({"type":"lease_refused","reason":"auth"})
+    );
+    task.await.unwrap().unwrap();
+    assert!(fake.calls.lock().unwrap().is_empty());
+    assert!(runtime.host.lock().unwrap().snapshot.leases.is_empty());
+}
+
+#[tokio::test]
 async fn burst_token_keeps_verified_job_memory_limit_at_mem_mib() {
     let (runtime, fake, broker, requester, mut c) = fixture();
     c.mem_mib = 4096;

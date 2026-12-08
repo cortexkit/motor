@@ -3,7 +3,7 @@
 use super::{finish_connection, Admission, Connection, ConnectionState, Error, Host, Refusal};
 use crate::claim_log::{ClaimError, RefusalCause};
 use crate::config::HostSettings;
-use motor_lease::{Claims, Purpose};
+use motor_lease::{memory_limit_mib, Claims, Purpose};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -165,18 +165,6 @@ impl HostResources {
     pub(crate) fn memory_pressure(&self, host_reserve_mib: u64) -> bool {
         self.available_mem_mib.min(self.job_vm_headroom_mib) < host_reserve_mib
     }
-}
-
-/// The token's optional field enables burst; its numeric value cannot enlarge
-/// the contract's burst bound, even for a caller bypassing token verification.
-pub fn memory_limit_mib(claims: &Claims) -> Option<u64> {
-    claims
-        .mem_mib
-        .checked_add(if claims.mem_burst_mib.is_some() {
-            (claims.mem_mib / 2).min(8192)
-        } else {
-            0
-        })
 }
 
 pub fn guest_ram_mib(claims: &Claims) -> Option<u64> {
@@ -467,6 +455,7 @@ impl Host {
         if claims.purpose == Purpose::Run && self.is_closed(&claims.sub) {
             return Err(refuse("account_closed"));
         }
+        let guest_ram_mib = guest_ram_mib(claims).ok_or(RefusalCause::Memory)?;
         let ledger = &self.snapshot.per_job;
         if let Some(execution) = ledger.executions.get(&claims.jti) {
             if !self.snapshot.leases.contains_key(&claims.jti) {
@@ -566,7 +555,7 @@ impl Host {
                 claims: claims.clone(),
                 disk_id: disk_id.clone(),
                 memory_debit_mib: debit,
-                guest_ram_mib: guest_ram_mib(claims).ok_or(RefusalCause::Memory)?,
+                guest_ram_mib,
                 boot_started: false,
                 boot_started_at_ms: None,
                 runner_hello: false,
@@ -779,14 +768,17 @@ impl Host {
         job: &str,
         now_ms: u64,
     ) -> Result<Option<Execution>, Error> {
-        let debit_mib = self
+        let execution = self
             .snapshot
             .per_job
             .executions
             .get(job)
             .ok_or(Refusal::Auth)
-            .map_err(Error::Refused)?
-            .memory_debit_mib;
+            .map_err(Error::Refused)?;
+        if guest_ram_mib(&execution.claims).is_none() {
+            return Err(Error::Refused(Refusal::Auth));
+        }
+        let debit_mib = execution.memory_debit_mib;
         if !self.job_boot_disk_ready(job) {
             if self
                 .job_memory_waiters

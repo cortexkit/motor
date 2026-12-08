@@ -705,17 +705,20 @@ both with the figure as it stands at that moment.
 **Job memory.** With `memory_sizes` on, ck-motor lists `exec-remote-memory/v1`
 and accepts `memory_mib` for Linux and Windows. For Linux, ck-motor forwards the
 size to the broker. The size is in MiB, in whole GiB (multiples of 1024), up to
-262,144 MiB. The broker raises a smaller size to 2 GiB per vCPU and refuses a
-size no eligible host can fit. Without a size, the broker's default applies. On
-Windows, the requested size is a minimum for the job VM. The job gets the whole
+262,144 MiB. For registered hosts, the default is 1.5 GiB per vCPU rounded up to
+a whole GiB, at least 4 GiB but no more than 2 GiB per vCPU, then clamped to the
+host's per-job memory ceiling. The broker uses that default for an omitted or
+smaller size and refuses a size no eligible host can fit. On Windows, the
+requested size is a minimum for the job VM. The job gets the whole
 VM, not a separate limit. See [Windows job routing](windows-jobs.md#1-requesting-windows).
 macOS refuses `memory_mib` as `request_rejected` before start. With the switch off,
 a stated size is refused before start, naming `exec-remote-memory/v1` for Linux
 and Windows. Nothing runs in either case (`ran: none`).
 
-The hosted server VM caps the job's whole memory cgroup at the broker-signed
-figure. Reclaimable file cache is reclaimed before a process is killed, so size
-the job by its working set: heap, shared memory and kernel memory. Job results
+The per-job hosted VM caps the job's whole memory cgroup at the broker-signed
+memory plus any signed burst. Reclaimable file cache is reclaimed before a
+process is killed, so size the job by its working set: heap, shared memory and
+kernel memory. Job results
 report this peak as `memory_peak_working_mib` and the enforced figure as
 `memory_stated_mib`, when available. A job killed at its own limit reports
 `oom_kill` with `cause: job_limit`, so the caller knows to state a larger size.

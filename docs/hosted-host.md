@@ -187,9 +187,9 @@ Windows VM owns 12-15 and 28-31. A small tenant configuration uses:
 - `cpuset` `8-11,24-27`: both threads of four cores, none of them Windows's.
   The tenant's CPU quota follows its leased vCPUs (one while idle).
 - `vcpu_ceiling` 8, the size of that cpuset.
-- `guest_ram_mib` 28672. A lease for `v` vCPUs lets its job use
-  `memory_max(v) = max(16 GiB, 3.5 GiB × v)`, which is 28 GiB at 8 vCPUs; a
-  16 GiB guest would let a full-size job be killed for memory the broker
+- `guest_ram_mib` 28672. In this shared tenant VM mode, a lease for `v` vCPUs
+  lets its job use `memory_max(v) = max(16 GiB, 3.5 GiB × v)`, which is 28 GiB at
+  8 vCPUs; a 16 GiB guest would let a full-size job be killed for memory the broker
   granted. (16 GiB of guest RAM is enough only for a vCPU ceiling of 4.) The
   size is a cap, not an up-front allocation: guest RAM is file-backed and
   allocated as the guest touches it, and an idle tenant is snapshotted to disk
@@ -395,9 +395,23 @@ twice from the same memory. That headroom governs admission and balloon
 reclamation, so slice pressure triggers reclaim even when the host has free
 memory. Missing, unreadable or invalid slice files withdraw capacity. Samples
 may be at most 30 seconds old or one second ahead of a caller's clock; missing
-samples remain stale. A job's guest RAM is `ceil((mem_mib + burst) / 0.75)` MiB;
-its systemd job limit is stated memory plus burst. Same-workspace jobs queue
-until the disk is detached; quarantined disks refuse claims as `host_full`.
+samples remain stale.
+
+A registered-host token may carry `mem_burst_mib`. With `v` vCPUs, the host
+accepts either `min(floor(mem_mib / 2), 8192)` or, when `mem_mib < 2048 × v`, a
+burst that keeps `mem_mib + mem_burst_mib ≤ 2048 × v + min(1024 × v, 8192)`.
+The second form lets a job that reserves less than 2 GiB per vCPU keep the stop
+point it would have had at 2 GiB per vCPU. When burst is enabled, the broker
+uses the greater of the original burst and `L − mem_mib`, where `L` is the old
+default stop point: 2 GiB per vCPU clamped to the host's per-job memory ceiling,
+plus the original burst on that clamped amount. Boat tokens cannot carry a burst.
+The per-job VM's systemd job limit is `mem_mib` plus the accepted burst, or
+`mem_mib` alone when the claim is absent. Its guest RAM is `ceil(limit / 0.75)`
+MiB. Usage above the reservation (`mem_over_mib_ms`) is still measured above
+`mem_mib`, not above the limit.
+
+Same-workspace jobs queue until the disk is detached; quarantined disks refuse
+claims as `host_full`.
 Admission reserves at most 64 distinct job workspace disk attachments, the same
 limit as the warm list. A queued job reserves its disk's slot before boot, so
 simultaneous claims cannot exceed the limit. The 64th disk can be admitted; at

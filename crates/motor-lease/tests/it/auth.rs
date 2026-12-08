@@ -721,10 +721,31 @@ fn refused_tokens_name_their_first_failed_check() {
     );
 }
 
+#[test]
+fn first_party_memory_floor_uses_the_rounded_broker_default() {
+    for (vcpus, default, floor) in [
+        (1, 2048, 2048),
+        (2, 4096, 4096),
+        (3, 5120, 5120),
+        (4, 6144, 6144),
+        (5, 8192, 8192),
+        (8, 12288, 12288),
+        (11, 17408, 16384),
+        (16, 24576, 16384),
+        (20, 30720, 16384),
+    ] {
+        assert_eq!(first_party_default_mem_mib(vcpus), default, "{vcpus} vCPUs");
+        assert_eq!(first_party_mem_floor_mib(vcpus), floor, "{vcpus} vCPUs");
+        assert!(
+            first_party_mem_mib_accepted(vcpus, default),
+            "{vcpus} vCPUs"
+        );
+    }
+    assert!(!first_party_mem_mib_accepted(3, 4608));
+}
+
 /// Both retained formulas remain valid, including half-GiB values and values
-/// below the new default. Other memory must be whole GiB at the floor: 2 GiB
-/// per vCPU, at most 16 GiB, because the broker clamps its default to the
-/// placed host's per-job ceiling (20 vCPUs on a 32 GiB host state 32 GiB).
+/// below the default. Other memory must be whole GiB and meet the floor.
 #[test]
 fn first_party_host_accepts_stated_memory_and_both_retained_formulas() {
     let key = SigningKey::from_bytes(&[1; 32]);

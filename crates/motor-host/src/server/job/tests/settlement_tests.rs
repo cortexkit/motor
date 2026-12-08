@@ -322,6 +322,53 @@ async fn guest_terminal_accounting_reaches_usage_but_not_the_caller_record() {
 }
 
 #[test]
+fn invalid_recorded_limit_refuses_memory_telemetry_and_preserves_terminal() {
+    for terminal_received in [false, true] {
+        let (runtime, _, _) = fixture();
+        running(&runtime, JOB, true, true);
+        let mut host = runtime.host.lock().unwrap();
+        host.snapshot
+            .leases
+            .get_mut(JOB)
+            .unwrap()
+            .claims
+            .mem_burst_mib = Some(u64::MAX);
+        if terminal_received {
+            let mut frame = terminal(JOB);
+            frame["mem_peak_mib"] = json!(140);
+            frame["mem_working_peak_mib"] = json!(120);
+            frame["mem_over_mib_ms"] = json!(222);
+            host.receive_terminal(JOB, frame, 400).unwrap();
+        }
+        host.job_host_stop(JOB, StopCause::HostPressure, 400)
+            .unwrap();
+        host.job_exit_received(&exit(JOB, 0), 500).unwrap();
+        let billing = &host.snapshot.billing[JOB];
+        let usage = billing.usage.as_ref().unwrap();
+        assert_eq!(usage.started_at_ms, 200);
+        assert_eq!(usage.ended_at_ms, 400);
+        assert_eq!(usage.mem_peak_mib, None);
+        assert_eq!(usage.mem_working_peak_mib, None);
+        assert_eq!(usage.mem_over_mib_ms, None);
+        assert_eq!(usage.oom_kill, None);
+        assert_eq!(
+            usage.outcome,
+            if terminal_received {
+                UsageOutcome::Exit
+            } else {
+                UsageOutcome::Lost
+            }
+        );
+        if terminal_received {
+            assert_eq!(
+                billing.terminal.as_ref().unwrap()["outcome"],
+                terminal(JOB)["outcome"]
+            );
+        }
+    }
+}
+
+#[test]
 fn old_guest_terminal_does_not_erase_already_observed_memory() {
     let (runtime, _, _) = fixture();
     running(&runtime, JOB, true, true);

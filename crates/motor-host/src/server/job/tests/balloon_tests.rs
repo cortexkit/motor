@@ -43,6 +43,29 @@ fn stopped(runtime: &Arc<Runtime>, job: &str) -> bool {
 }
 
 #[test]
+fn invalid_recorded_limit_stops_vm_instead_of_ballooning_it() {
+    let (runtime, fake, _) = fixture();
+    running(&runtime, &fake, JOB, 100, 140);
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .snapshot
+        .per_job
+        .executions
+        .get_mut(JOB)
+        .unwrap()
+        .claims
+        .mem_burst_mib = Some(u64::MAX);
+
+    tick(&runtime, 1000, 49);
+
+    assert!(stopped(&runtime, JOB));
+    assert!(fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
+    assert!(balloons(&fake).is_empty());
+}
+
+#[test]
 fn job_slice_pressure_overrides_high_host_available_memory() {
     let (runtime, fake, _) = fixture();
     running(&runtime, &fake, JOB, 100, 140);
@@ -142,10 +165,7 @@ fn working_set_heavy_vm_stops_after_timeout_with_durable_host_pressure() {
     // memory the job ran with, not only the billing-side field names.
     let record: motor_protocol::TerminalRecord = serde_json::from_value(terminal).unwrap();
     assert_eq!(record.oom_kill().map(|k| k.cause()), Some("host_pressure"));
-    assert_eq!(
-        record.memory_stated_mib(),
-        crate::state::jobs::memory_limit_mib(&host.snapshot.leases[JOB].claims)
-    );
+    assert_eq!(record.memory_stated_mib(), Some(150));
     assert!(
         host.snapshot.per_job.disks[&host.snapshot.per_job.executions[JOB].disk_id].quarantined
     );

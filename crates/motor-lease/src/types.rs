@@ -38,14 +38,22 @@ pub fn job_memory_mib(vcpus: u32) -> u64 {
     (u64::from(vcpus) * 3584).clamp(4096, 16384)
 }
 
+/// The first-party broker default before applying the host's memory ceiling:
+/// 1.5 GiB per vCPU rounded up to whole GiB, at least 4 GiB but no more than
+/// 2 GiB per vCPU.
+pub fn first_party_default_mem_mib(vcpus: u32) -> u64 {
+    let vcpus = u64::from(vcpus);
+    ((1536 * vcpus).div_ceil(1024) * 1024)
+        .max(4096)
+        .min(2048 * vcpus)
+}
+
 /// The smallest memory a first-party token may state for `vcpus` without a
-/// retained formula. The broker's default is 2 GiB per vCPU, clamped to the
-/// placed host's per-job memory ceiling, which only the broker knows. The
-/// floor therefore stops at 16 GiB, the smallest ceiling the broker sets for a
-/// first-party host: a 20-vCPU job on a host capped at 32 GiB is stated as
-/// 32 GiB, not 40 GiB.
+/// retained formula. The broker clamps its default to the placed host's
+/// per-job memory ceiling. Verifiers may not know that ceiling, so the floor
+/// stops at 16 GiB, the smallest ceiling the broker sets for a first-party host.
 pub fn first_party_mem_floor_mib(vcpus: u32) -> u64 {
-    (2048 * u64::from(vcpus)).min(16384)
+    first_party_default_mem_mib(vcpus).min(16384)
 }
 
 /// Whether a first-party token carries whole-GiB memory at the floor, or
@@ -133,9 +141,9 @@ pub struct Claims {
         deserialize_with = "optional_boolean"
     )]
     pub cache_write: Option<bool>,
-    /// When enabled by the broker, on registered-host placements only:
-    /// `min(floor(mem_mib / 2), 8192)` whole MiB, derived from this token's
-    /// `mem_mib`; always the last payload key.
+    /// Extra memory (whole MiB) above `mem_mib` on registered hosts, when
+    /// enabled by the broker. See [`Self::mem_burst_mib_accepted`] for the
+    /// bounds. Always the last payload key.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -149,11 +157,30 @@ impl Claims {
         self.cache_write.is_none() || !self.aud.starts_with("boat:")
     }
 
+    /// A burst is never allowed on Boat. Registered hosts accept the original
+    /// `min(floor(mem_mib / 2), 8192)`, or, below 2 GiB per vCPU, a burst that
+    /// keeps the total at or below `2048 * vcpus + min(1024 * vcpus, 8192)`.
     pub fn mem_burst_mib_accepted(&self) -> bool {
         self.mem_burst_mib.is_none_or(|burst| {
-            !self.aud.starts_with("boat:") && burst == (self.mem_mib / 2).min(8192)
+            let vcpus = u64::from(self.vcpus);
+            let old_default = 2048 * vcpus;
+            let old_limit = old_default + (1024 * vcpus).min(8192);
+            !self.aud.starts_with("boat:")
+                && (burst == (self.mem_mib / 2).min(8192)
+                    || (self.mem_mib < old_default && burst <= old_limit - self.mem_mib))
         })
     }
+}
+
+/// `mem_mib` plus the accepted burst, if present. An invalid burst or an
+/// unrepresentable sum has no valid limit and must not be used to run a job.
+pub fn memory_limit_mib(claims: &Claims) -> Option<u64> {
+    if !claims.mem_burst_mib_accepted() {
+        return None;
+    }
+    claims
+        .mem_mib
+        .checked_add(claims.mem_burst_mib.unwrap_or(0))
 }
 
 // Boat sandbox job tokens omit the hash; registered hosts require it during verification.

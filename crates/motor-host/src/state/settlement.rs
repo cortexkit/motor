@@ -1,7 +1,7 @@
 //! Durable first-writer settlement and helper exit receipts for job VMs.
 use super::{Error, Host, LeaseState, Refusal, Snapshot};
 use anyhow::Context;
-use motor_lease::{OomKill, Usage, UsageOutcome};
+use motor_lease::{memory_limit_mib, OomKill, Usage, UsageOutcome};
 use motor_vm_helper::job::ExitReport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -470,22 +470,26 @@ pub(crate) fn defer_usage(next: &mut Snapshot, job: &str) {
     let b = next.billing.entry(job.into()).or_default();
     if let Some(mut usage) = b.usage.take() {
         let claims = &next.leases[job].claims;
-        let limit = super::jobs::memory_limit_mib(claims);
         // Guest telemetry is not authority to enlarge a bill. Use the signed
         // job cap and the host-observed, runtime-capped settlement interval,
         // never guest wall_ms or VM-wide resident memory.
-        usage.mem_peak_mib = usage.mem_peak_mib.zip(limit).map(|(v, cap)| v.min(cap));
-        usage.mem_working_peak_mib = usage
-            .mem_working_peak_mib
-            .map(|peak| peak.zip(limit).map(|(v, cap)| v.min(cap)));
-        usage.mem_over_mib_ms = claims.mem_burst_mib.and(usage.mem_over_mib_ms).map(|over| {
-            over.zip(limit).map(|(value, limit)| {
+        if let Some(limit) = memory_limit_mib(claims) {
+            usage.mem_peak_mib = usage.mem_peak_mib.map(|peak| peak.min(limit));
+            usage.mem_working_peak_mib = usage
+                .mem_working_peak_mib
+                .map(|peak| peak.map(|peak| peak.min(limit)));
+            usage.mem_over_mib_ms = claims.mem_burst_mib.and(usage.mem_over_mib_ms).map(|over| {
                 let possible = limit
                     .saturating_sub(claims.mem_mib)
                     .saturating_mul(usage.ended_at_ms.saturating_sub(usage.started_at_ms));
-                value.min(possible).min((1 << 53) - 1)
-            })
-        });
+                over.map(|value| value.min(possible).min((1 << 53) - 1))
+            });
+        } else {
+            tracing::warn!(jti = job, "job_memory_telemetry_refused_invalid_limit");
+            usage.mem_peak_mib = None;
+            usage.mem_working_peak_mib = None;
+            usage.mem_over_mib_ms = None;
+        }
         // Freeze billing inputs before discarding the private accounting
         // envelope. Stored/replayed caller terminals keep their original shape.
         if let Some(fields) = b.terminal.as_mut().and_then(Value::as_object_mut) {
@@ -557,8 +561,12 @@ fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, now_ms: u64) {
         .and_then(|e| e.memory.as_ref());
     let peak = sample.and_then(|s| s.mem_working_peak_mib);
     let over = sample.and_then(|s| s.mem_over_mib_ms).unwrap_or(None);
-    let burst = next.leases[job].claims.mem_burst_mib.is_some();
-    let limit = super::jobs::memory_limit_mib(&next.leases[job].claims);
+    let claims = &next.leases[job].claims;
+    let Some(limit) = memory_limit_mib(claims) else {
+        settle_failure(next, job, now_ms);
+        return;
+    };
+    let burst = claims.mem_burst_mib.is_some();
     let b = next.billing.entry(job.into()).or_default();
     b.terminal = Some(
         json!({"type":"terminal","job_id":job,"outcome":{"type":"signal","signal":9},"wall_ms":now_ms.saturating_sub(start),"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,"workspace_changes":null,"oom_kill":{"cause":cause.as_str()},"mem_peak_mib":null,"mem_working_peak_mib":peak,"mem_over_mib_ms":burst.then_some(over)}),
@@ -571,9 +579,7 @@ fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, now_ms: u64) {
     // Callers decode the shared terminal record, whose memory fields have
     // their own names; set them too, as the runner does on its own terminals,
     // so a caller killed for host memory still sees its limit and peak.
-    if let Some(limit) = limit {
-        fields.insert("memory_stated_mib".into(), limit.into());
-    }
+    fields.insert("memory_stated_mib".into(), limit.into());
     if let Some(peak) = peak {
         fields.insert("memory_peak_working_mib".into(), peak.into());
     }
