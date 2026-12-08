@@ -585,6 +585,9 @@ def tools(manifest, role="boat"):
     bun_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(BUILD / "downloads/bun-linux-x64/bun", bun_path)
     bun_path.chmod(0o755)
+    # Bun's own installer adds bunx as a link to the same binary, which runs it
+    # as `bun x`. The release zip has only bun, so jobs running bunx failed.
+    (bun_path.parent / "bunx").symlink_to(bun_path.name)
     nats = published(f"https://github.com/nats-io/nats-server/releases/download/v{pins['nats']}/",
                      f"nats-server-v{pins['nats']}-linux-amd64.tar.gz", "SHA256SUMS")
     extract(nats, BUILD / "downloads", "-z")
