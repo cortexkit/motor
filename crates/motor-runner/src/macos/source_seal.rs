@@ -2,7 +2,7 @@
 //! recovery finds inodes again after a guest has renamed their parent folders.
 use super::{fs::Dir, invalid};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
@@ -20,6 +20,16 @@ struct Identity {
     inode: u64,
     birth_seconds: i64,
     birth_nanos: i64,
+}
+
+impl Identity {
+    fn inode_key(&self) -> (u64, i64, i64) {
+        (self.inode, self.birth_seconds, self.birth_nanos)
+    }
+
+    fn key_on_device(&self, device: u64) -> Option<(u64, i64, i64)> {
+        (self.device == device).then(|| self.inode_key())
+    }
 }
 
 fn identity(stat: &libc::stat) -> Identity {
@@ -58,6 +68,14 @@ struct Journal {
 
 pub(super) fn path(root: &Path, id: Uuid) -> PathBuf {
     root.join("seals").join(format!("{id}.json"))
+}
+
+fn state_device(journal: &Path) -> io::Result<u64> {
+    let root = journal
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| invalid("seal journal root"))?;
+    Dir::open(root, false)?.device()
 }
 
 pub(super) fn regular_files(tree: &[u8]) -> io::Result<Vec<PathBuf>> {
@@ -110,9 +128,21 @@ impl Journal {
         if journal.version != 1 || journal.entries.len() > MAX_ENTRIES {
             return Err(invalid("unsupported source seal journal"));
         }
-        let unique: BTreeSet<_> = journal.entries.iter().map(|e| &e.identity).collect();
+        let unique: BTreeSet<_> = journal
+            .entries
+            .iter()
+            .map(|e| e.identity.inode_key())
+            .collect();
         if unique.len() != journal.entries.len() {
             return Err(invalid("duplicate source seal identity"));
+        }
+        if journal.entries.first().is_some_and(|first| {
+            journal
+                .entries
+                .iter()
+                .any(|e| e.identity.device != first.identity.device)
+        }) {
+            return Err(invalid("source seal journal spans multiple devices"));
         }
         Ok(Some(journal))
     }
@@ -364,6 +394,7 @@ fn seal_with(
         complete: false,
         cleared: false,
     };
+    let device = state_device(journal)?;
     let mut identities = BTreeSet::new();
     for path in selected {
         let file = open(root, path)?;
@@ -371,7 +402,10 @@ fn seal_with(
             return Err(invalid("source seal file has aliases"));
         }
         let (identity, original_flags) = flags.inspect(&file)?;
-        if !identities.insert(identity.clone()) {
+        let key = identity
+            .key_on_device(device)
+            .ok_or_else(|| invalid("source seal file is outside the state volume"))?;
+        if !identities.insert(key) {
             return Err(invalid("source seal files alias each other"));
         }
         intent.entries.push(Entry {
@@ -426,22 +460,29 @@ fn unseal_with(journal: &Path, roots: &[&Path], flags: &impl Flags) -> io::Resul
     if intent.cleared {
         return Ok(());
     }
-    let mut pending: BTreeMap<_, _> = intent
+    // macOS may assign a different device number when the state volume is
+    // remounted. Older runners still expect the saved device in the journal.
+    // Match inode and birth time only for files on the current state volume.
+    let device = state_device(journal)?;
+    let mut pending: BTreeSet<_> = intent
         .entries
         .iter()
         .filter(|e| e.original_flags & IMMUTABLE == 0)
-        .map(|e| (e.identity.clone(), e))
+        .map(|e| e.identity.inode_key())
         .collect();
     for root in roots {
         if pending.is_empty() {
             break;
         }
         Dir::visit_owned_files(root, |dir, name, stat| {
-            let key = identity(stat);
-            if pending.contains_key(&key) {
+            let scanned = identity(stat);
+            let Some(key) = scanned.key_on_device(device) else {
+                return Ok(());
+            };
+            if pending.contains(&key) {
                 let file = dir.file(name, false)?;
                 let (opened, current) = flags.inspect(&file)?;
-                if opened != key {
+                if opened != scanned {
                     return Err(invalid("source inode changed during unseal"));
                 }
                 flags.set(&file, current & !IMMUTABLE)?;

@@ -1,5 +1,6 @@
 use super::*;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 
 struct Tree(PathBuf);
@@ -508,6 +509,46 @@ fn unseal_finds_target_moves_and_detached_quarantine_without_following_links() {
 }
 
 #[test]
+fn remounted_state_volume_unseals_relocated_quarantine_tree() {
+    let tree = Tree::new();
+    tree.file("jobs/job/src/source");
+    let staged = tree.0.join("jobs/job");
+    let quarantine = tree.0.join("quarantine/job");
+    let journal = tree.0.join("seals/job.json");
+    let flags = TestFlags::default();
+    seal_with(&journal, &staged, &["src/source".into()], &flags).unwrap();
+
+    // The inode still exists on the same volume, but the kernel assigned the
+    // volume a different device number when it mounted again.
+    let mut intent = Journal::load(&journal).unwrap().unwrap();
+    intent.entries[0].identity.device ^= 1;
+    intent.save(&journal).unwrap();
+    std::fs::create_dir_all(&quarantine).unwrap();
+    std::fs::rename(&staged, quarantine.join("3")).unwrap();
+
+    unseal_with(&journal, &[&staged, &quarantine], &flags).unwrap();
+    let file = File::open(quarantine.join("3/src/source")).unwrap();
+    assert_eq!(flags.inspect(&file).unwrap().1 & IMMUTABLE, 0);
+    require_cleared(&journal).unwrap();
+}
+
+#[test]
+fn recovery_key_rejects_matching_inode_and_birth_time_on_another_device() {
+    let recorded = Identity {
+        device: 10,
+        inode: 42,
+        birth_seconds: 123,
+        birth_nanos: 456,
+    };
+    let candidate = Identity {
+        device: 20,
+        ..recorded.clone()
+    };
+    assert_eq!(candidate.key_on_device(20), Some(recorded.inode_key()));
+    assert_eq!(candidate.key_on_device(30), None);
+}
+
+#[test]
 fn missing_or_replaced_inode_retains_obligation_and_does_not_clear_an_alias() {
     let tree = Tree::new();
     tree.file("job/src/source");
@@ -523,7 +564,8 @@ fn missing_or_replaced_inode_retains_obligation_and_does_not_clear_an_alias() {
     std::fs::rename(tree.0.join("job/src"), tree.0.join("outside")).unwrap();
     tree.file("job/src/source");
     std::os::unix::fs::symlink(tree.0.join("outside"), tree.0.join("job/alias")).unwrap();
-    assert!(unseal_with(&journal, &[&tree.0.join("job")], &flags).is_err());
+    let error = unseal_with(&journal, &[&tree.0.join("job")], &flags).unwrap_err();
+    assert_eq!(error.to_string(), "source seal identities missing: 1");
     assert!(!Journal::load(&journal).unwrap().unwrap().cleared);
     assert!(require_cleared(&journal).is_err());
     assert!(flags.values.borrow().values().all(|v| *v == IMMUTABLE));

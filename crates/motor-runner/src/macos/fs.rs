@@ -10,6 +10,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::ffi::{OsStrExt, OsStringExt},
+        unix::fs::MetadataExt,
     },
     path::{Component, Path},
 };
@@ -129,6 +130,9 @@ fn cv(value: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 impl Dir {
+    pub(super) fn device(&self) -> io::Result<u64> {
+        Ok(self.0.metadata()?.dev())
+    }
     pub(super) fn sync_directory(&self) -> io::Result<()> {
         self.0.sync_all()
     }
