@@ -385,6 +385,11 @@ impl Runtime {
         });
     }
 
+    /// The broker gives up on a job at its newest Run token's `exp` plus the
+    /// job limit plus 10 minutes: it settles the job as lost and refuses a
+    /// later usage report. A job that could not boot, run its whole limit and
+    /// report by then is refused here as never started, so a long wait on this
+    /// host never turns into unbilled work. Returns true when it refused.
     fn refuse_job_past_billing_window(host: &mut Host, job: &str, now_ms: u64) -> Result<bool> {
         let crate::config::HostSettings::PerJob(settings) = &host.settings else {
             return Ok(false);
