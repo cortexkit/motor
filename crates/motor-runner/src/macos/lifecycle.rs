@@ -719,6 +719,15 @@ impl Runtime {
         let Ok(_cleanup) = entry.cleanup.try_lock() else {
             return;
         };
+        // A retry can hold the entry after another cleanup removed its record.
+        // Check registration under the cleanup claim before writing anything.
+        let id = entry.owned.lock().unwrap().record.id;
+        if !self
+            .entry(id)
+            .is_some_and(|registered| std::ptr::eq(registered.as_ref(), entry))
+        {
+            return;
+        }
         entry.active.store(false, Ordering::Release);
         if let Err(error) = self.cleanup(root, entry) {
             let stopped = {

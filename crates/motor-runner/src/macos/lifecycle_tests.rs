@@ -184,6 +184,37 @@ fn source_read_only_requires_durable_completion_before_exposure_and_survives_cle
 }
 
 #[test]
+fn stale_cleanup_snapshot_does_not_recreate_a_retired_sealed_record() {
+    let scratch = ScratchDir::new("macos-stale-cleanup");
+    let root = scratch.join("state");
+    let runtime = new_runtime(Arc::new(Fake::default()));
+    let entry = begin(&runtime, &root, 0);
+    let id = entry.owned.lock().unwrap().record.id;
+    make_paths(&entry);
+    let journal = empty_seal_journal(&root, id, true);
+    let plan = super::super::source_seal::plan(Vec::new(), &Default::default()).unwrap();
+    runtime.record_sealed(&root, &entry, &plan).unwrap();
+
+    // Maintenance can retain the inactive entry while the cleanup thread
+    // finishes and removes its ownership record and cleared seal journal.
+    entry.active.store(false, Ordering::Release);
+    let snapshot = runtime.entry(id).unwrap();
+    let record_path = Runtime::record_path(&root, id);
+    runtime.finish(&root, &entry);
+    assert!(runtime.entry(id).is_none());
+    assert!(!record_path.exists());
+    assert!(!journal.exists());
+    assert_gone(&entry);
+
+    runtime.finish(&root, &snapshot);
+    assert!(!record_path.exists(), "stale retry recreated ownership");
+    assert!(!journal.exists());
+    assert_gone(&entry);
+    assert!(!snapshot.failed.load(Ordering::Acquire));
+    assert!(!runtime.degraded());
+}
+
+#[test]
 fn invalid_seal_journal_quarantines_before_any_tree_deletion_and_retries() {
     for content in [
         "broken",
