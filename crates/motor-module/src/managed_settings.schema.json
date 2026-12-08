@@ -28,6 +28,12 @@
       "type": "boolean",
       "x-ck-bound": "lower_only",
       "x-ck-ordering": [false, true],
+      "x-ck-safety": {
+        "open": { "value": true, "line": "Linux build jobs may ask for internet access" },
+        "balanced": { "value": true, "line": "Linux build jobs may ask for internet access" },
+        "careful": { "value": true, "line": "Linux build jobs may ask for internet access" },
+        "locked": { "value": true, "line": "Linux build jobs may ask for internet access" }
+      },
       "description": "Allow Linux jobs that ask for outbound internet access to use it. A job with network access can send anything it can read to the internet.",
       "default": false
     },
@@ -37,6 +43,12 @@
       "type": "boolean",
       "x-ck-bound": "lower_only",
       "x-ck-ordering": [false, true],
+      "x-ck-safety": {
+        "open": { "value": true, "line": "Linux build jobs can reach the internet" },
+        "balanced": { "value": true, "line": "Linux build jobs can reach the internet" },
+        "careful": { "value": false, "line": "Linux build jobs reach the internet only when they ask" },
+        "locked": { "value": false, "line": "Linux build jobs reach the internet only when they ask" }
+      },
       "description": "Give Linux jobs that don't say otherwise outbound internet access. Needs internet access for Linux jobs to be on. A job with network access can send anything it can read to the internet.",
       "default": false
     },
@@ -46,6 +58,12 @@
       "type": "boolean",
       "x-ck-bound": "raise_only",
       "x-ck-ordering": [false, true],
+      "x-ck-safety": {
+        "open": { "value": false, "line": "Any checkout can cancel any job" },
+        "balanced": { "value": true, "line": "Cancelling another checkout's job needs --force" },
+        "careful": { "value": true, "line": "Cancelling another checkout's job needs --force" },
+        "locked": { "value": true, "line": "Cancelling another checkout's job needs --force" }
+      },
       "description": "Ask for --force before cancelling a job that another checkout started.",
       "default": true
     },
@@ -62,6 +80,12 @@
       "type": "boolean",
       "x-ck-bound": "lower_only",
       "x-ck-ordering": [false, true],
+      "x-ck-safety": {
+        "open": { "value": true, "line": "Agents may send named Git-ignored files to build machines" },
+        "balanced": { "value": true, "line": "Agents may send named Git-ignored files to build machines" },
+        "careful": { "value": false, "line": "Files Git ignores never leave this computer" },
+        "locked": { "value": false, "line": "Files Git ignores never leave this computer" }
+      },
       "description": "Let callers explicitly name files Git ignores for a job to include. Ignored files that aren't named are never sent.",
       "default": false
     },

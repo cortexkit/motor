@@ -48,7 +48,15 @@ impl Declaration {
                 .expect("the embedded settings schema is JSON");
         document["properties"]["worktree_roots"]["default"] =
             serde_json::to_value(default_worktree_roots).map_err(io::Error::other)?;
-        let schema = Schema::new(document.clone()).map_err(|error| {
+        // The local subc-config version does not recognize x-ck-safety. The daemon
+        // validates the marks on the declaration, which keeps them intact.
+        let mut local_document = document.clone();
+        if let Some(properties) = local_document["properties"].as_object_mut() {
+            for property in properties.values_mut().filter_map(Value::as_object_mut) {
+                property.remove("x-ck-safety");
+            }
+        }
+        let schema = Schema::new(local_document).map_err(|error| {
             io::Error::other(format!(
                 "invalid managed settings schema at {}: {:?}",
                 error.path, error.code
@@ -302,6 +310,50 @@ mod tests {
             .unwrap();
         assert!(changed.linux_jobs_online_by_default);
         assert!(!changed.cancel_other_checkout_requires_force);
+    }
+
+    #[test]
+    fn declaration_advertises_safety_levels_without_changing_defaults() {
+        let request = declaration().request();
+        let settings = request.schema["properties"].as_object().unwrap();
+        let network =
+            json!({"value": true, "line": "Linux build jobs may ask for internet access"});
+        let online = json!({"value": true, "line": "Linux build jobs can reach the internet"});
+        let opt_in = json!({"value": false, "line": "Linux build jobs reach the internet only when they ask"});
+        let force =
+            json!({"value": true, "line": "Cancelling another checkout's job needs --force"});
+        let send_ignored = json!({"value": true, "line": "Agents may send named Git-ignored files to build machines"});
+        let keep_ignored =
+            json!({"value": false, "line": "Files Git ignores never leave this computer"});
+        let expected = json!({
+            "network_routing": {
+                "open": network, "balanced": network, "careful": network, "locked": network
+            },
+            "linux_jobs_online_by_default": {
+                "open": online, "balanced": online, "careful": opt_in, "locked": opt_in
+            },
+            "cancel_other_checkout_requires_force": {
+                "open": {"value": false, "line": "Any checkout can cancel any job"},
+                "balanced": force, "careful": force, "locked": force
+            },
+            "allow_named_ignored_files": {
+                "open": send_ignored, "balanced": send_ignored,
+                "careful": keep_ignored, "locked": keep_ignored
+            }
+        });
+        let marks: serde_json::Map<String, Value> = settings
+            .iter()
+            .filter_map(|(name, setting)| Some((name.clone(), setting.get("x-ck-safety")?.clone())))
+            .collect();
+        assert_eq!(Value::Object(marks), expected);
+
+        assert_eq!(settings["network_routing"]["default"], false);
+        assert_eq!(settings["linux_jobs_online_by_default"]["default"], false);
+        assert_eq!(
+            settings["cancel_other_checkout_requires_force"]["default"],
+            true
+        );
+        assert_eq!(settings["allow_named_ignored_files"]["default"], false);
     }
 
     #[test]
