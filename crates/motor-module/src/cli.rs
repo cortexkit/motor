@@ -206,6 +206,7 @@ pub struct RunArgs {
     pub siblings: Vec<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub timeout: u64,
+    pub queue_wait_limit_s: Option<u64>,
     pub cwd: Option<PathBuf>,
     pub command: Vec<String>,
     pub secret_file: Option<PathBuf>,
@@ -354,6 +355,19 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                     .ok_or_else(|| {
                         format!("--timeout needs a positive number of seconds, got {value:?}")
                     })?
+            }
+            OptionKey::QueueWait => {
+                parsed.queue_wait_limit_s = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|seconds| *seconds > 0)
+                        .ok_or_else(|| {
+                            format!(
+                                "--queue-wait needs a positive number of seconds, got {value:?}"
+                            )
+                        })?,
+                )
             }
             OptionKey::Memory => {
                 parsed.memory_mib = Some(
@@ -850,6 +864,9 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     }
     if let Some(memory_mib) = args.memory_mib {
         request = request.with_memory_mib(memory_mib);
+    }
+    if let Some(queue_wait_limit_s) = args.queue_wait_limit_s {
+        request = request.with_queue_wait_limit_s(queue_wait_limit_s);
     }
     if args.net {
         request = request.with_network(motor_protocol::Network::Outbound);
@@ -3139,6 +3156,7 @@ mod tests {
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
                     .collect(),
                 timeout: 90,
+                queue_wait_limit_s: None,
                 cwd: Some("/w".into()),
                 command: words("cargo test -p x"),
                 secret_file: None,
@@ -3317,6 +3335,85 @@ mod tests {
             .with_timeout(DEFAULT_TIMEOUT_SECS)
             .with_return_max_bytes(motor_protocol::RETURN_MAX_BYTES);
         assert_eq!(bytes, serde_json::to_vec(&legacy).unwrap());
+    }
+
+    #[test]
+    fn queue_wait_accepts_positive_seconds_in_spaced_and_inline_options() {
+        for (option, seconds) in [
+            ("--queue-wait 1", 1),
+            ("--queue-wait=1800", 1800),
+            ("--queue-wait 7200", 7200),
+        ] {
+            let Ok(Invocation::Run(args)) = parse_args(&words(&format!("{option} -- true"))) else {
+                panic!("expected a run for {option}")
+            };
+            assert_eq!(args.queue_wait_limit_s, Some(seconds));
+        }
+        let help = Command::Run.help();
+        assert!(help.contains("\n  --queue-wait N  "));
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--queue-wait N seconds the job may wait for a runner before it is refused (default 1800)"));
+    }
+
+    #[tokio::test]
+    async fn malformed_queue_wait_values_are_usage_errors() {
+        for value in ["0", "-1", "1.5", "many"] {
+            let input = words(&format!("--queue-wait {value} -- true"));
+            assert_eq!(
+                parse_args(&input),
+                Err(format!(
+                    "--queue-wait needs a positive number of seconds, got {value:?}"
+                ))
+            );
+            assert_eq!(
+                main_checked(&input, &crate::wsl::Checks::default()).await,
+                EXIT_USAGE
+            );
+        }
+        assert_eq!(
+            parse_args(&words("--queue-wait")),
+            Err("--queue-wait needs a value".into())
+        );
+    }
+
+    #[test]
+    fn queue_wait_flag_reaches_the_run_request() {
+        let scratch = cortexkit_test_support::ScratchDir::new("cli-queue-wait");
+        crate::snapshot::git(scratch.path(), &["init", "--quiet"]).unwrap();
+        let Ok(Invocation::Run(args)) = parse_args(&[
+            "--cwd".into(),
+            scratch.path().display().to_string(),
+            "--queue-wait".into(),
+            "7200".into(),
+            "--".into(),
+            "true".into(),
+        ]) else {
+            panic!("expected a run")
+        };
+        let request = build_request(&args).unwrap();
+        assert_eq!(request.queue_wait_limit_s, Some(7200));
+        let params = serde_json::to_value(&request).unwrap();
+        assert_eq!(params["queue_wait_limit_s"], 7200);
+    }
+
+    #[test]
+    fn omitted_queue_wait_leaves_the_request_field_absent() {
+        let scratch = cortexkit_test_support::ScratchDir::new("cli-queue-wait-omitted");
+        let root = fs::canonicalize(scratch.path()).unwrap();
+        crate::snapshot::git(&root, &["init", "--quiet"]).unwrap();
+        let Ok(Invocation::Run(args)) = parse_args(&[
+            "--cwd".into(),
+            root.display().to_string(),
+            "--".into(),
+            "true".into(),
+        ]) else {
+            panic!("expected a run")
+        };
+        assert_eq!(args.queue_wait_limit_s, None);
+        let request = build_request(&args).unwrap();
+        assert_eq!(request.queue_wait_limit_s, None);
+        let params = serde_json::to_value(&request).unwrap();
+        assert!(params.get("queue_wait_limit_s").is_none(), "{params}");
     }
 
     #[test]

@@ -857,6 +857,8 @@ before.
 default applies; a job that exceeds its limit is stopped. On Windows, the minimum
 job VM size in GiB. Not supported on macOS.
 
+`--queue-wait N`: seconds the job may wait for a runner before it is refused (default 1800).
+
 `--env NAME=VALUE` sets a build variable explicitly; nothing is inherited from
 the local shell. A name outside the [forwarded-variable rules](job-isolation.md#5-environment-from-the-caller)
 refuses the run before submission or upload (exit 200), rather than silently
