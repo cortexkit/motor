@@ -286,6 +286,7 @@ pub struct Host {
     job_residents: BTreeMap<String, jobs::residency::ResidentMemory>,
     pub(crate) job_vm_file_mib: Option<u64>,
     job_memory_logged: std::cell::Cell<Option<(u64, u64)>>,
+    pub(crate) job_memory_refused: bool,
     /// Reservations from admission and from the oldest boot-ready memory waiter.
     /// Restart recovery stops unbooted executions before accepting claims, so
     /// reservations and waiter state need not be stored.
@@ -343,6 +344,7 @@ impl Host {
             job_residents: BTreeMap::new(),
             job_vm_file_mib: None,
             job_memory_logged: std::cell::Cell::new(None),
+            job_memory_refused: false,
             job_memory_reservations: Default::default(),
             job_memory_waiters: BTreeMap::new(),
             job_memory_waiter_hold: None,
@@ -749,7 +751,11 @@ impl Host {
             return Err(RefusalCause::BoundedDrain.into());
         }
         if matches!(self.settings, crate::config::HostSettings::PerJob(_)) {
-            return self.claim_job(claims, now_ms);
+            let result = self.claim_job(claims, now_ms);
+            self.job_memory_refused |= result
+                .as_ref()
+                .is_err_and(|error| error.cause == RefusalCause::Memory);
+            return result;
         }
         if self.snapshot.revocations.contains_key(&claims.jti) {
             return Err(Refusal::Auth.into());

@@ -428,6 +428,8 @@ still holds it 60 seconds later. A running job, a waiting successor, quarantine,
 or recovery keeps the disk busy. Admission still queues a new job behind the
 attached VM until the disk is released. The change reaches the broker in the
 next heartbeat, sent as soon as the state changes. Recovery consumes capacity too.
+In per-job mode, after refusing a lease for lack of memory, the host sends its
+next heartbeat at once when its placeable memory is below what it last advertised.
 
 Tests: `stored_terminal_makes_attached_disk_idle_for_at_most_sixty_seconds`,
 `terminal_disk_still_queues_successor_until_vm_release`, and

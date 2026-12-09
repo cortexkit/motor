@@ -443,6 +443,7 @@ pub struct Heartbeats {
     runtime: Arc<Runtime>,
     last_heartbeat: u64,
     last_state: Option<Heartbeat>,
+    last_queued_memory: Option<u64>,
 }
 impl Heartbeats {
     pub fn new(runtime: Arc<Runtime>) -> Self {
@@ -450,6 +451,7 @@ impl Heartbeats {
             runtime,
             last_heartbeat: 0,
             last_state: None,
+            last_queued_memory: None,
         }
     }
     pub fn step(&mut self, now_ms: u64) -> Result<()> {
@@ -530,24 +532,34 @@ impl Heartbeats {
         }
         self.probe_memory(&tenants, now_ms, due || changed)?;
         let mut host = self.runtime.host.lock().expect("host lock");
-        let memory = if matches!(host.settings, crate::config::HostSettings::PerJob(_)) {
+        let per_job = matches!(host.settings, crate::config::HostSettings::PerJob(_));
+        let memory = if per_job {
             host.job_placeable_mem_mib(now_ms)
         } else {
             host.free_mem_mib(now_ms)
         };
         let heartbeat = host.heartbeat(now_ms, memory, healthy);
+        // A memory refusal can mean the broker is still placing against an
+        // older sample. Skip the refresh if we've already queued a low enough one.
+        let memory_stale = per_job
+            && host.job_memory_refused
+            && self
+                .last_queued_memory
+                .is_none_or(|last| heartbeat.free_mem_mib < last);
         let state = lifecycle_state(heartbeat.clone());
-        if due || self.last_state.as_ref() != Some(&state) {
+        if due || memory_stale || self.last_state.as_ref() != Some(&state) {
             // A body the broker would refuse with 400 is never queued. It is
             // checked again at the next interval or state change.
             if let Some(check) = crate::wire::heartbeat_violation(&heartbeat) {
                 tracing::error!(check, "heartbeat_invalid");
             } else {
                 host.queue_heartbeat(&self.runtime.host_id, &heartbeat, now_ms)?;
+                self.last_queued_memory = Some(heartbeat.free_mem_mib);
             }
             self.last_heartbeat = now_ms;
             self.last_state = Some(state);
         }
+        host.job_memory_refused = false;
         Ok(())
     }
 }

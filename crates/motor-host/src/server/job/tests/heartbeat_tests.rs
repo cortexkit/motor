@@ -437,6 +437,57 @@ fn advertised_job_memory_leaves_boot_reserve_for_admission() {
 }
 
 #[test]
+fn memory_refusal_queues_an_early_heartbeat_if_placeable_memory_dropped() {
+    let (runtime, _, _) = fixture();
+    let now = unix_ms();
+    let mut heartbeats = crate::broker::Heartbeats::new(runtime.clone());
+    let sample = |at, available| memory_sample(&mut runtime.host.lock().unwrap(), at, available);
+    let queued = || {
+        let host = runtime.host.lock().unwrap();
+        let request = host.snapshot.outbox.last().expect("queued heartbeat");
+        let heartbeat: motor_lease::Heartbeat = serde_json::from_slice(&request.body).unwrap();
+        (request.created_ms, heartbeat.free_mem_mib)
+    };
+    let refuse = |at| {
+        let logs = crate::test_logs::capture(|| {
+            let err = runtime
+                .host
+                .lock()
+                .unwrap()
+                .claim(claims(JOB), at)
+                .unwrap_err();
+            assert_eq!(err.refusal(), crate::state::Refusal::HostFull);
+        });
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("run_claim ") && line.contains("cause=\"memory\" ")),
+            "{logs:?}"
+        );
+    };
+
+    sample(now, 1_000);
+    heartbeats.step(now).unwrap();
+    assert_eq!(queued(), (now, 930));
+
+    sample(now + 1, 150);
+    heartbeats.step(now + 1).unwrap();
+    assert_eq!(queued(), (now, 930));
+
+    refuse(now + 2);
+    heartbeats.step(now + 2).unwrap();
+    assert_eq!(queued(), (now + 2, 80));
+
+    sample(now + 3, 140);
+    heartbeats.step(now + 3).unwrap();
+    assert_eq!(queued(), (now + 2, 80));
+
+    sample(now + 4, 155);
+    refuse(now + 4);
+    heartbeats.step(now + 4).unwrap();
+    assert_eq!(queued(), (now + 2, 80));
+}
+
+#[test]
 fn pre_vm_queue_diagnostics_do_not_name_a_foreign_account_holder() {
     let (runtime, _, _) = fixture();
     let first = claims(JOB);
