@@ -1259,6 +1259,11 @@ impl Client {
         self
     }
 
+    /// The job this client places, when it was built for one job.
+    fn job_id(&self) -> Option<Uuid> {
+        self.cancellation.as_ref().map(|(id, _, _)| *id)
+    }
+
     fn cancel_pending(&self) -> bool {
         self.cancellation
             .as_ref()
@@ -1469,10 +1474,19 @@ impl Client {
                 .and_then(|v| v.get("error"))
                 .and_then(|v| v.as_str())
                 .filter(|code| motor_lease::valid_name(code));
+            // The broker's optional `reason` (for example `workspace_busy`)
+            // tells a wait behind the job's own checkout from plain capacity.
+            let broker_reason = code
+                .as_ref()
+                .and_then(|v| v.get("reason"))
+                .and_then(|v| v.as_str())
+                .filter(|reason| motor_lease::valid_name(reason));
             tracing::info!(
                 path,
+                job_id = self.job_id().map(tracing::field::display),
                 http_status = status,
                 broker_code,
+                broker_reason,
                 "hosted broker refused"
             );
             *self.broker_code.lock().unwrap() = broker_code.map(str::to_owned);
