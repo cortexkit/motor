@@ -18,18 +18,26 @@ class DiskQuotaChecks(unittest.TestCase):
         observer = ast.parse(disk_quota.OBSERVER)
         allowance = next(node for node in ast.walk(observer) if isinstance(node, ast.Assign)
                          and ast.unparse(node.targets[0]) == "before['physical_allowance_bytes']")
-        for root, xfs, expected in ((108107579392, 140 << 30, 82270666752),
-                                    (140 << 30, 108107579392, 82270666752),
-                                    (24 << 30, 140 << 30, 0), (140 << 30, 24 << 30, 0)):
+        cases = (
+            (108107579392, 140 << 30, 81627889664, 82270666752),
+            (140 << 30, 108107579392, 82270666752, 82270666752),
+            # Free space and installed cap logged by the reflink seed job.
+            (109843361792, 153753858048, 83350040576, 84006449152),
+            (24 << 30, 140 << 30, 0, 0),
+            (140 << 30, 24 << 30, 0, 0),
+        )
+        for root, xfs, cap, physical_allowance in cases:
             with self.subTest(root=root, xfs=xfs), \
                  patch.object(os, 'statvfs', side_effect=lambda path: Mock(
-                     f_bavail=root if path == '/' else xfs, f_frsize=1)), \
+                     f_bavail=(root if path == '/' else xfs) // 4096, f_frsize=4096)), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 exec(compile(quota_adversarial.CAPACITY, '<capacity>', 'exec'), {})
-                self.assertEqual(json.loads(output.getvalue())['cap_bytes'], expected)
+                self.assertEqual(json.loads(output.getvalue()), {
+                    'cap_bytes': cap, 'baseline_bytes': max(0, cap - (8 << 30) - (256 << 20)),
+                })
                 scope = {'before': dict(root_free_bytes=root, xfs_free_bytes=xfs)}
                 exec(compile(ast.Module(body=[allowance], type_ignores=[]), '<observer-allowance>', 'exec'), scope)
-                self.assertEqual(scope['before']['physical_allowance_bytes'], expected)
+                self.assertEqual(scope['before']['physical_allowance_bytes'], physical_allowance)
 
     def test_full_fill_continues_past_32gib_until_refusal(self):
         more = next(node for node in ast.walk(ast.parse(disk_quota.JOB_SOURCE))

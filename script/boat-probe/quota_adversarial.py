@@ -27,7 +27,12 @@ import json, os
 def free(path):
     value = os.statvfs(path)
     return value.f_bavail * value.f_frsize
-cap = max(0, min(free('/'), free('/var/lib/motor-boat')) - 24 * 1024**3 - 64 * 1024**2)
+mib = 1024**2
+floor = 24 * 1024**3 + 64 * mib
+root = free('/')
+# Match the runner's whole-MiB holdback for XFS metadata on the root disk.
+holdback = (max(0, root - floor) // 128 + mib - 1) // mib * mib
+cap = max(0, min(root - holdback, free('/var/lib/motor-boat')) - floor) // 512 * 512
 print(json.dumps(dict(cap_bytes=cap, baseline_bytes=max(0, cap - 8 * 1024**3 - 256 * 1024**2))))
 '''
 
