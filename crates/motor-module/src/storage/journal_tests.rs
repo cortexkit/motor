@@ -927,7 +927,13 @@ fn rollback_fixture(root: &Path) -> (Storage, Uuid, Value) {
                 run_ms: 0,
             });
             hosted.workspace_slot = Some(3);
-            hosted.lease_request = Some(checkout_copies::tests::lease_body(id));
+            // The rollback reader rejects wire members introduced after its
+            // lease schema. Test the job metadata extension with a body it
+            // already supports.
+            let mut lease = checkout_copies::tests::lease_body(id);
+            lease.allow_spill = None;
+            lease.queue_key = None;
+            hosted.lease_request = Some(lease);
         })
         .unwrap();
     let expected = durable_value(root).unwrap();

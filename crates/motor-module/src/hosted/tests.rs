@@ -972,6 +972,21 @@ async fn hosted_home_and_mixed_siblings_preserve_lease_body_and_spill_policy() {
                 } else {
                     baseline = Some(body);
                 }
+                // This fixture stops at connecting, before the runner could
+                // write a terminal. End each job so the next uses the same
+                // checkout hash and only the sibling spelling changes.
+                drop(channel);
+                storage
+                    .local_terminal(TerminalRecord::new(
+                        id,
+                        Outcome::RefusedBeforeStart {
+                            reason: RefusalReason::RequestRejected,
+                        },
+                        0,
+                        0,
+                        0,
+                    ))
+                    .unwrap();
             }
         }
     }
