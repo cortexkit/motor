@@ -1271,7 +1271,7 @@ class ParityTests(unittest.TestCase):
                                   parity.differences(self.manifest, actual, role=role))
 
     def test_zip_is_required_on_every_linux_role(self):
-        # CKDESK release packaging shells out to `zip`, so every Linux job
+        # Release packaging scripts shell out to `zip`, so every Linux job
         # image carries it next to `unzip`.
         self.assertIn('zip', self.manifest['apt_packages']['required'])
         for role in ('build-server', 'boat', 'tenant'):
