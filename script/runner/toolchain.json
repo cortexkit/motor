@@ -124,6 +124,7 @@
       "xvfb": "2:21.1.22-1ubuntu1.3",
       "xxd": "2:9.1.2141-1ubuntu4.9",
       "xz-utils": "5.8.3-1ubuntu0.1",
+      "zip": "3.0-15ubuntu3",
       "zstd": "1.5.7+dfsg-3"
     },
     "required": [
@@ -151,6 +152,7 @@
       "curl",
       "ca-certificates",
       "unzip",
+      "zip",
       "xz-utils",
       "zstd",
       "file",

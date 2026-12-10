@@ -867,6 +867,7 @@ def main():
     }.items()}
     run("pkg-config", "--exists", "alsa", capture=True)
     run("test", "-f", "/usr/include/alsa/asoundlib.h", capture=True)
+    run("zip", "-v", capture=True)
     inventory.update(revision=args.revision, runner_sha256=digest("/usr/local/bin/motor-runner"),
                       cargo_seed=seed_inventory, tool_home=home, boat_base_layout=base_layout,
                       root_owned_paths=owned,

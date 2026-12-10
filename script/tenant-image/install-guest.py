@@ -423,6 +423,7 @@ def verify(pins):
     run("python3", "-c", "from PIL import Image, ImageChops", capture=True)
     run("pkg-config", "--exists", "alsa", capture=True)
     run("test", "-f", "/usr/include/alsa/asoundlib.h", capture=True)
+    run("zip", "-v", capture=True)
     inventory["nextest"] = run("cargo", "nextest", "--version", capture=True)
     run("systemd-analyze", "verify", "/etc/systemd/system/motor-tenant-agent.service",
         "/etc/systemd/system/motor-net-rules.service", "/etc/systemd/system/motor-image-check.service",

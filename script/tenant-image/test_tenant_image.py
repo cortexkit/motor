@@ -93,6 +93,7 @@ class ImageTests(unittest.TestCase):
         self.assertIn('cmake', install[4:])
         self.assertIn('gdb', install[4:])
         self.assertIn('elfutils', install[4:])
+        self.assertIn('zip', install[4:])
         self.assertIn('libasound2-dev', install[4:])
         self.assertIn('pkg-config', install[4:])
         self.assertIn('python3-pil', install[4:])
@@ -110,6 +111,10 @@ class ImageTests(unittest.TestCase):
         source = (HERE / 'install-guest.py').read_text()
         self.assertIn('run("pkg-config", "--exists", "alsa"', source)
         self.assertIn('run("test", "-f", "/usr/include/alsa/asoundlib.h"', source)
+
+    def test_guest_verify_checks_zip_on_path(self):
+        source = (HERE / 'install-guest.py').read_text()
+        self.assertIn('run("zip", "-v"', source)
 
     def test_mirror_override_is_used_for_installs_but_never_shipped(self):
         pins = {'debian_snapshot': '20261016T000000Z', 'debian_suite': 'trixie'}

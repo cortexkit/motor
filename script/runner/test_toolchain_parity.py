@@ -1270,6 +1270,18 @@ class ParityTests(unittest.TestCase):
                     self.assertIn(f'missing apt package: {package}',
                                   parity.differences(self.manifest, actual, role=role))
 
+    def test_zip_is_required_on_every_linux_role(self):
+        # CKDESK release packaging shells out to `zip`, so every Linux job
+        # image carries it next to `unzip`.
+        self.assertIn('zip', self.manifest['apt_packages']['required'])
+        for role in ('build-server', 'boat', 'tenant'):
+            with self.subTest(role=role):
+                actual = self.observed_host(role)
+                self.assertEqual([], parity.differences(self.manifest, actual, role=role))
+                del actual['apt_packages']['zip']
+                self.assertIn('missing apt package: zip',
+                              parity.differences(self.manifest, actual, role=role))
+
     def test_python3_venv_is_required_only_on_boat_and_tenant_roles(self):
         manifest = self.manifest
         self.assertNotIn('python3-venv', manifest['apt_packages']['required'])
