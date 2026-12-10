@@ -1652,7 +1652,7 @@ machine-time meter per run window) are recorded in D1 only, until a billing rule
     `tenant` (string, the cache tenant's subject, e.g. `acct:<ULID>`), `endpoint` (string),
     `region` (string), `bucket` (string), `prefix` (string), `storage_class` (string) and
     `enabled` (boolean). `prefix` equals `"tenant/" + tenant.replace(":", "-") + "/"`, e.g.
-    `tenant/acct-01KXJJHK4V6DB42W1YAN2XD9QN/`. The broker installs a cache tenant's files only
+    `tenant/acct-01JTESTACCT00000000000000N/`. The broker installs a cache tenant's files only
     into that tenant's own sandboxes.
   - **Generations.** `read-key` and `config.json` carry the same `generation` value, an opaque
     string the runner only compares for equality and never orders. A generation is immutable

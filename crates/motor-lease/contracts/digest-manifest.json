@@ -9,9 +9,9 @@
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "872279810d9170bb7120be75e920f34bd5df4fa7aab421f33efee84f4666f7f0",
+      "sha256": "cebdc223cea3df8844939751b833ad84cb09a47fbd1607ed10974d7599eed07f",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "e443dc513d8e693e53b18b705b06204243625630",
+      "source_commit": "42d755a04c5a1e8f46cb18b8045a4463f3135403",
       "source_path": "docs/runners-contract.md",
       "canonical": true
     },
