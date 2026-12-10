@@ -2,8 +2,8 @@ use super::*;
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
 
-const TENANT: &str = "acct:01KXJJHK4V6DB42W1YAN2XD9QN";
-const PREFIX: &str = "tenant/acct-01KXJJHK4V6DB42W1YAN2XD9QN/";
+const TENANT: &str = "acct:01JTESTACCT00000000000000N";
+const PREFIX: &str = "tenant/acct-01JTESTACCT00000000000000N/";
 
 /// A provisioning directory in scratch, written the way producers write it:
 /// each file to a temporary name in the same directory, chmodded, then renamed.

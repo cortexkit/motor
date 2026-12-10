@@ -40,7 +40,7 @@ async fn hosted_check_returns_only_nonsecret_claims_with_switch_off() {
     tracing::warn!("hosted check log capture active");
     // The worker token's claim set from the runners contract: account, device,
     // iat, exp, aud and jti.
-    let payload = motor_lease::base64url(serde_json::to_vec(&serde_json::json!({"aud":"cortexkit-runners", "account":"01KXJJHK4V6DB42W1YAN2XD9QN", "device":"not-for-output-device", "jti":"not-for-output-jti", "iat":1,"exp":u64::MAX,"secret":"not-for-output"})).unwrap().as_slice());
+    let payload = motor_lease::base64url(serde_json::to_vec(&serde_json::json!({"aud":"cortexkit-runners", "account":"01JTESTACCT00000000000000N", "device":"not-for-output-device", "jti":"not-for-output-jti", "iat":1,"exp":u64::MAX,"secret":"not-for-output"})).unwrap().as_slice());
     let jwt = format!("secret-header.{payload}.secret-signature");
     let vault = FakeVault::new(vec![Ok(token(&jwt))]);
     let result = check_with_probe(
@@ -63,7 +63,7 @@ async fn hosted_check_returns_only_nonsecret_claims_with_switch_off() {
         assert!(!output.contains(secret));
         assert!(!logs.text().contains(secret));
     }
-    assert!(output.contains("01KXJJHK4V6DB42W1YAN2XD9QN"));
+    assert!(output.contains("01JTESTACCT00000000000000N"));
     assert!(logs.text().contains("hosted check log capture active"));
 }
 

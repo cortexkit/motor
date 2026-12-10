@@ -223,7 +223,7 @@ fn fixed_path_boot_config(roots: &[&str]) -> config::Config {
     config.job_vms = Some(config::JobVms {
         workspace_disk_max_bytes: Some(u64::MAX - 511),
         fixed_path_repositories: std::collections::BTreeMap::from([(
-            "acct:01KXJJHK4V6DB42W1YAN2XD9QN".into(),
+            "acct:01JTESTACCT00000000000000N".into(),
             roots.iter().map(|root| (*root).into()).collect(),
         )]),
         uid_base: 500000,
@@ -245,7 +245,7 @@ fn fixed_path_boot_validation_refuses_three_long_roots_and_names_account() {
         config.validate_resources().unwrap_err(),
         config.validate().unwrap_err(),
     ] {
-        assert!(error.0.contains("acct:01KXJJHK4V6DB42W1YAN2XD9QN"));
+        assert!(error.0.contains("acct:01JTESTACCT00000000000000N"));
         assert!(error.0.contains("1638 bytes"), "{error}");
         assert!(error.0.contains("1536-byte command-line budget"), "{error}");
         assert!(error.0.contains("'*' or fewer roots"), "{error}");
@@ -257,7 +257,7 @@ fn fixed_path_boot_validation_refuses_three_long_roots_and_names_account() {
 fn fixed_path_boot_validation_measures_lists_larger_than_the_runner_argument_limit() {
     let root = format!("/{}", "x".repeat(17 * 1024));
     let error = fixed_path_boot_config(&[&root]).validate().unwrap_err();
-    assert!(error.0.contains("acct:01KXJJHK4V6DB42W1YAN2XD9QN"));
+    assert!(error.0.contains("acct:01JTESTACCT00000000000000N"));
     assert!(error.0.contains("job VM boot arguments are"), "{error}");
     assert!(error.0.contains("1536-byte command-line budget"), "{error}");
     assert!(error.0.contains("'*' or fewer roots"), "{error}");

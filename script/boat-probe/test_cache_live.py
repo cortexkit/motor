@@ -24,9 +24,9 @@ finally:
     sys.path.pop(0)
 
 # A fake pair in the contract's shape. These strings are not credentials.
-FAKE = {'generation': 'gen-7', 'tenant': 'acct-01KXJJHK4V6DB42W1YAN2XD9QN',
+FAKE = {'generation': 'gen-7', 'tenant': 'acct-01JTESTACCT00000000000000N',
         'endpoint': 'https://store.example.test', 'region': 'de', 'bucket': 'motor-cache',
-        'prefix': 'tenant/acct-01KXJJHK4V6DB42W1YAN2XD9QN/', 'storage_class': 'STANDARD',
+        'prefix': 'tenant/acct-01JTESTACCT00000000000000N/', 'storage_class': 'STANDARD',
         'enabled': True, 'access_key_id': 'FAKEACCESSKEYID', 'secret_access_key': 'FAKESECRETKEY'}
 
 # sccache 0.18 serializes ServerInfo; counts and adv_counts describe the same hits.
@@ -50,7 +50,7 @@ class InputTests(unittest.TestCase):
             root = write_inputs(Path(tmp))
             config, key = cache_live.read_inputs(root / 'config.json', root / 'read-key')
         self.assertEqual(config['generation'], key['generation'])
-        self.assertEqual(config['prefix'], 'tenant/acct-01KXJJHK4V6DB42W1YAN2XD9QN/')
+        self.assertEqual(config['prefix'], 'tenant/acct-01JTESTACCT00000000000000N/')
 
     def test_an_extra_member_a_generation_mismatch_or_a_non_boolean_switch_is_refused(self):
         import tempfile

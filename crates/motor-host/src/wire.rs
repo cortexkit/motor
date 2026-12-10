@@ -166,7 +166,7 @@ mod tests {
             free_mem_mib: 87846,
             queued: 0,
             warm: vec![WarmVm {
-                tenant: "acct:01KXJJHK4V6DB42W1YAN2XD9QN".into(),
+                tenant: "acct:01JTESTACCT00000000000000N".into(),
                 workspace_key_hash: "A".repeat(43),
                 vm: "vm-1".into(),
                 busy: false,
@@ -258,11 +258,11 @@ mod tests {
             Some("warm workspace_key_hash is not 43 base64url characters")
         );
         for (tenant, valid) in [
-            ("acct:01KXJJHK4V6DB42W1YAN2XD9QN", true),
-            ("acct:81KXJJHK4V6DB42W1YAN2XD9QN", false),
-            ("acct:01KXJJHK4V6DB42W1YAN2XD9QL", false),
-            ("acct:01kxjjhk4v6db42w1yan2xd9qn", false),
-            ("01KXJJHK4V6DB42W1YAN2XD9QN", false),
+            ("acct:01JTESTACCT00000000000000N", true),
+            ("acct:81JTESTACCT00000000000000N", false),
+            ("acct:01JTESTACCT00000000000000L", false),
+            ("acct:01jtestacct00000000000000n", false),
+            ("01JTESTACCT00000000000000N", false),
         ] {
             let mut body = heartbeat();
             body.warm[0].tenant = tenant.into();

@@ -11,7 +11,7 @@ use crate::remote_cache::provisioning::{derived_prefix, Generation, HostRole, Ke
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
 
-pub(crate) const TENANT: &str = "acct:01KXJJHK4V6DB42W1YAN2XD9QN";
+pub(crate) const TENANT: &str = "acct:01JTESTACCT00000000000000N";
 pub(crate) const BUCKET: &str = "fleet-cache";
 const CLASS: &str = "EXPRESS_ONEZONE";
 /// What the fake store puts in error bodies; it must never reach a tool.
@@ -2327,7 +2327,7 @@ async fn a_binding_never_signs_for_another_cache_tenant() {
     assert_eq!(h.get(&reader, &s3("k")).await.status, 200);
     let seen = h.store.seen_count();
     // The active generation moves to another cache tenant.
-    let other = "acct:01KXJJHK4V6DB42W1YAN2XD9QM";
+    let other = "acct:01JTESTACCT00000000000000M";
     h.generations.set(Some(generation("2", other)));
     assert_eq!(h.get(&reader, &s3("k")).await.status, 404);
     assert_eq!(h.put(&writer, &s3("k"), b"v").await.status, 503);
