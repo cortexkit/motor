@@ -53,6 +53,7 @@ fn retired_spill_marker_is_compatible_across_store_rewrites() {
         hosted_code: Option<String>,
         #[serde(default)]
         spill_wait_ms: Option<u64>,
+        lease_request: Option<motor_lease::LeaseRequest>,
     }
 
     let scratch = ScratchDir::new("retired-spill-marker");
@@ -60,6 +61,9 @@ fn retired_spill_marker_is_compatible_across_store_rewrites() {
     let id = Uuid::now_v7();
     let mut hosted = crate::HostedJobState::new(&crate::Config::default());
     hosted.hosted_code = Some("hosted_provisioning".into());
+    let mut lease = checkout_copies::tests::lease_body(id);
+    lease.queue_key = None;
+    hosted.lease_request = Some(lease.clone());
     let mut old_job = serde_json::to_value(Job {
         hosted: Some(hosted),
         local_terminal: Some(terminal(id)),
@@ -69,6 +73,7 @@ fn retired_spill_marker_is_compatible_across_store_rewrites() {
     old_job["hosted"]["spill_wait_ms"] = json!(45_000);
     let old: OldHostedState = serde_json::from_value(old_job["hosted"].clone()).unwrap();
     assert_eq!(old.spill_wait_ms, Some(45_000));
+    assert_eq!(old.lease_request.as_ref(), Some(&lease));
     fs::write(
         &path,
         serde_json::to_vec(&json!({"jobs": {id.to_string(): old_job}, "snapshots": {}})).unwrap(),
@@ -77,13 +82,15 @@ fn retired_spill_marker_is_compatible_across_store_rewrites() {
 
     let storage = Storage::open(scratch.path()).unwrap();
     let recovered = storage.job(id).unwrap().hosted.unwrap();
+    assert_eq!(recovered.workspace_slot, None);
     assert_eq!(
         recovered.hosted_code.as_deref(),
         Some("hosted_provisioning")
     );
     storage
         .hosted_update(id, |state| {
-            state.hosted_code = Some("hosted_capacity".into())
+            state.hosted_code = Some("hosted_capacity".into());
+            state.workspace_slot = Some(3);
         })
         .unwrap();
 
@@ -93,9 +100,11 @@ fn retired_spill_marker_is_compatible_across_store_rewrites() {
     for saved in [from_journal, from_checkpoint] {
         let hosted = &saved["jobs"][id.to_string()]["hosted"];
         assert!(hosted.get("spill_wait_ms").is_none());
+        assert_eq!(hosted["workspace_slot"], 3);
         let old: OldHostedState = serde_json::from_value(hosted.clone()).unwrap();
         assert_eq!(old.spill_wait_ms, None);
         assert_eq!(old.hosted_code.as_deref(), Some("hosted_capacity"));
+        assert_eq!(old.lease_request.as_ref(), Some(&lease));
     }
 }
 
@@ -912,10 +921,13 @@ fn rollback_fixture(root: &Path) -> (Storage, Uuid, Value) {
             job.pending_cancel = true;
             job.terminal_delivered_at_ms = None;
             job.retain_until_ms = Some(1);
-            job.hosted.as_mut().unwrap().pending_finish = Some(crate::hosted::placement::Finish {
+            let hosted = job.hosted.as_mut().unwrap();
+            hosted.pending_finish = Some(crate::hosted::placement::Finish {
                 outcome: "lost".into(),
                 run_ms: 0,
             });
+            hosted.workspace_slot = Some(3);
+            hosted.lease_request = Some(checkout_copies::tests::lease_body(id));
         })
         .unwrap();
     let expected = durable_value(root).unwrap();
@@ -1066,6 +1078,12 @@ fn assert_old_client(root: &Path, id: Uuid, expected: &Value) {
     let mut expected_job = expected["jobs"][id.to_string()].clone();
     assert_eq!(actual_job["pending_cancel"], true);
     assert_eq!(actual_job["hosted"]["run_sent"], true);
+    assert_eq!(expected_job["hosted"]["workspace_slot"], 3);
+    assert!(actual_job["hosted"].get("workspace_slot").is_none());
+    expected_job["hosted"]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace_slot");
     assert!(
         actual.get("_journal").is_none(),
         "old attach must actually rewrite the compatible JSON"
@@ -1097,7 +1115,13 @@ fn assert_old_client(root: &Path, id: Uuid, expected: &Value) {
     }
     let reopened = Storage::open(root).unwrap();
     assert!(reopened.job(id).unwrap().pending_cancel);
-    assert!(reopened.job(id).unwrap().hosted.unwrap().run_sent());
+    let hosted = reopened.job(id).unwrap().hosted.unwrap();
+    assert!(hosted.run_sent());
+    assert_eq!(hosted.workspace_slot, None);
+    assert_eq!(
+        hosted.lease_request.unwrap().workspace_key_hash,
+        checkout_copies::tests::lease_body(id).workspace_key_hash
+    );
     assert!(reopened.job(id).unwrap().retain_until_ms.unwrap() > 1);
 }
 

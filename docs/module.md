@@ -106,7 +106,8 @@ runner's queue, or once it finishes, progress shows the queue status again.
 After `Accepted` and until `Started`, an opted-in caller also receives
 display-only `queue_wait` progress each time what the queued job waits on
 changes, and never while it stays the same. `waiting_on` is `checkout` when
-another job holds this checkout, `sibling_checkout` for a sibling checkout,
+another job holds the same checkout on Windows or macOS, or the same copy of
+the checkout on hosted Linux. It is `sibling_checkout` for a sibling checkout,
 `capacity` for runner permits and other capacity waits, `memory`, or
 `checkout_disk`; it is absent for any other wait. `blocker_job_id` names the
 job holding the checkout, and only ever a job of the same account. A job that
@@ -840,8 +841,11 @@ its output, and exits with its status. It works only when `admit_direct_exec`
 is `true` in the configuration file ([Configuration](#configuration)).
 While a hosted Linux job waits for a lease, `ck motor run` reports `queued: waiting
 for a free Linux server` on stderr, with the broker's reason when available.
-If the checkout is busy, `ck motor run` instead says `waiting for an earlier job on this checkout`,
-and `ck motor attach --status` shows the same wait in `waiting_on`.
+Hosted Linux jobs from one checkout run on up to four server-side copies of the
+checkout. When all four are busy, `ck motor run` says
+`waiting for an earlier job on this checkout` while waiting for a checkout copy,
+and `ck motor attach --status` shows the same wait in `waiting_on`. Windows and
+macOS run one job per checkout.
 
 `--return-path PATH` writes a file returned by the job back to the local
 checkout. Returned files from Linux and macOS keep their executable bit.

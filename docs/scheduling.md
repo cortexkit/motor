@@ -129,8 +129,8 @@ Tests: `the_unit_limit_is_clamped_to_the_slice_and_never_above_it`,
 
 ## Queue order
 
-A workspace runs one job at a time. Its oldest waiting job is its head; the
-dispatcher chooses among heads:
+On Windows and macOS, a checkout runs one job at a time. Its oldest waiting job
+is its head; the dispatcher chooses among heads:
 
 1. Gate jobs (direct `ck motor run` jobs, marked only when both sides negotiated
    the `gate_jobs` capability), in arrival order. Test:
@@ -152,8 +152,10 @@ so priority can reorder only that tenant's jobs, never another tenant's jobs.
 Explicit repository routes still take precedence. Gates retain their 30-minute
 queue budget; `no_host_fits` returns a typed refusal rather than sending the job
 to a direct runner.
-For any hosted Linux job, waiting for the broker to report that a busy checkout is free again
-does not spend its queue-wait budget, whether the limit is explicit or the 30-minute default.
+Hosted Linux jobs from one checkout run on up to four server-side copies of the
+checkout and wait for a checkout copy only when all four are busy. Waiting for
+the broker to report that a busy checkout copy is free again does not spend the
+job's queue-wait budget, whether the limit is explicit or the 30-minute default.
 Tests: `fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark`,
 `linux_exec_refusals_and_followups_never_reach_a_direct_runner`,
 `relay_preserves_gate_capability_and_run_mark_for_the_tenant`,

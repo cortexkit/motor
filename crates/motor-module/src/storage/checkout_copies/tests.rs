@@ -1,0 +1,152 @@
+use super::*;
+use cortexkit_test_support::ScratchDir;
+use motor_protocol::{Outcome, TerminalRecord};
+use serde_json::Value;
+
+pub(crate) fn lease_body(id: Uuid) -> LeaseRequest {
+    LeaseRequest {
+        job_id: id.to_string(),
+        vcpus: 2,
+        platform: "linux-x64".into(),
+        net: false,
+        workspace_key_hash: motor_lease::base64url(&[1; 32]),
+        repo_hash: motor_lease::base64url(&[2; 32]),
+        placement_hint: None,
+        avoid_host: None,
+        timeout_s: 30,
+        requester_jwk: motor_lease::RequesterJwk::from_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key(),
+        ),
+        allow_spill: Some(true),
+        mem_mib: None,
+        placement: None,
+        queue_key: Some(id.to_string()),
+    }
+}
+
+fn assign(storage: &Storage, checkout: &str, expected: Option<u8>) -> Uuid {
+    let id = Uuid::now_v7();
+    storage.create(id, 30, None, None, false).unwrap();
+    storage
+        .hosted_route(id, crate::HostedJobState::new(&crate::Config::default()))
+        .unwrap();
+    let hashes = workspace_hashes(&[4; 32], checkout).unwrap();
+    let mut body = lease_body(id);
+    storage
+        .assign_checkout_copy(id, checkout, hashes.clone(), &mut body)
+        .unwrap();
+    let state = storage.job(id).unwrap().hosted.unwrap();
+    assert_eq!(state.workspace_slot, expected);
+    assert_eq!(state.lease_request, Some(body.clone()));
+    assert_eq!(
+        body.workspace_key_hash,
+        hashes[usize::from(expected.unwrap_or(1) - 1)]
+    );
+    id
+}
+
+#[test]
+fn checkout_copies_choose_lowest_least_loaded_and_free_at_terminal() {
+    let scratch = ScratchDir::new("checkout-copies");
+    let storage = Storage::open(&scratch.join("state")).unwrap();
+    let checkout = scratch.path().to_str().unwrap();
+    let first = assign(&storage, checkout, None);
+    let second = assign(&storage, checkout, Some(2));
+    assign(&storage, checkout, Some(3));
+    assign(&storage, checkout, Some(4));
+    assign(&storage, checkout, None); // All copies equally loaded.
+    assign(&storage, checkout, Some(2)); // Copies 2-4 are least loaded.
+
+    storage
+        .local_terminal(TerminalRecord::new(
+            second,
+            Outcome::Exit { code: 0 },
+            0,
+            0,
+            0,
+        ))
+        .unwrap();
+    assign(&storage, checkout, Some(2)); // Copy 2's count drops into the lowest tie.
+
+    let other = scratch.join("another");
+    std::fs::create_dir(&other).unwrap();
+    assign(&storage, other.to_str().unwrap(), None);
+    storage
+        .local_terminal(TerminalRecord::new(
+            first,
+            Outcome::Exit { code: 0 },
+            0,
+            0,
+            0,
+        ))
+        .unwrap();
+    let history = std::fs::read_dir(scratch.join("state/history"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    let text = std::fs::read_to_string(history).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["job_id"], second.to_string());
+    assert_eq!(rows[0]["checkout_copy"], 2);
+    assert_eq!(rows[1]["job_id"], first.to_string());
+    assert!(rows[1].get("checkout_copy").is_none());
+}
+
+#[test]
+fn checkout_copy_counts_and_lease_bodies_survive_store_reopen() {
+    let scratch = ScratchDir::new("checkout-copy-reopen");
+    let root = scratch.join("state");
+    let checkout = scratch.path().to_str().unwrap();
+    let storage = Storage::open(&root).unwrap();
+    assign(&storage, checkout, None);
+    let second = assign(&storage, checkout, Some(2));
+    let body = storage
+        .job(second)
+        .unwrap()
+        .hosted
+        .unwrap()
+        .lease_request
+        .unwrap();
+    storage.shutdown().unwrap();
+    drop(storage);
+
+    let storage = Storage::open(&root).unwrap();
+    let saved = storage.job(second).unwrap().hosted.unwrap();
+    assert_eq!(saved.workspace_slot, Some(2));
+    assert_eq!(
+        saved.lease_request.unwrap().workspace_key_hash,
+        body.workspace_key_hash
+    );
+    assign(&storage, checkout, Some(3));
+}
+
+#[test]
+fn checkout_copy_assignment_logs_alt_copy_and_total_in_flight_once() {
+    let scratch = ScratchDir::new("checkout-copy-assignment-log");
+    let storage = Storage::open(&scratch.join("state")).unwrap();
+    let logs = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(logs.clone());
+    let checkout = scratch.path().to_str().unwrap();
+    assign(&storage, checkout, None);
+    let second = assign(&storage, checkout, Some(2));
+    let text = logs.text();
+    let assignments: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("hosted checkout copy assigned"))
+        .collect();
+    let [assignment] = assignments.as_slice() else {
+        panic!("expected one assignment: {text}")
+    };
+    assert!(assignment.contains("INFO"), "{assignment}");
+    assert!(
+        assignment.contains(&format!("job_id={second}")),
+        "{assignment}"
+    );
+    assert!(assignment.contains("checkout_copy=2"), "{assignment}");
+    assert!(assignment.contains("in_flight=2"), "{assignment}");
+}

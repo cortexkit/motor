@@ -107,6 +107,56 @@ async fn fleet_linux_default_platform_jobs_allow_hosted_spill() {
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_jobs_from_the_same_checkout_request_different_copies() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let broker = crate::hosted::test_http::Http::with_concurrent_reply(move |path, _| {
+        let barrier = barrier.clone();
+        async move {
+            // Neither job can become terminal until the other sends its lease.
+            if path == "/v1/leases" {
+                tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                    .await
+                    .unwrap();
+            }
+            (401, br#"{"error":"auth"}"#.to_vec())
+        }
+    })
+    .await;
+    let (scratch, repo) = committed_repo();
+    let mut config = config(&h);
+    config.broker_url = Some(broker.url.clone());
+    let peer = Arc::new(DirectPeer(AtomicUsize::new(0)));
+    let motor = test_motor(config, &scratch.0.join("state"), peer.clone()).unwrap();
+    let (first, second) = (
+        motor.run(request(&repo)).unwrap(),
+        motor.run(request(&repo)).unwrap(),
+    );
+    let ids = [first.job_id, second.job_id];
+    let _ = tokio::join!(records(first), records(second));
+    let slots = ids.map(|id| motor.hosted_state(id).unwrap().workspace_slot);
+    assert!(
+        matches!(slots, [None, Some(2)] | [Some(2), None]),
+        "{slots:?}"
+    );
+    {
+        let requests = broker.requests.lock().unwrap();
+        let bodies: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| path == "/v1/leases")
+            .map(|(_, body)| body)
+            .collect();
+        let [one, two] = bodies.as_slice() else {
+            panic!("expected two lease requests, got {bodies:?}")
+        };
+        assert_ne!(one["workspace_key_hash"], two["workspace_key_hash"]);
+        assert_eq!(one["repo_hash"], two["repo_hash"]);
+    }
+    assert_eq!(peer.0.load(Ordering::SeqCst), 0);
+    motor.close().await;
+}
+
 // These missing checkout paths check routing before snapshotting; executing /home checkouts needs a tenant VM test.
 #[tokio::test]
 async fn home_and_users_requests_select_hosted_routes_without_direct_contact() {

@@ -412,6 +412,7 @@ MiB. Usage above the reservation (`mem_over_mib_ms`) is still measured above
 
 Same-workspace jobs queue until the disk is detached; quarantined disks refuse
 claims as `host_full`.
+The server treats each checkout copy as an ordinary workspace disk.
 Admission reserves at most 64 distinct job workspace disk attachments, the same
 limit as the warm list. A queued job reserves its disk's slot before boot, so
 simultaneous claims cannot exceed the limit. The 64th disk can be admitted; at

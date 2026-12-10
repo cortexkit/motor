@@ -1795,9 +1795,12 @@ async fn consume<C: ExecClient + ?Sized>(
                         .as_ref()
                         .map(crate::hosted::placement::terminal_placement)
                         .unwrap_or_else(|| "first_party/unknown".to_owned());
+                    let copy = state
+                        .workspace_slot
+                        .map_or_else(String::new, |n| format!(", checkout copy {n}"));
                     let _ = writeln!(
                         err,
-                        "ck motor {name}: placement: {placement}, max runtime: {} s",
+                        "ck motor {name}: placement: {placement}{copy}, max runtime: {} s",
                         state.max_runtime_s.unwrap_or_default()
                     );
                 }
@@ -4385,13 +4388,19 @@ mod hosted_cli_tests {
 
     #[tokio::test]
     async fn accepted_hosted_placement_uses_provider_and_preserves_first_party_output() {
-        for (placement, expected) in [
+        for (placement, workspace_slot, expected) in [
             (
                 Some(("boat:allocation", Some("bx_63zeabdp"))),
+                None,
                 "boat/bx_63zeabdp",
             ),
-            (Some(("test-host", None)), "first_party/test-host"),
-            (None, "first_party/unknown"),
+            (Some(("test-host", None)), None, "first_party/test-host"),
+            (
+                Some(("ovh-1", None)),
+                Some(2),
+                "first_party/ovh-1, checkout copy 2",
+            ),
+            (None, None, "first_party/unknown"),
         ] {
             let id = Uuid::now_v7();
             let accepted = motor_protocol::Accepted::new(id, 0);
@@ -4401,6 +4410,7 @@ mod hosted_cli_tests {
                     host: host.into(),
                     vm: vm.map(str::to_owned),
                 }),
+                workspace_slot,
                 max_runtime_s: Some(60),
                 ..crate::HostedJobState::default()
             })

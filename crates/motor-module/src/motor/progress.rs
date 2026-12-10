@@ -17,6 +17,7 @@ pub(crate) const UPDATE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct Phase {
+    checkout_copy: Option<u8>,
     kind: ProgressPhase,
     started: Instant,
     upload: Option<UploadCount>,
@@ -144,6 +145,7 @@ impl Reporter {
     pub(crate) fn initial(&self, windows_memory_detail: Option<String>) -> StreamRecord {
         self.record(
             &Phase {
+                checkout_copy: None,
                 kind: ProgressPhase::PlacementWait,
                 started: Instant::now(),
                 upload: None,
@@ -163,6 +165,10 @@ impl Reporter {
 
     pub(crate) fn phase(&self, kind: ProgressPhase) {
         self.phase_with_windows_placement_detail(kind, None);
+    }
+
+    pub(crate) fn hosted_connect(&self, checkout_copy: Option<u8>) {
+        self.set_phase(ProgressPhase::Connect, None, checkout_copy);
     }
 
     pub(super) fn windows_placement_detail(&self) -> Option<WindowsPlacementDetail> {
@@ -199,15 +205,28 @@ impl Reporter {
         kind: ProgressPhase,
         windows_placement_detail: Option<WindowsPlacementDetail>,
     ) {
+        self.set_phase(kind, windows_placement_detail, None);
+    }
+
+    fn set_phase(
+        &self,
+        kind: ProgressPhase,
+        windows_placement_detail: Option<WindowsPlacementDetail>,
+        checkout_copy: Option<u8>,
+    ) {
         self.phase.send_if_modified(|current| {
             if let Some(phase) = current.as_mut().filter(|phase| phase.kind == kind) {
-                if phase.windows_placement_detail != windows_placement_detail {
+                if phase.windows_placement_detail != windows_placement_detail
+                    || phase.checkout_copy != checkout_copy
+                {
                     phase.windows_placement_detail = windows_placement_detail;
+                    phase.checkout_copy = checkout_copy;
                     return true;
                 }
                 return false;
             }
             *current = Some(Phase {
+                checkout_copy,
                 kind,
                 started: Instant::now(),
                 upload: None,
@@ -228,6 +247,7 @@ impl Reporter {
         // The timer samples the counter; chunks do not wake the display task.
         let sent = Arc::new(AtomicU64::new(0));
         self.phase.send_replace(Some(Phase {
+            checkout_copy: None,
             kind: ProgressPhase::Upload,
             started: Instant::now(),
             upload: Some(UploadCount {
@@ -316,7 +336,10 @@ impl Reporter {
                 ProgressPhase::PlacementWait => {
                     Some(format!("waiting for a host with {} free vCPUs", self.vcpus))
                 }
-                ProgressPhase::Connect => Some("connecting to a runner".into()),
+                ProgressPhase::Connect => Some(match phase.checkout_copy {
+                    Some(copy) => format!("connecting to a runner, checkout copy {copy}"),
+                    None => "connecting to a runner".into(),
+                }),
                 ProgressPhase::Upload => Some(match upload {
                     Some((sent, total)) => Self::upload_detail(sent, total),
                     None => "uploading inputs".into(),
@@ -498,7 +521,25 @@ impl Reporter {
 
 #[cfg(test)]
 mod tests {
-    use super::Reporter;
+    use super::{ProgressPhase, Reporter, StreamRecord};
+
+    #[test]
+    fn hosted_connect_names_only_nondefault_checkout_copies() {
+        let progress = Reporter::new(true, 2);
+        for (copy, expected) in [
+            (None, "connecting to a runner"),
+            (Some(2), "connecting to a runner, checkout copy 2"),
+        ] {
+            progress.hosted_connect(copy);
+            let phase = progress.phase.borrow();
+            let StreamRecord::Progress(record) = progress.record(phase.as_ref().unwrap(), None)
+            else {
+                panic!("expected progress")
+            };
+            assert_eq!(record.phase(), &ProgressPhase::Connect);
+            assert_eq!(record.detail(), Some(expected));
+        }
+    }
 
     #[test]
     fn upload_detail_rounds_sent_down_and_total_up_in_readable_units() {

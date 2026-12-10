@@ -122,14 +122,16 @@ its account on read-only virtio-pmem with DAX, and a writable workspace disk on
 virtio-blk. Virtio-pmem exposes a file-backed persistent-memory device; direct
 access (DAX) maps its toolchain pages without a second guest page-cache copy.
 The disk is keyed by account and workspace hash and attached to only
-one VM at a time. Preparation and the command run inside that VM, using the
+one VM at a time. Hosted Linux jobs from one checkout run on up to four
+server-side copies of the checkout, each with its own workspace hash.
+Preparation and the command run inside the VM, using the
 tenant runner and the systemd sandbox in [job-isolation.md](docs/job-isolation.md).
 There is no separate bundle drive, root job account or container privilege.
 
 Admission reserves permits, boot memory, disk growth, image generation and replay
-space before `lease_ok`. Same-workspace jobs queue behind the attached disk;
-unclean disks are quarantined until a recovery VM succeeds or the disk is
-deleted. The host never mounts or parses guest-written disks. Host memory
+space before granting a lease. Jobs with the same workspace hash queue behind
+the attached disk; unclean disks are quarantined until a recovery VM succeeds
+or the disk is deleted. The host never mounts or parses guest-written disks. Host memory
 pressure is handled with measured guest-RAM residency and balloons, not guest
 capacity reports.
 
@@ -210,8 +212,9 @@ by the operator tests in the [server gate](docs/server-gate.md).
   installs, compile-cache fills and Windows preparation use locked inputs,
   offline where possible, and never run package lifecycle scripts as the
   runner. Jobs only read the shared compile cache.
-- **One job per workspace at a time.** Jobs for the same checkout queue behind
-  each other; parallel work needs separate checkouts (worktrees).
+- **One job per checkout copy at a time.** A hosted Linux job waits for a
+  checkout copy only when all four are busy. Windows and macOS run one job per
+  checkout.
 - **Same filesystem for reflinks.** Workspaces are made from mirrors with
   copy-on-write file clones (reflinks, `FICLONE`), so mirrors, workspaces and
   build folders must share one filesystem that supports them, such as XFS;

@@ -493,6 +493,28 @@ async fn hosted_salt_keeps_domain_separated_hashes_without_a_file() {
     );
 }
 
+#[test]
+fn checkout_copy_hashes_preserve_copy_one_and_separate_stable_copies() {
+    let scratch = Scratch::new();
+    let salt = [13; 32];
+    let path = scratch.0.to_str().unwrap();
+    let hashes = crate::storage::checkout_copies::workspace_hashes(&salt, path).unwrap();
+    assert_eq!(hashes[0], keyed_hash(&salt, "ck-ws-v1", path).unwrap());
+    assert_eq!(
+        hashes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
+    let again = crate::storage::checkout_copies::workspace_hashes(
+        &salt,
+        &format!("{}/.", scratch.0.display()),
+    )
+    .unwrap();
+    assert_eq!(again, hashes);
+}
+
 async fn seed_running(h: &Harness, scratch: &Scratch, terminal: Option<TerminalRecord>, id: Uuid) {
     let storage = stored(scratch, id, h.route.clone());
     let (_, lease) = Client::new(h.route.clone())

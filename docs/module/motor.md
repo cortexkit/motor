@@ -187,7 +187,7 @@ ck motor run: queued: waiting for memory
 ck motor run: started
 ```
 
-When another job of yours is using the same checkout, the line names that job, when it started and its time limit. Run parallel jobs from separate checkouts: a checkout runs one job at a time.
+On Windows and macOS, when another job of yours holds the checkout, the line can name that job, when it started and its time limit. Hosted Linux jobs from one checkout run on up to four server-side copies of the checkout. A job waits for a checkout copy only when all four are busy.
 
 ## Features
 
@@ -197,7 +197,7 @@ When another job of yours is using the same checkout, the line names that job, w
 - **Size limit.** Untracked files may total at most 2 GiB across the checkout and its siblings. Tracked files don't count toward this. A larger snapshot is refused before anything is uploaded, and the refusal names the three largest files.
 - **Results.** Each job reports its output, its outcome, and the paths the command changed in the checkout. Up to 64 files named in `return_paths` come back with the result, even when the job was cancelled or reached its timeout. Returned files may total 256 KiB by default, or 10 MiB for callers that ask for larger returns, which `ck motor run` does.
 - **Job history.** A finished job can be reattached or checked for 24 hours. Returned files are kept for at least an hour after the job ends, so a reattach within that hour gets them again.
-- **One job per checkout at a time.** Jobs from the same checkout wait for each other. Use separate checkouts, such as agent task worktrees, to run jobs in parallel.
+- **Parallel jobs.** Hosted Linux jobs can run on up to four server-side checkout copies. Windows and macOS run one job per checkout.
 
 ### Linux
 

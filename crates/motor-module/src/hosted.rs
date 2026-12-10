@@ -147,6 +147,8 @@ pub struct HostedJobState {
         serialize_with = "store_lease_request"
     )]
     pub(crate) lease_request: Option<LeaseRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_slot: Option<u8>,
     /// Keep the key beside the strict lease body so older clients can open the store.
     /// They retire unsent jobs on restart without requesting another lease; release
     /// only needs the lease job ID, not the queue key.
@@ -879,11 +881,19 @@ fn allowed_path(path: &Path) -> bool {
         && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
 pub(crate) fn keyed_hash(salt: &[u8; 32], domain: &str, path: &str) -> io::Result<String> {
+    let [hash] = keyed_hashes(salt, [domain], path)?;
+    Ok(hash)
+}
+pub(crate) fn keyed_hashes<const N: usize>(
+    salt: &[u8; 32],
+    domains: [&str; N],
+    path: &str,
+) -> io::Result<[String; N]> {
     let canonical = std::fs::canonicalize(path)?;
     let canonical = canonical
         .to_str()
         .ok_or_else(|| io::Error::other("path is not UTF-8"))?;
-    Ok(keyed_hash_input(salt, &format!("{domain}\n{canonical}")))
+    Ok(domains.map(|domain| keyed_hash_input(salt, &format!("{domain}\n{canonical}"))))
 }
 fn keyed_hash_input(salt: &[u8; 32], input: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(salt).expect("HMAC accepts a 32-byte key");
@@ -1722,21 +1732,25 @@ impl Client {
                 body
             })
         });
-        let mut body = match stored_request {
+        let (mut body, first_hashes) = match stored_request {
             // The broker hashes placement_hint. Replay legacy requests unchanged
             // (apart from requester_jwk below), even if they contain a cached hint:
             // clearing it could turn an in-flight lease into job_conflict.
-            Some(request) => request,
+            Some(request) => (request, None),
             None => {
                 // Only configured hints may opt into an explicit-only host.
                 // Workspace affinity belongs to the broker's current warm inventory,
                 // matched by workspace_key_hash, not a previous job's placement.
+                let hashes = crate::storage::checkout_copies::workspace_hashes(
+                    &salt,
+                    &request.workspace_key,
+                )
+                .map_err(|_| Error::Path)?;
                 let mut body = lease_body(
                     id,
                     request,
                     (
-                        keyed_hash(&salt, "ck-ws-v1", &request.workspace_key)
-                            .map_err(|_| Error::Path)?,
+                        hashes[0].clone(),
                         keyed_hash(&salt, "ck-repo-v1", &request.repository_root)
                             .map_err(|_| Error::Path)?,
                     ),
@@ -1748,7 +1762,7 @@ impl Client {
                 // The caller's UUID is 36 ASCII hex digits and hyphens. Unlike
                 // the lease job ID, it does not change on a capacity re-book.
                 body.queue_key = Some(id.to_string());
-                body
+                (body, Some(hashes))
             }
         };
         // Older clients cannot decode placement in a stored lease body. Restore
@@ -1775,12 +1789,15 @@ impl Client {
         // Restart recovery rotates the booking ID before entering this loop.
         let key = requester()?;
         body.requester_jwk = RequesterJwk::from_key(&key.verifying_key());
-        storage
-            .hosted_update(id, |state| {
+        if let Some(hashes) = first_hashes {
+            storage.assign_checkout_copy(id, &request.workspace_key, hashes, &mut body)
+        } else {
+            storage.hosted_update(id, |state| {
                 state.lease_queue_key.clone_from(&body.queue_key);
                 state.lease_request = Some(body.clone());
             })
-            .map_err(|_| Error::Broker)?;
+        }
+        .map_err(|_| Error::Broker)?;
         'lease_requests: loop {
             if self.cancel_pending() {
                 return Err(Error::Cancelled);
@@ -1926,7 +1943,7 @@ impl Client {
             }
             tracing::info!(job_id = %id, attempt, transport = if lease.ssh.is_some() { "ssh" } else { "tls" },
                 "hosted connect started");
-            self.progress.phase(motor_protocol::ProgressPhase::Connect);
+            self.progress.hosted_connect(state.workspace_slot);
             let connected = self
                 .while_placing(self.connect(runner_id, &lease, &key, motor_lease::Purpose::Run))
                 .await?;

@@ -1,3 +1,4 @@
+pub(crate) mod checkout_copies;
 mod compaction;
 pub(crate) mod history;
 mod journal;

@@ -298,6 +298,8 @@ struct Line {
     #[serde(skip_serializing_if = "Option::is_none")]
     place: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    checkout_copy: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     vcpus: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_mib: Option<u64>,
@@ -364,6 +366,7 @@ impl Line {
                     .filter(|name| !name.is_empty())
                     .cloned()
             }),
+            checkout_copy: hosted.and_then(|r| r.workspace_slot),
             vcpus: pending.vcpus,
             memory_mib: pending.memory_mib.or(granted),
             network: pending.network,
