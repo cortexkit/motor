@@ -11,7 +11,7 @@ fn store(bucket: &str) -> StoreIdentity {
     StoreIdentity {
         endpoint: "https://s3.example.invalid".into(),
         bucket: bucket.into(),
-        prefix: "tenant/acct-01KXJJHK4V6DB42W1YAN2XD9QN/".into(),
+        prefix: "tenant/acct-01JTESTACCT00000000000000N/".into(),
     }
 }
 

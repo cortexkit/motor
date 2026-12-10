@@ -562,7 +562,7 @@ fn configured_fixed_paths_are_included_in_the_early_boot_budget() {
 
 #[test]
 fn fixed_path_validation_worst_case_bounds_real_job_boot_lines() {
-    let account = "acct:01KXJJHK4V6DB42W1YAN2XD9QN";
+    let account = "acct:01JTESTACCT00000000000000N";
     let nonce = "0".repeat(REMOTE_CACHE_DRIVE_NONCE_BYTES * 2);
     for ceiling in [Some(4 << 30), Some(1024 << 30), Some(u64::MAX - 511), None] {
         let mut settings = fixed_path_settings(json!({

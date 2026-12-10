@@ -445,7 +445,7 @@ async fn isolated_tenant_cache_denials_survive_later_credentials_and_attach() {
         .into_iter()
         .enumerate()
     {
-        let other = "acct:01KXJJHK4V6DB42W1YAN2XD9QP";
+        let other = "acct:01JTESTACCT00000000000000P";
         if cause == "keyless" {
             fs::remove_file(h.layout.key_path(KeyRole::Write)).unwrap();
             h.cache.watch.reread();
