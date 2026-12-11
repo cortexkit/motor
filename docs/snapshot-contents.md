@@ -119,7 +119,8 @@ Linux it is read-only unless `return_paths` names it. Tests:
 ## 3. What stays out
 
 3.1. Untracked files that an ignore rule excludes stay on the caller's machine
-unless the caller names them and they pass rule 2.6. Tests:
+unless the caller names them and they pass rule 2.6. The job's working folder
+must be in the snapshot, or the run is refused before upload. Tests:
 `failed_bundle_deletes_temporary_refs_and_ignored_files_never_transfer`
 (`safety.rs`), `named_ignored_file_enters_snapshot_with_bytes_and_mode`
 (`workspace_capture.rs`).

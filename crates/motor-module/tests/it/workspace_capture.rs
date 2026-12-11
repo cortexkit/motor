@@ -172,6 +172,23 @@ async fn named_ignored_files_disabled_refuses_before_capture_or_upload() {
 }
 
 #[tokio::test]
+async fn cwd_in_untracked_snapshot_directory_runs_from_that_directory() {
+    use super::recovery::{collect, terminal};
+    use motor_protocol::Outcome;
+
+    let f = Fixture::new(Cut::None, 28).await;
+    let cwd = f.key.join("nested/working folder");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(cwd.join("untracked-marker"), "present").unwrap();
+
+    let motor = f.motor();
+    let mut request = f.request("test -f untracked-marker");
+    request.cwd = cwd.to_str().unwrap().into();
+    let records = collect(motor.run(request).unwrap()).await;
+    assert_eq!(terminal(&records).outcome, Outcome::Exit { code: 0 });
+}
+
+#[tokio::test]
 async fn named_ignored_file_enters_snapshot_with_bytes_and_mode() {
     use super::recovery::{collect, terminal};
     use motor_protocol::{Frame, Outcome};
@@ -179,20 +196,23 @@ async fn named_ignored_file_enters_snapshot_with_bytes_and_mode() {
 
     let mut f = Fixture::new(Cut::None, 28).await;
     f.config.allow_named_ignored_files = true;
-    let path = "ignored data, [literal]*?.bin";
+    let file = "data, [literal]*?.bin";
+    let path = format!("ignored/{file}");
     for checkout in [&f.main, &f.key] {
         fs::write(checkout.join(".gitignore"), "ignored*\n").unwrap();
-        fs::write(checkout.join(path), b"main-checkout content").unwrap();
+        fs::create_dir(checkout.join("ignored")).unwrap();
+        fs::write(checkout.join(&path), b"main-checkout content").unwrap();
     }
     fs::write(f.key.join("ignored non-selected"), b"not sent").unwrap();
     let bytes = [0, 255, b'b', b'\n'];
-    fs::write(f.key.join(path), bytes).unwrap();
-    fs::set_permissions(f.key.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(f.key.join(&path), bytes).unwrap();
+    fs::set_permissions(f.key.join(&path), fs::Permissions::from_mode(0o755)).unwrap();
     snapshot::git(&f.key, &["config", "core.filemode", "true"]).unwrap();
 
     let motor = f.motor();
-    let mut request = f.request(&format!("test -x '{path}'"));
-    request.ignored_files = vec![path.into()];
+    let mut request = f.request(&format!("test -x '{file}'"));
+    request.cwd = f.key.join("ignored").to_str().unwrap().into();
+    request.ignored_files = vec![path.clone()];
     let records = collect(motor.run(request).unwrap()).await;
     assert_eq!(terminal(&records).outcome, Outcome::Exit { code: 0 });
     let tree = f
@@ -208,7 +228,7 @@ async fn named_ignored_file_enters_snapshot_with_bytes_and_mode() {
         .expect("runner did not receive a snapshot tree");
     let entry = snapshot::git(
         &f.key,
-        &["--literal-pathspecs", "ls-tree", &tree, "--", path],
+        &["--literal-pathspecs", "ls-tree", &tree, "--", &path],
     )
     .unwrap();
     assert!(entry.starts_with("100755 blob "), "{entry}");

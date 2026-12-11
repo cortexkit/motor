@@ -12,27 +12,35 @@ impl Motor {
         let config = self.config.clone();
         let r = request.clone();
         let valid = tokio::task::spawn_blocking(move || {
-            snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)
+            snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)?;
+            Path::new(&r.cwd)
+                .strip_prefix(&r.workspace_key)
+                .map(|relative| relative.components().collect::<PathBuf>())
+                .map_err(|_| io::Error::other("cwd is outside workspace key"))
         })
         .await
         .map_err(io::Error::other)?;
-        if let Err(error) = valid {
-            tracing::warn!(job_id = %id, check = %error, "workspace key refused");
-            self.refused(
-                id,
-                RefusalReason::WorkspaceKeyRejected,
-                None,
-                Some(error.to_string()),
-                tx,
-            )
-            .await?;
-            return Ok(None);
-        }
+        let relative_cwd = match valid {
+            Ok(relative_cwd) => relative_cwd,
+            Err(error) => {
+                tracing::warn!(job_id = %id, check = %error, "workspace key refused");
+                self.refused(
+                    id,
+                    RefusalReason::WorkspaceKeyRejected,
+                    None,
+                    Some(error.to_string()),
+                    tx,
+                )
+                .await?;
+                return Ok(None);
+            }
+        };
         let config = self.config.clone();
         let r = request.clone();
         let parent = self.spool_root.clone();
         let storage = self.storage.clone();
         let cache = self.git_dependency_cache.clone();
+        let cwd = relative_cwd.clone();
         let snapshots = tokio::task::spawn_blocking(move || {
             // Read named files from the selected worktree, not the main checkout.
             let named =
@@ -50,15 +58,37 @@ impl Motor {
                     &named,
                 )
                 .and_then(|snapshots| {
+                    if !snapshot_contains_cwd(&snapshots.main, &cwd)? {
+                        return Ok(None);
+                    }
                     snapshots
                         .with_fetched_git_dependencies(&cache, r.network == Some(Network::Outbound))
+                        .map(Some)
                 }),
             )
         })
         .await
         .map_err(io::Error::other)?;
         let snapshots = match snapshots {
-            Ok(Ok(snapshots)) => snapshots,
+            Ok(Ok(Some(snapshots))) => snapshots,
+            Ok(Ok(None)) => {
+                let cwd = relative_cwd.display();
+                // Hosted refusals already log the detail in refused_terminal.
+                if self.hosted_state(id).is_none() {
+                    tracing::warn!(job_id = %id, %cwd, "job working folder is not in the snapshot");
+                }
+                self.refused(
+                    id,
+                    RefusalReason::WorkspaceKeyRejected,
+                    None,
+                    Some(format!(
+                        "working folder {cwd} is not in the snapshot: it is git-ignored or holds no files the snapshot includes; run from a folder with files in the snapshot"
+                    )),
+                    tx,
+                )
+                .await?;
+                return Ok(None);
+            }
             Err(detail) => {
                 self.refused(
                     id,
@@ -92,6 +122,22 @@ impl Motor {
             .save_snapshot(id, serde_json::to_value(snapshots.capture())?)?;
         Ok(Some(snapshots))
     }
+}
+
+fn snapshot_contains_cwd(main: &snapshot::Snapshot, cwd: &Path) -> Result<bool, snapshot::Failure> {
+    if cwd.as_os_str().is_empty() {
+        return Ok(true);
+    }
+    let entry = snapshot::output_bytes(
+        snapshot::command(&main.path)
+            .args(["--literal-pathspecs", "ls-tree", "-z", &main.commit, "--"])
+            .arg(cwd),
+    )
+    .map_err(|_| snapshot::Failure {
+        tree_hash: Some(main.tree_hash.clone()),
+        check: "cannot read the working folder from the snapshot tree".into(),
+    })?;
+    Ok(entry.starts_with(b"040000 tree "))
 }
 
 pub(super) fn snapshot_refusal_detail(

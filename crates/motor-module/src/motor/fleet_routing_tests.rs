@@ -469,6 +469,45 @@ async fn pinned_placement_takes_precedence_over_the_fleet_route() {
 }
 
 #[tokio::test]
+async fn fleet_cwd_missing_from_snapshot_is_refused_before_lease_or_contact() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let mut request = request(&repo);
+    let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let motor = test_motor(config(&h), &scratch.0.join("state"), peer.clone()).unwrap();
+    std::fs::write(repo.join(".gitignore"), "/ignored/\n").unwrap();
+    std::fs::create_dir_all(repo.join("ignored/nested")).unwrap();
+    std::fs::write(repo.join("ignored/nested/file"), "not sent").unwrap();
+    std::fs::create_dir(repo.join("empty")).unwrap();
+
+    for path in ["ignored/nested", "empty"] {
+        request.cwd = Path::new(&request.workspace_key)
+            .join(path)
+            .to_str()
+            .unwrap()
+            .into();
+        let (_, terminal) = records(motor.run(request.clone()).unwrap()).await;
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::WorkspaceKeyRejected,
+            },
+            "{path}"
+        );
+        assert_eq!(terminal.ran, Some(Ran::None));
+        assert_eq!(terminal.bundle_bytes, 0);
+        assert_eq!(
+            terminal.refusal_detail.as_deref(),
+            Some(format!("working folder {path} is not in the snapshot: it is git-ignored or holds no files the snapshot includes; run from a folder with files in the snapshot").as_str())
+        );
+    }
+    assert!(lease_bodies(&h).is_empty());
+    assert!(h.client_hellos.lock().unwrap().is_empty());
+    assert_eq!(peer.0.load(Ordering::SeqCst), 0);
+    motor.close().await;
+}
+
+#[tokio::test]
 async fn fleet_network_keeps_the_opt_in_before_capture_or_contact() {
     for enabled in [false, true] {
         let h = Harness::new(Behavior::CompleteRun).await;
