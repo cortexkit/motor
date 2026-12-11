@@ -485,6 +485,7 @@ The Hyper-V job VM has 4 vCPUs. Its memory is set per machine at install time:
 8–16 GiB in 1 GiB increments (default 8 GiB). An update keeps the installed
 value unless the operator supplies `-MemoryMiB`. Jobs cannot choose the VM's memory.
 A minimum memory request selects a runner; it does not resize the VM.
+The job VM has a fixed 16 GiB page file, so memory above the VM's RAM pages to disk.
 
 When a job states more memory than any answering Windows runner's VM has, and
 at least one runner doesn't answer, the job keeps waiting until its queue limit,

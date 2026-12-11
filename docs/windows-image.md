@@ -121,6 +121,7 @@ administrator, randomizes local passwords and runs, in order:
    `C:\build\provision\winagent.sha256`.
 
 Windows Error Reporting keeps up to 10 VM-local minidumps in `C:\CrashDumps`, readable by the job account.
+The job VM has a fixed 16 GiB page file, so memory above the VM's RAM pages to disk.
 
 The baseline downloads the official x86_64 Windows cargo-nextest 0.9.152
 `tar.gz` release while the image has network access, verifies its pinned SHA-256

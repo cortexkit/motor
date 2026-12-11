@@ -52,6 +52,8 @@ function New-ServiceFixture {
         if ((Get-PSDrive MotorGuest).Root -ne (Join-Path $Root 'c')) { throw 'Fixture drive isolation failed' }
         Set-Location MotorGuest:\
         $global:f = @{ rotations=0; reboots=0; stops=0; tasks=@{}; started=@(); seed=$true; searchCode=2; downloadCode=2; installCode=2; itemCode=2; pending=$false; offered=$true; calls=@() }
+        $global:computerSystem = [pscustomobject]@{AutomaticManagedPagefile=$false}
+        $global:pageFile = [pscustomobject]@{Name='MotorGuest:\pagefile.sys'; AllocatedBaseSize=16384}
         Set-Content S:\bootstrap.ps1 $Bootstrap
         Set-Content S:\finalize-job-baseline.ps1 $Finalizer
         New-Item S:\job-baseline,S:\hyperv-spike -ItemType File | Out-Null
@@ -60,7 +62,20 @@ function New-ServiceFixture {
         Set-Content S:\PowerShell-7.6.7-win-x64.zip 'fixture zip'
         Set-Content S:\setup-guest.ps1 'param([switch]$JobBaseline); if (-not $JobBaseline) { throw "mode lost" }; $global:f.calls += "guest"'
         Set-Content S:\setup-job-baseline.ps1 'param([switch]$HyperVSpike); if (-not $HyperVSpike) { throw "Hyper-V mode lost" }; $global:f.calls += "baseline"'
-        function global:Get-Volume { if (-not $global:f.seed) { throw 'Seed reread during resume' }; [pscustomobject]@{DriveLetter='S'} }
+        function global:Get-Volume {
+            param($DriveLetter)
+            if ($DriveLetter -eq 'C') { return [pscustomobject]@{SizeRemaining=48GB} }
+            if (-not $global:f.seed) { throw 'Seed reread during resume' }
+            [pscustomobject]@{DriveLetter='S'}
+        }
+        function global:Get-CimInstance {
+            param($ClassName)
+            switch ($ClassName) {
+                Win32_ComputerSystem { return $global:computerSystem }
+                Win32_PageFileUsage { return $global:pageFile }
+                default { throw "Unexpected CIM class: $ClassName" }
+            }
+        }
         function global:Get-NetAdapter { [pscustomobject]@{InterfaceDescription='Hyper-V'; Status='Up'} }
         function global:Set-LocalUser { $global:f.rotations++ }
         function global:Disable-LocalUser {}
@@ -196,11 +211,35 @@ Check ($global:f.stops -eq 0) 'Pre-update completion powered off instead of cont
 '@
         $null = Invoke-ServiceFixture $f '& C:\build\provision\finalize-job-baseline.ps1'
         $null = Invoke-ServiceFixture $f @'
+Check ($global:f.reboots -eq 2 -and $global:f.stops -eq 0) 'Finalizer did not reboot for the page file with no updates offered'
+Check (-not (Test-Path C:\build\provision\finalized)) 'Final marker written before the page-file reboot'
+Check ($global:f.tasks.ContainsKey('MotorFinalize')) 'Final task removed before the page-file reboot'
+'@
+        $null = Invoke-ServiceFixture $f '& C:\build\provision\finalize-job-baseline.ps1'
+        $null = Invoke-ServiceFixture $f @'
 Check (Test-Path C:\build\provision\finalized) 'Final marker missing'
 Check ($global:f.stops -eq 1) 'Final pass did not power off'
 Check (-not $global:f.tasks.ContainsKey('MotorFinalize')) 'Final task left behind'
 '@
     } finally { Close-ServiceFixture $f }
+}
+foreach ($change in @{
+    'automatic' = '$global:computerSystem.AutomaticManagedPagefile=$true'
+    'wrong-size' = '$global:pageFile.AllocatedBaseSize=1920'
+    'wrong-drive' = '$global:pageFile.Name="D:\pagefile.sys"'
+}.GetEnumerator()) {
+    Test-Service "finalizer-refuses-page-file-$($change.Key)" {
+        $f = New-ServiceFixture
+        try {
+            $null = Invoke-ServiceFixture $f '$global:f.offered=$false; & C:\build\provision\finalize-job-baseline.ps1 -BeforeToolchain; & C:\build\provision\finalize-job-baseline.ps1'
+            $null = Invoke-ServiceFixture $f ($change.Value + '; & C:\build\provision\finalize-job-baseline.ps1')
+            $null = Invoke-ServiceFixture $f @'
+Check ((Get-Content C:\build\provision\FAILED.txt -Raw) -like '*Expected a fixed 16384 MB*') 'Missing page-file failure'
+Check (-not (Test-Path C:\build\provision\finalized)) 'Invalid page file published a final marker'
+Check ($global:f.stops -eq 1) 'Invalid page file did not power off'
+'@
+        } finally { Close-ServiceFixture $f }
+    }
 }
 foreach ($failure in @('searchCode','downloadCode','installCode','itemCode')) {
     Test-Service "servicing-$failure-failure-never-runs-runtime-installer" {

@@ -26,7 +26,9 @@ try {
         [ordered]@{ title=$_.Title; updateId=$_.Identity.UpdateID; revision=$_.Identity.RevisionNumber; kbArticles=@($_.KBArticleIDs) }
     })
     ConvertTo-Json -InputObject $inventory -Depth 5 | Set-Content "C:\build\provision\${phase}-updates-$runs.json" -Encoding UTF8
-    $reboot = $false
+    # The fixed page file takes effect only at startup. Reboot after baseline
+    # setup even if Windows Update has no reason to reboot.
+    $reboot = -not $BeforeToolchain -and $runs -eq 1
     if ($result.Updates.Count -gt 0) {
         $updates = New-Object -ComObject Microsoft.Update.UpdateColl
         foreach ($update in $result.Updates) {
@@ -45,7 +47,7 @@ try {
             $item = $installed.GetUpdateResult($index)
             if ($item.ResultCode -ne 2 -or $item.HResult -ne 0) { throw "Update $index failed: $($item.HResult)" }
         }
-        $reboot = $installed.RebootRequired
+        $reboot = $reboot -or $installed.RebootRequired
     }
     $pending = (New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
     "pending=$pending"
@@ -63,6 +65,15 @@ try {
         $transcriptOpen = $false
         Restart-Computer -Force
         exit
+    }
+    if (-not $BeforeToolchain) {
+        $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
+        $pageFile = Get-CimInstance -ClassName Win32_PageFileUsage | Where-Object Name -eq 'C:\pagefile.sys'
+        if ($computerSystem.AutomaticManagedPagefile -ne $false -or $pageFile.AllocatedBaseSize -ne 16384) {
+            throw "Expected a fixed 16384 MB C:\pagefile.sys; allocated=$($pageFile.AllocatedBaseSize) MB, automatic=$($computerSystem.AutomaticManagedPagefile)"
+        }
+        $freeGiB = [math]::Round((Get-Volume -DriveLetter C).SizeRemaining / 1GB, 1)
+        Write-Host "Verified fixed 16384 MB C:\pagefile.sys; C: has $freeGiB GiB free"
     }
     Unregister-ScheduledTask -TaskName $task -Confirm:$false
     Remove-Item $count

@@ -188,6 +188,19 @@ class HolderTests(unittest.TestCase):
 
 
 class BaselineInputsTests(unittest.TestCase):
+    def test_baseline_sets_fixed_16_gib_page_file(self):
+        script = (HERE / "setup-job-baseline.ps1").read_text()
+        self.assertRegex(
+            script,
+            r"Get-CimInstance -ClassName Win32_ComputerSystem \|\s+"
+            r"Set-CimInstance -Property @\{ AutomaticManagedPagefile = \$false \}",
+        )
+        self.assertRegex(
+            script,
+            r"Set-WmiInstance -Class Win32_PageFileSetting -PutType UpdateOrCreate -EnableAllPrivileges -Arguments @\{\s+"
+            r"Name = 'C:\\pagefile\.sys'\s+InitialSize = \[uint32\]16384\s+MaximumSize = \[uint32\]16384\s+\}",
+        )
+
     def test_baseline_enables_vm_local_minidumps_with_only_job_and_system_acl(self):
         script = (HERE / "setup-job-baseline.ps1").read_text()
         self.assertIn("# Crash dumps for job processes", script)

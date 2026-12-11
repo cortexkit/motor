@@ -614,6 +614,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Git long-path configuration failed' }
 New-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -PropertyType DWord -Value 1 -Force | Out-Null
 foreach ($path in @('C:\m', 'C:\rust', $jobCargo)) { Add-MpPreference -ExclusionPath $path }
 
+# Allocate the page file at boot so large compiler allocations do not race its growth.
+Get-CimInstance -ClassName Win32_ComputerSystem |
+    Set-CimInstance -Property @{ AutomaticManagedPagefile = $false }
+# The WMI provider requires SeCreatePagefilePrivilege to create the setting.
+Set-WmiInstance -Class Win32_PageFileSetting -PutType UpdateOrCreate -EnableAllPrivileges -Arguments @{
+    Name = 'C:\pagefile.sys'
+    InitialSize = [uint32]16384
+    MaximumSize = [uint32]16384
+} | Out-Null
+
 # Crash dumps for job processes stay VM-local and are deleted with the job VM.
 try {
     $dumpFolder = 'C:\CrashDumps'
