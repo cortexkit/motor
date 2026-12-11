@@ -13,8 +13,11 @@ impl Motor {
         let r = request.clone();
         let valid = tokio::task::spawn_blocking(move || {
             snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)?;
-            Path::new(&r.cwd)
-                .strip_prefix(&r.workspace_key)
+            // Compare resolved paths, as validation does: a caller may spell the
+            // working folder through a link (macOS /var is /private/var).
+            let key = std::fs::canonicalize(&r.workspace_key)?;
+            std::fs::canonicalize(&r.cwd)?
+                .strip_prefix(&key)
                 .map(|relative| relative.components().collect::<PathBuf>())
                 .map_err(|_| io::Error::other("cwd is outside workspace key"))
         })
