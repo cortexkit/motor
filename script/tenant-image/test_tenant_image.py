@@ -94,6 +94,7 @@ class ImageTests(unittest.TestCase):
         self.assertIn('gdb', install[4:])
         self.assertIn('elfutils', install[4:])
         self.assertIn('zip', install[4:])
+        self.assertIn('gnome-keyring', install[4:])
         self.assertIn('libasound2-dev', install[4:])
         self.assertIn('pkg-config', install[4:])
         self.assertIn('python3-pil', install[4:])
@@ -115,6 +116,12 @@ class ImageTests(unittest.TestCase):
     def test_guest_verify_checks_zip_on_path(self):
         source = (HERE / 'install-guest.py').read_text()
         self.assertIn('run("zip", "-v"', source)
+
+    def test_guest_verify_checks_gnome_keyring_daemon_on_path(self):
+        # Keyring tests start a throwaway Secret Service under a temporary
+        # HOME with dbus-run-session and gnome-keyring-daemon.
+        source = (HERE / 'install-guest.py').read_text()
+        self.assertIn('run("gnome-keyring-daemon", "--version"', source)
 
     def test_mirror_override_is_used_for_installs_but_never_shipped(self):
         pins = {'debian_snapshot': '20261016T000000Z', 'debian_suite': 'trixie'}

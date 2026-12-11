@@ -424,6 +424,7 @@ def verify(pins):
     run("pkg-config", "--exists", "alsa", capture=True)
     run("test", "-f", "/usr/include/alsa/asoundlib.h", capture=True)
     run("zip", "-v", capture=True)
+    run("gnome-keyring-daemon", "--version", capture=True)
     inventory["nextest"] = run("cargo", "nextest", "--version", capture=True)
     run("systemd-analyze", "verify", "/etc/systemd/system/motor-tenant-agent.service",
         "/etc/systemd/system/motor-net-rules.service", "/etc/systemd/system/motor-image-check.service",
