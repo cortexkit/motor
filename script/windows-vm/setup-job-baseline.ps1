@@ -617,12 +617,20 @@ foreach ($path in @('C:\m', 'C:\rust', $jobCargo)) { Add-MpPreference -Exclusion
 # Allocate the page file at boot so large compiler allocations do not race its growth.
 Get-CimInstance -ClassName Win32_ComputerSystem |
     Set-CimInstance -Property @{ AutomaticManagedPagefile = $false }
-# The WMI provider requires SeCreatePagefilePrivilege to create the setting.
-Set-WmiInstance -Class Win32_PageFileSetting -PutType UpdateOrCreate -EnableAllPrivileges -Arguments @{
-    Name = 'C:\pagefile.sys'
-    InitialSize = [uint32]16384
-    MaximumSize = [uint32]16384
-} | Out-Null
+# Turning automatic management off may or may not leave a setting for C:. Update
+# it when present; otherwise create it. Windows PowerShell 5.1 accepts only
+# CreateOnly when Set-WmiInstance names a class, and the WMI provider needs
+# SeCreatePagefilePrivilege to create the setting.
+$pageFileSetting = Get-WmiObject -Class Win32_PageFileSetting -EnableAllPrivileges |
+    Where-Object Name -eq 'C:\pagefile.sys'
+if ($null -eq $pageFileSetting) {
+    $pageFileSetting = Set-WmiInstance -Class Win32_PageFileSetting -PutType CreateOnly -EnableAllPrivileges -Arguments @{
+        Name = 'C:\pagefile.sys'
+    }
+}
+$pageFileSetting.InitialSize = [uint32]16384
+$pageFileSetting.MaximumSize = [uint32]16384
+$null = $pageFileSetting.Put()
 
 # Crash dumps for job processes stay VM-local and are deleted with the job VM.
 try {

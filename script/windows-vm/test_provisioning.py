@@ -195,11 +195,23 @@ class BaselineInputsTests(unittest.TestCase):
             r"Get-CimInstance -ClassName Win32_ComputerSystem \|\s+"
             r"Set-CimInstance -Property @\{ AutomaticManagedPagefile = \$false \}",
         )
+        # Windows PowerShell 5.1 refuses UpdateOrCreate when Set-WmiInstance names
+        # a class, so the script updates an existing setting and creates one only
+        # when none exists.
+        self.assertNotIn("UpdateOrCreate", script)
         self.assertRegex(
             script,
-            r"Set-WmiInstance -Class Win32_PageFileSetting -PutType UpdateOrCreate -EnableAllPrivileges -Arguments @\{\s+"
-            r"Name = 'C:\\pagefile\.sys'\s+InitialSize = \[uint32\]16384\s+MaximumSize = \[uint32\]16384\s+\}",
+            r"Get-WmiObject -Class Win32_PageFileSetting -EnableAllPrivileges \|\s+"
+            r"Where-Object Name -eq 'C:\\pagefile\.sys'",
         )
+        self.assertRegex(
+            script,
+            r"Set-WmiInstance -Class Win32_PageFileSetting -PutType CreateOnly -EnableAllPrivileges -Arguments @\{\s+"
+            r"Name = 'C:\\pagefile\.sys'\s+\}",
+        )
+        self.assertIn("$pageFileSetting.InitialSize = [uint32]16384", script)
+        self.assertIn("$pageFileSetting.MaximumSize = [uint32]16384", script)
+        self.assertIn("$null = $pageFileSetting.Put()", script)
 
     def test_baseline_enables_vm_local_minidumps_with_only_job_and_system_acl(self):
         script = (HERE / "setup-job-baseline.ps1").read_text()
