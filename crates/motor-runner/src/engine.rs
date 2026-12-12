@@ -1068,9 +1068,8 @@ impl Config {
     }
 }
 
-/// The OOM advice for a job that stated its memory. The job is stopped at its
-/// stated memory plus any burst allowance its account has, so the message names
-/// that whole limit and suggests half as much again.
+/// The OOM advice for a job that stated its memory: it names the whole limit (stated plus burst) and suggests
+/// half as much again. Only the broker knows the servers' per-job ceiling, so the advice also offers a split.
 pub(crate) fn stated_memory_limit_detail(
     stated_mib: u64,
     burst_mib: Option<u64>,
@@ -1084,7 +1083,7 @@ pub(crate) fn stated_memory_limit_detail(
     } else {
         format!("{limit} MiB limit")
     };
-    format!("out of memory: the job reached its {reached}; ask for {size_gib}gb (linux,{weight}c,{size_gib}gb)")
+    format!("out of memory: the job reached its {reached}; ask for {size_gib}gb (linux,{weight}c,{size_gib}gb) or split the work; a size above the servers' per-job limit is refused before the job starts")
 }
 
 /// The OOM advice for a stopped job. `slice_ceiling` is the jobs slice's

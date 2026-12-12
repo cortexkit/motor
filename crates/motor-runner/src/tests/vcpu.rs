@@ -47,15 +47,15 @@ fn oom_detail_keeps_per_job_limit_and_advice_without_claiming_which_budget_was_h
 fn stated_memory_oom_detail_names_the_limit_including_burst() {
     assert_eq!(
         crate::engine::stated_memory_limit_detail(4096, Some(2048), 2),
-        "out of memory: the job reached its 6144 MiB limit (4096 MiB stated plus 2048 MiB burst); ask for 9gb (linux,2c,9gb)"
+        "out of memory: the job reached its 6144 MiB limit (4096 MiB stated plus 2048 MiB burst); ask for 9gb (linux,2c,9gb) or split the work; a size above the servers' per-job limit is refused before the job starts"
     );
     assert_eq!(
         crate::engine::stated_memory_limit_detail(4096, None, 2),
-        "out of memory: the job reached its 4096 MiB limit; ask for 6gb (linux,2c,6gb)"
+        "out of memory: the job reached its 4096 MiB limit; ask for 6gb (linux,2c,6gb) or split the work; a size above the servers' per-job limit is refused before the job starts"
     );
     assert_eq!(
         crate::engine::stated_memory_limit_detail(4096, Some(0), 2),
-        "out of memory: the job reached its 4096 MiB limit; ask for 6gb (linux,2c,6gb)"
+        "out of memory: the job reached its 4096 MiB limit; ask for 6gb (linux,2c,6gb) or split the work; a size above the servers' per-job limit is refused before the job starts"
     );
 }
 
