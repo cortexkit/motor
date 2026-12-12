@@ -714,6 +714,14 @@ impl Staging {
                 ));
             }
         }
+        // The job's `target` becomes a link to the guest build disk
+        // (`execution::target_in`). A `.gitignore` rule written `/target/`
+        // matches only directories, so git in the job would list that link as
+        // an untracked file, unlike on Linux where `target` is a directory.
+        // The canonical clone is made fresh for every job and copied whole
+        // into the job's tree, so the job inherits this exclude file.
+        std::fs::create_dir_all(path.join(".git/info"))?;
+        std::fs::write(path.join(".git/info/exclude"), "/target\n")?;
         git(path, &["repack".as_ref(), "-a".as_ref(), "-d".as_ref()])?;
         fs::remove(&path.join(".git/objects/info/alternates"))?;
         git(

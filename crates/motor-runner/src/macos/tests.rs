@@ -1874,6 +1874,11 @@ fn disk_eviction_uses_canonical_workspace_and_prep_locks() {
     drop(prep_lock);
     entry.owned.lock().unwrap().workspace_lock.take();
     assert!(canonical.join(".git").is_dir());
+    // Git in the job must not list the `target` build-disk link as untracked.
+    assert_eq!(
+        std::fs::read_to_string(canonical.join(".git/info/exclude")).unwrap(),
+        "/target\n"
+    );
     evict(&config, f.staging.trees.mirrors.clone()).unwrap();
     assert!(!canonical.exists());
     assert!(!store.exists());
