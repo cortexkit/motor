@@ -51,6 +51,9 @@ mod guest {
     macro_rules! diagnostic {
         ($($arg:tt)*) => {{ #[cfg(feature = "hyperv-spike")] crate::hyperv_diag::event(&format!($($arg)*)); }};
     }
+    macro_rules! milestone {
+        ($($arg:tt)*) => {{ #[cfg(feature = "hyperv-spike")] crate::hyperv_diag::milestone(&format!($($arg)*)); }};
+    }
     #[cfg(not(feature = "hyperv-runner"))]
     use motor_winagent::SMBIOS_NONCE_PREFIX;
     #[cfg(not(feature = "hyperv-runner"))]
@@ -225,8 +228,8 @@ mod guest {
             let deadline = Instant::now() + Duration::from_secs(300);
             let (socket, peer) = crate::hvsock::accept_host(stop.0, deadline, address)?;
             diagnostic!("hvsock accepted peer vm_id={peer:032x} listen={address:?}");
-            // Make the diagnostic log durable while the job runs, so a forced
-            // VM stop still leaves the byte counters on disk.
+            // Make the diagnostic log durable even if the VM stops between
+            // protocol milestones.
             let sync_stop = stop.clone();
             thread::spawn(move || {
                 while !sync_stop.signalled() {
@@ -322,25 +325,28 @@ mod guest {
         }
 
         #[cfg(feature = "hyperv-spike")]
-        fn record_transfer(&self, count: u32, write: bool) {
-            let counter = if write {
-                &self.write_total
-            } else {
-                &self.read_total
-            };
-            let total = counter.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed)
-                + count as u64;
-            diagnostic!(
-                "io {} done bytes={count} total={total}",
-                if write { "write" } else { "read" }
-            );
+        fn record_transfer(&self, result: &io::Result<usize>, write: bool) {
+            use std::sync::atomic::Ordering::Relaxed;
+
+            match result {
+                Ok(count) => {
+                    let counter = if write {
+                        &self.write_total
+                    } else {
+                        &self.read_total
+                    };
+                    counter.fetch_add(*count as u64, Relaxed);
+                }
+                Err(error) => diagnostic!(
+                    "io {} failed: {error}; read_total={} write_total={}",
+                    if write { "write" } else { "read" },
+                    self.read_total.load(Relaxed),
+                    self.write_total.load(Relaxed)
+                ),
+            }
         }
 
         fn transfer(&self, bytes: *mut u8, length: usize, write: bool) -> io::Result<usize> {
-            diagnostic!(
-                "io {} start requested={length}",
-                if write { "write" } else { "read" }
-            );
             if self.stop.signalled() {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
@@ -348,13 +354,12 @@ mod guest {
                 ));
             }
             #[cfg(feature = "hyperv-hvsock")]
-            {
-                let count = self.socket.transfer(self.stop.0, bytes, length, write)?;
-                self.record_transfer(count as u32, write);
-                Ok(count)
-            }
+            let result = self.socket.transfer(self.stop.0, bytes, length, write);
             #[cfg(not(feature = "hyperv-hvsock"))]
-            self.transfer_file(bytes, length, write)
+            let result = self.transfer_file(bytes, length, write);
+            #[cfg(feature = "hyperv-spike")]
+            self.record_transfer(&result, write);
+            result
         }
 
         #[cfg(not(feature = "hyperv-hvsock"))]
@@ -385,11 +390,6 @@ mod guest {
                     )
                 };
                 let last_error = if result == 0 { GetLastError() } else { 0 };
-                diagnostic!(
-                    "io submitted success={} transferred={} last_error={last_error}",
-                    result != 0,
-                    transferred
-                );
                 if result == 0 && last_error != ERROR_IO_PENDING {
                     let error = io::Error::from_raw_os_error(last_error as i32);
                     if !cfg!(feature = "hyperv-spike")
@@ -408,7 +408,6 @@ mod guest {
                         &mut transferred,
                         0,
                     ))?;
-                    self.record_transfer(transferred, write);
                     return Ok(transferred as usize);
                 }
                 let handles = [self.stop.0, event.0];
@@ -420,8 +419,6 @@ mod guest {
                         // distinguishes a pending IRP from a completed operation.
                         if GetOverlappedResult(self.handle.0, &operation, &mut transferred, 0) != 0
                         {
-                            diagnostic!("io completion observed by poll");
-                            self.record_transfer(transferred, write);
                             return Ok(transferred as usize);
                         }
                         let error = io::Error::last_os_error();
@@ -450,8 +447,6 @@ mod guest {
                     &mut transferred,
                     1,
                 ))?;
-                #[cfg(feature = "hyperv-spike")]
-                self.record_transfer(transferred, write);
                 Ok(transferred as usize)
             }
         }
@@ -496,7 +491,12 @@ mod guest {
                     .into(),
             );
         }
-        service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
+        #[cfg(feature = "hyperv-spike")]
+        crate::hyperv_diag::install_panic_hook();
+        let result = service_dispatcher::start(SERVICE_NAME, ffi_service_main);
+        #[cfg(feature = "hyperv-spike")]
+        crate::hyperv_diag::sync();
+        result?;
         Ok(())
     }
     define_windows_service!(ffi_service_main, service_main);
@@ -540,9 +540,7 @@ mod guest {
             return Err(error.into());
         }
         let result = serve(stop.clone());
-        diagnostic!("service result: {result:?}");
-        #[cfg(feature = "hyperv-spike")]
-        crate::hyperv_diag::sync();
+        milestone!("session ended: {result:?}");
         stop.signal();
         report(ServiceState::Stopped, if result.is_ok() { 0 } else { 1 })?;
         result.map_err(Into::into)
@@ -1158,13 +1156,15 @@ mod guest {
                             Frame::TreeEnd { .. } => diagnostic!("reader frame TreeEnd"),
                             Frame::Start {} => diagnostic!("reader frame Start"),
                             Frame::Collect {} => diagnostic!("reader frame Collect"),
-                            Frame::Dismount {} => diagnostic!("reader frame Dismount"),
+                            Frame::CollectReturns {} => diagnostic!("reader frame CollectReturns"),
+                            Frame::Dismount {} => milestone!("Dismount received"),
                             Frame::Cancel {} => diagnostic!("reader frame Cancel"),
                             _ => diagnostic!("reader unexpected host frame"),
                         }
                         post(&tx, &reader_stop, Event::Host(frame));
                     }
                     Ok(None) => {
+                        milestone!("reader ended: host closed the agent port");
                         post(
                             &tx,
                             &reader_stop,
@@ -1176,7 +1176,12 @@ mod guest {
                         break;
                     }
                     Err(error) => {
-                        diagnostic!("reader error: {error}");
+                        // Preserve the read error before posting it: a full
+                        // queue or service stop may keep it from reaching serve.
+                        #[cfg(feature = "hyperv-spike")]
+                        if !reader_stop.signalled() {
+                            milestone!("reader ended: read error: {error:?}");
+                        }
                         post(&tx, &reader_stop, Event::Lost(error));
                         break;
                     }
@@ -1929,6 +1934,7 @@ mod guest {
             if code.is_none()
                 && let Some(exit) = job.exit_code()?
             {
+                milestone!("command exited code={exit}");
                 code = Some(exit);
                 job.terminate(exit)?;
             }
@@ -1960,13 +1966,9 @@ mod guest {
         for thread in job.readers.drain(..) {
             let _ = thread.join();
         }
-        send(
-            protocol,
-            port,
-            &Frame::Exit {
-                code: code.unwrap(),
-            },
-        )?;
+        let code = code.unwrap();
+        send(protocol, port, &Frame::Exit { code })?;
+        milestone!("Exit sent code={code}");
         job.stop_on_drop = false;
         Ok(returns)
     }
@@ -2128,26 +2130,54 @@ mod guest {
             if collect != (Frame::CollectReturns {}) {
                 return Err(invalid("expected requested-file collection"));
             }
-            // Every pathname and read, including the workspace ancestors, runs
-            // with the job token. The service's SYSTEM token is never used.
-            let _identity = user.impersonate()?;
-            collect_with_cache_target(
-                Path::new(SOURCE_ROOT),
-                command
-                    .workspace
-                    .strip_prefix('/')
-                    .ok_or_else(|| invalid("invalid workspace"))?,
-                cache_target.as_ref(),
-                &request,
-                |frame| send(&mut protocol, &mut port, &frame),
-            )?;
+            milestone!(
+                "collection started mode=returns requested_files={}",
+                request.paths.len()
+            );
+            #[cfg(feature = "hyperv-spike")]
+            let (mut returned_files, mut returned_bytes) = (0, 0);
+            {
+                // Every pathname and read, including the workspace ancestors,
+                // runs with the job token, never the service's SYSTEM token.
+                let _identity = user.impersonate()?;
+                collect_with_cache_target(
+                    Path::new(SOURCE_ROOT),
+                    command
+                        .workspace
+                        .strip_prefix('/')
+                        .ok_or_else(|| invalid("invalid workspace"))?,
+                    cache_target.as_ref(),
+                    &request,
+                    |frame| {
+                        #[cfg(feature = "hyperv-spike")]
+                        if let Frame::ReturnFileEnd {
+                            outcome: motor_winagent::returned::Outcome::Returned { size, .. },
+                        } = &frame
+                        {
+                            returned_files += 1;
+                            returned_bytes += size;
+                        }
+                        send(&mut protocol, &mut port, &frame)
+                    },
+                )?;
+            }
+            milestone!(
+                "collection complete mode=returns returned_files={returned_files} failed_files={} returned_bytes={returned_bytes}",
+                request.paths.len() - returned_files
+            );
         } else {
             if collect != (Frame::Collect {}) {
                 return Err(invalid("expected collect"));
             }
+            milestone!(
+                "collection started mode=changes baseline_entries={}",
+                before.len()
+            );
             struct Chunks<'a> {
                 protocol: &'a mut Protocol,
                 port: &'a mut Port,
+                #[cfg(feature = "hyperv-spike")]
+                archive_bytes: &'a mut usize,
             }
             impl Write for Chunks<'_> {
                 fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -2159,12 +2189,18 @@ mod guest {
                             bytes: bytes[..n].to_vec(),
                         },
                     )?;
+                    #[cfg(feature = "hyperv-spike")]
+                    {
+                        *self.archive_bytes += n;
+                    }
                     Ok(n)
                 }
                 fn flush(&mut self) -> io::Result<()> {
                     Ok(())
                 }
             }
+            #[cfg(feature = "hyperv-spike")]
+            let mut archive_bytes = 0;
             let deleted = {
                 let _identity = user.impersonate()?;
                 collect_changes_to(
@@ -2173,20 +2209,30 @@ mod guest {
                     Chunks {
                         protocol: &mut protocol,
                         port: &mut port,
+                        #[cfg(feature = "hyperv-spike")]
+                        archive_bytes: &mut archive_bytes,
                     },
                 )?
             };
+            #[cfg(feature = "hyperv-spike")]
+            let deleted_entries = deleted.len();
             send(&mut protocol, &mut port, &Frame::CollectEnd { deleted })?;
+            milestone!(
+                "collection complete mode=changes archive_bytes={archive_bytes} deleted_entries={deleted_entries}"
+            );
         }
         if receive(&mut protocol, &rx, &port.stop)? != (Frame::Dismount {}) {
             return Err(invalid("expected dismount"));
         }
-        cache.dismount()?;
+        let dismount = cache.dismount();
+        milestone!("dismount result: {dismount:?} clean={}", cache.clean);
+        dismount?;
         send(
             &mut protocol,
             &mut port,
             &Frame::Dismounted { clean: cache.clean },
         )?;
+        milestone!("Dismounted sent clean={}; protocol complete", cache.clean);
         // QEMU must exit normally after the clean dismount acknowledgement. A
         // service exit alone would leave the guest running until the host's
         // unit-exit deadline and force the host to discard the cache disk.

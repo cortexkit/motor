@@ -51,6 +51,20 @@ pub fn sync() {
     }
 }
 
+pub fn milestone(message: &str) {
+    event(message);
+    sync();
+}
+
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // PanicHookInfo displays both the panic message and its location.
+        milestone(&format!("{info}"));
+        previous(info);
+    }));
+}
+
 pub fn event(message: &str) {
     if let Some(log) = LOG.get()
         && let Ok(mut file) = log.lock()
