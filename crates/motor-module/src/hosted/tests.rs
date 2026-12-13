@@ -299,6 +299,7 @@ fn hosted_billing_seconds_keep_three_decimals() {
 }
 
 mod account;
+mod account_outage;
 mod broker_outage;
 pub(crate) mod capacity;
 pub(crate) mod harness;

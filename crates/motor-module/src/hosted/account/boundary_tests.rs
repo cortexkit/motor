@@ -16,7 +16,7 @@ impl Connector for NoSsh {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hosted_account_refusals_are_typed_no_run_and_keep_retry_delay() {
     let root =
         cortexkit_test_support::scratch_root().join(format!("hosted-account-{}", Uuid::now_v7()));
@@ -61,7 +61,9 @@ async fn hosted_account_refusals_are_typed_no_run_and_keep_retry_delay() {
     ] {
         let vault = FakeVault::new(vec![Ok(reply)]);
         let id = Uuid::now_v7();
-        motor.storage.create(id, 30, None, None, false).unwrap();
+        // The queue deadline precedes the vault's retry hint, so the first
+        // transient answer still determines the terminal refusal and delay.
+        motor.storage.create(id, 1, None, None, false).unwrap();
         let route = crate::HostedJobState::new(&Config::default());
         motor.storage.hosted_route(id, route.clone()).unwrap();
         let client = crate::hosted::Client::new(route).with_account_tokens(Some(vault.client()));

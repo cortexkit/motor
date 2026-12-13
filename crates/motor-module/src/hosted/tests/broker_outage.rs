@@ -47,7 +47,9 @@ impl Drop for Outage {
     }
 }
 
-async fn terminal_and_progress(mut stream: crate::JobStream) -> (TerminalRecord, Vec<Progress>) {
+pub(super) async fn terminal_and_progress(
+    mut stream: crate::JobStream,
+) -> (TerminalRecord, Vec<Progress>) {
     let mut progress = Vec::new();
     while let Some(record) = stream.records.recv().await {
         match record.unwrap() {

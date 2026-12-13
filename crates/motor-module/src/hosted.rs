@@ -1387,6 +1387,50 @@ impl Client {
             }
         }
     }
+    async fn placement_bearer(
+        &self,
+        deadline: tokio::time::Instant,
+        on_timeout: impl FnOnce() -> Error,
+    ) -> Result<String, Error> {
+        let mut retry_deadline = deadline;
+        let mut last_transient = None;
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let (error, hint) = match self
+                .while_placing(tokio::time::timeout_at(retry_deadline, self.bearer()))
+                .await?
+            {
+                Ok(Err(error @ Error::AccountTransient(hint))) => (error, hint),
+                Ok(result) => return result,
+                Err(_) => return Err(last_transient.unwrap_or_else(on_timeout)),
+            };
+            let now = tokio::time::Instant::now();
+            // Start the retry window at the first transient answer and retain
+            // the account cause if a later fetch runs out of time.
+            if last_transient.is_none() {
+                retry_deadline = deadline.min(now + BROKER_TRANSPORT_BUDGET);
+            }
+            last_transient = Some(error);
+            let delay = hint.map(Duration::from_millis).unwrap_or_else(|| {
+                let delay = backoff;
+                backoff = (backoff * 2).min(Duration::from_secs(8));
+                delay
+            });
+            let retry_at = now
+                .checked_add(delay)
+                .unwrap_or(retry_deadline)
+                .min(retry_deadline);
+            self.progress
+                .phase(motor_protocol::ProgressPhase::PlacementWait);
+            #[cfg(test)]
+            tracing::info!("hosted account retry wait");
+            self.while_placing(tokio::time::sleep_until(retry_at))
+                .await?;
+            if tokio::time::Instant::now() >= retry_deadline {
+                return Err(error);
+            }
+        }
+    }
     async fn post_once<T: Serialize>(
         &self,
         path: &str,
@@ -1834,13 +1878,9 @@ impl Client {
             let runner_id = state.runner_id(id);
             // Acquire credentials before recording this attempt: a vault refusal
             // means no HTTP request was sent to create a reservation for it.
-            let bearer = match self
-                .while_placing(tokio::time::timeout_at(preflight_deadline, self.bearer()))
-                .await?
-            {
-                Ok(result) => result?,
-                Err(_) => return Err(self.wait_expired(cut_off)),
-            };
+            let bearer = self
+                .placement_bearer(preflight_deadline, || self.wait_expired(cut_off))
+                .await?;
             // Even if the lease response is lost, the broker may have issued a
             // token. Wait past its possible issue second before requesting another:
             // the host accepts a replacement run token only with a greater iat.
@@ -2324,9 +2364,8 @@ impl Client {
                     }
                     transport_backoff = (transport_backoff * 2).min(Duration::from_secs(8));
                     bearer = self
-                        .while_placing(tokio::time::timeout_at(retry_deadline, self.bearer()))
-                        .await?
-                        .map_err(|_| Error::BrokerTransport)??;
+                        .placement_bearer(retry_deadline, || Error::BrokerTransport)
+                        .await?;
                 }
                 Some(Err(
                     error @ (Error::Provisioning(_)
@@ -2384,14 +2423,15 @@ impl Client {
                     }
                     let bearer_deadline = deadline
                         .unwrap_or_else(|| tokio::time::Instant::now() + BROKER_TRANSPORT_BUDGET);
-                    bearer = match self
-                        .while_placing(tokio::time::timeout_at(bearer_deadline, self.bearer()))
-                        .await?
-                    {
-                        Ok(result) => result?,
-                        Err(_) if deadline.is_none() => return Err(Error::BrokerTransport),
-                        Err(_) => return Err(self.wait_expired(pending)),
-                    };
+                    bearer = self
+                        .placement_bearer(bearer_deadline, || {
+                            if deadline.is_none() {
+                                Error::BrokerTransport
+                            } else {
+                                self.wait_expired(pending)
+                            }
+                        })
+                        .await?;
                 }
                 Some(result) => return result,
             }
