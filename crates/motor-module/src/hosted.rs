@@ -927,8 +927,10 @@ fn validate_replacement(
 /// must pass [`motor_lease::first_party_mem_mib_accepted`]; the host also checks
 /// its own tenant's ceiling. A Boat token states
 /// the whole sandbox's usable memory, which must lie in
-/// [`motor_lease::boat_memory_range`]. Each check is the one the host or
-/// in-sandbox endpoint also applies.
+/// [`motor_lease::boat_memory_range`] and be at least the memory the job
+/// stated. Each check is the one the host or in-sandbox endpoint also applies,
+/// except that last one: the token doesn't carry the stated memory, so only
+/// ck-motor can compare against it.
 fn resource_mismatch(
     claims: &motor_lease::Claims,
     body: &LeaseRequest,
@@ -937,10 +939,7 @@ fn resource_mismatch(
     let (memory_ok, expected) = if boat {
         let range = motor_lease::boat_memory_range(body.vcpus);
         (
-            range.contains(&claims.mem_mib)
-                && body
-                    .mem_mib
-                    .is_none_or(|mib| claims.mem_mib >= mib.max(2048 * u64::from(body.vcpus))),
+            range.contains(&claims.mem_mib) && body.mem_mib.is_none_or(|mib| claims.mem_mib >= mib),
             format!("{}..={}", range.start(), range.end()),
         )
     } else if let Some(stated) = body.mem_mib {

@@ -1798,6 +1798,42 @@ fn resource_mismatch_accepts_new_and_old_registered_host_defaults() {
     }
 }
 
+/// A Boat sandbox states its whole usable memory. The broker places an 8-vCPU
+/// job that states 12 GiB on the 12,800 MiB `large` size, which is less than
+/// 2 GiB per vCPU (16 GiB), so the token only has to cover the stated memory.
+#[test]
+fn boat_lease_needs_only_the_stated_memory() {
+    use base64::Engine;
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/stated-memory-lease.json"
+    ))
+    .unwrap();
+    let exchange = &vector["raised"];
+    let mut body: LeaseRequest =
+        serde_json::from_value(exchange["request"]["body"].clone()).unwrap();
+    let token = exchange["reply"]["body"]["job_token"].as_str().unwrap();
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1).unwrap())
+        .unwrap();
+    let mut claims: motor_lease::Claims = serde_json::from_slice(&payload).unwrap();
+    body.vcpus = 8;
+    claims.vcpus = 8;
+    claims.mem_mib = 12800;
+    for (stated, accepted) in [
+        (None, true),
+        (Some(12288), true),
+        (Some(12800), true),
+        (Some(13312), false),
+    ] {
+        body.mem_mib = stated;
+        assert_eq!(
+            resource_mismatch(&claims, &body, true).map(|m| m.0),
+            (!accepted).then_some("mem_mib"),
+            "stated {stated:?}"
+        );
+    }
+}
+
 #[test]
 fn cloud_default_memory_lease_vectors_pass_resource_and_claim_checks() {
     use base64::Engine;
