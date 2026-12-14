@@ -6,6 +6,39 @@ use motor_lease::LeaseResponse;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{net::SocketAddrV4, ops::Deref};
 
+pub(crate) const FIRST_PARTY: &str = "first_party";
+
+/// Direct CLI display metadata. Linux and Boat may still send the full route;
+/// native jobs send only this subset, without a runner placement.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DirectHostedDisplay {
+    #[serde(default)]
+    pub run_sent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<motor_lease::Placement>,
+    pub workspace_slot: Option<u8>,
+    pub max_runtime_s: Option<u64>,
+    billed_vcpu_ms: Option<u64>,
+    billing: super::BillingStatus,
+}
+
+impl DirectHostedDisplay {
+    pub(crate) fn without_runner(route: &super::HostedJobState) -> Self {
+        Self {
+            run_sent: route.run_sent(),
+            placement: None,
+            workspace_slot: route.workspace_slot,
+            max_runtime_s: route.max_runtime_s,
+            billed_vcpu_ms: route.billed_vcpu_ms,
+            billing: route.billing,
+        }
+    }
+
+    pub(crate) fn billed_line(&self) -> String {
+        super::billed_line(self.billed_vcpu_ms, self.billing)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Ssh {
@@ -81,7 +114,7 @@ impl Lease {
     pub(crate) fn caller_placement(&self) -> Option<cortexkit_exec_remote_types::Placement> {
         // The broker names a provider only for Boat; a lease without one is a
         // registered first-party host (see the deserializer above).
-        let provider = self.provider.as_deref().unwrap_or("first_party");
+        let provider = self.provider.as_deref().unwrap_or(FIRST_PARTY);
         caller_placement(Some(provider), Some(&self.placement.host))
     }
 
@@ -128,11 +161,31 @@ fn caller_placement(
     Some(placement)
 }
 
+/// The runner's settlement label, including the host used to verify a reply.
 pub(crate) fn terminal_placement(placement: &motor_lease::Placement) -> String {
     if placement.host.starts_with("boat:") {
         format!("boat/{}", placement.vm.as_deref().unwrap_or_default())
     } else {
-        format!("first_party/{}", placement.host)
+        format!("{FIRST_PARTY}/{}", placement.host)
+    }
+}
+
+/// Keep runner diagnostics useful without disclosing native runner names.
+pub(crate) fn redact_names(text: &mut String, route: &super::HostedJobState) {
+    let mut names: Vec<_> = route
+        .placement
+        .iter()
+        .chain(&route.repository_placement_hint)
+        .flat_map(|p| std::iter::once(p.host.as_str()).chain(p.vm.as_deref()))
+        .chain(route.replacement_hosts.iter().map(String::as_str))
+        .filter(|name| !name.is_empty())
+        .collect();
+    // Handle a host name that is a prefix of a VM name (or vice versa).
+    names.sort_unstable_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in names {
+        if text.contains(name) {
+            *text = text.replace(name, "***");
+        }
     }
 }
 

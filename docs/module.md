@@ -136,9 +136,10 @@ reports no queue status sends no `queue_wait` record. These fields are never
 an input to retry, cancellation or routing.
 
 For broker-leased jobs, `Accepted` includes display-only `placement` with a
-`provider` and optional `host`. Registered hosts use provider `first_party` and
-include the host name (the broker's grant names a provider only for overflow
-sandboxes, so a grant without one is a registered host); overflow sandboxes use
+`provider` and, when available, a `host`. macOS and Windows jobs name only the
+provider, never the host. Registered hosts use provider `first_party` (the
+broker's grant names a provider only for overflow sandboxes, so a grant without
+one is a registered host); overflow sandboxes use
 provider `overflow` and omit the host. Placement is never a routing or retry
 input and is preserved when `Accepted` is re-sent for a keyed submission. A
 reattach that has no stored `Accepted` has no placement metadata.
@@ -651,9 +652,9 @@ These additions to AFT's `exec.run`, `exec.attach` and `exec.status` follow
 `cortexkit-exec-remote-types` 0.2.14. Source: `crates/motor-module/src/agent_route.rs`.
 
 **Hosted usage.** A job whose Run frame went to a hosted runner (first-party or
-Boat) has `hosted` on its terminal record. It holds `placement`, the lease's
-host, and `billed_vcpu_ms` once billing has settled. Jobs without a hosted
-lease omit `hosted`.
+Boat) has `hosted` on its terminal record. It holds `placement` (the lease's host,
+or `first_party` for macOS and Windows) and `billed_vcpu_ms` once billing has
+settled. Jobs without a hosted lease omit `hosted`.
 ck-motor adds no wait for billing. The job stream
 already holds a first-party hosted terminal up to five seconds for the host's
 settlement record, and settles a Boat job with the broker before sending its

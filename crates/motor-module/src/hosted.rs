@@ -470,17 +470,21 @@ impl HostedJobState {
         self.billing = BillingStatus::Available;
     }
     pub fn billed_line(&self) -> String {
-        match self.billed_vcpu_ms {
-            Some(ms) => format!("billed: {}.{:03} vCPU-s", ms / 1000, ms % 1000),
-            None => format!(
-                "billed: {}",
-                if self.billing == BillingStatus::Unavailable {
-                    "unavailable"
-                } else {
-                    "pending"
-                }
-            ),
-        }
+        billed_line(self.billed_vcpu_ms, self.billing)
+    }
+}
+
+fn billed_line(billed_vcpu_ms: Option<u64>, billing: BillingStatus) -> String {
+    match billed_vcpu_ms {
+        Some(ms) => format!("billed: {}.{:03} vCPU-s", ms / 1000, ms % 1000),
+        None => format!(
+            "billed: {}",
+            if billing == BillingStatus::Unavailable {
+                "unavailable"
+            } else {
+                "pending"
+            }
+        ),
     }
 }
 

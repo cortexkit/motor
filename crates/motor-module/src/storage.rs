@@ -385,9 +385,23 @@ impl Job {
     /// report "refused, never ran" for a job that may be running; with the
     /// record it reports the hosted outcome as unknown instead.
     pub(crate) fn hosted_route(&self) -> Option<crate::hosted::HostedJobState> {
+        self.hosted_route_ref().cloned()
+    }
+
+    pub(crate) fn hosted_route_ref(&self) -> Option<&crate::hosted::HostedJobState> {
         self.hosted
-            .clone()
+            .as_ref()
             .filter(|_| self.build_server_job_id.is_none())
+    }
+
+    pub(crate) fn hides_hosted_names(&self) -> bool {
+        self.hosted_route_ref().is_some_and(|route| {
+            crate::hosted::fixed_vm(self.platform().as_ref())
+                && route
+                    .placement
+                    .as_ref()
+                    .is_none_or(|p| !p.host.starts_with("boat:"))
+        })
     }
 }
 

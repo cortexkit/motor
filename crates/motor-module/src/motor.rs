@@ -1227,7 +1227,17 @@ impl Motor {
                     Ok((channel, lease)) => {
                         registered_host =
                             lease.ssh.is_none() && !lease.placement.host.starts_with("boat:");
-                        caller_placement = lease.caller_placement();
+                        caller_placement = if self
+                            .storage
+                            .job(id)
+                            .is_some_and(|job| job.hides_hosted_names())
+                        {
+                            Some(cortexkit_exec_remote_types::Placement::new(
+                                crate::hosted::placement::FIRST_PARTY,
+                            ))
+                        } else {
+                            lease.caller_placement()
+                        };
                         request.timeout = Some(lease.max_s);
                         request.weight_hint = Some(crate::hosted::lease_vcpus(&request));
                         Ok(channel)
@@ -2051,6 +2061,10 @@ impl Motor {
     }
     pub fn hosted_state(&self, id: Uuid) -> Option<crate::HostedJobState> {
         self.storage.job(id).and_then(|j| j.hosted_route())
+    }
+    pub(crate) fn caller_hosted_state(&self, id: Uuid) -> Option<(crate::HostedJobState, bool)> {
+        let job = self.storage.job(id)?;
+        Some((job.hosted_route()?, job.hides_hosted_names()))
     }
     fn log_hosted_failure(&self, id: Uuid, step: &str, cause: impl std::fmt::Display) {
         if self.hosted_state(id).is_some() {

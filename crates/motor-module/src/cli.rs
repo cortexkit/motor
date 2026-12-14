@@ -1727,17 +1727,19 @@ async fn consume<C: ExecClient + ?Sized>(
                 }
             }
         }
-        // The direct route adds its own `hosted` object (the stored hosted
-        // route) beside the record's fields. Take it out before decoding:
+        // The direct route adds its own `hosted` display data beside the
+        // record's fields. Take it out before decoding:
         // the shared terminal record has a `hosted` field of a different
         // shape, and the record would otherwise fail to decode.
         let hosted = value
             .as_object_mut()
             .and_then(|record| record.remove("hosted"))
-            .and_then(|v| serde_json::from_value::<crate::HostedJobState>(v).ok());
+            .and_then(|v| {
+                serde_json::from_value::<crate::hosted::placement::DirectHostedDisplay>(v).ok()
+            });
         hosted_placement_pending = hosted
             .as_ref()
-            .is_some_and(|state| !state.run_sent() && state.placement.is_none());
+            .is_some_and(|state| !state.run_sent && state.placement.is_none());
         if let Some(cap) = value
             .as_object_mut()
             .and_then(|record| record.remove("return_cap_bytes"))
@@ -1793,11 +1795,20 @@ async fn consume<C: ExecClient + ?Sized>(
             StreamRecord::Accepted(accepted) => {
                 admitted = true;
                 if let Some(state) = &hosted {
+                    use crate::hosted::placement::{terminal_placement, FIRST_PARTY};
                     let placement = state
                         .placement
                         .as_ref()
-                        .map(crate::hosted::placement::terminal_placement)
-                        .unwrap_or_else(|| "first_party/unknown".to_owned());
+                        .map(terminal_placement)
+                        .unwrap_or_else(|| {
+                            if accepted.placement()
+                                == Some(&cortexkit_exec_remote_types::Placement::new(FIRST_PARTY))
+                            {
+                                FIRST_PARTY.into()
+                            } else {
+                                "first_party/unknown".into()
+                            }
+                        });
                     let copy = state
                         .workspace_slot
                         .map_or_else(String::new, |n| format!(", checkout copy {n}"));
@@ -4320,24 +4331,41 @@ mod hosted_cli_tests {
 
     #[tokio::test]
     async fn accepted_hosted_placement_uses_provider_and_preserves_first_party_output() {
-        for (placement, workspace_slot, expected) in [
+        for (placement, workspace_slot, hide_names, expected) in [
             (
                 Some(("boat:allocation", Some("bx_63zeabdp"))),
                 None,
+                false,
                 "boat/bx_63zeabdp",
             ),
-            (Some(("test-host", None)), None, "first_party/test-host"),
+            (
+                Some(("test-host", None)),
+                None,
+                false,
+                "first_party/test-host",
+            ),
             (
                 Some(("ovh-1", None)),
                 Some(2),
+                false,
                 "first_party/ovh-1, checkout copy 2",
             ),
-            (None, None, "first_party/unknown"),
+            (None, None, false, "first_party/unknown"),
+            (
+                Some(("private-host", Some("private-vm"))),
+                None,
+                true,
+                "first_party",
+            ),
         ] {
             let id = Uuid::now_v7();
-            let accepted = motor_protocol::Accepted::new(id, 0);
+            let mut accepted = motor_protocol::Accepted::new(id, 0);
+            if hide_names {
+                accepted = accepted
+                    .with_placement(cortexkit_exec_remote_types::Placement::new("first_party"));
+            }
             let mut record = serde_json::to_value(StreamRecord::Accepted(accepted)).unwrap();
-            record["hosted"] = serde_json::to_value(crate::HostedJobState {
+            let state = crate::HostedJobState {
                 placement: placement.map(|(host, vm)| motor_lease::Placement {
                     host: host.into(),
                     vm: vm.map(str::to_owned),
@@ -4345,8 +4373,8 @@ mod hosted_cli_tests {
                 workspace_slot,
                 max_runtime_s: Some(60),
                 ..crate::HostedJobState::default()
-            })
-            .unwrap();
+            };
+            record["hosted"] = crate::module::direct_hosted_value(&state, hide_names).unwrap();
             let terminal =
                 StreamRecord::Terminal(TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0));
             let records = Records(VecDeque::from([
