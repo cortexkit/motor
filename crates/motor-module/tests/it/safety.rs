@@ -1258,6 +1258,8 @@ fn manifest_advertises_exact_capability_and_all_operations() {
         value["capabilities"]["provides"],
         serde_json::json!([
             "exec-remote/v1",
+            "exec-remote-macos/v1",
+            "exec-remote-windows/v1",
             "flow-scopes/v1",
             "exec-remote-return/v1",
             "exec-remote-return/v2",
