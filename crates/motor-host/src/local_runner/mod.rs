@@ -14,26 +14,85 @@ mod unix;
 // registry lookup. The colon keeps it distinct from real tenant names.
 pub(crate) const RUNNER_KEY: &str = "local:runner";
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct Status {
     slots_total: u32,
     slots_free: u32,
     pub(crate) vm_vcpus: u32,
     pub(crate) vm_memory_mib: u64,
+    pub(crate) draining: bool,
+    hold: Option<Hold>,
+    pub(crate) warm: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Hold {
+    Granted,
+    Waiting { accept_until_ms: u64 },
 }
 
 impl Status {
     pub(crate) fn from_reply(reply: Value) -> Result<Self> {
         anyhow::ensure!(reply["ok"] == true, "local runner refused status");
-        let status: Self = serde_json::from_value(reply["status"].clone())
-            .context("local runner status lacks a capacity field")?;
+        let status = Self::deserialize(&reply["status"]).context("invalid local runner status")?;
         anyhow::ensure!(
-            status.slots_free <= status.slots_total
-                && status.vm_vcpus > 0
-                && status.vm_memory_mib > 0,
-            "local runner status has inconsistent slot or VM sizes"
+            status.slots_free <= status.slots_total,
+            "local runner status slots_free exceeds slots_total"
+        );
+        anyhow::ensure!(
+            status.vm_vcpus > 0 && status.vm_memory_mib > 0,
+            "local runner status has a zero VM size"
+        );
+        anyhow::ensure!(
+            [status.free_vcpus(), status.free_mem_mib()]
+                .into_iter()
+                .chain(status.accept_until_ms())
+                .all(|value| value <= crate::wire::SAFE_INTEGER),
+            "local runner status exceeds the heartbeat's JSON integer range"
+        );
+        anyhow::ensure!(
+            status.warm.len() <= crate::wire::MAX_ENTRIES
+                && status
+                    .warm
+                    .iter()
+                    .all(|hash| crate::wire::base64url_hash(hash)),
+            "local runner status has invalid warm hashes"
         );
         Ok(status)
+    }
+
+    fn placeable_slots(&self) -> u64 {
+        if matches!(self.hold, Some(Hold::Granted)) {
+            0
+        } else {
+            u64::from(self.slots_free)
+        }
+    }
+
+    pub(crate) fn hold_allows_run(&self, now_ms: u64, max_s: u64) -> bool {
+        match self.hold {
+            None => true,
+            Some(Hold::Granted) => false,
+            Some(Hold::Waiting { accept_until_ms }) => {
+                now_ms.saturating_add(max_s.saturating_mul(1000)) <= accept_until_ms
+            }
+        }
+    }
+
+    pub(crate) fn free_vcpus(&self) -> u64 {
+        self.placeable_slots() * u64::from(self.vm_vcpus)
+    }
+
+    pub(crate) fn free_mem_mib(&self) -> u64 {
+        self.placeable_slots().saturating_mul(self.vm_memory_mib)
+    }
+
+    pub(crate) fn accept_until_ms(&self) -> Option<u64> {
+        match self.hold {
+            Some(Hold::Waiting { accept_until_ms }) => Some(accept_until_ms),
+            _ => None,
+        }
     }
 }
 

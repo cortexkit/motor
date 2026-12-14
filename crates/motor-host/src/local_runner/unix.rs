@@ -51,29 +51,35 @@ fn verify_peer(stream: &tokio::net::UnixStream, uid: u32) -> Result<()> {
     Ok(())
 }
 
-fn with_deadline<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+async fn with_deadline<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .context("local runner channel timed out")?
+}
+
+fn channel_call<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), future)
-                .await
-                .context("local runner channel timed out")?
-        })
+        .block_on(with_deadline(future))
 }
 
 pub(super) fn connect(path: &Path) -> Result<UnixStream> {
-    let stream = with_deadline(async { Ok(authenticated(path).await?.into_std()?) })?;
+    let stream = channel_call(async { Ok(authenticated(path).await?.into_std()?) })?;
     stream.set_nonblocking(false)?;
     Ok(stream)
 }
 
 pub(super) fn status(path: &Path, request: &Value) -> Result<Value> {
-    with_deadline(async {
-        let mut socket = authenticated(path).await?;
-        crate::server::write_frame(&mut socket, request).await?;
-        crate::server::read_frame(&mut socket).await
+    channel_call(async {
+        let socket = authenticated(path).await?;
+        status_exchange(socket, request).await
     })
+}
+
+async fn status_exchange(mut socket: tokio::net::UnixStream, request: &Value) -> Result<Value> {
+    crate::server::write_frame(&mut socket, request).await?;
+    crate::server::read_frame(&mut socket).await
 }
 
 #[cfg(test)]
@@ -142,5 +148,35 @@ mod tests {
         assert!(error.to_string().contains("does not match directory owner"));
         drop(client);
         assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_status_reply_gets_five_seconds_total() {
+        use crate::server::read_frame;
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{self, Instant};
+
+        let (client, mut runner) = tokio::net::UnixStream::pair().unwrap();
+        let request = json!({"op":"status"});
+        // Supply a frame header but no body before starting the timer.
+        runner.write_all(&20_u32.to_be_bytes()).await.unwrap();
+        let start = Instant::now();
+        let response = with_deadline(status_exchange(client, &request));
+        tokio::pin!(response);
+        for elapsed in [0, 4_999] {
+            time::advance(Duration::from_millis(elapsed)).await;
+            tokio::select! {
+                biased;
+                _ = &mut response => panic!("the status read ended before its deadline"),
+                _ = std::future::ready(()) => {},
+            }
+        }
+        time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            response.await.unwrap_err().to_string(),
+            "local runner channel timed out"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert_eq!(read_frame(&mut runner).await.unwrap(), request);
     }
 }

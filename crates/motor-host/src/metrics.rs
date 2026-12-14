@@ -19,6 +19,7 @@ pub fn tenant_pressure_cgroup(tap_index: u8) -> std::path::PathBuf {
 
 #[derive(Default)]
 pub struct Sampler {
+    #[cfg(target_os = "linux")]
     previous_cpu: Option<(u64, u64)>,
     #[cfg(target_os = "linux")]
     pressure_warned: std::collections::HashSet<String>,
@@ -85,17 +86,20 @@ impl Sampler {
         &mut self,
         _runtime: &Arc<Runtime>,
         _storage: &Path,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<HostMetrics> {
-        let _ = &self.previous_cpu;
-        anyhow::bail!("host metrics sampling requires Linux")
+        Ok(without_host_counters(now_ms))
     }
 
     #[cfg(target_os = "linux")]
     fn tenants(&mut self, runtime: &Arc<Runtime>, sample: &mut HostMetrics) {
         let bindings: Vec<_> = {
             let host = runtime.host.lock().expect("host lock");
-            if matches!(&host.settings, crate::config::HostSettings::PerJob(_)) {
+            if matches!(
+                &host.settings,
+                crate::config::HostSettings::PerJob(_)
+                    | crate::config::HostSettings::LocalRunner(_)
+            ) {
                 return;
             }
             host.tenants
@@ -201,6 +205,19 @@ impl Sampler {
             tracing::warn!(tenant, cgroup = %directory.display(), "tenant pressure unavailable; omitting PSI metrics");
         }
         pressure
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn without_host_counters(at_ms: u64) -> HostMetrics {
+    HostMetrics {
+        at_ms,
+        cpu: None,
+        mem: None,
+        disks: Vec::new(),
+        tenants: Vec::new(),
+        runners: Vec::new(),
+        pressure: None,
     }
 }
 
@@ -357,6 +374,17 @@ fn disk(mount: &Path) -> Result<Disk> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_host_counters_encode_as_null_instead_of_zero() {
+        let at = 100;
+        let body = without_host_counters(at).encode(at).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"at_ms":100,"cpu":null,"mem":null,"disks":[],"tenants":[],"runners":[]}),
+        );
+        assert!(serde_json::from_slice::<HostMetrics>(&body).is_ok());
+    }
 
     const CPU_PSI: &str = "some avg10=0.00 avg60=0.01 avg300=0.05 total=2435237\n";
     const MEMORY_PSI: &str = "some avg10=1.23 avg60=2.34 avg300=3.45 total=1234567\nfull avg10=0.12 avg60=0.23 avg300=0.34 total=12345\n";

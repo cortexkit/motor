@@ -666,10 +666,13 @@ impl Runtime {
             if claims.platform != settings.platform.as_str() {
                 return Err(refuse("platform"));
             }
-            let status = host.local_runner_status.ok_or_else(|| AuthRefusal {
-                error: Error::Refused(Refusal::Capacity),
-                ..refuse("capacity")
-            })?;
+            let status = host
+                .local_runner_status
+                .as_ref()
+                .ok_or_else(|| AuthRefusal {
+                    error: Error::Refused(Refusal::Capacity),
+                    ..refuse("capacity")
+                })?;
             if claims.vcpus != status.vm_vcpus {
                 return Err(refuse("vcpus"));
             }
@@ -752,14 +755,19 @@ impl Runtime {
             .is_some()
     }
 
-    pub(crate) fn sample_local_runner(&self) {
+    fn read_local_runner_status(&self) -> Result<crate::local_runner::Status> {
         let status = self
             .control
             .admin(crate::local_runner::RUNNER_KEY, &json!({"op":"status"}))
             .and_then(crate::local_runner::Status::from_reply);
         if let Err(error) = &status {
-            tracing::warn!(%error, "local_runner_status_unavailable");
+            tracing::warn!(error = %format_args!("{error:#}"), "local_runner_status_unavailable");
         }
+        status
+    }
+
+    pub(crate) fn sample_local_runner(&self) {
+        let status = self.read_local_runner_status();
         self.host.lock().expect("host lock").local_runner_status = status.ok();
     }
 
@@ -2405,11 +2413,31 @@ where
     tokio::task::spawn_blocking(move || storage_runtime.probe_storage())
         .await
         .at(Side::Host, "storage_probe")?;
-    let verified = (|| -> Result<_, (Error, &'static str)> {
+    let verified = async {
         let mut nonces = Nonces::default();
         nonces
             .verify(&challenge, &claims, &requester_jwk, &sig, unix_ms() / 1000)
             .map_err(|_| (Error::Refused(Refusal::Auth), "challenge_signature"))?;
+        if claims.purpose == Purpose::Run && runtime.local_runner() {
+            // A hold can take effect after the last broker heartbeat. Check
+            // before accepting the lease so the caller can retry without Run
+            // or bundle delivery. The runner still decides final admission.
+            let runner = runtime.clone();
+            let max_s = claims.max_s;
+            let allowed = tokio::task::spawn_blocking(move || {
+                runner
+                    .read_local_runner_status()
+                    .is_ok_and(|status| status.hold_allows_run(unix_ms(), max_s))
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "local_runner_status_unavailable");
+                false
+            });
+            if !allowed {
+                return Err((Error::Refused(Refusal::Capacity), "runner_capacity"));
+            }
+        }
         let (id, execution, first_claim) = {
             let mut host = runtime.host.lock().expect("host lock");
             host.consume_nonce(challenge.nonce, challenge.ts, unix_ms() / 1000)
@@ -2459,7 +2487,8 @@ where
                 .map_err(|error| (error, "admission"))?,
             helper_admission,
         ))
-    })();
+    }
+    .await;
     let (id, mut updates, helper_admission) = match verified {
         Ok(value) => value,
         Err((Error::Refused(r), check)) => {
