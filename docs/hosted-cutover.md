@@ -1,9 +1,11 @@
 # Hosted runner cutover
 
-Linux jobs run on hosted server VMs. Every new Linux job requires a hosted
-lease; a refusal never selects a direct runner or local execution. Windows
-keeps its existing route. Attach, cancel and recovery of existing jobs use
-their saved route, even after a config change or module restart.
+Linux jobs run on hosted server VMs. Windows and macOS jobs run in VMs on
+registered hosts selected by the broker. Every new job requires a broker lease;
+registered hosts are reached over pinned TLS to `motor-host`, and the provider's
+SSH proxy is only for eligible Linux overflow sandboxes. A refusal never selects
+a direct runner or local execution. Attach, cancel and recovery of existing jobs
+use their saved route, even after a config change or module restart.
 
 This document is a procedure, not a production qualification record. A portable
 test run does not establish a working tenant VM, a deployed broker or a completed
@@ -202,8 +204,9 @@ jobs do not begin on a direct build-server runner.
    put the JWT in any config.
 5. Run a small Linux job. Check the saved hosted route, placement, runtime cap,
    real command result and billing state. Confirm an account refusal returns a
-   before-start terminal without SSH or local execution. Confirm Windows still
-   uses its ordinary runner.
+   `refused_before_start` terminal without SSH or local execution. Confirm
+   Windows and macOS jobs use broker leases for registered hosts and pinned TLS
+   to `motor-host`, without direct SSH or Linux overflow.
 
 For each broker request, ck-motor asks the vault for a token with sufficient TTL
 for that request. Only the vault caches/re-mints tokens. ck-motor must not store
