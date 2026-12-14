@@ -8,16 +8,22 @@
 //! malformed, or not protected from other users is never used: a host that
 //! enforces the storage refusal treats it like a failed free-space probe and
 //! refuses new leases.
-use anyhow::{bail, ensure, Context, Result};
+#[cfg(unix)]
+use anyhow::bail;
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+#[cfg(unix)]
+use std::{
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 
 /// Where the operator installs the file.
 pub const CONFIG: &str = "/etc/motor-host/capacity.json";
 
 /// The six keys are well under this; a larger file is not a capacity file.
+#[cfg(unix)]
 const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -56,6 +62,7 @@ impl Capacity {
 /// Reads and validates the capacity file at `path`. The file must be a
 /// regular file (a symlink is refused) owned by `owner` and writable by
 /// neither its group nor other users. Production passes uid 0 (root).
+#[cfg(unix)]
 pub fn read(path: &Path, owner: u32) -> Result<Capacity> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)

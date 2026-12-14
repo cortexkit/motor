@@ -1,7 +1,7 @@
 use super::*;
-use motor_protocol::{
-    Frame, GitDependencyCandidates, MirrorRef, MirrorRefReport, RepositoryCandidates,
-};
+#[cfg(unix)]
+use motor_protocol::{Frame, GitDependencyCandidates, RepositoryCandidates};
+use motor_protocol::{MirrorRef, MirrorRefReport};
 
 // At most 4096 ref pins per disk, oldest first. Eviction only costs a full resend.
 const MAX_HAVE_REFS: usize = 4096;
@@ -71,6 +71,7 @@ pub(crate) fn report(snapshot: &mut super::super::Snapshot, job: &str, report: &
 }
 
 impl Host {
+    #[cfg(unix)]
     pub(crate) fn job_have(
         &self,
         job: &str,
@@ -110,6 +111,7 @@ impl Host {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn job_transfer_refused(&mut self, job: &str) -> Result<(), Error> {
         if self
             .snapshot

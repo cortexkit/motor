@@ -1,13 +1,16 @@
 use super::super::Host;
 use crate::config::HostSettings;
 
+#[cfg(unix)]
 const SAMPLE_INTERVAL_MS: u64 = 5_000;
 const SAMPLE_FRESH_MS: u64 = 30_000;
 
 #[derive(Default)]
 pub(crate) struct ResidentMemory {
     sample: Option<(u64, u64)>,
+    #[cfg(unix)]
     attempted_at_ms: Option<u64>,
+    #[cfg(unix)]
     warned: bool,
 }
 
@@ -27,6 +30,7 @@ impl Host {
             .map(|job| (job.claims.jti.as_str(), job.claims.mem_mib))
     }
 
+    #[cfg(unix)]
     pub(crate) fn resident_samples_due(&mut self, now_ms: u64) -> Vec<String> {
         if !matches!(self.settings, HostSettings::PerJob(_)) {
             return Vec::new();
@@ -53,6 +57,7 @@ impl Host {
             .collect()
     }
 
+    #[cfg(unix)]
     pub(crate) fn record_job_resident(
         &mut self,
         job: &str,

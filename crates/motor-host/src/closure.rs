@@ -176,6 +176,7 @@ impl Host {
         Ok(closed)
     }
 
+    #[cfg(unix)]
     fn subjects_with_replay<'a>(&'a self, subjects: &BTreeSet<&str>) -> BTreeSet<&'a str> {
         use crate::state::jobs::storage::ReplayCompletion;
         if subjects.is_empty() {
@@ -199,6 +200,19 @@ impl Host {
                         .is_some_and(|root| crate::replay::present(root, job).unwrap_or(true)))
                 .then_some(sub)
             })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn subjects_with_replay<'a>(&'a self, subjects: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+        // Windows does not own Job VM replay. Never confirm erasure for a
+        // ledger that nevertheless contains an execution from that mode.
+        self.snapshot
+            .per_job
+            .executions
+            .values()
+            .map(|job| job.claims.sub.as_str())
+            .filter(|sub| subjects.contains(sub))
             .collect()
     }
 

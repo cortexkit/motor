@@ -61,6 +61,7 @@ impl Host {
     }
 
     /// Reserve recovery ahead of later claims, but never steal admitted permits.
+    #[cfg(unix)]
     pub(crate) fn reserve_recovery(&mut self, disk_id: &str, now_ms: u64) -> Result<(), Error> {
         let disk = &self.snapshot.per_job.disks[disk_id];
         if !disk.quarantined
@@ -102,6 +103,7 @@ impl Host {
         self.save(next)
     }
 
+    #[cfg(unix)]
     pub(crate) fn recovery_phase(
         &mut self,
         disk_id: &str,
@@ -145,6 +147,7 @@ impl Host {
         self.save(next)
     }
 
+    #[cfg(unix)]
     pub(crate) fn recovery_retry(&mut self, disk_id: &str, now_ms: u64) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
         next.per_job
@@ -160,6 +163,7 @@ impl Host {
 
     /// A stopped recovery may still have filesystem cleanup to retry. Its VM
     /// cannot consume memory or CPU while a different holder blocks deletion.
+    #[cfg(unix)]
     pub(crate) fn recovery_vm_released(&mut self, disk_id: &str) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
         let recovery = next
@@ -177,6 +181,7 @@ impl Host {
         self.save(next)
     }
 
+    #[cfg(unix)]
     pub(crate) fn recovery_finished(&mut self, disk_id: &str, deleted: bool) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
         let disk = next.per_job.disks.get_mut(disk_id).unwrap();
@@ -216,6 +221,7 @@ impl Recovery {
     }
 }
 
+#[cfg(unix)]
 fn recovery_id(now_ms: u64) -> String {
     let mut bytes = rand::random::<[u8; 16]>();
     bytes[..6].copy_from_slice(&now_ms.to_be_bytes()[2..]);

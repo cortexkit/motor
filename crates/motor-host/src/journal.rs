@@ -1,6 +1,8 @@
 use crate::state::Snapshot;
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -99,6 +101,7 @@ impl Journal for FileJournal {
                     file.sync_all()?;
                 }
             }
+            #[cfg(unix)]
             File::open(&directory)?.sync_all()?;
         }
         let temporary = self.path.with_extension("new");
@@ -113,8 +116,13 @@ impl Journal for FileJournal {
         serde_json::to_writer(&mut file, snapshot).map_err(io::Error::other)?;
         file.flush()?;
         file.sync_all()?;
-        fs::rename(&temporary, &self.path)?;
-        File::open(self.path.parent().expect("journal parent"))?.sync_all()?;
+        #[cfg(unix)]
+        {
+            fs::rename(&temporary, &self.path)?;
+            File::open(self.path.parent().expect("journal parent"))?.sync_all()?;
+        }
+        #[cfg(windows)]
+        crate::windows_state::publish(&temporary, &self.path)?;
         // The snapshot is published: failing this store now would leave the
         // caller's state behind the disk. A failed deletion is retried by
         // the next store instead.
@@ -151,13 +159,19 @@ impl FileJournal {
             self.archived = Some(wanted);
             return Ok(());
         }
+        #[cfg(unix)]
         let mut removed = false;
         for name in archived.difference(&wanted) {
             if !name.ends_with(".json") {
                 continue;
             }
             match fs::remove_file(directory.join(name)) {
-                Ok(()) => removed = true,
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        removed = true;
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
                     // Forget what is on disk so the next store reads the
@@ -167,6 +181,7 @@ impl FileJournal {
                 }
             }
         }
+        #[cfg(unix)]
         if removed {
             File::open(directory)?.sync_all()?;
         }

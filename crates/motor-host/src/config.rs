@@ -77,6 +77,8 @@ impl LocalRunnerSettings {
                 .all(|subject| motor_lease::valid_erasure_subject(subject)),
             "local_runner.accounts entries must be acct: or org: subjects with a ULID"
         );
+        #[cfg(windows)]
+        crate::local_runner::validate_windows_channels(self)?;
         Ok(())
     }
 }
@@ -154,6 +156,11 @@ impl HostSettings {
         local_runner: Option<LocalRunnerSettings>,
         control: &dyn crate::helper::Control,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        ensure!(
+            mode == HostMode::LocalRunner,
+            "Windows motor-host requires local_runner mode"
+        );
         Ok(match mode {
             HostMode::Tenant => Self::Tenant,
             HostMode::PerJob => {

@@ -31,6 +31,7 @@ pub fn fake_broker_endpoint(url: &str, listen: &str) -> Result<String> {
     Ok(parsed.as_str().trim_end_matches('/').into())
 }
 
+#[cfg(unix)]
 pub fn trusted_override_config(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     anyhow::ensure!(path.is_absolute(), "override config must be absolute");
@@ -381,6 +382,27 @@ fn lifecycle_state(mut heartbeat: Heartbeat) -> Heartbeat {
 const METRICS_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn run(runtime: Arc<Runtime>, key: SigningKey, storage: std::path::PathBuf) -> Result<()> {
+    run_sender(runtime, key, storage, None)
+}
+
+pub type Flush = (std::time::Instant, tokio::sync::oneshot::Sender<Result<()>>);
+
+#[cfg(windows)]
+pub fn run_service(
+    runtime: Arc<Runtime>,
+    key: SigningKey,
+    storage: std::path::PathBuf,
+    flush: std::sync::mpsc::Receiver<Flush>,
+) -> Result<()> {
+    run_sender(runtime, key, storage, Some(flush))
+}
+
+fn run_sender(
+    runtime: Arc<Runtime>,
+    key: SigningKey,
+    storage: std::path::PathBuf,
+    flush: Option<std::sync::mpsc::Receiver<Flush>>,
+) -> Result<()> {
     let mut heartbeats = Heartbeats::new(runtime.clone());
     // Publishing cannot wait for an in-flight broker response: admission changes
     // and observation timestamps must reach the durable queue during an outage.
@@ -435,7 +457,49 @@ pub fn run(runtime: Arc<Runtime>, key: SigningKey, storage: std::path::PathBuf) 
         if sender.send_next(unix_ms()).is_err() {
             tracing::warn!("host_request_retry");
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if let Some(flush) = &flush {
+            match flush.recv_timeout(Duration::from_millis(250)) {
+                Ok((deadline, reply)) => {
+                    // This is the only sender allowed to advance the durable
+                    // counter. Retry once immediately; leave unsent usage in
+                    // SQLite if the broker is unreachable during shutdown.
+                    sender.retry_at_ms = 0;
+                    let _ = reply.send(sender.flush(deadline));
+                    return Ok(());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+impl Sender {
+    fn flush(&mut self, deadline: std::time::Instant) -> Result<()> {
+        loop {
+            let pending = !self
+                .runtime
+                .host
+                .lock()
+                .expect("host lock")
+                .snapshot
+                .outbox
+                .is_empty();
+            if !pending {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "host outbox flush timed out"
+            );
+            self.send_next(unix_ms())?;
+            anyhow::ensure!(
+                self.retry_at_ms <= unix_ms(),
+                "broker did not accept host outbox during stop"
+            );
+        }
     }
 }
 

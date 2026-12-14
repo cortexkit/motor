@@ -9,9 +9,12 @@
 use crate::config::LocalRunnerSettings;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use x509_cert::der::{Decode, Encode};
@@ -19,23 +22,28 @@ use x509_cert::der::{Decode, Encode};
 /// Platform of the helper-backed host modes.
 pub const PLATFORM: &str = "linux-x64";
 
-/// Reads the raw 32-byte Ed25519 host signing seed. The file must be a regular
-/// file (not a symlink), owned by the current user and unreadable by group and
-/// others, because it authenticates every heartbeat and usage report.
+/// Reads the raw 32-byte Ed25519 seed that authenticates host reports, without
+/// following a link or accepting a file accessible to untrusted users.
 pub fn read_signing_seed(path: &Path) -> Result<[u8; 32]> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("open host signing key {}", path.display()))?;
-    let metadata = file.metadata()?;
-    // SAFETY: geteuid has no arguments or preconditions.
-    ensure!(
-        metadata.is_file()
-            && metadata.permissions().mode() & 0o077 == 0
-            && metadata.uid() == unsafe { libc::geteuid() },
-        "host signing key must be a private, owned regular file"
-    );
+    #[cfg(unix)]
+    let mut file = {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("open host signing key {}", path.display()))?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no arguments or preconditions.
+        ensure!(
+            metadata.is_file()
+                && metadata.permissions().mode() & 0o077 == 0
+                && metadata.uid() == unsafe { libc::geteuid() },
+            "host signing key must be a private, owned regular file"
+        );
+        file
+    };
+    #[cfg(windows)]
+    let mut file = crate::windows_state::open_private(path)?;
     let mut bytes = Vec::new();
     (&mut file).take(33).read_to_end(&mut bytes)?;
     bytes
@@ -290,6 +298,7 @@ pub fn keygen_for(
 }
 
 fn create_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -297,8 +306,11 @@ fn create_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .with_context(|| format!("create {}", path.display()))?;
+    #[cfg(windows)]
+    let mut file = crate::windows_state::create_private(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    #[cfg(unix)]
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         File::open(parent)?.sync_all()?;
     }

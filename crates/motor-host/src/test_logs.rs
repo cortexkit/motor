@@ -44,12 +44,14 @@ pub(crate) fn capture(f: impl FnOnce()) -> Vec<String> {
 /// Captures events on this thread, and on threads that inherit its
 /// subscriber, until dropped. For async tests whose tasks run on the test's
 /// own current-thread runtime, which `capture` cannot wrap.
+#[cfg(unix)]
 pub(crate) struct Capture {
     logs: Logs,
     _spare: tracing::Dispatch,
     _guard: tracing::dispatcher::DefaultGuard,
 }
 
+#[cfg(unix)]
 impl Capture {
     pub(crate) fn start() -> Self {
         let logs = Logs::default();

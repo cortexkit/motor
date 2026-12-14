@@ -1,22 +1,28 @@
 use super::*;
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::collections::BTreeMap;
 
+#[cfg(unix)]
 pub(crate) fn repository_key(root: &str) -> String {
     format!("{:x}", Sha256::digest(root.as_bytes()))
 }
 
 #[derive(Default)]
 pub(crate) struct Hold {
+    #[cfg(unix)]
     users: usize,
     revision: u64,
 }
 
+#[cfg(unix)]
 struct Donor {
     have: Vec<motor_protocol::MirrorRef>,
     revision: u64,
 }
 
+#[cfg(unix)]
 pub(crate) struct Plan {
     pub request: motor_vm_helper::job::Fork,
     donors: BTreeMap<String, Donor>,
@@ -24,6 +30,7 @@ pub(crate) struct Plan {
 
 impl Host {
     /// A prior boot attempt may already have created or warmed this disk.
+    #[cfg(unix)]
     pub(crate) fn job_workspace_is_new(&self, job: &str) -> bool {
         let execution = &self.snapshot.per_job.executions[job];
         !self
@@ -33,6 +40,7 @@ impl Host {
             .values()
             .any(|e| e.disk_id == execution.disk_id && e.boot_started && e.claims.jti != job)
     }
+    #[cfg(unix)]
     pub(crate) fn note_job_repository(&mut self, job: &str, root: &str) -> Result<(), Error> {
         if root.is_empty() {
             return Ok(());
@@ -47,6 +55,7 @@ impl Host {
         self.save(next)
     }
 
+    #[cfg(unix)]
     pub(crate) fn job_fork_plan(&mut self, job: &str, root: &str) -> anyhow::Result<Option<Plan>> {
         if !matches!(&self.settings, crate::config::HostSettings::PerJob(settings) if settings.fork_checkouts)
         {
@@ -155,6 +164,7 @@ impl Host {
         Ok(Some(Plan { request, donors }))
     }
 
+    #[cfg(unix)]
     pub(crate) fn release_job_fork(&mut self, plan: &Plan) {
         for id in plan.donors.keys() {
             if let Some(hold) = self.fork_holds.get_mut(id) {
@@ -166,6 +176,7 @@ impl Host {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn job_forked(
         &mut self,
         job: &str,

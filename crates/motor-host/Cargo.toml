@@ -14,10 +14,8 @@ anyhow = "1"
 # both use one bundled SQLite library.
 cortexkit-store = "=0.5.0"
 ed25519-dalek.workspace = true
-libc = "0.2"
 motor-lease = { path = "../motor-lease" }
 motor-protocol = { path = "../motor-protocol" }
-motor-vm-helper = { path = "../motor-vm-helper" }
 rand = "0.8"
 # Generates the host's self-signed Ed25519 TLS certificate (`motor-host keygen`).
 rcgen = "0.13"
@@ -36,9 +34,19 @@ zeroize.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+motor-vm-helper = { path = "../motor-vm-helper" }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.0"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_SystemServices"] }
+
 [dev-dependencies]
 base64 = "0.22"
-motor-runner = { path = "../motor-runner" }
 cortexkit-test-support = "=0.1.10"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+motor-runner = { path = "../motor-runner" }

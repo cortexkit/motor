@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
-pub(crate) const SEGMENT_BYTES: u64 = 1024 * 1024;
+use crate::state::jobs::storage::REPLAY_SEGMENT_BYTES as SEGMENT_BYTES;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Index {

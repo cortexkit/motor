@@ -27,7 +27,9 @@ use cortexkit_store::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -260,8 +262,14 @@ impl SqliteJournal {
         // Retired only after the import committed. Kept, renamed, as the
         // record of what was imported; a newer import would overwrite it.
         if legacy.exists() {
-            fs::rename(&legacy, directory.join("journal.json.imported"))?;
-            File::open(directory)?.sync_all()?;
+            let imported = directory.join("journal.json.imported");
+            #[cfg(unix)]
+            {
+                fs::rename(&legacy, imported)?;
+                File::open(directory)?.sync_all()?;
+            }
+            #[cfg(windows)]
+            crate::windows_state::publish(&legacy, &imported)?;
         }
         let mut journal = Self {
             store,
