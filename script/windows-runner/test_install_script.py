@@ -53,6 +53,14 @@ class InstallScriptTests(unittest.TestCase):
             "$null = Invoke-MotorHostSc @('sidtype','MotorHost','unrestricted') $LogPath",
         ])
 
+    def test_reinstall_checks_the_service_private_journal_without_reading_it(self):
+        # The host's store gives only the service account access to the journal,
+        # so an elevated administrator cannot list its streams on reinstall.
+        host = (HERE / 'hosted.ps1').read_text()
+        installed = host.split('function Get-InstalledMotorHost', 1)[1].split('\n}', 1)[0]
+        self.assertIn('foreach ($path in @($expected.host_signing_key,$expected.private_key,$expected.certificate)) {', installed)
+        self.assertIn('Assert-MotorHostOrdinaryPath $expected.journal_dir -Ancestor', installed)
+
     def test_install_refusal_explains_how_to_recover_without_deleting_the_provisioning_parent(self):
         install = (HERE / 'install.ps1').read_text()
         refusal = re.search(r'throw "(Root already exists\.[^"]+)"', install)

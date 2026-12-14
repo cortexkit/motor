@@ -224,9 +224,13 @@ function Get-InstalledMotorHost([string]$Root, $Requested) {
     foreach ($channel in @('platform','job_channel','event_channel','admin_channel')) {
         if ($saved.local_runner.$channel -cne $expected.local_runner[$channel]) { throw "Unexpected MotorHost setting: $channel" }
     }
-    foreach ($path in @($expected.host_signing_key,$expected.private_key,$expected.certificate,$expected.journal_dir)) {
+    foreach ($path in @($expected.host_signing_key,$expected.private_key,$expected.certificate)) {
         Assert-MotorHostOrdinaryPath $path
     }
+    # The host's store makes the journal readable by the service account only,
+    # so an administrator cannot list its streams. Refuse a reparse point here;
+    # the service checks the whole journal tree itself before it starts.
+    Assert-MotorHostOrdinaryPath $expected.journal_dir -Ancestor
     if ($Requested -and ($Requested.host_id -cne $saved.host_id -or $Requested.listen -cne $saved.listen -or
         ($Requested.local_runner.accounts -join ',') -cne ($saved.local_runner.accounts -join ','))) {
         throw 'Enrollment inputs differ from the installed MotorHost; its host ID, endpoint and accounts are preserved'
