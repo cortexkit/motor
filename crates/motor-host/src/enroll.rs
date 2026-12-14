@@ -6,6 +6,7 @@
 //! `motor-lease/contracts/cloud/runners-contract.md` first, so a malformed fact
 //! is refused on the host instead of being pasted into the broker registry.
 
+use crate::config::LocalRunnerSettings;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -15,7 +16,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use x509_cert::der::{Decode, Encode};
 
-/// The only platform this host agent serves: tenant VMs are x86-64 Linux.
+/// Platform of the helper-backed host modes.
 pub const PLATFORM: &str = "linux-x64";
 
 /// Reads the raw 32-byte Ed25519 host signing seed. The file must be a regular
@@ -71,18 +72,28 @@ pub fn read_certificate(path: &Path) -> Result<Vec<u8>> {
 /// explicit nonzero port. Private, loopback and other non-routable addresses
 /// are refused because clients could never reach them.
 pub fn parse_endpoint(text: &str) -> Result<SocketAddrV4> {
+    parse_endpoint_for(text, false)
+}
+
+fn parse_endpoint_for(text: &str, allow_private: bool) -> Result<SocketAddrV4> {
+    let address_kind = if allow_private { "IPv4" } else { "public IPv4" };
     let endpoint: SocketAddrV4 = text
         .parse()
-        .map_err(|_| anyhow!("endpoint must be <public IPv4>:<port>, got {text:?}"))?;
+        .map_err(|_| anyhow!("endpoint must be <{address_kind}>:<port>, got {text:?}"))?;
     ensure!(endpoint.port() != 0, "endpoint port must be nonzero");
     ensure!(
         endpoint.to_string() == text,
         "endpoint must be written canonically as {endpoint}"
     );
     ensure!(
-        public_ipv4(*endpoint.ip()),
-        "endpoint address {} is not a public IPv4 address",
-        endpoint.ip()
+        public_ipv4(*endpoint.ip()) || (allow_private && endpoint.ip().is_private()),
+        "endpoint address {} is not {}",
+        endpoint.ip(),
+        if allow_private {
+            "a public or RFC 1918 IPv4 address"
+        } else {
+            "a public IPv4 address"
+        }
     );
     Ok(endpoint)
 }
@@ -110,6 +121,39 @@ fn valid_host_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// The advertised address and platform checked for the host's mode.
+pub struct EnrollmentEndpoint {
+    address: SocketAddrV4,
+    platform: &'static str,
+}
+
+impl EnrollmentEndpoint {
+    fn public(address: SocketAddrV4) -> Result<Self> {
+        ensure!(
+            public_ipv4(*address.ip()) && address.port() != 0,
+            "endpoint must be a public IPv4 address with a nonzero port"
+        );
+        Ok(Self {
+            address,
+            platform: PLATFORM,
+        })
+    }
+
+    pub fn local_runner(
+        settings: &LocalRunnerSettings,
+        listen: SocketAddr,
+        text: &str,
+    ) -> Result<Self> {
+        settings.validate()?;
+        let address = parse_endpoint_for(text, true)?;
+        check_listener(listen, address)?;
+        Ok(Self {
+            address,
+            platform: settings.platform.as_str(),
+        })
+    }
+}
+
 /// The five values the broker registers for a host, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enrollment {
@@ -127,13 +171,23 @@ impl Enrollment {
         certificate_der: &[u8],
         endpoint: SocketAddrV4,
     ) -> Result<Self> {
+        Self::new_for(
+            host_id,
+            seed,
+            certificate_der,
+            EnrollmentEndpoint::public(endpoint)?,
+        )
+    }
+
+    fn new_for(
+        host_id: &str,
+        seed: &[u8; 32],
+        certificate_der: &[u8],
+        target: EnrollmentEndpoint,
+    ) -> Result<Self> {
         ensure!(
             valid_host_id(host_id),
             "host_id must match [A-Za-z0-9._-]{{1,64}}"
-        );
-        ensure!(
-            public_ipv4(*endpoint.ip()) && endpoint.port() != 0,
-            "endpoint must be a public IPv4 address with a nonzero port"
         );
         let public = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key();
         let public_key_hex: String = public
@@ -159,9 +213,9 @@ impl Enrollment {
         Ok(Self {
             host_id: host_id.into(),
             public_key_hex,
-            endpoint,
+            endpoint: target.address,
             endpoint_spki_sha256,
-            platform: PLATFORM,
+            platform: target.platform,
         })
     }
 
@@ -197,6 +251,14 @@ pub struct KeyPaths {
 /// facts for them. Refuses before writing anything if any of the files exists,
 /// so a registered host identity is never replaced by accident.
 pub fn keygen(paths: &KeyPaths, host_id: &str, endpoint: SocketAddrV4) -> Result<Enrollment> {
+    keygen_for(paths, host_id, EnrollmentEndpoint::public(endpoint)?)
+}
+
+pub fn keygen_for(
+    paths: &KeyPaths,
+    host_id: &str,
+    target: EnrollmentEndpoint,
+) -> Result<Enrollment> {
     ensure!(
         valid_host_id(host_id),
         "host_id must match [A-Za-z0-9._-]{{1,64}}"
@@ -217,7 +279,7 @@ pub fn keygen(paths: &KeyPaths, host_id: &str, endpoint: SocketAddrV4) -> Result
         .distinguished_name
         .push(rcgen::DnType::CommonName, host_id);
     let certificate = params.self_signed(&tls_key)?;
-    let enrollment = Enrollment::new(host_id, &seed, certificate.der(), endpoint)?;
+    let enrollment = Enrollment::new_for(host_id, &seed, certificate.der(), target)?;
     create_private(&paths.signing_key, &seed)?;
     create_private(&paths.tls_key, tls_key.serialize_pem().as_bytes())?;
     create_private(&paths.tls_certificate, certificate.pem().as_bytes())?;
@@ -253,6 +315,30 @@ pub fn show(
     listen: SocketAddr,
     endpoint: SocketAddrV4,
 ) -> Result<Enrollment> {
+    check_listener(listen, endpoint)?;
+    show_for(
+        host_id,
+        signing_key,
+        certificate,
+        tls_key,
+        EnrollmentEndpoint::public(endpoint)?,
+    )
+}
+
+pub fn show_for(
+    host_id: &str,
+    signing_key: &Path,
+    certificate: &Path,
+    tls_key: &Path,
+    target: EnrollmentEndpoint,
+) -> Result<Enrollment> {
+    let seed = read_signing_seed(signing_key)?;
+    let certificate = read_certificate(certificate)?;
+    ensure_key_matches(&certificate, tls_key)?;
+    Enrollment::new_for(host_id, &seed, &certificate, target)
+}
+
+fn check_listener(listen: SocketAddr, endpoint: SocketAddrV4) -> Result<()> {
     ensure!(
         listen.port() == endpoint.port(),
         "endpoint port {} differs from the listen port {}",
@@ -268,10 +354,7 @@ pub fn show(
         listen.ip(),
         endpoint.ip()
     );
-    let seed = read_signing_seed(signing_key)?;
-    let certificate = read_certificate(certificate)?;
-    ensure_key_matches(&certificate, tls_key)?;
-    Enrollment::new(host_id, &seed, &certificate, endpoint)
+    Ok(())
 }
 
 /// A pin computed from a certificate whose private key is some other key would

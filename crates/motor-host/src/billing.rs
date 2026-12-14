@@ -725,25 +725,47 @@ impl Host {
     /// one with a placeholder free-memory figure on every tick only to compare
     /// lifecycle state; logging that placeholder would record a false zero.
     pub fn heartbeat_unlogged(&self, now_ms: u64, free_mem_mib: u64, healthy: bool) -> Heartbeat {
-        let free_mem_mib = if self.snapshot.per_job.dax_failed {
-            0
-        } else {
-            free_mem_mib
-        };
-        Heartbeat {
-            // While host storage is low, new leases are refused, so no free
-            // vCPUs are advertised and the broker places no new work here.
-            free_vcpus: if self.storage_refusing() || self.snapshot.per_job.dax_failed {
-                0
-            } else if matches!(self.settings, crate::config::HostSettings::PerJob(_)) {
-                self.job_free_vcpus(now_ms)
+        let host_draining = self.snapshot.draining;
+        let host_bound = self.snapshot.accept_until_ms.filter(|_| !host_draining);
+        let (free_vcpus, free_mem_mib, healthy, draining, accept_until_ms) =
+            if self.settings.local_runner().is_some() {
+                let status = self.local_runner_status.as_ref();
+                let placeable = status.filter(|_| !host_draining);
+                (
+                    placeable.map_or(0, |s| s.free_vcpus()),
+                    placeable.map_or(0, |s| s.free_mem_mib()),
+                    status.is_some(),
+                    host_draining || status.is_some_and(|s| s.draining),
+                    host_bound
+                        .into_iter()
+                        .chain(placeable.and_then(|s| s.accept_until_ms()))
+                        .min(),
+                )
             } else {
-                self.tenants
-                    .values()
-                    .map(|t| self.tenant_free_vcpus(t, now_ms))
-                    .max()
-                    .unwrap_or(0)
-            },
+                let dax_failed = self.snapshot.per_job.dax_failed;
+                // While storage is low, the host refuses new leases, so the
+                // broker must not see any free vCPUs here.
+                let free_vcpus = if self.storage_refusing() || dax_failed {
+                    0
+                } else if matches!(self.settings, crate::config::HostSettings::PerJob(_)) {
+                    self.job_free_vcpus(now_ms)
+                } else {
+                    self.tenants
+                        .values()
+                        .map(|t| self.tenant_free_vcpus(t, now_ms))
+                        .max()
+                        .unwrap_or(0)
+                };
+                (
+                    free_vcpus,
+                    if dax_failed { 0 } else { free_mem_mib },
+                    healthy && !dax_failed,
+                    host_draining,
+                    host_bound,
+                )
+            };
+        Heartbeat {
+            free_vcpus,
             free_mem_mib,
             queued: self
                 .snapshot
@@ -771,12 +793,9 @@ impl Host {
                     }),
                 })
                 .collect(),
-            healthy: healthy && !self.snapshot.per_job.dax_failed,
-            draining: self.snapshot.draining,
-            accept_until_ms: self
-                .snapshot
-                .accept_until_ms
-                .filter(|_| !self.snapshot.draining),
+            healthy,
+            draining,
+            accept_until_ms,
             tenant_disk: self.tenant_disk(now_ms),
             closed_gone: Vec::new(),
             revoked_ack: self

@@ -13,16 +13,21 @@ use motor_protocol::TenantEventKind;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
+mod heartbeats;
+mod holds;
+
 const OTHER: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
 struct Runner {
     peers: mpsc::UnboundedSender<(u32, UnixStream)>,
-    status: Mutex<Value>,
+    status: Mutex<Result<Value, &'static str>>,
+    status_reads: AtomicUsize,
 }
 
 impl Control for Runner {
@@ -34,7 +39,12 @@ impl Control for Runner {
     }
     fn admin(&self, _: &str, request: &Value) -> Result<Value> {
         assert_eq!(*request, json!({"op":"status"}));
-        Ok(self.status.lock().unwrap().clone())
+        self.status_reads.fetch_add(1, Ordering::Relaxed);
+        self.status
+            .lock()
+            .unwrap()
+            .clone()
+            .map_err(anyhow::Error::msg)
     }
     fn adopt(&self, _: &str) -> Result<bool> {
         panic!("local runner is not adopted by the helper")
@@ -118,7 +128,8 @@ impl Fixture {
         let (sender, peers) = mpsc::unbounded_channel();
         let runner = Arc::new(Runner {
             peers: sender,
-            status: Mutex::new(Value::Null),
+            status: Mutex::new(Ok(Value::Null)),
+            status_reads: AtomicUsize::new(0),
         });
         let runtime = Runtime::new("host".into(), host, runner.clone());
         runtime
@@ -139,10 +150,14 @@ impl Fixture {
     }
 
     fn set_memory(&self, memory: u64) {
-        *self.runner.status.lock().unwrap() = json!({"ok":true,"status":{
+        self.reply(json!({"ok":true,"status":{
             "slots_total":2, "slots_free":2, "vm_vcpus":4, "vm_memory_mib":memory,
             "draining":false, "warm":[],
-        }});
+        }}));
+    }
+
+    fn reply(&self, reply: Value) {
+        *self.runner.status.lock().unwrap() = Ok(reply);
     }
 
     fn authenticate(&self, claims: &Claims) -> Result<Claims, crate::server::AuthRefusal> {
@@ -226,7 +241,7 @@ fn admission_uses_fixed_vm_sizes_and_refuses_unavailable_capacity() {
     f.claims.mem_mib = 8192;
     f.claims.sub = f.claims.sub.replace("acct:", "org:");
     assert!(f.authenticate(&f.claims).is_ok());
-    *f.runner.status.lock().unwrap() = json!({"ok":true,"status":{"vm_vcpus":4}});
+    f.reply(json!({"ok":true,"status":{"vm_vcpus":4}}));
     publisher.step(at + 30_000).unwrap();
     assert_eq!(f.authenticate(&f.claims).unwrap_err().check, "capacity");
     assert!(f.peers.try_recv().is_err());
@@ -370,6 +385,21 @@ async fn operator_macos_tls_job_through_local_runner_channels() {
         .await
         .unwrap()
         .unwrap();
+    {
+        let host = runtime.host.lock().unwrap();
+        let heartbeat = host.heartbeat_unlogged(unix_ms(), 0, false);
+        assert!(heartbeat.healthy);
+        assert!(
+            heartbeat.free_vcpus >= 4,
+            "the operator lane needs a free runner slot"
+        );
+        assert!(heartbeat.free_mem_mib >= 6144);
+    }
+    let metrics = crate::metrics::Sampler::default()
+        .sample(&runtime, f._scratch.path(), unix_ms())
+        .unwrap();
+    assert!(metrics.cpu.is_none());
+    assert!(metrics.mem.is_none());
 
     let source = f._scratch.path().join("source");
     std::fs::create_dir(&source).unwrap();

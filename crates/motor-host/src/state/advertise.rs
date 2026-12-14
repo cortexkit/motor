@@ -436,6 +436,9 @@ impl Host {
     }
 
     pub(crate) fn warm_workspaces(&self, now_ms: u64) -> Vec<motor_lease::WarmVm> {
+        if let Some(settings) = self.settings.local_runner() {
+            return self.local_runner_warm_workspaces(settings);
+        }
         if matches!(self.settings, crate::config::HostSettings::PerJob(_)) {
             return self.job_warm_workspaces();
         }
@@ -526,6 +529,71 @@ impl Host {
                 .then_some(warm)
             })
             .take(super::jobs::WARM_WORKSPACE_LIMIT)
+            .collect()
+    }
+
+    fn local_runner_warm_workspaces(
+        &self,
+        settings: &crate::config::LocalRunnerSettings,
+    ) -> Vec<motor_lease::WarmVm> {
+        #[derive(Default)]
+        struct Attribution<'a> {
+            subject: Option<&'a str>,
+            conflicting: bool,
+            admitted: bool,
+            busy: bool,
+        }
+
+        let Some(status) = &self.local_runner_status else {
+            return Vec::new();
+        };
+        if status.warm.is_empty() {
+            return Vec::new();
+        }
+        let mut owners: std::collections::BTreeMap<&str, Attribution<'_>> = status
+            .warm
+            .iter()
+            .map(|hash| (hash.as_str(), Attribution::default()))
+            .collect();
+        for lease in self.snapshot.leases.values() {
+            if !lease.delivered || lease.tenant != crate::local_runner::RUNNER_KEY {
+                continue;
+            }
+            let Some(owner) = lease
+                .claims
+                .workspace_key_hash
+                .as_deref()
+                .and_then(|hash| owners.get_mut(hash))
+            else {
+                continue;
+            };
+            let sub = lease.claims.sub.as_str();
+            // The runner knows only hashes, not broker subjects. A delivered
+            // lease from another subject makes a hash ambiguous even if the
+            // host hasn't yet seen whether the runner admitted that lease.
+            owner.conflicting |= *owner.subject.get_or_insert(sub) != sub;
+            let busy = matches!(lease.state, LeaseState::Admitted | LeaseState::Started);
+            owner.busy |= busy;
+            owner.admitted |= busy || lease.started_at_ms.is_some();
+        }
+        // Walk the runner's newest-first list, removing duplicate hashes.
+        status
+            .warm
+            .iter()
+            .filter_map(|hash| {
+                let owner = owners.remove(hash.as_str())?;
+                let subject = owner.subject?;
+                (owner.admitted
+                    && !owner.conflicting
+                    && crate::wire::account(subject)
+                    && settings.accounts.iter().any(|allowed| allowed == subject))
+                .then(|| motor_lease::WarmVm {
+                    tenant: subject.to_owned(),
+                    workspace_key_hash: hash.clone(),
+                    vm: "local-runner".into(),
+                    busy: owner.busy,
+                })
+            })
             .collect()
     }
     pub(super) fn start_succeeded(&mut self, tenant: &str) {

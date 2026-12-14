@@ -138,8 +138,17 @@ async fn main() -> Result<()> {
     disable_core_dumps()?;
     motor_protocol::logging::init("[motor-host]")?;
     match std::env::args().nth(1).as_deref() {
-        Some("keygen") => return keygen(std::env::args().skip(2).collect()),
-        Some("show-enrollment") => return show_enrollment(std::env::args().skip(2).collect()),
+        Some("keygen") => {
+            print!("{}", keygen(std::env::args().skip(2).collect())?.render());
+            return Ok(());
+        }
+        Some("show-enrollment") => {
+            print!(
+                "{}",
+                show_enrollment(std::env::args().skip(2).collect())?.render()
+            );
+            return Ok(());
+        }
         Some("check-config") => {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
             ensure!(
@@ -511,9 +520,9 @@ mod core_dump_tests {
 }
 
 const KEYGEN_USAGE: &str = "usage: motor-host keygen --signing-key <path> --tls-cert <path> \
-                            --tls-key <path> --host-id <id> --endpoint <public IPv4>:<port>";
-const SHOW_USAGE: &str =
-    "usage: motor-host show-enrollment <config.json> --endpoint <public IPv4>:<port>";
+                            --tls-key <path> --host-id <id> --endpoint <public IPv4>:<port>\n\
+                            or: motor-host keygen --config <local-runner config.json> --endpoint <IPv4>:<port>";
+const SHOW_USAGE: &str = "usage: motor-host show-enrollment <config.json> --endpoint <IPv4>:<port>";
 
 /// Parses `--name value` pairs, refusing unknown, repeated or valueless flags.
 fn flags(args: &[String], names: &[&str], usage: &str) -> Result<BTreeMap<String, String>> {
@@ -537,7 +546,18 @@ fn flags(args: &[String], names: &[&str], usage: &str) -> Result<BTreeMap<String
     Ok(values)
 }
 
-fn keygen(args: Vec<String>) -> Result<()> {
+fn keygen(args: Vec<String>) -> Result<enroll::Enrollment> {
+    if args.chunks(2).any(|pair| pair[0] == "--config") {
+        let values = flags(&args, &["config", "endpoint"], KEYGEN_USAGE)?;
+        let config = enrollment_config(&values["config"])?;
+        let endpoint = local_enrollment_endpoint(&config, &values["endpoint"])?;
+        let paths = enroll::KeyPaths {
+            signing_key: config.host_signing_key,
+            tls_certificate: config.certificate,
+            tls_key: config.private_key,
+        };
+        return enroll::keygen_for(&paths, &config.host_id, endpoint);
+    }
     let values = flags(
         &args,
         &["signing-key", "tls-cert", "tls-key", "host-id", "endpoint"],
@@ -549,35 +569,59 @@ fn keygen(args: Vec<String>) -> Result<()> {
         tls_key: values["tls-key"].clone().into(),
     };
     let endpoint = enroll::parse_endpoint(&values["endpoint"])?;
-    print!(
-        "{}",
-        enroll::keygen(&paths, &values["host-id"], endpoint)?.render()
-    );
-    Ok(())
+    enroll::keygen(&paths, &values["host-id"], endpoint)
 }
 
-fn show_enrollment(args: Vec<String>) -> Result<()> {
+fn show_enrollment(args: Vec<String>) -> Result<enroll::Enrollment> {
     let (path, rest) = args.split_first().context(SHOW_USAGE)?;
     let values = flags(rest, &["endpoint"], SHOW_USAGE)?;
+    let config = enrollment_config(path)?;
+    if config.mode == HostMode::LocalRunner {
+        let target = local_enrollment_endpoint(&config, &values["endpoint"])?;
+        return enroll::show_for(
+            &config.host_id,
+            &config.host_signing_key,
+            &config.certificate,
+            &config.private_key,
+            target,
+        );
+    }
+    enroll::show(
+        &config.host_id,
+        &config.host_signing_key,
+        &config.certificate,
+        &config.private_key,
+        config
+            .listen
+            .parse()
+            .context("listen must be a socket address")?,
+        enroll::parse_endpoint(&values["endpoint"])?,
+    )
+}
+
+fn enrollment_config(path: &str) -> Result<Config> {
     let config: Config = serde_json::from_reader(File::open(path)?)?;
     ensure!(
         config.fake_broker_url.is_none(),
         "a config with fake_broker_url is qualification-only and cannot be enrolled"
     );
-    let listen: std::net::SocketAddr = config
-        .listen
-        .parse()
-        .context("listen must be a socket address")?;
-    let enrollment = enroll::show(
-        &config.host_id,
-        &config.host_signing_key,
-        &config.certificate,
-        &config.private_key,
-        listen,
-        enroll::parse_endpoint(&values["endpoint"])?,
-    )?;
-    print!("{}", enrollment.render());
-    Ok(())
+    Ok(config)
+}
+
+fn local_enrollment_endpoint(config: &Config, text: &str) -> Result<enroll::EnrollmentEndpoint> {
+    ensure!(
+        config.mode == HostMode::LocalRunner,
+        "enrollment with local settings requires local_runner mode"
+    );
+    let (settings, _) = config.local_settings()?;
+    enroll::EnrollmentEndpoint::local_runner(
+        settings.local_runner().expect("local_runner mode"),
+        config
+            .listen
+            .parse()
+            .context("listen must be a socket address")?,
+        text,
+    )
 }
 
 fn log_tick_failure(error: &anyhow::Error) {
@@ -908,6 +952,96 @@ mod config_tests {
             "admin_channel": "/runner/admin.sock",
         });
         value
+    }
+
+    #[test]
+    fn settings_backed_keygen_and_show_enroll_the_local_runner_lan_endpoint() {
+        let scratch = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
+        let config_path = scratch.path().join("host.json");
+        let mut settings = local_config();
+        settings["listen"] = json!("0.0.0.0:8443");
+        for field in ["certificate", "private_key", "host_signing_key"] {
+            settings[field] = json!(scratch.path().join(field));
+        }
+        let write_config = |config: &serde_json::Value| {
+            std::fs::write(&config_path, serde_json::to_vec(config).unwrap()).unwrap();
+        };
+        write_config(&settings);
+        let config_path = config_path.to_str().unwrap();
+        let run_keygen = |endpoint: &str| {
+            keygen(
+                ["--config", config_path, "--endpoint", endpoint]
+                    .map(str::to_owned)
+                    .into(),
+            )
+        };
+        assert!(run_keygen("10.0.0.2:443")
+            .unwrap_err()
+            .to_string()
+            .contains("differs from the listen port"));
+        for address in ["127.0.0.1", "169.254.1.1", "100.64.1.1", "198.51.100.1"] {
+            let endpoint = format!("{address}:8443");
+            assert!(run_keygen(&endpoint).is_err(), "allowed {endpoint}");
+        }
+        assert!(!scratch.path().join("host_signing_key").exists());
+
+        let made = run_keygen("10.0.0.2:8443").unwrap();
+        assert_eq!(
+            made.platform,
+            settings["local_runner"]["platform"].as_str().unwrap()
+        );
+        assert!(made.render().contains("endpoint: 10.0.0.2:8443\n"));
+        let show = |endpoint: &str| {
+            show_enrollment(
+                [config_path, "--endpoint", endpoint]
+                    .map(str::to_owned)
+                    .into(),
+            )
+        };
+        assert_eq!(show("10.0.0.2:8443").unwrap(), made);
+        for endpoint in ["172.16.0.2:8443", "192.168.0.2:8443"] {
+            assert_eq!(show(endpoint).unwrap().endpoint.to_string(), endpoint);
+        }
+
+        settings["mode"] = json!("tenant");
+        settings.as_object_mut().unwrap().remove("local_runner");
+        write_config(&settings);
+        assert!(run_keygen("10.0.0.2:8443").is_err());
+        assert!(show("10.0.0.2:8443").is_err());
+    }
+
+    #[test]
+    fn standalone_keygen_remains_public_ipv4_only() {
+        let scratch = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
+        let seed = scratch.path().join("seed");
+        let certificate = scratch.path().join("cert");
+        let key = scratch.path().join("key");
+        let run_keygen = |endpoint: &str| {
+            keygen(
+                [
+                    "--signing-key",
+                    seed.to_str().unwrap(),
+                    "--tls-cert",
+                    certificate.to_str().unwrap(),
+                    "--tls-key",
+                    key.to_str().unwrap(),
+                    "--host-id",
+                    "legacy",
+                    "--endpoint",
+                    endpoint,
+                ]
+                .map(str::to_owned)
+                .into(),
+            )
+        };
+        assert!(run_keygen("10.0.0.2:8443")
+            .unwrap_err()
+            .to_string()
+            .contains("public IPv4"));
+        assert!(!seed.exists());
+        let made = run_keygen("1.2.3.4:8443").unwrap();
+        assert_eq!(made.host_id, "legacy");
+        assert_eq!(made.platform, "linux-x64");
     }
 
     #[test]

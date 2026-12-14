@@ -6,11 +6,11 @@
 use motor_lease::{Heartbeat, Usage};
 
 /// The largest integer a JSON number carries exactly (2^53 - 1).
-const SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub(crate) const SAFE_INTEGER: u64 = (1 << 53) - 1;
 /// The contract bounds `warm` and `running` at 64 entries each.
 pub(crate) const MAX_ENTRIES: usize = 64;
 
-fn base64url_hash(value: &str) -> bool {
+pub(crate) fn base64url_hash(value: &str) -> bool {
     value.len() == 43
         && value
             .bytes()
@@ -25,7 +25,7 @@ fn name(value: &str) -> bool {
 }
 
 /// `acct:` followed by a ULID in Crockford base32 (no I, L, O or U).
-fn account(value: &str) -> bool {
+pub(crate) fn account(value: &str) -> bool {
     let Some(ulid) = value.strip_prefix("acct:") else {
         return false;
     };

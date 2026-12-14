@@ -533,13 +533,15 @@ impl Heartbeats {
                 }
             }
         }
-        if due || changed {
+        if !local && (due || changed) {
             self.runtime.host.lock().expect("host lock").clear_warm();
         }
         self.probe_memory(&tenants, now_ms, due || changed)?;
         let mut host = self.runtime.host.lock().expect("host lock");
         let per_job = matches!(host.settings, crate::config::HostSettings::PerJob(_));
-        let memory = if per_job {
+        let memory = if local {
+            0 // The local runner's snapshot supplies both capacity figures.
+        } else if per_job {
             host.job_placeable_mem_mib(now_ms)
         } else {
             host.free_mem_mib(now_ms)
@@ -553,7 +555,11 @@ impl Heartbeats {
                 .last_queued_memory
                 .is_none_or(|last| heartbeat.free_mem_mib < last);
         let state = lifecycle_state(heartbeat.clone());
-        if due || memory_stale || self.last_state.as_ref() != Some(&state) {
+        // A lease can change while this step runs. In local-runner mode wait
+        // for the next step so every published heartbeat has a fresh admin read.
+        if (!local || due || changed)
+            && (due || memory_stale || self.last_state.as_ref() != Some(&state))
+        {
             // A body the broker would refuse with 400 is never queued. It is
             // checked again at the next interval or state change.
             if let Some(check) = crate::wire::heartbeat_violation(&heartbeat) {
