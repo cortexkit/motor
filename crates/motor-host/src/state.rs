@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::io;
 
 mod advertise;
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod cache_write_tests;
 pub mod jobs;
 pub mod settlement;

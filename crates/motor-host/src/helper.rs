@@ -1078,7 +1078,8 @@ fn available_bytes(path: &Path) -> Result<u64> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod helper_deadline_tests {
     #[test]
     fn control_relay_after_start_waits_for_the_guest_agent_then_gives_up() {

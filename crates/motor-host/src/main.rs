@@ -773,7 +773,8 @@ mod version_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod config_tests {
     use super::*;
     use motor_host::config::{HostMode, HostSettings};

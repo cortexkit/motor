@@ -31,9 +31,11 @@ pub mod wire;
 extern crate self as motor_host;
 #[cfg(test)]
 mod test_logs;
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 #[path = "../tests/it/mod.rs"]
 mod tests;
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 #[path = "../tests/it/windows_service.rs"]
 mod windows_service_tests;
