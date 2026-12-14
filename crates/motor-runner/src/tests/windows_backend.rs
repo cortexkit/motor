@@ -1437,6 +1437,8 @@ async fn windows_backend_launch_transfers_ownership_without_io_and_wait_keeps_al
             base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
         };
         let prepared = WindowsBackend
             .materialize(runner.config(), &runner.core.trees, &setup)
@@ -2039,6 +2041,8 @@ fn detached_setup(runner: &Runner, f: &Fixture, r: Run) -> Setup {
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     }
 }
 
@@ -3374,6 +3378,8 @@ async fn windows_backend_unreleased_prepared_and_execution_drop_each_clean_once(
             base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
         };
         let prepared = WindowsBackend
             .materialize(runner.config(), &runner.core.trees, &setup)

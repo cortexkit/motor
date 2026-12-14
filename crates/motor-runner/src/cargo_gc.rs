@@ -13,24 +13,38 @@ pub(crate) const STALE_AGE: Duration = Duration::from_secs(48 * 60 * 60);
 #[path = "../tests/fixtures/cargo-layout-v2/fixture.rs"]
 pub(crate) mod fixture;
 
-fn directories(path: &Path) -> io::Result<Vec<PathBuf>> {
+fn on_device(path: &Path, device: Option<u64>) -> io::Result<bool> {
+    match device {
+        Some(device) => Ok(crate::filesystem::device(path)? == device),
+        None => Ok(true),
+    }
+}
+
+pub(crate) fn directories_on(path: &Path, device: Option<u64>) -> io::Result<Vec<PathBuf>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Ok(Vec::new()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     }
+    if !on_device(path, device)? {
+        return Ok(Vec::new());
+    }
     fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect()
 }
 
+fn directories(path: &Path) -> io::Result<Vec<PathBuf>> {
+    directories_on(path, None)
+}
+
 /// Only physical directories directly under target are profiles. Also support
 /// Cargo's target/<triple>/<profile> layout, without descending arbitrary trees.
-fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
+fn profiles(target: &Path, device: Option<u64>) -> io::Result<Vec<PathBuf>> {
     let mut profiles = Vec::new();
-    for path in directories(target)? {
-        if !fs::symlink_metadata(&path)?.is_dir() {
+    for path in directories_on(target, device)? {
+        if !fs::symlink_metadata(&path)?.is_dir() || !on_device(&path, device)? {
             continue;
         }
         profiles.push(path.clone());
@@ -38,8 +52,8 @@ fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
             let name = name.to_string_lossy();
             name.contains('-') && name != ".fingerprint"
         }) {
-            for nested in directories(&path)? {
-                if fs::symlink_metadata(&nested)?.is_dir() {
+            for nested in directories_on(&path, device)? {
+                if fs::symlink_metadata(&nested)?.is_dir() && on_device(&nested, device)? {
                     profiles.push(nested);
                 }
             }
@@ -48,29 +62,32 @@ fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(profiles)
 }
 
-fn hex_component(path: &Path, length: usize) -> Option<String> {
+pub(crate) fn hex_component(path: &Path, length: usize) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     (name.len() == length && name.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| name.to_ascii_lowercase())
 }
 
-fn stale_profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn stale_profiles(target: &Path, device: Option<u64>) -> io::Result<Vec<PathBuf>> {
     match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Ok(Vec::new()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     }
-    let mut found = profiles(target)?;
+    if !on_device(target, device)? {
+        return Ok(Vec::new());
+    }
+    let mut found = profiles(target, device)?;
     // The runner's per-checkout build roots are not ordinary Cargo profiles.
     // Descend only the two exact hash components, never arbitrary job trees.
-    for prefix in directories(&target.join("bd"))? {
+    for prefix in directories_on(&target.join("bd"), device)? {
         if hex_component(&prefix, 2).is_none() {
             continue;
         }
-        for build in directories(&prefix)? {
+        for build in directories_on(&prefix, device)? {
             if hex_component(&build, 14).is_some() {
-                found.extend(profiles(&build)?);
+                found.extend(profiles(&build, device)?);
             }
         }
     }
@@ -78,14 +95,14 @@ fn stale_profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn incremental(target: &Path) -> io::Result<Vec<PathBuf>> {
-    Ok(stale_profiles(target)?
+    Ok(stale_profiles(target, None)?
         .into_iter()
         .map(|profile| profile.join("incremental"))
         .filter(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()))
         .collect())
 }
 
-fn unit_key(name: &str) -> Option<String> {
+pub(crate) fn unit_parts(name: &str) -> Option<(&str, &str)> {
     let (name, hash) = name.rsplit_once('-')?;
     if name.is_empty()
         || !name
@@ -96,14 +113,18 @@ fn unit_key(name: &str) -> Option<String> {
     {
         return None;
     }
+    Some((name, hash))
+}
+
+fn unit_key(name: &str) -> Option<String> {
     // Fingerprints use package names, whereas deps uses target names, which may
     // differ completely (for example a package with several named binaries).
     // Conservatively union every name with the same full hash: an ambiguous
     // match can retain extra outputs, never delete a recently read member.
-    Some(hash.to_ascii_lowercase())
+    unit_parts(name).map(|(_, hash)| hash.to_ascii_lowercase())
 }
 
-fn dep_key(name: &str) -> Option<String> {
+pub(crate) fn dep_parts(name: &str) -> Option<(&str, &str)> {
     let stem = match name.split_once('.') {
         Some((
             stem,
@@ -121,7 +142,11 @@ fn dep_key(name: &str) -> Option<String> {
         Some(_) => return None,
         None => name,
     };
-    unit_key(stem)
+    unit_parts(stem)
+}
+
+fn dep_key(name: &str) -> Option<String> {
+    dep_parts(name).map(|(_, hash)| hash.to_ascii_lowercase())
 }
 
 /// A maintenance read_dir changes directory atime on relatime filesystems.
@@ -151,6 +176,17 @@ fn newest_read(path: &Path, device: u64) -> io::Result<Option<SystemTime>> {
     Ok(Some(newest.unwrap_or(metadata.modified()?)))
 }
 
+pub(crate) fn v2_unit_shape(children: &[PathBuf]) -> bool {
+    children
+        .iter()
+        .any(|path| path.file_name().is_some_and(|n| n == "out"))
+        && children.iter().all(|path| {
+            path.file_name()
+                .is_some_and(|n| n == "out" || n == "fingerprint" || n == "run")
+                && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        })
+}
+
 fn v2_units(
     profile: &Path,
     units: &mut BTreeMap<String, Vec<PathBuf>>,
@@ -175,16 +211,7 @@ fn v2_units(
                 continue;
             };
             let children = directories(&unit)?;
-            if !children
-                .iter()
-                .any(|path| path.file_name().is_some_and(|n| n == "out"))
-                || children.iter().any(|path| {
-                    !path
-                        .file_name()
-                        .is_some_and(|n| n == "out" || n == "fingerprint" || n == "run")
-                        || !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-                })
-            {
+            if !v2_unit_shape(&children) {
                 unknown.insert(hash);
                 continue;
             }
@@ -205,7 +232,7 @@ pub(crate) fn stale_units(
     device: u64,
 ) -> io::Result<Vec<Vec<PathBuf>>> {
     let mut stale = Vec::new();
-    for profile in stale_profiles(target)? {
+    for profile in stale_profiles(target, None)? {
         let mut units: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         let mut unknown = BTreeSet::new();
         for directory in ["deps", ".fingerprint", "build"] {

@@ -209,24 +209,33 @@ async fn replace_waits_through_pending_then_releases_replacement_without_connect
 }
 
 #[tokio::test]
-async fn error_after_booking_still_releases_original() {
+async fn replace_retries_server_error_and_releases_original_on_final_refusal() {
     let h = Harness::new(Behavior::ConnectFailure).await;
-    h.replace_replies.lock().unwrap().push_back((
-        500,
-        serde_json::json!({"error":"broker_failed", "token":"private-response-text"}),
-        "",
-    ));
+    h.replace_replies.lock().unwrap().extend([
+        (
+            500,
+            serde_json::json!({"error":"broker_failed", "token":"private-response-text"}),
+            "",
+        ),
+        (400, serde_json::json!({"error":"bad_request"}), ""),
+    ]);
     let report = run(config(&h), Some(tokens()), request(Mode::Replace))
         .await
         .unwrap();
     assert_eq!(report.status, "refused");
-    assert!(report.error.is_some());
+    assert_eq!(report.error.as_deref(), Some("lease_mismatch"));
     assert_eq!(
         report.replies.replace,
-        vec![Reply {
-            status: 500,
-            error: Some("broker_failed".into())
-        }]
+        vec![
+            Reply {
+                status: 500,
+                error: Some("broker_failed".into())
+            },
+            Reply {
+                status: 400,
+                error: Some("bad_request".into())
+            }
+        ]
     );
     assert!(!serde_json::to_string(&report)
         .unwrap()

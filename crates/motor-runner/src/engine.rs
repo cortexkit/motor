@@ -49,6 +49,8 @@ mod accounting;
 mod admission_gate;
 #[path = "disk.rs"]
 mod disk;
+#[cfg(target_os = "linux")]
+pub(crate) use disk::remove_swept_build_paths;
 mod exclusive_hold;
 #[cfg(target_os = "linux")]
 #[path = "guest_disk.rs"]
@@ -5916,6 +5918,8 @@ impl Runner {
             base: true,
             recorded: BTreeMap::new(),
             snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
         };
         let mirror = self.core.trees.mirror(root);
         let identity = match self.planned_fill_environment(config, &setup, &mirror) {
@@ -8683,6 +8687,16 @@ impl Runner {
                     paths::request(&r).caller_workspace_key.text(),
                 )
             }),
+            #[cfg(target_os = "linux")]
+            previous_snapshot: if self.core.config.per_job && !job.base {
+                inner
+                    .catalog
+                    .workspaces
+                    .get(paths::request(&r).caller_workspace_key.text())
+                    .map(|workspace| workspace.snapshot.clone())
+            } else {
+                None
+            },
             request: r,
         };
         // The undo reaches the setup thread as plain data and becomes a

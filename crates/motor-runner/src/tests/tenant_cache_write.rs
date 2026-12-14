@@ -227,6 +227,8 @@ fn account_rotation_between_admission_and_setup_binds_only_read_sockets() {
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     };
     for (stage, expected) in [
         ("admitted", Endpoint::JobCreate),
@@ -285,6 +287,8 @@ fn job_vm_socket_grant_requires_both_trusted_boot_flag_and_credential_write_key(
             base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
         };
         let generation = cache.watch.admit().unwrap();
         for (index, boot) in [

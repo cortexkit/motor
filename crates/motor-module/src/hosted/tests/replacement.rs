@@ -566,6 +566,8 @@ async fn binding_repository_hint_never_attempts_replace() {
 
 #[tokio::test]
 async fn long_hosted_leases_disable_boat_and_queue_on_no_capacity() {
+    let logs = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(logs.clone());
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let config = Config { ..h.config() };
@@ -589,6 +591,9 @@ async fn long_hosted_leases_disable_boat_and_queue_on_no_capacity() {
         assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
         assert!(motor.hosted_state(id).unwrap().fleet_routed);
     }
+    let logs = logs.text();
+    assert_eq!(logs.matches("hosted broker retry wait").count(), 2);
+    assert!(!logs.contains("hosted broker transport retry wait"));
     let bodies = h.lease_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 4);
     for bytes in bodies.iter() {

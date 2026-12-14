@@ -195,6 +195,8 @@ fn crashed_seal_prepare(per_job: bool) {
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     };
     HostBackend
         .materialize(&config, &runner.core.trees, &setup)

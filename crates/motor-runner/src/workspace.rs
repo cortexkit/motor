@@ -379,6 +379,60 @@ pub(crate) fn snapshot_blob(objects: &Path, oid: &str) -> io::Result<Vec<u8>> {
     change_scan_git(objects, &["cat-file", "blob", oid])
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn snapshot_lockfile(mirror: &Path, commit: &str) -> io::Result<Vec<u8>> {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("invalid snapshot commit id"));
+    }
+    let read = |args: &[&str]| -> io::Result<Vec<u8>> {
+        let output = change_scan_command(mirror)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .arg("--git-dir=.")
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(invalid("snapshot Cargo.lock is not available"));
+        }
+        Ok(output.stdout)
+    };
+    let entry = read(&[
+        "ls-tree",
+        "--full-tree",
+        "-l",
+        &format!("{commit}^{{commit}}"),
+        "--",
+        "Cargo.lock",
+    ])?;
+    let mut fields = entry
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    if !matches!(fields.next(), Some(b"100644" | b"100755")) || fields.next() != Some(b"blob") {
+        return Err(invalid("snapshot has no regular Cargo.lock"));
+    }
+    let oid = fields
+        .next()
+        .and_then(|oid| std::str::from_utf8(oid).ok())
+        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| invalid("invalid snapshot Cargo.lock blob id"))?;
+    // The uploaded snapshot is job-controlled. Bound the raw read before Git
+    // allocates memory for a blob masquerading as a lockfile.
+    let size = fields
+        .next()
+        .and_then(|size| std::str::from_utf8(size).ok())
+        .and_then(|size| size.parse::<u64>().ok());
+    if size.is_none_or(|size| size > 16 * 1024 * 1024) {
+        return Err(invalid(
+            "snapshot Cargo.lock size is unavailable or exceeds 16 MiB",
+        ));
+    }
+    // Raw cat-file reads the root blob without a checkout, attributes, or filters.
+    read(&["cat-file", "blob", oid])
+}
+
 fn change_path(name: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {

@@ -113,6 +113,9 @@ pub(crate) struct Setup {
     /// siblings' snapshots, resolved by the setup thread before
     /// materialization. `None` when siblings are checked out in place.
     pub snapshots: Option<crate::sibling_snapshots::JobSiblings>,
+    /// Previous snapshot of the reserved checkout, before setup records the new one.
+    #[cfg(target_os = "linux")]
+    pub previous_snapshot: Option<String>,
 }
 
 pub(crate) struct Prepared {
@@ -926,6 +929,10 @@ impl Backend for HostBackend {
         } else {
             path.join("target")
         };
+        #[cfg(target_os = "linux")]
+        if !s.base {
+            crate::version_sweep::prepare(config, trees, s, &path);
+        }
         #[cfg(target_os = "linux")]
         let remote_plan = config
             .isolate_jobs

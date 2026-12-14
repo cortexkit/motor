@@ -221,7 +221,12 @@ async fn job_unknown_is_distinct_only_for_404_reattach() {
         (404, "job_unknown", "/v1/leases", Error::Broker),
         (404, "job_unknown", "/v1/leases/job/finish", Error::Broker),
         (404, "job_unknown", "/missing", Error::Broker),
-        (503, "job_unknown", "/v1/leases/job/reattach", Error::Broker),
+        (
+            503,
+            "job_unknown",
+            "/v1/leases/job/reattach",
+            Error::BrokerTransport,
+        ),
         (404, "other", "/v1/leases/job/reattach", Error::Broker),
     ] {
         let http =

@@ -115,6 +115,8 @@ mod test_helpers;
 mod test_process;
 mod tree_access;
 #[cfg(target_os = "linux")]
+mod version_sweep;
+#[cfg(target_os = "linux")]
 mod vsock;
 mod windows;
 mod workspace;

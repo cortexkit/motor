@@ -1641,18 +1641,23 @@ impl Client {
                 .and_then(|v| v.get("reason"))
                 .and_then(|v| v.as_str())
                 .filter(|reason| motor_lease::valid_name(reason));
+            let transport_error = broker_transport_reply(path, status, broker_code);
             tracing::info!(
                 path,
                 job_id = self.job_id().map(tracing::field::display),
                 http_status = status,
                 broker_code,
                 broker_reason,
+                transport_error,
                 "hosted broker refused"
             );
             *self.broker_code.lock().unwrap() = broker_code.map(str::to_owned);
             *self.broker_status.lock().unwrap() = Some(status);
             *self.broker_failure.lock().unwrap() =
                 Some(format!("HTTP {status}, broker_code={broker_code:?}"));
+            if transport_error {
+                return Err(Error::BrokerTransport);
+            }
             // Account policy refusals apply only to lease creation; other
             // routes must keep treating a 403 as an authentication failure.
             if status == 403 && path == "/v1/leases" && broker_code == Some("boat_only_not_allowed")
@@ -2413,8 +2418,9 @@ impl Client {
     /// When the deadline passes first, the request in flight is dropped and
     /// the last definite placement or transport answer is returned. Replacement
     /// fences preserve that answer; before any answer, `cut_off` describes the
-    /// caller's own wait. Connection failures and timeouts retry the same body
-    /// for at most one minute, bounded by the remaining queue wait.
+    /// caller's own wait. Connection failures, timeouts, and transient broker
+    /// server errors retry the same body for at most one minute, bounded by the
+    /// remaining queue wait.
     async fn post_ready_authorized<T: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
@@ -2500,9 +2506,10 @@ impl Client {
                     return Err(Error::BrokerTransport);
                 }
                 Some(Err(Error::BrokerTransport)) => {
-                    // A lost reply may have booked the lease. Reuse the exact body,
-                    // including job_id and requester key, without spending another
-                    // host-placement attempt or extending the transport window.
+                    // The broker may have booked the lease before its reply was
+                    // lost or failed. Reuse the exact body, including job_id and
+                    // requester key, without spending another host-placement
+                    // attempt or extending the transport window.
                     let retry_deadline = *transport_deadline
                         .get_or_insert(request_started + BROKER_TRANSPORT_BUDGET);
                     let retry_deadline = retry_deadline.min(request_bound);
@@ -2630,6 +2637,21 @@ impl Client {
         }
     }
 }
+fn broker_transport_reply(path: &str, status: u16, code: Option<&str>) -> bool {
+    let lease_path = path == "/v1/leases"
+        || path
+            .strip_prefix("/v1/leases/")
+            .and_then(|lease| lease.split_once('/'))
+            .is_some_and(|(_, action)| matches!(action, "replace" | "reattach" | "release"));
+    lease_path
+        && (matches!(status, 500 | 502 | 504)
+            || (status == 503
+                && !matches!(
+                    code,
+                    Some("no_capacity" | "workspace_busy" | "replace_pending" | "capacity")
+                )))
+}
+
 fn broker_body_error(error: reqwest::Error) -> Error {
     if error.is_timeout() {
         Error::BrokerTransport

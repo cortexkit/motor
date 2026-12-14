@@ -1296,6 +1296,8 @@ mod tests {
                 base: false,
                 recorded: BTreeMap::new(),
                 snapshots: None,
+                #[cfg(target_os = "linux")]
+                previous_snapshot: None,
                 request: motor_protocol::Run {
                     job_id: id,
                     workspace_key: cwd.clone(),
