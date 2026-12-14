@@ -1,12 +1,37 @@
 # Provision a hosted host
 
-This turns a dedicated Linux server into a hosted-runners host: the
-root `motor-vm-helper`, the unprivileged `motor-host` TLS agent, their
-configs and keys, a tenant VM for an account, and one public TLS
-port. Linux jobs run in hosted server VMs; the build server also runs the
-Windows runner. A fresh hosted host needs no SSH runner. Broker-side enrollment
-belongs to the broker operator; this procedure prints the facts the broker
-operator registers.
+Remote Builds asks the broker for a lease and connects over TLS to `motor-host`
+on the registered host the broker selects. For macOS and Windows jobs, the host
+agent uses [local-runner mode](#local-runner-mode). The Linux provisioning
+procedure in this guide instead installs the root `motor-vm-helper`, the
+unprivileged `motor-host` agent, their configs and keys, and a tenant VM for an
+account. It exposes one public TLS port and needs no SSH runner. Each installer
+prints enrollment data for the broker operator.
+
+## Local-runner mode
+
+In `mode: "local_runner"`, `motor-host` authenticates broker leases and relays
+jobs to a `motor-runner` on the same machine. The runner owns the VM lifecycle;
+`motor-host` does not use a VM helper or tenant bindings. The required
+`local_runner` object has no default values:
+
+| Setting | Meaning |
+| --- | --- |
+| `platform` | `macos-arm64`, `windows-x64`, or `linux-x64`. It must match the host OS and architecture and the broker registration. Windows supports only local-runner mode. |
+| `accounts` | Non-empty list of broker subjects of the form `acct:<ULID>` or `org:<ULID>`. Use the same allowlist at the broker and on the host. The host checks the lease subject for an exact match on both Run and Attach. |
+| `job_channel`, `event_channel`, `admin_channel` | Paths to the runner's jobs, events, and admin channels: Unix sockets on macOS, named pipes on Windows. The installers set these to match the runner's `--vm-tenant-channels` and configure `--vm-tenant-host` for the host agent's identity. |
+
+The host samples the runner's admin `status` with a five-second deadline. Each
+available slot contributes one VM's vCPUs and memory to the heartbeat's
+`free_vcpus` and `free_mem_mib`. The heartbeat includes runner drain state,
+the finish-by time (`accept_until_ms`) of a waiting hold, and attributable warm
+workspace hashes. A granted hold alone leaves the host healthy with zero free
+capacity. A timeout, error, or incomplete or inconsistent status makes the host
+advertise `healthy: false` and zero free capacity instead of reusing stale data.
+
+For installer inputs and service setup, see [Installing the runner](runner-install.md#macos-and-windows-hosts).
+
+## Linux tenant provisioning
 
 The provisioning procedure below is for tenant mode, which is the default.
 `motor-host` also implements opt-in `mode: "per_job"` scheduling. The image recipe
@@ -141,10 +166,8 @@ jobs get their tools and isolation from the tenant image instead.
    through the base policy remains empty, so no tenant traffic is authorized.
    Keep these settings consistent with the helper; the installer refuses a
    mismatch. On an existing host, stop/drain the helper and agent before
-   changing the uplink. When upgrading the build server, explicitly use
-   `--uplink enp6s0` and its current public address; rendering that interface
-   leaves the original nft/NAT/UFW policy bytes unchanged. Old configs without
-   an explicit uplink/public address deliberately fail closed with the new helper.
+   changing the uplink. To keep the current network policy on upgrade, explicitly
+   pass the host's configured uplink and public address. The helper requires both.
 
 The renderer checks that every CPU named by the tenant layout is online on this
 host and excludes `12-15,28-31` only when `capacity.json` budgets memory for a
@@ -181,8 +204,9 @@ The host config listens on `0.0.0.0:8443` (IPv4) with resolvers 1.1.1.1 and
 
 ### Sizes beside the runner
 
-The server has 16 cores / 32 threads (thread *n* and *n*+16 share a core); the
-Windows VM owns 12-15 and 28-31. A small tenant configuration uses:
+For example, consider a server with 16 cores / 32 threads where thread *n* and
+*n*+16 share a core and a separate Windows VM owns 12-15 and 28-31. A small
+tenant configuration on that layout uses:
 
 - `cpuset` `8-11,24-27`: both threads of four cores, none of them Windows's.
   The tenant's CPU quota follows its leased vCPUs (one while idle).
@@ -274,7 +298,7 @@ host-level admission and VM settings rather than a snapshot slot pool; see
 
 ## Per-job mode settings
 
-The closed host JSON object accepts `mode: "tenant"` (default) or `"per_job"`.
+For helper-backed Linux hosts, set `mode: "tenant"` (default) or `"per_job"`.
 Per-job startup requires a configured helper and an active, published and
 verified job image generation. Missing prerequisites refuse startup before
 serving leases. Every field of `per_job` is required, with no missing, null or
@@ -502,12 +526,12 @@ Before switching:
    The optional `job_vms.fixed_path_repositories` map enables fixed checkout paths per account. For example:
 
    ```json
-   {"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV": ["/home/project"]}
+   {"acct:<ULID>": ["/home/project"]}
    ```
 
-   Keys must be `acct:` or `org:` account subjects. Each list contains distinct
-   absolute repository roots without whitespace, or `["*"]` alone. A missing
-   map, missing account or empty list leaves fixed paths off. The map is part of
+   Replace the placeholder with a valid `acct:` or `org:` subject. Each list
+   contains distinct absolute repository roots without whitespace, or `["*"]`
+   alone. A missing map, missing account or empty list leaves fixed paths off. The map is part of
    the root-owned helper configuration, not the host's start request or guest
    input. Job VMs receive the policy for their account; Recovery VMs receive
    none. Malformed maps are refused at helper startup and by `check-config`.

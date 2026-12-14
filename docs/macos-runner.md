@@ -1,5 +1,18 @@
 # macOS runner
 
+Remote Builds requests a `macos-arm64` lease from the broker, then connects
+over pinned TLS to `motor-host` on the selected host. In
+[local-runner mode](hosted-host.md#local-runner-mode), `motor-host` checks the
+lease and its account allowlist before relaying the job over local Unix sockets
+to `motor-runner`. The runner creates a macOS VM for the job. Remote Builds has
+no SSH route for macOS jobs and does not send them to Linux overflow sandboxes.
+
+A job selects `platform: "macos"` (`ck motor run --platform macos`). The lease
+requests 4 vCPUs and 6144 MiB if the sizes are omitted or within those limits.
+Requests above either limit are refused before upload. A fitting request can
+wait for available capacity within the job's queue budget. See
+[Installing the runner](runner-install.md#macos-and-windows-hosts).
+
 ## Exclusive holds
 
 Set the optional `hold_window` in the VM TOML configuration to `always` or a
@@ -18,18 +31,19 @@ expire no later than the end of that occurrence.
 Symlinks, non-regular files, files larger than 4 KiB and malformed holds are
 ignored, with invalid content logged once.
 
-While an exclusive hold waits for running fleet jobs to finish, a new fleet job
-may use a free VM slot only if it cannot delay the hold: every running job and
-the new job have explicit time limits, and the new job's time limit plus a setup
-allowance ends before the latest time limit of the running jobs. Other new runs
-are refused with `runner_draining` before they start, so they are safe to
-resubmit. A granted hold refuses all new runs. Accepted work finishes normally.
+While a hold waits, a new job may use a free VM slot only if it cannot delay
+the hold. The new job's time limit plus a setup allowance must fit before the
+latest deadline of the running jobs, which all need explicit time limits.
+`motor-host` reports the runner's finish-by time as `accept_until_ms`. A granted
+hold alone reports zero free capacity without marking the host as draining.
+If a placement races a granted hold, it can be refused before upload as a
+retryable capacity error. Accepted work finishes normally.
 
 Once no job is running or queued, the runner atomically publishes the same two
 fields to `/Users/Shared/motor-macos-grant/granted.json`. It removes the grant
-when the hold disappears, expires or ceases to be honoured. The installer creates
-the hold directory owned by `ghrunner` and the grant directory owned by `motor`,
-both mode 0755: each account writes only its own directory and reads the other.
+when the hold disappears, expires or ceases to be honoured. The installer
+creates separate directories for the hold writer and the runner, both mode
+0755: each account writes only its own directory and can read the other.
 Operator drain/resume remains independent. Health's `admission_blocked` text
 reports `held for <owner> until <time> (granted: true/false)` unless a
 qualification requirement or operator drain takes precedence.
@@ -485,6 +499,17 @@ permissions and vsock authentication still require VM qualification.
 
 ## Runner configuration and operator lane
 
+The host installer (`script/macos-runner/install.py`) takes `--motor-host`,
+repeatable `--account`, `--endpoint` and `--host-id`. It installs `motor-host`
+as a system LaunchDaemon running as `motorhost`, separate from the runner's
+Aqua-session LaunchAgent. It writes the `local_runner` settings and configures
+the runner's `--vm-tenant-channels` and `--vm-tenant-host` to match. The jobs,
+events, and admin sockets admit the host agent's UID, and the host checks the
+runner's UID against the socket directory owner before sending any frames. The
+installer generates host signing and TLS keys on first install, reuses them on
+update, and prints the broker registration line and the 4-vCPU, 6144-MiB per-job
+ceiling.
+
 Run `motor-runner serve --backend macos-vm --vm-config <file>`. On macOS every
 other backend requires `--development-allow-host-backend`; production launchd
 configuration must never use that override. The TOML file names absolute `image`
@@ -509,11 +534,10 @@ login keychain are backed up root-only in
 new password and selected as motor's default once; updates preserve it and reuse
 the password. There is no keychain-unlock workaround.
 
-The root-owned 0644 plist is
-`/Users/motor/Library/LaunchAgents/io.cortexkit.motor.macos.plist`, in a directory
-owned by motor. It sets `LimitLoadToSessionType = Aqua`, without `UserName` or
-`GroupName`. Installation removes the old system LaunchDaemon and uses
-`launchctl bootstrap gui/<uid>` / `bootout gui/<uid>/io.cortexkit.motor.macos`.
+The root-owned 0644 plist is `Library/LaunchAgents/io.cortexkit.motor.macos.plist`
+under the runner account's home directory. It sets `LimitLoadToSessionType = Aqua`,
+without `UserName` or `GroupName`. The installer manages the runner with
+`launchctl bootstrap gui/<uid>` and `bootout gui/<uid>/io.cortexkit.motor.macos`.
 Without motor's GUI session it waits for the next login. A changed auto-login
 user requires an operator restart; the installer never reboots the host.
 `--check` verifies the agent configuration, auto-login user, FileVault-off status,
@@ -521,7 +545,7 @@ and that the job is running in `gui/<uid>`; no Aqua session is a clear restart
 refusal, not a skipped check. `InstallerTests` and `AutoLoginTests` in
 `script/macos-runner/test_macos_runner.py` cover this lifecycle hermetically.
 
-Uninstall stops/removes both runner jobs/plists, restores the backed-up
+Uninstall stops/removes the host and runner launchd jobs, restores the backed-up
 auto-login settings and login keychain/default, removes the generated password
 and backup, and removes only the managed SSH block. It revokes the saved motor
 credential by rotating to a fresh random password and discarding it; the account
@@ -572,8 +596,8 @@ If operator qualification is also required, health reports
 hold. A failed marker removal fails resume without reopening admission.
 
 The five job-level ignored `macos_qualification_*` integration tests run on the VM host
-against the **installed** Aqua-session LaunchAgent through `ck motor run --platform macos`,
-not a test-owned runner or an SSH command shell. Set
+through `ck motor run --platform macos`. They exercise the broker path to the
+installed host agent and Aqua-session runner, not a test-owned runner. Set
 `MOTOR_MACOS_QUALIFICATION_WORKSPACE`, `MOTOR_MACOS_QUALIFICATION_STATE_ROOT`, and
 `MOTOR_MACOS_QUALIFICATION_CRATE` to the disposable qualification fixture and
 named Motor crate. `MOTOR_MACOS_QUALIFICATION_CK` optionally names the installed
@@ -594,11 +618,10 @@ builds also retain independent guest streams/status before job-tree cleanup;
 Set `MOTOR_MACOS_QUALIFICATION_WORKSPACE_SECOND` to a second canonical Git root
 for concurrency. The lane rejects two cwds in one checkout and counts only the
 two Accepted job IDs' live recorded services, never ambient VMs.
-Keep the provider's existing SYNAPSE workload (its `synapse-work` checkout) active
-for the concurrent lane, and retain the provider operator's confirmation that it
-ran throughout the measurement. This deliberately measures memory and swap while
-the shared Mac also serves its other workload. Start with cold target/prep caches
-and retain the concurrent test's timing,
+Keep a representative co-tenant workload active for the concurrent lane and
+record operator confirmation that it ran throughout the measurement. This
+measures memory and swap while the host serves both workloads. Start with cold
+build-artifact and host-preparation caches. Retain the concurrent test's timing,
 minimum free memory, swap observations and service owners. The nonce permission
 probe uses an aligned 4096-byte read and accepts only EACCES or EPERM, never an
 alignment failure such as EINVAL. The Bun fixture must have

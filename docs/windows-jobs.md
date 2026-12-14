@@ -1,12 +1,11 @@
 # Contract: Windows jobs
 
-A caller can ask for a job to run on Windows. A runner instance started with
-`--backend windows-vm` runs each such job in a fresh, disposable Windows virtual
-machine on the Linux build server. This contract states how a Windows job is
-requested, what it sees, how its paths and exit status differ from a Linux job,
-and what is refused. [windows-image.md](windows-image.md) covers building and
-qualifying the VM image; [wire-protocol.md](wire-protocol.md) defines the
-records named here.
+Remote Builds runs Windows jobs through the broker on registered Windows hosts.
+A native `motor-runner` instance started with `--backend windows-vm` runs each
+job in a fresh, disposable Hyper-V VM. This contract describes how to request a
+Windows job and what the VM provides. The [native runner guide](../script/windows-runner/README.md)
+covers the Hyper-V release and image; the [wire protocol](wire-protocol.md)
+defines the runner records named here.
 
 Tests in `crates/motor-runner/src/tests/windows_backend.rs` and
 `windows_instance.rs` drive the production host code against a fake systemd
@@ -20,96 +19,23 @@ boot the real image and are operator-only.
 means Linux. Test: `run_platform_uses_shared_tags_and_preserves_unknown_values`
 (`crates/motor-protocol/tests/it/platform_contract.rs`).
 
-1.2. `ck-motor` tries `windows_runners` in order. An empty list uses the legacy
-`windows_runner_instance` and `windows_runner_state_root` pair as a single
-build-server target. Without either configuration, or for an unknown platform,
-it refuses with `platform_unsupported` before
-opening any connection. Tests: `unconfigured_windows_and_unknown_platforms_refuse_before_any_channel`,
-`windows_config_load_requires_safe_distinct_paired_keys`
-(`crates/motor-module/tests/it/routing.rs`).
+1.2. `ck-motor` asks the broker for a `windows-x64` lease. The broker selects a
+registered host allowed for the caller's account, and `ck-motor` connects to
+`motor-host` over pinned TLS. The host checks the lease and its account allowlist
+and relays the job to its local `motor-runner`. Remote Builds has no SSH route
+for Windows jobs and does not send them to Linux overflow sandboxes.
 
-Each list entry has `name`, `host`, `port` (default 22), `user`, `host_key`
-(an OpenSSH public-key line), `instance`, `state_root` and `max_concurrent`
-(default 1). Names must be unique; instances may repeat on different machines.
-The list takes precedence over the legacy pair. Example (documentation-only
-addresses; supply verified host keys):
+1.3. The lease and Run use 4 vCPUs when the request omits `vcpus` or asks for at
+most 4. With `memory_sizes` enabled, a request may state a minimum `memory_mib`
+(CLI: `--memory` in GiB). The lease requests 8192 MiB if memory is omitted or at
+most 8192 MiB, and 16384 MiB for values from 8193 to 16384 MiB. Requests above
+4 vCPUs or 16384 MiB are refused before upload. The job gets the host's fixed VM;
+requesting more memory does not resize it. The module surfaces the broker's
+`platform_unsupported` or `no_host_fits` refusal before upload rather than
+retrying at a smaller size. Temporary capacity waits use the job's queue budget.
 
-```jsonc
-"windows_runners": [
-  { "name": "portable", "host": "192.0.2.41", "user": "runner",
-    "host_key": "ssh-ed25519 <verified-base64-key>",
-    "instance": "windows", "state_root": "/srv/motor/windows" },
-  { "name": "build-server", "host": "192.0.2.42", "user": "runner",
-    "host_key": "ssh-ed25519 <verified-base64-key>",
-    "instance": "windows", "state_root": "/srv/motor/windows" }
-]
-```
-
-An entry's `state_root` must be an absolute POSIX path (for example,
-`/srv/motor/windows`) or an ASCII drive-letter path with forward slashes (for
-example, `C:/ProgramData/MotorRunner/state`). After the root, only ASCII letters,
-digits, `/`, `.`, `_` and `-` are accepted. Exact `..` segments, backslashes,
-whitespace and shell metacharacters are refused: the path is passed unquoted as
-the remote command's `--state-root` argument. Validation errors identify the
-entry and field as `windows_runners[INDEX] (NAME): FIELD ...`, including duplicate
-names. Tests: `ordered_windows_config_accepts_ally_drive_root_and_mixed_posix_entries`,
-`ordered_windows_config_refuses_unsafe_state_roots_with_entry_and_field`,
-`ordered_windows_config_names_every_invalid_entry_field`.
-
-An explicit endpoint uses only the existing vault-signed runner identity: no
-ambient SSH configuration, identities or agents, no forwarded agent, and no
-shared build-server SSH master. A private temporary `known_hosts` file pins
-`host_key` with strict checking. The endpoint's dedicated non-admin account must
-authorize the vault public key and serve the runner protocol through
-`~/.cargo/bin/motor-runner connect --instance … --state-root … --job …`.
-Account provisioning and runner installation happen on the runner, not through
-ck-motor. The legacy build-server SSH path is unchanged. Tests:
-`explicit_windows_endpoint_offers_only_vault_identity_and_never_legacy_host`,
-`two_ssh_runs_share_one_master_and_one_vault_sign` (the latter needs local sshd
-and checks explicit-endpoint authentication and a wrong host-key refusal too).
-
-The explicit endpoint's handshake, status probe and job-channel handshake share
-a three-second bound. Earlier entries that are unreachable, busy, or locally
-reserved fall through to the next entry. The last entry is the queueing target:
-`ck-motor` skips its busy probe and takes no local slot permit, so a queued job
-holds no module-side capacity reservation. The runner owns admission and queueing
-within the job's non-spill queue budget (30 minutes by default, capped by the
-job timeout, unless explicitly overridden); Windows jobs cannot spill.
-A received `runner_full` admission refusal may fall through from an earlier
-entry; on the last entry, it can start another pass within the same queue
-budget. A lost Run acknowledgement never causes a retry on another runner. A
-queued job on the last runner can move to an earlier runner with a free slot
-when it is next in dispatch order and the last runner confirms the job was
-withdrawn before it started. If the last runner supports queue moves but does
-not report queue position, `ck-motor` only asks to move when that runner reports
-exactly one pending job. The caller keeps the same job ID and remaining queue
-budget. The job's snapshot is captured once; a moved job sends its bundles
-again to the new runner. Tests:
-`ordered_windows_last_runner_admission_full_spends_shared_budget`,
-`ordered_windows_all_busy_recover_on_whichever_runner_frees`,
-`sole_queued_windows_job_moves_and_keeps_its_caller_id`,
-`windows_queue_moves_jobs_in_reported_order_without_status_probes`,
-`windows_move_racing_start_leaves_job_in_place_and_releases_permit`,
-`neither_windows_job_moves_until_only_one_is_pending`,
-`restart_without_move_reply_reattaches_to_withdrawn_job`,
-`windows_queue_deadline_withdrawal_remains_queue_wait_exceeded`, and
-`legacy_windows_queue_owner_never_receives_a_move_request`.
-`ck health motor` includes each runner's sampled reachability and busy state;
-a busy runner is not itself a module failure. Tests:
-`ordered_windows_unreachable_handshake_falls_through_within_three_seconds`,
-`ordered_windows_busy_refusal_resubmits_but_lost_ack_and_started_never_move`,
-`ordered_windows_local_slot_reservation_falls_through_and_last_runner_queues`,
-`ordered_windows_both_busy_queue_on_last_runner_with_non_spill_budget`,
-`ordered_windows_health_reports_each_runner_reachability_and_busy_state`.
-
-1.3. A runner lists the platforms it serves in its `hello` (`platforms:
-["windows"]` for a Windows instance; empty for Linux). `ck-motor` sends a Windows
-run only to a runner that lists `windows`; otherwise it refuses with
-`platform_unsupported` and sends no `run`. Tests:
-`windows_hello_gate_refuses_old_peer_without_sending_run`,
-`windows_hello_advertises_explicit_platforms`.
-
-1.4. Each instance serves exactly one platform. A runner refuses a request for
+1.4. The Windows runner advertises `windows` in its `hello`. Each runner
+instance serves exactly one platform and refuses a request for
 any other platform, including an unknown one, with `platform_unsupported` and
 `ran: none`, before every other admission check, and records the refusal
 durably. The refusal detail names the requested and the served platform. Tests:
@@ -118,23 +44,16 @@ durably. The refusal detail names the requested and the served platform. Tests:
 `platform_wire_refusal_names_requested_and_served_platforms`
 (`crates/motor-runner/src/tests/platform.rs`).
 
-1.5. With `memory_sizes` enabled, a Windows `memory_mib` request (CLI: `--memory`
-in GiB) sets the minimum job VM size. Hyper-V and QEMU report their configured VM
-size in `hello.job_vm_memory_mib`. The job gets the whole VM, with no additional
-memory limit. `ck-motor` keeps the configured order among fitting runners, queues
-on the last reachable fitting runner, and only moves a queued job to another
-fitting runner. A runner that omits the field does not fit a stated request. If all
-configured runners answer and none fits, `ck-motor` refuses with
-`request_rejected` and `ran: none` before uploading anything, naming the requested
-size and what each runner reported (`unknown` when omitted). If a runner does not
-answer and no reachable runner fits, ck-motor waits or reports the runner
-unreachable, as for a job without a size. Requests without a memory size use the
-existing route. Tests: `ordered_windows_memory_skips_small_and_unreported_runners`,
-`ordered_windows_memory_queues_on_last_fitting_runner`,
-`queued_windows_memory_job_never_moves_to_a_small_runner`,
-`ordered_windows_memory_no_fit_refuses_without_upload`,
-`ordered_windows_memory_unanswered_hello_keeps_placement_wait`, and
-`hello_reports_fixed_windows_job_vm_memory_only`.
+### Host installer
+
+The native Windows installer (`script/windows-runner/install.ps1`) takes
+`-Accounts`, `-Endpoint` and `-HostId` and installs `motor-host.exe` from the
+verified bundle as the `MotorHost` service under `NT SERVICE\MotorHost`. It
+configures the service SID and matching local jobs, events, and admin pipes on
+`MotorHost` and `MotorRunner`. The runner checks the connecting service SID;
+the host checks that the running `MotorRunner` service owns the pipes. The
+installer generates host signing and TLS keys on first install and prints the
+broker registration line and the per-job VM ceiling. See [Installing the runner](runner-install.md#macos-and-windows-hosts).
 
 ## Exclusive holds
 
@@ -156,13 +75,13 @@ window and must expire by the end of that occurrence. The runner ignores reparse
 points, non-regular files, files larger than 4 KiB, and malformed holds. It logs
 each distinct invalid input once.
 
-While a hold is pending, a new fleet job may use a free VM slot only if every
-running job and the new job have explicit time limits and the new job's time
-limit, including a setup allowance, does not extend past the latest deadline of
-the running jobs. Otherwise, the runner refuses the job before it starts with
-`runner_draining`, and ck-motor tries the next configured Windows runner, so the
-job runs on the other machine when it has room. Accepted work finishes normally.
-A granted hold refuses all new runs.
+While a hold is pending, a new job may use a free VM slot only if its time
+limit plus a setup allowance fits before the latest deadline of the running
+jobs, which all need explicit time limits. `motor-host` reports the runner's
+finish-by time as `accept_until_ms`. A granted hold alone reports zero free
+capacity without marking the host as draining. If a placement races a granted
+hold, it can be refused before upload as a retryable capacity error. Accepted
+work finishes normally.
 
 Once no job is running or queued and VM cleanup has finished, the runner
 atomically publishes the same two fields to
@@ -193,8 +112,7 @@ opt-in. The Windows-only tests are
 `hold-window-validation`, `hold-writer-rejects-group`,
 `hold-writer-rejects-built-in-identity`,
 `hold-directories-separate-writers-and-readers`, and
-`hold-directories-refuse-reparse-points`. The ck-motor routing test is
-`ordered_windows_last_stopped_or_draining_revisits_first_when_free`.
+`hold-directories-refuse-reparse-points`.
 
 ## 2. Platform echo
 
@@ -204,18 +122,12 @@ Tests: `platform_wire_echo_and_linux_hello_preserve_the_served_platform`,
 `accepted_platform_echo_is_optional_and_round_trips`,
 `linux_run_omits_platform_and_forwards_linux_echo`.
 
-2.2. If a Windows request is accepted without the Windows echo, `ck-motor`
-forwards the acceptance, cancels the job, and follows it to its terminal
-record; it never lets the job run as if it were on Windows. Test:
-`windows_wrong_or_absent_accepted_echo_is_forwarded_and_cancelled`.
+2.2. If a Windows request is accepted without a matching Windows echo, `ck-motor`
+cancels the job, forwards the acceptance, and follows it to its terminal record.
 
-2.3. The instance a job ran on is stored with the job, so attach, cancel and
-status after a `ck-motor` restart reach the same instance. Tests:
-`windows_run_binding_echo_and_reconnect_survive_module_restart`,
-`detached_windows_cancel_retry_keeps_the_persisted_instance`.
-For explicit endpoints the entire endpoint and host-key pin are stored before
-Run, so configuration reordering or editing cannot redirect an admitted job.
-Test: `ordered_windows_runners_prefer_first_and_persist_full_binding_across_restart`.
+2.3. Attach, cancel and status after a `ck-motor` restart use the job's persisted
+broker placement to reach the same job. Reattaching to a placed job does not
+start another execution.
 
 ## 3. What a Windows job sees
 
@@ -396,7 +308,7 @@ returned links onto the host. Staging still forbids link archive entries. Tests:
 preparation. As SYSTEM, it reads the copied Cargo.lock, downloads the raw
 crates.io index records and each locked `.crate` archive from the allowlisted
 index/static crates.io hosts, and checks archive SHA-256 values against the lock
-before cache publication. The persistent per-Ally cache contains one verified
+before cache publication. The runner's persistent cache contains one verified
 archive per name/version and one raw index record per crate. Each job receives a
 local registry plus a runner-written Cargo-home source replacement; Cargo
 fetch/build then runs only inside the offline VM. Tests:
@@ -487,15 +399,6 @@ value unless the operator supplies `-MemoryMiB`. Jobs cannot choose the VM's mem
 A minimum memory request selects a runner; it does not resize the VM.
 The job VM has a fixed 16 GiB page file, so memory above the VM's RAM pages to disk.
 
-When a job states more memory than any answering Windows runner's VM has, and
-at least one runner doesn't answer, the job keeps waiting until its queue limit,
-because the runner that doesn't answer might fit. Progress names the requested
-MiB and, for each runner, the memory its VM has or that it didn't answer. Until
-ck-motor sends the job to a runner, `ck motor attach --status` reports it as
-`queued`, with the same details in `waiting_on`. If the queue limit runs out,
-the `queue_wait_exceeded` refusal repeats what the job was still waiting for,
-after "at the queue wait limit:".
-
 Before creating a Hyper-V job VM, the runner checks that the host has enough
 available physical memory for the configured VM RAM plus 1 GiB for the host.
 If memory is short, the job stays queued with `waiting_on=host_memory` and
@@ -516,9 +419,11 @@ shutdown each have bounds. Cancel never waits for the guest to answer. Tests:
 `windows_backend_silent_commands_have_no_agent_deadline_and_cancel_never_waits_for_agent`,
 `windows_backend_pre_start_bounds_and_untrusted_frames_refuse_and_clean_up`.
 
-7.3. A started Windows job cannot be reattached after a runner restart. The
-restarted runner stops the VM and ends the job as `outcome_unknown`; a deploy
-therefore waits for started Windows jobs to finish. Tests:
+7.3. Stopping `MotorHost` detaches relays that cannot finish within its stop
+deadline without stopping `MotorRunner`. After `MotorHost` restarts, a caller
+can reattach to the same job. A restart of **`MotorRunner`** is different: it
+stops orphaned VMs, and a started job that loses its VM ends as `outcome_unknown`.
+A runner deploy therefore waits for started Windows jobs to finish. Tests:
 `windows_reconcile_stops_orphan_units_and_uses_windows_names_for_status`,
 `windows_started_unit_backed_job_keeps_drain_waiting`,
 `windows_qualification_runner_sigkill_reconciles_boot_and_started_jobs` (operator-only).

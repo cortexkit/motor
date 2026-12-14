@@ -1,12 +1,34 @@
 # Installing the runner
 
-This guide prepares the build-server host and its operator test instance,
-`e2e`. The Windows runner uses the same host setup and has its own guide,
-[windows-image.md](windows-image.md). Linux jobs from `ck-motor` run on hosted
-server VMs; provision those with [hosted-host.md](hosted-host.md).
-The host setup covers sandbox accounts, tools, compile-cache support, systemd
-units and optional job networking for operator tests. Later upgrades of the
-named user units go through [drain-and-rollback.md](drain-and-rollback.md).
+For Linux jobs from `ck-motor`, provision a hosted Linux server with
+[hosted-host.md](hosted-host.md). For macOS and Windows jobs, use the native
+host installers below. The rest of this guide prepares a Linux build server
+and its `e2e` operator test instance, including sandbox accounts, tools,
+compile-cache support, systemd units and optional job networking. Upgrade
+those user units through [drain-and-rollback.md](drain-and-rollback.md).
+
+## macOS and Windows hosts
+
+Remote Builds asks the broker for a `macos-arm64` or `windows-x64` lease and
+connects over pinned TLS to `motor-host` on the selected host. The host agent
+checks the lease against its account allowlist and passes the job to its local
+runner, which starts the VM. Remote Builds neither uses nor falls back to SSH
+for these jobs.
+
+| Installer | Host inputs and service |
+| --- | --- |
+| `script/macos-runner/install.py` | Supply the `--motor-host` binary, `--account` once per subject, `--endpoint` and `--host-id`. The installer creates the `motorhost` account and a system LaunchDaemon, separate from the runner's Aqua-session LaunchAgent. See [macOS runner](macos-runner.md#runner-configuration-and-operator-lane). |
+| `script/windows-runner/install.ps1` | Supply `-Accounts`, `-Endpoint` and `-HostId` with the native release bundle. The installer configures the `MotorHost` service under its virtual service account with an unrestricted service SID, separate from `MotorRunner`. See [Windows jobs](windows-jobs.md#host-installer). |
+
+Use the broker host ID, a reachable LAN IPv4 address and port for the host's TLS
+endpoint, and at least one `acct:<ULID>` or `org:<ULID>` subject. Both installers
+write matching runner flags and [local-runner settings](hosted-host.md#local-runner-mode)
+for the jobs, events, and admin channels. They generate signing and TLS keys on
+first install and reuse them on update. The output supplies the broker
+registration line, platform, TLS pin, and per-job VM ceiling. The broker host
+registration uses the same account allowlist as the host agent.
+
+## Linux build-server setup
 
 The scripts under `script/runner/` encode one host layout: shared state under
 `/srv/build`, a single operator account that owns the runner's systemd user
@@ -157,11 +179,11 @@ Do not remove or downgrade a helper still needed by another running instance.
 
 ## 1. Bootstrap the server
 
-From the operator machine, with an SSH alias for the server (the scripts use
-`alfonso-runner` unless `RUNNER_HOST` names another):
+From the operator machine, set `RUNNER_HOST` to the SSH alias for your Linux
+build server:
 
 ```sh
-script/runner/setup.sh
+RUNNER_HOST='<ssh-alias>' script/runner/setup.sh
 ```
 
 `setup.sh` refuses to run unless `/srv/build` is a mounted XFS filesystem. It:
@@ -234,7 +256,7 @@ See [compile-cache.md](compile-cache.md).
 
 ### ARM64 Windows cross-lint in Linux job images
 
-The Linux job images on our servers include the `aarch64-pc-windows-gnullvm`
+The Linux job images include the `aarch64-pc-windows-gnullvm`
 Rust target for Rust 1.100.0 and 1.99.0, alongside the existing
 `x86_64-pc-windows-gnu` cross target. llvm-mingw **20261104** (LLVM 23.1.5,
 Universal C Runtime, or UCRT, Ubuntu 22.04 x86_64 host build) supplies the ARM64
@@ -332,8 +354,7 @@ stay up (`loginctl enable-linger <operator>`).
 optional compile-time `MOTOR_BUILD_COMMIT` to the full SHA of the checkout being
 built; without it the suffix is `(unknown commit)`. Cargo does not query Git at
 build time, and unrelated CI variables do not supply the commit.
-Other subcommands are `connect`
-(the SSH bridge `ck-motor` runs), `drain` and `resume`
+Other subcommands are `connect` (a bridge to the local runner), `drain` and `resume`
 ([drain-and-rollback.md](drain-and-rollback.md)), and two that open no state:
 `check-options <serve options>`, which runs the option parsing and the checks
 that need no state directory and prints the first refusal, and
@@ -392,8 +413,8 @@ comment-owned tenant UFW routes; existing job rules and foreign policy remain.
 The explicit uplink and its public IPv4 address are persisted in root-owned
 `/etc/motor-network.json`; there is no default or runtime route sniffing. The
 interface must exist, be UP and carry that address. When a hosted helper config
-exists its settings must agree. The literal job address pool is unchanged;
-rendering with `--uplink enp6s0` preserves the build server's original policy.
+exists its settings must agree. Reuse the host's configured uplink and address
+to preserve its current network policy.
 Interface names must be 1–15 ASCII bytes, start with an alphanumeric, contain
 only letters, digits, `_`, `.` or `-`, and must not be `any` or `lo`.
 Settings, the rendered file and the installed canonical template are checked
@@ -431,7 +452,7 @@ from per-request re-probing, not cross-manager boot ordering. Use this rollout o
    with `--uplink <uplink> --public-ip <public IPv4>` to check its sudo grants.
    Then apply it as root and run `--check --host-only`. This installs the
    producer first and requires a genuine root-published generation; never create
-   a marker by hand to bypass a failure. The build server explicitly uses enp6s0.
+   a marker by hand to bypass a failure.
 3. Upgrade/restart the helper using the hosted-host procedure. Tenant faults
    may leave individual TAPs fenced without withdrawing host-job readiness.
    Inspect tenant health separately with the full network `--check`.
@@ -500,10 +521,10 @@ It installs a root-owned timer that deletes checkouts under
 
 ## 8. Connect the client machine
 
-Install `ck-motor` as described in [module.md](module.md): build it, place it
-as a reserved module, enroll its signing key in the vault, add the public key
-to the operator account's `authorized_keys`, and define the `alfonso-runner`
-SSH alias.
+Install `ck-motor` as described in [module.md](module.md). For jobs on broker
+hosts, the client authenticates to the broker and verifies the TLS pin from the
+lease. The Linux build-server setup scripts use `RUNNER_HOST` for operator SSH;
+this alias does not select a host for a broker-leased job.
 
 ## 9. Optional: caller roots for `/home` checkouts
 

@@ -1,21 +1,25 @@
 # motor-host
 
-Unprivileged TLS admission for tenant VMs and opt-in per-job VM scheduling. The
-helper owns VM paths, disks, cgroups, TAPs and cache credentials; this process
-sends bounded identities and helper operations, never key bytes.
-Run `motor-host <config.json>` as the user authorized by the
-helper. It requires a PEM certificate and PEM private key, not a public-CA
-certificate: clients compare the certificate's SubjectPublicKeyInfo (SPKI),
+Unprivileged TLS admission for broker-leased jobs. In tenant and per-job modes
+the helper owns VM paths, disks, cgroups, TAPs and cache credentials; this process
+sends bounded identities and helper operations, never key bytes. In local-runner
+mode it relays jobs to a runner on the same host without a helper.
+
+Run `motor-host <config.json>` as the service account authorized to reach the
+helper or runner. It requires a PEM certificate and PEM private key, not a
+public-CA certificate: clients compare the certificate's SubjectPublicKeyInfo (SPKI),
 which identifies its public key, with the SHA-256 pin supplied in the broker's
 lease response.
 
-Configuration is a closed JSON object. Tenant mode is the default; the shared
-and tenant configuration fields are:
+Configuration is a closed JSON object. The shared fields include:
 
 - `host_id`, `listen` (a socket address), `certificate`, `private_key`;
 - `host_signing_key`, a host-private file containing a raw 32-byte Ed25519 seed
   registered with the broker (separate from the TLS key);
-- `journal_dir` (normally `/var/lib/motor-host`);
+- `journal_dir`, the durable host journal directory.
+
+Tenant mode is the default. Its additional fields are:
+
 - `helper_socket` (normally `/run/motor-vm-helper.sock`);
 - `bindings` (normally `/etc/motor-host/tenants.json`), the provisioner's VM to
   `{tenant, sub}` map;
@@ -38,13 +42,17 @@ existing config's files. Both print the broker's `register-host` arguments,
 `host_id`, `public_key_hex` (64 lowercase hex), `endpoint`,
 `endpoint_spki_sha256` (unpadded base64url SHA-256 of the certificate's DER
 SubjectPublicKeyInfo, computed as the hosted client's pin check does) and
-`platform` (`linux-x64`), one labelled line each, then the filled-in
+`platform`, one labelled line each, then the filled-in
 `register-host` line. Values outside the contract's grammar are refused: the
-endpoint must be a public IPv4 address with an explicit port. show-enrollment
-also requires the endpoint's port to be the listen port, a listen address of
-`0.0.0.0` or the endpoint's own address, no `fake_broker_url`, and a TLS key
-matching the certificate. `tests/it/enroll.rs` checks the output against an
-RFC 8032 seed and an OpenSSL-made certificate whose pin OpenSSL computed.
+endpoint normally requires a public IPv4 address with an explicit port.
+Local-runner enrollment uses `motor-host keygen --config <config.json> --endpoint
+<IPv4>:<port>` or the same `show-enrollment` form above. It accepts an RFC 1918
+IPv4 endpoint as well and prints the configured `platform` instead of `linux-x64`.
+With a config, the endpoint port must be the listen port, the listen address must
+be `0.0.0.0` or the endpoint's own address, and `fake_broker_url` must be absent.
+`show-enrollment` also requires a TLS key matching the certificate.
+`tests/it/enroll.rs` checks the output against an RFC 8032 seed and an OpenSSL-made
+certificate whose pin OpenSSL computed.
 
 `systemd/motor-host.service` runs the agent as the `motor-host` system user,
 after and requiring `motor-vm-helper.service`. `script/hosted-host/install.sh`
@@ -55,6 +63,39 @@ Guest hostnames use that index, and machine IDs derive from host, subject and VM
 identity. Fresh starts receive `attach_tenant`; restored guests receive only
 `post_restore`, with fresh host time and entropy. Adoption of an already initialized
 generation skips initialization and rebuilds its CPU quota from the journal.
+
+## Local-runner mode
+
+Use `mode: "local_runner"` with the required `local_runner` object. None of its
+fields has a default:
+
+- `platform`: `macos-arm64`, `windows-x64`, or `linux-x64`. The host refuses
+  startup if the platform does not match its OS and architecture. Windows
+  supports only this mode.
+- `accounts`: a non-empty list of `acct:<ULID>` or `org:<ULID>` subjects. Use
+  the same list in the broker's host registration. The host checks both Run and
+  Attach leases for an exact subject match before contacting the runner.
+- `job_channel`, `event_channel`, `admin_channel`: the runner's jobs, events,
+  and admin channel paths or pipe names. On macOS, the host requires a trusted
+  socket directory and checks the runner's peer UID against the directory owner.
+  On Windows, it checks that the process serving each pipe is the running
+  `MotorRunner` service. These checks happen before the host sends any frame.
+
+There is no helper or tenant binding in this mode. The runner supplies a fixed
+VM size per slot, and each new job takes one slot. The lease's vCPU count must
+equal the runner's VM size and its memory must fit. There is no memory burst.
+
+The host reads runner `status` over the admin channel with a five-second
+deadline. Heartbeat `free_vcpus` and `free_mem_mib` are the available slot count
+times the per-slot vCPU and memory sizes. The heartbeat carries runner drain
+state, a waiting hold's `accept_until_ms`, and warm workspace hashes the host can
+attribute to a single allowed `acct:` subject. A granted hold alone leaves the
+host healthy with zero free capacity. A status timeout, error, or unusable reply
+clears the snapshot: the host reports `healthy: false` and zero free rather than
+reusing capacity.
+
+The macOS and Windows runner installers generate matching runner and host
+settings; see [Installing the runner](../../docs/runner-install.md#macos-and-windows-hosts).
 
 ## Per-job mode
 
