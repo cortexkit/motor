@@ -176,7 +176,10 @@ impl Motor {
             .saturating_sub(crate::storage::now_ms().saturating_sub(submitted_at_ms));
         // A checkout wait does not spend the queue budget, but its duration is
         // not saved. Ask the broker before expiring an unsent hosted job.
-        let probe = remaining == 0 && hosted.as_ref().is_some_and(|route| !route.run_sent());
+        let probe = remaining == 0
+            && hosted
+                .as_ref()
+                .is_some_and(|route| !route.run_sent() && !route.runner_full_rebook);
         let Some(deadline) = Instant::now()
             .checked_add(Duration::from_millis(remaining))
             .filter(|_| remaining != 0 || probe)

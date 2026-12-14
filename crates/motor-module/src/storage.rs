@@ -696,11 +696,19 @@ impl Storage {
     pub(crate) fn hosted_rebook(
         &self,
         id: Uuid,
+        refused_run: bool,
         f: impl FnOnce(&mut crate::hosted::HostedJobState),
     ) -> io::Result<()> {
         self.update(|s| {
             let job = Arc::make_mut(s.jobs.get_mut(&id).expect("booking exists"));
             f(job.hosted.as_mut().expect("hosted booking exists"));
+            if refused_run {
+                // The refusal proves this Run did not reach admission. Clear
+                // the keyed send marker in the same write as the new booking.
+                if let Some(record) = job.submission.as_mut() {
+                    record.run_sent = false;
+                }
+            }
             if let Some(resume) = job
                 .resume
                 .as_mut()

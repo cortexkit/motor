@@ -62,6 +62,8 @@ pub enum Behavior {
     BrokerRefuseAttach,
     RefuseHello(&'static str),
     RefuseRun(&'static str, Option<&'static str>, Option<u64>),
+    /// Wait for `run_gate`, refuse the first Run, then accept later Runs.
+    RefuseFirstRun(&'static str),
     DropTerminal,
     WrongHost,
     DropRunAck,
@@ -585,6 +587,7 @@ impl Harness {
                                                     if !matches!(
                                                         behavior,
                                                         Behavior::CompleteRun
+                                                            | Behavior::RefuseFirstRun(_)
                                                             | Behavior::InterruptedAttach
                                                             | Behavior::UnknownTerminal
                                                     ) {
@@ -600,11 +603,20 @@ impl Harness {
                                     .unwrap();
                                 }
                                 Frame::Run(run) => {
-                                    runs.fetch_add(1, Ordering::SeqCst);
+                                    let attempt = runs.fetch_add(1, Ordering::SeqCst);
                                     run_claims.lock().unwrap().push(claims.clone());
-                                    if let Behavior::RefuseRun(reason, detail, retry_after_ms) =
-                                        behavior
-                                    {
+                                    let refusal = match behavior {
+                                        Behavior::RefuseRun(reason, detail, retry_after_ms) => {
+                                            Some((reason, detail, retry_after_ms))
+                                        }
+                                        Behavior::RefuseFirstRun(reason) if attempt == 0 => {
+                                            let mut gate = run_gate.subscribe();
+                                            let _ = gate.wait_for(|open| *open).await;
+                                            Some((reason, None, None))
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some((reason, detail, retry_after_ms)) = refusal {
                                         let refusal = motor_protocol::Refusal {
                                             job_id: Some(id),
                                             transfer_id: None,
@@ -638,6 +650,7 @@ impl Harness {
                                     if matches!(
                                         behavior,
                                         Behavior::CompleteRun
+                                            | Behavior::RefuseFirstRun(_)
                                             | Behavior::InterruptedAttach
                                             | Behavior::UnknownTerminal
                                     ) {
@@ -689,7 +702,9 @@ impl Harness {
                                         }
                                         if matches!(
                                             behavior,
-                                            Behavior::CompleteRun | Behavior::InterruptedAttach
+                                            Behavior::CompleteRun
+                                                | Behavior::RefuseFirstRun(_)
+                                                | Behavior::InterruptedAttach
                                         ) {
                                             // The job has ended, so free its capacity before
                                             // waiting for the client to consume its final frames.
