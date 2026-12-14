@@ -1,0 +1,104 @@
+{
+  "note": "TEST-ONLY lease route bytes for a platform served by one listed host, after a signed heartbeat. Only the second subject is on the host's list.",
+  "clock_ms": 1900000000123,
+  "lease_id": "12345678-2222-4321-8765-123456789abc",
+  "key_id": "listed_test",
+  "test_only_job_seed_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+  "test_only_machine_seed_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "test_only_host_seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "host": {
+    "host_id": "sample-macos",
+    "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "endpoint": "sample-macos.example:7443",
+    "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "platform": "macos-arm64",
+    "accounts": [
+      "acct:00000000000000000000000022"
+    ],
+    "max_job_vcpus": 4,
+    "max_job_mem_mib": 6144
+  },
+  "heartbeat": {
+    "healthy": true,
+    "free_vcpus": 8,
+    "free_mem_mib": 12288,
+    "queued": 0,
+    "warm": [],
+    "running": []
+  },
+  "exchanges": [
+    {
+      "account": "00000000000000000000000011",
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/leases",
+        "body": {
+          "job_id": "019e4567-89ab-7cde-8012-3456789abce1",
+          "platform": "macos-arm64",
+          "vcpus": 4,
+          "net": true,
+          "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+          "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+          "placement_hint": null,
+          "avoid_host": null,
+          "timeout_s": 100,
+          "requester_jwk": {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          },
+          "allow_spill": false
+        }
+      },
+      "reply": {
+        "status": 400,
+        "retry_after": null,
+        "body": {
+          "error": "platform_unsupported"
+        }
+      }
+    },
+    {
+      "account": "00000000000000000000000022",
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/leases",
+        "body": {
+          "job_id": "019e4567-89ab-7cde-8012-3456789abce2",
+          "platform": "macos-arm64",
+          "vcpus": 4,
+          "net": true,
+          "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+          "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+          "placement_hint": null,
+          "avoid_host": null,
+          "timeout_s": 100,
+          "requester_jwk": {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          },
+          "allow_spill": false
+        }
+      },
+      "reply": {
+        "status": 201,
+        "retry_after": null,
+        "body": {
+          "lease_id": "12345678-2222-4321-8765-123456789abc",
+          "job_id": "019e4567-89ab-7cde-8012-3456789abce2",
+          "placement": {
+            "host": "sample-macos",
+            "vm": null
+          },
+          "endpoint": "sample-macos.example:7443",
+          "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "job_token": "eyJhbGciOiJFZERTQSIsImtpZCI6Imxpc3RlZF90ZXN0IiwidHlwIjoiY2stam9iK2p3dCJ9.eyJpc3MiOiJodHRwczovL3J1bm5lcnMuY29ydGV4a2l0LmlvIiwiYXVkIjoic2FtcGxlLW1hY29zIiwic3ViIjoiYWNjdDowMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMiIsImp0aSI6IjAxOWU0NTY3LTg5YWItN2NkZS04MDEyLTM0NTY3ODlhYmNlMiIsImlhdCI6MTkwMDAwMDAwMCwiZXhwIjoxOTAwMDAwMzAwLCJ2Y3B1cyI6NCwibWVtX21pYiI6NjE0NCwicGxhdGZvcm0iOiJtYWNvcy1hcm02NCIsIm5ldCI6dHJ1ZSwicGxhY2VtZW50Ijp7Imhvc3QiOiJzYW1wbGUtbWFjb3MiLCJ2bSI6bnVsbH0sIm1heF9zIjoxMDAsImNuZiI6eyJqa3QiOiJvZ1JaYkNSNUtUclBGQ0FmdVltQ013ajB3N1l1azNMcjZZV1FXZnBrYmYwIn0sInB1cnBvc2UiOiJydW4iLCJ3b3Jrc3BhY2Vfa2V5X2hhc2giOiJXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXIiwibWVtX2J1cnN0X21pYiI6MzA3Mn0.heWOdx3MrQ3pbnJX22jPdf_-VllXvALUDYHSuUD_og84VpjQxXO807SPbHdTpbN3XI9LP_Q-GWBgNFzAkUjODw",
+          "token_expires_at_ms": 1900000300000,
+          "max_s": 100,
+          "reserved_vcpu_ms": 400000
+        }
+      }
+    }
+  ]
+}
