@@ -123,7 +123,7 @@ impl Endpoint {
         &self,
         requester: &SigningKey,
         lease: &Lease,
-    ) -> Result<(), tls::ConnectFailure> {
+    ) -> Result<(), Box<tls::ConnectFailure>> {
         let id: motor_protocol::Uuid = lease.job_id.parse().unwrap();
         let claims = tls::claims(id, lease, requester, Purpose::Run)
             .map_err(|e| tls::ConnectFailure::at("claims", e))?;
@@ -260,11 +260,11 @@ async fn boat_memory_outside_the_shared_range_is_refused_and_named_on_both_sides
         );
         assert_eq!(
             endpoint.connect(&requester, &lease).await,
-            Err(tls::ConnectFailure {
+            Err(Box::new(tls::ConnectFailure {
                 error: Error::Auth,
                 step: "lease_hello",
                 host_reason: Some("auth".into()),
-            })
+            }))
         );
     }
 }
@@ -292,7 +292,8 @@ async fn a_closed_forward_is_a_connect_failure_at_the_lease_hello() {
     assert_eq!(
         tls::authenticate(Box::new(pipe), &lease, &requester, &claims)
             .await
-            .err(),
+            .err()
+            .map(|failure| *failure),
         Some(tls::ConnectFailure {
             error: Error::Connect,
             step: "lease_hello",
@@ -343,7 +344,8 @@ async fn a_full_endpoint_journal_is_a_named_storage_full_refusal() {
     let pipe = tokio::net::TcpStream::connect(address).await.unwrap();
     let failure = tls::authenticate(Box::new(pipe), &lease, &requester, &claims)
         .await
-        .err();
+        .err()
+        .map(|failure| *failure);
     assert_eq!(
         failure,
         Some(tls::ConnectFailure {

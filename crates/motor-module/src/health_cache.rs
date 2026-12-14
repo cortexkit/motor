@@ -18,7 +18,6 @@ pub(crate) struct HealthCache {
     failures: u32,
     pub(crate) config: Config,
     pub(crate) windows: Vec<Value>,
-    pub(crate) macos: Option<Value>,
     pub(crate) account: Option<Value>,
     pub(crate) jobs: Option<Value>,
 }
@@ -32,7 +31,6 @@ impl Default for HealthCache {
             failures: 0,
             config: Config::default(),
             windows: Vec::new(),
-            macos: None,
             account: None,
             jobs: None,
         }
@@ -135,26 +133,6 @@ impl HealthCache {
         } else {
             unavailable()
         };
-        let macos = if self.config.macos_runner.is_none() {
-            availability("unavailable", Some("not set up on this machine"))
-        } else if fresh
-            && self
-                .macos
-                .as_ref()
-                .is_some_and(|sample| sample["reachable"] == true)
-        {
-            if self
-                .macos
-                .as_ref()
-                .is_some_and(|sample| sample["busy"] == true)
-            {
-                availability("busy (queueing)", None)
-            } else {
-                availability("available", None)
-            }
-        } else {
-            unavailable()
-        };
         let mut connection = json!({
             "broker": "unavailable",
             "sign_in": "not confirmed; sign in with ck",
@@ -166,7 +144,7 @@ impl HealthCache {
             });
         connection["broker"] =
             account.map_or(json!("unavailable"), |account| account["broker"].clone());
-        let linux = if connection["sign_in"] != "signed in" {
+        let hosted = if connection["sign_in"] != "signed in" {
             availability("unavailable", Some("sign in with ck, then retry"))
         } else if connection["broker"] != "ok" {
             availability(
@@ -178,7 +156,7 @@ impl HealthCache {
             // admission. Local placement waits show queueing.
             availability("available", Some("requests accepted"))
         };
-        let mut platforms = json!({"linux": linux, "windows": windows, "macos": macos});
+        let mut platforms = json!({"linux": hosted, "windows": windows, "macos": hosted});
         let jobs = self.jobs.as_ref().filter(|_| fresh);
         if let Some(jobs) = jobs {
             for platform in ["linux", "windows", "macos"] {

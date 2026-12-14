@@ -276,7 +276,7 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
 }
 
 #[tokio::test]
-async fn fleet_non_linux_platforms_never_request_a_lease() {
+async fn fleet_windows_never_requests_a_lease() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let mut config = config(&h);
@@ -294,43 +294,26 @@ async fn fleet_non_linux_platforms_never_request_a_lease() {
         state_root: "/home/test/windows".into(),
         ..Default::default()
     });
-    config.macos_runner = Some(crate::MacosRunner {
-        host: "macos.example.invalid".into(),
-        port: 2222,
-        user: "motor".into(),
-        host_key: ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-            .unwrap()
-            .public_key()
-            .to_openssh()
-            .unwrap(),
-        instance: "macos-test".into(),
-        state_root: "/Users/motor/state".into(),
-    });
     let peer = Arc::new(DirectPeer(AtomicUsize::new(0)));
     let motor = test_motor(config, &scratch.0.join("state"), peer.clone()).unwrap();
-    for (platform, timeout) in [
-        (Some(Platform::Windows), Some(600)),
-        (Some(Platform::Macos), Some(600)),
-    ] {
-        let mut request = request(&repo);
-        request.platform = platform;
-        request.timeout = timeout;
-        let mut stream = motor.run(request).unwrap();
-        let id = stream.job_id;
-        let first = tokio::time::timeout(std::time::Duration::from_secs(30), stream.records.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let StreamRecord::Accepted(accepted) = first else {
-            panic!("expected a direct runner to accept the job: {first:?}");
-        };
-        assert_eq!(accepted.network, None);
-        let (_, terminal) = records(stream).await;
-        assert_eq!(terminal.outcome, Outcome::Exit { code: 17 });
-        assert!(motor.hosted_state(id).is_none());
-    }
-    assert_eq!(peer.0.load(Ordering::SeqCst), 2);
+    let request = request(&repo)
+        .with_platform(Platform::Windows)
+        .with_timeout(600);
+    let mut stream = motor.run(request).unwrap();
+    let id = stream.job_id;
+    let first = tokio::time::timeout(std::time::Duration::from_secs(30), stream.records.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let StreamRecord::Accepted(accepted) = first else {
+        panic!("expected a direct runner to accept the job: {first:?}");
+    };
+    assert_eq!(accepted.network, None);
+    let (_, terminal) = records(stream).await;
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 17 });
+    assert!(motor.hosted_state(id).is_none());
+    assert_eq!(peer.0.load(Ordering::SeqCst), 1);
     assert!(lease_bodies(&h).is_empty());
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
 }

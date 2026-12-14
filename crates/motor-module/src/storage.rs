@@ -84,7 +84,7 @@ pub(crate) struct Job {
     /// and reordering or editing configuration must not move an admitted job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_runner: Option<crate::WindowsRunner>,
-    /// Whether a direct Windows or macOS job committed a Run on any binding.
+    /// Whether a direct job committed a Run to any runner endpoint.
     /// Missing on older records: an absent marker does not prove no Run was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) direct_run_committed: Option<bool>,

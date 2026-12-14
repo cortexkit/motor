@@ -218,7 +218,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
             .as_object()
             .unwrap()
             .len(),
-        10
+        9
     );
     assert!(declaration["user_file"]
         .as_str()
@@ -232,6 +232,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     let (corr, update) = daemon.request("catalog.update").await;
     let provides = update["capabilities"]["provides"].as_array().unwrap();
     assert!(provides.contains(&json!(MEMORY_CAPABILITY)));
+    assert!(provides.contains(&json!(MACOS_CAPABILITY)));
     assert!(!provides.contains(&json!(NETWORK_CAPABILITY)));
     daemon.reply(corr, json!({"op":"catalog.update"})).await;
     let (corr, ready) = daemon.request("catalog.update").await;

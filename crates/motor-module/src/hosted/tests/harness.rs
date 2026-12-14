@@ -163,6 +163,7 @@ pub struct Harness {
     pub tokens: Arc<AtomicUsize>,
     pub iats: Arc<Mutex<Vec<u64>>>,
     pub runs: Arc<AtomicUsize>,
+    pub run_claims: Arc<Mutex<Vec<Claims>>>,
     pub frames: Arc<Mutex<Vec<Frame>>>,
     /// Each Hello the client sent the host, in order.
     pub client_hellos: Arc<Mutex<Vec<Frame>>>,
@@ -263,7 +264,7 @@ impl Harness {
                     endpoint,
                     endpoint_spki_sha256: pin,
                     kid: "test".into(),
-                    signing_key: signing,
+                    signing_key: signing.clone(),
                     announced_keys: Vec::new(),
                 },
             )
@@ -277,6 +278,7 @@ impl Harness {
         let tokens = Arc::new(AtomicUsize::new(0));
         let iats = Arc::new(Mutex::new(Vec::new()));
         let runs = Arc::new(AtomicUsize::new(0));
+        let run_claims = Arc::new(Mutex::new(Vec::new()));
         let frames = Arc::new(Mutex::new(Vec::new()));
         let client_hellos = Arc::new(Mutex::new(Vec::new()));
         let host_refusals = Arc::new(Mutex::new(VecDeque::<&'static str>::new()));
@@ -289,6 +291,7 @@ impl Harness {
         let attach_history_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let drop_follow = Arc::new(tokio::sync::watch::Sender::new(0));
         let host_task = tokio::spawn({
+            let keys = keys.clone();
             let timeline = timeline.clone();
             let broker = broker.clone();
             let host_refusals = host_refusals.clone();
@@ -303,6 +306,7 @@ impl Harness {
             let tokens = tokens.clone();
             let iats = iats.clone();
             let runs = runs.clone();
+            let run_claims = run_claims.clone();
             let frames = frames.clone();
             let client_hellos = client_hellos.clone();
             async move {
@@ -314,6 +318,7 @@ impl Harness {
                     let tokens = tokens.clone();
                     let iats = iats.clone();
                     let runs = runs.clone();
+                    let run_claims = run_claims.clone();
                     let frames = frames.clone();
                     let client_hellos = client_hellos.clone();
                     let host_refusals = host_refusals.clone();
@@ -509,7 +514,11 @@ impl Harness {
                                 started: true,
                                 default_branch_tip: true,
                                 gate_jobs: true,
-                                platforms: vec!["linux".into()],
+                                platforms: vec![if claims.platform == "macos-arm64" {
+                                    "macos".into()
+                                } else {
+                                    "linux".into()
+                                }],
                             },
                         )
                         .await
@@ -591,6 +600,7 @@ impl Harness {
                                 }
                                 Frame::Run(run) => {
                                     runs.fetch_add(1, Ordering::SeqCst);
+                                    run_claims.lock().unwrap().push(claims.clone());
                                     if let Behavior::RefuseRun(reason, detail, retry_after_ms) =
                                         behavior
                                     {
@@ -632,6 +642,8 @@ impl Harness {
                                     ) {
                                         let mut accepted = Accepted::new(id, 0);
                                         accepted.network = run.network;
+                                        accepted.platform = (claims.platform == "macos-arm64")
+                                            .then_some(motor_protocol::Platform::Macos);
                                         let terminal =
                                             if matches!(behavior, Behavior::UnknownTerminal) {
                                                 TerminalRecord::new(
@@ -1085,6 +1097,31 @@ impl Harness {
                         revoking.remove(job);
                         reply.body["lease_id"] = reservations[job].clone();
                     }
+                    if let (Some(job), Some(token)) = (
+                        reply.body["job_id"].as_str(),
+                        reply.body["job_token"].as_str(),
+                    ) {
+                        if lease_requests.get(job).is_some_and(|body| {
+                            serde_json::from_slice::<LeaseRequest>(body)
+                                .unwrap()
+                                .platform
+                                == "macos-arm64"
+                        }) {
+                            let purpose = if path.ends_with("/reattach") {
+                                Purpose::Attach
+                            } else {
+                                Purpose::Run
+                            };
+                            let mut claims =
+                                verify_token(token, &keys, host_id, None, purpose, now_s())
+                                    .unwrap();
+                            // FakeBroker uses the Linux default. The macOS host advertises
+                            // a 6 GiB per-job ceiling, so the broker clamps to that VM size.
+                            claims.mem_mib = claims.mem_mib.min(6144);
+                            reply.body["job_token"] =
+                                sign_token(&claims, "test", &signing).unwrap().into();
+                        }
+                    }
                     if path.ends_with("/replace") {
                         replace_answers.lock().unwrap().push((
                             path.split('/').nth(3).unwrap().to_owned(),
@@ -1141,6 +1178,7 @@ impl Harness {
             tokens,
             iats,
             runs,
+            run_claims,
             frames,
             client_hellos,
             finished,
@@ -1311,6 +1349,8 @@ async fn settle_then_drop<W: tokio::io::AsyncWrite + Unpin>(
     let id = Uuid::parse_str(&claims.jti).unwrap();
     let mut accepted = Accepted::new(id, 0);
     accepted.network = network;
+    accepted.platform =
+        (claims.platform == "macos-arm64").then_some(motor_protocol::Platform::Macos);
     motor_protocol::write_frame_async(socket, &Frame::Accepted(accepted))
         .await
         .unwrap();

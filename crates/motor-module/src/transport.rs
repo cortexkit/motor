@@ -24,9 +24,6 @@ use tokio::{
     task::JoinHandle,
 };
 
-mod macos_master;
-use macos_master::{EndpointMaster, MasterEndpoint, MasterLog, SessionActivity};
-
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send + Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Any> Duplex for T {}
 
@@ -54,9 +51,6 @@ pub trait Connector: Send + Sync {
         None
     }
     fn windows_refusal(&self) -> Option<&'static str> {
-        self.refusal()
-    }
-    fn macos_refusal(&self) -> Option<&'static str> {
         self.refusal()
     }
     /// The `retry_after_ms` hint for a job this connector refused with
@@ -88,9 +82,6 @@ pub trait Connector: Send + Sync {
     ) -> ConnectFuture<'a> {
         self.connect_to(id, &runner.instance, Some(&runner.state_root))
     }
-    fn connect_macos<'a>(&'a self, id: Uuid, runner: &'a crate::MacosRunner) -> ConnectFuture<'a> {
-        self.connect_to(id, &runner.instance, Some(&runner.state_root))
-    }
 }
 
 pub(crate) struct InstanceConnector {
@@ -101,8 +92,6 @@ impl InstanceConnector {
     pub(crate) fn handshake_context(&self, initiator: &'static str) -> HandshakeContext<'_> {
         let endpoint = if let Some(runner) = &self.target.windows {
             &runner.name
-        } else if let Some(runner) = &self.target.macos {
-            &runner.host
         } else {
             "build-server"
         };
@@ -113,8 +102,6 @@ impl Connector for InstanceConnector {
     fn refusal(&self) -> Option<&'static str> {
         if self.target.windows.is_some() {
             self.connector.windows_refusal()
-        } else if self.target.macos.is_some() {
-            self.connector.macos_refusal()
         } else {
             self.connector.refusal()
         }
@@ -128,8 +115,6 @@ impl Connector for InstanceConnector {
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + '_>> {
         if let Some(runner) = &self.target.windows {
             self.connector.connect_windows(id, runner)
-        } else if let Some(runner) = &self.target.macos {
-            self.connector.connect_macos(id, runner)
         } else {
             self.connector
                 .connect_to(id, &self.target.instance, self.target.state_root.as_deref())
@@ -141,10 +126,6 @@ pub struct SshConnector {
     config: Config,
     // The foreground master is killed on drop, before the agent is retired.
     master: Mutex<Option<Child>>,
-    // The macOS endpoint's own master, separate from the build-server one so
-    // it keeps the endpoint's pinned host key and settings. Also killed before
-    // the agent is retired.
-    macos_master: Arc<Mutex<Option<EndpointMaster>>>,
     credentials: Arc<CredentialState>,
     retry: Option<JoinHandle<()>>,
     // The ssh program for explicit endpoints. Always "ssh" in production;
@@ -259,7 +240,6 @@ impl SshConnector {
         Self {
             config,
             master: Mutex::new(None),
-            macos_master: Arc::default(),
             credentials: Arc::new(CredentialState {
                 current: StdMutex::new(Credentials {
                     agent: None,
@@ -326,9 +306,6 @@ impl SshConnector {
         if let Some(mut master) = self.master.lock().await.take() {
             let _ = master.kill().await;
             let _ = master.wait().await;
-        }
-        if let Some(mut master) = self.macos_master.lock().await.take() {
-            master.retire().await;
         }
         let agent = self.credentials.current.lock().unwrap().agent.clone();
         if let Some(agent) = agent {
@@ -472,93 +449,6 @@ impl SshConnector {
         *owned = Some(master);
         Ok(())
     }
-    /// Returns the locked owner of a live SSH master to the macOS endpoint,
-    /// starting one if there is none, so each job opens a session on an
-    /// existing connection instead of paying a new TCP and SSH handshake. On a
-    /// shared, saturated uplink that handshake can outlast ssh's
-    /// ConnectTimeout, while a session on an open connection does not.
-    async fn ensure_macos_master(
-        &self,
-        runner: &crate::MacosRunner,
-        agent: &VaultAgent,
-    ) -> io::Result<tokio::sync::MutexGuard<'_, Option<EndpointMaster>>> {
-        let endpoint = MasterEndpoint {
-            // Beside the agent socket in ck-motor's private 0700 runtime
-            // directory. A one-letter name makes this path exactly as long as
-            // the build-server master's, so it fits the macOS 104-byte Unix
-            // socket limit, with OpenSSH's temporary suffix, wherever that
-            // master's does.
-            control: agent.control_path.with_file_name(MACOS_CONTROL_NAME),
-            host: runner.host.clone(),
-            port: runner.port,
-            user: runner.user.clone(),
-            host_key: runner.host_key.clone(),
-        };
-        // Serialize creation so concurrent jobs share one connection and one
-        // vault signature.
-        let mut owned = self.macos_master.lock().await;
-        if let Some(reason) = self.macos_refusal() {
-            return Err(io::Error::other(reason));
-        }
-        if let Some(master) = owned.as_mut() {
-            if !master.exited_or_suspect()?
-                && master.endpoint == endpoint
-                && endpoint.control.exists()
-            {
-                return Ok(owned);
-            }
-            master.retire().await;
-            *owned = None;
-        }
-        let _ = std::fs::remove_file(&endpoint.control);
-        let pin = EndpointPin::for_endpoint("motor-macos", &runner.host_key)?;
-        let root = &self
-            .credentials
-            .source
-            .as_ref()
-            .ok_or_else(|| io::Error::other("runner_credential_unavailable"))?
-            .0;
-        let log = MasterLog::create(root)?;
-        let mut command = macos_master_command(
-            &self.ssh,
-            runner,
-            &agent.socket,
-            &agent.identity,
-            &pin.0,
-            &endpoint.control,
-            log.path(),
-        );
-        let child = command.spawn()?;
-        let master = EndpointMaster::new(endpoint, child, log, pin);
-        master.observe(&self.macos_master);
-        let master = owned.insert(master);
-        let ready = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                if !matches!(master.child.try_wait(), Ok(None)) {
-                    return Err(None);
-                }
-                if master.endpoint.control.exists() {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or(Err(Some("ssh master did not start within 15s")));
-        if let Err(timeout) = ready {
-            let lines = master.retire().await;
-            *owned = None;
-            if let Some(reason) = self.macos_refusal() {
-                return Err(io::Error::other(reason));
-            }
-            return Err(io::Error::other(match (lines.last(), timeout) {
-                (Some(line), _) => format!("ssh master exited: {line}"),
-                (None, Some(timeout)) => timeout.to_owned(),
-                (None, None) => "ssh master exited without an error message".to_owned(),
-            }));
-        }
-        Ok(owned)
-    }
     /// The code health reports. Unlike `refusal`, which lets a job try again
     /// once a sign failure's backoff has passed, this keeps showing the sign
     /// failure until a sign succeeds.
@@ -592,9 +482,6 @@ impl Drop for SshConnector {
     }
 }
 
-/// The file name of the macOS master's control socket in the agent's runtime
-/// directory, which removes it with the directory.
-pub(crate) const MACOS_CONTROL_NAME: &str = "d";
 /// How much of an ssh child's stderr is kept for a failure message.
 const STDERR_TAIL_BYTES: usize = 2048;
 const STDERR_TAIL_LINES: usize = 20;
@@ -638,10 +525,6 @@ impl SshStderr {
     fn lines(&self) -> Vec<String> {
         stderr_lines(&self.0.borrow().0, STDERR_TAIL_LINES)
     }
-    async fn closed_lines(&mut self, wait: Duration) -> Vec<String> {
-        let _ = tokio::time::timeout(wait, self.0.wait_for(|(_, closed)| *closed)).await;
-        self.lines()
-    }
 }
 
 /// ssh prints no key material at its default log level. If the tail contains
@@ -678,9 +561,8 @@ type ExitCause = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
 struct SshPipe {
     read: tokio::process::ChildStdout,
     write: tokio::process::ChildStdin,
-    child: Option<Child>,
+    _child: Child,
     _pin: Option<EndpointPin>,
-    macos: Option<(SessionActivity, oneshot::Sender<()>)>,
     /// stderr of an explicit-endpoint ssh; the build-server route discards it.
     stderr: Option<SshStderr>,
     /// The runner has sent at least one byte. Until then an EOF or a broken
@@ -699,22 +581,13 @@ fn pipe_stderr(pipe: &dyn Duplex) -> Option<SshStderr> {
     (pipe as &dyn Any).downcast_ref::<SshPipe>()?.stderr.clone()
 }
 
-fn pipe_macos_activity(pipe: &dyn Duplex) -> Option<SessionActivity> {
-    let (session, _) = (pipe as &dyn Any)
-        .downcast_ref::<SshPipe>()?
-        .macos
-        .as_ref()?;
-    Some(session.clone())
-}
-
 impl SshPipe {
     fn new(mut child: Child, pin: Option<EndpointPin>, stderr: Option<SshStderr>) -> Self {
         Self {
             read: child.stdout.take().unwrap(),
             write: child.stdin.take().unwrap(),
-            child: Some(child),
+            _child: child,
             _pin: pin,
-            macos: None,
             stderr,
             answered: false,
             read_exit: None,
@@ -726,10 +599,6 @@ impl SshPipe {
         let mut child = command.stderr(Stdio::piped()).spawn()?;
         let stderr = SshStderr::collect(child.stderr.take().unwrap());
         Ok(Self::new(child, Some(pin), Some(stderr)))
-    }
-    fn track_macos(&mut self, activity: SessionActivity) {
-        let closed = activity.observe(self.child.take().unwrap());
-        self.macos = Some((activity, closed));
     }
     fn exit_cause(&self) -> Option<ExitCause> {
         if self.answered {
@@ -753,9 +622,6 @@ impl AsyncRead for SshPipe {
             let eof = result.is_ok() && wanted && buf.filled().len() == before;
             if buf.filled().len() > before {
                 this.answered = true;
-                if let Some((activity, _)) = &this.macos {
-                    activity.inbound_bytes();
-                }
             }
             match eof.then(|| this.exit_cause()).flatten() {
                 Some(cause) => this.read_exit = Some(cause),
@@ -816,9 +682,6 @@ impl AsyncWrite for SshPipe {
 }
 
 impl Connector for SshConnector {
-    fn macos_refusal(&self) -> Option<&'static str> {
-        self.windows_refusal()
-    }
     fn windows_refusal(&self) -> Option<&'static str> {
         match self.refusal() {
             Some("runner_ssh_config_invalid") => self
@@ -902,53 +765,6 @@ impl Connector for SshConnector {
             Ok(Box::new(SshPipe::spawn_endpoint(command, pin)?) as Box<dyn Duplex>)
         })
     }
-    fn connect_macos<'a>(&'a self, id: Uuid, runner: &'a crate::MacosRunner) -> ConnectFuture<'a> {
-        Box::pin(async move {
-            if self.credentials.unresolved() {
-                self.credentials.refresh().await;
-            }
-            if let Some(reason) = self.macos_refusal() {
-                return Err(io::Error::other(reason));
-            }
-            let agent = self
-                .credentials
-                .current
-                .lock()
-                .unwrap()
-                .agent
-                .clone()
-                .ok_or_else(|| io::Error::other("runner_credential_unavailable"))?;
-            loop {
-                let owned = self.ensure_macos_master(runner, &agent).await?;
-                if let Some(reason) = self.macos_refusal() {
-                    return Err(io::Error::other(reason));
-                }
-                let master = owned.as_ref().unwrap();
-                let mut state = master.health.state.lock().unwrap();
-                // Failure can be reported by another session between the
-                // readiness check and spawn. Both locks fence a new session
-                // from being registered against an invalid generation.
-                if state.should_replace() {
-                    continue;
-                }
-                // Keep the job's own pin: ssh may fall back to connecting
-                // directly if the master exits before it attaches.
-                let pin = EndpointPin::for_endpoint("motor-macos", &runner.host_key)?;
-                let command = macos_command(
-                    &self.ssh,
-                    id,
-                    runner,
-                    &agent.socket,
-                    &agent.identity,
-                    &pin.0,
-                    &master.endpoint.control,
-                );
-                let mut pipe = SshPipe::spawn_endpoint(command, pin)?;
-                pipe.track_macos(state.register(&master.health));
-                return Ok(Box::new(pipe) as Box<dyn Duplex>);
-            }
-        })
-    }
 }
 
 struct EndpointPin(std::path::PathBuf);
@@ -1008,95 +824,11 @@ fn windows_ssh_command(
             user: &runner.user,
             alias: "motor-windows",
             timeout: 3,
-            mux: Mux::None,
         },
         socket,
         identity,
         known_hosts,
     )
-}
-
-/// A job's session on the macOS endpoint, carried by the master at `control`.
-fn macos_command(
-    ssh: &OsStr,
-    id: Uuid,
-    runner: &crate::MacosRunner,
-    socket: &Path,
-    identity: &Path,
-    known_hosts: &Path,
-    control: &Path,
-) -> Command {
-    let mut command = macos_ssh_command(
-        ssh,
-        runner,
-        socket,
-        identity,
-        known_hosts,
-        Mux::Client(control),
-    );
-    command.arg(format!(
-        "~/.cargo/bin/motor-runner connect --instance {} --state-root {} --job {id}",
-        runner.instance, runner.state_root
-    ));
-    command
-}
-
-/// The macOS endpoint's master: authenticates once, runs no command, and
-/// serves job sessions on its control socket until it is killed.
-fn macos_master_command(
-    ssh: &OsStr,
-    runner: &crate::MacosRunner,
-    socket: &Path,
-    identity: &Path,
-    known_hosts: &Path,
-    control: &Path,
-    log: &Path,
-) -> Command {
-    let mut command = macos_ssh_command(
-        ssh,
-        runner,
-        socket,
-        identity,
-        known_hosts,
-        Mux::Master { control, log },
-    );
-    command.stdin(Stdio::null()).stdout(Stdio::null());
-    command
-}
-
-fn macos_ssh_command(
-    ssh: &OsStr,
-    runner: &crate::MacosRunner,
-    socket: &Path,
-    identity: &Path,
-    known_hosts: &Path,
-    mux: Mux<'_>,
-) -> Command {
-    endpoint_ssh_command(
-        ExplicitEndpoint {
-            ssh,
-            host: &runner.host,
-            port: runner.port,
-            user: &runner.user,
-            alias: "motor-macos",
-            timeout: 10,
-            mux,
-        },
-        socket,
-        identity,
-        known_hosts,
-    )
-}
-
-/// How an explicit endpoint's ssh shares its connection.
-enum Mux<'a> {
-    /// One connection per job.
-    None,
-    /// A session on the master listening at this control socket. If the socket
-    /// is gone, ssh falls back to its own connection with the same settings.
-    Client(&'a Path),
-    /// The foreground master that creates this control socket.
-    Master { control: &'a Path, log: &'a Path },
 }
 
 struct ExplicitEndpoint<'a> {
@@ -1106,7 +838,6 @@ struct ExplicitEndpoint<'a> {
     user: &'a str,
     alias: &'a str,
     timeout: u64,
-    mux: Mux<'a>,
 }
 
 fn endpoint_ssh_command(
@@ -1116,9 +847,8 @@ fn endpoint_ssh_command(
     known_hosts: &Path,
 ) -> Command {
     let mut command = Command::new(endpoint.ssh);
-    // Each explicit endpoint has its own pin, and any master it uses is its
-    // own. In particular, the legacy build-server master must never carry an
-    // explicit endpoint's connection.
+    // The Windows endpoint has its own pin and must never reuse the legacy
+    // build-server master.
     command.args([
         "-F",
         "/dev/null",
@@ -1137,36 +867,7 @@ fn endpoint_ssh_command(
         "-o",
         "KbdInteractiveAuthentication=no",
     ]);
-    match endpoint.mux {
-        Mux::None => {
-            command.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
-        }
-        Mux::Client(control) => {
-            command
-                .args(["-o", "ControlMaster=no", "-o"])
-                .arg(format!("ControlPath={}", control.display()));
-        }
-        Mux::Master { control, log } => {
-            // Keepalives make a master whose connection silently died exit,
-            // so the next job replaces it instead of hanging on it.
-            command
-                .args([
-                    "-N",
-                    "-o",
-                    "ControlMaster=yes",
-                    "-o",
-                    "ControlPersist=no",
-                    "-o",
-                    "ServerAliveInterval=5",
-                    "-o",
-                    "ServerAliveCountMax=3",
-                    "-o",
-                ])
-                .arg(format!("ControlPath={}", control.display()))
-                .arg("-E")
-                .arg(log);
-        }
-    }
+    command.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
     command
         .arg("-o")
         .arg(format!("HostKeyAlias={}", endpoint.alias))
@@ -1257,124 +958,6 @@ mod windows_command_tests {
                 .get_envs()
                 .any(|(n, v)| n == name && v.is_none()));
         }
-    }
-}
-
-#[cfg(test)]
-mod macos_command_tests {
-    use super::*;
-
-    #[test]
-    fn macos_endpoint_uses_its_own_pin_vault_identity_and_ten_second_timeout() {
-        let runner = crate::MacosRunner {
-            host: "macos.example.invalid".into(),
-            port: 25578,
-            user: "motor".into(),
-            instance: "macos".into(),
-            state_root: "/Users/motor/state".into(),
-            host_key: "ssh-ed25519 test-pin".into(),
-        };
-        let pin = EndpointPin::for_endpoint("motor-macos", &runner.host_key).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&pin.0).unwrap(),
-            "motor-macos ssh-ed25519 test-pin\n"
-        );
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&pin.0).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        let path = pin.0.clone();
-        let command = macos_command(
-            OsStr::new("ssh"),
-            Uuid::nil(),
-            &runner,
-            Path::new("/vault/s"),
-            Path::new("/vault/identity.pub"),
-            &pin.0,
-            Path::new("/runtime/d"),
-        );
-        let args: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect();
-        for required in [
-            "BatchMode=yes",
-            "ForwardAgent=no",
-            "IdentitiesOnly=yes",
-            "StrictHostKeyChecking=yes",
-            "GlobalKnownHostsFile=/dev/null",
-            "HostKeyAlias=motor-macos",
-            "ControlMaster=no",
-            "ControlPath=/runtime/d",
-            "ConnectTimeout=10",
-            "PasswordAuthentication=no",
-            "KbdInteractiveAuthentication=no",
-            "IdentityAgent=/vault/s",
-            "motor",
-            "25578",
-            "macos.example.invalid",
-        ] {
-            assert!(args.contains(&required), "missing {required}: {args:?}");
-        }
-        assert_eq!(args.iter().filter(|a| **a == "-F").count(), 1);
-        assert!(args.windows(2).any(|a| a == ["-F", "/dev/null"]));
-        assert_eq!(args.iter().filter(|a| **a == "-i").count(), 1);
-        assert!(args.windows(2).any(|a| a == ["-i", "/vault/identity.pub"]));
-        assert!(args.contains(&format!("UserKnownHostsFile={}", path.display()).as_str()));
-        assert!(!args.contains(&"alfonso-runner"));
-        assert!(args
-            .last()
-            .unwrap()
-            .contains("--instance macos --state-root /Users/motor/state"));
-        for name in ["SSH_AUTH_SOCK", "SSH_AGENT_PID", "SUBC_LAUNCH_NONCE"] {
-            assert!(command
-                .as_std()
-                .get_envs()
-                .any(|(n, v)| n == name && v.is_none()));
-        }
-        // The master carries the same pin, identity and timeout, owns the
-        // job sessions' control socket, and runs no remote command.
-        let master = macos_master_command(
-            OsStr::new("ssh"),
-            &runner,
-            Path::new("/vault/s"),
-            Path::new("/vault/identity.pub"),
-            &pin.0,
-            Path::new("/runtime/d"),
-            Path::new("/state/master.log"),
-        );
-        let master_args: Vec<_> = master
-            .as_std()
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect();
-        for required in [
-            "-N",
-            "ControlMaster=yes",
-            "ControlPersist=no",
-            "ControlPath=/runtime/d",
-            "ServerAliveInterval=5",
-            "ServerAliveCountMax=3",
-            "HostKeyAlias=motor-macos",
-            "ConnectTimeout=10",
-            "IdentityAgent=/vault/s",
-            "StrictHostKeyChecking=yes",
-        ] {
-            assert!(
-                master_args.contains(&required),
-                "missing {required}: {master_args:?}"
-            );
-        }
-        assert!(master_args.contains(&format!("UserKnownHostsFile={}", path.display()).as_str()));
-        assert!(!master_args.contains(&"ControlMaster=no"));
-        assert!(master_args
-            .windows(2)
-            .any(|a| a == ["-E", "/state/master.log"]));
-        assert_eq!(master_args.last(), Some(&"macos.example.invalid"));
-        drop(pin);
-        assert!(!path.exists());
     }
 }
 
@@ -1515,7 +1098,6 @@ struct HandshakeAttempt<'a> {
     step: UnreachableStep,
     hello_sent_at: Option<tokio::time::Instant>,
     stderr: Option<SshStderr>,
-    macos: Option<SessionActivity>,
     in_flight: bool,
 }
 
@@ -1542,7 +1124,6 @@ impl HandshakeAttempt<'_> {
 
     fn failed(&mut self, cause: &dyn std::fmt::Display) {
         self.in_flight = false;
-        self.macos = None;
         let tail = self
             .stderr
             .take()
@@ -1709,7 +1290,6 @@ impl Channel {
             step: UnreachableStep::Connect,
             hello_sent_at: None,
             stderr: None,
-            macos: None,
             in_flight: false,
         };
         let mut last_failure = None;
@@ -1730,7 +1310,6 @@ impl Channel {
                         AttemptFailure::Step(UnreachableStep::Connect, error.to_string())
                     })?;
                     attempt.stderr = pipe_stderr(pipe.as_ref());
-                    attempt.macos = pipe_macos_activity(pipe.as_ref());
                     advance(&mut attempt, UnreachableStep::HelloSend);
                     let mut channel = Self::new(pipe);
                     channel
@@ -1823,11 +1402,6 @@ impl Channel {
                 started.elapsed().as_secs()
             );
             if attempt.in_flight {
-                if matches!(attempt.step, UnreachableStep::HelloSend | UnreachableStep::HelloRecv) {
-                    if let Some(activity) = &attempt.macos {
-                        activity.hello_timed_out();
-                    }
-                }
                 attempt.failed(&cause);
             }
             if let Some(last_failure) = last_failure {
@@ -2016,9 +1590,6 @@ mod master_tests;
 #[cfg(test)]
 #[path = "transport_retry_tests.rs"]
 mod transport_retry_tests;
-
-#[cfg(test)]
-mod macos_master_tests;
 
 #[cfg(test)]
 mod hello_tests {

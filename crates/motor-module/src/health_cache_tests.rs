@@ -140,29 +140,6 @@ fn windows_health_explains_qualification_hold_without_exposing_endpoint_names() 
 }
 
 #[test]
-fn macos_availability_uses_its_own_sample_and_reports_missing_configuration() {
-    let now = Instant::now();
-    let mut cache = HealthCache::default();
-    cache.update(Some(true), now);
-    assert_eq!(
-        cache.report(now).metrics.unwrap()["platforms"]["macos"]["reason"],
-        "not set up on this machine"
-    );
-    cache.config.macos_runner = Some(crate::MacosRunner::default());
-    for (sample, expected) in [
-        (json!({"reachable": false}), "unavailable"),
-        (json!({"reachable": true, "busy": true}), "busy (queueing)"),
-        (json!({"reachable": true, "busy": false}), "available"),
-    ] {
-        cache.macos = Some(sample);
-        assert_eq!(
-            cache.report(now).metrics.unwrap()["platforms"]["macos"]["status"],
-            expected
-        );
-    }
-}
-
-#[test]
 fn hosted_requires_sign_in_and_broker_and_uses_local_capacity_waits() {
     let now = Instant::now();
     let mut cache = HealthCache::default();
@@ -171,9 +148,17 @@ fn hosted_requires_sign_in_and_broker_and_uses_local_capacity_waits() {
         cache.report(now).metrics.unwrap()["platforms"]["linux"]["status"],
         "unavailable"
     );
+    assert_eq!(
+        cache.report(now).metrics.unwrap()["platforms"]["macos"]["status"],
+        "unavailable"
+    );
     cache.account = Some(json!({"sign_in": "signed in", "broker": "unavailable"}));
     assert_eq!(
         cache.report(now).metrics.unwrap()["platforms"]["linux"]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        cache.report(now).metrics.unwrap()["platforms"]["macos"]["status"],
         "unavailable"
     );
     cache.account = Some(json!({"sign_in": "signed in", "broker": "ok"}));
@@ -181,14 +166,17 @@ fn hosted_requires_sign_in_and_broker_and_uses_local_capacity_waits() {
         cache.report(now).metrics.unwrap()["platforms"]["linux"]["status"],
         "available"
     );
+    assert_eq!(
+        cache.report(now).metrics.unwrap()["platforms"]["macos"],
+        json!({"status":"available","reason":"requests accepted"})
+    );
     cache.jobs = Some(
         json!({"linux": {"running": 1, "waiting_for_capacity": 2, "unknown": 0}, "windows": {"running": 0, "waiting_for_capacity": 0, "unknown": 0}, "macos": {"running": 0, "waiting_for_capacity": 0, "unknown": 0}}),
     );
     let report = cache.report(now);
-    assert_eq!(
-        report.metrics.unwrap()["platforms"]["linux"]["status"],
-        "busy (queueing)"
-    );
+    let metrics = report.metrics.unwrap();
+    assert_eq!(metrics["platforms"]["linux"]["status"], "busy (queueing)");
+    assert_eq!(metrics["platforms"]["macos"]["status"], "available");
     assert!(report
         .detail
         .unwrap()
@@ -357,7 +345,7 @@ fn hosted_text_names_machine_once_and_omits_zero_and_unavailable_counts() {
         json!({"running": 4, "waiting_for_capacity": 5, "unknown": 6});
     let report = cache.report(now);
     assert_eq!(report.detail.unwrap(), format!(
-        "{}: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: not set up on this machine; macos: not set up on this machine",
+        "{}: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: not set up on this machine; macos: available (requests accepted)",
         machine_name(),
     ));
     let metrics = report.metrics.unwrap();
@@ -379,7 +367,7 @@ fn hosted_busy_text_only_includes_nonzero_counts() {
             json!({"running": running, "waiting_for_capacity": waiting, "unknown": 0});
         let report = cache.report(now);
         assert_eq!(report.detail.unwrap(), format!(
-            "{}: daemon running; broker ok; sign-in: signed in; linux: {expected}; windows: not set up on this machine; macos: not set up on this machine",
+            "{}: daemon running; broker ok; sign-in: signed in; linux: {expected}; windows: not set up on this machine; macos: available (requests accepted)",
             machine_name(),
         ));
         assert_eq!(
@@ -415,7 +403,7 @@ fn unavailable_connection_text_omits_job_counts_without_hiding_metrics() {
     cache.account.as_mut().unwrap()["broker"] = json!("unavailable");
     let report = cache.report(now);
     assert_eq!(report.detail.unwrap(), format!(
-        "{}: daemon running; broker unavailable; sign-in: signed in; linux: unavailable (broker connection not confirmed; check network and retry); windows: not set up on this machine; macos: not set up on this machine",
+        "{}: daemon running; broker unavailable; sign-in: signed in; linux: unavailable (broker connection not confirmed; check network and retry); windows: not set up on this machine; macos: unavailable (broker connection not confirmed; check network and retry)",
         machine_name(),
     ));
     assert_eq!(

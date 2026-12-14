@@ -576,12 +576,13 @@ impl Motor {
         let (attribution, secret_hash) = identity;
         // Resolve once before placement and save the same network for Run and resume.
         request.network = self.effective_network(&request);
-        let memory_refusal = memory_platform_refusal(request.memory_mib, request.platform.as_ref())
-            .or((request.memory_mib.is_some() && !self.config.memory_sizes)
-                .then_some("memory_mib requires exec-remote-memory/v1; memory_sizes is disabled"));
+        let memory_refusal = (request.memory_mib.is_some() && !self.config.memory_sizes)
+            .then_some("memory_mib requires exec-remote-memory/v1; memory_sizes is disabled");
         let linux = matches!(request.platform, None | Some(Platform::Linux));
         #[cfg(any(test, feature = "operator-direct-probe"))]
         let linux = linux && !self.test_fixture_direct_route;
+        let macos = request.platform == Some(Platform::Macos);
+        let fleet = linux || macos;
         let wsl_refusal = self.wsl.refusal(
             [
                 &request.workspace_key,
@@ -592,8 +593,7 @@ impl Motor {
             .chain(request.siblings.iter())
             .map(Path::new),
         );
-        let macos_not_hosted = hosted_test && request.platform == Some(Platform::Macos);
-        let fleet_refusal = if linux {
+        let fleet_refusal = if fleet {
             crate::hosted::validate(&request).err().map(|error| {
                 (
                     error.reason(),
@@ -603,6 +603,8 @@ impl Motor {
         } else {
             None
         };
+        // A macOS request outside the VM's limits gets the concrete size refusal.
+        let memory_refusal = memory_refusal.filter(|_| !macos || fleet_refusal.is_none());
         let mut env_not_forwarded: Vec<_> = request
             .env
             .keys()
@@ -620,7 +622,7 @@ impl Motor {
             // VM boot and checkout upload can outlast a short command's timeout.
             request.queue_wait_limit_s.unwrap_or(30 * 60)
         };
-        let instance = (!linux)
+        let instance = (!fleet)
             .then(|| {
                 self.config
                     .target(request.platform.as_ref())
@@ -649,8 +651,7 @@ impl Motor {
                 .unwrap()
                 .windows_placement = Some(Arc::new(WindowsPlacement::new()));
         }
-        let track_direct_run =
-            !hosted_test && matches!(request.platform, Some(Platform::Windows | Platform::Macos));
+        let track_direct_run = !hosted_test && request.platform == Some(Platform::Windows);
         self.storage.create_authorized(
             id,
             wait,
@@ -672,7 +673,7 @@ impl Motor {
                 self.storage.bind_windows(id, runner.clone())?;
             }
         }
-        if wsl_refusal.is_none() && hosted_test && !macos_not_hosted {
+        if wsl_refusal.is_none() && hosted_test {
             let mut route = crate::HostedJobState::new(&self.config);
             route.hosted_test = true;
             route.boat_only = boat_only;
@@ -685,11 +686,11 @@ impl Motor {
             route.repository_placement_hint = Some(placement);
             self.storage.hosted_route(id, route)?;
             tracing::info!(job_id = %id, "routed to a pinned hosted placement");
-        } else if linux {
+        } else if fleet {
             let mut route = crate::HostedJobState::new(&self.config);
             route.fleet_routed = true;
             // Gate priority belongs to the tenant's queue, not to shared Boat capacity.
-            route.fleet_no_spill = route.fleet_routed && (gate_job || request.network.is_some());
+            route.fleet_no_spill = macos || gate_job || request.network.is_some();
             route.hosted_no_fallback = true;
             self.storage.hosted_route(id, route)?;
         }
@@ -734,7 +735,7 @@ impl Motor {
                 .map(|mib| format!("looking for a Windows runner with at least {mib} MiB"));
             tx.try_send(Ok(progress::Reporter::new(
                 true,
-                request.weight_hint.unwrap_or(2),
+                crate::hosted::lease_vcpus(&request),
             )
             .with_job_id(id)
             .initial(detail)))
@@ -780,21 +781,6 @@ impl Motor {
                         RefusalReason::WorkspaceKeyRejected,
                         None,
                         Some(message),
-                        &tx,
-                    )
-                    .await;
-                if let Err(error) = result {
-                    let _ = tx.send(Err(error)).await;
-                }
-                return;
-            }
-            if macos_not_hosted {
-                let result = motor
-                    .refused(
-                        id,
-                        RefusalReason::RequestRejected,
-                        None,
-                        Some("macos_not_hosted".into()),
                         &tx,
                     )
                     .await;
@@ -1173,8 +1159,9 @@ impl Motor {
     ) -> io::Result<()> {
         let progress = progress::Reporter::new(
             submission.0.progress(),
-            submission.0.weight_hint.unwrap_or(2),
+            crate::hosted::lease_vcpus(&submission.0),
         )
+        .with_platform(submission.0.platform.as_ref())
         .with_job_id(id);
         let _health = self.observe_health_submission(
             id,
@@ -1250,7 +1237,9 @@ impl Motor {
                     .await;
             }
         }
-        if let Err(error) = if matches!(request.platform, None | Some(Platform::Linux)) {
+        if let Err(error) = if matches!(request.platform, None | Some(Platform::Linux))
+            || (hosted && request.platform == Some(Platform::Macos))
+        {
             Ok(())
         } else {
             self.config.target(request.platform.as_ref()).map(|_| ())
@@ -1292,9 +1281,7 @@ impl Motor {
                 let (reason, detail) = request_refusal_fields(RefusalReason::Unknown(code.into()));
                 let retry_after_ms = connector.retry_after_ms(code);
                 let delay = transient_signing_retry(&reason, detail.as_deref(), retry_after_ms);
-                if let Some(delay) = delay.filter(|_| {
-                    matches!(request.platform, Some(Platform::Windows | Platform::Macos))
-                }) {
+                if let Some(delay) = delay.filter(|_| request.platform == Some(Platform::Windows)) {
                     let now = tokio::time::Instant::now();
                     signing_retry = Some((
                         resume_deadline.unwrap_or(now + Duration::from_secs(wait)),
@@ -1316,32 +1303,30 @@ impl Motor {
         };
         let snapshots = Arc::new(snapshots);
         let mut placement_queue =
-            matches!(request.platform, Some(Platform::Windows | Platform::Macos)).then(|| {
-                PlacementQueue {
-                    deadline: signing_retry.map_or_else(
-                        || {
-                            resume_deadline.unwrap_or_else(|| {
-                                tokio::time::Instant::now() + Duration::from_secs(wait)
-                            })
-                        },
-                        |(deadline, _)| deadline,
-                    ),
-                    retry_at: signing_retry.map(|(_, retry_at)| retry_at),
-                    cycle_windows: request.platform == Some(Platform::Windows)
-                        && !self.config.windows_runners.is_empty(),
-                    windows: self.windows_placement(id),
-                    run_sent: false,
-                    accepted: false,
-                    retry_delay: Duration::from_secs(5),
-                    windows_move: None,
-                    windows_memory: self
-                        .windows_placement_memory(&request)
-                        .map(|requested_mib| WindowsMemoryPlacement {
-                            requested_mib,
-                            candidates: Vec::new(),
-                        }),
-                    windows_wait: BTreeMap::new(),
-                }
+            (request.platform == Some(Platform::Windows)).then(|| PlacementQueue {
+                deadline: signing_retry.map_or_else(
+                    || {
+                        resume_deadline.unwrap_or_else(|| {
+                            tokio::time::Instant::now() + Duration::from_secs(wait)
+                        })
+                    },
+                    |(deadline, _)| deadline,
+                ),
+                retry_at: signing_retry.map(|(_, retry_at)| retry_at),
+                cycle_windows: request.platform == Some(Platform::Windows)
+                    && !self.config.windows_runners.is_empty(),
+                windows: self.windows_placement(id),
+                run_sent: false,
+                accepted: false,
+                retry_delay: Duration::from_secs(5),
+                windows_move: None,
+                windows_memory: self
+                    .windows_placement_memory(&request)
+                    .map(|requested_mib| WindowsMemoryPlacement {
+                        requested_mib,
+                        candidates: Vec::new(),
+                    }),
+                windows_wait: BTreeMap::new(),
             });
         // A zero queue budget still permits one immediate admission attempt.
         let mut first_attempt = true;
@@ -1690,7 +1675,7 @@ impl Motor {
                     Ok((channel, lease)) => {
                         caller_placement = lease.caller_placement();
                         request.timeout = Some(lease.max_s);
-                        request.weight_hint = Some(request.weight_hint.unwrap_or(2));
+                        request.weight_hint = Some(crate::hosted::lease_vcpus(&request));
                         Ok(channel)
                     }
                     Err(error) => {
@@ -1729,9 +1714,9 @@ impl Motor {
                                 // A direct hosted test exists to show what the
                                 // broker answered, so name its error code too.
                                 let detail = if self.hosted_state(id).is_some_and(|s| s.boat_only)
-                                    && matches!(error, crate::hosted::Error::NoHostFits(_, _))
+                                    && matches!(error, crate::hosted::Error::NoHostFits(..))
                                 {
-                                    let crate::hosted::Error::NoHostFits(vcpus, memory) = error
+                                    let crate::hosted::Error::NoHostFits(vcpus, memory, _) = error
                                     else {
                                         unreachable!()
                                     };
@@ -1754,8 +1739,6 @@ impl Motor {
                 let connector = connector.as_deref().unwrap();
                 let initiator = if windows {
                     "windows_placement"
-                } else if macos {
-                    "macos_placement"
                 } else {
                     "direct_placement"
                 };
@@ -1801,18 +1784,10 @@ impl Motor {
                     // duplicate a command that may already have started.
                     let endpoint = if reason != RefusalReason::Unreachable {
                         None
-                    } else if let Some(runner) = &windows_runner {
-                        Some(("Windows", runner.name.as_str(), WINDOWS_PROBE_TIMEOUT))
-                    } else if request.platform == Some(Platform::Macos) {
-                        self.config.macos_runner.as_ref().map(|runner| {
-                            (
-                                "macOS",
-                                runner.host.as_str(),
-                                crate::transport::HANDSHAKE_TIMEOUT,
-                            )
-                        })
                     } else {
-                        None
+                        windows_runner
+                            .as_ref()
+                            .map(|runner| ("Windows", runner.name.as_str(), WINDOWS_PROBE_TIMEOUT))
                     };
                     let detail = endpoint
                         .map(|(platform, endpoint, limit)| {
@@ -4055,7 +4030,7 @@ impl Motor {
         &self,
         platform: Option<&Platform>,
     ) -> io::Result<RunnerStatusReply> {
-        let hosted = matches!(platform, None | Some(Platform::Linux));
+        let hosted = matches!(platform, None | Some(Platform::Linux | Platform::Macos));
         #[cfg(any(test, feature = "operator-direct-probe"))]
         let hosted = hosted && !self.test_fixture_direct_route;
         if hosted {
@@ -4270,22 +4245,12 @@ impl Motor {
             let waiting_on = active
                 .and_then(|(_, reporter)| reporter.windows_memory_detail())
                 .unwrap_or_else(|| {
-                    let instance = job.runner_instance.as_deref();
-                    let platform = active.map(|(platform, _)| platform.clone()).or_else(|| {
-                        if job.windows_runner.is_some() {
-                            Some(Platform::Windows)
-                        } else {
-                            self.config
-                                .macos_runner
-                                .as_ref()
-                                .filter(|runner| instance == Some(runner.instance.as_str()))
-                                .map(|_| Platform::Macos)
-                        }
-                    });
-                    match platform {
-                        Some(Platform::Windows) => "a free Windows runner",
-                        Some(Platform::Macos) => "a free macOS runner",
-                        _ => "a free runner",
+                    if job.windows_runner.is_some()
+                        || active.is_some_and(|(platform, _)| *platform == Platform::Windows)
+                    {
+                        "a free Windows runner"
+                    } else {
+                        "a free runner"
                     }
                     .into()
                 });
@@ -4403,14 +4368,6 @@ impl Motor {
     }
 }
 
-pub(crate) fn memory_platform_refusal(
-    memory_mib: Option<u64>,
-    platform: Option<&Platform>,
-) -> Option<&'static str> {
-    (memory_mib.is_some() && matches!(platform, Some(Platform::Macos)))
-        .then_some("memory_mib is not supported for macOS jobs")
-}
-
 fn transient_signing_retry(
     reason: &RefusalReason,
     detail: Option<&str>,
@@ -4522,6 +4479,8 @@ mod fleet_capacity_tests;
 mod fleet_routing_tests;
 #[cfg(test)]
 mod hosted_refusal_tests;
+#[cfg(test)]
+mod macos_broker_routing_tests;
 #[cfg(test)]
 mod pinned_routing_tests;
 #[cfg(test)]

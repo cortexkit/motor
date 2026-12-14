@@ -108,6 +108,7 @@ pub(crate) struct Reporter {
     phase: watch::Sender<Option<Phase>>,
     queue: watch::Sender<QueueState>,
     hosted_lease_wait: watch::Sender<Option<String>>,
+    hosted_lease_wait_target: &'static str,
     enabled: bool,
     vcpus: u32,
     job_id: Option<motor_protocol::Uuid>,
@@ -131,6 +132,7 @@ impl Reporter {
             phase,
             queue,
             hosted_lease_wait: watch::Sender::new(None),
+            hosted_lease_wait_target: crate::hosted::LEASE_WAIT_LABEL,
             enabled,
             vcpus,
             job_id: None,
@@ -140,6 +142,17 @@ impl Reporter {
     pub(crate) fn with_job_id(mut self, id: motor_protocol::Uuid) -> Self {
         self.job_id = Some(id);
         self
+    }
+
+    pub(super) fn with_platform(mut self, platform: Option<&motor_protocol::Platform>) -> Self {
+        if platform == Some(&motor_protocol::Platform::Macos) {
+            self.hosted_lease_wait_target = crate::hosted::MACOS_LEASE_WAIT_LABEL;
+        }
+        self
+    }
+
+    pub(crate) fn hosted_lease_wait_target(&self) -> &'static str {
+        self.hosted_lease_wait_target
     }
 
     pub(crate) fn initial(&self, windows_memory_detail: Option<String>) -> StreamRecord {

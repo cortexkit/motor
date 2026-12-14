@@ -168,17 +168,17 @@ pub(super) struct ConnectFailure {
     pub host_reason: Option<String>,
 }
 impl ConnectFailure {
-    pub(super) fn at(step: &'static str, error: Error) -> Self {
-        Self {
+    pub(super) fn at(step: &'static str, error: Error) -> Box<Self> {
+        Box::new(Self {
             error,
             step,
             host_reason: None,
-        }
+        })
     }
     /// The host refused at `step` with `reason`. A reason that is not a short
     /// code is replaced, so a misbehaving host cannot write arbitrary text
     /// into our log.
-    fn refused(step: &'static str, reason: &str) -> Self {
+    fn refused(step: &'static str, reason: &str) -> Box<Self> {
         let logged = if reason.len() <= 32
             && reason
                 .bytes()
@@ -188,11 +188,11 @@ impl ConnectFailure {
         } else {
             "unrecognized"
         };
-        Self {
+        Box::new(Self {
             error: Error::from_host(reason),
             step,
             host_reason: Some(logged.into()),
-        }
+        })
     }
 }
 
@@ -217,7 +217,7 @@ pub(super) async fn connect(
     lease: &LeaseResponse,
     key: &SigningKey,
     purpose: Purpose,
-) -> Result<Channel, ConnectFailure> {
+) -> Result<Channel, Box<ConnectFailure>> {
     let claims = claims(id, lease, key, purpose).map_err(|e| ConnectFailure::at("claims", e))?;
     tokio::time::timeout(Duration::from_secs(60), async {
         let tls_failed = |error| ConnectFailure::at("tls", error);
@@ -242,7 +242,7 @@ pub(super) async fn connect(
         authenticate(Box::new(tls), lease, key, &claims).await
     })
     .await
-    .unwrap_or(Err(ConnectFailure::at("timeout", Error::Connect)))
+    .unwrap_or_else(|_| Err(ConnectFailure::at("timeout", Error::Connect)))
 }
 
 #[cfg(test)]
@@ -314,7 +314,7 @@ pub(super) async fn authenticate(
     lease: &LeaseResponse,
     key: &SigningKey,
     claims: &Claims,
-) -> Result<Channel, ConnectFailure> {
+) -> Result<Channel, Box<ConnectFailure>> {
     // A host that refuses the token answers the hello itself; a connection
     // that closes here instead (for example an SSH forward with nothing
     // listening behind it) is a connect failure at the same step.
@@ -360,7 +360,7 @@ pub(super) async fn authenticate(
                             source.downcast_ref::<crate::transport::HostedHelloRefusal>()
                         })
                         .map(|refusal| ConnectFailure::refused("runner_hello", &refusal.0))
-                        .unwrap_or(at("runner_hello", Error::Connect));
+                        .unwrap_or_else(|| at("runner_hello", Error::Connect));
                     if error.to_string() == "hosted runner protocol version mismatch" {
                         failure.host_reason = Some("runner_version_mismatch".into());
                     }

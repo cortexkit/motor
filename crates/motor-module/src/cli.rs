@@ -274,12 +274,8 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                     return Err("--boat-only requires a Linux job".into());
                 }
             }
-            if parsed.platform == Some(motor_protocol::Platform::Macos)
-                && (parsed.hosted || parsed.allow_spill)
-            {
-                return Err(
-                    "--platform macos cannot be combined with --hosted or --allow-spill".into(),
-                );
+            if parsed.platform == Some(motor_protocol::Platform::Macos) && parsed.allow_spill {
+                return Err("--platform macos cannot be combined with --allow-spill".into());
             }
             // Return-path validation canonicalizes Git paths. Defer it for a
             // WSL drive checkout so build_request reports the checkout refusal
@@ -778,11 +774,6 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     }
     if let Some(message) = supplied_wsl_refusal(args, wsl) {
         return Err(message);
-    }
-    if let Some(message) =
-        crate::motor::memory_platform_refusal(args.memory_mib, args.platform.as_ref())
-    {
-        return Err(message.into());
     }
     validate_return_args(args)?;
     let cwd = match &args.cwd {
@@ -1522,6 +1513,7 @@ async fn consume<C: ExecClient + ?Sized>(
                     // Before Accepted, only show a wait reported by ck-motor itself.
                     if admitted || status.waiting_on.as_deref().is_some_and(|waiting| {
                         waiting.starts_with(crate::hosted::LEASE_WAIT_LABEL)
+                            || waiting.starts_with(crate::hosted::MACOS_LEASE_WAIT_LABEL)
                             || waiting == crate::hosted::WORKSPACE_BUSY_LABEL
                     }) {
                         queue_display.observe(&status, err);
@@ -3567,41 +3559,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn macos_memory_is_refused_before_submission() {
-        let scratch = cortexkit_test_support::ScratchDir::new("cli-memory-platform");
-        let secret_file = scratch.path().join("macos.secret");
-        let input = vec![
-            "--memory=16".into(),
-            "--platform".into(),
-            "macos".into(),
-            "--cwd".into(),
-            scratch.path().join("missing").display().to_string(),
-            "--secret-file".into(),
-            secret_file.display().to_string(),
-            "--".into(),
-            "true".into(),
-        ];
-        let Ok(Invocation::Run(args)) = parse_args(&input) else {
-            panic!("expected a run")
-        };
-        assert_eq!(
-            build_request(&args).unwrap_err(),
-            "memory_mib is not supported for macOS jobs"
-        );
-        assert_eq!(
-            main_checked(&input, &crate::wsl::Checks::default()).await,
-            EXIT_USAGE
-        );
-        assert!(!secret_file.exists());
-    }
-
     #[test]
     fn help_describes_the_memory_limit() {
         let help = Command::Run.help();
         assert!(help.contains("\n  --memory N  "));
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("--memory N Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. Not supported on macOS."));
+        assert!(help.contains("--memory N Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. macOS: up to 6 GiB; always reserves the 6 GiB VM."));
     }
 
     #[test]
@@ -3795,12 +3758,6 @@ mod tests {
     fn unreachable_direct_runner_names_the_endpoint_and_safe_retry_on_one_line() {
         let id = Uuid::now_v7();
         for (platform, endpoint, limit, expected) in [
-            (
-                "macOS",
-                "macos.example.invalid",
-                crate::transport::HANDSHAKE_TIMEOUT,
-                "the macOS runner at macos.example.invalid didn't answer within 15 s; the job never ran, so it is safe to retry",
-            ),
             (
                 "Windows",
                 "windows-dev",

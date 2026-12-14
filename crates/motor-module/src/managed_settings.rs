@@ -14,7 +14,7 @@ use subc_config::{
     ValidationContext,
 };
 
-use crate::{config::SettingsError, Config, MacosRunner, WindowsRunner};
+use crate::{config::SettingsError, Config, WindowsRunner};
 
 pub(crate) struct Declaration {
     user_file: String,
@@ -34,7 +34,6 @@ struct Settings {
     allow_named_ignored_files: bool,
     worktree_roots: Vec<PathBuf>,
     windows_runners: Vec<WindowsRunner>,
-    macos_runner: Option<MacosRunner>,
 }
 
 impl Declaration {
@@ -164,7 +163,6 @@ fn config(effective: Value, launch: &Config) -> Result<Config, SettingsError> {
         allow_named_ignored_files: settings.allow_named_ignored_files,
         worktree_roots: settings.worktree_roots,
         windows_runners: settings.windows_runners,
-        macos_runner: settings.macos_runner,
         ..launch.clone()
     };
     config.validate_settings()?;
@@ -193,7 +191,7 @@ fn review_fields(
     tuple: &ReviewedTuple,
 ) -> Vec<FieldChange> {
     use ApplyKind::{Live, ModuleRestart};
-    // Arrays are replaced as one field; the optional Mac's members are separate leaves.
+    // Arrays are replaced as one field.
     let paths = [
         ("/admit_direct_exec", Live),
         ("/direct_exec_max_timeout_secs", Live),
@@ -202,12 +200,6 @@ fn review_fields(
         ("/allow_named_ignored_files", Live),
         ("/worktree_roots", Live),
         ("/windows_runners", ModuleRestart),
-        ("/macos_runner/host", ModuleRestart),
-        ("/macos_runner/port", ModuleRestart),
-        ("/macos_runner/user", ModuleRestart),
-        ("/macos_runner/host_key", ModuleRestart),
-        ("/macos_runner/instance", ModuleRestart),
-        ("/macos_runner/state_root", ModuleRestart),
     ];
     paths
         .into_iter()
@@ -353,7 +345,6 @@ mod tests {
             default.effective["worktree_roots"],
             json!(["/data/agent/worktrees"])
         );
-        assert!(default.effective.get("macos_runner").is_none());
         let base = ConfigView::new(
             0,
             default.effective,
@@ -366,7 +357,6 @@ mod tests {
             json!({
                 "allow_named_ignored_files":false,
                 "windows_runners":[windows_runner()],
-                "macos_runner":{"host":"mac.example","user":"motor","host_key":HOST_KEY,"instance":"mac","state_root":"/runner/state"},
             }),
             Some(base),
         );
@@ -381,28 +371,6 @@ mod tests {
             [
                 ("/allow_named_ignored_files", ApplyKind::Live, Layer::User),
                 ("/windows_runners", ApplyKind::ModuleRestart, Layer::User),
-                ("/macos_runner/host", ApplyKind::ModuleRestart, Layer::User),
-                (
-                    "/macos_runner/port",
-                    ApplyKind::ModuleRestart,
-                    Layer::Default
-                ),
-                ("/macos_runner/user", ApplyKind::ModuleRestart, Layer::User),
-                (
-                    "/macos_runner/host_key",
-                    ApplyKind::ModuleRestart,
-                    Layer::User
-                ),
-                (
-                    "/macos_runner/instance",
-                    ApplyKind::ModuleRestart,
-                    Layer::User
-                ),
-                (
-                    "/macos_runner/state_root",
-                    ApplyKind::ModuleRestart,
-                    Layer::User
-                ),
             ]
         );
     }
@@ -431,29 +399,15 @@ mod tests {
     }
 
     #[test]
-    fn review_and_apply_reject_the_same_cross_field_violation_and_unknown_keys() {
+    fn review_and_apply_reject_the_same_unknown_key() {
         let declaration = declaration();
-        let collision = json!({
-            "windows_runners":[windows_runner()],
-            "macos_runner":{"host":"mac.example","user":"motor","host_key":HOST_KEY,"instance":"win","state_root":"/runner/state"},
-        });
-        for (settings, paths) in [
-            (
-                collision,
-                &["/windows_runners", "/macos_runner/instance"][..],
-            ),
-            (
-                json!({"broker_url":"https://example.invalid"}),
-                &["/broker_url"][..],
-            ),
-        ] {
-            let response = review(&declaration, settings.clone(), None);
-            assert!(response.fields.is_empty());
-            assert_eq!(response.refusals.len(), 1);
-            assert_eq!(response.refusals[0].paths, paths);
-            assert!(declaration
-                .candidate("motor", settings, &Config::default())
-                .is_err());
-        }
+        let settings = json!({"broker_url":"https://example.invalid"});
+        let response = review(&declaration, settings.clone(), None);
+        assert!(response.fields.is_empty());
+        assert_eq!(response.refusals.len(), 1);
+        assert_eq!(response.refusals[0].paths, ["/broker_url"]);
+        assert!(declaration
+            .candidate("motor", settings, &Config::default())
+            .is_err());
     }
 }

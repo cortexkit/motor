@@ -2,7 +2,7 @@ use super::*;
 use crate::motor::pinned_routing_tests::{until, HeldClock};
 use crate::motor::queue_tests::{fixture_repo, ResubmitPeer};
 use crate::transport::{Connector, Duplex};
-use crate::{Config, MacosRunner, WindowsRunner};
+use crate::{Config, WindowsRunner};
 use cortexkit_test_support::ScratchDir;
 use motor_protocol::{CancelRequest, Platform};
 use std::path::{Path, PathBuf};
@@ -551,19 +551,11 @@ async fn assert_keyed_reattach_after_placement_cancel(platform: Platform) {
             name: "windows".into(),
             host: "windows.example.invalid".into(),
             user: "runner".into(),
-            host_key: host_key.clone(),
+            host_key,
             instance: "windows".into(),
             state_root: "C:/motor/state".into(),
             ..WindowsRunner::default()
         }],
-        macos_runner: Some(MacosRunner {
-            host: "macos.example.invalid".into(),
-            user: "motor".into(),
-            host_key,
-            instance: "macos".into(),
-            state_root: "/Users/motor/state".into(),
-            ..MacosRunner::default()
-        }),
         ..Config::default()
     };
     let peer = Arc::new(SigningWaitPeer::default());
@@ -611,11 +603,6 @@ async fn assert_keyed_reattach_after_placement_cancel(platform: Platform) {
 #[tokio::test(start_paused = true)]
 async fn keyed_reattach_during_windows_placement_reports_platform() {
     assert_keyed_reattach_after_placement_cancel(Platform::Windows).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn keyed_reattach_during_macos_placement_reports_platform() {
-    assert_keyed_reattach_after_placement_cancel(Platform::Macos).await;
 }
 
 #[tokio::test]

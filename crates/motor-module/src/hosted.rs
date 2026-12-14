@@ -504,7 +504,7 @@ pub(crate) enum Error {
     NoCapacity(u64),
     WorkspaceBusy(u64),
     /// No registered host can fit the job; valid broker limits are retained.
-    NoHostFits(Option<u64>, Option<u64>),
+    NoHostFits(Option<u64>, Option<u64>, Option<RequestField>),
     /// The broker refused a new lease with 403 `account_closed`: the hosted
     /// account was closed for good, so no job of it may run anywhere. Final:
     /// never retried, never sent back to the build server, never run locally.
@@ -530,7 +530,11 @@ pub(crate) enum Error {
     Released,
     NotGranted,
     Budget,
-    Platform,
+    Platform {
+        reason: Option<RequestField>,
+        max_vcpus: Option<u64>,
+        max_mem_mib: Option<u64>,
+    },
     AccountNotFound,
     AccountAuthRequired,
     AccountTransient(Option<u64>),
@@ -543,7 +547,7 @@ pub(crate) enum Error {
     RequestInvalid(Option<RequestField>),
 }
 
-/// A broker-supplied member name safe to put in logs and refusal details.
+/// A bounded broker field name or reason safe to put in refusal details.
 /// Inline storage keeps lease errors copyable without retaining reply bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RequestField {
@@ -579,6 +583,7 @@ const HOST_FULL_RETRY_MS: u64 = 2_000;
 pub(crate) const HOST_LOST_GRACE_S: u64 = 600;
 pub(crate) const CANCEL_ACKNOWLEDGED: &str = "hosted_cancel_acknowledged: awaiting runner terminal";
 pub(crate) const LEASE_WAIT_LABEL: &str = "a free Linux server";
+pub(crate) const MACOS_LEASE_WAIT_LABEL: &str = "a free macOS server";
 pub(crate) const WORKSPACE_BUSY_LABEL: &str = "an earlier job on this checkout";
 /// Status `waiting_on` while ck-motor has lost its host connection for a
 /// placed job and keeps reopening it.
@@ -624,7 +629,7 @@ impl Error {
             Self::BrokerRefused => "hosted_broker_refused",
             Self::HostFull | Self::BoatHostFull => "hosted_host_full",
             Self::Capacity | Self::NoCapacity(_) | Self::WorkspaceBusy(_) => "hosted_capacity",
-            Self::NoHostFits(_, _) => "hosted_no_host_fits",
+            Self::NoHostFits(..) => "hosted_no_host_fits",
             Self::AccountClosed => "hosted_account_closed",
             Self::BoatOnlyNotAllowed => "boat_only_not_allowed",
             Self::InternalFailure => "hosted_internal_failure",
@@ -642,7 +647,7 @@ impl Error {
             Self::Released => "hosted_job_released",
             Self::NotGranted => "hosted_not_granted",
             Self::Budget => "hosted_budget_exhausted",
-            Self::Platform => "hosted_platform_unsupported",
+            Self::Platform { .. } => "hosted_platform_unsupported",
             Self::AccountNotFound => "hosted_account_not_found",
             Self::AccountAuthRequired => "hosted_account_auth_required",
             Self::AccountTransient(_) => "hosted_account_transient",
@@ -679,7 +684,7 @@ impl Error {
             | Self::AccountTransient(_)
             | Self::ReplacePending(_)
             | Self::Provisioning(_) => RefusalReason::Unreachable,
-            Self::Platform => RefusalReason::PlatformUnsupported,
+            Self::Platform { .. } => RefusalReason::PlatformUnsupported,
             // RequestRejected tells the caller to avoid the request rather
             // than repeat it, which is what a closed account needs.
             Self::AccountClosed => RefusalReason::RequestRejected,
@@ -709,11 +714,32 @@ impl Error {
             format!("{}: hosted account closed", self.code())
         } else if self == Self::BoatHostFull {
             format!("{}; spill_attempted={}", self.code(), self.code())
-        } else if let Self::NoHostFits(vcpus, memory_mib) = self {
-            match no_host_fits_limits(vcpus, memory_mib) {
+        } else if let Self::NoHostFits(vcpus, memory_mib, reason) = self {
+            let mut detail = match no_host_fits_limits(vcpus, memory_mib) {
                 Some(limits) => format!("{}: {limits}", self.code()),
                 None => self.code().into(),
+            };
+            if let Some(reason) = reason {
+                detail.push_str(&format!("; reason={}", reason.as_str()));
             }
+            detail
+        } else if let Self::Platform {
+            reason,
+            max_vcpus,
+            max_mem_mib,
+        } = self
+        {
+            let mut detail = self.code().to_owned();
+            if let Some(reason) = reason {
+                detail.push_str(&format!(": {}", reason.as_str()));
+            }
+            if let Some(vcpus) = max_vcpus {
+                detail.push_str(&format!("; max_vcpus={vcpus}"));
+            }
+            if let Some(memory) = max_mem_mib {
+                detail.push_str(&format!("; max_mem_mib={memory}"));
+            }
+            detail
         } else if let Some(field) = self.request_field() {
             format!("{}: {field}", self.code())
         } else {
@@ -721,17 +747,17 @@ impl Error {
         }
     }
 
-    fn lease_wait_label(self) -> Option<String> {
+    fn lease_wait_label(self, target: &str) -> Option<String> {
         let reason: String = match self {
             Self::WorkspaceBusy(_) => return Some(WORKSPACE_BUSY_LABEL.into()),
-            Self::NoHostFits(vcpus, memory_mib) => no_host_fits_limits(vcpus, memory_mib)
+            Self::NoHostFits(vcpus, memory_mib, _) => no_host_fits_limits(vcpus, memory_mib)
                 .unwrap_or_else(|| "no server can fit this job".into()),
             Self::Capacity | Self::NoCapacity(_) => "the broker has no free capacity".into(),
             Self::HostFull => "the server is full".into(),
             Self::StorageFull => "the server's disk is full".into(),
             _ => return None,
         };
-        Some(format!("{LEASE_WAIT_LABEL} ({reason})"))
+        Some(format!("{target} ({reason})"))
     }
     fn request_field(&self) -> Option<&str> {
         match self {
@@ -782,10 +808,10 @@ pub(crate) fn now_s() -> u64 {
         .as_secs()
 }
 /// Linux jobs use the x86-64 hosted toolchain independently of the caller's CPU.
-/// Windows and other wire platforms must not acquire a hosted lease.
 fn lease_platform(platform: Option<&motor_protocol::Platform>) -> Result<&'static str, Error> {
     match platform {
         None | Some(motor_protocol::Platform::Linux) => Ok("linux-x64"),
+        Some(motor_protocol::Platform::Macos) => Ok("macos-arm64"),
         _ => Err(Error::Rejected),
     }
 }
@@ -794,9 +820,16 @@ fn lease_platform(platform: Option<&motor_protocol::Platform>) -> Result<&'stati
 const LEASE_TIMEOUT_S: std::ops::RangeInclusive<u64> = 10..=21600;
 pub(crate) const BOAT_MAX_TIMEOUT_S: u64 = 7200;
 const LEASE_VCPUS: std::ops::RangeInclusive<u32> = 1..=64;
+const MACOS_VCPUS: u32 = 4;
+const MACOS_MEMORY_MIB: u64 = 6144;
+
 /// The vCPU count a lease for `request` asks for.
-fn lease_vcpus(request: &RunRequest) -> u32 {
-    request.weight_hint.unwrap_or(2)
+pub(crate) fn lease_vcpus(request: &RunRequest) -> u32 {
+    if request.platform == Some(motor_protocol::Platform::Macos) {
+        MACOS_VCPUS
+    } else {
+        request.weight_hint.unwrap_or(2)
+    }
 }
 pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
     if request.timeout.is_none_or(|s| s == 0) {
@@ -811,14 +844,23 @@ pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
     {
         return Err(Error::RequestInvalid(RequestField::new("timeout_s")));
     }
-    if !LEASE_VCPUS.contains(&lease_vcpus(request)) {
-        return Err(Error::RequestInvalid(RequestField::new("vcpus")));
-    }
-    if request
-        .memory_mib
-        .is_some_and(|mib| mib == 0 || mib > motor_protocol::MEMORY_MAX_MIB || mib % 1024 != 0)
-    {
-        return Err(Error::RequestInvalid(RequestField::new("memory_mib")));
+    if request.platform == Some(motor_protocol::Platform::Macos) {
+        if request.weight_hint.is_some_and(|vcpus| vcpus > MACOS_VCPUS) {
+            return Err(Error::RequestInvalid(RequestField::new("vcpus")));
+        }
+        if request.memory_mib.is_some_and(|mib| mib > MACOS_MEMORY_MIB) {
+            return Err(Error::RequestInvalid(RequestField::new("memory_mib")));
+        }
+    } else {
+        if !LEASE_VCPUS.contains(&lease_vcpus(request)) {
+            return Err(Error::RequestInvalid(RequestField::new("vcpus")));
+        }
+        if request
+            .memory_mib
+            .is_some_and(|mib| mib == 0 || mib > motor_protocol::MEMORY_MAX_MIB || mib % 1024 != 0)
+        {
+            return Err(Error::RequestInvalid(RequestField::new("memory_mib")));
+        }
     }
     let paths = [
         &request.workspace_key,
@@ -836,10 +878,17 @@ pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
     Ok(())
 }
 pub(crate) fn validation_detail(request: &RunRequest, error: Error) -> String {
+    let macos = request.platform == Some(motor_protocol::Platform::Macos);
     let remedy = match error {
         Error::NoTimeout => "timeout_s: set a timeout in 10..=21600 seconds".into(),
         Error::RequestInvalid(Some(field)) if field.as_str() == "timeout_s" => {
             "set timeout_s in 10..=21600 seconds".into()
+        }
+        Error::RequestInvalid(Some(field)) if macos && field.as_str() == "vcpus" => {
+            format!("macOS supports at most {MACOS_VCPUS} vcpus")
+        }
+        Error::RequestInvalid(Some(field)) if macos && field.as_str() == "memory_mib" => {
+            format!("macOS supports memory_mib at most {MACOS_MEMORY_MIB} MiB")
         }
         Error::RequestInvalid(Some(field)) if field.as_str() == "vcpus" => {
             format!(
@@ -941,6 +990,12 @@ fn resource_mismatch(
         (
             range.contains(&claims.mem_mib) && body.mem_mib.is_none_or(|mib| claims.mem_mib >= mib),
             format!("{}..={}", range.start(), range.end()),
+        )
+    } else if body.platform == "macos-arm64" {
+        // A macOS lease reserves an entire fixed-size VM, not a Linux memory limit.
+        (
+            claims.mem_mib == MACOS_MEMORY_MIB,
+            MACOS_MEMORY_MIB.to_string(),
         )
     } else if let Some(stated) = body.mem_mib {
         // The broker raises stated memory to the host's default, clamped to
@@ -1119,7 +1174,11 @@ fn lease_body(
         timeout_s: request.timeout.ok_or(Error::NoTimeout)?,
         requester_jwk,
         allow_spill,
-        mem_mib: request.memory_mib,
+        mem_mib: if request.platform == Some(motor_protocol::Platform::Macos) {
+            Some(MACOS_MEMORY_MIB)
+        } else {
+            request.memory_mib
+        },
         placement: None,
         queue_key: None,
     })
@@ -1562,6 +1621,18 @@ impl Client {
             {
                 return Err(Error::AccountClosed);
             }
+            let limit = |field| {
+                code.as_ref()
+                    .and_then(|v| v.get(field))
+                    .and_then(serde_json::Value::as_u64)
+            };
+            if path == "/v1/leases" && broker_code == Some("platform_unsupported") {
+                return Err(Error::Platform {
+                    reason: broker_reason.and_then(RequestField::new),
+                    max_vcpus: limit("max_vcpus"),
+                    max_mem_mib: limit("max_mem_mib"),
+                });
+            }
             if matches!(status, 401 | 403) {
                 return Err(Error::Auth);
             }
@@ -1602,12 +1673,9 @@ impl Client {
                     // limits are informational; missing or malformed
                     // values are recorded independently as unknown.
                     Some("no_host_fits") if path == "/v1/leases" => Error::NoHostFits(
-                        code.as_ref()
-                            .and_then(|v| v.get("max_vcpus"))
-                            .and_then(serde_json::Value::as_u64),
-                        code.as_ref()
-                            .and_then(|v| v.get("max_mem_mib"))
-                            .and_then(serde_json::Value::as_u64),
+                        limit("max_vcpus"),
+                        limit("max_mem_mib"),
+                        broker_reason.and_then(RequestField::new),
                     ),
                     Some("host_full") => Error::HostFull,
                     Some("job_unknown") if status == 404 && path.ends_with("/replace") => {
@@ -1622,7 +1690,11 @@ impl Client {
                         Error::ReattachUnknown
                     }
                     Some("budget_exhausted") => Error::Budget,
-                    Some("platform_unsupported") => Error::Platform,
+                    Some("platform_unsupported") => Error::Platform {
+                        reason: None,
+                        max_vcpus: None,
+                        max_mem_mib: None,
+                    },
                     Some("sandbox_lost") if status == 409 => Error::SandboxLost,
                     // The broker could not parse the lease body. Nothing was
                     // booked, so a spilled job can go back to the build
@@ -1749,7 +1821,8 @@ impl Client {
             .hosted
             .as_ref()
             .and_then(|state| state.avoid_host.clone());
-        let allow_spill = request.timeout.is_some_and(|s| s <= BOAT_MAX_TIMEOUT_S)
+        let allow_spill = request.platform != Some(motor_protocol::Platform::Macos)
+            && request.timeout.is_some_and(|s| s <= BOAT_MAX_TIMEOUT_S)
             && !job
                 .hosted
                 .as_ref()
@@ -1940,7 +2013,7 @@ impl Client {
                         // No host can fit this job's shape, so the same
                         // request would be refused again. The caller decides
                         // where the job goes instead.
-                        Error::NoHostFits(_, _) => return Err(error),
+                        Error::NoHostFits(..) => return Err(error),
                         // The account is closed for good; asking again is
                         // refused the same way.
                         Error::AccountClosed => return Err(error),
@@ -1961,6 +2034,10 @@ impl Client {
             storage
                 .hosted_update(id, |state| state.lease(&lease))
                 .map_err(|_| Error::Broker)?;
+            if boat && body.platform == "macos-arm64" {
+                // Keep the grant for settlement, but never connect to Boat for macOS.
+                return Err(Error::Rejected);
+            }
             if self.cancel_pending() {
                 return Err(Error::Cancelled);
             }
@@ -2318,7 +2395,7 @@ impl Client {
             }
             if let Some(Err(error)) = &reply {
                 self.wait_answers.lock().unwrap().observe(*error);
-                let label = error.lease_wait_label();
+                let label = error.lease_wait_label(self.progress.hosted_lease_wait_target());
                 if label.is_some() || (was_busy && busy_since.is_none()) {
                     self.progress.report_hosted_lease_wait(label);
                 }
@@ -2442,7 +2519,7 @@ impl Client {
         lease: &Lease,
         key: &SigningKey,
         purpose: motor_lease::Purpose,
-    ) -> Result<Channel, tls::ConnectFailure> {
+    ) -> Result<Channel, Box<tls::ConnectFailure>> {
         #[cfg(test)]
         if let Some(connector) = &self.connector {
             let pipe = connector
@@ -2463,7 +2540,7 @@ impl Client {
                 tls::authenticate(pipe, lease, key, &claims).await
             })
             .await
-            .unwrap_or(Err(tls::ConnectFailure::at("timeout", Error::Connect)))
+            .unwrap_or_else(|_| Err(tls::ConnectFailure::at("timeout", Error::Connect)))
         } else {
             tls::connect(id, lease, key, purpose).await
         }

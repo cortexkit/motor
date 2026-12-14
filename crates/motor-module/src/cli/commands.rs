@@ -144,8 +144,8 @@ const COMMANDS: &[Spec] = &[
         motor: true,
         options: &[
             value(O::Vcpus, "--vcpus", "N", "vCPUs to reserve (the runner's default when omitted)"),
-            value(O::Memory, "--memory", "N", "Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. Not supported on macOS."),
-            value(O::Platform, "--platform", "NAME", "linux (default), windows or macos; macos is direct-only"),
+            value(O::Memory, "--memory", "N", "Linux: the job's memory limit in GiB (server default if omitted); a job that exceeds its limit is stopped. Windows: minimum job VM size in GiB. macOS: up to 6 GiB; always reserves the 6 GiB VM."),
+            value(O::Platform, "--platform", "NAME", "linux (default), windows or macos"),
             flag(O::Net, "--net", "allow outbound IPv4 internet; jobs are offline without it"),
             value(O::Sibling, "--sibling", "PATH", "also send this sibling repository (repeatable)"),
             value(O::Env, "--env", "NAME=VALUE", "set a forwarded environment variable for the job (repeatable)"),

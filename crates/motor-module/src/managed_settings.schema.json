@@ -135,34 +135,6 @@
           }
         }
       }
-    },
-    "macos_runner": {
-      "title": "macOS runner",
-      "x-ck-level": "expert",
-      "type": "object",
-      "description": "The Mac to send macOS jobs to. Changes apply when Remote Builds restarts.",
-      "x-ck-required": false,
-      "x-ck-apply": "module_restart",
-      "unevaluatedProperties": false,
-      "properties": {
-        "host": { "$ref": "#/$defs/host" },
-        "port": { "$ref": "#/$defs/port" },
-        "user": {
-          "title": "Runner account",
-          "type": "string",
-          "description": "The motor account created by the macOS runner installer.",
-          "enum": ["motor"],
-          "x-ck-required": true
-        },
-        "host_key": { "$ref": "#/$defs/host_key" },
-        "instance": { "$ref": "#/$defs/instance" },
-        "state_root": {
-          "title": "State folder",
-          "type": "string",
-          "description": "The runner's state folder on the Mac, as an absolute path.",
-          "x-ck-required": true
-        }
-      }
     }
   },
   "$defs": {

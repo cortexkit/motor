@@ -79,7 +79,7 @@ impl Motor {
             let Some(submission) = self.restart_submission(id) else {
                 continue;
             };
-            // Serialize cancellation with sending Run on both direct platforms,
+            // Serialize cancellation with sending Run on the direct route,
             // even when placement has only one runner to choose from.
             self.submissions
                 .lock()
@@ -301,9 +301,7 @@ impl Motor {
         } else {
             let platform = request.platform.as_ref();
             let target = match self.config.target(platform) {
-                Ok(target) if matches!(platform, Some(Platform::Windows | Platform::Macos)) => {
-                    target
-                }
+                Ok(target) if platform == Some(&Platform::Windows) => target,
                 _ => {
                     return self
                         .restart_refusal(id, "the direct runner is no longer configured", tx)
@@ -396,7 +394,6 @@ mod tests {
     >;
 
     struct DirectPeer {
-        platform: Platform,
         allow_have: watch::Sender<bool>,
         runs: Arc<std::sync::Mutex<Vec<(Uuid, String)>>>,
     }
@@ -413,15 +410,7 @@ mod tests {
             _: Option<&'a str>,
         ) -> TestConnect<'a> {
             use motor_protocol::{read_frame_async as read, write_frame_async as write};
-            assert_eq!(
-                instance,
-                if self.platform == Platform::Windows {
-                    "windows"
-                } else {
-                    "macos"
-                }
-            );
-            let platform = self.platform.clone();
+            assert_eq!(instance, "windows");
             let mut allow_have = self.allow_have.subscribe();
             let runs = self.runs.clone();
             Box::pin(async move {
@@ -438,11 +427,7 @@ mod tests {
                             started: true,
                             default_branch_tip: false,
                             gate_jobs: true,
-                            platforms: vec![if platform == Platform::Windows {
-                                "windows".into()
-                            } else {
-                                "macos".into()
-                            }],
+                            platforms: vec!["windows".into()],
                             return_paths: true,
                             return_chunked_max_bytes: None,
                             job_vm_memory_mib: None,
@@ -475,10 +460,10 @@ mod tests {
                                 .unwrap();
                             }
                             Frame::Run(run) => {
-                                assert_eq!(run.platform, Some(platform.clone()));
+                                assert_eq!(run.platform, Some(Platform::Windows));
                                 runs.lock().unwrap().push((run.job_id, run.snapshot_commit));
                                 let mut accepted = Accepted::new(id, 0);
-                                accepted.platform = Some(platform.clone());
+                                accepted.platform = Some(Platform::Windows);
                                 write(&mut peer, &Frame::Accepted(accepted)).await.unwrap();
                                 write(
                                     &mut peer,
@@ -510,15 +495,6 @@ mod tests {
 
     #[tokio::test]
     async fn unsent_windows_job_restarts_direct_placement() {
-        assert_direct_restart(Platform::Windows).await;
-    }
-
-    #[tokio::test]
-    async fn unsent_macos_job_restarts_direct_placement() {
-        assert_direct_restart(Platform::Macos).await;
-    }
-
-    async fn assert_direct_restart(platform: Platform) {
         let host_key =
             ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
                 .unwrap()
@@ -530,25 +506,16 @@ mod tests {
                 name: "windows".into(),
                 host: "windows.example.invalid".into(),
                 user: "runner".into(),
-                host_key: host_key.clone(),
+                host_key,
                 instance: "windows".into(),
                 state_root: "C:/motor/state".into(),
                 ..Default::default()
             }],
-            macos_runner: Some(crate::MacosRunner {
-                host: "macos.example.invalid".into(),
-                user: "motor".into(),
-                host_key,
-                instance: "macos".into(),
-                state_root: "/Users/runner/state".into(),
-                ..Default::default()
-            }),
             ..Config::default()
         };
         let (scratch, repo) = committed_repo();
         let root = scratch.0.join("state");
         let peer = Arc::new(DirectPeer {
-            platform: platform.clone(),
             allow_have: watch::channel(false).0,
             runs: Arc::default(),
         });
@@ -566,7 +533,7 @@ mod tests {
             )
             .unwrap();
         let mut request = Harness::request(&repo).with_progress(true);
-        request.platform = Some(platform);
+        request.platform = Some(Platform::Windows);
         let snapshot = save_request(&before, id, request, crate::storage::now_ms());
         before.storage.shutdown().unwrap();
         drop(before);

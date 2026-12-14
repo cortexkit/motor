@@ -264,7 +264,7 @@ async fn broker_http_refusals_do_not_enter_transport_backoff() {
         (401, "unauthorized", Error::Auth),
         (403, "account_closed", Error::AccountClosed),
         (409, "job_conflict", Error::Rejected),
-        (422, "no_host_fits", Error::NoHostFits(None, None)),
+        (422, "no_host_fits", Error::NoHostFits(None, None, None)),
         (429, "too_many_requests", Error::Broker),
     ] {
         let http = super::super::test_http::Http::new(move |_, _| {

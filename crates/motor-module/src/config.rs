@@ -17,8 +17,6 @@ pub struct Config {
     /// Ordered Windows endpoints.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub windows_runners: Vec<WindowsRunner>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub macos_runner: Option<MacosRunner>,
     pub worktree_roots: Vec<PathBuf>,
     pub ssh_config_override: Option<PathBuf>,
     pub inject_tree_hash_mismatch: bool,
@@ -216,7 +214,6 @@ impl WindowsRunner {
             instance: self.instance.clone(),
             state_root: Some(self.state_root.clone()),
             windows: Some(self.clone()),
-            macos: None,
         }
     }
     fn validate(&self) -> io::Result<()> {
@@ -275,73 +272,6 @@ impl WindowsRunner {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MacosRunner {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub host: String,
-    #[serde(skip_serializing_if = "is_ssh_port")]
-    pub port: u16,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub user: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub host_key: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub instance: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub state_root: String,
-}
-impl Default for MacosRunner {
-    fn default() -> Self {
-        Self {
-            host: String::new(),
-            port: 22,
-            user: String::new(),
-            host_key: String::new(),
-            instance: String::new(),
-            state_root: String::new(),
-        }
-    }
-}
-impl MacosRunner {
-    fn target(&self) -> RunnerTarget {
-        RunnerTarget {
-            instance: self.instance.clone(),
-            state_root: Some(self.state_root.clone()),
-            windows: None,
-            macos: Some(self.clone()),
-        }
-    }
-    fn validate(&self) -> io::Result<()> {
-        if self.host.is_empty()
-            || self.host.starts_with('-')
-            || !self
-                .host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            || self.port == 0
-            || self.user != "motor"
-            || self.instance.is_empty()
-            || !self
-                .instance
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            || !self.state_root.starts_with('/')
-            || !self
-                .state_root
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-            || self.host_key.contains(['\r', '\n'])
-            || ssh_key::PublicKey::from_openssh(&self.host_key).is_err()
-        {
-            return Err(io::Error::other(
-                "invalid macOS runner endpoint, motor user, instance, state root or host key",
-            ));
-        }
-        Ok(())
-    }
-}
-
 pub(crate) fn data_home() -> io::Result<PathBuf> {
     // The XDG base-directory specification ignores non-absolute paths.
     std::env::var_os("XDG_DATA_HOME")
@@ -363,7 +293,6 @@ impl Default for Config {
             broker_token_source: BrokerTokenSource::CkAccount,
             runner_instance: "main".into(),
             windows_runners: Vec::new(),
-            macos_runner: None,
             worktree_roots: data_home()
                 .into_iter()
                 .map(|data| data.join("cortexkit/alfonso/worktrees"))
@@ -396,34 +325,6 @@ impl Config {
     }
 
     pub(crate) fn validate_settings(&self) -> Result<(), SettingsError> {
-        if let Some(runner) = &self.macos_runner {
-            runner.validate().map_err(|reason| SettingsError {
-                paths: vec!["/macos_runner"],
-                reason,
-            })?;
-            if runner.instance == self.runner_instance {
-                return Err(SettingsError {
-                    paths: vec!["/macos_runner/instance"],
-                    reason: io::Error::other(
-                        "macos_runner instance must differ from the Linux instance",
-                    ),
-                });
-            }
-            if let Some((index, windows)) = self
-                .windows_runners
-                .iter()
-                .enumerate()
-                .find(|(_, windows)| windows.instance == runner.instance)
-            {
-                return Err(SettingsError {
-                    paths: vec!["/windows_runners", "/macos_runner/instance"],
-                    reason: io::Error::other(format!(
-                        "windows_runners[{index}] ({}): instance must differ from macos_runner.instance",
-                        windows.name
-                    )),
-                });
-            }
-        }
         let mut names = std::collections::HashSet::new();
         for (index, runner) in self.windows_runners.iter().enumerate() {
             let error = |message| SettingsError {
@@ -456,17 +357,13 @@ impl Config {
             None | Some(Platform::Linux) => {
                 Err(io::Error::other("Linux jobs require a hosted lease"))
             }
+            Some(Platform::Macos) => Err(io::Error::other("macOS jobs require a hosted lease")),
             Some(Platform::Windows) if !self.windows_runners.is_empty() => {
                 Ok(self.windows_runners[0].target())
             }
             Some(Platform::Windows) => Err(io::Error::other(
                 "requested platform windows is not configured",
             )),
-            Some(Platform::Macos) => self
-                .macos_runner
-                .as_ref()
-                .map(MacosRunner::target)
-                .ok_or_else(|| io::Error::other("requested platform macos is not configured")),
             Some(platform) => Err(io::Error::other(format!(
                 "requested platform {platform:?} is unsupported"
             ))),
@@ -474,18 +371,12 @@ impl Config {
     }
 
     pub(crate) fn stored_target(&self, instance: Option<&str>) -> io::Result<RunnerTarget> {
-        if let Some(runner) = &self.macos_runner {
-            if instance == Some(runner.instance.as_str()) {
-                return Ok(runner.target());
-            }
-        }
         if instance.is_none() || instance == Some(self.runner_instance.as_str()) {
             // Only persisted pre-cutover jobs may use the former Linux instance.
             return Ok(RunnerTarget {
                 instance: self.runner_instance.clone(),
                 state_root: None,
                 windows: None,
-                macos: None,
             });
         }
         Err(io::Error::other(format!(
@@ -553,7 +444,6 @@ pub(crate) struct RunnerTarget {
     pub instance: String,
     pub state_root: Option<String>,
     pub windows: Option<WindowsRunner>,
-    pub macos: Option<MacosRunner>,
 }
 
 #[cfg(test)]

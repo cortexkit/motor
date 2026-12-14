@@ -202,24 +202,17 @@ impl Connector for RoutingPeer {
             self.ally_behavior.load(Ordering::SeqCst)
         } else if instance == "windows" {
             self.last_behavior.load(Ordering::SeqCst)
-        } else if instance == "macos-signing" {
-            18
         } else {
             0
         };
         let windows = instance == "windows" || instance == "ally-windows";
-        let macos = instance == "macos-signing";
         let offline = windows && self.fail_windows.load(Ordering::SeqCst);
-        let platforms = if macos {
-            vec!["macos".into()]
-        } else if windows {
+        let platforms = if windows {
             self.platforms.clone()
         } else {
             Vec::new()
         };
-        let echo = if macos {
-            Some(Platform::Macos)
-        } else if windows {
+        let echo = if windows {
             self.echo.clone()
         } else {
             Some(Platform::Linux)
@@ -331,17 +324,10 @@ impl Connector for RoutingPeer {
                                 binding["runner_instance"], instance,
                                 "binding must be durable before Run"
                             );
-                            if windows || macos {
+                            if windows {
                                 assert_eq!(binding["direct_run_committed"], true);
                             }
-                            assert_eq!(
-                                run.platform,
-                                if macos {
-                                    Some(Platform::Macos)
-                                } else {
-                                    windows.then_some(Platform::Windows)
-                                }
-                            );
+                            assert_eq!(run.platform, windows.then_some(Platform::Windows));
                             if windows {
                                 dispatches.lock().unwrap().sent(
                                     Uuid::parse_str(caller).unwrap(),
@@ -695,27 +681,11 @@ struct SigningFaultPeer {
 }
 
 impl SigningFaultPeer {
-    fn motor(
-        f: &Fixture,
-        platform: Platform,
-        code: &'static str,
-        hint: Option<u64>,
-        late: bool,
-    ) -> (Arc<Self>, Motor) {
+    fn motor(f: &Fixture, code: &'static str, hint: Option<u64>, late: bool) -> (Arc<Self>, Motor) {
         let peer = RoutingPeer::new(f);
         peer.ally_behavior.store(18, Ordering::SeqCst);
         peer.last_behavior.store(18, Ordering::SeqCst);
-        let mut config = ordered(f.config.clone());
-        if platform == Platform::Macos {
-            config.macos_runner = Some(crate::MacosRunner {
-                host: "macos.example.invalid".into(),
-                port: 22,
-                user: "motor".into(),
-                host_key: config.windows_runners[0].host_key.clone(),
-                instance: "macos-signing".into(),
-                state_root: "/Users/motor/state".into(),
-            });
-        }
+        let config = ordered(f.config.clone());
         let fault = Arc::new(Self {
             peer,
             code,
@@ -776,116 +746,103 @@ impl Connector for SigningFaultPeer {
 }
 
 #[tokio::test]
-async fn windows_and_macos_transient_signing_waits_for_hint_then_recovers() {
-    for platform in [Platform::Windows, Platform::Macos] {
-        for late in [false, true] {
-            for code in ["runner_sign_unavailable", "runner_sign_invalid_response"] {
-                let f = Fixture::new(Cut::None, 28).await;
-                let (fault, motor) =
-                    SigningFaultPeer::motor(&f, platform.clone(), code, Some(2_000), late);
-                let mut request = f.request("true").with_platform(platform.clone());
-                request.queue_wait_limit_s = Some(30);
-                let stream = motor.run(request).unwrap();
-                tokio::time::timeout(Duration::from_secs(10), fault.observed.notified())
-                    .await
-                    .unwrap();
-                fault.recovered.store(true, Ordering::SeqCst);
-                let records = tokio::time::timeout(Duration::from_secs(15), collect(stream))
-                    .await
-                    .unwrap();
-                assert!(
-                    matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::Exit { code: 0 })
-                );
-                assert_eq!(
-                    records
-                        .iter()
-                        .filter(|r| matches!(r, StreamRecord::Accepted(_)))
-                        .count(),
-                    1
-                );
-                let frames = fault.peer.frames.lock().unwrap();
-                let runs: Vec<_> = frames
-                    .iter()
-                    .filter_map(|f| {
-                        if let Frame::Run(run) = f {
-                            Some(run)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                assert_eq!(runs.len(), 1);
-                assert!(
-                    runs[0].queue_wait_limit_s <= 28,
-                    "signing must spend the shared budget"
-                );
-                let first_fault = fault.faults.lock().unwrap()[0];
-                let first_success = fault.peer.visits.lock().unwrap()[0].at;
-                assert!(
-                    first_success.duration_since(first_fault) >= Duration::from_secs(2),
-                    "a different endpoint must not bypass the signing backoff"
-                );
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn windows_and_macos_transient_signing_exhausts_shared_budget() {
-    for platform in [Platform::Windows, Platform::Macos] {
-        for late in [false, true] {
+async fn windows_transient_signing_waits_for_hint_then_recovers() {
+    for late in [false, true] {
+        for code in ["runner_sign_unavailable", "runner_sign_invalid_response"] {
             let f = Fixture::new(Cut::None, 28).await;
-            let (fault, motor) = SigningFaultPeer::motor(
-                &f,
-                platform.clone(),
-                "runner_sign_unavailable",
-                Some(2_000),
-                late,
-            );
-            let mut request = f.request("true").with_platform(platform.clone());
-            request.queue_wait_limit_s = Some(3);
-            let records = collect(motor.run(request).unwrap()).await;
+            let (fault, motor) = SigningFaultPeer::motor(&f, code, Some(2_000), late);
+            let mut request = f.request("true").with_platform(Platform::Windows);
+            request.queue_wait_limit_s = Some(30);
+            let stream = motor.run(request).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), fault.observed.notified())
+                .await
+                .unwrap();
+            fault.recovered.store(true, Ordering::SeqCst);
+            let records = tokio::time::timeout(Duration::from_secs(15), collect(stream))
+                .await
+                .unwrap();
             assert!(
-                matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded } && t.ran == Some(Ran::None))
+                matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::Exit { code: 0 })
             );
-            assert!(fault.peer.frames.lock().unwrap().is_empty());
-            assert!(!records
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| matches!(r, StreamRecord::Accepted(_)))
+                    .count(),
+                1
+            );
+            let frames = fault.peer.frames.lock().unwrap();
+            let runs: Vec<_> = frames
                 .iter()
-                .any(|r| matches!(r, StreamRecord::Accepted(_))));
-            let attempts = fault.attempts.lock().unwrap();
-            for pair in attempts.windows(2) {
-                assert!(pair[1].duration_since(pair[0]) >= Duration::from_secs(2));
-            }
+                .filter_map(|f| {
+                    if let Frame::Run(run) = f {
+                        Some(run)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(runs.len(), 1);
+            assert!(
+                runs[0].queue_wait_limit_s <= 28,
+                "signing must spend the shared budget"
+            );
+            let first_fault = fault.faults.lock().unwrap()[0];
+            let first_success = fault.peer.visits.lock().unwrap()[0].at;
+            assert!(
+                first_success.duration_since(first_fault) >= Duration::from_secs(2),
+                "a different endpoint must not bypass the signing backoff"
+            );
         }
     }
 }
 
 #[tokio::test]
-async fn windows_and_macos_nontransient_signing_is_an_immediate_typed_refusal() {
-    for platform in [Platform::Windows, Platform::Macos] {
-        for late in [false, true] {
-            for code in [
-                "runner_sign_unavailable",
-                "runner_sign_missing",
-                "runner_sign_grant_refused",
-                "runner_credential_missing",
-                "runner_credential_grant_refused",
-            ] {
-                let f = Fixture::new(Cut::None, 28).await;
-                let (fault, motor) =
-                    SigningFaultPeer::motor(&f, platform.clone(), code, None, late);
-                let records = collect(
-                    motor
-                        .run(f.request("true").with_platform(platform.clone()))
-                        .unwrap(),
-                )
-                .await;
-                assert!(
-                    matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::RunnerAuthenticationFailed } && t.ran == Some(Ran::None) && t.refusal_detail() == Some(code) && t.retry_after_ms().is_none())
-                );
-                assert_eq!(fault.attempts.lock().unwrap().len(), usize::from(late));
-                assert!(fault.peer.frames.lock().unwrap().is_empty());
-            }
+async fn windows_transient_signing_exhausts_shared_budget() {
+    for late in [false, true] {
+        let f = Fixture::new(Cut::None, 28).await;
+        let (fault, motor) =
+            SigningFaultPeer::motor(&f, "runner_sign_unavailable", Some(2_000), late);
+        let mut request = f.request("true").with_platform(Platform::Windows);
+        request.queue_wait_limit_s = Some(3);
+        let records = collect(motor.run(request).unwrap()).await;
+        assert!(
+            matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded } && t.ran == Some(Ran::None))
+        );
+        assert!(fault.peer.frames.lock().unwrap().is_empty());
+        assert!(!records
+            .iter()
+            .any(|r| matches!(r, StreamRecord::Accepted(_))));
+        let attempts = fault.attempts.lock().unwrap();
+        for pair in attempts.windows(2) {
+            assert!(pair[1].duration_since(pair[0]) >= Duration::from_secs(2));
+        }
+    }
+}
+
+#[tokio::test]
+async fn windows_nontransient_signing_is_an_immediate_typed_refusal() {
+    for late in [false, true] {
+        for code in [
+            "runner_sign_unavailable",
+            "runner_sign_missing",
+            "runner_sign_grant_refused",
+            "runner_credential_missing",
+            "runner_credential_grant_refused",
+        ] {
+            let f = Fixture::new(Cut::None, 28).await;
+            let (fault, motor) = SigningFaultPeer::motor(&f, code, None, late);
+            let records = collect(
+                motor
+                    .run(f.request("true").with_platform(Platform::Windows))
+                    .unwrap(),
+            )
+            .await;
+            assert!(
+                matches!(records.last(), Some(StreamRecord::Terminal(t)) if t.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::RunnerAuthenticationFailed } && t.ran == Some(Ran::None) && t.refusal_detail() == Some(code) && t.retry_after_ms().is_none())
+            );
+            assert_eq!(fault.attempts.lock().unwrap().len(), usize::from(late));
+            assert!(fault.peer.frames.lock().unwrap().is_empty());
         }
     }
 }
@@ -1148,13 +1105,8 @@ async fn windows_memory_wait_on_offline_fitting_runner_reports_no_placement() {
 #[tokio::test]
 async fn windows_no_memory_placement_progress_still_names_vcpus() {
     let f = Fixture::new(Cut::None, 28).await;
-    let (fault, motor) = SigningFaultPeer::motor(
-        &f,
-        Platform::Windows,
-        "runner_sign_unavailable",
-        Some(20_000),
-        false,
-    );
+    let (fault, motor) =
+        SigningFaultPeer::motor(&f, "runner_sign_unavailable", Some(20_000), false);
     let mut stream = motor
         .run(
             f.request("true")
@@ -1803,45 +1755,6 @@ async fn ordered_windows_restart_cancels_accepted_job_on_runner() {
 }
 
 #[tokio::test]
-async fn macos_restart_cancels_unsent_placement_locally() {
-    let f = Fixture::new(Cut::None, 28).await;
-    let (fault, motor) = SigningFaultPeer::motor(
-        &f,
-        Platform::Macos,
-        "runner_sign_unavailable",
-        Some(20_000),
-        false,
-    );
-    let stream = motor
-        .run(f.request("true").with_platform(Platform::Macos))
-        .unwrap();
-    let id = stream.job_id;
-    tokio::time::timeout(Duration::from_secs(10), fault.observed.notified())
-        .await
-        .unwrap();
-    let status = motor.job_status(id).await.unwrap();
-    assert_eq!(status.state, "queued");
-    assert_eq!(status.waiting_on.as_deref(), Some("a free macOS runner"));
-    assert_unsent_status_json(&motor, id, "a free macOS runner").await;
-    assert!(fault.peer.visits.lock().unwrap().is_empty());
-    drop(stream);
-    motor.close().await;
-
-    // Even removing the macOS runner from configuration cannot turn unsent
-    // placement into a remote cancel.
-    let motor = fault.peer.motor(f.config.clone());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        motor.cancel(CancelRequest::new(id)).await.unwrap();
-        let records = collect(motor.attach(AttachRequest::new(id, 0)).unwrap()).await;
-        assert!(matches!(records.as_slice(), [StreamRecord::Terminal(t)]
-            if t.job_id == id && t.outcome == Outcome::Cancelled && t.ran == Some(Ran::None)));
-    })
-    .await
-    .unwrap();
-    assert!(fault.peer.visits.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn ordered_windows_cancels_busy_unreachable_placement_during_handshake() {
     let f = Fixture::new(Cut::None, 28).await;
     let peer = RoutingPeer::new(&f);
@@ -2291,19 +2204,6 @@ fn ordered_windows_config_names_every_invalid_entry_field() {
     assert_eq!(
         config.validate().unwrap_err().to_string(),
         "windows_runners[1] (ally): name must be unique"
-    );
-    let mut macos = posix_windows_entry();
-    macos.as_object_mut().unwrap().remove("name");
-    macos["instance"] = "ally".into();
-    macos["user"] = "motor".into();
-    let config: Config = serde_json::from_value(serde_json::json!({
-        "windows_runners": [posix_windows_entry(), ally_entry()],
-        "macos_runner": macos
-    }))
-    .unwrap();
-    assert_eq!(
-        config.validate().unwrap_err().to_string(),
-        "windows_runners[1] (ally): instance must differ from macos_runner.instance"
     );
 }
 

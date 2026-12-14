@@ -109,24 +109,6 @@ impl Motor {
         }
     }
 
-    pub(crate) async fn macos_health(&self) -> Option<Value> {
-        self.config.macos_runner.as_ref()?;
-        let status = tokio::time::timeout(
-            super::WINDOWS_PROBE_TIMEOUT,
-            self.direct_runner_status_for(Some(&Platform::Macos), "health_probe"),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok);
-        Some(
-            json!({"reachable": status.is_some(), "busy": status.as_ref().is_some_and(|status| {
-                status.status.queue_depth > 0 || status.health.as_ref().is_some_and(|health| {
-                    matches!((health.permits_held, health.permits_cap), (Some(held), Some(cap)) if held >= cap)
-                })
-            })}),
-        )
-    }
-
     pub(crate) async fn machine_jobs_health(&self) -> Value {
         self.machine_jobs_health_at(crate::hosted::now_s().saturating_mul(1000))
             .await
@@ -158,12 +140,16 @@ impl Motor {
                     .unwrap_or_else(|| {
                         if job.windows_runner.is_some() {
                             "windows"
-                        } else if job.runner_instance.as_ref().is_some_and(|instance| {
-                            self.config
-                                .macos_runner
+                        } else if job.hosted_route().is_some_and(|route| {
+                            route
+                                .lease_request
                                 .as_ref()
-                                .is_some_and(|runner| &runner.instance == instance)
-                        }) {
+                                .is_some_and(|lease| lease.platform == "macos-arm64")
+                        }) || job
+                            .resume
+                            .as_ref()
+                            .is_some_and(|resume| resume["request"]["platform"] == "macos")
+                        {
                             "macos"
                         } else {
                             "linux"

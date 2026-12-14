@@ -181,6 +181,7 @@ pub fn manifest_with_config(module_id: &str, config: &Config) -> ModuleManifest 
 fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
     let mut provides = vec![
         CAPABILITY.into(),
+        MACOS_CAPABILITY.into(),
         FLOW_SCOPES_CAPABILITY.into(),
         RETURN_CAPABILITY.into(),
         RETURN_CHUNKED_CAPABILITY.into(),
@@ -204,9 +205,6 @@ fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
         }
         if config.network_routing {
             provides.push(NETWORK_CAPABILITY.into());
-        }
-        if config.macos_runner.is_some() {
-            provides.push(MACOS_CAPABILITY.into());
         }
     }
     // Flow scopes are routed only to modules that say they can handle them.
@@ -731,7 +729,6 @@ impl Handler {
             loop {
                 interval.tick().await;
                 let windows = motor.windows_health().await;
-                let macos = motor.macos_health().await;
                 let jobs = tokio::time::timeout(
                     crate::health_cache::SAMPLE_TIMEOUT,
                     motor.machine_jobs_health(),
@@ -761,7 +758,6 @@ impl Handler {
                     tokio::time::Instant::now(),
                 );
                 cache.windows = windows;
-                cache.macos = macos;
                 cache.jobs = jobs;
                 if let Some(account) = account {
                     cache.account = account;
@@ -1224,10 +1220,6 @@ impl ModuleHandler for Handler {
                     config
                         .windows_runners
                         .clone_from(&current.config.windows_runners);
-                }
-                if config.macos_runner != current.config.macos_runner {
-                    pending.push("/macos_runner");
-                    config.macos_runner.clone_from(&current.config.macos_runner);
                 }
             }
             (

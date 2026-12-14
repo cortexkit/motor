@@ -147,7 +147,11 @@ fn hosted_refusals_use_legacy_reason_and_distinct_codes() {
             "hosted_budget_exhausted",
         ),
         (
-            Error::Platform,
+            Error::Platform {
+                reason: None,
+                max_vcpus: None,
+                max_mem_mib: None,
+            },
             RefusalReason::PlatformUnsupported,
             "hosted_platform_unsupported",
         ),
@@ -829,14 +833,13 @@ async fn hosted_invalid_memory_refuses_before_snapshot_lease_or_ssh() {
 }
 
 #[tokio::test]
-async fn memory_switch_and_macos_refuse_before_any_contact() {
+async fn memory_switch_refuses_explicit_sizes_before_any_contact() {
     let h = Harness::new(Behavior::Normal).await;
     for (enabled, platform, detail) in [
         (false, None, "exec-remote-memory/v1"),
         (false, Some(Platform::Linux), "exec-remote-memory/v1"),
         (false, Some(Platform::Windows), "exec-remote-memory/v1"),
-        (false, Some(Platform::Macos), "not supported for macOS"),
-        (true, Some(Platform::Macos), "not supported for macOS"),
+        (false, Some(Platform::Macos), "exec-remote-memory/v1"),
     ] {
         let scratch = Scratch::new();
         let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
@@ -1210,9 +1213,10 @@ async fn hosted_real_snapshot_lost_run_ack_never_resubmits_and_refusals_release(
 }
 
 #[test]
-fn hosted_linux_platform_is_architecture_qualified_and_windows_is_not_hosted() {
+fn lease_platform_is_architecture_qualified_and_windows_is_not_hosted() {
     assert_eq!(lease_platform(None), Ok("linux-x64"));
     assert_eq!(lease_platform(Some(&Platform::Linux)), Ok("linux-x64"));
+    assert_eq!(lease_platform(Some(&Platform::Macos)), Ok("macos-arm64"));
     assert_eq!(
         lease_platform(Some(&Platform::Windows)),
         Err(Error::Rejected)
@@ -2116,7 +2120,7 @@ async fn stored_stated_memory_survives_restart_and_request_changes() {
         let route = storage.job(id).unwrap().hosted.unwrap();
         assert_eq!(
             Client::new(route).run(id, &request, &storage).await.err(),
-            Some(Error::NoHostFits(Some(1), Some(100_352)))
+            Some(Error::NoHostFits(Some(1), Some(100_352), None))
         );
         let bodies = h.lease_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1);

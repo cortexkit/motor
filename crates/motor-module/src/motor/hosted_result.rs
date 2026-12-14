@@ -942,7 +942,7 @@ impl Motor {
         let (_, reporter) = active.get(&id)?;
         let waiting_on = reporter
             .hosted_lease_wait()
-            .unwrap_or_else(|| crate::hosted::LEASE_WAIT_LABEL.into());
+            .unwrap_or_else(|| reporter.hosted_lease_wait_target().into());
         Some(JobStatusReply {
             state: "queued".into(),
             waiting_on: Some(waiting_on),

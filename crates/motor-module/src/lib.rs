@@ -27,7 +27,7 @@ mod transport;
 pub mod vault;
 mod wsl;
 
-pub use config::{BrokerTokenSource, Config, DevConfig, MacosRunner, WindowsRunner};
+pub use config::{BrokerTokenSource, Config, DevConfig, WindowsRunner};
 pub use hosted::account::AccountTokens;
 pub use hosted::{BillingStatus, HostedJobState};
 pub use managed_settings::check_file as check_settings_file;
@@ -38,8 +38,6 @@ pub use transport::{RUNNER_CREDENTIAL_CATEGORY, RUNNER_CREDENTIAL_ID};
 pub use motor_protocol::allowed_env;
 
 mod direct_secret;
-#[cfg(test)]
-mod macos_tests;
 #[cfg(test)]
 #[path = "../tests/it/mod.rs"]
 mod tests;
