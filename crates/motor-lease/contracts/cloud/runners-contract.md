@@ -1403,6 +1403,40 @@ count again. These hourly facts go to account's `RunnersUsageIngest`; the accoun
 the broker's reservation authority. Allowances are lifetime vCPU-ms; a missing row means 0, and
 `unlimited` removes the budget gate. Prices and invoices are outside this contract.
 
+### Hosts that admit only listed accounts
+
+An operator may register a placement host with an **account list**: one or more lease subjects
+(`acct:<ULID>` or `org:<ULID>`). Hosts registered without a list admit every account, as before.
+The list is set at registration, before the host's first heartbeat makes it placeable, and an
+operator can only add to it: to stop a host admitting a subject, retire the host. The one removal
+is erasure, below. So a host never holds data for a
+subject that is not on its list.
+
+For a lease whose subject is not on a host's list, every rule in this contract treats that host as
+if it were not registered:
+
+- It is never selectable, and the [never-fits](#post-v1leases) candidates leave it out.
+- When step 3 of [POST /v1/leases](#post-v1leases) decides between `platform_unsupported` and
+  `no_capacity`, it counts only hosts that admit the subject. So a platform that only listed hosts
+  serve is 400 `platform_unsupported` for any other subject, and no reply names or hints at those
+  hosts.
+- A `placement_hint` or `avoid_host` that names it is a value naming no registered host.
+- `/replace` never picks it, and a waiter's reservation never names it.
+
+For a subject on the list, the host is an ordinary placement host. Its per-job ceilings
+(`max_job_vcpus`, `max_job_mem_mib`) bound each job as on any host, so a host whose free capacity
+is the sum of several fixed-size job slots never receives one job larger than a slot.
+
+Account closure and erasure: the broker lists in a listed host's `closed_subjects` only subjects
+on its list, and it never waits for that host's [erasure answer](#account-erasure-in-heartbeats)
+for any other subject. When a subject's erasure is complete (every answer recorded), the broker
+removes the subject from every list: no host holds data for it any more. A listed host whose list
+becomes empty admits no account; it never falls back to admitting every account.
+
+The host keeps its own copy of the list and refuses at admission any run token whose `sub` is not
+on it. That second check stops a wrong broker setting from reaching the host. The broker's list
+decides placement; the host's copy is only a guard.
+
 ## Boat placements
 
 When no registered host fits a lease, or every host that fits is busy with its workspace, the
