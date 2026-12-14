@@ -1,4 +1,4 @@
-use super::broker_outage::terminal_and_progress;
+use super::broker_outage::{hold_clock, terminal_and_progress, until};
 use super::*;
 use crate::hosted::account::tests::{refusal, token, FakeVault};
 use crate::hosted::boat_tests::committed_repo;
@@ -51,29 +51,6 @@ async fn account_outage_recovers_and_runs_with_placement_progress() {
     assert_eq!(h.lease_bodies.lock().unwrap().len(), 1);
     assert_eq!(h.runs.load(Ordering::SeqCst), 1);
     assert_eq!(motor.hosted_state(id).unwrap().placement_attempts, 1);
-}
-
-// Paused Tokio time must not auto-advance while storage or the broker fixture
-// is doing real I/O. A blocking task holds the clock until its sender drops.
-fn hold_clock() -> std::sync::mpsc::Sender<()> {
-    let (release, held) = std::sync::mpsc::channel();
-    tokio::task::spawn_blocking(move || {
-        let _ = held.recv();
-    });
-    release
-}
-
-async fn until(what: &str, mut ready: impl FnMut() -> bool) {
-    let started = std::time::Instant::now();
-    while !ready() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "timed out waiting for {what}"
-        );
-        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
-            .await
-            .unwrap();
-    }
 }
 
 async fn exhaust_account_outage(queue_wait_s: u64, retry_waits_s: &[u64], expected_wait_s: u64) {
