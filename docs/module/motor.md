@@ -1,6 +1,6 @@
 # Remote Builds
 
-Remote Builds runs your agents' build and test commands on remote machines instead of on your own computer. When an agent asks for a command to run remotely, Remote Builds takes a snapshot of the agent's checkout, sends it with the command to a Linux server, or to a Windows or macOS machine you have set up, and streams the output back as the command runs. Your files are never changed by the remote job, your computer stays free for other work, and a command is never run twice by accident: every job either ran, provably never started, or is reported as unknown so you can decide what to do.
+Remote Builds runs your agents' build and test commands on remote machines instead of on your own computer. When an agent asks for a command to run remotely, Remote Builds takes a snapshot of the agent's checkout, asks CortexKit's broker for a lease, sends the snapshot and command to the selected runner, and streams the output back as the command runs. Your files are never changed by the remote job, your computer stays free for other work, and a command is never run twice by accident: every job either ran, provably never started, or is reported as unknown so you can decide what to do.
 
 ## What it does
 
@@ -9,7 +9,7 @@ Remote Builds is the CortexKit module `ck-motor`, with the module id `motor`. It
 - **Runs commands remotely.** It accepts a command, a working folder and a few options (CPUs, memory, timeout, network, platform), and runs the command remotely. Output streams back as it is produced.
 - **Sends a snapshot of your checkout.** The job sees your committed files, your uncommitted changes, and your untracked files that Git doesn't ignore. Only the Git history the remote side doesn't already have is uploaded, so repeat jobs from the same repository upload little.
 - **Places Linux jobs.** Linux jobs run on CortexKit's hosted Linux servers. Remote Builds asks CortexKit's broker for a place to run the job. On CortexKit's servers each job gets its own virtual machine. When the servers are full, a job can instead run in an overflow sandbox at a cloud provider.
-- **Reaches your own Windows and macOS machines.** If you set up a Windows or macOS runner, Remote Builds reaches it over SSH. Each job runs in a fresh virtual machine on that runner.
+- **Places Windows and macOS jobs.** Remote Builds asks CortexKit's broker for a registered host that admits your account and fits the job. It connects over pinned TLS to `motor-host` on that host; the host relays to its local runner, and each job runs in a fresh virtual machine.
 - **Keeps jobs alive across disconnects.** A job keeps running if the connection drops. You or your agent can reattach, check its status, or cancel it.
 - **Brings results back.** A finished job reports its output, its exit status, the list of files the command changed, and the files you asked for by name (`return_paths`).
 
@@ -25,17 +25,21 @@ No other module or program can start jobs.
 
 ### Sign in
 
-Linux jobs run on CortexKit's hosted servers, so your computer must be signed in to your CortexKit account:
+Remote Builds uses your CortexKit account to request a broker lease for every job, so your computer must be signed in to your CortexKit account:
 
 ```sh
 ck account login
 ```
 
-Windows and macOS jobs go to runners you configure yourself; see [Set up the runner key](#set-up-the-runner-key), [`/windows_runners`](#/windows_runners) and [`/macos_runner`](#/macos_runner).
+Windows and macOS jobs request `windows-x64` and `macos-arm64` leases for registered hosts. The broker selects only a host whose registration admits your account. Remote Builds connects over TLS to `motor-host` on that host and checks the public-key pin in the broker's grant. The host independently checks the lease subject against its own account allowlist before relaying the job to its local `motor-runner`. There is no SSH route or Linux-overflow fallback for Windows or macOS jobs.
+
+If no host for the requested platform admits your account, the job is refused before upload as `platform_unsupported` with refusal detail `hosted_platform_unsupported`. If no eligible host fits the requested CPU or memory size, it is refused before upload as `request_rejected` with refusal detail `hosted_no_host_fits`, including the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or switch to another transport.
 
 ### Set up the runner key
 
-Remote Builds signs in to your Windows and macOS runners with an Ed25519 key that is created inside the CortexKit credential vault and never leaves it: the vault signs for Remote Builds. Set it up once:
+New jobs do not use this key. Remote Builds uses the Ed25519 credential `signing:ck-motor-ssh:1` only to follow or recover a stored Linux job that has a direct runner binding. A public-only SSH agent offers the credential's public key for that connection and forwards signature requests to the CortexKit credential vault without exporting private key material. Registered Windows and macOS hosts authenticate broker leases instead, and Linux overflow sandboxes use the SSH credentials supplied by their leases.
+
+If you still need to follow such a stored Linux job, its bound runner account must accept this key. To create or repair the credential:
 
 1. Create the key:
 
@@ -58,13 +62,13 @@ Remote Builds signs in to your Windows and macOS runners with an Ed25519 key tha
    python3 -c 'import base64,struct,sys; a=b"ssh-ed25519"; k=bytes.fromhex(sys.argv[1]); print("ssh-ed25519 " + base64.b64encode(struct.pack(">I", len(a)) + a + struct.pack(">I", len(k)) + k).decode())' PUBLIC_KEY_HEX
    ```
 
-4. Add that line to the runner account's `authorized_keys` on each Windows or macOS runner.
+4. Add that line to `authorized_keys` for the account on the Linux runner named by the stored job's binding. Do not add it to Windows or macOS hosts for new jobs.
 
-To replace the key, run `ck auth mint-signing-key --id signing:ck-motor-ssh:1 --replace`, update each runner's `authorized_keys`, and restart Remote Builds with `ck module restart motor`.
+To replace the key, run `ck auth mint-signing-key --id signing:ck-motor-ssh:1 --replace`, update that Linux runner's `authorized_keys`, and restart Remote Builds with `ck module restart motor`.
 
 ### Let your agents run commands remotely
 
-With Remote Builds installed and your account signed in, agents that use Agent Foundational Toolkit can send a command to a remote machine by setting `runon` on it. You don't need to configure anything else for Linux jobs. While a job waits, the agent sees a status such as "waiting for a free Linux server" with the broker's reason, or "reconnecting to the server".
+With Remote Builds installed and your account signed in, agents that use Agent Foundational Toolkit can send a command to a remote machine by setting `runon` on it. Runner endpoints are not module settings; the broker places jobs on every platform. While a job waits, the agent sees a status such as "waiting for a free Linux server" with the broker's reason, or "reconnecting to the server".
 
 ### Run a command yourself
 
@@ -100,7 +104,7 @@ ck motor run --vcpus 8 --timeout 1800 -- cargo build --release
 # Ask for 16 GiB of memory (needs /memory_sizes turned on).
 ck motor run --memory 16 -- cargo test
 
-# Run on your Windows runner.
+# Request a Windows job through the broker.
 ck motor run --platform windows -- cargo test
 ```
 
@@ -213,26 +217,25 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 
 ### Windows
 
-- **Where it runs.** On a Windows runner you configure in [`/windows_runners`](#/windows_runners), reached over SSH. Each job boots its own fresh virtual machine from a sealed baseline image. Nothing a job writes to the system disk reaches a later job. If you list several runners, they are tried in the order listed.
+- **Where it runs.** On a registered Windows host selected by the broker for your account and requested size. Remote Builds connects over pinned TLS to `motor-host`, which relays the job to its local runner. Each job boots its own fresh virtual machine from a sealed baseline image. Nothing a job writes to the system disk reaches a later job. Remote Builds does not fall back to SSH or a Linux overflow sandbox.
 - **No network.** The job VM has no network device, so jobs can use loopback only. A request for network is refused. Cargo dependencies from crates.io listed in `Cargo.lock` are fetched by the runner before the job and given to it as a local registry.
 - **Shell and account.** The command runs through Git Bash (`bash -c`) as a standard, non-administrator user. Plain tool names resolve to Git's GNU tools first; call a Windows tool by its full path when you need it.
 - **Paths.** Your checkout path is mapped under `C:\m`, so `/Users/me/project` becomes `C:\m\Users\me\project`. Paths Windows can't hold (reserved names such as `CON`, names ending in a dot or space, and two paths that differ only in letter case) are refused before start. Tracked symlinks arrive as plain files holding the link target.
 - **No `.git` folder.** The checkout is a plain copy of the files, so `git` commands inside the job fail. The `CK_REMOTE_SOURCE_COMMIT` environment variable names the commit. Run steps that need Git history on Linux or on your computer.
 - **Build cache.** Each checkout keeps its own build-cache disk on the runner, so `target/` survives between jobs from the same checkout.
-- **Memory.** The VM size is set when the runner is installed. A memory request (`--memory`, with [`/memory_sizes`](#/memory_sizes) on) picks a runner whose VM is at least that large; it does not resize the VM.
+- **Memory.** The VM size is set when the runner is installed. A memory request (`--memory`, with [`/memory_sizes`](#/memory_sizes) on) asks the broker for a host whose VM meets that size; it does not resize the VM.
 - **Exit codes.** A Windows command reports its full 32-bit exit code; a crash shows its Windows status code, such as `0xC0000005`.
 - **One VM at a time.** A Windows runner runs one job VM at a time.
 - **Restarts.** If the runner restarts while a job is running, that job ends with an unknown outcome.
 
 ### macOS
 
-- **Where it runs.** On a macOS runner you configure in [`/macos_runner`](#/macos_runner), reached over SSH. The runner must be a Mac installed with motor's runner installer, which runs jobs under a dedicated `motor` account. Each job runs in a fresh macOS virtual machine cloned from a sealed image.
+- **Where it runs.** On a registered macOS host selected by the broker for your account and requested size. Remote Builds connects over pinned TLS to `motor-host`, which relays the job to its local runner. Each job runs in a fresh macOS virtual machine cloned from a sealed image. Remote Builds does not use SSH or Linux overflow sandboxes for macOS jobs.
 - **No network.** The job VM has no network adapter. A request for network is refused.
 - **Paths.** The checkout appears at its own absolute path. Siblings are read-only.
 - **Build disk.** Each checkout keeps its build folder on its own disk on the runner, so `target/` survives between jobs from the same checkout. Inside the job, `CARGO_TARGET_DIR` points at that disk and `target` links to it.
-- **Memory.** Memory sizes aren't supported; a request that names one is refused before start.
+- **Memory.** With [`/memory_sizes`](#/memory_sizes) on, a request may ask for up to 6144 MiB. The lease requests 4 vCPUs and 6144 MiB for an omitted or fitting request; the memory request does not resize the VM. Larger memory requests, and CPU requests above 4, are refused before upload.
 - **Returned files.** Files returned from `target/` don't keep their executable bit yet; files elsewhere do.
-- **Hosted servers.** macOS jobs always run on your own runner, never on CortexKit's servers.
 
 ## Security
 
@@ -240,9 +243,9 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 
 From your computer, Remote Builds connects to:
 
-- **CortexKit's broker**, over HTTPS, signed in as your CortexKit account, to place Linux jobs.
-- **CortexKit's hosted Linux servers**, over an encrypted connection, to send the snapshot and command and receive output. Overflow sandboxes at a cloud provider are reached through that provider's SSH proxy.
-- **Your own Windows and macOS runners**, over SSH. Remote Builds checks each runner against the host key you pinned in settings and uses no other SSH configuration, keys or agents from your computer. It signs in with a key held in the CortexKit credential vault; the private key never sits on your disk.
+- **CortexKit's broker**, over HTTPS, signed in as your CortexKit account, to place every job.
+- **CortexKit's hosted Linux servers**, over pinned TLS to `motor-host`, to send the snapshot and command and receive output. Overflow sandboxes at a cloud provider are reached through that provider's SSH proxy.
+- **Registered Windows and macOS hosts**, over pinned TLS to `motor-host`, using the endpoint and public-key pin in the broker's grant. The host checks the signed lease and its own account allowlist before relaying the job to its local runner. Remote Builds does not use SSH for these jobs.
 - **The CortexKit credential vault and daemon** on your computer.
 - **Git** on your computer, to read the checkout it snapshots.
 
@@ -270,7 +273,7 @@ These records are marked as local to this device and are not included in CortexK
 
 In the CortexKit credential vault:
 
-- The SSH signing key for your Windows and macOS runners.
+- The SSH signing key for following or recovering stored Linux jobs that have a direct runner binding. New jobs, registered Windows and macOS hosts, and Linux overflow sandboxes do not use it.
 - A private key used to hash the names of your checkouts and repositories before they are sent to CortexKit's servers. If it is lost, your next job from each checkout starts in a fresh remote workspace.
 
 On the remote side:
@@ -285,10 +288,9 @@ Remote Builds doesn't ask for approval per job. Instead, everything that widens 
 - running jobs from your terminal and scripts ([`/admit_direct_exec`](#/admit_direct_exec)),
 - giving jobs internet access ([`/network_routing`](#/network_routing)),
 - sending files Git ignores ([`/allow_named_ignored_files`](#/allow_named_ignored_files)),
-- choosing job memory sizes ([`/memory_sizes`](#/memory_sizes)),
-- using your own Windows or macOS machine ([`/windows_runners`](#/windows_runners), [`/macos_runner`](#/macos_runner)).
+- choosing job memory sizes ([`/memory_sizes`](#/memory_sizes)).
 
-The credential vault controls Remote Builds' use of the runner signing key. If the vault refuses that grant, jobs to your Windows and macOS runners are refused until it is approved again; no restart is needed.
+For stored direct-Linux jobs only, the credential vault controls Remote Builds' use of the runner signing key. If the vault refuses that grant, follow-ups to those jobs fail until it is approved again; no restart is needed. New Windows and macOS jobs authenticate with broker leases, not this key.
 
 ### Known limits
 
@@ -300,26 +302,16 @@ The credential vault controls Remote Builds' use of the runner signing key. If t
 
 ## Settings
 
-The CortexKit daemon manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit config folder: `~/.config/cortexkit/motor.jsonc` on macOS and Linux, and the same path inside your WSL2 Linux environment on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart, except the Windows and macOS runner settings, which apply when Remote Builds restarts. An invalid change is refused and the previous settings stay in effect.
+The CortexKit daemon manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit config folder: `~/.config/cortexkit/motor.jsonc` on macOS and Linux, and the same path inside your WSL2 Linux environment on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart. An invalid change is refused and the previous settings stay in effect.
 
-An example that turns on direct runs and network jobs, and adds a Windows runner:
+An example that turns on direct runs and network jobs:
 
 ```jsonc
 {
   // Allow `ck motor run` from terminals and scripts.
   "admit_direct_exec": true,
   // Allow jobs that ask for internet access.
-  "network_routing": true,
-  "windows_runners": [
-    {
-      "name": "desk-pc",
-      "host": "desk-pc.local",
-      "user": "runner",
-      "host_key": "ssh-ed25519 AAAA...",
-      "instance": "windows",
-      "state_root": "C:/ProgramData/MotorRunner/state"
-    }
-  ]
+  "network_routing": true
 }
 ```
 
@@ -349,7 +341,7 @@ Turn it on if your builds need to download packages or tools while they run. Net
 
 ### `/memory_sizes`
 
-Lets Linux and Windows jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size becomes the job's memory limit, and a size no server can hold is refused before start. On Windows it picks a runner whose VM has at least that much memory. When it is off, a job that names a size is refused before start.
+Lets Linux, Windows and macOS jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size becomes the job's memory limit, and a size no server can hold is refused before start. On Windows it asks for a host whose VM meets the requested size. On macOS, a request may ask for up to 6144 MiB and uses the fixed-size VM. When it is off, a job that names a size is refused before start.
 
 Default: `false`.
 
@@ -362,38 +354,6 @@ Lets a job include files Git ignores, when the caller names them one by one. Up 
 Default: `false`. It applies to every project; there is no per-project override.
 
 Turn it on if a build needs a generated or local file that your `.gitignore` excludes, such as a local configuration file. Keep it off if your ignored files might hold secrets.
-
-### `/windows_runners`
-
-The Windows machines Remote Builds can send Windows jobs to, in the order to try them. Each entry has:
-
-- `name`: a unique name for the runner, made of letters, digits, `.`, `_` and `-`.
-- `host`: the machine's host name or address.
-- `port`: the SSH port. Default `22`.
-- `user`: the runner's dedicated account on that machine.
-- `host_key`: the machine's SSH host public key, as one OpenSSH line such as `ssh-ed25519 AAAA...`. Remote Builds refuses to connect if the machine presents any other key.
-- `instance`: the runner instance name used when the runner was installed (letters, digits, `_` and `-`).
-- `state_root`: the runner's state folder on that machine, as an absolute path or a drive-letter path with forward slashes, such as `C:/ProgramData/MotorRunner/state`.
-- `max_concurrent`: how many jobs to send to this runner at once. Default `1`.
-
-Default: empty, so Windows jobs are refused as `platform_unsupported`. Changes apply after Remote Builds restarts.
-
-Set it when you have installed a Windows runner and want agents or `ck motor run --platform windows` to use it. The runner's account must accept Remote Builds' signing key; see [Set up the runner key](#set-up-the-runner-key). Copy `host_key` from the machine itself, not from a first connection you haven't verified.
-
-### `/macos_runner`
-
-The Mac Remote Builds sends macOS jobs to. It has:
-
-- `host`: the Mac's host name or address.
-- `port`: the SSH port. Default `22`.
-- `user`: must be `motor`, the account motor's macOS runner installer creates.
-- `host_key`: the Mac's SSH host public key, as one OpenSSH line. Remote Builds refuses to connect if the Mac presents any other key.
-- `instance`: the runner instance name used when the runner was installed. It must differ from every Windows runner's `instance`.
-- `state_root`: the runner's state folder on the Mac, as an absolute path.
-
-Default: not set, so macOS jobs are refused as `platform_unsupported`. Changes apply after Remote Builds restarts.
-
-Set it when you have installed motor's macOS runner on a Mac and want agents or `ck motor run --platform macos` to use it. The `motor` account must accept Remote Builds' signing key; see [Set up the runner key](#set-up-the-runner-key).
 
 ### `/worktree_roots`
 
@@ -419,7 +379,7 @@ Main options:
 
 - `--platform linux|windows|macos`: where to run. Default `linux`.
 - `--vcpus N`: vCPUs to reserve. Default: the runner's default.
-- `--memory N`: memory in GiB. On Linux, the job's memory limit; on Windows, the smallest VM size to accept. Not supported on macOS. Needs [`/memory_sizes`](#/memory_sizes).
+- `--memory N`: memory in GiB. On Linux, the job's memory limit; on Windows, the smallest VM size to accept; on macOS, up to 6 GiB (6144 MiB), without resizing the VM. Needs [`/memory_sizes`](#/memory_sizes).
 - `--timeout SECONDS`: stop the command after this long. Default 3600, at most 7200, or lower if [`/direct_exec_max_timeout_secs`](#/direct_exec_max_timeout_secs) says so.
 - `--net`: allow outbound internet access (Linux only). Needs [`/network_routing`](#/network_routing).
 - `--cwd PATH`: the folder to run in. Its Git checkout is the one sent. Default: the current folder.
@@ -503,7 +463,7 @@ ck motor cancel 2f6c1e4a-8d3b-4f7a-9c21-5b0e7d9a1c34
 For Remote Builds' own health report, run `ck health motor`. The report never contacts a server when you ask for it: Remote Builds checks in the background every 15 seconds, and the report shows the latest result. A typical line looks like this:
 
 ```text
-my-laptop: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: not set up on this machine; macos: not set up on this machine
+my-laptop: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: available (requests accepted); macos: available (requests accepted)
 ```
 
 It reports:
@@ -511,18 +471,18 @@ It reports:
 - **Daemon:** whether the module is running and connected to the CortexKit daemon.
 - **Broker:** whether CortexKit's broker answers this computer.
 - **Sign-in:** whether your CortexKit account is signed in on this computer.
-- **Each platform** (`linux`, `windows`, `macos`): `available`, `busy` (jobs are waiting for a machine) or `unavailable`, with a reason. For Linux, "available (requests accepted)" means the broker accepts requests from this computer; it doesn't promise a free server. A platform you haven't configured says "not set up on this machine".
+- **Each platform** (`linux`, `windows`, `macos`): `available`, `busy` (jobs are waiting for a machine) or `unavailable`, with a reason. On every platform, "available (requests accepted)" means the broker accepts this computer's CortexKit account credentials. It does not mean the account is eligible for that platform or that capacity is available. A current placement or capacity wait from this computer makes that platform busy.
 - **Your jobs:** how many of this computer's jobs are running or waiting for capacity on each platform. Jobs whose state couldn't be confirmed are counted separately, with a hint to check them with `ck motor attach JOB_ID --status`.
 
 The report turns unhealthy when background checks keep failing or haven't succeeded for two minutes. When it is unhealthy, the reason comes first in the line.
 
 ### Common problems
 
-**"sign-in: not signed in; sign in with ck", or Linux is unavailable.** Run `ck account login`, then try again.
+**"sign-in: not signed in; sign in with ck", or a platform is unavailable.** Run `ck account login`, then try again.
 
 **"broker unavailable" or "broker connection not confirmed".** Your computer can't reach CortexKit's broker. Check your network connection and try again.
 
-**"windows: not set up on this machine" or "macos: not set up on this machine".** No runner is configured for that platform. Add [`/windows_runners`](#/windows_runners) or [`/macos_runner`](#/macos_runner) to your settings, or run the job on Linux.
+**`hosted_platform_unsupported` or `hosted_no_host_fits`.** The broker could not place the requested platform for your account, or no eligible host fits the requested size. These refusals happen before upload. The detail retains the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or fall back to SSH.
 
 **`ck motor run` is refused straight away.** Direct runs are off by default. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
 
@@ -542,9 +502,9 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **An `--env` variable is refused.** The name isn't a forwarded build variable, or it looks like a secret. Set the variable inside the command instead, for example `ck motor run -- 'export MY_FLAG=1 && make test'`.
 
-**`unreachable` for a Windows or macOS job.** Remote Builds couldn't complete the connection to your runner, and no command was sent, so it is safe to retry. The refusal names the runner. Check that the machine is on and reachable over SSH, that `host_key` matches the machine's current host key, and that the runner account accepts Remote Builds' signing key.
+**`unreachable` for a Windows or macOS job.** Remote Builds could not reach the broker or the selected registered host before Run. The refusal detail identifies the hosted connection failure. Remote Builds does not try SSH. This is a before-start refusal, so it is safe to retry.
 
-**`runner_authentication_failed`.** Remote Builds couldn't sign in to your Windows or macOS runner with its signing key from the CortexKit credential vault: the key may be missing, or the vault may have refused or not yet approved its use. Fix the vault grant; Remote Builds tries again on its own, without a restart.
+**`runner_authentication_failed`.** For a broker-placed job, authentication to the broker or registered host failed; the refusal detail starts with a hosted code. Run `ck account login` when the detail is `hosted_account_auth_required`. A stored direct-Linux job can instead report a missing runner key or a refused vault grant; repair that existing credential or grant. New Windows and macOS jobs do not use the runner signing key.
 
 **`git` fails inside a Windows job with "not a git repository".** Windows checkouts have no `.git` folder. Run Git commands on Linux or on your computer, and use `CK_REMOTE_SOURCE_COMMIT` if the build needs the commit.
 
@@ -562,9 +522,9 @@ A job refused before start never ran. The most common reasons:
 | `snapshot_failed` | The snapshot couldn't be captured, or untracked files are over 2 GiB. |
 | `workspace_key_rejected` | The checkout, working folder or a sibling path isn't allowed. |
 | `network_unsupported` | The job asked for network that isn't available. |
-| `platform_unsupported` | The requested platform isn't set up. |
+| `platform_unsupported` | The broker cannot place the requested platform for your account, or the selected runner does not serve it. |
 | `request_rejected` | The request isn't allowed, for example a memory size no server can hold or a direct run without an allowed timeout. |
-| `runner_authentication_failed` | Remote Builds couldn't sign in to the runner. |
+| `runner_authentication_failed` | Authentication to the broker or registered host failed, or a stored direct-Linux job could not use its runner credential. |
 | `transfer_interrupted` | The upload was cut off or stalled. |
 | `runner_disk_full` | The runner is low on disk space. |
 | `runner_draining` | The runner is shutting down for maintenance. |

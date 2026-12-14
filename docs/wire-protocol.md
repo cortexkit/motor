@@ -1,10 +1,13 @@
 # Contract: the wire protocol
 
-`ck-motor` and `motor-runner` talk over one framed protocol, version 1. The
-client runs `motor-runner connect` over SSH, which bridges to the runner's Unix
-socket; operators use the same socket for `drain` and `resume`. This contract
-defines the framing, the frames, the closed vocabularies, and the rules for
-deciding whether a command ran.
+`ck-motor` and `motor-runner` talk over one framed protocol, version 1. For a
+broker-placed registered host, `ck-motor` connects over TLS to `motor-host`,
+checks the TLS public-key pin in the broker's grant, and presents the lease;
+`motor-host` relays the protocol to its runner. The provider's SSH proxy is only
+for Linux overflow sandboxes, which `ck-motor` reaches with credentials from the
+lease. Operators use the runner's local socket for `drain` and `resume`. This
+contract defines the framing, the frames, the closed vocabularies, and the rules
+for deciding whether a command ran.
 
 Two layers share these words:
 
@@ -257,8 +260,9 @@ before-start refusal. Tests: `upload_stall_bound_ignores_heartbeats_and_empty_ch
 `output_handle_failure_stops_and_reaps_unreleased_execution`,
 `partial_release_failure_stops_and_reaps_without_no_start_claim`.
 
-Authentication refusals use `runner_authentication_failed` and put the exact
-safe fault code in detail. The known codes are `runner_credential_unavailable`,
+Authentication refusals from the connector for stored direct-Linux jobs use
+`runner_authentication_failed` and put the exact safe fault code in detail. The
+known codes are `runner_credential_unavailable`,
 `runner_credential_missing`, `runner_credential_grant_refused`,
 `runner_agent_start_failed`, `runner_agent_stopped`, `runner_ssh_config_invalid`,
 `runner_sign_invalid_response`, `runner_sign_missing`,
