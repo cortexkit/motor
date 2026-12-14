@@ -14,7 +14,7 @@ use subc_config::{
     ValidationContext,
 };
 
-use crate::{config::SettingsError, Config, WindowsRunner};
+use crate::{config::SettingsError, Config};
 
 pub(crate) struct Declaration {
     user_file: String,
@@ -33,7 +33,6 @@ struct Settings {
     memory_sizes: bool,
     allow_named_ignored_files: bool,
     worktree_roots: Vec<PathBuf>,
-    windows_runners: Vec<WindowsRunner>,
 }
 
 impl Declaration {
@@ -162,7 +161,6 @@ fn config(effective: Value, launch: &Config) -> Result<Config, SettingsError> {
         memory_sizes: settings.memory_sizes,
         allow_named_ignored_files: settings.allow_named_ignored_files,
         worktree_roots: settings.worktree_roots,
-        windows_runners: settings.windows_runners,
         ..launch.clone()
     };
     config.validate_settings()?;
@@ -190,7 +188,7 @@ fn review_fields(
     request: &ConfigReviewRequest,
     tuple: &ReviewedTuple,
 ) -> Vec<FieldChange> {
-    use ApplyKind::{Live, ModuleRestart};
+    use ApplyKind::Live;
     // Arrays are replaced as one field.
     let paths = [
         ("/admit_direct_exec", Live),
@@ -199,7 +197,6 @@ fn review_fields(
         ("/memory_sizes", Live),
         ("/allow_named_ignored_files", Live),
         ("/worktree_roots", Live),
-        ("/windows_runners", ModuleRestart),
     ];
     paths
         .into_iter()
@@ -235,9 +232,6 @@ mod tests {
     use serde_json::json;
     use subc_client_rs::config::{ConfigLayer, ConfigStatus, ConfigView};
 
-    const HOST_KEY: &str =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOQbca4geGC+qIj32MrwVGGuBxvSCm8EsEMRT41+YEW8";
-
     fn declaration() -> Declaration {
         Declaration::new(
             "/config/cortexkit/motor.jsonc".into(),
@@ -265,10 +259,6 @@ mod tests {
             ),
             &Config::default(),
         )
-    }
-
-    fn windows_runner() -> Value {
-        json!({"name":"desk","host":"desk.example","user":"runner","host_key":HOST_KEY,"instance":"win","state_root":"C:/runner/state"})
     }
 
     #[test]
@@ -338,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn review_distinguishes_live_settings_from_restart_fields_and_reports_sources() {
+    fn review_reports_live_settings_and_their_sources() {
         let declaration = declaration();
         let default = declaration.tuple("motor", &[]).unwrap();
         assert_eq!(
@@ -356,7 +346,6 @@ mod tests {
             &declaration,
             json!({
                 "allow_named_ignored_files":false,
-                "windows_runners":[windows_runner()],
             }),
             Some(base),
         );
@@ -368,10 +357,7 @@ mod tests {
             .collect();
         assert_eq!(
             these,
-            [
-                ("/allow_named_ignored_files", ApplyKind::Live, Layer::User),
-                ("/windows_runners", ApplyKind::ModuleRestart, Layer::User),
-            ]
+            [("/allow_named_ignored_files", ApplyKind::Live, Layer::User)]
         );
     }
 
@@ -381,10 +367,7 @@ mod tests {
         let file = scratch.join("motor.jsonc");
         std::fs::write(
             &file,
-            format!(
-                "// comments are allowed\n{{\"admit_direct_exec\": true, \"windows_runners\": [{}],}}",
-                windows_runner()
-            ),
+            "// comments are allowed\n{\"admit_direct_exec\": true,}",
         )
         .unwrap();
         check_file(&file).unwrap();

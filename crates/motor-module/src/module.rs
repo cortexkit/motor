@@ -144,9 +144,6 @@ pub const OPERATIONS: &[&str] = &[
     "workspace.drop",
 ];
 
-/// Advertised only when the Windows runner is configured; AFT sends
-/// `runon: "windows"` only to a module that lists it. The daemon refuses a
-/// module's HELLO unless every capability is spelled `<name>/v<N>`.
 pub(crate) const WINDOWS_CAPABILITY: &str = "exec-remote-windows/v1";
 pub(crate) const MACOS_CAPABILITY: &str = "exec-remote-macos/v1";
 pub(crate) const NETWORK_CAPABILITY: &str = "exec-remote-net/v1";
@@ -182,6 +179,7 @@ fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
     let mut provides = vec![
         CAPABILITY.into(),
         MACOS_CAPABILITY.into(),
+        WINDOWS_CAPABILITY.into(),
         FLOW_SCOPES_CAPABILITY.into(),
         RETURN_CAPABILITY.into(),
         RETURN_CHUNKED_CAPABILITY.into(),
@@ -199,9 +197,6 @@ fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
         }
         if config.allow_named_ignored_files {
             provides.push(cortexkit_exec_remote_types::NAMED_IGNORED_FILES_CAPABILITY.into());
-        }
-        if !config.windows_runners.is_empty() {
-            provides.push(WINDOWS_CAPABILITY.into());
         }
         if config.network_routing {
             provides.push(NETWORK_CAPABILITY.into());
@@ -384,7 +379,6 @@ struct Managed {
 
 struct AppliedSettings {
     config: Config,
-    pending_restart: Vec<&'static str>,
 }
 pub(crate) fn module_data_dir(module_id: &str) -> io::Result<PathBuf> {
     Ok(crate::config::data_home()?
@@ -441,7 +435,7 @@ impl Handler {
     }
 
     pub fn new(config: Config) -> Self {
-        let health_cache = crate::health_cache::HealthCache::new(config.clone());
+        let health_cache = crate::health_cache::HealthCache::default();
         Self {
             config,
             managed: None,
@@ -728,7 +722,6 @@ impl Handler {
             let mut last_account_check = None;
             loop {
                 interval.tick().await;
-                let windows = motor.windows_health().await;
                 let jobs = tokio::time::timeout(
                     crate::health_cache::SAMPLE_TIMEOUT,
                     motor.machine_jobs_health(),
@@ -757,7 +750,6 @@ impl Handler {
                     account.as_ref().map(Option::is_some),
                     tokio::time::Instant::now(),
                 );
-                cache.windows = windows;
                 cache.jobs = jobs;
                 if let Some(account) = account {
                     cache.account = account;
@@ -1200,7 +1192,7 @@ impl ModuleHandler for Handler {
             .managed
             .as_ref()
             .ok_or_else(|| vec!["managed settings are not enabled".into()])?;
-        let mut config =
+        let config =
             managed
                 .declaration
                 .candidate(&self.module_id, view.effective, &self.config)?;
@@ -1209,23 +1201,11 @@ impl ModuleHandler for Handler {
             .get()
             .ok_or_else(|| vec!["module storage is unavailable".into()])?;
         let _catalog = managed.catalog.lock().await;
-        let (first, old_capabilities, pending_restart) = {
+        let (first, old_capabilities) = {
             let applied = managed.applied.lock().unwrap();
-            let mut pending = Vec::new();
-            if let Some(current) = &*applied {
-                // Connectors and Windows placement slots belong to the process
-                // that opened storage, so keep its endpoints until restart.
-                if config.windows_runners != current.config.windows_runners {
-                    pending.push("/windows_runners");
-                    config
-                        .windows_runners
-                        .clone_from(&current.config.windows_runners);
-                }
-            }
             (
                 applied.is_none(),
                 capabilities(applied.as_ref().map(|current| &current.config)),
-                pending,
             )
         };
         let new_capabilities = capabilities(Some(&config));
@@ -1245,10 +1225,8 @@ impl ModuleHandler for Handler {
                     )]
                 })?;
         }
-        self.health_cache.lock().unwrap().config = config.clone();
         *managed.applied.lock().unwrap() = Some(AppliedSettings {
             config: config.clone(),
-            pending_restart,
         });
         if first {
             self.start_storage(root.clone(), config);
@@ -1364,11 +1342,14 @@ impl ModuleHandler for Handler {
         if let Some(serde_json::Value::Object(metrics)) = report.metrics.as_mut() {
             if let Some(settings) = &self.managed {
                 let applied = settings.applied.lock().unwrap();
-                metrics.insert("settings".into(), json!({
-                    "applied": applied.is_some(),
-                    "pending_restart": applied.as_ref().map_or(&[][..], |settings| &settings.pending_restart),
-                    "error": *settings.delivery_error.lock().unwrap(),
-                }));
+                metrics.insert(
+                    "settings".into(),
+                    json!({
+                        "applied": applied.is_some(),
+                        "pending_restart": [],
+                        "error": *settings.delivery_error.lock().unwrap(),
+                    }),
+                );
             }
             metrics.insert("request_pools".into(), self.pool_metrics());
             metrics.insert(
@@ -1649,9 +1630,7 @@ pub(crate) async fn status_reply(
             if let Some(wait) = state.placement_wait_ms {
                 value["placement_wait_ms"] = wait.into();
             }
-        } else if !motor.direct_awaiting_placement(id) {
-            // A Windows or macOS job still choosing a runner has no placement
-            // yet, so it reports neither a runner nor a placement wait.
+        } else {
             if let Some(instance) = motor.direct_placement(id) {
                 value["placement"] = instance.into();
             }

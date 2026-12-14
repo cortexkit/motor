@@ -328,7 +328,6 @@ impl Line {
             .as_ref()
             .filter(|_| job.build_server_job_id.is_none());
         let hosted_place = hosted.and_then(|r| r.placement.as_ref()).map(hosted_place);
-        let windows = job.windows_runner.as_ref();
         let granted = hosted_place
             .as_ref()
             .filter(|place| Some(*place) == pending.lease_place.as_ref())
@@ -351,18 +350,13 @@ impl Line {
                 .caller
                 .or_else(|| job.direct_secret_hash.is_some().then(|| "direct".into())),
             project: pending.project,
-            platform: pending.platform.or_else(|| {
-                if job.hosted.is_some() {
-                    Some(Platform::Linux)
-                } else {
-                    windows.map(|_| Platform::Windows)
-                }
-            }),
+            platform: pending
+                .platform
+                .or_else(|| job.platform())
+                .or_else(|| job.hosted.is_some().then_some(Platform::Linux)),
             place: hosted_place.or_else(|| {
-                windows
-                    .map(|runner| &runner.name)
-                    .filter(|name| !name.is_empty())
-                    .or(job.runner_instance.as_ref())
+                job.runner_instance
+                    .as_ref()
                     .filter(|name| !name.is_empty())
                     .cloned()
             }),

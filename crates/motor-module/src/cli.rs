@@ -274,8 +274,18 @@ fn parse_args_checked(args: &[String], wsl: &crate::wsl::Checks) -> Result<Invoc
                     return Err("--boat-only requires a Linux job".into());
                 }
             }
-            if parsed.platform == Some(motor_protocol::Platform::Macos) && parsed.allow_spill {
-                return Err("--platform macos cannot be combined with --allow-spill".into());
+            if parsed.allow_spill {
+                match parsed.platform {
+                    Some(motor_protocol::Platform::Macos) => {
+                        return Err("--platform macos cannot be combined with --allow-spill".into())
+                    }
+                    Some(motor_protocol::Platform::Windows) => {
+                        return Err(
+                            "--platform windows cannot be combined with --allow-spill".into()
+                        )
+                    }
+                    _ => {}
+                }
             }
             // Return-path validation canonicalizes Git paths. Defer it for a
             // WSL drive checkout so build_request reports the checkout refusal
@@ -1514,6 +1524,7 @@ async fn consume<C: ExecClient + ?Sized>(
                     if admitted || status.waiting_on.as_deref().is_some_and(|waiting| {
                         waiting.starts_with(crate::hosted::LEASE_WAIT_LABEL)
                             || waiting.starts_with(crate::hosted::MACOS_LEASE_WAIT_LABEL)
+                            || waiting.starts_with(crate::hosted::WINDOWS_LEASE_WAIT_LABEL)
                             || waiting == crate::hosted::WORKSPACE_BUSY_LABEL
                     }) {
                         queue_display.observe(&status, err);
@@ -3751,42 +3762,6 @@ mod tests {
             let mut err = Vec::new();
             assert_eq!(settle(&terminal, &mut err), EXIT_REFUSED);
             assert_eq!(String::from_utf8(err).unwrap(), line);
-        }
-    }
-
-    #[test]
-    fn unreachable_direct_runner_names_the_endpoint_and_safe_retry_on_one_line() {
-        let id = Uuid::now_v7();
-        for (platform, endpoint, limit, expected) in [
-            (
-                "Windows",
-                "windows-dev",
-                crate::motor::WINDOWS_PROBE_TIMEOUT,
-                "the Windows runner at windows-dev didn't answer within 3 s; the job never ran, so it is safe to retry",
-            ),
-            (
-                "Windows",
-                "windows-legacy",
-                crate::transport::HANDSHAKE_TIMEOUT,
-                "the Windows runner at windows-legacy didn't answer within 15 s; the job never ran, so it is safe to retry",
-            ),
-        ] {
-            let terminal = TerminalRecord::new(
-                id,
-                Outcome::RefusedBeforeStart {
-                    reason: RefusalReason::Unreachable,
-                },
-                0,
-                0,
-                0,
-            )
-            .with_refusal_detail(crate::transport::direct_unreachable_detail(platform, endpoint, limit));
-            let mut err = Vec::new();
-            assert_eq!(settle(&terminal, &mut err), EXIT_REFUSED);
-            assert_eq!(
-                String::from_utf8(err).unwrap(),
-                format!("ck motor run: refused before start: unreachable: {expected} (job_id={id})\n")
-            );
         }
     }
 

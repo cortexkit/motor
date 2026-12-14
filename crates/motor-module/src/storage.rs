@@ -80,12 +80,8 @@ pub(crate) struct Job {
     pub gate_job: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_instance: Option<String>,
-    /// Snapshot the endpoint as well as the instance: names can repeat across hosts,
-    /// and reordering or editing configuration must not move an admitted job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub windows_runner: Option<crate::WindowsRunner>,
-    /// Whether a direct job committed a Run to any runner endpoint.
-    /// Missing on older records: an absent marker does not prove no Run was sent.
+    /// Legacy direct Windows jobs used this marker. Do not send their follow-ups
+    /// to Linux even if the old instance name matches the Linux instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) direct_run_committed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,11 +104,8 @@ pub(crate) struct Job {
     pub retain_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_key: Option<String>,
-    /// Runner job ID for a Windows retry after a withdrawal or a proven
-    /// before-start refusal. The runner retains the old ID and would replay
-    /// its outcome; the caller continues to use the original job ID.
-    /// Older records also used this field for Linux jobs resubmitted after
-    /// a failed attempt to spill to a hosted runner.
+    /// Runner job ID for a legacy resubmission. The caller continues to use
+    /// the original job ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_server_job_id: Option<Uuid>,
     /// Why a legacy repository-routed job was
@@ -145,7 +138,6 @@ impl PartialEq for Job {
             direct_secret_hash,
             gate_job,
             runner_instance,
-            windows_runner,
             direct_run_committed,
             attribution,
             queue_wait_limit_s,
@@ -171,7 +163,6 @@ impl PartialEq for Job {
             && direct_secret_hash == &other.direct_secret_hash
             && gate_job == &other.gate_job
             && runner_instance == &other.runner_instance
-            && windows_runner == &other.windows_runner
             && direct_run_committed == &other.direct_run_committed
             && attribution == &other.attribution
             && queue_wait_limit_s == &other.queue_wait_limit_s
@@ -207,39 +198,42 @@ impl Job {
                 && (state.finish_done || state.billing != crate::BillingStatus::Pending)
         })
     }
-    pub(crate) fn direct_run_unsent(&self) -> bool {
-        if self.hosted.is_some()
-            || self.remote_terminal.is_some()
-            || self.direct_run_committed == Some(true)
-            || self
-                .submission
+    pub(crate) fn platform(&self) -> Option<Platform> {
+        let lease = self
+            .hosted
+            .as_ref()
+            .filter(|_| self.build_server_job_id.is_none())
+            .and_then(|route| route.lease_request.as_ref());
+        match lease.map(|lease| lease.platform.as_str()) {
+            Some("windows-x64") => Some(Platform::Windows),
+            Some("macos-arm64") => Some(Platform::Macos),
+            Some("linux-x64") => Some(Platform::Linux),
+            _ => self
+                .resume
                 .as_ref()
-                .is_some_and(|record| record.run_sent || record.accepted.is_some())
-        {
-            return false;
+                .and_then(|resume| resume["request"]["platform"].as_str())
+                .and_then(|platform| match platform {
+                    "windows" => Some(Platform::Windows),
+                    "macos" => Some(Platform::Macos),
+                    "linux" => Some(Platform::Linux),
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.submission
+                        .as_ref()?
+                        .accepted
+                        .as_ref()?
+                        .platform
+                        .clone()
+                }),
         }
-        // Older keyed Windows records can prove the same thing when they pin
-        // a Windows route. An instance name alone does not identify the old
-        // platform if configuration has changed.
-        self.direct_run_committed == Some(false)
-            || (self.windows_runner.is_some() && self.submission.is_some())
     }
-    /// A Windows or macOS job that is still choosing a runner: this record was
-    /// created with the Run marker and no Run has been committed on any runner.
-    /// No runner can report such a job, and the runner it is bound to has not
-    /// accepted it. Older records without the marker never match, because they
-    /// cannot prove that no Run was sent.
-    pub(crate) fn direct_awaiting_placement(&self) -> bool {
-        self.direct_run_committed == Some(false) && self.direct_run_unsent()
+
+    pub(crate) fn retired_direct_windows(&self) -> bool {
+        (self.hosted.is_none() || self.build_server_job_id.is_some())
+            && (self.direct_run_committed.is_some() || self.platform() == Some(Platform::Windows))
     }
-    pub(crate) fn direct_placement_local_terminal(&self) -> bool {
-        self.local_terminal.as_ref().is_some_and(|terminal| {
-            self.direct_run_unsent()
-                || (self.windows_runner.is_some()
-                    && terminal.outcome == Outcome::Cancelled
-                    && terminal.ran == Some(Ran::None))
-        })
-    }
+
     fn record_placement_terminal(&mut self, terminal: TerminalRecord) {
         self.resume = None;
         self.local_terminal = Some(terminal);
@@ -355,7 +349,6 @@ impl Job {
             && self.remote_terminal.is_none()
             && !self.gate_job
             && self.runner_instance.is_none()
-            && self.windows_runner.is_none()
             && self.direct_run_committed.is_none()
             && self.attribution.is_none()
             && self.terminal_observed_at_ms.is_none()
@@ -1031,47 +1024,6 @@ impl Storage {
             state.verified_tips.insert(repository, tip);
         })
     }
-    pub(crate) fn bind_windows(&self, id: Uuid, runner: crate::WindowsRunner) -> io::Result<()> {
-        self.update(|state| {
-            let job = Arc::make_mut(state.jobs.get_mut(&id).expect("job exists before binding"));
-            job.runner_instance = Some(runner.instance.clone());
-            job.windows_runner = Some(runner);
-        })
-    }
-
-    pub(crate) fn bind_windows_retry(
-        &self,
-        id: Uuid,
-        runner: crate::WindowsRunner,
-        destination: Option<Uuid>,
-        remaining_s: u64,
-    ) -> io::Result<()> {
-        self.update(|state| {
-            let job = Arc::make_mut(state.jobs.get_mut(&id).expect("job exists before retry"));
-            job.runner_instance = Some(runner.instance.clone());
-            job.windows_runner = Some(runner);
-            if let Some(destination) = destination {
-                job.build_server_job_id = Some(destination);
-            }
-            // Keep both durable Run markers. A rebind never erases a prior
-            // commitment, even after a refusal allows another attempt.
-            job.queue_wait_limit_s = remaining_s;
-        })
-    }
-
-    pub(crate) fn reset_direct_placement(
-        &self,
-        id: Uuid,
-        instance: String,
-        windows: Option<crate::WindowsRunner>,
-    ) -> io::Result<()> {
-        self.update(|state| {
-            let job = Arc::make_mut(state.jobs.get_mut(&id).expect("recovered job exists"));
-            job.runner_instance = Some(instance);
-            job.windows_runner = windows;
-        })
-    }
-
     pub fn job(&self, id: Uuid) -> Option<Job> {
         self.state
             .lock()
@@ -1197,6 +1149,7 @@ impl Storage {
     /// goes to the job's hosted route: a spilled job that came back to the build
     /// server keeps its hosted record, and marking that record as sent would make
     /// hosted settlement treat the build-server run as a hosted one.
+    #[cfg(test)]
     pub(crate) fn run_sent(&self, id: Uuid, hosted: bool) -> io::Result<()> {
         self.commit_run(id, hosted, false).map(|_| ())
     }
@@ -1208,9 +1161,6 @@ impl Storage {
                 let job = Arc::make_mut(state.jobs.entry(id).or_default());
                 if let Some(route) = job.hosted.as_mut().filter(|_| hosted) {
                     route.mark_run_sent();
-                }
-                if !hosted && job.direct_run_committed.is_some() {
-                    job.direct_run_committed = Some(true);
                 }
                 if let Some(record) = job.submission.as_mut() {
                     record.run_sent = true;
@@ -1350,21 +1300,14 @@ impl Storage {
         runner_instance: Option<String>,
         gate_job: bool,
     ) -> io::Result<()> {
-        self.create_authorized(
-            id,
-            wait,
-            attribution,
-            (runner_instance, false),
-            gate_job,
-            None,
-        )
+        self.create_authorized(id, wait, attribution, runner_instance, gate_job, None)
     }
     pub fn create_authorized(
         &self,
         id: Uuid,
         wait: u64,
         attribution: Option<JobAttribution>,
-        (runner_instance, track_direct_run): (Option<String>, bool),
+        runner_instance: Option<String>,
         gate_job: bool,
         direct_secret_hash: Option<[u8; 32]>,
     ) -> io::Result<()> {
@@ -1376,7 +1319,6 @@ impl Storage {
                     attribution,
                     runner_instance,
                     direct_secret_hash,
-                    direct_run_committed: track_direct_run.then_some(false),
                     ..Job::default()
                 })
             });
@@ -1488,7 +1430,7 @@ impl Storage {
     pub fn cancel(&self, id: Uuid, pending: bool) -> io::Result<()> {
         self.update(|s| {
             let job = Arc::make_mut(s.jobs.entry(id).or_default());
-            let completed = job.hosted_cancel_complete() || job.direct_placement_local_terminal();
+            let completed = job.hosted_cancel_complete();
             job.pending_cancel = pending && !completed;
             if job.pending_cancel {
                 job.retain_until_ms = Some(
@@ -1562,40 +1504,6 @@ impl Storage {
             job.resume = None;
             job.terminal_observed_at_ms.get_or_insert(now_ms());
         })
-    }
-    pub(crate) fn cancel_windows_placement(&self, terminal: TerminalRecord) -> io::Result<()> {
-        self.update(|s| {
-            let job = Arc::make_mut(s.jobs.get_mut(&terminal.job_id).expect("bound Windows job"));
-            job.record_placement_terminal(terminal);
-        })
-    }
-    pub(crate) fn recover_unstarted_direct(
-        &self,
-        id: Uuid,
-        requested_cancel: bool,
-    ) -> io::Result<Option<TerminalRecord>> {
-        let mut terminal = None;
-        self.update_when(
-            |s| s.jobs.get(&id).is_some_and(|job| job.direct_run_unsent()),
-            |s| {
-                let job = Arc::make_mut(s.jobs.get_mut(&id).unwrap());
-                // Serialize cancellation and reattach so neither replaces a
-                // terminal the other already recorded.
-                let record = job.local_terminal.clone().unwrap_or_else(|| {
-                    let outcome = if requested_cancel || job.pending_cancel {
-                        Outcome::Cancelled
-                    } else {
-                        Outcome::RefusedBeforeStart {
-                            reason: RefusalReason::LostToRestart,
-                        }
-                    };
-                    TerminalRecord::new(id, outcome, 0, 0, 0).with_ran(Ran::None)
-                });
-                job.record_placement_terminal(record.clone());
-                terminal = Some(record);
-            },
-        )?;
-        Ok(terminal)
     }
     pub(crate) fn remote_terminal(&self, terminal: TerminalRecord) -> io::Result<()> {
         self.update(|s| {

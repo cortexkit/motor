@@ -171,81 +171,6 @@ async fn two_ssh_runs_share_one_master_and_one_vault_sign() {
         );
         assert_eq!(vault.signs.load(Ordering::SeqCst), 1);
     }
-    // A Windows endpoint must not inherit the legacy endpoint or its master.
-    connector
-        .credentials
-        .current
-        .lock()
-        .unwrap()
-        .endpoint
-        .as_mut()
-        .unwrap()
-        .hostname = "192.0.2.99".into();
-    let mut windows = crate::WindowsRunner {
-        name: "portable".into(),
-        host: "127.0.0.1".into(),
-        port,
-        user: std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| {
-                String::from_utf8(
-                    std::process::Command::new("id")
-                        .arg("-un")
-                        .output()
-                        .unwrap()
-                        .stdout,
-                )
-                .unwrap()
-                .trim()
-                .into()
-            }),
-        host_key: host.public_key().to_openssh().unwrap(),
-        ..Default::default()
-    };
-    let pin = WindowsPin::new(&windows).unwrap();
-    let reply = windows_ssh_command(
-        OsStr::new("ssh"),
-        &windows,
-        &agent.socket,
-        &agent.identity,
-        &pin.0,
-    )
-    .arg("printf windows-endpoint")
-    .output()
-    .await
-    .unwrap();
-    assert!(
-        reply.status.success(),
-        "Windows endpoint must not use legacy host"
-    );
-    assert_eq!(reply.stdout, b"windows-endpoint");
-    assert_eq!(
-        vault.signs.load(Ordering::SeqCst),
-        2,
-        "Windows auth must use the vault, not the legacy master"
-    );
-    let wrong_host =
-        ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap();
-    windows.host_key = wrong_host.public_key().to_openssh().unwrap();
-    let wrong_pin = WindowsPin::new(&windows).unwrap();
-    let reply = windows_ssh_command(
-        OsStr::new("ssh"),
-        &windows,
-        &agent.socket,
-        &agent.identity,
-        &wrong_pin.0,
-    )
-    .arg("printf must-not-run")
-    .output()
-    .await
-    .unwrap();
-    assert!(!reply.status.success(), "a wrong host pin must refuse");
-    assert!(reply.stdout.is_empty());
-    assert_eq!(
-        vault.signs.load(Ordering::SeqCst),
-        2,
-        "reject the host before vault authentication"
-    );
     connector.shutdown().await;
     assert!(connector.master.lock().await.is_none());
     assert!(!runtime.exists());
@@ -253,57 +178,9 @@ async fn two_ssh_runs_share_one_master_and_one_vault_sign() {
     assert!(connector.connect(Uuid::now_v7()).await.is_err());
     assert_eq!(
         vault.signs.load(Ordering::SeqCst),
-        2,
+        1,
         "shutdown must fence new authentication"
     );
     server.kill().await.unwrap();
     server.wait().await.unwrap();
-}
-
-#[tokio::test]
-async fn explicit_endpoint_refusals_name_the_ssh_error() {
-    let scratch = SocketScratch::new("me");
-    let vault = FakeVault::new();
-    let mut connector =
-        SshConnector::initialize(Config::default(), scratch.path(), vault.resolver()).await;
-    // A fake ssh that fails the way a saturated uplink makes the real one
-    // fail, after some noise, with a trailing blank line.
-    let fake = scratch.join("ssh");
-    fs::write(
-        &fake,
-        "#!/bin/sh\necho 'debug1: earlier noise' >&2\necho 'Connection timed out during banner exchange' >&2\necho >&2\nexit 255\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    connector.ssh = fake.into_os_string();
-    let connector = Arc::new(connector);
-    let host_key =
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
-    let windows = crate::WindowsRunner {
-        name: "windows".into(),
-        host: "windows.example.invalid".into(),
-        user: "worker".into(),
-        host_key: host_key.into(),
-        instance: "windows".into(),
-        state_root: "/srv/windows".into(),
-        ..Default::default()
-    };
-    let open = |target: crate::config::RunnerTarget| {
-        let route = InstanceConnector {
-            connector: connector.clone(),
-            target,
-        };
-        async move { Channel::open_with_cause(&route, Uuid::now_v7(), HandshakeContext::TEST).await }
-    };
-    let Err((reason, detail)) = open(windows.target()).await else {
-        panic!("a failing ssh unexpectedly completed the handshake");
-    };
-    assert_eq!(reason, RefusalReason::Unreachable, "{detail}");
-    assert!(
-        detail.contains("ssh exited: Connection timed out during banner exchange"),
-        "{detail}"
-    );
-    assert!(!detail.contains("earlier noise"), "{detail}");
-    connector.shutdown().await;
 }

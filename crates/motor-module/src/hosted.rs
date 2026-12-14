@@ -584,6 +584,7 @@ pub(crate) const HOST_LOST_GRACE_S: u64 = 600;
 pub(crate) const CANCEL_ACKNOWLEDGED: &str = "hosted_cancel_acknowledged: awaiting runner terminal";
 pub(crate) const LEASE_WAIT_LABEL: &str = "a free Linux server";
 pub(crate) const MACOS_LEASE_WAIT_LABEL: &str = "a free macOS server";
+pub(crate) const WINDOWS_LEASE_WAIT_LABEL: &str = "a free Windows server";
 pub(crate) const WORKSPACE_BUSY_LABEL: &str = "an earlier job on this checkout";
 /// Status `waiting_on` while ck-motor has lost its host connection for a
 /// placed job and keeps reopening it.
@@ -812,6 +813,7 @@ fn lease_platform(platform: Option<&motor_protocol::Platform>) -> Result<&'stati
     match platform {
         None | Some(motor_protocol::Platform::Linux) => Ok("linux-x64"),
         Some(motor_protocol::Platform::Macos) => Ok("macos-arm64"),
+        Some(motor_protocol::Platform::Windows) => Ok("windows-x64"),
         _ => Err(Error::Rejected),
     }
 }
@@ -820,13 +822,22 @@ fn lease_platform(platform: Option<&motor_protocol::Platform>) -> Result<&'stati
 const LEASE_TIMEOUT_S: std::ops::RangeInclusive<u64> = 10..=21600;
 pub(crate) const BOAT_MAX_TIMEOUT_S: u64 = 7200;
 const LEASE_VCPUS: std::ops::RangeInclusive<u32> = 1..=64;
-const MACOS_VCPUS: u32 = 4;
+const FIXED_VM_VCPUS: u32 = 4;
 const MACOS_MEMORY_MIB: u64 = 6144;
+const WINDOWS_SMALL_MEMORY_MIB: u64 = 8192;
+const WINDOWS_LARGE_MEMORY_MIB: u64 = 16384;
+
+pub(crate) fn fixed_vm(platform: Option<&motor_protocol::Platform>) -> bool {
+    matches!(
+        platform,
+        Some(motor_protocol::Platform::Macos | motor_protocol::Platform::Windows)
+    )
+}
 
 /// The vCPU count a lease for `request` asks for.
 pub(crate) fn lease_vcpus(request: &RunRequest) -> u32 {
-    if request.platform == Some(motor_protocol::Platform::Macos) {
-        MACOS_VCPUS
+    if fixed_vm(request.platform.as_ref()) {
+        FIXED_VM_VCPUS
     } else {
         request.weight_hint.unwrap_or(2)
     }
@@ -844,11 +855,19 @@ pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
     {
         return Err(Error::RequestInvalid(RequestField::new("timeout_s")));
     }
-    if request.platform == Some(motor_protocol::Platform::Macos) {
-        if request.weight_hint.is_some_and(|vcpus| vcpus > MACOS_VCPUS) {
+    if fixed_vm(request.platform.as_ref()) {
+        if request
+            .weight_hint
+            .is_some_and(|vcpus| vcpus > FIXED_VM_VCPUS)
+        {
             return Err(Error::RequestInvalid(RequestField::new("vcpus")));
         }
-        if request.memory_mib.is_some_and(|mib| mib > MACOS_MEMORY_MIB) {
+        let max_memory = if request.platform == Some(motor_protocol::Platform::Windows) {
+            WINDOWS_LARGE_MEMORY_MIB
+        } else {
+            MACOS_MEMORY_MIB
+        };
+        if request.memory_mib.is_some_and(|mib| mib > max_memory) {
             return Err(Error::RequestInvalid(RequestField::new("memory_mib")));
         }
     } else {
@@ -879,16 +898,23 @@ pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
 }
 pub(crate) fn validation_detail(request: &RunRequest, error: Error) -> String {
     let macos = request.platform == Some(motor_protocol::Platform::Macos);
+    let windows = request.platform == Some(motor_protocol::Platform::Windows);
     let remedy = match error {
         Error::NoTimeout => "timeout_s: set a timeout in 10..=21600 seconds".into(),
         Error::RequestInvalid(Some(field)) if field.as_str() == "timeout_s" => {
             "set timeout_s in 10..=21600 seconds".into()
         }
         Error::RequestInvalid(Some(field)) if macos && field.as_str() == "vcpus" => {
-            format!("macOS supports at most {MACOS_VCPUS} vcpus")
+            format!("macOS supports at most {FIXED_VM_VCPUS} vcpus")
+        }
+        Error::RequestInvalid(Some(field)) if windows && field.as_str() == "vcpus" => {
+            format!("Windows supports at most {FIXED_VM_VCPUS} vcpus")
         }
         Error::RequestInvalid(Some(field)) if macos && field.as_str() == "memory_mib" => {
             format!("macOS supports memory_mib at most {MACOS_MEMORY_MIB} MiB")
+        }
+        Error::RequestInvalid(Some(field)) if windows && field.as_str() == "memory_mib" => {
+            format!("Windows supports memory_mib up to {WINDOWS_SMALL_MEMORY_MIB} or {WINDOWS_LARGE_MEMORY_MIB} MiB, depending on the VM")
         }
         Error::RequestInvalid(Some(field)) if field.as_str() == "vcpus" => {
             format!(
@@ -991,11 +1017,12 @@ fn resource_mismatch(
             range.contains(&claims.mem_mib) && body.mem_mib.is_none_or(|mib| claims.mem_mib >= mib),
             format!("{}..={}", range.start(), range.end()),
         )
-    } else if body.platform == "macos-arm64" {
-        // A macOS lease reserves an entire fixed-size VM, not a Linux memory limit.
+    } else if matches!(body.platform.as_str(), "macos-arm64" | "windows-x64") {
+        // A fixed-size VM lease reserves the requested size, not a Linux memory limit.
         (
-            claims.mem_mib == MACOS_MEMORY_MIB,
-            MACOS_MEMORY_MIB.to_string(),
+            body.mem_mib == Some(claims.mem_mib),
+            body.mem_mib
+                .map_or_else(|| "explicit VM memory".into(), |mib| mib.to_string()),
         )
     } else if let Some(stated) = body.mem_mib {
         // The broker raises stated memory to the host's default, clamped to
@@ -1174,10 +1201,16 @@ fn lease_body(
         timeout_s: request.timeout.ok_or(Error::NoTimeout)?,
         requester_jwk,
         allow_spill,
-        mem_mib: if request.platform == Some(motor_protocol::Platform::Macos) {
-            Some(MACOS_MEMORY_MIB)
-        } else {
-            request.memory_mib
+        mem_mib: match request.platform {
+            Some(motor_protocol::Platform::Macos) => Some(MACOS_MEMORY_MIB),
+            Some(motor_protocol::Platform::Windows) => Some(
+                if request.memory_mib.unwrap_or_default() <= WINDOWS_SMALL_MEMORY_MIB {
+                    WINDOWS_SMALL_MEMORY_MIB
+                } else {
+                    WINDOWS_LARGE_MEMORY_MIB
+                },
+            ),
+            _ => request.memory_mib,
         },
         placement: None,
         queue_key: None,
@@ -1821,7 +1854,11 @@ impl Client {
             .hosted
             .as_ref()
             .and_then(|state| state.avoid_host.clone());
-        let allow_spill = request.platform != Some(motor_protocol::Platform::Macos)
+        let fixed_vm = fixed_vm(request.platform.as_ref());
+        if fixed_vm && self.route.boat_only {
+            return Err(Error::Rejected);
+        }
+        let allow_spill = !fixed_vm
             && request.timeout.is_some_and(|s| s <= BOAT_MAX_TIMEOUT_S)
             && !job
                 .hosted
@@ -2034,8 +2071,8 @@ impl Client {
             storage
                 .hosted_update(id, |state| state.lease(&lease))
                 .map_err(|_| Error::Broker)?;
-            if boat && body.platform == "macos-arm64" {
-                // Keep the grant for settlement, but never connect to Boat for macOS.
+            if boat && fixed_vm {
+                // Keep the grant for settlement, but never connect to Boat for a fixed-size VM job.
                 return Err(Error::Rejected);
             }
             if self.cancel_pending() {

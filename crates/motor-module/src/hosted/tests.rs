@@ -1213,14 +1213,11 @@ async fn hosted_real_snapshot_lost_run_ack_never_resubmits_and_refusals_release(
 }
 
 #[test]
-fn lease_platform_is_architecture_qualified_and_windows_is_not_hosted() {
+fn lease_platform_is_architecture_qualified() {
     assert_eq!(lease_platform(None), Ok("linux-x64"));
     assert_eq!(lease_platform(Some(&Platform::Linux)), Ok("linux-x64"));
     assert_eq!(lease_platform(Some(&Platform::Macos)), Ok("macos-arm64"));
-    assert_eq!(
-        lease_platform(Some(&Platform::Windows)),
-        Err(Error::Rejected)
-    );
+    assert_eq!(lease_platform(Some(&Platform::Windows)), Ok("windows-x64"));
 }
 
 #[test]
