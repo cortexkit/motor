@@ -524,6 +524,14 @@ impl Runtime {
             .refresh(fetched.map_err(|_| AuthError::Auth));
     }
     pub fn recover(self: &Arc<Self>) -> Result<()> {
+        if self.local_runner() {
+            self.host
+                .lock()
+                .expect("host lock")
+                .start_billing(unix_ms())?;
+            self.start_events(crate::local_runner::RUNNER_KEY.into());
+            return Ok(());
+        }
         let per_job = self.per_job();
         if !per_job {
             let mut host = self.host.lock().expect("host lock");
@@ -620,10 +628,16 @@ impl Runtime {
         // A token is accepted for either purpose. Try `attach` only when the run
         // check failed on purpose alone; any other failure applies to both, and
         // reporting the attach attempt would wrongly name `purpose`.
-        let claims = check_token(token, &keys, &audience, None, Purpose::Run, now_s)
+        let local = self.local_runner();
+        let check = if local {
+            motor_lease::check_fixed_vm_token
+        } else {
+            check_token
+        };
+        let claims = check(token, &keys, &audience, None, Purpose::Run, now_s)
             .or_else(|refusal| {
                 if refusal.check == "purpose" {
-                    check_token(token, &keys, &audience, None, Purpose::Attach, now_s)
+                    check(token, &keys, &audience, None, Purpose::Attach, now_s)
                 } else {
                     Err(refusal)
                 }
@@ -642,6 +656,28 @@ impl Runtime {
             ..refuse(check)
         };
         uuid::Uuid::parse_str(&claims.jti).map_err(|_| refuse("jti"))?;
+        if local {
+            bind_requester(&claims, jwk).map_err(|_| refuse("requester_key"))?;
+            let host = self.host.lock().expect("host lock");
+            let settings = host.settings.local_runner().expect("local runner mode");
+            if !settings.accounts.contains(&claims.sub) {
+                return Err(refuse("account"));
+            }
+            if claims.platform != settings.platform.as_str() {
+                return Err(refuse("platform"));
+            }
+            let status = host.local_runner_status.ok_or_else(|| AuthRefusal {
+                error: Error::Refused(Refusal::Capacity),
+                ..refuse("capacity")
+            })?;
+            if claims.vcpus != status.vm_vcpus {
+                return Err(refuse("vcpus"));
+            }
+            if claims.mem_mib > status.vm_memory_mib {
+                return Err(refuse("mem_mib"));
+            }
+            return Ok(claims);
+        }
         if claims.platform != "linux-x64" {
             return Err(refuse("platform"));
         }
@@ -707,8 +743,32 @@ impl Runtime {
         self.probe_storage_at(unix_ms());
     }
 
+    fn local_runner(&self) -> bool {
+        self.host
+            .lock()
+            .expect("host lock")
+            .settings
+            .local_runner()
+            .is_some()
+    }
+
+    pub(crate) fn sample_local_runner(&self) {
+        let status = self
+            .control
+            .admin(crate::local_runner::RUNNER_KEY, &json!({"op":"status"}))
+            .and_then(crate::local_runner::Status::from_reply);
+        if let Err(error) = &status {
+            tracing::warn!(%error, "local_runner_status_unavailable");
+        }
+        self.host.lock().expect("host lock").local_runner_status = status.ok();
+    }
+
     pub(crate) fn probe_storage_at(&self, now_ms: u64) {
-        if !self.host.lock().expect("host lock").storage_enforced() {
+        let storage_enforced = {
+            let host = self.host.lock().expect("host lock");
+            host.settings.local_runner().is_none() && host.storage_enforced()
+        };
+        if !storage_enforced {
             return;
         }
         let capacity = self
@@ -990,10 +1050,11 @@ impl Runtime {
         {
             return;
         }
+        let local = self.local_runner();
         let runtime = self.clone();
         std::thread::spawn(move || {
             loop {
-                if !runtime.host.lock().expect("host lock").is_ready(&tenant) {
+                if !local && !runtime.host.lock().expect("host lock").is_ready(&tenant) {
                     let operations = runtime
                         .tenant_operations(&tenant)
                         .expect("registered tenant");
@@ -1010,7 +1071,9 @@ impl Runtime {
                     }
                 }
                 let result = (|| -> Result<()> {
-                    let mut stream = {
+                    let mut stream = if local {
+                        runtime.control.relay(&tenant, 53)?
+                    } else {
                         let operations = runtime.tenant_operations(&tenant)?;
                         let _operation = operations.lock().expect("tenant operations lock");
                         let available = {
@@ -1043,7 +1106,9 @@ impl Runtime {
                                 finished = phase.finished, elapsed_ms = phase.elapsed_ms,
                                 replay = !observation.is_live(event.event_seq), "tenant_setup_phase");
                         }
-                        let metrics = runtime.control.metrics(&tenant).ok();
+                        let metrics = (!local)
+                            .then(|| runtime.control.metrics(&tenant).ok())
+                            .flatten();
                         let update = {
                             let mut host = runtime.host.lock().expect("host lock");
                             host.event_observed(
@@ -1056,7 +1121,11 @@ impl Runtime {
                                 host.sample(&tenant, metrics)?;
                             }
                             host.billing_tick(unix_ms())?;
-                            host.quota_update(&tenant, unix_ms())?
+                            if local {
+                                None
+                            } else {
+                                host.quota_update(&tenant, unix_ms())?
+                            }
                         };
                         if let Some(update) = update {
                             runtime.apply_quota(update)?;
@@ -1082,6 +1151,7 @@ impl Runtime {
         if self.per_job() {
             return self.tick_jobs(now_ms);
         }
+        let local = self.local_runner();
         if self.sandbox_identity.is_none() {
             self.fetch_detached_terminals();
         }
@@ -1136,7 +1206,7 @@ impl Runtime {
             host.retention_tick(now_ms)?;
             let mut quotas = Vec::new();
             let mut candidates = Vec::new();
-            for tenant in self.tenant_operations.keys() {
+            for tenant in self.tenant_operations.keys().filter(|_| !local) {
                 if host.is_removed(tenant) {
                     continue;
                 }
@@ -1229,6 +1299,9 @@ impl Runtime {
                     .expect("host lock")
                     .lost_check_reply(&job, reply, unix_ms());
             });
+        }
+        if local {
+            return failure.map_or(Ok(()), Err);
         }
         let stops = self.host.lock().expect("host lock").stops_due();
         for tenant in stops {
@@ -1543,10 +1616,9 @@ impl Runtime {
                     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
                     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
                     let c = &lease.claims;
-                    write_json(
-                        &mut stream,
-                        &json!({"type":"verified_lease","jti":job,"purpose":"attach","sub":c.sub,"vcpus":c.vcpus,"mem_mib":c.mem_mib,"platform":c.platform,"net":c.net,"max_s":c.max_s,"exp":c.exp}),
-                    )?;
+                    let mut frame = relay_lease(c, lease.tenant == crate::local_runner::RUNNER_KEY);
+                    frame["purpose"] = json!(Purpose::Attach);
+                    write_json(&mut stream, &frame)?;
                     write_json(
                         &mut stream,
                         &json!({"type":"hello", "protocol_version":1, "started":true}),
@@ -1614,6 +1686,10 @@ impl Runtime {
         result
     }
     fn close_connection(&self, id: u64, tenant: &str, purpose: Purpose) -> Result<()> {
+        if self.local_runner() {
+            self.host.lock().expect("host lock").close(id)?;
+            return Ok(());
+        }
         if self.per_job() {
             {
                 let mut host = self.host.lock().expect("host lock");
@@ -1800,24 +1876,31 @@ impl Runtime {
         if self.per_job() {
             return self.job_admin(tenant, request);
         }
+        let local = self.local_runner();
         ensure!(
-            self.host
-                .lock()
-                .expect("host lock")
-                .tenants
-                .values()
-                .any(|t| t.tenant == tenant),
+            if local {
+                tenant == crate::local_runner::RUNNER_KEY
+            } else {
+                self.host
+                    .lock()
+                    .expect("host lock")
+                    .tenants
+                    .values()
+                    .any(|t| t.tenant == tenant)
+            },
             "unknown tenant"
         );
-        if matches!(
-            request["op"].as_str(),
-            Some(
-                "remote_cache_probe"
-                    | "remote_cache_create_only_probe"
-                    | "set_remote_cache"
-                    | "activate_runner_args"
+        if !local
+            && matches!(
+                request["op"].as_str(),
+                Some(
+                    "remote_cache_probe"
+                        | "remote_cache_create_only_probe"
+                        | "set_remote_cache"
+                        | "activate_runner_args"
+                )
             )
-        ) {
+        {
             let operations = self.tenant_operations(tenant)?;
             let _operation = operations.lock().expect("tenant operations lock");
             if request["op"] == "remote_cache_create_only_probe"
@@ -1851,6 +1934,9 @@ impl Runtime {
         // Decode the closed guest schema so the local socket cannot become an
         // alternate route to disk attachment or clock/identity mutation.
         let request: motor_protocol::TenantAgentRequest = serde_json::from_value(request.clone())?;
+        if local {
+            return self.control.admin(tenant, &serde_json::to_value(request)?);
+        }
         if matches!(request, motor_protocol::TenantAgentRequest::Status) {
             let host = self.host.lock().expect("host lock");
             if let Some(failure) = host
@@ -2021,32 +2107,44 @@ impl Runtime {
         id: u64,
         alive: &AtomicBool,
     ) -> Result<std::os::unix::net::UnixStream> {
+        let local = self.local_runner();
         let tenant = self
             .host
             .lock()
             .expect("host lock")
-            .binding(claims)?
-            .tenant
-            .clone();
-        let operations = self.tenant_operations(&tenant)?;
-        let _operation = match operations.try_lock() {
-            Ok(operation) => operation,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                // A lease may have been admitted just before another lease
-                // began waking the tenant. Refuse rather than queue it behind
-                // a potentially minutes-long readiness wait.
-                ensure!(
-                    !self.host.lock().expect("host lock").is_waking(&tenant),
-                    Error::Refused(Refusal::HostFull)
-                );
-                operations.lock().expect("tenant operations lock")
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => panic!("tenant operations lock poisoned"),
+            .relay_tenant(claims)?
+            .to_owned();
+        let operations = (!local)
+            .then(|| self.tenant_operations(&tenant))
+            .transpose()?;
+        let _operation = if let Some(operations) = operations.as_ref() {
+            Some(match operations.try_lock() {
+                Ok(operation) => operation,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    // A lease may have been admitted just before another lease
+                    // began waking the tenant. Refuse rather than queue it behind
+                    // a potentially minutes-long readiness wait.
+                    ensure!(
+                        !self.host.lock().expect("host lock").is_waking(&tenant),
+                        Error::Refused(Refusal::HostFull)
+                    );
+                    operations.lock().expect("tenant operations lock")
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    panic!("tenant operations lock poisoned")
+                }
+            })
+        } else {
+            None
         };
-        self.ensure_locked(&tenant, unix_ms())?;
+        if !local {
+            self.ensure_locked(&tenant, unix_ms())?;
+        }
         self.sync_remote_cache_write_block(&tenant, false)
             .map_err(|_| Error::Refused(Refusal::InternalFailure))?;
-        self.start_events(tenant.clone());
+        if !local {
+            self.start_events(tenant.clone());
+        }
         let mut stream = self.control.relay(&tenant, 52).map_err(|error| {
             tracing::error!(tenant, port = 52, detail = %error, "tenant_job_relay_failed");
             Error::Refused(Refusal::InternalFailure)
@@ -2062,7 +2160,7 @@ impl Runtime {
             host.snapshot.leases[&claims.jti].cache_write
         };
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        let mut lease = verified_lease(claims, false);
+        let mut lease = relay_lease(claims, local);
         if cache_write {
             lease["cache_write"] = json!(true);
         }
@@ -2082,6 +2180,16 @@ fn verified_lease(claims: &Claims, burst_enabled: bool) -> Value {
     let mut lease = json!({"type":"verified_lease", "jti":claims.jti, "purpose":claims.purpose, "sub":claims.sub, "vcpus":claims.vcpus, "mem_mib":claims.mem_mib, "platform":claims.platform, "net":claims.net, "max_s":claims.max_s, "exp":claims.exp});
     if let Some(burst) = claims.mem_burst_mib.filter(|_| burst_enabled) {
         lease["mem_burst_mib"] = json!(burst);
+    }
+    lease
+}
+
+fn relay_lease(claims: &Claims, local: bool) -> Value {
+    let mut lease = verified_lease(claims, false);
+    if local {
+        if let Some(hash) = &claims.workspace_key_hash {
+            lease["workspace_key_hash"] = json!(hash);
+        }
     }
     lease
 }
@@ -2253,10 +2361,9 @@ where
             .host
             .lock()
             .expect("host lock")
-            .binding(&claims)
+            .relay_tenant(&claims)
             .at(Side::Host, "binding")?
-            .tenant
-            .clone()
+            .to_owned()
     };
     runtime
         .host

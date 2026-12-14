@@ -1,5 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -7,6 +8,7 @@ pub enum HostMode {
     #[default]
     Tenant,
     PerJob,
+    LocalRunner,
 }
 
 impl HostMode {
@@ -14,7 +16,68 @@ impl HostMode {
         match self {
             Self::Tenant => "tenant",
             Self::PerJob => "per_job",
+            Self::LocalRunner => "local_runner",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum LocalPlatform {
+    #[serde(rename = "linux-x64")]
+    LinuxX64,
+    #[serde(rename = "macos-arm64")]
+    MacosArm64,
+    #[serde(rename = "windows-x64")]
+    WindowsX64,
+}
+
+impl LocalPlatform {
+    pub fn native() -> Option<Self> {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(Self::LinuxX64)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Some(Self::MacosArm64)
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            Some(Self::WindowsX64)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxX64 => "linux-x64",
+            Self::MacosArm64 => "macos-arm64",
+            Self::WindowsX64 => "windows-x64",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRunnerSettings {
+    pub platform: LocalPlatform,
+    pub accounts: Vec<String>,
+    pub job_channel: PathBuf,
+    pub event_channel: PathBuf,
+    pub admin_channel: PathBuf,
+}
+
+impl LocalRunnerSettings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            Some(self.platform) == LocalPlatform::native(),
+            "local_runner.platform {} does not match the machine's OS and architecture",
+            self.platform.as_str()
+        );
+        ensure!(!self.accounts.is_empty(), "local_runner.accounts is empty");
+        ensure!(
+            self.accounts
+                .iter()
+                .all(|subject| motor_lease::valid_erasure_subject(subject)),
+            "local_runner.accounts entries must be acct: or org: subjects with a ULID"
+        );
+        Ok(())
     }
 }
 
@@ -81,12 +144,14 @@ pub enum HostSettings {
     #[default]
     Tenant,
     PerJob(PerJobSettings),
+    LocalRunner(LocalRunnerSettings),
 }
 
 impl HostSettings {
     pub fn from_config(
         mode: HostMode,
         per_job: Option<PerJobSettings>,
+        local_runner: Option<LocalRunnerSettings>,
         control: &dyn crate::helper::Control,
     ) -> Result<Self> {
         Ok(match mode {
@@ -106,6 +171,11 @@ impl HostSettings {
                 settings.validate_cpus(control.online_cpus()?)?;
                 Self::PerJob(settings)
             }
+            HostMode::LocalRunner => {
+                let settings = local_runner.context("local_runner settings are required")?;
+                settings.validate()?;
+                Self::LocalRunner(settings)
+            }
         })
     }
 
@@ -113,6 +183,14 @@ impl HostSettings {
         match self {
             Self::Tenant => HostMode::Tenant,
             Self::PerJob(_) => HostMode::PerJob,
+            Self::LocalRunner(_) => HostMode::LocalRunner,
+        }
+    }
+
+    pub fn local_runner(&self) -> Option<&LocalRunnerSettings> {
+        match self {
+            Self::LocalRunner(settings) => Some(settings),
+            _ => None,
         }
     }
 }

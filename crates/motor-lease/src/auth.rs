@@ -262,6 +262,47 @@ pub fn check_token(
     required_purpose: Purpose,
     now_s: u64,
 ) -> Result<Claims, TokenRefusal> {
+    check_token_with_profile(
+        token,
+        keys,
+        host_id,
+        expected_job,
+        required_purpose,
+        now_s,
+        false,
+    )
+}
+
+/// Verify a token on a host that bounds each job by its runner's fixed VM size.
+/// The caller must enforce its account allowlist and the runner's VM limits.
+pub fn check_fixed_vm_token(
+    token: &str,
+    keys: &KeySet,
+    host_id: &str,
+    expected_job: Option<&str>,
+    required_purpose: Purpose,
+    now_s: u64,
+) -> Result<Claims, TokenRefusal> {
+    check_token_with_profile(
+        token,
+        keys,
+        host_id,
+        expected_job,
+        required_purpose,
+        now_s,
+        true,
+    )
+}
+
+fn check_token_with_profile(
+    token: &str,
+    keys: &KeySet,
+    host_id: &str,
+    expected_job: Option<&str>,
+    required_purpose: Purpose,
+    now_s: u64,
+    fixed_vm: bool,
+) -> Result<Claims, TokenRefusal> {
     let refuse = |check| TokenRefusal {
         error: AuthError::Auth,
         check,
@@ -291,7 +332,9 @@ pub fn check_token(
     // A Boat sandbox's identity is `boat:<sandbox id>`. The colon cannot occur
     // in a registered host id, so only a sandbox endpoint can take this branch.
     let boat = host_id.starts_with("boat:");
-    let memory_ok = if boat {
+    let memory_ok = if fixed_vm {
+        claims.mem_mib > 0
+    } else if boat {
         crate::boat_memory_range(claims.vcpus).contains(&claims.mem_mib)
     } else {
         crate::first_party_mem_mib_accepted(claims.vcpus, claims.mem_mib)
@@ -313,7 +356,14 @@ pub fn check_token(
         ("aud", !valid_audience(&claims.aud)),
         ("jti", expected_job.is_some_and(|job| job != claims.jti)),
         ("purpose", claims.purpose != required_purpose),
-        ("sub", !valid_subject(&claims.sub)),
+        (
+            "sub",
+            if fixed_vm {
+                !crate::valid_erasure_subject(&claims.sub)
+            } else {
+                !valid_subject(&claims.sub)
+            },
+        ),
         ("iat", claims.iat > now_s.saturating_add(CLOCK_SKEW_S)),
         (
             "lifetime",
@@ -327,7 +377,10 @@ pub fn check_token(
         ),
         ("mem_mib", !memory_ok),
         ("cache_write", !claims.cache_write_accepted()),
-        ("mem_burst_mib", !claims.mem_burst_mib_accepted()),
+        (
+            "mem_burst_mib",
+            !fixed_vm && !claims.mem_burst_mib_accepted(),
+        ),
         (
             "max_s",
             claims.max_s == 0 || claims.max_s > if boat { 7200 } else { 21600 },
@@ -336,7 +389,7 @@ pub fn check_token(
         ("cnf", decode::<32>(&claims.cnf.jkt).is_err()),
         (
             "workspace_key_hash_missing",
-            !boat && claims.workspace_key_hash.is_none(),
+            !fixed_vm && !boat && claims.workspace_key_hash.is_none(),
         ),
         (
             "workspace_key_hash",

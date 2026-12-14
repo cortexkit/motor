@@ -185,7 +185,9 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
             continue;
         }
         let observed_end = *b.ended_observed_ms.get_or_insert(now_ms);
+        let local = lease.tenant == crate::local_runner::RUNNER_KEY;
         if lease.started_at_ms.is_some()
+            && !local
             && !next.per_job.executions.contains_key(job)
             && !b.overlapping
             && !b.metrics_observed
@@ -231,10 +233,11 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
             ended_at_ms: end,
             // VM samples include the runner and cache fills, not just this job.
             mem_peak_mib: lease.started_at_ms.and(b.mem_peak_mib),
-            egress_bytes: (!b.overlapping && !next.per_job.executions.contains_key(job)).then_some(
-                b.egress_end
-                    .saturating_sub(b.egress_start.unwrap_or(b.egress_end)),
-            ),
+            egress_bytes: (!local && !b.overlapping && !next.per_job.executions.contains_key(job))
+                .then_some(
+                    b.egress_end
+                        .saturating_sub(b.egress_start.unwrap_or(b.egress_end)),
+                ),
             outcome,
             mem_working_peak_mib: if next.per_job.executions.contains_key(job) {
                 Some(b.mem_working_peak_mib)
@@ -487,10 +490,10 @@ impl Host {
                             reason,
                         ));
                         settle_lost(lease, b, cap, now_ms);
-                        if ended.is_some() {
+                        if lease.tenant == crate::local_runner::RUNNER_KEY || ended.is_some() {
                             // Guest input frees only this lease inside its tenant VM's
-                            // fixed host-side allocation, just like a terminal result.
-                            // It cannot raise that allocation or alter lost billing.
+                            // allocation. A local runner owns its own slots, and a
+                            // lost job must not schedule a stop of the shared runner.
                             b.restart_pending = Some(false);
                         } else {
                             next.vms

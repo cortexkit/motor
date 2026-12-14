@@ -49,7 +49,9 @@ impl Runtime {
             let mut host = self.host.lock().expect("host lock");
             host.set_remote_cache_write_block(blocked)?;
             // Per-job hosts retain tenant bindings for rollback, but run no tenant VMs.
-            let tenants = if host.settings.mode() == crate::config::HostMode::PerJob {
+            let tenants = if host.settings.local_runner().is_some() {
+                BTreeSet::from([crate::local_runner::RUNNER_KEY.to_owned()])
+            } else if host.settings.mode() == crate::config::HostMode::PerJob {
                 BTreeSet::new()
             } else {
                 host.tenants
@@ -81,7 +83,9 @@ impl Runtime {
             .map(|id| (id, false))
             .chain(jobs.into_iter().map(|id| (id, true)))
         {
-            let running = if job {
+            let running = if id == crate::local_runner::RUNNER_KEY {
+                Ok(true)
+            } else if job {
                 self.control.adopt_job(&id)
             } else {
                 self.control.adopt(&id)

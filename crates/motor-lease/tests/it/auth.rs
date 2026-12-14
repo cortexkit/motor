@@ -99,6 +99,108 @@ fn keys() -> KeySet {
     keys
 }
 
+fn assert_fixed_vm_only(c: Claims, default_check: &str) {
+    let token = sign_token(&c, "current", &SigningKey::from_bytes(&[1; 32])).unwrap();
+    let keys = keys();
+    assert_eq!(
+        check_token(&token, &keys, &c.aud, None, c.purpose, c.iat)
+            .unwrap_err()
+            .check,
+        default_check
+    );
+    assert_eq!(
+        check_fixed_vm_token(&token, &keys, &c.aud, None, c.purpose, c.iat).unwrap(),
+        c
+    );
+}
+
+#[test]
+fn fixed_vm_policy_accepts_vm_memory_not_derived_from_linux_formulas() {
+    let mut c = claims();
+    c.vcpus = 4;
+    c.mem_mib = 6145;
+    assert_fixed_vm_only(c, "mem_mib");
+}
+
+#[test]
+fn fixed_vm_policy_ignores_out_of_policy_burst() {
+    let mut c = claims();
+    c.mem_burst_mib = Some(4095);
+    assert_fixed_vm_only(c, "mem_burst_mib");
+}
+
+#[test]
+fn fixed_vm_policy_accepts_an_organization_subject() {
+    let mut c = claims();
+    c.sub = "org:01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+    assert_fixed_vm_only(c, "sub");
+}
+
+#[test]
+fn fixed_vm_policy_accepts_an_absent_workspace_hash() {
+    let mut c = claims();
+    c.workspace_key_hash = None;
+    assert_fixed_vm_only(c, "workspace_key_hash_missing");
+}
+
+#[test]
+fn fixed_vm_policy_still_checks_claim_shape_binding_and_expiry() {
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let keys = keys();
+    let c = claims();
+    for (bad, expected) in [
+        (
+            Claims {
+                workspace_key_hash: Some("not-a-hash".into()),
+                ..c.clone()
+            },
+            "workspace_key_hash",
+        ),
+        (
+            Claims {
+                sub: "org:not-a-ulid".into(),
+                ..c.clone()
+            },
+            "sub",
+        ),
+        (
+            Claims {
+                mem_mib: 0,
+                ..c.clone()
+            },
+            "mem_mib",
+        ),
+    ] {
+        let token = sign_token(&bad, "current", &key).unwrap();
+        assert_eq!(
+            check_fixed_vm_token(&token, &keys, &c.aud, None, c.purpose, c.iat)
+                .unwrap_err()
+                .check,
+            expected
+        );
+    }
+    let token = sign_token(&c, "current", &key).unwrap();
+    assert_eq!(
+        check_fixed_vm_token(&token, &keys, "other-host", None, c.purpose, c.iat)
+            .unwrap_err()
+            .check,
+        "aud"
+    );
+    assert_eq!(
+        check_fixed_vm_token(&token, &keys, &c.aud, None, c.purpose, c.exp)
+            .unwrap_err()
+            .error,
+        AuthError::Expired
+    );
+    let forged = sign_token(&c, "current", &SigningKey::from_bytes(&[42; 32])).unwrap();
+    assert_eq!(
+        check_fixed_vm_token(&forged, &keys, &c.aud, None, c.purpose, c.iat)
+            .unwrap_err()
+            .check,
+        "signature"
+    );
+}
+
 #[test]
 fn host_tokens_require_workspace_hash_but_boat_tokens_do_not() {
     let key = SigningKey::from_bytes(&[1; 32]);

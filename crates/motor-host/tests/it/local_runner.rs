@@ -1,0 +1,448 @@
+use super::{claims, event, scratch, JOB};
+use crate::broker::Heartbeats;
+use crate::config::{HostSettings, LocalPlatform, LocalRunnerSettings};
+use crate::helper::Control;
+use crate::server::{read_frame, serve, unix_ms, write_frame, Runtime};
+use crate::state::{Error, Host, Refusal};
+use crate::store::SqliteJournal;
+use anyhow::Result;
+use ed25519_dalek::SigningKey;
+use motor_lease::fake::{FakeBroker, FakeConfig};
+use motor_lease::{base64url, sign_token, Claims, Purpose, RequesterJwk};
+use motor_protocol::TenantEventKind;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+
+const OTHER: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
+
+struct Runner {
+    peers: mpsc::UnboundedSender<(u32, UnixStream)>,
+    status: Mutex<Value>,
+}
+
+impl Control for Runner {
+    fn relay(&self, _: &str, port: u32) -> Result<UnixStream> {
+        assert!(matches!(port, 52 | 53));
+        let (host, peer) = UnixStream::pair()?;
+        self.peers.send((port, peer))?;
+        Ok(host)
+    }
+    fn admin(&self, _: &str, request: &Value) -> Result<Value> {
+        assert_eq!(*request, json!({"op":"status"}));
+        Ok(self.status.lock().unwrap().clone())
+    }
+    fn adopt(&self, _: &str) -> Result<bool> {
+        panic!("local runner is not adopted by the helper")
+    }
+    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
+        panic!("local runner is not woken by the helper")
+    }
+    fn quota(&self, _: &str, _: u32) -> Result<()> {
+        panic!("local runner owns slot sizing")
+    }
+    fn suspend(&self, _: &str) -> Result<()> {
+        panic!("local runner is not suspended by the helper")
+    }
+    fn online_cpus(&self) -> Result<u32> {
+        panic!("local runner owns CPU sizing")
+    }
+    fn available_bytes(&self) -> Result<u64> {
+        panic!("local runner is not probed for host storage")
+    }
+    fn host_available_mib(&self) -> Result<u64> {
+        panic!("local runner owns VM memory sizing")
+    }
+    fn capacity(&self) -> Result<crate::capacity::Capacity> {
+        panic!("local runner has no host capacity file")
+    }
+}
+
+struct Fixture {
+    runtime: Arc<Runtime>,
+    runner: Arc<Runner>,
+    peers: mpsc::UnboundedReceiver<(u32, UnixStream)>,
+    claims: Claims,
+    broker_key: SigningKey,
+    requester: SigningKey,
+    _scratch: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let scratch = scratch();
+        let mut claims = claims(JOB);
+        claims.iat = unix_ms() / 1000;
+        claims.exp = claims.iat + 300;
+        claims.placement.vm = None;
+        claims.vcpus = 4;
+        claims.mem_mib = 6144;
+        claims.platform = LocalPlatform::native().unwrap().as_str().into();
+        // A fixed-size VM should ignore even a burst that Linux will reject.
+        claims.mem_burst_mib = Some(9999);
+        let requester = SigningKey::from_bytes(&[3; 32]);
+        claims.cnf.jkt = RequesterJwk::from_key(&requester.verifying_key())
+            .thumbprint()
+            .unwrap();
+        let broker_key = SigningKey::from_bytes(&[1; 32]);
+        let broker = FakeBroker::new(
+            "local-runner-test",
+            FakeConfig {
+                worker_bearer: "test".into(),
+                subject: claims.sub.clone(),
+                placement: claims.placement.clone(),
+                endpoint: "https://unused.invalid".into(),
+                endpoint_spki_sha256: base64url(&[0; 32]),
+                kid: "key".into(),
+                signing_key: broker_key.clone(),
+                announced_keys: vec![],
+            },
+        )
+        .unwrap();
+        let (journal, snapshot) = SqliteJournal::open(scratch.path()).unwrap();
+        let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
+        host.settings = HostSettings::LocalRunner(LocalRunnerSettings {
+            platform: LocalPlatform::native().unwrap(),
+            accounts: vec![claims.sub.clone(), claims.sub.replace("acct:", "org:")],
+            job_channel: scratch.path().join("jobs"),
+            event_channel: scratch.path().join("events"),
+            admin_channel: scratch.path().join("admin"),
+        });
+        // Even when the host storage latch is set, local admission must not
+        // probe storage or refuse the job on storage grounds.
+        host.enforce_storage();
+        let (sender, peers) = mpsc::unbounded_channel();
+        let runner = Arc::new(Runner {
+            peers: sender,
+            status: Mutex::new(Value::Null),
+        });
+        let runtime = Runtime::new("host".into(), host, runner.clone());
+        runtime
+            .keys
+            .write()
+            .unwrap()
+            .refresh(Ok(broker.jwks()))
+            .unwrap();
+        Self {
+            runtime,
+            runner,
+            peers,
+            claims,
+            broker_key,
+            requester,
+            _scratch: scratch,
+        }
+    }
+
+    fn set_memory(&self, memory: u64) {
+        *self.runner.status.lock().unwrap() = json!({"ok":true,"status":{
+            "slots_total":2, "slots_free":2, "vm_vcpus":4, "vm_memory_mib":memory,
+            "draining":false, "warm":[],
+        }});
+    }
+
+    fn authenticate(&self, claims: &Claims) -> Result<Claims, crate::server::AuthRefusal> {
+        let token = sign_token(claims, "key", &self.broker_key).unwrap();
+        let jwk = RequesterJwk::from_key(&self.requester.verifying_key());
+        self.runtime.authenticate(&token, &jwk, claims.iat)
+    }
+
+    async fn peer(&mut self, port: u32) -> tokio::net::UnixStream {
+        let (observed, peer) = tokio::time::timeout(Duration::from_secs(5), self.peers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, port);
+        peer.set_nonblocking(true).unwrap();
+        tokio::net::UnixStream::from_std(peer).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn unlisted_run_and_attach_are_logged_before_any_runner_connection() {
+    let mut f = Fixture::new();
+    f.set_memory(6144);
+    Heartbeats::new(f.runtime.clone()).step(unix_ms()).unwrap();
+    f.claims.sub = OTHER.into();
+    let logs = crate::test_logs::Capture::start();
+    for purpose in [Purpose::Run, Purpose::Attach] {
+        f.claims.purpose = purpose;
+        assert_eq!(f.authenticate(&f.claims).unwrap_err().check, "account");
+        let (mut client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(serve(f.runtime.clone(), server));
+        assert_eq!(
+            super::transport::hello(&mut client, &f.broker_key, &f.requester, &f.claims).await,
+            json!({"type":"lease_refused", "reason":"auth"})
+        );
+        task.await.unwrap().unwrap();
+    }
+    let count = logs
+        .lines()
+        .iter()
+        .filter(|line| line.contains("lease_refused") && line.contains("check=\"account\""))
+        .count();
+    assert_eq!(count, 2);
+    assert!(f.peers.try_recv().is_err());
+    assert!(f.runtime.host.lock().unwrap().snapshot.leases.is_empty());
+}
+
+#[test]
+fn admission_uses_fixed_vm_sizes_and_refuses_unavailable_capacity() {
+    let mut f = Fixture::new();
+    let at = unix_ms();
+    let missing = f.authenticate(&f.claims).unwrap_err();
+    assert_eq!(missing.check, "capacity");
+    assert!(matches!(missing.error, Error::Refused(Refusal::Capacity)));
+
+    let mut publisher = Heartbeats::new(f.runtime.clone());
+    f.set_memory(6144);
+    publisher.step(at).unwrap();
+    f.claims.workspace_key_hash = None;
+    for purpose in [Purpose::Run, Purpose::Attach] {
+        f.claims.purpose = purpose;
+        assert!(f.authenticate(&f.claims).is_ok());
+        let claims = Claims {
+            platform: "windows-x64".into(),
+            ..f.claims.clone()
+        };
+        assert_eq!(f.authenticate(&claims).unwrap_err().check, "platform");
+        let claims = Claims {
+            vcpus: 3,
+            ..f.claims.clone()
+        };
+        assert_eq!(f.authenticate(&claims).unwrap_err().check, "vcpus");
+        let claims = Claims {
+            mem_mib: 6145,
+            ..f.claims.clone()
+        };
+        assert_eq!(f.authenticate(&claims).unwrap_err().check, "mem_mib");
+    }
+    f.set_memory(16_384);
+    publisher.step(at + 15_000).unwrap();
+    f.claims.mem_mib = 8192;
+    f.claims.sub = f.claims.sub.replace("acct:", "org:");
+    assert!(f.authenticate(&f.claims).is_ok());
+    *f.runner.status.lock().unwrap() = json!({"ok":true,"status":{"vm_vcpus":4}});
+    publisher.step(at + 30_000).unwrap();
+    assert_eq!(f.authenticate(&f.claims).unwrap_err().check, "capacity");
+    assert!(f.peers.try_recv().is_err());
+}
+
+async fn tls_loopback(
+    runtime: Arc<Runtime>,
+) -> (
+    tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server = crate::tls::server_config(
+        vec![cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+    )
+    .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await?;
+        let stream = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+            .accept(tcp)
+            .await?;
+        serve(runtime, stream).await
+    });
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let client = tokio_rustls::TlsConnector::from(Arc::new(client))
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    (client, task)
+}
+
+#[tokio::test]
+async fn listed_job_relays_over_tls_and_sends_a_usage_report_without_burst() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut f = Fixture::new();
+        f.set_memory(16_384);
+        f.claims.mem_mib = 8192;
+        f.runtime.recover().unwrap();
+        let mut events = f.peer(53).await;
+        write_frame(&mut events, &json!({"type":"event_replay","through_seq":0})).await.unwrap();
+        Heartbeats::new(f.runtime.clone()).step(unix_ms()).unwrap();
+
+        let (mut client, task) = tls_loopback(f.runtime.clone()).await;
+        let challenge = super::transport::hello(&mut client, &f.broker_key, &f.requester, &f.claims).await;
+        assert_eq!(super::transport::respond(&mut client, &f.requester, &f.claims, challenge).await, json!({"type":"lease_ok"}));
+        let hello = json!({"type":"hello","protocol_version":1});
+        write_frame(&mut client, &hello).await.unwrap();
+        let mut job = f.peer(52).await;
+        let verified = read_frame(&mut job).await.unwrap();
+        assert_eq!(verified["type"], "verified_lease");
+        assert_eq!(verified["mem_mib"], 8192);
+        assert_eq!(verified["vcpus"], 4);
+        assert_eq!(verified["workspace_key_hash"], json!(f.claims.workspace_key_hash));
+        assert!(verified.get("mem_burst_mib").is_none());
+        assert_eq!(read_frame(&mut job).await.unwrap(), hello);
+        write_frame(&mut job, &hello).await.unwrap();
+        assert_eq!(read_frame(&mut client).await.unwrap(), hello);
+        let run = json!({"type":"run", "job_id":JOB});
+        write_frame(&mut client, &run).await.unwrap();
+        assert_eq!(read_frame(&mut job).await.unwrap(), run);
+
+        for (seq, kind) in [(1, TenantEventKind::Admitted), (2, TenantEventKind::Started), (3, TenantEventKind::Terminal)] {
+            let mut frame = serde_json::to_value(event(seq, kind, Some(JOB), None)).unwrap();
+            frame["type"] = json!("event");
+            // Even if the runner reports burst telemetry, this mode never bills it.
+            frame["mem_over_mib_ms"] = json!(999);
+            write_frame(&mut events, &frame).await.unwrap();
+            assert_eq!(read_frame(&mut events).await.unwrap(), json!({"type":"ack", "event_seq":seq}));
+        }
+        let terminal = json!({"type":"terminal","job_id":JOB,"seq":1,"outcome":{"type":"exit","code":0},"mem_over_mib_ms":999});
+        write_frame(&mut job, &terminal).await.unwrap();
+        assert_eq!(read_frame(&mut client).await.unwrap(), terminal);
+        assert_eq!(read_frame(&mut client).await.unwrap()["type"], "hosted_terminal");
+        client.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let mut host = f.runtime.host.lock().unwrap();
+        host.billing_tick(unix_ms() + crate::billing::DELIVERY_GRACE_MS).unwrap();
+        let request = host.snapshot.outbox.iter().find(|r| r.path == "/v1/hosts/host/usage").unwrap();
+        let usage: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(usage["job_id"], JOB);
+        assert_eq!(usage["outcome"], "exit");
+        assert_eq!(usage["vcpus"], 4);
+        assert!(usage.get("mem_over_mib_ms").is_none());
+        assert_eq!(usage.get("egress_bytes"), Some(&Value::Null));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a native macOS runner and a qualified VM image"]
+async fn operator_macos_tls_job_through_local_runner_channels() {
+    use base64::Engine;
+    use std::{path::PathBuf, process::Command};
+
+    assert_eq!(LocalPlatform::native(), Some(LocalPlatform::MacosArm64));
+    let channels = PathBuf::from(std::env::var_os("MOTOR_TEST_LOCAL_RUNNER_DIRECTORY").unwrap());
+    // The operator supplies a caller workspace root allowed by the native
+    // runner. The source bundle itself is created in test scratch.
+    let root = PathBuf::from(std::env::var_os("MOTOR_TEST_LOCAL_RUNNER_WORKSPACE_ROOT").unwrap());
+    let mut f = Fixture::new();
+    let id = uuid::Uuid::now_v7();
+    let workspace = root.join(format!("local-runner-{id}"));
+    f.claims.jti = id.to_string();
+    f.claims.max_s = 120;
+    let settings = LocalRunnerSettings {
+        platform: LocalPlatform::MacosArm64,
+        accounts: vec![f.claims.sub.clone()],
+        job_channel: channels.join("jobs.sock"),
+        event_channel: channels.join("events.sock"),
+        admin_channel: channels.join("admin.sock"),
+    };
+    settings.validate().unwrap();
+    let (journal, snapshot) =
+        SqliteJournal::open(&f._scratch.path().join("native-journal")).unwrap();
+    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
+    host.settings = HostSettings::LocalRunner(settings.clone());
+    let runtime = Runtime::new(
+        "host".into(),
+        host,
+        Arc::new(crate::local_runner::LocalRunner::new(&settings)),
+    );
+    std::mem::swap(
+        &mut *runtime.keys.write().unwrap(),
+        &mut *f.runtime.keys.write().unwrap(),
+    );
+    runtime.recover().unwrap();
+    let heartbeat = runtime.clone();
+    tokio::task::spawn_blocking(move || Heartbeats::new(heartbeat).step(unix_ms()))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let source = f._scratch.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(source.join("marker"), "motor-local-runner\n").unwrap();
+    git(&["add", "marker"]);
+    git(&[
+        "-c",
+        "user.name=Motor Test",
+        "-c",
+        "user.email=motor@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let reference = format!("refs/ck-motor/{id}/snapshot");
+    git(&["update-ref", &reference, "HEAD"]);
+    git(&["bundle", "create", "../source.bundle", &reference]);
+    let bundle = std::fs::read(f._scratch.path().join("source.bundle")).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let (mut client, task) = tls_loopback(runtime).await;
+        let challenge = super::transport::hello(&mut client, &f.broker_key, &f.requester, &f.claims).await;
+        assert_eq!(super::transport::respond(&mut client, &f.requester, &f.claims, challenge).await["type"], "lease_ok");
+        write_frame(&mut client, &json!({"type":"hello","protocol_version":1,"started":true})).await.unwrap();
+        assert_eq!(read_frame(&mut client).await.unwrap()["type"], "hello");
+        write_frame(&mut client, &json!({
+            "type":"run", "job_id":id, "platform":"macos", "workspace_key":workspace, "repository_root":workspace, "cwd":workspace,
+            "command":"test -f marker", "env":{}, "weight_hint":4, "timeout":120, "queue_wait_limit_s":30,
+            "snapshot_commit":commit, "tree_hash":tree, "integration_tip":commit, "siblings":[],
+            "bundles":[{"index":0,"repository":workspace,"length":bundle.len(),"sha256":motor_lease::sha256_hex(&bundle)}],
+        })).await.unwrap();
+        let accepted = read_frame(&mut client).await.unwrap();
+        assert_eq!(accepted["type"], "accepted", "{accepted}");
+        write_frame(&mut client, &json!({"type":"bundle_chunk", "index":0, "offset":0, "data":base64::engine::general_purpose::STANDARD.encode(bundle)})).await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(&mut client);
+        let heartbeats = async {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                write_frame(&mut writer, &json!({"type":"heartbeat"})).await.unwrap();
+            }
+        };
+        let terminal = async {
+            loop {
+                let frame = read_frame(&mut reader).await.unwrap();
+                assert_ne!(frame["type"], "refusal", "{frame}");
+                if frame["type"] == "terminal" {
+                    assert_eq!(frame["outcome"], json!({"type":"exit","code":0}));
+                    assert_eq!(read_frame(&mut reader).await.unwrap()["type"], "hosted_terminal");
+                    break;
+                }
+            }
+        };
+        tokio::select! { _ = heartbeats => unreachable!(), _ = terminal => {} }
+        client.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    }).await.unwrap();
+}

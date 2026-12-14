@@ -11,6 +11,7 @@ pub mod helper;
 pub mod ingress;
 pub mod jobs;
 pub mod journal;
+pub mod local_runner;
 mod lost_diagnostics;
 pub mod metrics;
 mod relay;

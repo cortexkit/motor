@@ -14,6 +14,11 @@ mod helper;
 mod job_admission;
 #[cfg(target_os = "linux")]
 mod job_contract;
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod local_runner;
 mod replacement;
 mod resize;
 #[cfg(target_os = "linux")]

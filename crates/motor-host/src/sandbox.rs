@@ -1,19 +1,19 @@
 //! Boat's in-sandbox admission mode. SSH supplies transport authentication and
 //! confidentiality; the ordinary host prelude still authorizes every lease.
 
-use crate::helper::{read_json, write_json, Control};
 use crate::journal::FileJournal;
+use crate::local_runner::LocalRunner;
 use crate::server::{serve, unix_ms, Runtime};
-use crate::state::{Error, Host, Refusal};
+use crate::state::Host;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+#[cfg(test)]
 use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::Duration;
@@ -345,53 +345,6 @@ fn default_port() -> u16 {
     RUNNER_PORT
 }
 
-struct LocalRunner {
-    jobs: PathBuf,
-    events: PathBuf,
-    admin: PathBuf,
-}
-impl Control for LocalRunner {
-    fn adopt(&self, _: &str) -> Result<bool> {
-        Ok(true)
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        // The broker owns sandbox lifecycle. No helper, VM boot, quota or
-        // suspension operation is authorized from inside the sandbox.
-        Ok(1)
-    }
-    fn quota(&self, _: &str, _: u32) -> Result<()> {
-        Ok(())
-    }
-    fn relay(&self, _: &str, port: u32) -> Result<UnixStream> {
-        let path = match port {
-            52 => &self.jobs,
-            53 => &self.events,
-            54 => &self.admin,
-            _ => anyhow::bail!("invalid local runner channel"),
-        };
-        UnixStream::connect(path).map_err(|_| Error::Refused(Refusal::Capacity).into())
-    }
-    fn admin(&self, tenant: &str, request: &Value) -> Result<Value> {
-        let mut socket = self.relay(tenant, 54)?;
-        socket.set_read_timeout(Some(Duration::from_secs(30)))?;
-        socket.set_write_timeout(Some(Duration::from_secs(30)))?;
-        write_json(&mut socket, request)?;
-        read_json(&mut socket)
-    }
-    fn suspend(&self, _: &str) -> Result<()> {
-        anyhow::bail!("sandbox lifecycle belongs to the broker")
-    }
-    fn available_bytes(&self) -> Result<u64> {
-        anyhow::bail!("sandbox lifecycle belongs to the broker")
-    }
-    fn host_available_mib(&self) -> Result<u64> {
-        anyhow::bail!("sandbox lifecycle belongs to the broker")
-    }
-    fn online_cpus(&self) -> Result<u32> {
-        anyhow::bail!("sandbox lifecycle belongs to the broker")
-    }
-}
-
 pub fn runtime(config: Config) -> Result<Arc<Runtime>> {
     runtime_with_identity_owner(config, 0)
 }
@@ -409,11 +362,11 @@ pub fn runtime_with_identity_owner(config: Config, identity_owner: u32) -> Resul
     Ok(Runtime::with_identity(
         String::new(),
         host,
-        Arc::new(LocalRunner {
-            jobs: config.job_socket,
-            events: config.event_socket,
-            admin: config.admin_socket,
-        }),
+        Arc::new(LocalRunner::sandbox(
+            config.job_socket,
+            config.event_socket,
+            config.admin_socket,
+        )),
         Some(IdentityFile {
             path: config.id_file,
             owner: identity_owner,

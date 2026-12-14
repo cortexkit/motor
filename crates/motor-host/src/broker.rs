@@ -455,13 +455,16 @@ impl Heartbeats {
         }
     }
     pub fn step(&mut self, now_ms: u64) -> Result<()> {
-        let tenants: Vec<_> = {
+        let (tenants, local): (Vec<_>, _) = {
             let host = self.runtime.host.lock().expect("host lock");
-            if matches!(&host.settings, crate::config::HostSettings::PerJob(_)) {
-                Vec::new()
-            } else {
-                host.tenants.values().map(|t| t.tenant.clone()).collect()
-            }
+            let local = host.settings.local_runner().is_some();
+            let tenants =
+                if local || matches!(&host.settings, crate::config::HostSettings::PerJob(_)) {
+                    Vec::new()
+                } else {
+                    host.tenants.values().map(|t| t.tenant.clone()).collect()
+                };
+            (tenants, local)
         };
         let mut healthy = self.last_state.as_ref().is_none_or(|h| h.healthy);
         let due = now_ms.saturating_sub(self.last_heartbeat) >= 15_000;
@@ -477,6 +480,9 @@ impl Heartbeats {
                 ))
         };
         if due || changed {
+            if local {
+                self.runtime.sample_local_runner();
+            }
             let previous_health = healthy;
             healthy = true;
             // The memory probe below needs the list again.

@@ -260,6 +260,7 @@ pub(crate) struct QuotaUpdate {
 /// prevents a failed fsync from authorizing a relay or a lifecycle acknowledgement.
 pub struct Host {
     pub settings: crate::config::HostSettings,
+    pub(crate) local_runner_status: Option<crate::local_runner::Status>,
     pub tenants: BTreeMap<String, Tenant>,
     pub snapshot: Snapshot,
     journal: Box<dyn Journal>,
@@ -321,6 +322,7 @@ impl Host {
     ) -> Self {
         Self {
             settings: Default::default(),
+            local_runner_status: None,
             tenants,
             snapshot,
             journal,
@@ -597,6 +599,22 @@ impl Host {
         }
         Ok(entry)
     }
+
+    pub(crate) fn relay_tenant(&self, claims: &Claims) -> Result<&str, Error> {
+        if self.settings.local_runner().is_some() {
+            let runner = crate::local_runner::RUNNER_KEY;
+            if self.snapshot.leases.get(&claims.jti).is_some_and(|lease| {
+                lease.tenant != runner
+                    || lease.claims.sub != claims.sub
+                    || lease.claims.placement != claims.placement
+            }) {
+                return refuse(Refusal::Auth);
+            }
+            Ok(runner)
+        } else {
+            Ok(&self.binding(claims)?.tenant)
+        }
+    }
     pub fn consume_nonce(&mut self, nonce: String, ts: u64, now_s: u64) -> Result<(), Error> {
         if now_s.abs_diff(ts) > 60 || self.snapshot.nonces.contains_key(&nonce) {
             return refuse(Refusal::Auth);
@@ -760,14 +778,24 @@ impl Host {
         if self.snapshot.revocations.contains_key(&claims.jti) {
             return Err(Refusal::Auth.into());
         }
-        let tenant = self.binding(claims)?.clone();
+        let local = self.settings.local_runner().is_some();
+        let (tenant, limits) = if local {
+            (self.relay_tenant(claims)?.to_owned(), None)
+        } else {
+            let binding = self.binding(claims)?;
+            (
+                binding.tenant.clone(),
+                Some((binding.vcpu_ceiling, binding.budget())),
+            )
+        };
         if now_ms / 1000 >= claims.exp {
             return Err(Refusal::Expired.into());
         }
-        if self.snapshot.per_job.tenant_rollback_pending && claims.purpose == Purpose::Run {
+        if !local && self.snapshot.per_job.tenant_rollback_pending && claims.purpose == Purpose::Run
+        {
             return Err(Refusal::HostFull.into());
         }
-        if self.is_suspending(&tenant.tenant) {
+        if !local && self.is_suspending(&tenant) {
             // The current first-party TLS connector budgets 60 seconds for admission and
             // runner hello. A memory snapshot can outlast that entire budget;
             // retain a typed retryable refusal instead of a silent client timeout.
@@ -775,7 +803,7 @@ impl Host {
         }
         // A runner cleaning old state can take minutes to listen. Do not
         // admit another lease that would wait behind that startup handshake.
-        if self.is_waking(&tenant.tenant) {
+        if !local && self.is_waking(&tenant) {
             return Err(RefusalCause::RunnerWaking.into());
         }
         let old = self.snapshot.leases.get(&claims.jti).cloned();
@@ -809,7 +837,7 @@ impl Host {
         let mut next = self.snapshot.clone();
         let mut admission = Admission::Ready;
         if claims.purpose == Purpose::Run
-            && (self.is_closed(&claims.sub) || self.is_closed(&tenant.tenant))
+            && (self.is_closed(&claims.sub) || self.is_closed(&tenant))
         {
             // A closed account starts no new job. Attach stays open so a
             // client can still collect a result already running or finished.
@@ -820,18 +848,21 @@ impl Host {
                 return Err(Refusal::Auth.into());
             }
         } else {
-            if claims.vcpus > tenant.vcpu_ceiling {
+            if local && self.snapshot.draining {
+                return Err(Refusal::Capacity.into());
+            }
+            if limits.is_some_and(|(ceiling, _)| claims.vcpus > ceiling) {
                 return Err(RefusalCause::Permits.into());
             }
             // Low host storage stops new work. A lease already delivered to
             // the runner may be replaced, because its job can already be in
             // the guest.
-            if self.storage_refusing() && !old.as_ref().is_some_and(|l| l.delivered) {
+            if !local && self.storage_refusing() && !old.as_ref().is_some_and(|l| l.delivered) {
                 return Err(RefusalCause::Storage.into());
             }
             // A tenant the helper refused to start gets no lease until a
             // start succeeds; motor-host retries the start on its own.
-            if self.start_retry_at(&tenant.tenant).is_some() {
+            if !local && self.start_retry_at(&tenant).is_some() {
                 return Err(RefusalCause::RunnerStartRefused.into());
             }
             // Released leases still appear in heartbeats, even though they no
@@ -847,7 +878,7 @@ impl Host {
             {
                 return Err(RefusalCause::LeaseEntries.into());
             }
-            if next.vms.get(&tenant.tenant).is_some_and(|v| v.stop_pending) {
+            if !local && next.vms.get(&tenant).is_some_and(|v| v.stop_pending) {
                 return Err(RefusalCause::StopPending.into());
             }
             let mut replacing = false;
@@ -870,16 +901,18 @@ impl Host {
                 delivered = lease.delivered;
                 replacing = delivered;
             }
-            let previous_share = old
-                .as_ref()
-                .filter(|l| self.counted(l, now_ms))
-                .map_or(0, |l| l.claims.vcpus);
-            let share = self
-                .checked_share(&tenant.tenant, now_ms)
-                .and_then(|share| share.checked_sub(previous_share))
-                .and_then(|share| share.checked_add(claims.vcpus));
-            if share.is_none_or(|share| share > tenant.budget()) {
-                return Err(RefusalCause::Permits.into());
+            if let Some((_, budget)) = limits {
+                let previous_share = old
+                    .as_ref()
+                    .filter(|l| self.counted(l, now_ms))
+                    .map_or(0, |l| l.claims.vcpus);
+                let share = self
+                    .checked_share(&tenant, now_ms)
+                    .and_then(|share| share.checked_sub(previous_share))
+                    .and_then(|share| share.checked_add(claims.vcpus));
+                if share.is_none_or(|share| share > budget) {
+                    return Err(RefusalCause::Permits.into());
+                }
             }
             if replacing {
                 admission = Admission::Waiting;
@@ -896,7 +929,7 @@ impl Host {
                         },
                         |lease| lease.cache_write,
                     ),
-                    tenant: tenant.tenant.clone(),
+                    tenant: tenant.clone(),
                     state: LeaseState::Reserved,
                     delivered,
                     replacing,
@@ -930,7 +963,7 @@ impl Host {
             })
             .0,
         });
-        self.live.entry(tenant.tenant).or_default().idle_since_ms = None;
+        self.live.entry(tenant).or_default().idle_since_ms = None;
         Ok((id, admission))
     }
     pub fn pending(&self, job: &str) -> Result<Admission, Error> {
@@ -948,6 +981,13 @@ impl Host {
                 return refuse(Refusal::Auth)
             }
             LeaseState::Reserved => {}
+        }
+        if self.settings.local_runner().is_some() {
+            return Ok(if lease.replacing {
+                Admission::Waiting
+            } else {
+                Admission::Ready
+            });
         }
         let tenant = self.binding(&lease.claims)?;
         if self.is_suspending(&tenant.tenant) {
