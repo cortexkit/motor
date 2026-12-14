@@ -21,13 +21,6 @@ struct Phase {
     kind: ProgressPhase,
     started: Instant,
     upload: Option<UploadCount>,
-    windows_placement_detail: Option<WindowsPlacementDetail>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum WindowsPlacementDetail {
-    Memory(String),
-    Slots(String),
 }
 
 #[derive(Clone)]
@@ -145,9 +138,11 @@ impl Reporter {
     }
 
     pub(super) fn with_platform(mut self, platform: Option<&motor_protocol::Platform>) -> Self {
-        if platform == Some(&motor_protocol::Platform::Macos) {
-            self.hosted_lease_wait_target = crate::hosted::MACOS_LEASE_WAIT_LABEL;
-        }
+        self.hosted_lease_wait_target = match platform {
+            Some(motor_protocol::Platform::Macos) => crate::hosted::MACOS_LEASE_WAIT_LABEL,
+            Some(motor_protocol::Platform::Windows) => crate::hosted::WINDOWS_LEASE_WAIT_LABEL,
+            _ => self.hosted_lease_wait_target,
+        };
         self
     }
 
@@ -155,14 +150,13 @@ impl Reporter {
         self.hosted_lease_wait_target
     }
 
-    pub(crate) fn initial(&self, windows_memory_detail: Option<String>) -> StreamRecord {
+    pub(crate) fn initial(&self) -> StreamRecord {
         self.record(
             &Phase {
                 checkout_copy: None,
                 kind: ProgressPhase::PlacementWait,
                 started: Instant::now(),
                 upload: None,
-                windows_placement_detail: windows_memory_detail.map(WindowsPlacementDetail::Memory),
             },
             None,
         )
@@ -177,32 +171,11 @@ impl Reporter {
     }
 
     pub(crate) fn phase(&self, kind: ProgressPhase) {
-        self.phase_with_windows_placement_detail(kind, None);
+        self.set_phase(kind, None);
     }
 
     pub(crate) fn hosted_connect(&self, checkout_copy: Option<u8>) {
-        self.set_phase(ProgressPhase::Connect, None, checkout_copy);
-    }
-
-    pub(super) fn windows_placement_detail(&self) -> Option<WindowsPlacementDetail> {
-        self.phase
-            .borrow()
-            .as_ref()?
-            .windows_placement_detail
-            .clone()
-    }
-
-    pub(super) fn windows_memory_detail(&self) -> Option<String> {
-        match self
-            .phase
-            .borrow()
-            .as_ref()?
-            .windows_placement_detail
-            .as_ref()?
-        {
-            WindowsPlacementDetail::Memory(detail) => Some(detail.clone()),
-            WindowsPlacementDetail::Slots(_) => None,
-        }
+        self.set_phase(ProgressPhase::Connect, checkout_copy);
     }
 
     pub(crate) fn report_hosted_lease_wait(&self, label: Option<String>) {
@@ -213,26 +186,10 @@ impl Reporter {
         self.hosted_lease_wait.borrow().clone()
     }
 
-    pub(super) fn phase_with_windows_placement_detail(
-        &self,
-        kind: ProgressPhase,
-        windows_placement_detail: Option<WindowsPlacementDetail>,
-    ) {
-        self.set_phase(kind, windows_placement_detail, None);
-    }
-
-    fn set_phase(
-        &self,
-        kind: ProgressPhase,
-        windows_placement_detail: Option<WindowsPlacementDetail>,
-        checkout_copy: Option<u8>,
-    ) {
+    fn set_phase(&self, kind: ProgressPhase, checkout_copy: Option<u8>) {
         self.phase.send_if_modified(|current| {
             if let Some(phase) = current.as_mut().filter(|phase| phase.kind == kind) {
-                if phase.windows_placement_detail != windows_placement_detail
-                    || phase.checkout_copy != checkout_copy
-                {
-                    phase.windows_placement_detail = windows_placement_detail;
+                if phase.checkout_copy != checkout_copy {
                     phase.checkout_copy = checkout_copy;
                     return true;
                 }
@@ -243,7 +200,6 @@ impl Reporter {
                 kind,
                 started: Instant::now(),
                 upload: None,
-                windows_placement_detail,
             });
             true
         });
@@ -267,7 +223,6 @@ impl Reporter {
                 sent: sent.clone(),
                 total,
             }),
-            windows_placement_detail: None,
         }));
         Some(Upload {
             reporter: self,
@@ -335,30 +290,20 @@ impl Reporter {
 
     fn record(&self, phase: &Phase, upload: Option<(u64, u64)>) -> StreamRecord {
         let elapsed = u64::try_from(phase.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // Placement details use configured runner names and observed states, not
-        // endpoints or caller-supplied text.
-        let detail = phase
-            .windows_placement_detail
-            .as_ref()
-            .map(|detail| match detail {
-                WindowsPlacementDetail::Memory(text) | WindowsPlacementDetail::Slots(text) => {
-                    text.clone()
-                }
-            })
-            .or_else(|| match phase.kind {
-                ProgressPhase::PlacementWait => {
-                    Some(format!("waiting for a host with {} free vCPUs", self.vcpus))
-                }
-                ProgressPhase::Connect => Some(match phase.checkout_copy {
-                    Some(copy) => format!("connecting to a runner, checkout copy {copy}"),
-                    None => "connecting to a runner".into(),
-                }),
-                ProgressPhase::Upload => Some(match upload {
-                    Some((sent, total)) => Self::upload_detail(sent, total),
-                    None => "uploading inputs".into(),
-                }),
-                _ => None,
-            });
+        let detail = match phase.kind {
+            ProgressPhase::PlacementWait => {
+                Some(format!("waiting for a host with {} free vCPUs", self.vcpus))
+            }
+            ProgressPhase::Connect => Some(match phase.checkout_copy {
+                Some(copy) => format!("connecting to a runner, checkout copy {copy}"),
+                None => "connecting to a runner".into(),
+            }),
+            ProgressPhase::Upload => Some(match upload {
+                Some((sent, total)) => Self::upload_detail(sent, total),
+                None => "uploading inputs".into(),
+            }),
+            _ => None,
+        };
         let record = Progress::new(phase.kind.clone(), elapsed, detail)
             .unwrap_or_else(|_| Progress::new(phase.kind.clone(), elapsed, None).unwrap());
         let record = match self.job_id {

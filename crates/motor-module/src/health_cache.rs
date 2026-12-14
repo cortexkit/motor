@@ -1,4 +1,3 @@
-use crate::Config;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -16,8 +15,6 @@ pub(crate) struct HealthCache {
     last_account_success: Option<Instant>,
     last_refresh: Option<Instant>,
     failures: u32,
-    pub(crate) config: Config,
-    pub(crate) windows: Vec<Value>,
     pub(crate) account: Option<Value>,
     pub(crate) jobs: Option<Value>,
 }
@@ -29,8 +26,6 @@ impl Default for HealthCache {
             last_account_success: None,
             last_refresh: None,
             failures: 0,
-            config: Config::default(),
-            windows: Vec::new(),
             account: None,
             jobs: None,
         }
@@ -61,13 +56,6 @@ pub(crate) fn account_health(check: crate::hosted::check::Check) -> Value {
 }
 
 impl HealthCache {
-    pub(crate) fn new(config: Config) -> Self {
-        Self {
-            config,
-            ..Default::default()
-        }
-    }
-
     /// A skipped account check advances sampler freshness without changing the
     /// age or failure count of the last account sample.
     pub(crate) fn update(&mut self, account_completed: Option<bool>, now: Instant) {
@@ -97,42 +85,6 @@ impl HealthCache {
             None => now.saturating_duration_since(self.created) >= STALE_AFTER,
         };
         let degraded = stalled || account_stale || self.failures >= FAILURE_LIMIT;
-        let unavailable = || {
-            availability(
-                "unavailable",
-                Some("connection not confirmed; check network and retry"),
-            )
-        };
-        let windows = if self
-            .config
-            .target(Some(&motor_protocol::Platform::Windows))
-            .is_err()
-        {
-            availability("unavailable", Some("not set up on this machine"))
-        } else if !fresh {
-            unavailable()
-        } else if self.windows.iter().any(|runner| {
-            runner["reachable"] == true
-                && runner["busy"] == false
-                && runner["admission_blocked"].is_null()
-        }) {
-            availability("available", None)
-        } else if self.windows.iter().any(|runner| {
-            runner["reachable"] == true
-                && runner["busy"] == true
-                && runner["admission_blocked"].is_null()
-        }) {
-            availability("busy (queueing)", None)
-        } else if let Some(reason) = self
-            .windows
-            .iter()
-            .filter(|runner| runner["reachable"] == true)
-            .find_map(|runner| runner["admission_blocked"].as_str())
-        {
-            availability("unavailable", Some(reason))
-        } else {
-            unavailable()
-        };
         let mut connection = json!({
             "broker": "unavailable",
             "sign_in": "not confirmed; sign in with ck",
@@ -156,7 +108,7 @@ impl HealthCache {
             // admission. Local placement waits show queueing.
             availability("available", Some("requests accepted"))
         };
-        let mut platforms = json!({"linux": hosted, "windows": windows, "macos": hosted});
+        let mut platforms = json!({"linux": hosted, "windows": hosted, "macos": hosted});
         let jobs = self.jobs.as_ref().filter(|_| fresh);
         if let Some(jobs) = jobs {
             for platform in ["linux", "windows", "macos"] {
@@ -190,10 +142,6 @@ impl HealthCache {
         for platform in ["linux", "windows", "macos"] {
             let status = platforms[platform]["status"].as_str().unwrap();
             let reason = platforms[platform]["reason"].as_str();
-            if status == "unavailable" && reason == Some("not set up on this machine") {
-                detail.push_str(&format!("; {platform}: not set up on this machine"));
-                continue;
-            }
             let label = if status == "busy (queueing)" {
                 "busy"
             } else {
@@ -223,13 +171,6 @@ impl HealthCache {
                     ));
                 }
             }
-        }
-        if let Some(reason) = self
-            .windows
-            .iter()
-            .find_map(|runner| runner["admission_blocked"].as_str())
-        {
-            detail.push_str(&format!("; windows admission: {reason}"));
         }
         if jobs.is_none() {
             detail.push_str("; job state not confirmed yet");

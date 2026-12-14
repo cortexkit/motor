@@ -8,7 +8,6 @@ use crate::{
 };
 use motor_protocol::*;
 use std::{
-    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,7 +23,6 @@ pub struct JobStream {
     pub records: mpsc::Receiver<io::Result<StreamRecord>>,
     storage: Arc<Storage>,
     wake: watch::Sender<bool>,
-    windows_placement: Option<Arc<WindowsPlacement>>,
     _lease: JobLease,
 }
 impl JobStream {
@@ -45,11 +43,7 @@ impl JobStream {
     /// Persist before waking the attached task. Dropping a stream is a detach,
     /// not a cancel; only this explicit operation records cancellation intent.
     pub fn cancel(&self) -> io::Result<()> {
-        if let Some(placement) = &self.windows_placement {
-            placement.request_cancel(&self.storage, self.job_id)?;
-        } else {
-            self.storage.cancel(self.job_id, true)?;
-        }
+        self.storage.cancel(self.job_id, true)?;
         if self.hosted_state().is_some() {
             tracing::info!(job_id = %self.job_id, step = "cancel", cause = "caller requested cancellation", "hosted cancellation requested");
         }
@@ -66,7 +60,6 @@ pub struct Motor {
     spool_root: PathBuf,
     git_dependency_cache: crate::git_dependency_cache::Cache,
     account_tokens: Option<Arc<crate::AccountTokens>>,
-    windows_slots: Arc<Vec<Arc<tokio::sync::Semaphore>>>,
     /// Build-server jobs whose cancel `cancel` is delivering on its own
     /// connection right now. The job's stream leaves that delivery alone and
     /// keeps reading. If it sent a second cancel instead, it would wait for
@@ -75,8 +68,7 @@ pub struct Motor {
     /// Detached callers and settlement recovery share delivery of a hosted
     /// cancellation, including its failure, instead of racing separate attaches.
     hosted_cancels: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, CancelDelivery>>>,
-    /// Attach must not follow a withdrawn runner while its submission owner can
-    /// still move the command to another runner. Closing a watch opens the fence.
+    /// Attach waits until the submission owner has finished admission.
     submissions: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, SubmissionSignals>>>,
     hosted_cleanup: Arc<hosted_cleanup::Cleanup>,
     hosted_results:
@@ -105,13 +97,6 @@ pub(crate) mod submission_key;
 mod upload_activity_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod upload_cancel_tests;
-mod windows_placement;
-use progress::WindowsPlacementDetail;
-pub(crate) use windows_placement::WINDOWS_PROBE_TIMEOUT;
-use windows_placement::{
-    probe_windows_status, windows_busy, windows_memory_fits, windows_memory_refusal,
-    windows_retryable_refusal, WindowsRunnerWait,
-};
 
 struct Submission {
     motor: Motor,
@@ -120,7 +105,6 @@ struct Submission {
 
 struct SubmissionSignals {
     ready: watch::Sender<()>,
-    windows_placement: Option<Arc<WindowsPlacement>>,
     restarting: bool,
 }
 impl Drop for Submission {
@@ -138,89 +122,6 @@ struct CancelInFlight {
 
 type CancelDelivery = watch::Receiver<Option<Result<(), (io::ErrorKind, String)>>>;
 
-struct PlacementQueue {
-    deadline: tokio::time::Instant,
-    retry_at: Option<tokio::time::Instant>,
-    cycle_windows: bool,
-    windows: Option<Arc<WindowsPlacement>>,
-    run_sent: bool,
-    accepted: bool,
-    retry_delay: Duration,
-    windows_move: Option<WindowsMove>,
-    windows_memory: Option<WindowsMemoryPlacement>,
-    windows_wait: BTreeMap<usize, WindowsRunnerWait>,
-}
-
-struct WindowsMemoryPlacement {
-    requested_mib: u64,
-    candidates: Vec<usize>,
-}
-
-struct WindowsMove {
-    index: usize,
-    permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-struct WindowsPlacement {
-    run_committed: std::sync::Mutex<bool>,
-    cancel: watch::Sender<bool>,
-}
-
-impl WindowsPlacement {
-    fn new() -> Self {
-        Self {
-            run_committed: std::sync::Mutex::new(false),
-            cancel: watch::channel(false).0,
-        }
-    }
-
-    /// Cancellation and Run share this lock around their durable decisions.
-    /// Only cancellation that wins before Run can skip runner delivery.
-    fn request_cancel(&self, storage: &Storage, id: Uuid) -> io::Result<bool> {
-        let run_committed = self.run_committed.lock().unwrap();
-        storage.cancel(id, true)?;
-        // A runner's CancelReply clears pending delivery, not the caller's
-        // instruction to stop trying other runners after a proven refusal.
-        self.cancel.send_replace(true);
-        Ok(!*run_committed)
-    }
-
-    fn commit_run(&self, storage: &Storage, id: Uuid) -> io::Result<bool> {
-        let mut run_committed = self.run_committed.lock().unwrap();
-        if self.is_cancelled() || storage.job(id).is_some_and(|job| job.pending_cancel) {
-            return Ok(false);
-        }
-        storage.run_sent(id, false)?;
-        *run_committed = true;
-        Ok(true)
-    }
-
-    fn retry(&self, rebind: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
-        let mut run_committed = self.run_committed.lock().unwrap();
-        // The attempt returned a retry only if no Run can still start.
-        *run_committed = false;
-        if self.is_cancelled() {
-            return Ok(false);
-        }
-        rebind()?;
-        Ok(true)
-    }
-
-    fn is_cancelled(&self) -> bool {
-        *self.cancel.borrow()
-    }
-
-    async fn cancelled(placement: Option<&Self>) {
-        let Some(placement) = placement else {
-            return std::future::pending().await;
-        };
-        let _ = placement
-            .cancel
-            .subscribe()
-            .wait_for(|cancelled| *cancelled)
-            .await;
-    }
-}
 impl Drop for CancelInFlight {
     fn drop(&mut self) {
         let mut cancels = self.cancels.lock().unwrap();
@@ -276,13 +177,6 @@ impl Motor {
         }
         let git_dependency_cache = crate::git_dependency_cache::Cache::new(storage_root);
         git_dependency_cache.cleanup();
-        let windows_slots = Arc::new(
-            config
-                .windows_runners
-                .iter()
-                .map(|r| Arc::new(tokio::sync::Semaphore::new(r.max_concurrent)))
-                .collect(),
-        );
         Ok(Self {
             config,
             storage,
@@ -290,7 +184,6 @@ impl Motor {
             spool_root,
             git_dependency_cache,
             account_tokens: None,
-            windows_slots,
             cancels_in_flight: Arc::default(),
             hosted_cancels: Arc::default(),
             submissions: Arc::default(),
@@ -340,7 +233,6 @@ impl Motor {
     }
     pub(crate) async fn resume_finishes(&self) {
         self.restart_hosted_placement();
-        self.restart_direct_placement();
         // A stored unknown terminal can still have unconfirmed cancellation.
         // Resume it before settlement closes the Boat runner's attach endpoint.
         for id in self.storage.pending_hosted_cancels() {
@@ -581,8 +473,8 @@ impl Motor {
         let linux = matches!(request.platform, None | Some(Platform::Linux));
         #[cfg(any(test, feature = "operator-direct-probe"))]
         let linux = linux && !self.test_fixture_direct_route;
-        let macos = request.platform == Some(Platform::Macos);
-        let fleet = linux || macos;
+        let fixed_vm = crate::hosted::fixed_vm(request.platform.as_ref());
+        let fleet = linux || fixed_vm;
         let wsl_refusal = self.wsl.refusal(
             [
                 &request.workspace_key,
@@ -603,8 +495,8 @@ impl Motor {
         } else {
             None
         };
-        // A macOS request outside the VM's limits gets the concrete size refusal.
-        let memory_refusal = memory_refusal.filter(|_| !macos || fleet_refusal.is_none());
+        // An oversized VM request gets the concrete size refusal.
+        let memory_refusal = memory_refusal.filter(|_| !fixed_vm || fleet_refusal.is_none());
         let mut env_not_forwarded: Vec<_> = request
             .env
             .keys()
@@ -622,44 +514,14 @@ impl Motor {
             // VM boot and checkout upload can outlast a short command's timeout.
             request.queue_wait_limit_s.unwrap_or(30 * 60)
         };
-        let instance = (!fleet)
-            .then(|| {
-                self.config
-                    .target(request.platform.as_ref())
-                    .ok()
-                    .map(|t| t.instance)
-            })
-            .flatten();
+        #[cfg(not(any(test, feature = "operator-direct-probe")))]
+        let instance = None;
         #[cfg(any(test, feature = "operator-direct-probe"))]
-        let instance = instance.or_else(|| {
-            self.test_fixture_direct_route
-                .then(|| self.config.runner_instance.clone())
-        });
-        // Own the route before publishing it: health may run on another thread
-        // before the caller's stream and progress reporter have been created.
-        let windows_placement = request.platform == Some(Platform::Windows)
-            && !self.config.windows_runners.is_empty()
-            && !hosted_test
-            && wsl_refusal.is_none()
-            && memory_refusal.is_none();
+        let instance =
+            (self.test_fixture_direct_route && !fleet).then(|| self.config.runner_instance.clone());
         let submission = self.submission(id);
-        if windows_placement {
-            self.submissions
-                .lock()
-                .unwrap()
-                .get_mut(&id)
-                .unwrap()
-                .windows_placement = Some(Arc::new(WindowsPlacement::new()));
-        }
-        let track_direct_run = !hosted_test && request.platform == Some(Platform::Windows);
-        self.storage.create_authorized(
-            id,
-            wait,
-            attribution,
-            (instance, track_direct_run),
-            gate_job,
-            secret_hash,
-        )?;
+        self.storage
+            .create_authorized(id, wait, attribution, instance, gate_job, secret_hash)?;
         self.storage.history_pending(
             id,
             crate::storage::history::Pending::new(&request, &caller, submitted_at_ms),
@@ -667,11 +529,6 @@ impl Motor {
         self.storage.health_deadline(id, request.timeout)?;
         if let Some(key) = key {
             self.storage.record_submission(id, key)?;
-        }
-        if request.platform == Some(Platform::Windows) {
-            if let Some(runner) = self.config.windows_runners.first() {
-                self.storage.bind_windows(id, runner.clone())?;
-            }
         }
         if wsl_refusal.is_none() && hosted_test {
             let mut route = crate::HostedJobState::new(&self.config);
@@ -690,7 +547,7 @@ impl Motor {
             let mut route = crate::HostedJobState::new(&self.config);
             route.fleet_routed = true;
             // Gate priority belongs to the tenant's queue, not to shared Boat capacity.
-            route.fleet_no_spill = macos || gate_job || request.network.is_some();
+            route.fleet_no_spill = fixed_vm || gate_job || request.network.is_some();
             route.hosted_no_fallback = true;
             self.storage.hosted_route(id, route)?;
         }
@@ -703,7 +560,7 @@ impl Motor {
         if !returns.return_paths.is_empty() {
             self.storage.return_cap(id, returns.return_max_bytes)?;
         }
-        if track_direct_run || self.hosted_state(id).is_some() {
+        if self.hosted_state(id).is_some() {
             self.storage.save_resume(
                 id,
                 Some(serde_json::to_value(restart::ResumeData {
@@ -730,15 +587,12 @@ impl Motor {
         let owner_tx = tx.clone();
         if request.progress() {
             // Publish the ID before starting work, independently of phase timers.
-            let detail = self
-                .windows_placement_memory(&request)
-                .map(|mib| format!("looking for a Windows runner with at least {mib} MiB"));
             tx.try_send(Ok(progress::Reporter::new(
                 true,
                 crate::hosted::lease_vcpus(&request),
             )
             .with_job_id(id)
-            .initial(detail)))
+            .initial()))
                 .map_err(io::Error::other)?;
         }
         let motor = self.clone();
@@ -820,14 +674,14 @@ impl Motor {
     }
     pub fn attach(&self, request: AttachRequest) -> io::Result<JobStream> {
         let id = request.job_id;
+        let job = self.storage.job(id);
+        Self::check_followup_route(job.as_ref())?;
         self.storage.retain_job(id, None)?;
         if self.hosted_state(id).is_none()
-            && self.storage.job(id).is_none_or(|job| {
-                !job.direct_run_unsent()
-                    && (job.local_terminal.is_none()
-                        || job.runner_instance.is_some()
-                        || job.windows_runner.is_some()
-                        || job.hosted.is_some())
+            && job.is_none_or(|job| {
+                job.local_terminal.is_none()
+                    || job.runner_instance.is_some()
+                    || job.hosted.is_some()
             })
         {
             self.connector_for_job(id)?;
@@ -864,9 +718,6 @@ impl Motor {
         }
         let motor = self.clone();
         tokio::spawn(async move {
-            if motor.direct_restart_notice(id) && emit(&tx, restart::notice(id)).await.is_err() {
-                return;
-            }
             if !motor.wait_for_submission(id, &tx).await {
                 return;
             }
@@ -898,7 +749,6 @@ impl Motor {
             id,
             SubmissionSignals {
                 ready,
-                windows_placement: None,
                 restarting: false,
             },
         );
@@ -909,25 +759,6 @@ impl Motor {
     }
     fn submission_ready(&self, id: Uuid) {
         self.submissions.lock().unwrap().remove(&id);
-    }
-    fn windows_placement(&self, id: Uuid) -> Option<Arc<WindowsPlacement>> {
-        self.submissions
-            .lock()
-            .unwrap()
-            .get(&id)
-            .and_then(|signals| signals.windows_placement.clone())
-    }
-    fn recover_unstarted_direct(
-        &self,
-        id: Uuid,
-        requested_cancel: bool,
-    ) -> io::Result<Option<TerminalRecord>> {
-        if self.submissions.lock().unwrap().contains_key(&id) {
-            return Ok(None);
-        }
-        // Read the durable markers only after the live owner is gone: the last
-        // thing it did may have been to commit Run or rebind the job.
-        self.storage.recover_unstarted_direct(id, requested_cancel)
     }
     async fn wait_for_submission(
         &self,
@@ -964,7 +795,6 @@ impl Motor {
                 records,
                 storage: self.storage.clone(),
                 wake,
-                windows_placement: self.windows_placement(id),
                 _lease: self.storage.lease_job(id),
             },
             tx,
@@ -1212,7 +1042,6 @@ impl Motor {
     ) -> io::Result<()> {
         let (request, returns, caller) = submission;
         let resume_placement = restored.as_ref().map(|saved| saved.placement);
-        let resume_deadline = resume_placement.map(|saved| saved.deadline);
         let hosted = self.hosted_state(id).is_some();
         if let Err(code) = validate_return_request(
             &request.workspace_key,
@@ -1237,13 +1066,9 @@ impl Motor {
                     .await;
             }
         }
-        if let Err(error) = if matches!(request.platform, None | Some(Platform::Linux))
-            || (hosted && request.platform == Some(Platform::Macos))
-        {
-            Ok(())
-        } else {
-            self.config.target(request.platform.as_ref()).map(|_| ())
-        } {
+        let fixed_vm = crate::hosted::fixed_vm(request.platform.as_ref());
+        if !(matches!(request.platform, None | Some(Platform::Linux)) || hosted && fixed_vm) {
+            let error = self.config.direct_platform_error(request.platform.as_ref());
             return self
                 .refused(
                     id,
@@ -1259,9 +1084,7 @@ impl Motor {
         } else {
             Some(self.connector_for_job(id)?)
         };
-        if request.network.is_some()
-            && (!self.config.network_routing || request.platform == Some(Platform::Macos))
-        {
+        if request.network.is_some() && (!self.config.network_routing || fixed_vm) {
             return self
                 .refused(
                     id,
@@ -1275,23 +1098,13 @@ impl Motor {
                 )
                 .await;
         }
-        let mut signing_retry = None;
         if let Some(connector) = &connector {
             if let Some(code) = connector.refusal() {
                 let (reason, detail) = request_refusal_fields(RefusalReason::Unknown(code.into()));
                 let retry_after_ms = connector.retry_after_ms(code);
-                let delay = transient_signing_retry(&reason, detail.as_deref(), retry_after_ms);
-                if let Some(delay) = delay.filter(|_| request.platform == Some(Platform::Windows)) {
-                    let now = tokio::time::Instant::now();
-                    signing_retry = Some((
-                        resume_deadline.unwrap_or(now + Duration::from_secs(wait)),
-                        now + delay,
-                    ));
-                } else {
-                    return self
-                        .refused_with_retry(id, reason, None, detail, retry_after_ms, tx)
-                        .await;
-                }
+                return self
+                    .refused_with_retry(id, reason, None, detail, retry_after_ms, tx)
+                    .await;
             }
         }
         let snapshots = match restored {
@@ -1301,225 +1114,23 @@ impl Motor {
                 None => return Ok(()),
             },
         };
-        let snapshots = Arc::new(snapshots);
-        let mut placement_queue =
-            (request.platform == Some(Platform::Windows)).then(|| PlacementQueue {
-                deadline: signing_retry.map_or_else(
-                    || {
-                        resume_deadline.unwrap_or_else(|| {
-                            tokio::time::Instant::now() + Duration::from_secs(wait)
-                        })
-                    },
-                    |(deadline, _)| deadline,
-                ),
-                retry_at: signing_retry.map(|(_, retry_at)| retry_at),
-                cycle_windows: request.platform == Some(Platform::Windows)
-                    && !self.config.windows_runners.is_empty(),
-                windows: self.windows_placement(id),
-                run_sent: false,
-                accepted: false,
-                retry_delay: Duration::from_secs(5),
-                windows_move: None,
-                windows_memory: self
-                    .windows_placement_memory(&request)
-                    .map(|requested_mib| WindowsMemoryPlacement {
-                        requested_mib,
-                        candidates: Vec::new(),
-                    }),
-                windows_wait: BTreeMap::new(),
-            });
-        // A zero queue budget still permits one immediate admission attempt.
-        let mut first_attempt = true;
-        loop {
-            if let Some(queue) = &mut placement_queue {
-                let delayed = queue.retry_at.is_some();
-                if let Some(retry_at) = queue.retry_at.take() {
-                    progress.phase_with_windows_placement_detail(
-                        ProgressPhase::PlacementWait,
-                        progress.windows_placement_detail(),
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = WindowsPlacement::cancelled(queue.windows.as_deref()) => {
-                            return self.cancel_windows_placement(id, tx).await;
-                        },
-                        _ = tokio::time::sleep_until(queue.deadline.min(retry_at)) => {},
-                        _ = tx.closed() => return Err(io::Error::other("caller detached")),
-                    }
-                }
-                if self.pending(id) || queue.windows.as_ref().is_some_and(|w| w.is_cancelled()) {
-                    if queue.windows.is_some() {
-                        return self.cancel_windows_placement(id, tx).await;
-                    }
-                    let terminal =
-                        TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None);
-                    self.storage.local_terminal(terminal.clone())?;
-                    return emit(tx, StreamRecord::Terminal(terminal)).await;
-                }
-                if (!first_attempt || delayed) && tokio::time::Instant::now() >= queue.deadline {
-                    // Name what the job was still waiting for, so a caller can
-                    // tell a busy runner from one that can never fit the job.
-                    let detail = progress.windows_placement_detail().map(|detail| {
-                        let (WindowsPlacementDetail::Memory(wait)
-                        | WindowsPlacementDetail::Slots(wait)) = detail;
-                        format!("at the queue wait limit: {wait}")
-                    });
-                    return self
-                        .refused(id, RefusalReason::QueueWaitExceeded, None, detail, tx)
-                        .await;
-                }
-                if let Some(memory) = queue
-                    .windows_memory
-                    .as_mut()
-                    .filter(|memory| memory.candidates.is_empty())
-                {
-                    progress.phase_with_windows_placement_detail(
-                        ProgressPhase::Connect,
-                        progress
-                            .windows_memory_detail()
-                            .map(WindowsPlacementDetail::Memory),
-                    );
-                    let reports = tokio::select! {
-                        biased;
-                        _ = WindowsPlacement::cancelled(queue.windows.as_deref()) => {
-                            return self.cancel_windows_placement(id, tx).await;
-                        },
-                        _ = tx.closed() => return Err(io::Error::other("caller detached")),
-                        reports = self.windows_memory_reports(self.build_server_id(id)) => reports,
-                    };
-                    let requested_mib = memory.requested_mib;
-                    memory
-                        .candidates
-                        .extend(reports.iter().enumerate().filter_map(
-                            |(index, report)| match report {
-                                Ok(size) if windows_memory_fits(*size, Some(requested_mib)) => {
-                                    Some(index)
-                                }
-                                _ => None,
-                            },
-                        ));
-                    let Some(&first) = memory.candidates.first() else {
-                        if reports.iter().all(Result::is_ok) {
-                            let reported =
-                                self.config.windows_runners.iter().zip(reports).map(
-                                    |(runner, report)| (runner.name.as_str(), report.unwrap()),
-                                );
-                            return self
-                                .refused(
-                                    id,
-                                    RefusalReason::RequestRejected,
-                                    Some(snapshots.main.tree_hash.clone()),
-                                    Some(windows_memory_refusal(requested_mib, reported)),
-                                    tx,
-                                )
-                                .await;
-                        }
-                        // A nonresponse is not evidence that the runner is too small.
-                        progress.phase_with_windows_placement_detail(
-                            ProgressPhase::PlacementWait,
-                            Some(WindowsPlacementDetail::Memory(
-                                self.windows_memory_wait_detail(requested_mib, &reports),
-                            )),
-                        );
-                        queue.retry_at = Some(tokio::time::Instant::now() + queue.retry_delay);
-                        first_attempt = false;
-                        continue;
-                    };
-                    progress.phase(ProgressPhase::Connect);
-                    if self.windows_runner_index(id) != Some(first)
-                        && !self.rebind_windows_placement(id, queue, first)?
-                    {
-                        return self.cancel_windows_placement(id, tx).await;
-                    }
-                }
-            }
-            first_attempt = false;
-            if !self
-                .run_snapshot_for_caller(
-                    id,
-                    (request.clone(), returns.clone()),
-                    env_not_forwarded.clone(),
-                    wait,
-                    resume_placement,
-                    snapshots.clone(),
-                    tx,
-                    wake.clone(),
-                    &caller,
-                    &mut placement_queue,
-                    progress,
-                )
-                .await
-                .inspect_err(|error| self.log_hosted_failure(id, "run_snapshot", error))?
-            {
-                return Ok(());
-            }
-            if let Some(queue) = &mut placement_queue {
-                let mut windows_last = false;
-                if queue.cycle_windows {
-                    let index = self
-                        .windows_runner_index(id)
-                        .expect("configured Windows runner");
-                    let configured = self.config.windows_runners.len();
-                    windows_last = queue.last_windows_runner(configured) == Some(index);
-                    let next_index = if let Some(moved) = &queue.windows_move {
-                        moved.index
-                    } else if let Some(memory) = &mut queue.windows_memory {
-                        if let Some(&next) = memory.candidates.iter().find(|&&next| next > index) {
-                            next
-                        } else {
-                            // Rediscover runner sizes at the next pass, including peers
-                            // that did not answer this time.
-                            memory.candidates.clear();
-                            index
-                        }
-                    } else {
-                        (index + 1) % configured
-                    };
-                    let next = &self.config.windows_runners[next_index];
-                    if !self.rebind_windows_placement(id, queue, next_index)? {
-                        return self.cancel_windows_placement(id, tx).await;
-                    }
-                    if queue.windows_move.is_some() && progress.enabled() {
-                        let name: String = next.name.chars().take(120).collect();
-                        if let Ok(record) = Progress::new(
-                            ProgressPhase::QueueWait,
-                            0,
-                            Some(format!("queued job moved to {name}")),
-                        ) {
-                            emit(tx, StreamRecord::Progress(record.with_job_id(id))).await?;
-                        }
-                    }
-                }
-                queue.run_sent = false;
-                if queue.windows_move.is_none() && (windows_last || !queue.cycle_windows) {
-                    let reports = std::mem::take(&mut queue.windows_wait);
-                    if let Some(detail) = self.windows_slot_wait_detail(reports) {
-                        progress.phase_with_windows_placement_detail(
-                            ProgressPhase::PlacementWait,
-                            Some(match progress.windows_placement_detail() {
-                                Some(memory @ WindowsPlacementDetail::Memory(_)) => memory,
-                                _ => WindowsPlacementDetail::Slots(detail),
-                            }),
-                        );
-                    }
-                    // Back off between Windows passes, or before retrying a
-                    // single endpoint. A signing hint can extend this delay.
-                    let backoff = tokio::time::Instant::now() + queue.retry_delay;
-                    queue.retry_at = Some(queue.retry_at.map_or(backoff, |hint| hint.max(backoff)));
-                    queue.retry_delay = Duration::from_secs(5);
-                }
-            }
-        }
+        self.run_snapshot_for_caller(
+            id,
+            (request, returns),
+            env_not_forwarded,
+            wait,
+            resume_placement,
+            Arc::new(snapshots),
+            tx,
+            wake,
+            &caller,
+            progress,
+        )
+        .await
+        .inspect_err(|error| self.log_hosted_failure(id, "run_snapshot", error))
+        .map(|_| ())
     }
-    async fn cancel_windows_placement(
-        &self,
-        id: Uuid,
-        tx: &mpsc::Sender<io::Result<StreamRecord>>,
-    ) -> io::Result<()> {
-        let terminal = TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None);
-        self.storage.cancel_windows_placement(terminal.clone())?;
-        emit(tx, StreamRecord::Terminal(terminal)).await
-    }
+
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     async fn run_snapshot(
@@ -1542,7 +1153,6 @@ impl Motor {
             tx,
             wake,
             "direct",
-            &mut None,
             &progress::Reporter::new(false, 2),
         )
         .await
@@ -1559,7 +1169,6 @@ impl Motor {
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
         caller: &str,
-        placement_queue: &mut Option<PlacementQueue>,
         progress: &progress::Reporter,
     ) -> io::Result<bool> {
         let (mut request, mut returns) = submission;
@@ -1577,77 +1186,16 @@ impl Motor {
             _ => wait,
         };
         let hosted = self.hosted_state(id).is_some();
-        let windows = request.platform == Some(Platform::Windows);
-        let macos = request.platform == Some(Platform::Macos);
+        let fixed_vm = crate::hosted::fixed_vm(request.platform.as_ref());
         let build_server_id = self.build_server_id(id);
-        // Windows retries also use this persisted ID, but have their own placement queue.
-        let resubmitted = !windows
-            && self
-                .storage
-                .job(id)
-                .is_some_and(|j| j.build_server_job_id.is_some());
-        let wait = placement_queue.as_ref().map_or(wait, |queue| {
-            u64::try_from(
-                queue
-                    .deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .as_millis()
-                    .div_ceil(1000),
-            )
-            .unwrap_or(u64::MAX)
-            .min(wait)
-        });
+        let resubmitted = self
+            .storage
+            .job(id)
+            .is_some_and(|job| job.build_server_job_id.is_some());
         let connector = if hosted {
             None
         } else {
             Some(self.connector_for_job(id)?)
-        };
-        let explicit_windows = windows && !self.config.windows_runners.is_empty();
-        let windows_placement = placement_queue
-            .as_ref()
-            .and_then(|queue| queue.windows.clone());
-        let windows_runner = explicit_windows.then(|| {
-            self.storage
-                .job(id)
-                .and_then(|j| j.windows_runner)
-                .expect("Windows binding exists")
-        });
-        let windows_runner_index = windows_runner
-            .as_ref()
-            .and_then(|runner| self.windows_runner_named(&runner.name));
-        if let Some(queue) = placement_queue.as_mut() {
-            queue.note_windows_wait(windows_runner_index, WindowsRunnerWait::Unavailable);
-        }
-        let configured = self.config.windows_runners.len();
-        let last_windows_runner = placement_queue.as_ref().map_or_else(
-            || configured.checked_sub(1),
-            |queue| queue.last_windows_runner(configured),
-        );
-        let has_next_windows_runner = windows_runner_index
-            .zip(last_windows_runner)
-            .is_some_and(|(index, last)| index < last);
-        let reserved_move = placement_queue
-            .as_mut()
-            .and_then(|queue| queue.windows_move.take());
-        let probe_windows_capacity = has_next_windows_runner && reserved_move.is_none();
-        // Reserve earlier runners before probing so callers cannot all observe
-        // the same free slot. The last runner owns the queue: do not reserve a
-        // local permit across its queue wait or reject it based on a busy probe.
-        let _windows_slot = if let Some(moved) = reserved_move {
-            debug_assert_eq!(Some(moved.index), windows_runner_index);
-            Some(moved.permit)
-        } else if let Some(index) = windows_runner_index.filter(|_| probe_windows_capacity) {
-            match self.windows_slots[index].clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    if let Some(queue) = placement_queue.as_mut() {
-                        queue.note_windows_wait(Some(index), WindowsRunnerWait::Busy);
-                    }
-                    return Ok(true);
-                }
-            }
-        } else {
-            None
         };
         let mut caller_placement = None;
         // A fresh broker booking still belongs to the same submission.
@@ -1699,9 +1247,7 @@ impl Motor {
                                     .hosted_state(id)
                                     .is_some_and(|s| s.capacity_routed() && !s.run_sent()) =>
                             {
-                                return self
-                                    .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
-                                    .await
+                                return self.follow_inner(id, 0, None, tx, wake).await
                             }
                             crate::hosted::Error::SandboxLost
                                 if !self
@@ -1737,92 +1283,11 @@ impl Motor {
             } else {
                 progress.phase(ProgressPhase::Connect);
                 let connector = connector.as_deref().unwrap();
-                let initiator = if windows {
-                    "windows_placement"
-                } else {
-                    "direct_placement"
-                };
-                let opened = async {
-                    let mut channel =
-                        open_for_request(connector, build_server_id, initiator).await?;
-                    if probe_windows_capacity {
-                        let status = probe_windows_status(&mut channel)
-                            .await
-                            .map_err(|e| (RefusalReason::Unreachable, Some(e.to_string()), None))?;
-                        let runner = self.storage.job(id).and_then(|j| j.windows_runner).unwrap();
-                        if windows_busy(&status, runner.max_concurrent) {
-                            return Err((
-                                RefusalReason::RunnerFull,
-                                Some("windows_slots_busy".into()),
-                                None,
-                            ));
-                        }
-                        drop(channel);
-                        channel = open_for_request(connector, build_server_id, initiator).await?;
-                    }
-                    Ok(channel)
-                };
-                let opened = if explicit_windows {
-                    tokio::select! {
-                        biased;
-                        _ = WindowsPlacement::cancelled(windows_placement.as_deref()) => {
-                            return self.cancel_windows_placement(id, tx).await.map(|_| false);
-                        },
-                        result = tokio::time::timeout(WINDOWS_PROBE_TIMEOUT, opened) => result.unwrap_or_else(|_| {
-                            Err((
-                                RefusalReason::Unreachable,
-                                Some("Windows runner handshake/status timed out after 3s".into()),
-                                None,
-                            ))
-                        }),
-                    }
-                } else {
-                    opened.await
-                };
-                opened.map_err(|(reason, detail, retry_after_ms)| {
-                    // Only the pre-Run path can promise that retrying cannot
-                    // duplicate a command that may already have started.
-                    let endpoint = if reason != RefusalReason::Unreachable {
-                        None
-                    } else {
-                        windows_runner
-                            .as_ref()
-                            .map(|runner| ("Windows", runner.name.as_str(), WINDOWS_PROBE_TIMEOUT))
-                    };
-                    let detail = endpoint
-                        .map(|(platform, endpoint, limit)| {
-                            crate::transport::direct_unreachable_detail(platform, endpoint, limit)
-                        })
-                        .or(detail);
-                    (reason, detail, retry_after_ms)
-                })
+                open_for_request(connector, build_server_id, "direct_placement").await
             };
             let mut channel = match opened {
                 Ok(c) => c,
                 Err((reason, detail, retry_after_ms)) => {
-                    if let Some(delay) =
-                        transient_signing_retry(&reason, detail.as_deref(), retry_after_ms)
-                    {
-                        if let Some(queue) = placement_queue.as_mut() {
-                            // No Run was sent. The signer can recover on its own,
-                            // but another endpoint must not bypass its backoff.
-                            queue.retry_at = Some(tokio::time::Instant::now() + delay);
-                            return Ok(true);
-                        }
-                    }
-                    if explicit_windows
-                        && reason != RefusalReason::RunnerAuthenticationFailed
-                        && (has_next_windows_runner
-                            || windows_retryable_refusal(&reason, detail.as_deref()))
-                    {
-                        if let Some(queue) = placement_queue.as_mut() {
-                            queue.note_windows_wait(
-                                windows_runner_index,
-                                WindowsRunnerWait::from_refusal(&reason, detail.as_deref()),
-                            );
-                        }
-                        return Ok(true);
-                    }
                     return self
                         .refused_with_retry(
                             id,
@@ -1836,11 +1301,6 @@ impl Motor {
                         .map(|_| false);
                 }
             };
-            if windows && !windows_memory_fits(channel.job_vm_memory_mib, request.memory_mib) {
-                // The runner may have restarted with a different VM size
-                // between discovery and the job channel's handshake.
-                return Ok(true);
-            }
             // Bundle bytes move only after Accepted. Preparing local manifests
             // is not an upload phase and must not extend the connect phase.
             progress.clear();
@@ -1916,16 +1376,17 @@ impl Motor {
                     .await
                     .map(|_| false);
             }
-            let required_platform = if macos { "macos" } else { "windows" };
-            if (windows || macos)
+            let required_platform = if request.platform == Some(Platform::Windows) {
+                "windows"
+            } else {
+                "macos"
+            };
+            if fixed_vm
                 && !channel
                     .platforms
                     .iter()
                     .any(|platform| platform == required_platform)
             {
-                if explicit_windows && has_next_windows_runner {
-                    return Ok(true);
-                }
                 return self
                     .refused(
                         id,
@@ -1967,15 +1428,6 @@ impl Motor {
                     continue;
                 }
                 Err(_) => {
-                    if explicit_windows {
-                        if let Some(queue) = placement_queue.as_mut() {
-                            queue.note_windows_wait(
-                                windows_runner_index,
-                                WindowsRunnerWait::Unreachable,
-                            );
-                        }
-                        return Ok(true);
-                    }
                     return self
                         .refused(
                             id,
@@ -2054,10 +1506,8 @@ impl Motor {
             return_max_bytes: returns.return_max_bytes,
             gate_job: self.storage.job(id).is_some_and(|job| job.gate_job) && channel.gate_jobs,
             network: request.network.clone(),
-            platform: if windows {
-                Some(Platform::Windows)
-            } else if macos {
-                Some(Platform::Macos)
+            platform: if fixed_vm {
+                request.platform.clone()
             } else {
                 None
             },
@@ -2098,7 +1548,7 @@ impl Motor {
         // A cancellation recorded while the lease was provisioning belongs to
         // the destination job too, including a newly minted resubmission ID.
         // Install its tombstone before Run so an empty upload cannot race it.
-        if resume_deadline.is_none() && windows_placement.is_none() && self.pending(id) {
+        if resume_deadline.is_none() && self.pending(id) {
             self.send_cancel(id)
                 .await
                 .inspect_err(|error| self.log_hosted_failure(id, "cancel_before_run", error))?;
@@ -2116,44 +1566,29 @@ impl Motor {
         // connection cannot prove that the command never ran.
         // A hosted Run is also fenced against shutdown, so the shutdown
         // inventory cannot miss a booking whose Run is about to be sent.
-        if let Some(placement) = &windows_placement {
-            if !placement.commit_run(&self.storage, id)? {
-                return self.cancel_windows_placement(id, tx).await.map(|_| false);
+        let booking_open = if hosted {
+            let open = self.hosted_cleanup.booking_open.lock().unwrap();
+            if !*open {
+                return Err(io::Error::other("hosted Run stopped during shutdown"));
             }
+            Some(open)
         } else {
-            let booking_open = if hosted {
-                let open = self.hosted_cleanup.booking_open.lock().unwrap();
-                if !*open {
-                    return Err(io::Error::other("hosted Run stopped during shutdown"));
-                }
-                Some(open)
-            } else {
-                None
-            };
-            let committed = self
-                .storage
-                .commit_run(id, hosted, resume_deadline.is_some())
-                .inspect_err(|error| self.log_hosted_failure(id, "persist_run", error))?;
-            drop(booking_open);
-            if !committed {
-                drop(channel);
-                return if hosted {
-                    self.cancel_hosted_before_run(id, tx).await.map(|_| false)
-                } else {
-                    self.cancel_windows_placement(id, tx).await.map(|_| false)
-                };
-            }
-        }
-        if let Some(queue) = placement_queue.as_mut() {
-            queue.run_sent = true;
+            None
+        };
+        let committed = self
+            .storage
+            .commit_run(id, hosted, resume_deadline.is_some())
+            .inspect_err(|error| self.log_hosted_failure(id, "persist_run", error))?;
+        drop(booking_open);
+        if !committed {
+            drop(channel);
+            return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
         }
         if let Err(error) = channel.send(Frame::Run(run)).await {
             self.log_hosted_failure(id, "run_send", &error);
             drop(channel);
             drop(snapshots);
-            return self
-                .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
-                .await;
+            return self.follow_inner(id, 0, None, tx, wake).await;
         }
         if hosted {
             tracing::info!(job_id = %id, step = "run_send", cause = "Run frame written; awaiting admission", "hosted Run sent");
@@ -2193,7 +1628,7 @@ impl Motor {
                         .await
                         .map(|_| false);
                 }
-                let wrong_platform = (windows || macos) && accepted.platform != request.platform;
+                let wrong_platform = fixed_vm && accepted.platform != request.platform;
                 self.storage
                     .accepted(request.workspace_key, snapshots.commits())?;
                 // A runner cannot grant network access the caller did not request.
@@ -2207,49 +1642,23 @@ impl Motor {
                     self.log_hosted_failure(id, "admission", "accepted platform mismatch");
                     self.cancel(CancelRequest::new(id)).await?;
                 }
-                if let Some(queue) = placement_queue.as_mut() {
-                    queue.windows_wait.clear();
-                }
-                // The caller may already hold this job's acceptance from its
-                // first submission or from placement queueing.
-                if !resubmitted && !placement_queue.as_ref().is_some_and(|queue| queue.accepted) {
+                // A legacy resubmission already delivered the initial acceptance.
+                if !resubmitted {
                     emit(tx, StreamRecord::Accepted(accepted))
                         .await
                         .inspect_err(|error| {
                             self.log_hosted_failure(id, "accepted_delivery", error)
                         })?;
-                    if let Some(queue) = placement_queue.as_mut() {
-                        queue.accepted = true;
-                    }
                 }
                 if wrong_platform {
                     drop(channel);
                     drop(snapshots);
-                    return self
-                        .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
-                        .await;
+                    return self.follow_inner(id, 0, None, tx, wake).await;
                 }
             }
             Ok(Incoming::Frame(Frame::Refusal(refusal))) => {
                 log_refusal(id, &refusal);
                 let (reason, detail) = runner_refusal_fields(&refusal);
-                // A positive refusal proves this Run did not start. A lost
-                // acknowledgement or an Accepted response alone cannot permit a move.
-                if explicit_windows
-                    && (windows_placement.is_some() || !self.pending(id))
-                    && windows_retryable_refusal(&reason, detail.as_deref())
-                {
-                    if let Some(queue) = placement_queue.as_mut() {
-                        queue.note_windows_wait(
-                            windows_runner_index,
-                            WindowsRunnerWait::from_refusal(&reason, detail.as_deref()),
-                        );
-                        queue.retry_delay = queue
-                            .retry_delay
-                            .max(Duration::from_millis(refusal.retry_after_ms.unwrap_or(0)));
-                    }
-                    return Ok(true);
-                }
                 if hosted {
                     let code =
                         crate::hosted::runner_refusal_code(&reason, refusal.detail.as_deref());
@@ -2292,9 +1701,7 @@ impl Motor {
                 self.log_hosted_failure(id, "admission", incoming_cause(&other));
                 drop(channel);
                 drop(snapshots);
-                return self
-                    .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
-                    .await;
+                return self.follow_inner(id, 0, None, tx, wake).await;
             }
         };
         let (uploaded, channel) = self
@@ -2302,9 +1709,7 @@ impl Motor {
             .await;
         drop(snapshots);
         let Some(channel) = channel else {
-            return self
-                .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
-                .await;
+            return self.follow_inner(id, 0, None, tx, wake).await;
         };
         if let Err(error) = &uploaded {
             if hosted {
@@ -2320,23 +1725,16 @@ impl Motor {
                 // The cancel connection only acknowledged intent. The admission
                 // stream may still carry the queued job's real terminal and host
                 // settlement; keep draining it before resorting to reattach.
-                return self
-                    .follow_attempt(id, 0, Some(channel), tx, wake, placement_queue.as_mut())
-                    .await;
+                return self.follow_inner(id, 0, Some(channel), tx, wake).await;
             }
             drop(channel);
-            return self
-                .follow_attempt(id, 0, None, tx, wake, placement_queue.as_mut())
-                .await;
+            return self.follow_inner(id, 0, None, tx, wake).await;
         }
-        // Keep the submission open for direct jobs while the runner queues them,
-        // including Windows jobs that can still move between runners. Hosted
-        // jobs and legacy resubmissions are ready to attach after upload.
+        // Hosted jobs and legacy resubmissions are ready to attach after upload.
         if hosted || resubmitted {
             self.submission_ready(id);
         }
-        self.follow_attempt(id, 0, Some(channel), tx, wake, placement_queue.as_mut())
-            .await
+        self.follow_inner(id, 0, Some(channel), tx, wake).await
     }
     async fn have(
         &self,
@@ -3006,22 +2404,8 @@ impl Motor {
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
     ) -> io::Result<bool> {
-        self.follow_attempt(id, cursor, channel, tx, wake, None)
-            .await
-    }
-    async fn follow_attempt(
-        &self,
-        id: Uuid,
-        cursor: u64,
-        channel: Option<Channel>,
-        tx: &mpsc::Sender<io::Result<StreamRecord>>,
-        wake: watch::Receiver<bool>,
-        placement_queue: Option<&mut PlacementQueue>,
-    ) -> io::Result<bool> {
-        // The transport loop owns enough async state that embedding it in every
-        // caller can exhaust a Tokio worker's stack when reconnecting. Keep its
-        // state on the heap, including when the initial Run enters this path.
-        Box::pin(self.follow_attempt_inner(id, cursor, channel, tx, wake, placement_queue)).await
+        // Box the transport loop so reconnects do not exhaust a Tokio worker stack.
+        Box::pin(self.follow_attempt_inner(id, cursor, channel, tx, wake)).await
     }
 
     async fn follow_attempt_inner(
@@ -3031,18 +2415,8 @@ impl Motor {
         mut channel: Option<Channel>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         mut wake: watch::Receiver<bool>,
-        mut placement_queue: Option<&mut PlacementQueue>,
     ) -> io::Result<bool> {
         let hosted = self.hosted_state(id).is_some();
-        if !hosted && channel.is_none() && placement_queue.is_none() {
-            // A reattach cannot resume placement. Settle a pending cancel (or
-            // the lost placement) before either path opens a runner connection.
-            if let Some(terminal) = self.recover_unstarted_direct(id, false)? {
-                return emit(tx, StreamRecord::Terminal(terminal))
-                    .await
-                    .map(|_| false);
-            }
-        }
         if self
             .storage
             .job(id)
@@ -3115,8 +2489,6 @@ impl Motor {
         let mut backoff = 1;
         let mut withdraw_sent = false;
         let mut queue_deadline = None;
-        let mut windows_move_retry_at = tokio::time::Instant::now();
-        let mut windows_jobs_ahead = None;
         let mut wake_open = true;
         let mut reattaches = 0;
         let mut reconnect_delay = 1;
@@ -3446,7 +2818,6 @@ impl Motor {
                 }
             }
             let c = channel.as_mut().unwrap();
-            let queue_move_supported = c.queue_move;
             let incoming = tokio::select! {
                 biased;
                 _ = tx.closed() => {
@@ -3496,9 +2867,6 @@ impl Motor {
                     queue_status,
                 })) => {
                     if let Some(status) = &queue_status {
-                        if let Some(jobs_ahead) = status.jobs_ahead {
-                            windows_jobs_ahead = Some(jobs_ahead);
-                        }
                         self.report_queue_status(id, status);
                     }
                     if let Some(owner) = &owner {
@@ -3509,26 +2877,6 @@ impl Motor {
                             wait.saturating_mul(1000).saturating_sub(elapsed),
                         ))
                     });
-                    if let Some((queue, deadline)) = placement_queue.as_mut().zip(queue_deadline) {
-                        let now = tokio::time::Instant::now();
-                        if queue.cycle_windows
-                            && queue.accepted
-                            && queue.run_sent
-                            && !withdraw_sent
-                            && now >= windows_move_retry_at
-                            && queue_move_supported
-                        {
-                            windows_move_retry_at = now + Duration::from_secs(2);
-                            let moved = tokio::select! {
-                                moved = self.try_windows_queue_move(id, build_server_id, deadline.min(queue.deadline), queue, windows_jobs_ahead) => moved,
-                                _ = tx.closed() => return Err(io::Error::other("caller detached")),
-                            };
-                            if let Some(moved) = moved {
-                                queue.windows_move = Some(moved);
-                                return Ok(true);
-                            }
-                        }
-                    }
                 }
                 Ok(Incoming::Frame(Frame::Started {
                     job_id,
@@ -3537,7 +2885,6 @@ impl Motor {
                     started_at_ms,
                     path_mapping,
                 })) if job_id == build_server_id => {
-                    placement_queue = None;
                     self.storage.started(id, hosted, started_at_ms)?;
                     self.submission_ready(id);
                     self.report_queue_started(id);
@@ -3559,7 +2906,6 @@ impl Motor {
                     reconnect_delay = 1;
                 }
                 Ok(Incoming::Frame(Frame::Output(output))) => {
-                    placement_queue = None;
                     self.submission_ready(id);
                     if output.seq < cursor {
                         continue;
@@ -3670,37 +3016,6 @@ impl Motor {
                         return emit(tx, StreamRecord::Terminal(terminal))
                             .await
                             .map(|_| false);
-                    }
-                    let windows_refusal = match &terminal.outcome {
-                        Outcome::RefusedBeforeStart { reason }
-                            if terminal.ran == Some(Ran::None)
-                                && windows_retryable_refusal(
-                                    reason,
-                                    terminal.refusal_detail.as_deref(),
-                                ) =>
-                        {
-                            Some(reason)
-                        }
-                        _ => None,
-                    };
-                    if let Some((queue, reason)) = placement_queue
-                        .as_mut()
-                        .zip(windows_refusal)
-                        .filter(|(queue, _)| {
-                            queue.cycle_windows && (queue.windows.is_some() || !self.pending(id))
-                        })
-                    {
-                        queue.note_windows_wait(
-                            self.windows_runner_index(id),
-                            WindowsRunnerWait::from_refusal(
-                                reason,
-                                terminal.refusal_detail.as_deref(),
-                            ),
-                        );
-                        queue.retry_delay = queue
-                            .retry_delay
-                            .max(Duration::from_millis(terminal.retry_after_ms.unwrap_or(0)));
-                        return Ok(true);
                     }
                     // A retry is safe only when the runner proves the command never started.
                     if !matches!(terminal.outcome, Outcome::RefusedBeforeStart { .. }) {
@@ -3891,29 +3206,25 @@ impl Motor {
     /// a retry task sends it without depending on an attach caller staying alive.
     pub async fn cancel(&self, request: CancelRequest) -> io::Result<CancelReply> {
         let id = request.job_id;
+        let job = self.storage.job(id);
+        Self::check_followup_route(job.as_ref())?;
         // An unbound local refusal reached no runner. Bound direct records and
         // unconfirmed cancellation still need their persisted follow-up route.
-        if self.storage.job(id).is_some_and(|job| {
-            job.direct_placement_local_terminal()
-                || (job.runner_instance.is_none()
-                    && job.windows_runner.is_none()
-                    && !job.pending_cancel
-                    && job
-                        .local_terminal
-                        .is_some_and(|terminal| terminal.ran == Some(Ran::None))
-                    && self.hosted_state(id).is_none_or(|state| !state.run_sent()))
+        if job.is_some_and(|job| {
+            job.runner_instance.is_none()
+                && !job.pending_cancel
+                && job
+                    .local_terminal
+                    .is_some_and(|terminal| terminal.ran == Some(Ran::None))
+                && self.hosted_state(id).is_none_or(|state| !state.run_sent())
         }) {
             return Ok(CancelReply::new(id));
         }
         let started = tokio::time::Instant::now();
         let elapsed_ms = || started.elapsed().as_millis() as u64;
         tracing::info!(job_id = %id, "job cancel received from caller");
-        if self.recover_unstarted_direct(id, true)?.is_some() {
-            return Ok(CancelReply::new(id));
-        }
         let build_server = self.hosted_state(id).is_none();
-        let placement = self.windows_placement(id);
-        if build_server && placement.is_none() {
+        if build_server {
             self.connector_for_job(id)?;
         }
         if self.hosted_state(id).is_some_and(|s| s.terminal.is_some()) {
@@ -3925,20 +3236,8 @@ impl Motor {
         // Mark the delivery before the intent is persisted, so the job's
         // stream never acts on a pending cancel this call is about to send.
         let _delivering = build_server.then(|| self.deliver_cancel(id));
-        let local_placement_cancel = if let Some(placement) = placement {
-            placement.request_cancel(&self.storage, id)?
-        } else {
-            self.storage.cancel(id, true)?;
-            // Placement may have ended locally since the initial terminal
-            // check. In that case there is no runner job to cancel.
-            self.storage
-                .job(id)
-                .is_some_and(|job| job.direct_placement_local_terminal())
-        };
+        self.storage.cancel(id, true)?;
         tracing::info!(job_id = %id, elapsed_ms = elapsed_ms(), "job cancel intent persisted");
-        if local_placement_cancel {
-            return Ok(CancelReply::new(id));
-        }
         if self.hosted_state(id).is_some() {
             tracing::info!(job_id = %id, step = "cancel", cause = "caller requested cancellation", "hosted cancellation requested");
         }
@@ -4030,9 +3329,14 @@ impl Motor {
         &self,
         platform: Option<&Platform>,
     ) -> io::Result<RunnerStatusReply> {
-        let hosted = matches!(platform, None | Some(Platform::Linux | Platform::Macos));
+        let hosted = matches!(
+            platform,
+            None | Some(Platform::Linux | Platform::Macos | Platform::Windows)
+        );
         #[cfg(any(test, feature = "operator-direct-probe"))]
-        let hosted = hosted && !self.test_fixture_direct_route;
+        let hosted = hosted
+            && !(self.test_fixture_direct_route
+                && matches!(platform, None | Some(Platform::Linux)));
         if hosted {
             // This is the aggregate exec.status view, not a direct-runner probe.
             // Component health uses its own status request so an intentionally
@@ -4051,17 +3355,15 @@ impl Motor {
         platform: Option<&Platform>,
         initiator: &'static str,
     ) -> io::Result<RunnerStatusReply> {
-        let target = self.config.target(platform);
         #[cfg(any(test, feature = "operator-direct-probe"))]
-        let target =
-            if self.test_fixture_direct_route && matches!(platform, None | Some(Platform::Linux)) {
-                self.config.stored_target(None)
-            } else {
-                target
-            };
-        let connector = self.connector_for_target(target?);
-        Self::status_from_connector(connector.as_ref(), initiator).await
+        if self.test_fixture_direct_route && matches!(platform, None | Some(Platform::Linux)) {
+            let connector = self.connector_for_target(self.config.stored_target(None)?);
+            return Self::status_from_connector(connector.as_ref(), initiator).await;
+        }
+        let _ = initiator;
+        Err(self.config.direct_platform_error(platform))
     }
+    #[cfg(any(test, feature = "operator-direct-probe"))]
     async fn status_from_connector(
         connector: &InstanceConnector,
         initiator: &'static str,
@@ -4088,39 +3390,6 @@ impl Motor {
             _ => Err(io::Error::other("expected runner status_reply")),
         }
     }
-    pub(crate) async fn windows_health(&self) -> Vec<serde_json::Value> {
-        let targets: Vec<_> = if self.config.windows_runners.is_empty() {
-            self.config
-                .target(Some(&Platform::Windows))
-                .ok()
-                .into_iter()
-                .map(|t| ("build-server".to_owned(), 1, t))
-                .collect()
-        } else {
-            self.config
-                .windows_runners
-                .iter()
-                .map(|r| (r.name.clone(), r.max_concurrent, r.target()))
-                .collect()
-        };
-        let mut samples = Vec::new();
-        for (name, max, target) in targets {
-            let connector = self.connector_for_target(target);
-            let status = tokio::time::timeout(
-                WINDOWS_PROBE_TIMEOUT,
-                Self::status_from_connector(connector.as_ref(), "health_probe"),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
-            samples.push(
-                serde_json::json!({"name": name, "reachable": status.is_some(),
-                "busy": status.as_ref().map(|s| windows_busy(s, max)), "max_concurrent": max,
-                "admission_blocked": status.as_ref().and_then(|s| s.health.as_ref()).and_then(|h| h.admission_blocked.as_deref())}),
-            );
-        }
-        samples
-    }
     pub async fn runner_health(&self) -> io::Result<RunnerHealth> {
         self.runner_health_for(None).await
     }
@@ -4143,6 +3412,7 @@ impl Motor {
     async fn job_status_inner(&self, id: Uuid) -> io::Result<JobStatusReply> {
         self.storage.retain_job(id, None)?;
         let job = self.storage.job(id);
+        Self::check_followup_route(job.as_ref())?;
         let lease_wait = self.hosted_lease_wait_status(id, job.as_ref());
         // A broker-reported checkout wait is more specific than the restart notice.
         if self.restarting(id)
@@ -4198,9 +3468,7 @@ impl Motor {
                 job.direct_secret_hash.is_some()
                     || job.health_retired()
                     || hosted_never_sent
-                    || job.direct_placement_local_terminal()
                     || (job.runner_instance.is_none()
-                        && job.windows_runner.is_none()
                         && job.hosted.is_none()
                         && job.local_terminal.is_some())
             })
@@ -4235,38 +3503,6 @@ impl Motor {
                 queue_wait_ms: self
                     .hosted_state(id)
                     .and_then(|s| s.terminal.map(|t| t.queue_wait_ms)),
-            });
-        }
-        if let Some(job) = job.filter(crate::storage::Job::direct_awaiting_placement) {
-            // A runner cannot report a job it has not received. If ck-motor
-            // already checked which runners have enough memory, report those results.
-            let active = self.health_progress.lock().unwrap();
-            let active = active.get(&id);
-            let waiting_on = active
-                .and_then(|(_, reporter)| reporter.windows_memory_detail())
-                .unwrap_or_else(|| {
-                    if job.windows_runner.is_some()
-                        || active.is_some_and(|(platform, _)| *platform == Platform::Windows)
-                    {
-                        "a free Windows runner"
-                    } else {
-                        "a free runner"
-                    }
-                    .into()
-                });
-            return Ok(JobStatusReply {
-                blocker: None,
-                job_id: id,
-                state: "queued".into(),
-                waiting_on: Some(if self.restarting(id) {
-                    restart::NOTICE.into()
-                } else {
-                    waiting_on
-                }),
-                terminal: None,
-                unit: None,
-                unit_alive: None,
-                queue_wait_ms: None,
             });
         }
         let mut channel = match self.open_job_channel(id, "job_status").await {
@@ -4357,31 +3593,12 @@ impl Motor {
         let job = self.storage.job(id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "job not recorded by this client")
         })?;
-        if let Some(runner) = job.windows_runner.as_ref() {
-            return Ok(self.connector_for_target(runner.target()));
-        }
+        Self::check_followup_route(Some(&job))?;
         // Each job record names the runner instance it was submitted to, so attach,
         // status and cancel reach the same instance after a restart. Records
         // written before that field existed were all submitted to the Linux runner.
         let target = self.config.stored_target(job.runner_instance.as_deref())?;
         Ok(self.connector_for_target(target))
-    }
-}
-
-fn transient_signing_retry(
-    reason: &RefusalReason,
-    detail: Option<&str>,
-    retry_after_ms: Option<u64>,
-) -> Option<Duration> {
-    if *reason == RefusalReason::RunnerAuthenticationFailed
-        && matches!(
-            detail,
-            Some("runner_sign_unavailable" | "runner_sign_invalid_response")
-        )
-    {
-        retry_after_ms.map(Duration::from_millis)
-    } else {
-        None
     }
 }
 
@@ -4480,9 +3697,9 @@ mod fleet_routing_tests;
 #[cfg(test)]
 mod hosted_refusal_tests;
 #[cfg(test)]
-mod macos_broker_routing_tests;
-#[cfg(test)]
 mod pinned_routing_tests;
+#[cfg(test)]
+mod vm_broker_routing_tests;
 #[cfg(test)]
 mod workspace_tests;
 #[cfg(test)]
@@ -4751,30 +3968,6 @@ mod delivery_tests {
         };
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(value.get("checkout").is_none());
-    }
-
-    #[tokio::test]
-    async fn windows_status_placement_uses_the_configured_name() {
-        let scratch = ScratchDir::new("motor-windows-placement-name");
-        let motor = Motor::open(Config::default(), &scratch).unwrap();
-        let id = Uuid::now_v7();
-        motor.storage.create(id, 60, None, None, false).unwrap();
-        motor
-            .storage
-            .bind_windows(
-                id,
-                crate::WindowsRunner {
-                    name: "windows-builder".into(),
-                    instance: "private-service-instance".into(),
-                    host: "192.0.2.10".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            motor.direct_placement(id).as_deref(),
-            Some("windows-builder")
-        );
     }
 
     #[tokio::test]

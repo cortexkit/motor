@@ -111,6 +111,7 @@ impl Motor {
             }
         };
         let (id, job) = known.unwrap();
+        Self::check_followup_route(Some(&job))?;
         let record = job.submission.unwrap();
         if record.accepted.is_none()
             && job.local_terminal.as_ref().is_some_and(|terminal| {

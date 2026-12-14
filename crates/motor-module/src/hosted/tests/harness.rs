@@ -514,11 +514,12 @@ impl Harness {
                                 started: true,
                                 default_branch_tip: true,
                                 gate_jobs: true,
-                                platforms: vec![if claims.platform == "macos-arm64" {
-                                    "macos".into()
-                                } else {
-                                    "linux".into()
-                                }],
+                                platforms: vec![match claims.platform.as_str() {
+                                    "macos-arm64" => "macos",
+                                    "windows-x64" => "windows",
+                                    _ => "linux",
+                                }
+                                .into()],
                             },
                         )
                         .await
@@ -642,8 +643,7 @@ impl Harness {
                                     ) {
                                         let mut accepted = Accepted::new(id, 0);
                                         accepted.network = run.network;
-                                        accepted.platform = (claims.platform == "macos-arm64")
-                                            .then_some(motor_protocol::Platform::Macos);
+                                        accepted.platform = vm_platform(&claims.platform);
                                         let terminal =
                                             if matches!(behavior, Behavior::UnknownTerminal) {
                                                 TerminalRecord::new(
@@ -1335,6 +1335,14 @@ async fn write_test_frames<W: tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+fn vm_platform(platform: &str) -> Option<motor_protocol::Platform> {
+    match platform {
+        "macos-arm64" => Some(motor_protocol::Platform::Macos),
+        "windows-x64" => Some(motor_protocol::Platform::Windows),
+        _ => None,
+    }
+}
+
 /// The run connection of `Behavior::SettleThenDrop`: ck-motor receives the
 /// acknowledgement, `Started` and the first output record. The job then ends
 /// on the host, which reports its usage to the broker (settling the job there)
@@ -1349,8 +1357,7 @@ async fn settle_then_drop<W: tokio::io::AsyncWrite + Unpin>(
     let id = Uuid::parse_str(&claims.jti).unwrap();
     let mut accepted = Accepted::new(id, 0);
     accepted.network = network;
-    accepted.platform =
-        (claims.platform == "macos-arm64").then_some(motor_protocol::Platform::Macos);
+    accepted.platform = vm_platform(&claims.platform);
     motor_protocol::write_frame_async(socket, &Frame::Accepted(accepted))
         .await
         .unwrap();

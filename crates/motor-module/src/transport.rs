@@ -5,7 +5,6 @@ use motor_protocol::*;
 use std::{
     any::Any,
     collections::{HashMap, VecDeque},
-    ffi::OsStr,
     future::Future,
     io,
     path::{Path, PathBuf},
@@ -29,13 +28,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Any> Duplex for T {}
 
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(crate) fn direct_unreachable_detail(platform: &str, endpoint: &str, limit: Duration) -> String {
-    format!(
-        "the {platform} runner at {endpoint} didn't answer within {} s; the job never ran, so it is safe to retry",
-        limit.as_secs()
-    )
-}
-
 #[derive(Debug)]
 pub(crate) struct HostedHelloRefusal(pub(crate) String);
 impl std::fmt::Display for HostedHelloRefusal {
@@ -49,9 +41,6 @@ type ConnectFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>
 pub trait Connector: Send + Sync {
     fn refusal(&self) -> Option<&'static str> {
         None
-    }
-    fn windows_refusal(&self) -> Option<&'static str> {
-        self.refusal()
     }
     /// The `retry_after_ms` hint for a job this connector refused with
     /// `code`: how long until the refusal may clear without an operator.
@@ -75,13 +64,6 @@ pub trait Connector: Send + Sync {
         }
         self.connect(id)
     }
-    fn connect_windows<'a>(
-        &'a self,
-        id: Uuid,
-        runner: &'a crate::WindowsRunner,
-    ) -> ConnectFuture<'a> {
-        self.connect_to(id, &runner.instance, Some(&runner.state_root))
-    }
 }
 
 pub(crate) struct InstanceConnector {
@@ -90,21 +72,12 @@ pub(crate) struct InstanceConnector {
 }
 impl InstanceConnector {
     pub(crate) fn handshake_context(&self, initiator: &'static str) -> HandshakeContext<'_> {
-        let endpoint = if let Some(runner) = &self.target.windows {
-            &runner.name
-        } else {
-            "build-server"
-        };
-        HandshakeContext::new(initiator, endpoint)
+        HandshakeContext::new(initiator, "build-server")
     }
 }
 impl Connector for InstanceConnector {
     fn refusal(&self) -> Option<&'static str> {
-        if self.target.windows.is_some() {
-            self.connector.windows_refusal()
-        } else {
-            self.connector.refusal()
-        }
+        self.connector.refusal()
     }
     fn retry_after_ms(&self, code: &str) -> Option<u64> {
         self.connector.retry_after_ms(code)
@@ -113,12 +86,8 @@ impl Connector for InstanceConnector {
         &self,
         id: Uuid,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + '_>> {
-        if let Some(runner) = &self.target.windows {
-            self.connector.connect_windows(id, runner)
-        } else {
-            self.connector
-                .connect_to(id, &self.target.instance, self.target.state_root.as_deref())
-        }
+        self.connector
+            .connect_to(id, &self.target.instance, self.target.state_root.as_deref())
     }
 }
 
@@ -128,9 +97,6 @@ pub struct SshConnector {
     master: Mutex<Option<Child>>,
     credentials: Arc<CredentialState>,
     retry: Option<JoinHandle<()>>,
-    // The ssh program for explicit endpoints. Always "ssh" in production;
-    // tests point it at a fake to make ssh fail in a chosen way.
-    ssh: std::ffi::OsString,
 }
 struct Credentials {
     agent: Option<Arc<VaultAgent>>,
@@ -251,7 +217,6 @@ impl SshConnector {
                 stopped: AtomicBool::new(false),
             }),
             retry: None,
-            ssh: "ssh".into(),
         }
     }
     pub(crate) async fn initialize(
@@ -482,130 +447,19 @@ impl Drop for SshConnector {
     }
 }
 
-/// How much of an ssh child's stderr is kept for a failure message.
-const STDERR_TAIL_BYTES: usize = 2048;
-const STDERR_TAIL_LINES: usize = 20;
-const STDERR_LINE_BYTES: usize = 200;
-/// How long a failed connection waits for ssh to finish writing its error.
-const STDERR_WAIT: Duration = Duration::from_secs(1);
-
-/// The last bytes an ssh child wrote to stderr, readable even while ssh is
-/// still running. The flag lets EOF handling wait for the final bytes.
-#[derive(Clone)]
-struct SshStderr(watch::Receiver<(Vec<u8>, bool)>);
-impl SshStderr {
-    /// Drains `stderr` for the child's whole life, so a chatty remote command
-    /// never blocks on a full pipe, keeping only the last bytes.
-    fn collect(stderr: tokio::process::ChildStderr) -> Self {
-        let (update, tail) = watch::channel((Vec::new(), false));
-        tokio::spawn(async move {
-            let mut stderr = stderr;
-            let mut chunk = [0; 1024];
-            while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
-                update.send_modify(|(kept, _)| {
-                    kept.extend_from_slice(&chunk[..read]);
-                    if kept.len() > STDERR_TAIL_BYTES {
-                        kept.drain(..kept.len() - STDERR_TAIL_BYTES);
-                    }
-                });
-            }
-            update.send_modify(|(_, closed)| *closed = true);
-        });
-        Self(tail)
-    }
-    /// ssh's last meaningful stderr line, once ssh has closed stderr. `None` if
-    /// it wrote nothing useful or is still running after `wait`.
-    async fn last_line(mut self, wait: Duration) -> Option<String> {
-        let tail = tokio::time::timeout(wait, self.0.wait_for(|(_, closed)| *closed))
-            .await
-            .ok()?
-            .ok()?;
-        stderr_lines(&tail.0, 1).pop()
-    }
-    fn lines(&self) -> Vec<String> {
-        stderr_lines(&self.0.borrow().0, STDERR_TAIL_LINES)
-    }
-}
-
-/// ssh prints no key material at its default log level. If the tail contains
-/// a PEM marker anyway, omit the entire tail: a base64 body line alone would
-/// not look like key material.
-fn stderr_lines(tail: &[u8], limit: usize) -> Vec<String> {
-    let text = String::from_utf8_lossy(tail);
-    if text.contains("-----BEGIN") || text.contains("-----END") || text.contains("PRIVATE KEY") {
-        return Vec::new();
-    }
-    let mut lines: Vec<_> = text
-        .lines()
-        .rev()
-        .filter_map(|line| {
-            let mut clean = String::new();
-            for c in line.trim().chars().filter(|c| {
-                !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            }) {
-                if clean.len() + c.len_utf8() > STDERR_LINE_BYTES {
-                    break;
-                }
-                clean.push(c);
-            }
-            (!clean.trim().is_empty()).then_some(clean)
-        })
-        .take(limit)
-        .collect();
-    lines.reverse();
-    lines
-}
-
-type ExitCause = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
-
 struct SshPipe {
     read: tokio::process::ChildStdout,
     write: tokio::process::ChildStdin,
     _child: Child,
-    _pin: Option<EndpointPin>,
-    /// stderr of an explicit-endpoint ssh; the build-server route discards it.
-    stderr: Option<SshStderr>,
-    /// The runner has sent at least one byte. Until then an EOF or a broken
-    /// pipe is a failure before the runner answered, and the error carries
-    /// ssh's last stderr line when there is one.
-    answered: bool,
-    // Reads and writes run in different tasks, so each waits on its own future
-    // and keeps its own waker.
-    read_exit: Option<ExitCause>,
-    write_exit: Option<(ExitCause, io::Error)>,
-}
-
-fn pipe_stderr(pipe: &dyn Duplex) -> Option<SshStderr> {
-    // Keep Duplex's blanket impl for ordinary streams; it rules out an SSH-
-    // specific trait override. Only an explicit-endpoint pipe has stderr.
-    (pipe as &dyn Any).downcast_ref::<SshPipe>()?.stderr.clone()
 }
 
 impl SshPipe {
-    fn new(mut child: Child, pin: Option<EndpointPin>, stderr: Option<SshStderr>) -> Self {
+    fn new(mut child: Child) -> Self {
         Self {
             read: child.stdout.take().unwrap(),
             write: child.stdin.take().unwrap(),
             _child: child,
-            _pin: pin,
-            stderr,
-            answered: false,
-            read_exit: None,
-            write_exit: None,
         }
-    }
-    /// For an explicit endpoint, spawns `command` with its stderr collected.
-    fn spawn_endpoint(mut command: Command, pin: EndpointPin) -> io::Result<Self> {
-        let mut child = command.stderr(Stdio::piped()).spawn()?;
-        let stderr = SshStderr::collect(child.stderr.take().unwrap());
-        Ok(Self::new(child, Some(pin), Some(stderr)))
-    }
-    fn exit_cause(&self) -> Option<ExitCause> {
-        if self.answered {
-            return None;
-        }
-        let stderr = self.stderr.clone()?;
-        Some(Box::pin(stderr.last_line(STDERR_WAIT)))
     }
 }
 impl AsyncRead for SshPipe {
@@ -614,29 +468,7 @@ impl AsyncRead for SshPipe {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        let this = &mut *self;
-        if this.read_exit.is_none() {
-            let before = buf.filled().len();
-            let wanted = buf.remaining() > 0;
-            let result = std::task::ready!(Pin::new(&mut this.read).poll_read(cx, buf));
-            let eof = result.is_ok() && wanted && buf.filled().len() == before;
-            if buf.filled().len() > before {
-                this.answered = true;
-            }
-            match eof.then(|| this.exit_cause()).flatten() {
-                Some(cause) => this.read_exit = Some(cause),
-                None => return std::task::Poll::Ready(result),
-            }
-        }
-        let cause = std::task::ready!(this.read_exit.as_mut().unwrap().as_mut().poll(cx));
-        this.read_exit = None;
-        std::task::Poll::Ready(match cause {
-            Some(cause) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("ssh exited: {cause}"),
-            )),
-            None => Ok(()),
-        })
+        Pin::new(&mut self.read).poll_read(cx, buf)
     }
 }
 impl AsyncWrite for SshPipe {
@@ -645,27 +477,7 @@ impl AsyncWrite for SshPipe {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if this.write_exit.is_none() {
-            match std::task::ready!(Pin::new(&mut this.write).poll_write(cx, buf)) {
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                    match this.exit_cause() {
-                        Some(cause) => this.write_exit = Some((cause, error)),
-                        None => return std::task::Poll::Ready(Err(error)),
-                    }
-                }
-                result => return std::task::Poll::Ready(result),
-            }
-        }
-        let (cause, _) = this.write_exit.as_mut().unwrap();
-        let cause = std::task::ready!(cause.as_mut().poll(cx));
-        let (_, error) = this.write_exit.take().unwrap();
-        std::task::Poll::Ready(Err(match cause {
-            Some(cause) => {
-                io::Error::new(io::ErrorKind::BrokenPipe, format!("ssh exited: {cause}"))
-            }
-            None => error,
-        }))
+        Pin::new(&mut self.write).poll_write(cx, buf)
     }
     fn poll_flush(
         mut self: Pin<&mut Self>,
@@ -682,19 +494,6 @@ impl AsyncWrite for SshPipe {
 }
 
 impl Connector for SshConnector {
-    fn windows_refusal(&self) -> Option<&'static str> {
-        match self.refusal() {
-            Some("runner_ssh_config_invalid") => self
-                .credentials
-                .current
-                .lock()
-                .unwrap()
-                .agent
-                .as_ref()
-                .and_then(|agent| agent.refusal()),
-            reason => reason,
-        }
-    }
     fn refusal(&self) -> Option<&'static str> {
         self.refusal_from(VaultAgent::refusal)
     }
@@ -728,172 +527,9 @@ impl Connector for SshConnector {
                 return Err(io::Error::other(reason));
             }
             let child = self.command_for(id, instance, state_root).spawn()?;
-            Ok(Box::new(SshPipe::new(child, None, None)) as Box<dyn Duplex>)
+            Ok(Box::new(SshPipe::new(child)) as Box<dyn Duplex>)
         })
     }
-    fn connect_windows<'a>(
-        &'a self,
-        id: Uuid,
-        runner: &'a crate::WindowsRunner,
-    ) -> ConnectFuture<'a> {
-        Box::pin(async move {
-            if self.credentials.unresolved() {
-                self.credentials.refresh().await;
-            }
-            if let Some(reason) = self.windows_refusal() {
-                return Err(io::Error::other(reason));
-            }
-            let agent = self
-                .credentials
-                .current
-                .lock()
-                .unwrap()
-                .agent
-                .clone()
-                .ok_or_else(|| io::Error::other("runner_credential_unavailable"))?;
-            // Windows keeps one connection per job: its LAN endpoint does not
-            // share the macOS endpoint's uplink, and its sshd differs.
-            let pin = WindowsPin::new(runner)?;
-            let command = windows_command(
-                &self.ssh,
-                id,
-                runner,
-                &agent.socket,
-                &agent.identity,
-                &pin.0,
-            );
-            Ok(Box::new(SshPipe::spawn_endpoint(command, pin)?) as Box<dyn Duplex>)
-        })
-    }
-}
-
-struct EndpointPin(std::path::PathBuf);
-type WindowsPin = EndpointPin;
-impl EndpointPin {
-    fn new(runner: &crate::WindowsRunner) -> io::Result<Self> {
-        Self::for_endpoint("motor-windows", &runner.host_key)
-    }
-    fn for_endpoint(alias: &str, host_key: &str) -> io::Result<Self> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = std::env::temp_dir().join(format!("{alias}-{}.known_hosts", Uuid::now_v7()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        let pin = Self(path);
-        writeln!(file, "{alias} {host_key}")?;
-        Ok(pin)
-    }
-}
-impl Drop for EndpointPin {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn windows_command(
-    ssh: &OsStr,
-    id: Uuid,
-    runner: &crate::WindowsRunner,
-    socket: &Path,
-    identity: &Path,
-    known_hosts: &Path,
-) -> Command {
-    let mut command = windows_ssh_command(ssh, runner, socket, identity, known_hosts);
-    command.arg(format!(
-        "~/.cargo/bin/motor-runner connect --instance {} --state-root {} --job {id}",
-        runner.instance, runner.state_root
-    ));
-    command
-}
-
-fn windows_ssh_command(
-    ssh: &OsStr,
-    runner: &crate::WindowsRunner,
-    socket: &Path,
-    identity: &Path,
-    known_hosts: &Path,
-) -> Command {
-    endpoint_ssh_command(
-        ExplicitEndpoint {
-            ssh,
-            host: &runner.host,
-            port: runner.port,
-            user: &runner.user,
-            alias: "motor-windows",
-            timeout: 3,
-        },
-        socket,
-        identity,
-        known_hosts,
-    )
-}
-
-struct ExplicitEndpoint<'a> {
-    ssh: &'a OsStr,
-    host: &'a str,
-    port: u16,
-    user: &'a str,
-    alias: &'a str,
-    timeout: u64,
-}
-
-fn endpoint_ssh_command(
-    endpoint: ExplicitEndpoint<'_>,
-    socket: &Path,
-    identity: &Path,
-    known_hosts: &Path,
-) -> Command {
-    let mut command = Command::new(endpoint.ssh);
-    // The Windows endpoint has its own pin and must never reuse the legacy
-    // build-server master.
-    command.args([
-        "-F",
-        "/dev/null",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "GlobalKnownHostsFile=/dev/null",
-        "-o",
-        "PasswordAuthentication=no",
-        "-o",
-        "KbdInteractiveAuthentication=no",
-    ]);
-    command.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
-    command
-        .arg("-o")
-        .arg(format!("HostKeyAlias={}", endpoint.alias))
-        .arg("-o")
-        .arg(format!("ConnectTimeout={}", endpoint.timeout))
-        .arg("-o")
-        .arg(format!("IdentityAgent={}", socket.display()))
-        .arg("-o")
-        .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
-        .arg("-i")
-        .arg(identity)
-        .arg("-p")
-        .arg(endpoint.port.to_string())
-        .arg("-l")
-        .arg(endpoint.user)
-        .arg(endpoint.host)
-        .env_remove("SSH_AUTH_SOCK")
-        .env_remove("SSH_AGENT_PID")
-        .env_remove("SUBC_LAUNCH_NONCE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        // ssh's own error is what tells a network timeout from an
-        // authentication or host-key failure; see `SshStderr`.
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    command
 }
 
 // Boxing decoded frames allocates for every message and makes each consumer
@@ -901,74 +537,12 @@ fn endpoint_ssh_command(
 pub(crate) use motor_protocol::DecodedFrame as Incoming;
 type WriteRequest = (Frame, oneshot::Sender<io::Result<()>>);
 
-#[cfg(test)]
-mod windows_command_tests {
-    use super::*;
-
-    #[test]
-    fn explicit_windows_endpoint_offers_only_vault_identity_and_never_legacy_host() {
-        let runner = crate::WindowsRunner {
-            host: "192.0.2.41".into(),
-            port: 2222,
-            user: "worker".into(),
-            instance: "windows".into(),
-            state_root: "/srv/windows".into(),
-            ..Default::default()
-        };
-        let command = windows_command(
-            OsStr::new("ssh"),
-            Uuid::nil(),
-            &runner,
-            Path::new("/vault/s"),
-            Path::new("/vault/identity.pub"),
-            Path::new("/private/pin"),
-        );
-        let args: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect();
-        for required in [
-            "/dev/null",
-            "BatchMode=yes",
-            "ForwardAgent=no",
-            "IdentitiesOnly=yes",
-            "StrictHostKeyChecking=yes",
-            "GlobalKnownHostsFile=/dev/null",
-            "IdentityAgent=/vault/s",
-            "UserKnownHostsFile=/private/pin",
-            "ControlPath=none",
-            "192.0.2.41",
-            "worker",
-            "2222",
-        ] {
-            assert!(args.contains(&required), "missing {required}: {args:?}");
-        }
-        assert_eq!(args.iter().filter(|a| **a == "-F").count(), 1);
-        assert_eq!(args.iter().filter(|a| **a == "-i").count(), 1);
-        assert!(args.windows(2).any(|a| a == ["-i", "/vault/identity.pub"]));
-        assert!(!args.contains(&"alfonso-runner"));
-        assert!(args
-            .last()
-            .unwrap()
-            .contains("--instance windows --state-root /srv/windows"));
-        for name in ["SSH_AUTH_SOCK", "SSH_AGENT_PID"] {
-            assert!(command
-                .as_std()
-                .get_envs()
-                .any(|(n, v)| n == name && v.is_none()));
-        }
-    }
-}
-
 pub(crate) struct Channel {
-    pub job_vm_memory_mib: Option<u64>,
     pub return_paths: bool,
     /// The runner's Hello advertised chunked returned files.
     pub return_chunked: bool,
     pub return_chunked_max_bytes: u64,
     pub gate_jobs: bool,
-    pub queue_move: bool,
     pub sibling_paths: bool,
     pub platforms: Vec<String>,
     /// This client's Hello advertised default-branch tips, so a Run on this
@@ -1010,10 +584,7 @@ impl<'a> HandshakeContext<'a> {
     };
 
     fn is_background(self) -> bool {
-        matches!(
-            self.initiator,
-            "health_probe" | "runner_status" | "windows_placement" | "windows_queue_move"
-        )
+        matches!(self.initiator, "health_probe" | "runner_status")
     }
 }
 
@@ -1097,7 +668,6 @@ struct HandshakeAttempt<'a> {
     number: usize,
     step: UnreachableStep,
     hello_sent_at: Option<tokio::time::Instant>,
-    stderr: Option<SshStderr>,
     in_flight: bool,
 }
 
@@ -1124,10 +694,6 @@ impl HandshakeAttempt<'_> {
 
     fn failed(&mut self, cause: &dyn std::fmt::Display) {
         self.in_flight = false;
-        let tail = self
-            .stderr
-            .take()
-            .map_or_else(Vec::new, |stderr| stderr.lines());
         let elapsed_ms = self
             .hello_sent_at
             .map(|sent| sent.elapsed().as_millis() as u64);
@@ -1146,7 +712,6 @@ impl HandshakeAttempt<'_> {
                     initiator = self.context.initiator,
                     elapsed_ms,
                     endpoint = self.context.endpoint,
-                    ssh_stderr_tail = ?tail,
                     "runner handshake attempt failed"
                 )
             };
@@ -1281,15 +846,12 @@ impl Channel {
             }
             (reason, format!("{}: {cause}", step.label()))
         };
-        // Keep the current step and live stderr handle after the timeout
-        // cancels the future that owns the pipe.
         let mut attempt = HandshakeAttempt {
             id,
             context,
             number: 0,
             step: UnreachableStep::Connect,
             hello_sent_at: None,
-            stderr: None,
             in_flight: false,
         };
         let mut last_failure = None;
@@ -1309,7 +871,6 @@ impl Channel {
                     let pipe = connector.connect(id).await.map_err(|error| {
                         AttemptFailure::Step(UnreachableStep::Connect, error.to_string())
                     })?;
-                    attempt.stderr = pipe_stderr(pipe.as_ref());
                     advance(&mut attempt, UnreachableStep::HelloSend);
                     let mut channel = Self::new(pipe);
                     channel
@@ -1327,13 +888,11 @@ impl Channel {
                     match channel.next().await.map_err(|error| {
                         AttemptFailure::Step(UnreachableStep::HelloRecv, error.to_string())
                     })? {
-                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, queue_move, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, job_vm_memory_mib, .. })
+                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, .. })
                             if protocol_version == PROTOCOL_VERSION =>
                         {
                             channel.platforms = platforms;
-                            channel.job_vm_memory_mib = job_vm_memory_mib;
                             channel.gate_jobs = gate_jobs;
-                            channel.queue_move = queue_move;
                             channel.return_paths = return_paths;
                             channel.return_chunked = return_chunked;
                             channel.return_chunked_max_bytes = return_chunked_max_bytes.unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
@@ -1494,12 +1053,10 @@ impl Channel {
             }
         });
         Self {
-            job_vm_memory_mib: None,
             gate_jobs: false,
             return_paths: false,
             return_chunked: false,
             return_chunked_max_bytes: motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP,
-            queue_move: false,
             sibling_paths: false,
             platforms: Vec::new(),
             fill_tips: false,

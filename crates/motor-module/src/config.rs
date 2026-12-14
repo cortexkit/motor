@@ -14,9 +14,6 @@ pub struct Config {
     /// Storage namespace and endpoint for persisted pre-cutover direct jobs.
     /// New Linux jobs never select this instance.
     pub runner_instance: String,
-    /// Ordered Windows endpoints.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub windows_runners: Vec<WindowsRunner>,
     pub worktree_roots: Vec<PathBuf>,
     pub ssh_config_override: Option<PathBuf>,
     pub inject_tree_hash_mismatch: bool,
@@ -45,7 +42,7 @@ pub struct Config {
     // pinned production ck-motor can load a config written by this version.
     #[serde(skip_serializing_if = "is_false")]
     pub admit_direct_exec: bool,
-    /// Allow Linux memory sizes and advertise support for them.
+    /// Allow explicit memory sizes and advertise support for them.
     #[serde(skip_serializing_if = "is_false")]
     pub memory_sizes: bool,
     /// Allow a run to send explicitly named Git-ignored files.
@@ -167,111 +164,6 @@ fn is_default_direct_timeout(value: &u64) -> bool {
 /// The default for [`Config::direct_exec_max_timeout_secs`]: two hours.
 pub const DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS: u64 = 7200;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WindowsRunner {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub host: String,
-    #[serde(skip_serializing_if = "is_ssh_port")]
-    pub port: u16,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub user: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub host_key: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub instance: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub state_root: String,
-    #[serde(skip_serializing_if = "is_one")]
-    pub max_concurrent: usize,
-}
-
-fn is_ssh_port(port: &u16) -> bool {
-    *port == 22
-}
-fn is_one(count: &usize) -> bool {
-    *count == 1
-}
-impl Default for WindowsRunner {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            host: String::new(),
-            port: 22,
-            user: String::new(),
-            host_key: String::new(),
-            instance: String::new(),
-            state_root: String::new(),
-            max_concurrent: 1,
-        }
-    }
-}
-impl WindowsRunner {
-    pub(crate) fn target(&self) -> RunnerTarget {
-        RunnerTarget {
-            instance: self.instance.clone(),
-            state_root: Some(self.state_root.clone()),
-            windows: Some(self.clone()),
-        }
-    }
-    fn validate(&self) -> io::Result<()> {
-        let plain = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        };
-        let drive_root = self.state_root.as_bytes().get(..3).is_some_and(|root| {
-            root[0].is_ascii_alphabetic() && root[1] == b':' && root[2] == b'/'
-        });
-        // Only a drive prefix may contain ':'. The allowlist excludes whitespace
-        // and shell metacharacters from this unquoted remote-command argument.
-        let path = if drive_root {
-            &self.state_root[3..]
-        } else {
-            self.state_root.as_str()
-        };
-        let invalid = if !plain(&self.name) {
-            Some("name must be nonempty ASCII letters, digits, '.', '_' or '-'")
-        } else if !plain(&self.host) || self.host.starts_with('-') {
-            Some("host must be nonempty ASCII letters, digits, '.', '_' or '-', and not start with '-'")
-        } else if !plain(&self.user) || self.user.starts_with('-') {
-            Some("user must be nonempty ASCII letters, digits, '.', '_' or '-', and not start with '-'")
-        } else if self.port == 0 {
-            Some("port must be nonzero")
-        } else if self.instance.is_empty()
-            || !self
-                .instance
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        {
-            Some("instance must be nonempty ASCII letters, digits, '_' or '-'")
-        } else if !(drive_root || self.state_root.starts_with('/'))
-            || !path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-            || path.split('/').any(|part| part == "..")
-        {
-            Some("state_root must be an absolute POSIX path or a drive-letter path like C:/..., using only ASCII letters, digits, '/', '.', '_' or '-' after the root, without '..' segments")
-        } else if self.max_concurrent == 0
-            || self.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS
-        {
-            Some("max_concurrent must be positive and no larger than the semaphore permit limit")
-        } else if self.host_key.contains(['\r', '\n'])
-            || ssh_key::PublicKey::from_openssh(&self.host_key).is_err()
-        {
-            Some("host_key must be a single-line OpenSSH public key")
-        } else {
-            None
-        };
-        if let Some(message) = invalid {
-            return Err(io::Error::other(message));
-        }
-        Ok(())
-    }
-}
-
 pub(crate) fn data_home() -> io::Result<PathBuf> {
     // The XDG base-directory specification ignores non-absolute paths.
     std::env::var_os("XDG_DATA_HOME")
@@ -292,7 +184,6 @@ impl Default for Config {
             broker_url: None,
             broker_token_source: BrokerTokenSource::CkAccount,
             runner_instance: "main".into(),
-            windows_runners: Vec::new(),
             worktree_roots: data_home()
                 .into_iter()
                 .map(|data| data.join("cortexkit/alfonso/worktrees"))
@@ -325,20 +216,6 @@ impl Config {
     }
 
     pub(crate) fn validate_settings(&self) -> Result<(), SettingsError> {
-        let mut names = std::collections::HashSet::new();
-        for (index, runner) in self.windows_runners.iter().enumerate() {
-            let error = |message| SettingsError {
-                paths: vec!["/windows_runners"],
-                reason: io::Error::other(format!(
-                    "windows_runners[{index}] ({}): {message}",
-                    runner.name
-                )),
-            };
-            runner.validate().map_err(|e| error(e.to_string()))?;
-            if !names.insert(&runner.name) {
-                return Err(error("name must be unique".into()));
-            }
-        }
         if self.worktree_roots.iter().any(|p| !p.is_absolute()) {
             return Err(SettingsError {
                 paths: vec!["/worktree_roots"],
@@ -348,25 +225,18 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn target(
+    pub(crate) fn direct_platform_error(
         &self,
         platform: Option<&motor_protocol::Platform>,
-    ) -> io::Result<RunnerTarget> {
+    ) -> io::Error {
         use motor_protocol::Platform;
         match platform {
-            None | Some(Platform::Linux) => {
-                Err(io::Error::other("Linux jobs require a hosted lease"))
+            None | Some(Platform::Linux) => io::Error::other("Linux jobs require a hosted lease"),
+            Some(Platform::Macos) => io::Error::other("macOS jobs require a hosted lease"),
+            Some(Platform::Windows) => io::Error::other("Windows jobs require a hosted lease"),
+            Some(platform) => {
+                io::Error::other(format!("requested platform {platform:?} is unsupported"))
             }
-            Some(Platform::Macos) => Err(io::Error::other("macOS jobs require a hosted lease")),
-            Some(Platform::Windows) if !self.windows_runners.is_empty() => {
-                Ok(self.windows_runners[0].target())
-            }
-            Some(Platform::Windows) => Err(io::Error::other(
-                "requested platform windows is not configured",
-            )),
-            Some(platform) => Err(io::Error::other(format!(
-                "requested platform {platform:?} is unsupported"
-            ))),
         }
     }
 
@@ -376,7 +246,6 @@ impl Config {
             return Ok(RunnerTarget {
                 instance: self.runner_instance.clone(),
                 state_root: None,
-                windows: None,
             });
         }
         Err(io::Error::other(format!(
@@ -443,7 +312,6 @@ fn validate_launch(
 pub(crate) struct RunnerTarget {
     pub instance: String,
     pub state_root: Option<String>,
-    pub windows: Option<WindowsRunner>,
 }
 
 #[cfg(test)]

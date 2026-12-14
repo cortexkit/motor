@@ -137,24 +137,10 @@ impl Motor {
                 let platform = active
                     .get(id)
                     .map(|(platform, _)| platform_name(platform))
-                    .unwrap_or_else(|| {
-                        if job.windows_runner.is_some() {
-                            "windows"
-                        } else if job.hosted_route().is_some_and(|route| {
-                            route
-                                .lease_request
-                                .as_ref()
-                                .is_some_and(|lease| lease.platform == "macos-arm64")
-                        }) || job
-                            .resume
-                            .as_ref()
-                            .is_some_and(|resume| resume["request"]["platform"] == "macos")
-                        {
-                            "macos"
-                        } else {
-                            "linux"
-                        }
-                    });
+                    .unwrap_or_else(|| job.platform().as_ref().map_or("linux", platform_name));
+                if job.retired_direct_windows() {
+                    continue;
+                }
                 if let Some((_, Some(phase))) = active.get(id) {
                     if *phase == ProgressPhase::PlacementWait {
                         let count = jobs[platform]["waiting_for_capacity"].as_u64().unwrap();

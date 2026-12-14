@@ -40,7 +40,6 @@ fn busy_platform_is_healthy_without_host_telemetry() {
         "sample_age_ms",
         "headline",
         "history",
-        "windows_runners",
         "hosted",
         "direct_linux_workload",
     ] {
@@ -61,82 +60,6 @@ fn busy_platform_is_healthy_without_host_telemetry() {
     }
     assert!(output.contains(machine_name()));
     assert!(!output.contains("your Mac"));
-}
-
-#[test]
-fn windows_aggregates_all_endpoints_without_names_or_limits() {
-    let now = Instant::now();
-    let mut cache = HealthCache::default();
-    cache
-        .config
-        .windows_runners
-        .push(crate::WindowsRunner::default());
-    cache.update(Some(true), now);
-    cache.windows = vec![
-        json!({"name": "Ally", "reachable": false, "busy": null, "max_concurrent": 97}),
-        json!({"name": "ovh-2", "reachable": true, "busy": true, "max_concurrent": 53}),
-    ];
-    let report = cache.report(now);
-    assert_eq!(
-        report.metrics.as_ref().unwrap()["platforms"]["windows"]["status"],
-        "busy (queueing)"
-    );
-    let output = format!("{} {}", report.detail.unwrap(), report.metrics.unwrap());
-    for private in ["Ally", "ovh-2", "max_concurrent"] {
-        assert!(!output.contains(private), "{output}");
-    }
-    cache
-        .windows
-        .push(json!({"reachable": true, "busy": false}));
-    assert_eq!(
-        cache.report(now).metrics.unwrap()["platforms"]["windows"]["status"],
-        "available"
-    );
-    for runner in &mut cache.windows {
-        runner["reachable"] = json!(false);
-    }
-    assert_eq!(
-        cache.report(now).metrics.unwrap()["platforms"]["windows"]["status"],
-        "unavailable"
-    );
-}
-
-#[test]
-fn windows_health_explains_qualification_hold_without_exposing_endpoint_names() {
-    let now = Instant::now();
-    let mut cache = HealthCache::default();
-    cache
-        .config
-        .windows_runners
-        .push(crate::WindowsRunner::default());
-    cache.update(Some(true), now);
-    cache.windows = vec![
-        json!({"name": "private-endpoint", "reachable": true, "busy": true,
-        "admission_blocked": "runner awaiting qualification"}),
-    ];
-    let report = cache.report(now);
-    assert_eq!(
-        report.metrics.as_ref().unwrap()["platforms"]["windows"]["status"],
-        "unavailable"
-    );
-    assert!(report
-        .detail
-        .as_ref()
-        .unwrap()
-        .contains("runner awaiting qualification"));
-    assert!(!report.detail.unwrap().contains("private-endpoint"));
-    cache
-        .windows
-        .push(json!({"reachable": true, "busy": false}));
-    let report = cache.report(now);
-    assert_eq!(
-        report.metrics.as_ref().unwrap()["platforms"]["windows"]["status"],
-        "available"
-    );
-    assert!(report
-        .detail
-        .unwrap()
-        .contains("runner awaiting qualification"));
 }
 
 #[test]
@@ -338,20 +261,20 @@ fn hosted_text_cache(now: Instant) -> HealthCache {
 }
 
 #[test]
-fn hosted_text_names_machine_once_and_omits_zero_and_unavailable_counts() {
+fn hosted_text_names_machine_once_and_reports_local_windows_counts() {
     let now = Instant::now();
     let mut cache = hosted_text_cache(now);
     cache.jobs.as_mut().unwrap()["windows"] =
         json!({"running": 4, "waiting_for_capacity": 5, "unknown": 6});
     let report = cache.report(now);
     assert_eq!(report.detail.unwrap(), format!(
-        "{}: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: not set up on this machine; macos: available (requests accepted)",
+        "{}: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: busy, 4 running, 5 waiting for capacity, 6 job states not confirmed; ck motor attach JOB_ID --status; macos: available (requests accepted)",
         machine_name(),
     ));
     let metrics = report.metrics.unwrap();
     assert_eq!(metrics["machine"]["jobs"]["linux"]["running"], 0);
     assert_eq!(metrics["machine"]["jobs"]["windows"]["running"], 4);
-    assert_eq!(metrics["platforms"]["windows"]["status"], "unavailable");
+    assert_eq!(metrics["platforms"]["windows"]["status"], "busy (queueing)");
 }
 
 #[test]
@@ -367,7 +290,7 @@ fn hosted_busy_text_only_includes_nonzero_counts() {
             json!({"running": running, "waiting_for_capacity": waiting, "unknown": 0});
         let report = cache.report(now);
         assert_eq!(report.detail.unwrap(), format!(
-            "{}: daemon running; broker ok; sign-in: signed in; linux: {expected}; windows: not set up on this machine; macos: available (requests accepted)",
+            "{}: daemon running; broker ok; sign-in: signed in; linux: {expected}; windows: available (requests accepted); macos: available (requests accepted)",
             machine_name(),
         ));
         assert_eq!(
@@ -403,7 +326,7 @@ fn unavailable_connection_text_omits_job_counts_without_hiding_metrics() {
     cache.account.as_mut().unwrap()["broker"] = json!("unavailable");
     let report = cache.report(now);
     assert_eq!(report.detail.unwrap(), format!(
-        "{}: daemon running; broker unavailable; sign-in: signed in; linux: unavailable (broker connection not confirmed; check network and retry); windows: not set up on this machine; macos: unavailable (broker connection not confirmed; check network and retry)",
+        "{}: daemon running; broker unavailable; sign-in: signed in; linux: unavailable (broker connection not confirmed; check network and retry); windows: unavailable (broker connection not confirmed; check network and retry); macos: unavailable (broker connection not confirmed; check network and retry)",
         machine_name(),
     ));
     assert_eq!(

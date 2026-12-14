@@ -27,7 +27,7 @@ mod transport;
 pub mod vault;
 mod wsl;
 
-pub use config::{BrokerTokenSource, Config, DevConfig, WindowsRunner};
+pub use config::{BrokerTokenSource, Config, DevConfig};
 pub use hosted::account::AccountTokens;
 pub use hosted::{BillingStatus, HostedJobState};
 pub use managed_settings::check_file as check_settings_file;
