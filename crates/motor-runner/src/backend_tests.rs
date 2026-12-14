@@ -615,6 +615,10 @@ fn trees(config: &Config) -> Trees {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "version_sweep_tests.rs"]
+mod version_sweep;
+
+#[cfg(target_os = "linux")]
 #[test]
 fn mapped_base_materialize_leaves_unrelated_caller_sibling_untouched() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -745,6 +749,8 @@ fn setup(cwd: &Path) -> Setup {
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     }
 }
 

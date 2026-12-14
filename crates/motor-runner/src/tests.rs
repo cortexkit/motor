@@ -5664,6 +5664,8 @@ fn setup_refusal_detail_is_bounded_redacted_and_not_part_of_the_reason() {
                 base: false,
                 recorded: BTreeMap::new(),
                 snapshots: None,
+                #[cfg(target_os = "linux")]
+                previous_snapshot: None,
             },
             Err(error),
         )
@@ -5710,6 +5712,8 @@ mod seeding {
             base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
         };
         config.isolate_jobs = true;
         config.account_subject = Some("acct:00000000000000000000000000".into());
@@ -5766,6 +5770,8 @@ mod seeding {
             base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
         };
         HostBackend
             .materialize(&config, &runner.core.trees, &setup)
@@ -6672,6 +6678,8 @@ mod base_scheduling {
                 ),
                 recorded: BTreeMap::new(),
                 snapshots: None,
+                #[cfg(target_os = "linux")]
+                previous_snapshot: None,
             };
             let planned = runner
                 .planned_fill_environment(&config, &setup, &runner.core.trees.mirror(&f.root))
@@ -6752,6 +6760,8 @@ mod base_scheduling {
             ),
             recorded: BTreeMap::new(),
             snapshots: None,
+            #[cfg(target_os = "linux")]
+            previous_snapshot: None,
         };
         assert!(!f.main.join("Cargo.toml").is_file());
         let launched = backend::job_environment(

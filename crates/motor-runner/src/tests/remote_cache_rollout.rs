@@ -434,6 +434,8 @@ fn boat_job_environment(f: &Fixture, config: &Config, phase: &str) -> BTreeMap<S
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     };
     let prepared = Prepared {
         host_cwd: f.main.clone(),
@@ -484,6 +486,8 @@ fn assert_uncached_job_starts(f: &Fixture, config: &Config, phase: &str) {
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     };
     let trees = Trees {
         mirror_locks: Mutex::new(BTreeMap::new()),

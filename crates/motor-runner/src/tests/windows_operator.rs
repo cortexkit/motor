@@ -104,6 +104,8 @@ fn prepare_with_returns(
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     };
     // Direct backend image tests bypass job admission. Create the durable job
     // directory before the agent transport stores returned files or source changes.
@@ -1078,6 +1080,8 @@ fn windows_qualification_one_vm_slot_lock_refuses_without_boot() {
         base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
+        #[cfg(target_os = "linux")]
+        previous_snapshot: None,
     };
     let error = WindowsBackend
         .materialize(runner.config(), &runner.core.trees, &setup)

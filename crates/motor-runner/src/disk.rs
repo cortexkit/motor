@@ -153,6 +153,53 @@ fn allocated_bytes(path: &Path, device: u64) -> io::Result<u64> {
     Ok(bytes)
 }
 
+fn remove_build_paths(
+    config: &Config,
+    paths: &[PathBuf],
+    device: u64,
+    mut remove_unmapped: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<u64> {
+    let mut bytes: u64 = 0;
+    for path in paths {
+        let allocated = allocated_bytes(path, device)?;
+        if let Some(root) =
+            crate::caller_path::trash::mapped_root(config, crate::caller_path::host(path))
+        {
+            #[cfg(target_os = "linux")]
+            if let Some(retired) =
+                crate::caller_path::trash::detach(config, root, crate::caller_path::host(path))?
+            {
+                retired.remove(config.isolate_jobs, config.boat_profile)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = root;
+                return Err(invalid("caller roots require Linux"));
+            }
+        } else {
+            remove_unmapped(path)?;
+        }
+        bytes = bytes.saturating_add(allocated);
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_swept_build_paths(
+    config: &Config,
+    target: &Path,
+    paths: &[PathBuf],
+    device: u64,
+) -> io::Result<u64> {
+    if config.isolate_jobs {
+        // Repair also needs to make the parents of the selected outputs
+        // writable. Check the whole tree for mounts before recursive repair.
+        allocated_bytes(target, device)?;
+        crate::isolation::reclaim_runtime(target)?;
+    }
+    remove_build_paths(config, paths, device, Runner::remove_reclaimed_path)
+}
+
 fn measure_build_folder(path: &Path, measured_ms: u64) -> BuildFolderSize {
     let mut size = BuildFolderSize {
         measured_ms,
@@ -330,45 +377,26 @@ impl Runner {
         paths: &[PathBuf],
         device: u64,
     ) -> io::Result<()> {
-        for path in paths {
-            // Selection only returns physical descendants of this target. Keep
-            // authorization tied to the workspace, never to an inferred owner.
-            let selected = Candidate {
-                path: path.clone(),
-                workspace: candidate.workspace.clone(),
-                last_used_ms: candidate.last_used_ms,
-                cache_disk: false,
-                snapshot: false,
-            };
-            allocated_bytes(path, device)?;
-            if let Some(root) = crate::caller_path::trash::mapped_root(
-                &self.core.config,
-                crate::caller_path::host(path),
-            ) {
-                #[cfg(target_os = "linux")]
-                if let Some(retired) = crate::caller_path::trash::detach(
-                    &self.core.config,
-                    root,
-                    crate::caller_path::host(path),
-                )? {
-                    retired.remove(self.core.config.isolate_jobs, self.core.config.boat_profile)?;
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = root;
-                    return Err(invalid("caller roots require Linux"));
-                }
-            } else {
-                #[cfg(target_os = "linux")]
+        remove_build_paths(&self.core.config, paths, device, |path| {
+            #[cfg(target_os = "linux")]
+            {
+                // Authorize removal by the workspace, not by the selected path.
+                let selected = Candidate {
+                    path: path.to_path_buf(),
+                    workspace: candidate.workspace.clone(),
+                    last_used_ms: candidate.last_used_ms,
+                    cache_disk: false,
+                    snapshot: false,
+                };
                 if self.boat_private_candidate(&selected) {
-                    self.remove_boat_candidate(&selected)?;
-                    continue;
+                    return self.remove_boat_candidate(&selected).map(|_| ());
                 }
-                let _ = selected;
-                Self::remove_reclaimed_path(path)?;
             }
-        }
-        Ok(())
+            #[cfg(not(target_os = "linux"))]
+            let _ = candidate;
+            Self::remove_reclaimed_path(path)
+        })
+        .map(|_| ())
     }
 
     fn trim_build_folder(

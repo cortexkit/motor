@@ -141,6 +141,8 @@ fn refusal_logs_preserve_errors_from_transfer_fetch_setup_restart_and_attach() {
                     base: false,
                     recorded: BTreeMap::new(),
                     snapshots: None,
+                    #[cfg(target_os = "linux")]
+                    previous_snapshot: None,
                 },
                 Err(io::Error::other("sandbox ownership denied")),
             )
