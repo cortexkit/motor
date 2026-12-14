@@ -54,7 +54,7 @@ class ClockProbeTests(unittest.TestCase):
 
     def test_clock_setter_precedes_all_guest_job_preparation(self):
         agent = (HERE.parents[1] / "crates/motor-winagent/src/main.rs").read_text()
-        serve = agent[agent.index("    fn serve(stop:"):]
+        serve = agent[agent.index("    fn serve("):]
         self.assertLess(serve.index("clock::synchronize"), serve.index("mount_cache(&mut protocol"))
         self.assertLess(serve.index("return Err(reason.into())"), serve.index("mount_cache(&mut protocol"))
 
