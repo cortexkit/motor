@@ -15,6 +15,15 @@ foreach ($name in @('motor-prep','motor-ssh')) {
     $account = Get-LocalUser $name -ErrorAction SilentlyContinue
     if ($account -and (-not $expected -or $account.SID.Value -ne $expected.Value)) { throw "Account ownership changed: $name; no removal started" }
 }
+if ((Test-Path -LiteralPath "$Root\bin\hosted.ps1") -and (Get-Service MotorHost -ErrorAction SilentlyContinue)) {
+    . "$Root\bin\parent-identity.ps1"
+    Assert-RunnerPrivateDirectory $Root
+    . "$Root\bin\hosted.ps1"
+    Assert-MotorHostService $Root
+    Stop-OwnedMotorHost
+    Set-Service -Name MotorHost -StartupType Disabled
+    Write-Host 'MotorHost service disabled; the broker identity, TLS keys and journal are retained for reinstall.'
+}
 $service = Get-Service MotorRunner -ErrorAction SilentlyContinue
 if ($service) {
     if ($service.Status -ne 'Stopped') { Stop-Service MotorRunner; $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(40)) }

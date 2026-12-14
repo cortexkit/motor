@@ -12,6 +12,9 @@ param(
     [Parameter(Mandatory, ParameterSetName='Key')][switch]$PrintMetricsKey,
     [Parameter(ParameterSetName='Release')][Parameter(ParameterSetName='Rollback')]
     [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB,
+    [Parameter(ParameterSetName='Release')][string[]]$Accounts,
+    [Parameter(ParameterSetName='Release')][string]$Endpoint,
+    [Parameter(ParameterSetName='Release')][string]$HostId,
     [ValidateNotNullOrEmpty()][string]$MetricsEndpoint = '',
     [ValidateNotNullOrEmpty()][string]$MetricsHostId = '',
     [switch]$DisableMetrics,
@@ -45,4 +48,9 @@ if ($StageMetrics) {
 }
 $memoryOption = @{}
 if ($PSBoundParameters.ContainsKey('MemoryMiB')) { $memoryOption.MemoryMiB = $MemoryMiB }
-Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics @memoryOption
+$hostSettings = $null
+if ($PSBoundParameters.ContainsKey('Accounts') -or $PSBoundParameters.ContainsKey('Endpoint') -or $PSBoundParameters.ContainsKey('HostId')) {
+    . "$PSScriptRoot\hosted.ps1"
+    $hostSettings = New-MotorHostSettings $Accounts $Endpoint $HostId
+}
+Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics -HostSettings $hostSettings @memoryOption

@@ -1,5 +1,6 @@
 """Check release entry points pass checkout-derived version facts to Cargo."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,10 +36,11 @@ args = sys.argv[1:]
 if 'build' in args:
     with open(os.environ['RELEASE_TRACE'], 'a') as out:
         out.write(json.dumps({'args': args, 'commit': os.environ.get('MOTOR_BUILD_COMMIT')}) + '\\n')
-    binary = 'motor-winagent' if '--manifest-path' in args else 'motor-runner'
-    path = pathlib.Path('target/x86_64-pc-windows-msvc/release') / (binary + '.exe')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b'binary fixture')
+    binaries = ['motor-winagent'] if '--manifest-path' in args else [args[i + 1] for i, arg in enumerate(args) if arg == '-p']
+    for binary in binaries:
+        path = pathlib.Path('target/x86_64-pc-windows-msvc/release') / (binary + '.exe')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((binary + ' fixture').encode())
 else:
     print('cargo fixture')
 """)
@@ -76,8 +78,13 @@ else:
         self.assertEqual(len(builds), 2)
         self.assertEqual(builds[0]["commit"], self.commit)
         self.assertIn("motor-runner", builds[0]["args"])
+        self.assertIn("motor-host", builds[0]["args"])
         provenance = json.loads((self.root / "target/windows-release-provenance.json").read_text())
         self.assertEqual(provenance["binary_source_commit"], self.commit)
+        host_path = "target/x86_64-pc-windows-msvc/release/motor-host.exe"
+        self.assertEqual((self.root / host_path).read_bytes(), b"motor-host fixture")
+        artifacts = {artifact["path"]: artifact["sha256"] for artifact in provenance["artifacts"]}
+        self.assertEqual(artifacts[host_path], hashlib.sha256(b"motor-host fixture").hexdigest())
 
     def test_tenant_musl_release_recipe_embeds_checkout_commit(self):
         readme = (ROOT / "script/tenant-image/README.md").read_text()

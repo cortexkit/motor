@@ -160,7 +160,8 @@ function Write-RunnerUpdateManifest([string]$Directory) {
 function Invoke-RunnerHostUpdate {
     param([string]$Root, [string]$Bundle, [switch]$Rollback, [int]$ReadyTimeoutSeconds = 300,
           [string]$MetricsEndpoint = '', [string]$MetricsHostId = '', [switch]$DisableMetrics,
-          [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB)
+          [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB,
+          $HostSettings)
     . "$PSScriptRoot\service-definition.ps1"
     $null = Get-RunnerMetricsArguments $MetricsEndpoint $MetricsHostId
     if ($DisableMetrics -and ($MetricsEndpoint -or $MetricsHostId)) { throw 'DisableMetrics cannot be combined with metrics settings' }
@@ -203,6 +204,7 @@ function Invoke-RunnerHostUpdate {
         foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','verify-sshd-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) {
             $payload["bin/$name"] = "script/windows-runner/$name"
         }
+        if ($payload.ContainsKey('bin/motor-host.exe')) { $payload['bin/hosted.ps1'] = 'script/windows-runner/hosted.ps1' }
         foreach ($name in @('common.ps1','process.ps1')) { $payload["bin/$name"] = "script/hyperv-spike/$name" }
         foreach ($path in $payload.Values) { if (-not $files.ContainsKey($path)) { throw "Release manifest omits host payload: $path" } }
         . "$source\script\windows-runner\service-definition.ps1"
@@ -221,6 +223,22 @@ function Invoke-RunnerHostUpdate {
     $candidateAgent = $files[$payload['bin/motor-winagent.exe']]
     if ($candidateAgent -ine $agent[0].Groups[1].Value) { throw "Guest agent hash mismatch: release=$candidateAgent parent=$($agent[0].Groups[1].Value); a parent rebuild is required; use the README full uninstall/reinstall path" }
     $oldDefinition = Get-RunnerUpdateServiceDefinition
+    $hasHostPayload = $payload.ContainsKey('bin/motor-host.exe')
+    $previouslyEnrolled = $oldDefinition.binary -match ' --vm-tenant-channels '
+    $installedHost = $null
+    if ($hasHostPayload) {
+        . "$PSScriptRoot\hosted.ps1"
+        $installedHost = Get-InstalledMotorHost $Root $HostSettings
+        if (-not $installedHost -and ($previouslyEnrolled -or $Rollback)) { throw 'Installed MotorHost identity is missing; restore its protected state before updating' }
+        if ($installedHost) { $HostSettings = $installedHost.Settings }
+        if (-not $HostSettings) { throw 'Migrating to this release requires -Accounts, -Endpoint and -HostId' }
+        if ($Rollback -and -not ($definition.binary + ' ').Contains((Get-MotorHostRunnerFlags $installedHost.Sid) + ' ')) {
+            throw 'Cannot roll back to a runner service definition without the installed MotorHost channels'
+        }
+        $ceiling = if ($MemoryMiB) { $MemoryMiB } else { (Get-RunnerVmMemoryField $config).Value }
+    } elseif ($previouslyEnrolled -or $HostSettings) {
+        throw 'Cannot update an enrolled runner or enroll with a release that omits motor-host.exe'
+    }
     $binAcl = Get-Acl -LiteralPath "$Root\bin"
     # All refusal checks above are read-only. Stage on the same volume so each
     # directory rename is atomic, without touching state, the parent or caches.
@@ -231,6 +249,8 @@ function Invoke-RunnerHostUpdate {
     $movedOld = $false
     $movedNew = $false
     $serviceStopped = $false
+    $hostStopped = $false
+    $hostStarting = $false
     $ready = $false
     $preserveRecovery = $false
     $oldContainer = $backup
@@ -256,6 +276,10 @@ function Invoke-RunnerHostUpdate {
         Set-Acl -LiteralPath "$next\bin" -AclObject $binAcl
         $null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\icacls.exe" -ArgumentList @("$next\bin", '/setowner', '*S-1-5-32-544', '/T', '/Q') -Operation 'set staged payload owners' -LogPath $log
         Assert-RunnerUpdateIdle $Root
+        if ($installedHost -and $installedHost.WasRunning) {
+            Stop-OwnedMotorHost
+            $hostStopped = $true
+        }
         $serviceStopped = $true
         Stop-RunnerUpdateService
         Close-RunnerQualificationGate $Root
@@ -272,6 +296,11 @@ function Invoke-RunnerHostUpdate {
         $movedNew = $true
         Write-RunnerUpdateManifest $backup
         Set-RunnerUpdatePrivateFile "$backup\manifest.json"
+        if ($hasHostPayload) {
+            $enrollment = Invoke-MotorHostEnrollment $Root $HostSettings $installedHost $log
+            Grant-MotorHostRunnerStatus $enrollment.Sid $log
+            if (-not $Rollback) { $definition.binary += Get-MotorHostRunnerFlags $enrollment.Sid }
+        }
         Set-RunnerUpdateServiceDefinition $definition $log
         Assert-RunnerQualificationCapable $Root
         # Swap the config only while the service is stopped. Keep the exact
@@ -280,6 +309,11 @@ function Invoke-RunnerHostUpdate {
         Set-RunnerServiceRecovery $log
         Start-Service -Name MotorRunner -ErrorAction Stop
         Wait-RunnerUpdateReady $Root $ReadyTimeoutSeconds
+        if ($hasHostPayload -and ($hostStopped -or -not $previouslyEnrolled)) {
+            $hostStarting = $true
+            Start-Service -Name MotorHost
+        }
+        if ($hasHostPayload -and -not $previouslyEnrolled) { Set-Service -Name MotorHost -StartupType Automatic }
         if (Test-Path -LiteralPath $previous) {
             Move-Item -LiteralPath $previous -Destination $retired
             $previousRetired = $true
@@ -290,6 +324,10 @@ function Invoke-RunnerHostUpdate {
     } catch {
         $reason = [string]$_
         try {
+            if ($hostStarting) {
+                Stop-OwnedMotorHost
+                if (-not $previouslyEnrolled) { Set-Service -Name MotorHost -StartupType Manual }
+            }
             if ($movedOld) {
                 Stop-RunnerUpdateService
                 if (Test-Path -LiteralPath $savedConfig) {
@@ -309,6 +347,7 @@ function Invoke-RunnerHostUpdate {
                 Set-RunnerServiceRecovery $log
                 Start-Service -Name MotorRunner -ErrorAction Stop
                 Wait-RunnerUpdateReady $Root $ReadyTimeoutSeconds
+                if ($hostStopped) { Start-Service -Name MotorHost }
             }
             if (Test-Path -LiteralPath $oldContainer) { Remove-Item -LiteralPath $oldContainer -Recurse -Force }
             if ($previousRetired) { Move-Item -LiteralPath $retired -Destination $previous }
@@ -323,6 +362,7 @@ function Invoke-RunnerHostUpdate {
         if (-not $preserveRecovery -and -not $ready -and (Test-Path -LiteralPath $next)) { Remove-Item -LiteralPath $next -Recurse -Force }
     }
     if ($ready) {
+        if ($hasHostPayload) { Write-MotorHostRegistration $enrollment $ceiling }
         foreach ($path in @($next,$retired)) {
             if (Test-Path -LiteralPath $path) {
                 try { Remove-Item -LiteralPath $path -Recurse -Force } catch { Write-Warning "MotorRunner is ready, but scratch cleanup failed at $path; inspect it before the next update: $_" -WarningAction Continue }

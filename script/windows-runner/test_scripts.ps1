@@ -62,6 +62,8 @@ $count++
 Write-Host 'PASS installed-memory-top-level-field'
 $count++
 if ($MemoryOnly) { Write-Host "PASS $count PowerShell parser/memory checks"; return }
+& "$PSScriptRoot\test_hosted.ps1"
+$count += 3
 
 function New-PeerHelloFixture([string]$Nonce, [int]$Version = 10) {
     $frameText = ConvertTo-Json -InputObject ([ordered]@{kind='hello'; nonce=$Nonce; version=$Version}) -Compress

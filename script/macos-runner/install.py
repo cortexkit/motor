@@ -18,6 +18,7 @@ import uuid
 from urllib.parse import urlsplit
 
 import image as image_recipe
+import hosted
 import parity
 import pinlock
 
@@ -154,7 +155,8 @@ def connect_link():
     return HOME / ".cargo/bin/motor-runner"
 
 
-def agent(runner, state_root, instance, vm_config, metrics_endpoint=None, metrics_host_id=None, data_volume=None):
+def agent(runner, state_root, instance, vm_config, metrics_endpoint=None, metrics_host_id=None, data_volume=None,
+          tenant_host_uid=None):
     # Advertise 128 MiB returns with a shared 512 MiB disk budget for the two VMs.
     plist = {
         "Label": LABEL, "LimitLoadToSessionType": "Aqua",
@@ -169,6 +171,8 @@ def agent(runner, state_root, instance, vm_config, metrics_endpoint=None, metric
         "StandardOutPath": str(state_root / "daemon.stdout"),
         "StandardErrorPath": str(state_root / "daemon.stderr"),
     }
+    if tenant_host_uid is not None:
+        plist["ProgramArguments"].extend(hosted.runner_flags(runner.parent, tenant_host_uid))
     if data_volume:
         # Runner::open recursively creates --state-root. A missing WorkingDirectory
         # must stop launchd before that creation can fall back to the internal disk.
@@ -420,6 +424,9 @@ def restore_login():
 
 
 def uninstall():
+    if hosted.PLIST.exists():
+        hosted.stop(run)
+        hosted.PLIST.unlink()
     try:
         stop_jobs(pwd.getpwnam("motor"))
     except KeyError:
@@ -667,7 +674,7 @@ def check_install(state_root, image, instance, manifest, config=CONFIG, plist_pa
     if metrics_endpoint is not None or metrics_host_id is not None:
         current_metrics = [metrics_endpoint, metrics_host_id]
     expected = agent(Path(installed["runner"]), state_root, instance, config / "vm.toml", *current_metrics,
-                     data_volume=data_volume)
+                     data_volume=data_volume, tenant_host_uid=installed.get("tenant_host_uid"))
     if plist != expected:
         errors.append("LaunchAgent differs from installed configuration")
     if LEGACY_PLIST.exists():
@@ -732,6 +739,7 @@ def configure_hold_directories(runner_account):
 def install(args, manifest):
     pinlock.require_ready(manifest)
     require_filevault_off()
+    host_config = hosted.preflight(CONFIG, args)
     previous = installation_record()
     args.hold_window = hold_window_setting(getattr(args, "hold_window", None) or
                                           (previous.get("hold_window") if previous is not None else "03:00-05:00"))
@@ -761,7 +769,7 @@ def install(args, manifest):
         raise ValueError("runner key must be one bare OpenSSH ed25519 public key line")
     account = create_account()
     configure_hold_directories(account)
-    CONFIG.mkdir(parents=True, exist_ok=True)
+    hosted.trusted_directory(CONFIG, create=True)
     CONFIG.chmod(0o755)
     if args.data_volume:
         configure_automount()
@@ -836,16 +844,21 @@ def install(args, manifest):
     login_changed = configure_login(account)
     if login_changed:
         print("Restart required: the auto-login user changed to motor. The installer will not restart the host.")
+    host_uid, registration = hosted.install(CONFIG, args.motor_host, account, host_config, run, private_write)
     private_write(PLIST, plistlib.dumps(agent(CONFIG / "motor-runner", args.state_root, args.instance, CONFIG / "vm.toml",
-                                           *current_metrics, data_volume=args.data_volume)))
+                                            *current_metrics, data_volume=args.data_volume, tenant_host_uid=host_uid)))
     os.chown(PLIST, 0, 0)
     PLIST.chmod(0o644)
     installed["auto_login_managed"] = True
+    installed["tenant_host_uid"] = host_uid
     (CONFIG / "install.json").write_text(json.dumps(installed, indent=2) + "\n")
     if has_gui_session(account):
         run("/bin/launchctl", "bootstrap", gui_domain(account), PLIST)
     else:
         print("motor has no Aqua login session; restart for auto-login to start the LaunchAgent.")
+    run("/bin/launchctl", "bootstrap", "system", hosted.PLIST)
+    print(registration)
+    print("Per-job ceiling: 4 vCPU / 6144 MiB")
     print("Installed VM runner. Run --check after launchd creates the socket; no VM qualification is implied.")
 
 
@@ -865,6 +878,10 @@ def main():
     parser.add_argument("--instance", default="macos")
     parser.add_argument("--hold-window", help="always or UTC HH:MM-HH:MM; first install defaults to 03:00-05:00, updates preserve the installed window")
     parser.add_argument("--runner", type=Path)
+    parser.add_argument("--motor-host", type=Path, help="motor-host binary for macOS arm64")
+    parser.add_argument("--account", action="append", help="broker acct: or org: subject (repeat for each allowed subject)")
+    parser.add_argument("--endpoint", help="motor-host LAN IPv4:port")
+    parser.add_argument("--host-id", help="broker host identity (must match on reinstall)")
     parser.add_argument("--vm-helper", type=Path)
     parser.add_argument("--metrics-endpoint", help="HTTPS origin; requires --metrics-host-id (install preserves existing settings; first install defaults off)")
     parser.add_argument("--metrics-host-id", help="monitor host id: [A-Za-z0-9._-]{1,64}")

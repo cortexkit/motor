@@ -112,7 +112,7 @@ class HostedHostConfigTests(CapacityConfigTests):
         fields = struct_fields("crates/motor-host/src/main.rs", "Config")
         # The installer writes tenant-mode hosts; `mode` defaults to tenant and
         # `per_job` is only read when per-job mode is selected.
-        self.assertEqual(set(config), fields - {"fake_broker_url", "mode", "per_job"})
+        self.assertEqual(set(config), fields - {"fake_broker_url", "mode", "per_job", "local_runner"})
         self.assertNotIn("mode", config)
         self.assertNotIn("per_job", config)
         self.assertEqual(config["host_id"], HOST_ID)

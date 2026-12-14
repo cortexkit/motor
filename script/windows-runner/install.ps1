@@ -5,6 +5,9 @@ param(
     [Parameter(Mandatory, ParameterSetName='Install')][string]$ParentPath,
     [Parameter(Mandatory, ParameterSetName='Install')][string]$VaultPublicKeyFile,
     [Parameter(Mandatory, ParameterSetName='Install')][switch]$LicenseAcknowledged,
+    [Parameter(ParameterSetName='Install')][string[]]$Accounts,
+    [Parameter(ParameterSetName='Install')][string]$Endpoint,
+    [Parameter(ParameterSetName='Install')][string]$HostId,
     [Parameter(Mandatory, ParameterSetName='Key')][switch]$PrintMetricsKey,
     [ValidateNotNullOrEmpty()][string]$MetricsEndpoint = '',
     [ValidateNotNullOrEmpty()][string]$MetricsHostId = '',
@@ -23,6 +26,7 @@ Set-StrictMode -Version Latest
 # service-definition.ps1 calls Assert-RunnerPrivateDirectory, defined here.
 . "$PSScriptRoot\parent-identity.ps1"
 . "$PSScriptRoot\service-definition.ps1"
+. "$PSScriptRoot\hosted.ps1"
 $Root = 'C:\ProgramData\MotorRunner'
 $holdRoot = 'C:\ProgramData\MotorHold'
 $null = Get-RunnerMetricsArguments $MetricsEndpoint $MetricsHostId
@@ -31,11 +35,13 @@ if ($PrintMetricsKey) {
     Invoke-RunnerMetricsKey $Root
     return
 }
+$hostSettings = New-MotorHostSettings $Accounts $Endpoint $HostId
 $nativeLogPath = Join-Path $Root 'installation-native.jsonl'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($identity.User.Value -eq 'S-1-5-18') { throw 'Run install.ps1 from an elevated administrator shell, not a SYSTEM scheduled task; setting the parent owner requires that context' }
 if (-not $admin -or -not $LicenseAcknowledged) { throw 'Elevation and an explicit image licence acknowledgement are required' }
+$installedHost = Get-InstalledMotorHost $Root $hostSettings
 $holdSetting = $null
 if ($PSBoundParameters.ContainsKey('HoldWindow')) {
     $holdSetting = Format-RunnerHoldWindow $HoldWindow
@@ -54,6 +60,8 @@ if (-not (Get-Item -LiteralPath $ParentPath).IsReadOnly) { throw 'Parent is not 
 $keyLine = (Get-Content -LiteralPath $VaultPublicKeyFile -Raw).Trim()
 if ($keyLine -notmatch '^ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]+)?$') { throw 'Supply exactly one vault Ed25519 public key line, not a private key or authorized_keys options' }
 $manifest = Get-Content -LiteralPath "$Bundle\manifest.json" -Raw | ConvertFrom-Json
+if (@($manifest.files | Where-Object path -ceq 'bin/motor-host.exe').Count -ne 1) { throw 'Release manifest must pin bin/motor-host.exe' }
+Assert-MotorHostOrdinaryPath "$Bundle\bin\motor-host.exe"
 foreach ($file in $manifest.files) {
     if ($file.path -match '(^|[/\\])\.\.($|[/\\])' -or [IO.Path]::IsPathRooted($file.path)) { throw 'Unsafe release manifest path' }
     if ((Get-FileHash -LiteralPath (Join-Path $Bundle $file.path) -Algorithm SHA256).Hash -ne $file.sha256) { throw "Release hash mismatch: $($file.path)" }
@@ -79,6 +87,7 @@ Protect-RunnerPath "$Root\staging" $nativeLogPath
 Copy-Item "$Bundle\bin\*" "$Root\bin" -Recurse
 Copy-Item "$Bundle\prep-toolchain" $Root -Recurse
 foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','verify-sshd-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) { Copy-Item "$PSScriptRoot\$name" "$Root\bin" }
+Copy-Item -LiteralPath "$PSScriptRoot\hosted.ps1" -Destination "$Root\bin"
 foreach ($name in @('common.ps1','process.ps1')) { Copy-Item "$PSScriptRoot\..\hyperv-spike\$name" "$Root\bin" }
 $parent = "$Root\baselines\ally-hvsock.vhdx"
 Copy-Item -LiteralPath $ParentPath -Destination $parent
@@ -241,6 +250,8 @@ toolchain_version = 'rustc 1.99.0 + 1.99.1 + 1.100.0 (Windows MSVC; default/stab
 "@ | Set-Content "$Root\vm.toml" -Encoding ascii
 if ($holdSetting) { Add-Content "$Root\vm.toml" $holdSetting -Encoding ascii }
 $serviceDefinition = Get-RunnerServiceDefinition $Root $MetricsEndpoint $MetricsHostId
+$enrollment = Invoke-MotorHostEnrollment $Root $hostSettings $installedHost $nativeLogPath
+$serviceDefinition.binary += Get-MotorHostRunnerFlags $enrollment.Sid
 New-Service -Name MotorRunner -BinaryPathName $serviceDefinition.binary -DisplayName $serviceDefinition.display_name -StartupType Automatic -DependsOn $serviceDefinition.dependencies | Out-Null
 Assert-RunnerServiceCommand $serviceDefinition.binary
 # The bridge authenticates the pipe against SCM's registered process ID. Grant
@@ -254,12 +265,16 @@ $ace = [Security.AccessControl.CommonAce]::new([Security.AccessControl.AceFlags]
 $descriptor.DiscretionaryAcl.InsertAce($descriptor.DiscretionaryAcl.Count, $ace)
 $updatedSddl = $descriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::All)
 $null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @('sdset', 'MotorRunner', $updatedSddl) -Operation 'set runner service security descriptor' -LogPath $nativeLogPath
+Grant-MotorHostRunnerStatus $enrollment.Sid $nativeLogPath
 New-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\MotorRunner' -Name Environment -PropertyType MultiString -Value $serviceDefinition.environment -Force | Out-Null
 Set-RunnerServiceRecovery $nativeLogPath
 if (-not $NoStart) {
     Assert-RunnerQualificationCapable $Root
     Start-Service MotorRunner
 }
+Set-Service -Name MotorHost -StartupType Automatic
+if (-not $NoStart) { Start-Service -Name MotorHost }
+Write-MotorHostRegistration $enrollment $MemoryMiB
 Write-Host "EVIDENCE sealed-parent SHA256=$parentHash path=$parent"
 Write-Host 'Installed with one slot, AC-only admission. Fleet routing remains disabled until qualification evidence is reviewed.'
 Get-Content 'C:\ProgramData\ssh\ssh_host_ed25519_key.pub'

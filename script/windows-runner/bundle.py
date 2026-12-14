@@ -13,10 +13,14 @@ provenance_path = ROOT / 'target/windows-release-provenance.json'
 if not provenance_path.is_file():
     raise SystemExit('Missing build provenance; run build-release.sh first')
 provenance = json.loads(provenance_path.read_text())
+binaries = ("motor-runner", "motor-winagent", "motor-host")
+artifacts = provenance['artifacts']
+if sorted(Path(artifact['path']).name for artifact in artifacts) != sorted(name + '.exe' for name in binaries):
+    raise SystemExit('Release provenance must pin each bundled binary; run build-release.sh again')
 if OUT.exists():
     shutil.rmtree(OUT)
 (OUT / "bin").mkdir(parents=True)
-for name in ("motor-runner", "motor-winagent"):
+for name in binaries:
     source = ROOT / f"target/x86_64-pc-windows-msvc/release/{name}.exe"
     if not source.is_file():
         raise SystemExit(f"Missing cross-release artifact {source}; run build-release.sh first")
@@ -42,7 +46,7 @@ for path in sorted(OUT.rglob("*")):
         with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         files.append(dict(path=path.relative_to(OUT).as_posix(), bytes=path.stat().st_size, sha256=digest))
-for artifact in provenance['artifacts']:
+for artifact in artifacts:
     path = OUT / 'bin' / Path(artifact['path']).name
     if hashlib.sha256(path.read_bytes()).hexdigest() != artifact['sha256']:
         raise SystemExit(f'Release binary differs from its build provenance: {path}')

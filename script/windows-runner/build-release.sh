@@ -21,14 +21,14 @@ rustc --version
 cargo --version
 MOTOR_BUILD_COMMIT=$(git rev-parse HEAD)
 export MOTOR_BUILD_COMMIT
-cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc -p motor-runner
+cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc -p motor-runner -p motor-host
 cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc --manifest-path crates/motor-winagent/Cargo.toml --features hyperv-runner
 python3 - <<'PY'
 from pathlib import Path
 import hashlib, json, subprocess
 commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 records = []
-for name in ('motor-runner','motor-winagent'):
+for name in ('motor-runner','motor-winagent','motor-host'):
  p=Path(f'target/x86_64-pc-windows-msvc/release/{name}.exe')
  digest=hashlib.sha256(p.read_bytes()).hexdigest()
  records.append(dict(path=str(p), bytes=p.stat().st_size, sha256=digest))

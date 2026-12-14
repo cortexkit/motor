@@ -13,6 +13,30 @@ LOCAL_USER_DESCRIPTION_MAX = 48
 
 
 class InstallScriptTests(unittest.TestCase):
+    def test_broker_service_enrollment_and_validated_payload_precede_start(self):
+        install = (HERE / 'install.ps1').read_text()
+        host = (HERE / 'hosted.ps1').read_text()
+        self.assertLess(install.index('New-MotorHostSettings $Accounts $Endpoint $HostId'), install.index('New-Item $Root'))
+        self.assertLess(install.index("'bin/motor-host.exe'"), install.index('New-Item $Root'))
+        self.assertLess(install.index('Invoke-MotorHostEnrollment'), install.index('Start-Service MotorRunner'))
+        self.assertIn("$serviceDefinition.binary += Get-MotorHostRunnerFlags $enrollment.Sid", install)
+        self.assertIn(r"'NT SERVICE\MotorHost'", host)
+        self.assertIn("@('sidtype','MotorHost','unrestricted')", host)
+        self.assertIn('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$Sid)', host)
+        enrollment = host.split('function Invoke-MotorHostEnrollment', 1)[1]
+        self.assertLess(enrollment.index('Get-MotorHostScCreateArguments'), enrollment.index('Get-MotorHostEnrollmentArguments $config $Settings.listen ([bool]$Installed)'))
+        for path in ('build-release.sh', 'bundle.py'):
+            self.assertIn('motor-host', (HERE / path).read_text())
+
+    def test_broker_update_uses_installed_identity_and_does_not_rebuild_hold_policy(self):
+        update = (HERE / 'update-functions.ps1').read_text()
+        self.assertLess(update.index('$HostSettings = $installedHost.Settings'), update.index('New-Item -ItemType Directory -Path $next'))
+        self.assertIn('Invoke-MotorHostEnrollment $Root $HostSettings $installedHost $log', update)
+        self.assertIn('(Get-RunnerVmMemoryField $config).Value', update)
+        self.assertNotIn('Initialize-RunnerHoldDirectories', update)
+        self.assertNotIn('Resolve-RunnerHoldWriter', update)
+        self.assertIn('Write-MotorHostRegistration $enrollment $ceiling', update)
+
     def test_hold_window_is_opt_in_and_requires_a_writer(self):
         install = (HERE / 'install.ps1').read_text()
         self.assertIn("[Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWindow", install)

@@ -628,6 +628,13 @@ class InstallerTests(unittest.TestCase):
         self.connect = self.root / "home/.cargo/bin/motor-runner"
         self.connect.parent.mkdir(parents=True)
         self.connect.symlink_to(self.config / "motor-runner")
+        self.host_plist = self.root / "host.plist"
+        self.host_binary = self.root / "motor-host"
+        self.host_binary.write_bytes(b"host executable")
+        self.account = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        self.endpoint = "192.168.10.8:4433"
+        self.pin = "A" * 43
+        self.registration = f"register-host broker-mac {'a' * 64} {self.endpoint} {self.pin} macos-arm64"
         self.patches = [patch.object(install, "internal_volume", return_value=True),
                         patch.object(install, "entitlement", return_value=True),
                         patch.object(install, "tool_errors", return_value=[]),
@@ -640,6 +647,9 @@ class InstallerTests(unittest.TestCase):
                          patch.object(image, "agent_requirement", return_value=self.requirement),
                          patch.object(install.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "no-timeout")),
                          patch.object(install, "run", side_effect=self.command),
+                         patch.object(install.hosted, "trusted_directory"),
+                         patch.object(install.hosted, "trusted_config"),
+                         patch.object(install.hosted, "PLIST", self.host_plist),
                          patch.dict(install.os.environ, {"SUDO_USER": "operator"}),
                          patch.object(install, "HOME", self.root / "home")]
         for item in self.patches:
@@ -653,7 +663,55 @@ class InstallerTests(unittest.TestCase):
             return plistlib.dumps({"autoLoginUser": "motor"}).decode()
         if args[0] == "/bin/launchctl":
             return "state = running"
+        if args[:5] == ("/usr/bin/sudo", "-n", "-u", "motorhost", "--"):
+            operation = args[6]
+            config = json.loads(Path(args[8] if operation == "keygen" else args[7]).read_text())
+            for name in ("certificate", "private_key", "host_signing_key"):
+                path = Path(config[name])
+                if operation == "keygen":
+                    with path.open("xb") as stream:
+                        stream.write(name.encode())
+                elif operation == "show-enrollment":
+                    self.assertEqual(path.read_bytes(), name.encode())
+            return self.registration
         return f"trustedusercakeys none\nauthorizedkeysfile {self.ssh}/authorized_keys"
+
+    def host_arguments(self):
+        return {"account": [self.account], "endpoint": self.endpoint,
+                "host_id": "broker-mac", "motor_host": self.host_binary}
+
+    def test_missing_broker_input_refuses_before_mutating_runner(self):
+        before = {path: path.read_bytes() for path in (self.plist, self.sshd, self.config / "vm.toml")}
+        for field in ("account", "endpoint", "host_id"):
+            args = SimpleNamespace(**(self.host_arguments() | {field: None}))
+            with self.subTest(field=field), patch.object(install, "create_account") as create, \
+                    patch.object(install, "stop_jobs") as stop, self.assertRaisesRegex(ValueError, "--" + field.replace("_", "-")):
+                install.install(args, self.manifest)
+            create.assert_not_called()
+            stop.assert_not_called()
+            self.assertEqual(before, {path: path.read_bytes() for path in before})
+            self.assertFalse((self.config / "host.json").exists())
+
+    def test_host_account_creation_adds_both_channel_peers_to_group(self):
+        hosted = install.hosted
+        runner = SimpleNamespace(pw_uid=502)
+        host = SimpleNamespace(pw_uid=201, pw_shell="/usr/bin/false")
+        group = SimpleNamespace(gr_gid=402, gr_mem=[])
+        calls = []
+
+        def command(*args):
+            calls.append(args)
+            return "motorchannels"
+
+        with patch.object(hosted.grp, "getgrnam", side_effect=[KeyError(), group]), \
+                patch.object(hosted.pwd, "getpwall", return_value=[SimpleNamespace(pw_uid=200)]), \
+                patch.object(hosted.pwd, "getpwnam", side_effect=[KeyError(), host, runner]):
+            self.assertEqual(hosted.create_account(command), (host, 402))
+        self.assertIn(("/usr/sbin/dseditgroup", "-o", "create", "motorchannels"), calls)
+        self.assertIn(("/usr/bin/dscl", ".", "-create", "/Users/motorhost", "UniqueID", "201"), calls)
+        self.assertIn(("/usr/bin/dscl", ".", "-create", "/Users/motorhost", "UserShell", "/usr/bin/false"), calls)
+        for user in ("motor", "motorhost"):
+            self.assertIn(("/usr/sbin/dseditgroup", "-o", "edit", "-a", user, "-t", "user", "motorchannels"), calls)
 
     def check(self):
         return install.check_install(self.state, self.image, "macos", self.manifest, self.config, self.plist, self.sshd, self.ssh)
@@ -842,12 +900,14 @@ class InstallerTests(unittest.TestCase):
                                runner=runner, vm_helper=helper, runner_key=key, instance="macos",
                                data_volume=None, operator_account=None, signing_team=None,
                                hold_window="03:00-05:00",
-                               metrics_endpoint='https://metrics.example', metrics_host_id='monitor-1')
+                               metrics_endpoint='https://metrics.example', metrics_host_id='monitor-1',
+                               **self.host_arguments())
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
         install.LEGACY_PLIST.touch()
         self.connect.unlink()
         output = io.StringIO()
         with patch.multiple(install, CONFIG=self.config, PLIST=self.plist, SSHD=self.sshd, SSH_ROOT=self.ssh, HOME=self.root / "home"), \
+                patch.object(install.hosted, "create_account", return_value=(SimpleNamespace(pw_uid=298, pw_gid=400), 400)), \
                 patch.object(install, "create_account", return_value=account), patch.object(install.os, "chown") as chown, \
                 patch.object(install.os, "fchown"), \
                 patch.object(install, "configure_login", side_effect=[True, False]), \
@@ -855,14 +915,20 @@ class InstallerTests(unittest.TestCase):
                 patch.object(install, "run", side_effect=self.command) as run, \
                 patch.object(install.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as subprocess_run:
             install.install(args, self.manifest)
+            before_keys = {path: (path.stat().st_ino, path.read_bytes()) for path in
+                           install.hosted.key_paths(json.loads((self.config / "host.json").read_text()))}
+            args.hold_window = None
             install.install(args, self.manifest)
+        self.assertEqual(before_keys, {path: (path.stat().st_ino, path.read_bytes()) for path in before_keys})
         self.assertFalse(install.LEGACY_PLIST.exists())
         self.assertIn('hold_window = "03:00-05:00"', (self.config / "vm.toml").read_text())
         self.assertEqual(json.loads((self.config / "install.json").read_text())["hold_window"], "03:00-05:00")
         self.assertEqual(os.readlink(self.connect), str(self.config / "motor-runner"))
         self.assertEqual(self.plist.stat().st_mode & 0o777, 0o644)
         bootstraps = [call.args for call in run.call_args_list if call.args[:2] == ("/bin/launchctl", "bootstrap")]
-        self.assertEqual(bootstraps, [("/bin/launchctl", "bootstrap", f"gui/{account.pw_uid}", self.plist)])
+        self.assertEqual(bootstraps, [("/bin/launchctl", "bootstrap", f"gui/{account.pw_uid}", self.plist),
+                                     ("/bin/launchctl", "bootstrap", "system", self.host_plist),
+                                     ("/bin/launchctl", "bootstrap", "system", self.host_plist)])
         self.assertEqual(output.getvalue().count("Restart required:"), 1)
         self.assertIn("no Aqua login session", output.getvalue())
         self.assertIn((self.plist, 0, 0), [call.args for call in chown.call_args_list])
@@ -876,8 +942,28 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(call.args, ("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements",
                                          HERE / "virtualization.entitlements", self.config / "motor-macvm"))
         self.assertEqual(install.plist_errors(plistlib.loads(self.plist.read_bytes())), [])
-        self.assertEqual(plistlib.loads(self.plist.read_bytes())['ProgramArguments'][-5:],
-                         ['--metrics-push', '--metrics-endpoint', 'https://metrics.example', '--metrics-host-id', 'monitor-1'])
+        argv = plistlib.loads(self.plist.read_bytes())["ProgramArguments"]
+        self.assertEqual(install.metrics_settings(argv), ['https://metrics.example', 'monitor-1'])
+        channel_dir = Path(argv[argv.index("--vm-tenant-channels") + 1])
+        self.assertEqual(argv[argv.index("--vm-tenant-host") + 1], "298")
+        self.assertEqual(channel_dir.stat().st_mode & 0o777, 0o750)
+        daemon = plistlib.loads(self.host_plist.read_bytes())
+        self.assertEqual(daemon["UserName"], "motorhost")
+        self.assertTrue(daemon["InitGroups"])
+        self.assertEqual(daemon["ProgramArguments"], [str(self.config / "motor-host"), str(self.config / "host.json")])
+        settings = json.loads(Path(daemon["ProgramArguments"][1]).read_text())
+        self.assertEqual(settings["mode"], "local_runner")
+        self.assertEqual(settings["host_id"], "broker-mac")
+        self.assertEqual(settings["listen"], self.endpoint)
+        self.assertEqual(settings["local_runner"], {
+            "platform": "macos-arm64", "accounts": [self.account],
+            "job_channel": str(channel_dir / "jobs.sock"), "event_channel": str(channel_dir / "events.sock"),
+            "admin_channel": str(channel_dir / "admin.sock"),
+        })
+        commands = [call.args[6] for call in run.call_args_list if call.args[:4] == ("/usr/bin/sudo", "-n", "-u", "motorhost")]
+        self.assertEqual(commands, ["check-config", "keygen", "check-config", "show-enrollment"])
+        self.assertEqual(output.getvalue().splitlines().count(self.registration), 2)
+        self.assertEqual(output.getvalue().splitlines().count("Per-job ceiling: 4 vCPU / 6144 MiB"), 2)
 
     def install_for_metrics(self, endpoint=None, host_id=None, data_volume=None, operator_account: Optional[str] = "operator",
                             signing_team=None):
@@ -893,9 +979,10 @@ class InstallerTests(unittest.TestCase):
         args = SimpleNamespace(state_root=self.state, image=self.image, tool_bundle=bundle, manifest=manifest_path,
                                runner=runner, vm_helper=helper, runner_key=key, instance="macos",
                                data_volume=data_volume, operator_account=operator_account, signing_team=signing_team,
-                               metrics_endpoint=endpoint, metrics_host_id=host_id)
+                               metrics_endpoint=endpoint, metrics_host_id=host_id, **self.host_arguments())
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
         with patch.multiple(install, CONFIG=self.config, PLIST=self.plist, SSHD=self.sshd, SSH_ROOT=self.ssh, HOME=self.root / "home"), \
+                patch.object(install.hosted, "create_account", return_value=(SimpleNamespace(pw_uid=298, pw_gid=400), 400)), \
                 patch.object(install, "create_account", return_value=account), patch.object(install.os, "chown"), \
                 patch.object(install.os, "fchown"), patch.object(install, "configure_login", return_value=False), \
                 patch.object(install, "has_gui_session", return_value=False), patch("sys.stdout", io.StringIO()), \
@@ -927,6 +1014,7 @@ class InstallerTests(unittest.TestCase):
                                           '--metrics-host-id', 'monitor-1']
         self.plist.write_bytes(plistlib.dumps(installed))
         self.install_for_metrics()
+        installed['ProgramArguments'] += ['--vm-tenant-channels', str(self.config / 'channels'), '--vm-tenant-host', '298']
         self.assertEqual(plistlib.loads(self.plist.read_bytes()), installed)
 
     def test_reinstall_with_metrics_pair_replaces_installed_pair(self):
@@ -935,13 +1023,15 @@ class InstallerTests(unittest.TestCase):
         self.plist.write_bytes(plistlib.dumps({**installed, 'ProgramArguments': installed['ProgramArguments'] + old_flags}))
         self.install_for_metrics('https://new.example:8443', 'new-host')
         self.assertEqual(plistlib.loads(self.plist.read_bytes())['ProgramArguments'], installed['ProgramArguments'] +
-                         ['--metrics-push', '--metrics-endpoint', 'https://new.example:8443', '--metrics-host-id', 'new-host'])
+                         ['--metrics-push', '--metrics-endpoint', 'https://new.example:8443', '--metrics-host-id', 'new-host',
+                          '--vm-tenant-channels', str(self.config / 'channels'), '--vm-tenant-host', '298'])
 
     def test_first_install_without_metrics_flags_keeps_metrics_off(self):
         expected = plistlib.loads(self.plist.read_bytes())
         self.plist.unlink()
         self.install_for_metrics()
         installed = plistlib.loads(self.plist.read_bytes())
+        expected['ProgramArguments'] += ['--vm-tenant-channels', str(self.config / 'channels'), '--vm-tenant-host', '298']
         self.assertEqual(installed, expected)
         self.assertFalse(any(arg.startswith('--metrics-') for arg in installed['ProgramArguments']))
 
