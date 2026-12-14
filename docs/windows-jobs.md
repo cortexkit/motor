@@ -55,6 +55,22 @@ the host checks that the running `MotorRunner` service owns the pipes. The
 installer generates host signing and TLS keys on first install and prints the
 broker registration line and the per-job VM ceiling. See [Installing the runner](runner-install.md#macos-and-windows-hosts).
 
+Run the installer from elevated Windows PowerShell, not as SYSTEM. On first
+install it sets its process token's default owner to `BUILTIN\Administrators`
+before creating host state. It creates `MotorHost` before setting the virtual
+account (without a password argument) and enabling the unrestricted service SID.
+
+If an install fails and a retry reports `Root already exists`, save any evidence
+you need and check `C:\ProgramData\MotorRunner\installation.json` for
+`provision_root`. Move that directory aside if recorded, run the
+[owned uninstaller](../script/windows-runner/README.md#one-removal), and then move
+the provisioning root back before retrying. Uninstall deletes an incomplete
+`MotorHost` registration only when its service command matches the installer;
+it disables a complete registration and retains its keys and journal for reinstall.
+
+The `MotorHost` service writes logs to `C:\ProgramData\MotorHost\motor-host.log`
+and keeps one rotated file (`motor-host.log.1`), at most 10 MiB each.
+
 ## Exclusive holds
 
 Set the optional `hold_window` in the Hyper-V runner TOML to `always` or a UTC

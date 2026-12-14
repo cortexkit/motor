@@ -20,13 +20,59 @@ class InstallScriptTests(unittest.TestCase):
         self.assertLess(install.index("'bin/motor-host.exe'"), install.index('New-Item $Root'))
         self.assertLess(install.index('Invoke-MotorHostEnrollment'), install.index('Start-Service MotorRunner'))
         self.assertIn("$serviceDefinition.binary += Get-MotorHostRunnerFlags $enrollment.Sid", install)
-        self.assertIn(r"'NT SERVICE\MotorHost'", host)
-        self.assertIn("@('sidtype','MotorHost','unrestricted')", host)
         self.assertIn('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$Sid)', host)
         enrollment = host.split('function Invoke-MotorHostEnrollment', 1)[1]
-        self.assertLess(enrollment.index('Get-MotorHostScCreateArguments'), enrollment.index('Get-MotorHostEnrollmentArguments $config $Settings.listen ([bool]$Installed)'))
+        self.assertLess(enrollment.index('Register-MotorHostService $Root $LogPath'), enrollment.index('Get-MotorHostEnrollmentArguments $config $Settings.listen ([bool]$Installed)'))
         for path in ('build-release.sh', 'bundle.py'):
             self.assertIn('motor-host', (HERE / path).read_text())
+
+    def test_first_enrollment_sets_owner_in_the_installers_process_before_creating_state(self):
+        install = (HERE / 'install.ps1').read_text()
+        host = (HERE / 'hosted.ps1').read_text()
+        owner_step = install.index('if (-not $installedHost) { Set-MotorHostInstallerTokenOwner }')
+        self.assertLess(install.index("if (-not $admin -or -not $LicenseAcknowledged)"), owner_step)
+        self.assertLess(owner_step, install.index('New-Item $Root'))
+        self.assertLess(owner_step, install.index('Invoke-MotorHostEnrollment'))
+        self.assertIn('[MotorHostInstallerFile]::SetAdministratorsTokenOwner()', host)
+        self.assertIn('OpenProcessToken(GetCurrentProcess(), TokenAdjustDefault | TokenQuery, out token)', host)
+        self.assertIn('ConvertStringSidToSidW("S-1-5-32-544", out sid)', host)
+        self.assertIn('const int TokenOwner = 4;', host)
+        self.assertIn('if (!SetTokenInformation(token, TokenOwner, ref sid, IntPtr.Size))', host)
+        self.assertIn('Cannot set MotorHost installer\'s process token default owner', host)
+        self.assertNotIn('[Security.Principal.WindowsIdentity]::GetCurrent().Owner', host)
+
+    def test_motorhost_sc_arguments_create_then_configure_without_password_then_set_sid_type(self):
+        host = (HERE / 'hosted.ps1').read_text()
+        self.assertIn(r"$script:MotorHostAccount = 'NT SERVICE\MotorHost'", host)
+        self.assertIn("return @('create','MotorHost','binPath=',(Get-MotorHostCommand $Root),'start=','demand')", host)
+        registration = host.split('function Register-MotorHostService', 1)[1].split('\n}', 1)[0]
+        calls = [line.strip() for line in registration.splitlines() if 'Invoke-MotorHostSc' in line]
+        self.assertEqual(calls, [
+            '$null = Invoke-MotorHostSc (Get-MotorHostScCreateArguments $Root) $LogPath',
+            "$null = Invoke-MotorHostSc @('config','MotorHost','obj=',$script:MotorHostAccount) $LogPath",
+            "$null = Invoke-MotorHostSc @('sidtype','MotorHost','unrestricted') $LogPath",
+        ])
+
+    def test_install_refusal_explains_how_to_recover_without_deleting_the_provisioning_parent(self):
+        install = (HERE / 'install.ps1').read_text()
+        refusal = re.search(r'throw "(Root already exists\.[^"]+)"', install)
+        self.assertIsNotNone(refusal)
+        recovery = refusal.group(1)
+        self.assertLess(install.index(recovery), install.index('Get-InstalledMotorHost $Root $hostSettings'))
+        self.assertIn(r'$Root\installation.json records a provision_root', recovery)
+        self.assertLess(recovery.index('move that sealed provisioning root aside'),
+                        recovery.index('run uninstall.ps1 -ConfirmRemoveParentAndState'))
+        self.assertLess(recovery.index('run uninstall.ps1 -ConfirmRemoveParentAndState'),
+                        recovery.index('move the provisioning root back before retrying'))
+
+    def test_uninstaller_checks_service_ownership_before_handling_partial_definition(self):
+        uninstall = (HERE / 'uninstall.ps1').read_text()
+        host = (HERE / 'hosted.ps1').read_text()
+        body = host.split('function Uninstall-MotorHostService', 1)[1].split('\n}', 1)[0]
+        self.assertIn('Uninstall-MotorHostService $Root $nativeLogPath', uninstall)
+        self.assertLess(body.index('Get-OwnedMotorHostServiceDefinition $Root'), body.index('Stop-OwnedMotorHost'))
+        self.assertLess(body.index('Test-MotorHostVirtualServiceDefinition $definition'), body.index("@('delete','MotorHost')"))
+        self.assertIn("$Service.PSObject.Properties['ServiceSidType'] -and $Service.ServiceSidType -eq 1", host)
 
     def test_broker_update_uses_installed_identity_and_does_not_rebuild_hold_policy(self):
         update = (HERE / 'update-functions.ps1').read_text()

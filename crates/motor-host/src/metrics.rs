@@ -8,6 +8,15 @@ use anyhow::Result;
 use motor_lease::metrics::*;
 use std::{path::Path, sync::Arc};
 
+pub(crate) fn start_on<T>(os: &str, start_sampler: impl FnOnce() -> T) -> Option<T> {
+    if os == "linux" {
+        Some(start_sampler())
+    } else {
+        tracing::info!(os, "host metrics disabled: host counters require Linux; the runner reports its own metrics");
+        None
+    }
+}
+
 // Where the VM helper's delegated control group (cgroup) puts each tenant VM.
 // motor-host doesn't learn this from the helper, so it mirrors the layout; if
 // the two ever diverge, tenant pressure is omitted and nothing else changes.
@@ -541,5 +550,19 @@ mod tests {
             (16, 3, 2, 19)
         );
         assert!(runner.detail.is_none());
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::start_on;
+
+    #[test]
+    fn only_linux_starts_and_supplies_a_metrics_sampler() {
+        for os in ["macos", "windows"] {
+            let sampler = start_on::<()>(os, || panic!("started host metrics on {os}"));
+            assert!(sampler.is_none(), "enabled metrics push on {os}");
+        }
+        assert_eq!(start_on("linux", || 42), Some(42));
     }
 }

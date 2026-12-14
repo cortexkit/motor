@@ -26,6 +26,8 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod native_service;
+#[cfg(any(windows, test))]
+mod service_logging;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +162,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     disable_core_dumps()?;
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "service")
+    {
+        return native_service::dispatch();
+    }
     motor_protocol::logging::init("[motor-host]")?;
     match std::env::args().nth(1).as_deref() {
         Some("keygen") => {
@@ -183,8 +192,6 @@ fn main() -> Result<()> {
             println!("host config settings valid");
             return Ok(());
         }
-        #[cfg(windows)]
-        Some("service") => return native_service::dispatch(),
         #[cfg(unix)]
         Some("select-job-images") => {
             let mut args: Vec<_> = std::env::args_os().skip(2).collect();
@@ -274,6 +281,10 @@ async fn run_host(
     #[cfg(windows)]
     let protected = motor_host::windows_state::Tree::for_config(&path)?;
     let config: Config = serde_json::from_reader(File::open(&path)?)?;
+    #[cfg(windows)]
+    if service.is_some() && config.mode == HostMode::LocalRunner {
+        service_logging::init(&path, &protected)?;
+    }
     #[cfg(windows)]
     validate_windows_keys(&protected, &config, true)?;
     #[cfg(windows)]

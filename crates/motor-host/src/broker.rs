@@ -397,23 +397,11 @@ pub fn run_service(
     run_sender(runtime, key, storage, Some(flush))
 }
 
-fn run_sender(
-    runtime: Arc<Runtime>,
-    key: SigningKey,
+fn start_metrics_sampler(
+    sampler_runtime: Arc<Runtime>,
     storage: std::path::PathBuf,
-    flush: Option<std::sync::mpsc::Receiver<Flush>>,
-) -> Result<()> {
-    let mut heartbeats = Heartbeats::new(runtime.clone());
-    // Publishing cannot wait for an in-flight broker response: admission changes
-    // and observation timestamps must reach the durable queue during an outage.
-    std::thread::spawn(move || loop {
-        if heartbeats.step(unix_ms()).is_err() {
-            tracing::warn!("heartbeat_publish_failed");
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    });
+) -> std::sync::mpsc::Receiver<Request> {
     let (metrics_tx, metrics_rx) = std::sync::mpsc::sync_channel(1);
-    let sampler_runtime = runtime.clone();
     std::thread::spawn(move || {
         let mut sampler = crate::metrics::Sampler::default();
         // Prime CPU counters so busy_pct describes an interval, not uptime.
@@ -451,8 +439,29 @@ fn run_sender(
             }
         }
     });
+    metrics_rx
+}
+
+fn run_sender(
+    runtime: Arc<Runtime>,
+    key: SigningKey,
+    storage: std::path::PathBuf,
+    flush: Option<std::sync::mpsc::Receiver<Flush>>,
+) -> Result<()> {
+    let mut heartbeats = Heartbeats::new(runtime.clone());
+    // Publishing cannot wait for an in-flight broker response: admission changes
+    // and observation timestamps must reach the durable queue during an outage.
+    std::thread::spawn(move || loop {
+        if heartbeats.step(unix_ms()).is_err() {
+            tracing::warn!("heartbeat_publish_failed");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    });
+    let metrics = crate::metrics::start_on(std::env::consts::OS, || {
+        start_metrics_sampler(runtime.clone(), storage)
+    });
     let mut sender = Sender::new(runtime, key)?;
-    sender.metrics = Some(metrics_rx);
+    sender.metrics = metrics;
     loop {
         if sender.send_next(unix_ms()).is_err() {
             tracing::warn!("host_request_retry");

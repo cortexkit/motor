@@ -36,7 +36,7 @@ function Get-MotorHostCommand([string]$Root) {
 }
 
 function Get-MotorHostScCreateArguments([string]$Root) {
-    return @('create','MotorHost','binPath=',(Get-MotorHostCommand $Root),'obj=',$script:MotorHostAccount,'password=','','start=','demand')
+    return @('create','MotorHost','binPath=',(Get-MotorHostCommand $Root),'start=','demand')
 }
 
 function Get-MotorHostSid {
@@ -47,10 +47,23 @@ function Get-MotorHostRunnerFlags([string]$Sid) {
     return " --vm-tenant-channels $script:MotorHostPipePrefix --vm-tenant-host $Sid"
 }
 
+function Get-OwnedMotorHostServiceDefinition([string]$Root) {
+    $service = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\MotorHost'
+    if (-not $service.PSObject.Properties['ImagePath'] -or $service.ImagePath -cne (Get-MotorHostCommand $Root)) {
+        throw 'Existing MotorHost service does not use the installed runner binary and config; refusing to touch it'
+    }
+    return $service
+}
+
+function Test-MotorHostVirtualServiceDefinition($Service) {
+    return ($Service.PSObject.Properties['ObjectName'] -and $Service.ObjectName -ieq $script:MotorHostAccount -and
+        $Service.PSObject.Properties['ServiceSidType'] -and $Service.ServiceSidType -eq 1)
+}
+
 function Assert-MotorHostService([string]$Root) {
-    $service = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\MotorHost'
-    if ($service.ImagePath -cne (Get-MotorHostCommand $Root) -or $service.ObjectName -ine $script:MotorHostAccount -or
-        $service.ServiceSidType -ne 1) { throw 'Existing MotorHost service does not match the owned virtual service definition' }
+    if (-not (Test-MotorHostVirtualServiceDefinition (Get-OwnedMotorHostServiceDefinition $Root))) {
+        throw 'Existing MotorHost service does not match the owned virtual service definition'
+    }
 }
 
 function Initialize-MotorHostFileChecks {
@@ -62,6 +75,37 @@ using System.IO;
 using System.Runtime.InteropServices;
 
 public static class MotorHostInstallerFile {
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern bool ConvertStringSidToSidW(string text, out IntPtr sid);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(IntPtr token, int informationClass, ref IntPtr owner, int length);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static void SetAdministratorsTokenOwner() {
+        const uint TokenAdjustDefault = 0x0080, TokenQuery = 0x0008;
+        const int TokenOwner = 4;
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustDefault | TokenQuery, out token))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenProcessToken failed");
+        try {
+            IntPtr sid;
+            if (!ConvertStringSidToSidW("S-1-5-32-544", out sid))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "ConvertStringSidToSidW failed");
+            try {
+                // TOKEN_OWNER contains only a PSID. Windows checks that the token can use it as an owner.
+                if (!SetTokenInformation(token, TokenOwner, ref sid, IntPtr.Size))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "SetTokenInformation(TokenOwner) failed");
+            } finally { LocalFree(sid); }
+        } finally { CloseHandle(token); }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct SecurityAttributes {
         public int Length;
@@ -116,6 +160,16 @@ public static class MotorHostInstallerFile {
 '@
 }
 
+function Set-MotorHostInstallerTokenOwner {
+    Initialize-MotorHostFileChecks
+    try {
+        # Keygen must create files owned by Administrators from the moment they exist.
+        [MotorHostInstallerFile]::SetAdministratorsTokenOwner()
+    } catch {
+        throw "Cannot set MotorHost installer's process token default owner to BUILTIN\Administrators; run from an elevated administrator shell: $_"
+    }
+}
+
 function Assert-MotorHostOrdinaryPath([string]$Path, [switch]$Ancestor) {
     $entry = Get-Item -LiteralPath $Path -Force
     if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "MotorHost reparse path refused: $Path" }
@@ -146,9 +200,6 @@ function Get-InstalledMotorHost([string]$Root, $Requested) {
     $service = Get-Service -Name MotorHost -ErrorAction SilentlyContinue
     if (-not $service) {
         if (Test-Path -LiteralPath $state) { throw 'MotorHost state exists without its registered service; restore the service before retrying' }
-        if ($Requested -and [Security.Principal.WindowsIdentity]::GetCurrent().Owner.Value -ne 'S-1-5-32-544') {
-            throw 'MotorHost enrollment requires an elevated token whose default owner is BUILTIN\Administrators'
-        }
         return $null
     }
     Assert-MotorHostService $Root
@@ -185,6 +236,14 @@ function Get-InstalledMotorHost([string]$Root, $Requested) {
 
 function Invoke-MotorHostSc([string[]]$Arguments, [string]$LogPath) {
     return Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList $Arguments -Operation 'configure MotorHost services' -LogPath $LogPath
+}
+
+function Register-MotorHostService([string]$Root, [string]$LogPath) {
+    $null = Invoke-MotorHostSc (Get-MotorHostScCreateArguments $Root) $LogPath
+    # SCM accepts the virtual account only after create, with no password argument.
+    $null = Invoke-MotorHostSc @('config','MotorHost','obj=',$script:MotorHostAccount) $LogPath
+    $null = Invoke-MotorHostSc @('sidtype','MotorHost','unrestricted') $LogPath
+    Assert-MotorHostService $Root
 }
 
 function Set-MotorHostBinaryAccess([string]$Binary, [string]$Sid, [string]$LogPath) {
@@ -227,9 +286,7 @@ function Invoke-MotorHostEnrollment([string]$Root, $Settings, $Installed, [strin
         $sid = $Installed.Sid
     } else {
         # The virtual account must be registered before Windows can resolve its SID.
-        $null = Invoke-MotorHostSc (Get-MotorHostScCreateArguments $Root) $LogPath
-        $null = Invoke-MotorHostSc @('sidtype','MotorHost','unrestricted') $LogPath
-        Assert-MotorHostService $Root
+        Register-MotorHostService $Root $LogPath
         $sid = Get-MotorHostSid
         Initialize-MotorHostFileChecks
         [MotorHostInstallerFile]::CreateStateRoot($state, (Get-MotorHostStateAcl $sid).GetSecurityDescriptorBinaryForm())
@@ -254,6 +311,18 @@ function Stop-OwnedMotorHost {
     if ($service.Status -eq 'Stopped') { return }
     if ($service.Status -ne 'StopPending') { $service.Stop() }
     $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(40))
+}
+
+function Uninstall-MotorHostService([string]$Root, [string]$LogPath) {
+    $definition = Get-OwnedMotorHostServiceDefinition $Root
+    Stop-OwnedMotorHost
+    if (Test-MotorHostVirtualServiceDefinition $definition) {
+        Set-Service -Name MotorHost -StartupType Disabled
+        Write-Host 'MotorHost service disabled; the broker identity, TLS keys and journal are retained for reinstall.'
+    } else {
+        $null = Invoke-MotorHostSc @('delete','MotorHost') $LogPath
+        Write-Host 'Removed incomplete MotorHost service.'
+    }
 }
 
 function Write-MotorHostRegistration($Enrollment, [string]$MemoryMiB) {

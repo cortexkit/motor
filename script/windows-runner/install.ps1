@@ -41,6 +41,9 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($identity.User.Value -eq 'S-1-5-18') { throw 'Run install.ps1 from an elevated administrator shell, not a SYSTEM scheduled task; setting the parent owner requires that context' }
 if (-not $admin -or -not $LicenseAcknowledged) { throw 'Elevation and an explicit image licence acknowledgement are required' }
+if (Test-Path -LiteralPath $Root) {
+    throw "Root already exists. Copy out wanted evidence. If $Root\installation.json records a provision_root, move that sealed provisioning root aside, run uninstall.ps1 -ConfirmRemoveParentAndState from outside $Root, then move the provisioning root back before retrying."
+}
 $installedHost = Get-InstalledMotorHost $Root $hostSettings
 $holdSetting = $null
 if ($PSBoundParameters.ContainsKey('HoldWindow')) {
@@ -48,7 +51,6 @@ if ($PSBoundParameters.ContainsKey('HoldWindow')) {
     if (-not $PSBoundParameters.ContainsKey('HoldWriter')) { throw '-HoldWriter is required with -HoldWindow' }
     $holdWriterSid = Resolve-RunnerHoldWriter $HoldWriter
 }
-if (Test-Path -LiteralPath $Root) { throw 'Root already exists; use the documented uninstall before reinstalling, preserving wanted evidence first' }
 foreach ($name in @('motor-prep','motor-ssh')) { if (Get-LocalUser $name -ErrorAction SilentlyContinue) { throw "Refusing to adopt pre-existing account $name; run the owned uninstaller first" } }
 if (Get-Service MotorRunner -ErrorAction SilentlyContinue) { throw 'MotorRunner service already exists' }
 $Bundle = (Resolve-Path -LiteralPath $Bundle).Path
@@ -69,6 +71,7 @@ foreach ($file in $manifest.files) {
 Import-Module Hyper-V
 if (-not (Test-Path 'C:\Program Files\Git\cmd\git.exe')) { throw 'Machine-wide Git for Windows is required; installer does not bootstrap rustup or build anything on this host' }
 if ((Get-Service sshd).Status -ne 'Running') { throw 'Install/configure Windows OpenSSH server first; installer only adds its owned Match block' }
+if (-not $installedHost) { Set-MotorHostInstallerTokenOwner }
 if ($holdSetting) { Initialize-RunnerHoldDirectories $holdRoot $holdWriterSid }
 New-Item $Root -ItemType Directory | Out-Null
 Protect-RunnerPath $Root $nativeLogPath
