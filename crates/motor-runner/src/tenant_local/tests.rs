@@ -1,5 +1,6 @@
 use super::unix::{
-    bind, private_directory, serve_listeners, trusted_ancestors, validate_directory, UnixChannel,
+    bind, private_directory, serve_listeners, serve_tenant_local, trusted_ancestors,
+    validate_directory, UnixChannel,
 };
 use super::*;
 use cortexkit_test_support::ScratchDir;
