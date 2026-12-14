@@ -61,6 +61,29 @@ pub(super) async fn terminal_and_progress(
     panic!("stream ended without a terminal");
 }
 
+// Paused Tokio time must not auto-advance while storage or the broker fixture
+// is doing real I/O. A blocking task holds the clock until its sender drops.
+pub(super) fn hold_clock() -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    release
+}
+
+pub(super) async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !ready() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn broker_connect_outage_recovers_and_runs_with_placement_progress() {
     let h = Harness::new(Behavior::CompleteRun).await;
@@ -215,6 +238,107 @@ async fn lease_timeout_retries_the_exact_stored_body() {
 }
 
 #[tokio::test]
+async fn broker_500_retries_the_same_booking_without_another_placement_attempt() {
+    let h = Harness::new(Behavior::Normal).await;
+    h.lease_replies
+        .lock()
+        .unwrap()
+        .push_back((500, serde_json::json!({"error":"internal"}), ""));
+    let scratch = Scratch::new();
+    let id = Uuid::now_v7();
+    let storage = stored(&scratch, id, h.route.clone());
+    let (_, lease) = Client::new(h.route.clone())
+        .run(id, &Harness::request(&scratch.0), &storage)
+        .await
+        .unwrap();
+
+    let state = storage.job(id).unwrap().hosted.unwrap();
+    assert_eq!(
+        state.placement_attempts, 1,
+        "HTTP 500 must not cost a placement attempt"
+    );
+    assert_eq!(lease.job_id, id.to_string());
+    assert_eq!(h.tokens.load(Ordering::SeqCst), 1);
+    let body = serde_json::to_vec(&state.lease_request.unwrap()).unwrap();
+    assert_eq!(*h.lease_bodies.lock().unwrap(), [body.clone(), body]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn broker_500_outage_exhausts_sixty_second_bound() {
+    let _clock = hold_clock();
+    let logs = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(logs.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.broker.lock().unwrap().knobs.refusal = Some((500, "internal".into()));
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut request = Harness::request(&repo);
+    request.queue_wait_limit_s = Some(120);
+    let started = tokio::time::Instant::now();
+    let stream = motor.run(request).unwrap();
+    let id = stream.job_id;
+    let job = tokio::spawn(terminal_and_progress(stream));
+
+    let retry_waits_s = [1, 2, 4, 8, 8, 8, 8, 8, 8, 5];
+    for (i, wait_s) in retry_waits_s.into_iter().enumerate() {
+        until("broker transport retry sleep", || {
+            job.is_finished()
+                || logs
+                    .text()
+                    .matches("hosted broker transport retry wait")
+                    .count()
+                    > i
+        })
+        .await;
+        assert!(!job.is_finished(), "the broker retry window ended early");
+        assert_eq!(h.lease_bodies.lock().unwrap().len(), i + 1);
+        if i + 1 == retry_waits_s.len() {
+            tokio::time::advance(Duration::from_millis(59_999) - started.elapsed()).await;
+            assert!(!job.is_finished(), "the broker retry window is still open");
+            tokio::time::advance(Duration::from_millis(2)).await;
+        } else {
+            tokio::time::advance(Duration::from_secs(wait_s) + Duration::from_millis(1)).await;
+        }
+    }
+
+    until("terminal after broker retry exhaustion", || {
+        job.is_finished()
+    })
+    .await;
+    let (terminal, _) = job.await.unwrap();
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::Unreachable
+        }
+    );
+    assert_eq!(
+        terminal.refusal_detail.as_deref(),
+        Some("hosted_broker_unreachable")
+    );
+    assert_eq!(terminal.ran, Some(Ran::None));
+    assert_eq!(motor.hosted_state(id).unwrap().placement_attempts, 1);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(h.lease_bodies.lock().unwrap().len(), retry_waits_s.len());
+    let logged_attempts = logs
+        .text()
+        .lines()
+        .filter(|line| {
+            line.contains(" INFO ")
+                && line.contains("http_status=500")
+                && line.contains("broker_code=internal")
+                && line.contains("transport_error=true")
+        })
+        .count();
+    assert_eq!(logged_attempts, retry_waits_s.len());
+}
+
+#[tokio::test]
 async fn rebook_timeout_replays_only_the_fresh_lease_body() {
     let first = Harness::with_host(Behavior::Refuse("host_full"), "first-host").await;
     let second = Harness::with_host(Behavior::Normal, "second-host").await;
@@ -255,6 +379,54 @@ async fn rebook_timeout_replays_only_the_fresh_lease_body() {
         .unwrap()
         .iter()
         .any(|p| p.ends_with("/replace")));
+}
+
+#[tokio::test]
+async fn broker_server_errors_map_to_transport_only_on_lease_paths() {
+    for (status, reply, path, expected) in [
+        (
+            502,
+            serde_json::json!({"error":"bad_request"}),
+            "/v1/leases/job/replace",
+            Error::BrokerTransport,
+        ),
+        (
+            504,
+            serde_json::json!({}),
+            "/v1/leases/job/reattach",
+            Error::BrokerTransport,
+        ),
+        (
+            503,
+            serde_json::json!({}),
+            "/v1/leases/job/release",
+            Error::BrokerTransport,
+        ),
+        (
+            500,
+            serde_json::json!({"error":"internal"}),
+            "/v1/leases/job/finish",
+            Error::Broker,
+        ),
+    ] {
+        let http = super::super::test_http::Http::new(move |_, _| (status, reply.clone())).await;
+        let config = Config {
+            broker_url: Some(http.url.clone()),
+            ..Config::default()
+        };
+        let client = Client::new(HostedJobState::new(&config));
+        assert_eq!(
+            client
+                .post_authorized::<_, serde_json::Value>(
+                    path,
+                    &serde_json::json!({}),
+                    "token".into()
+                )
+                .await,
+            Err(expected),
+            "HTTP {status} on {path}"
+        );
+    }
 }
 
 #[tokio::test]
