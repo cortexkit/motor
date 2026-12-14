@@ -174,6 +174,9 @@ pub struct VerifiedLease {
     /// changes the stated memory reservation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_burst_mib: Option<u64>,
+    /// Broker affinity key for a kept VM disk, not a local disk identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_key_hash: Option<String>,
     /// Opt in to durable mirror-ref reports on the tenant event channel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirror_reports: bool,
@@ -186,6 +189,32 @@ pub struct VerifiedLease {
     pub net: bool,
     pub max_s: u64,
     pub exp: u64,
+}
+
+#[cfg(test)]
+mod verified_lease_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_key_hash_is_additive_and_omitted_at_default() {
+        let legacy = serde_json::json!({
+            "jti":"019e4567-89ab-7cde-8012-3456789abcde", "purpose":"run",
+            "sub":"acct:test", "vcpus":4, "platform":"macos-arm64",
+            "net":false, "max_s":60, "exp":1234
+        });
+        let mut lease: VerifiedLease = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(lease.workspace_key_hash, None);
+        assert_eq!(serde_json::to_value(&lease).unwrap(), legacy);
+
+        lease.workspace_key_hash = Some("broker-affinity-key".into());
+        let mut expected = legacy;
+        expected["workspace_key_hash"] = "broker-affinity-key".into();
+        assert_eq!(serde_json::to_value(&lease).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<VerifiedLease>(expected).unwrap(),
+            lease
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

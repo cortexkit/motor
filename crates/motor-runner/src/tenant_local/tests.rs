@@ -1,12 +1,96 @@
+use super::unix::{
+    bind, private_directory, serve_listeners, trusted_ancestors, validate_directory, UnixChannel,
+};
 use super::*;
 use cortexkit_test_support::ScratchDir;
 use motor_protocol::{
     read_frame_async, write_frame_async, Frame, LeasePurpose, Uuid, VerifiedLease,
 };
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use tokio::net::UnixStream;
 
 fn owner() -> u32 {
     // SAFETY: geteuid has no arguments or preconditions.
     unsafe { libc::geteuid() }
+}
+
+#[test]
+fn vm_channel_directory_requires_exact_owner_and_nonwritable_group() {
+    let directory = SocketDirectory::new();
+    assert!(validate_directory(&directory.0, owner(), 0o750).is_err());
+    std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(validate_directory(&directory.0, owner(), 0o750).is_ok());
+    assert!(validate_directory(&directory.0, owner() ^ 1, 0o750).is_err());
+    std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(validate_directory(&directory.0, owner(), 0o750).is_err());
+}
+
+async fn closes_unlisted_peer_before_reading(channel: UnixChannel, path: &Path) {
+    let task = tokio::spawn(async move {
+        // Any accepted stream would wait for bytes that the client never sends.
+        channel.accept().await.unwrap().read_u8().await
+    });
+    let mut client = UnixStream::connect(path).await.unwrap();
+    let mut data = [0];
+    let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut data)).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(read.expect("peer was not closed promptly").unwrap(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn vm_tenant_refuses_unlisted_unix_uid_before_reading() {
+    let directory = SocketDirectory::new();
+    let mut config = Config::new("/runner", "vm-test");
+    config.backend = BackendKind::MacosVm;
+    config.vm_tenant_test_platform = Some("macos-arm64");
+    config.vm_tenant_channels = Some(directory.0.clone());
+    config.vm_tenant_host = Some((owner() ^ 1).to_string());
+    check_vm_options(&config).unwrap();
+    let host = config.vm_tenant_host.unwrap().parse().unwrap();
+    let listener = bind(&directory.0, "jobs.sock", owner()).unwrap();
+    closes_unlisted_peer_before_reading(
+        UnixChannel(listener, Some(host)),
+        &directory.0.join("jobs.sock"),
+    )
+    .await;
+
+    let listener = bind(&directory.0, "jobs.sock", owner()).unwrap();
+    let channel = UnixChannel(listener, Some(owner()));
+    let mut client = UnixStream::connect(directory.0.join("jobs.sock"))
+        .await
+        .unwrap();
+    client.write_u8(42).await.unwrap();
+    let mut server = tokio::time::timeout(Duration::from_secs(5), channel.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.read_u8().await.unwrap(), 42);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[tokio::test]
+#[ignore = "requires a dedicated runner-owned 0750 directory below root-owned ancestors"]
+async fn operator_macos_vm_channels_check_uid_before_reading() {
+    let directory = std::env::var_os("MOTOR_TEST_VM_TENANT_DIRECTORY")
+        .expect("set a dedicated empty test directory");
+    let directory = Path::new(&directory);
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
+    let (jobs, events, admin) = super::unix::bind_vm_channels(directory, owner() ^ 1).unwrap();
+    for (name, channel) in [
+        ("jobs.sock", jobs),
+        ("events.sock", events),
+        ("admin.sock", admin),
+    ] {
+        let path = directory.join(name);
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!(metadata.uid(), owner());
+        assert_eq!(metadata.gid(), std::fs::metadata(directory).unwrap().gid());
+        assert_eq!(metadata.mode() & 0o7777, 0o660);
+        closes_unlisted_peer_before_reading(channel, &path).await;
+        std::fs::remove_file(path).unwrap();
+    }
 }
 struct SocketDirectory(std::path::PathBuf);
 impl SocketDirectory {
@@ -119,6 +203,7 @@ async fn local_tenant_channels_require_lease_preserve_purpose_and_cancel_via_adm
             vcpus: 1,
             mem_mib: Some(16384),
             mem_burst_mib: None,
+            workspace_key_hash: None,
             mirror_reports: false,
             cache_write: false,
             platform: "linux-x64".into(),

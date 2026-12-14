@@ -408,10 +408,22 @@ async fn run(args: Vec<String>) -> io::Result<()> {
                 let qualification_socket = std::path::PathBuf::from(format!(
                     r"\\.\pipe\motor-runner-{}-qualification", runner.config().instance));
                 let qualification = motor_runner::local_transport::Listener::bind_qualification(&qualification_socket)?;
-                tokio::try_join!(serve(runner.clone(), listener), serve(runner, qualification))?;
+                let direct = async {
+                    tokio::try_join!(serve(runner.clone(), listener), serve(runner.clone(), qualification))?;
+                    Ok::<(), io::Error>(())
+                };
+                if runner.config().vm_tenant_channels.is_some() {
+                    tokio::try_join!(motor_runner::serve_vm_tenant_local(runner.clone()), direct)?;
+                } else {
+                    direct.await?;
+                }
             }
             #[cfg(target_os = "macos")]
-            serve(runner, listener).await?;
+            if runner.config().vm_tenant_channels.is_some() {
+                tokio::select! { biased; result = motor_runner::serve_vm_tenant_local(runner.clone()) => result?, result = serve(runner.clone(), listener) => result? }
+            } else {
+                serve(runner, listener).await?;
+            }
             // A bounded drain must not wait indefinitely for a filesystem task
             // on Tokio's blocking pool while the runtime is being destroyed.
             #[cfg(unix)]
@@ -586,6 +598,8 @@ fn configure_options(
                 .caller_roots
                 .push(motor_runner::CallerRoot::parse(&value)?),
             "--tenant-socket-dir" => config.tenant_socket_dir = Some(value.into()),
+            "--vm-tenant-channels" => config.vm_tenant_channels = Some(value.into()),
+            "--vm-tenant-host" => config.vm_tenant_host = Some(value),
             "--build-slot-root" => config.build_slot_root = value.into(),
             "--max-weight" => config.max_weight = value.parse().map_err(io::Error::other)?,
             "--reserve-daemon-core" => {
@@ -677,6 +691,45 @@ fn configure_options(
     config.metrics.check()?;
     Ok((job, drain_timeout_s, exit_after))
 }
+
+#[cfg(test)]
+mod vm_tenant_options {
+    use super::*;
+
+    #[test]
+    fn vm_tenant_flags_are_paired_and_exclude_tenant_vm() {
+        for args in [
+            vec!["--vm-tenant-channels", "/channels"],
+            vec!["--vm-tenant-host", "123"],
+            vec![
+                "--tenant-vm",
+                "--vm-tenant-channels",
+                "/channels",
+                "--vm-tenant-host",
+                "123",
+            ],
+        ] {
+            let mut config = Config::new("/state", "test");
+            let error =
+                configure_options(&mut config, args.into_iter().map(str::to_owned)).unwrap_err();
+            if cfg!(target_os = "linux") || !config.tenant_vm {
+                assert!(
+                    error.to_string().contains("must be set together"),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    error.to_string().contains("--tenant-vm requires"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[path = "tenant_local/windows_tests.rs"]
+mod vm_tenant_windows_tests;
 
 #[cfg(test)]
 mod fixed_path_options {

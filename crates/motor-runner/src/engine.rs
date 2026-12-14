@@ -72,6 +72,7 @@ mod scheduling;
 mod seed_build_log;
 #[path = "sibling_eviction.rs"]
 mod sibling_eviction;
+mod tenant_admission;
 #[path = "terminal_evidence.rs"]
 pub(crate) mod terminal_evidence;
 mod windows_maintenance;
@@ -156,6 +157,12 @@ pub struct Config {
     pub(crate) pid_init: Option<crate::isolation::pid_init::JobIdentity>,
     /// Root-private tenant channels instead of vsock, only when explicitly set.
     pub tenant_socket_dir: Option<PathBuf>,
+    /// Local channels for an external host agent on a VM backend.
+    pub vm_tenant_channels: Option<PathBuf>,
+    /// The host agent's numeric uid (macOS) or service SID (Windows).
+    pub vm_tenant_host: Option<String>,
+    #[cfg(test)]
+    pub(crate) vm_tenant_test_platform: Option<&'static str>,
     pub instance: String,
     /// Operator-owned caller-prefix roots. Caller and host paths still use the
     /// same spelling when executing jobs.
@@ -614,6 +621,10 @@ impl Config {
             #[cfg(target_os = "linux")]
             pid_init: None,
             tenant_socket_dir: None,
+            vm_tenant_channels: None,
+            vm_tenant_host: None,
+            #[cfg(test)]
+            vm_tenant_test_platform: None,
             instance: instance.into(),
             caller_roots: Vec::new(),
             #[cfg(test)]
@@ -778,6 +789,7 @@ impl Config {
 
     /// Validate serve options without opening the state directory or taking locks.
     pub fn check_options(&self) -> io::Result<()> {
+        crate::tenant_local::check_vm_options(self)?;
         if self.writer_runtime_limit.is_zero() {
             return Err(io::Error::other(
                 "--writer-runtime-limit-secs must be positive",
@@ -2937,7 +2949,7 @@ impl Runner {
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())?
         };
         let repository_usage = health::RepositoryUsage::from_jobs(jobs.values(), now);
-        let tenant_events = if config.tenant_vm {
+        let tenant_events = if config.tenant_vm || config.vm_tenant_channels.is_some() {
             let log = crate::tenant::EventLog::open_for_mode(&state, config.per_job)?;
             for job in jobs.values() {
                 log.observe(job)?;
@@ -3854,7 +3866,6 @@ impl Runner {
             })
         })
     }
-    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn tenant_idle(&self) -> bool {
         let inner = self.core.inner.lock().unwrap();
         let idle = inner.jobs.values().all(|job| job.terminal.is_some()) && inner.writer.is_none();
@@ -4488,36 +4499,19 @@ impl Runner {
     }
 
     pub(crate) fn accept(&self, request: Run) -> io::Result<Admission> {
-        self.accept_from(request, false, None, None, |_| None)
+        self.accept_from(request, false, None, |_| {})
     }
 
     pub(crate) fn accept_for_qualification(&self, request: Run) -> io::Result<Admission> {
-        self.accept_from(request, true, None, None, |_| None)
-    }
-
-    pub(crate) fn accept_tenant(
-        &self,
-        request: Run,
-        memory_mib: Option<u64>,
-        burst_mib: Option<u64>,
-        cache_account: Option<&str>,
-    ) -> io::Result<Admission> {
-        let memory_mib = memory_mib.filter(|memory| {
-            *memory > 0 && self.core.config.tenant_vm && !self.core.config.boat_profile
-        });
-        let burst_mib = burst_mib.filter(|_| memory_mib.is_some());
-        self.accept_from(request, false, memory_mib, burst_mib, |id| {
-            self.core.config.tenant_cache_grant(id, cache_account)
-        })
+        self.accept_from(request, true, None, |_| {})
     }
 
     fn accept_from(
         &self,
         mut request: Run,
         qualification: bool,
-        memory_mib: Option<u64>,
-        burst_mib: Option<u64>,
-        cache_grant: impl FnOnce(Uuid) -> Option<String>,
+        lease: Option<&motor_protocol::VerifiedLease>,
+        apply_lease: impl FnOnce(&mut Job),
     ) -> io::Result<Admission> {
         if self.core.quarantined.contains_key(&request.job_id) {
             return Ok(Admission::Duplicate);
@@ -4550,6 +4544,7 @@ impl Runner {
             }
             let refusal = self
                 .qualification_refusal(qualification)
+                .or_else(|| self.vm_tenant_refusal(&inner, lease, false))
                 .or_else(|| self.run_refusal(&inner, &request, &Default::default()));
             (self.protect_admission(&mut inner, &request), refusal)
         };
@@ -4602,12 +4597,7 @@ impl Runner {
                 request.weight_hint.unwrap_or(2)
             },
         );
-        job.memory_stated_mib = memory_mib;
-        let cache_grant = cache_grant(request.job_id);
-        job.cache_write = cache_grant.is_some();
-        job.cache_write_account = cache_grant;
-        job.memory_burst_mib = burst_mib;
-        job.mem_over_mib_ms = burst_mib.map(|_| Default::default());
+        apply_lease(&mut job);
         // If another pressure pass had already chosen this request's workspace
         // for deletion before admission began, the guard could not stop it, so
         // the files may be partly gone. Keep that setup refusal even when the
@@ -4618,6 +4608,7 @@ impl Runner {
         let mut hold_check = exclusive_hold::RunHoldCheck::default();
         let ordinary_refusal = self
             .qualification_refusal(qualification)
+            .or_else(|| self.vm_tenant_refusal(&inner, lease, true))
             .or_else(|| self.check_run_refusal(&inner, &request, &access, Some(&mut hold_check)))
             .or_else(|| {
                 initial_refusal.filter(|(reason, _)| *reason == RefusalReason::WorkspaceSetupFailed)
@@ -4717,7 +4708,7 @@ impl Runner {
     /// capacity signal to retry, and would retry this until their queue budget
     /// ran out.
     fn slice_memory_refusal(&self) -> Option<(RefusalReason, String)> {
-        if self.core.config.windows_instance() {
+        if self.core.config.vm_instance() {
             return None;
         }
         let max = self

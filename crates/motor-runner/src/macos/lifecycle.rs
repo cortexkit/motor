@@ -896,6 +896,36 @@ pub(super) fn image(workspace: &str) -> String {
     format!("{}.img", key(workspace))
 }
 
+fn key_note(key: &str) -> String {
+    format!("{key}.workspace-key.json")
+}
+
+pub(super) fn workspace_key_note(workspace: &str) -> String {
+    key_note(&key(workspace))
+}
+
+pub(crate) fn warm_disks(config: &Config) -> io::Result<Vec<(u64, String)>> {
+    let targets = match Dir::open(&config.state_root.join("targets"), false) {
+        Ok(targets) => targets,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(build_stores(&targets)?
+        .into_iter()
+        .filter(|store| !store.legacy)
+        .filter_map(|store| {
+            let note = targets.file(key_note(&store.key).as_ref(), false).ok()?;
+            let hash = serde_json::from_reader(note).ok()?;
+            // Use the image's publication time, which also supplies eviction recency.
+            let (secs, nanos) = store.modified;
+            let used_ns = (secs as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nanos as u64);
+            Some((used_ns, hash))
+        })
+        .collect())
+}
+
 /// One checkout's kept build store in `targets/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BuildStore {
@@ -1041,6 +1071,9 @@ pub(crate) fn evict(
                 )?;
                 if let Ok(_lock) = ScopedLock::try_exclusive(lock) {
                     targets.remove(store.name.as_ref())?;
+                    if !store.legacy {
+                        targets.remove(key_note(&store.key).as_ref())?;
+                    }
                     tracing::info!(
                         name = store.name,
                         legacy = store.legacy,

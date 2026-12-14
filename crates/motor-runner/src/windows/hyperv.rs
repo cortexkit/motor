@@ -421,7 +421,7 @@ impl Resources {
                 .flatten();
             caches.complete(
                 &self.workspace,
-                (self.config.clock)(),
+                super::caches::Usage::completed(&self.config, self.id),
                 known,
                 known,
                 known,

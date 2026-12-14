@@ -1,87 +1,106 @@
-//! Private Unix equivalents of the host-CID-only tenant channels. These are
-//! trusted admission inputs, never an alternative unleased job protocol.
+//! Local equivalents of the tenant VM channels that accept vsock only from the
+//! host. Only an authenticated host agent can reach the VM backend's lease,
+//! lifecycle and admin sessions.
 
-use crate::Runner;
+use crate::{BackendKind, Config, Runner};
 use motor_protocol::{TenantAgentRequest, MAX_FRAME_BYTES};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-fn private_directory(directory: &Path, owner: u32) -> io::Result<()> {
-    let metadata = std::fs::symlink_metadata(directory)?;
-    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o7777 != 0o700 {
-        return Err(io::Error::other(
-            "tenant socket directory must be root-owned 0700",
-        ));
-    }
-    Ok(())
-}
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "linux")]
+pub use unix::serve_tenant_local;
+#[cfg(target_os = "macos")]
+pub use unix::serve_vm_tenant_local;
+#[cfg(windows)]
+pub use windows::serve_vm_tenant_local;
 
-fn trusted_ancestors(directory: &Path) -> io::Result<()> {
-    if !directory.is_absolute() {
-        return Err(io::Error::other("tenant socket directory must be absolute"));
-    }
-    for path in directory.ancestors() {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(io::Error::other(
-                "tenant socket ancestors must be root-owned and not writable by jobs",
-            ));
+impl Config {
+    pub(crate) fn tenant_platform(&self) -> Option<&'static str> {
+        #[cfg(test)]
+        if self.vm_tenant_test_platform.is_some() {
+            return self.vm_tenant_test_platform;
         }
+        crate::tenant::host_platform()
     }
-    Ok(())
 }
 
-pub(crate) fn bind(directory: &Path, name: &str, owner: u32) -> io::Result<UnixListener> {
-    private_directory(directory, owner)?;
-    let path = directory.join(name);
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_socket() || metadata.uid() != owner {
-                return Err(io::Error::other("expected an owned stale socket node"));
+pub(crate) fn check_vm_options(config: &Config) -> io::Result<()> {
+    match (&config.vm_tenant_channels, &config.vm_tenant_host) {
+        (None, None) => Ok(()),
+        (Some(channels), Some(host)) if !config.tenant_vm => {
+            match (config.tenant_platform(), config.backend) {
+                (Some("macos-arm64"), BackendKind::MacosVm) => {
+                    if !channels.is_absolute() || host.parse::<u32>().is_err() {
+                        return Err(io::Error::other("VM tenant channels require an absolute directory and a numeric host uid"));
+                    }
+                    Ok(())
+                }
+                (Some("windows-x64"), BackendKind::WindowsVm) => {
+                    pipe_prefix(channels)?;
+                    crate::local_transport::tenant_pipe_descriptor(host)?;
+                    Ok(())
+                }
+                _ => Err(io::Error::other(
+                    "VM tenant channels require the native macOS or Windows VM backend",
+                )),
             }
-            match std::os::unix::net::UnixStream::connect(&path) {
-                Ok(_) => return Err(io::Error::other("socket still has a live listener")),
-                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
-                Err(error) => return Err(error),
-            }
-            std::fs::remove_file(&path)?;
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        _ => Err(io::Error::other(
+            "--vm-tenant-channels and --vm-tenant-host must be set together, without --tenant-vm",
+        )),
     }
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
 }
 
-pub async fn serve_tenant_local(runner: Runner, directory: &Path) -> io::Result<()> {
-    if !runner.config().tenant_vm || runner.config().tenant_socket_dir.as_deref() != Some(directory)
+fn pipe_prefix(path: &Path) -> io::Result<String> {
+    const LOCAL: &str = r"\\.\pipe\";
+    let path = path.to_str().unwrap_or_default();
+    let prefix = path.strip_prefix(LOCAL).unwrap_or(path);
+    // Include the longest channel suffix in the Windows 256-character limit.
+    if prefix.is_empty()
+        || LOCAL.len() + prefix.len() + "-events".len() > 256
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Err(io::Error::other("local tenant channels are not configured"));
+        return Err(io::Error::other("invalid local VM tenant pipe prefix"));
     }
-    trusted_ancestors(directory)?;
-    let jobs = bind(directory, "jobs.sock", 0)?;
-    let events = bind(directory, "events.sock", 0)?;
-    let admin = bind(directory, "admin.sock", 0)?;
-    serve_listeners(runner, jobs, events, admin).await
+    Ok(format!("{LOCAL}{prefix}"))
 }
 
-async fn serve_listeners(
+#[cfg(any(target_os = "macos", windows))]
+fn vm_options(config: &Config) -> io::Result<(&Path, &str)> {
+    check_vm_options(config)?;
+    config
+        .vm_tenant_channels
+        .as_deref()
+        .zip(config.vm_tenant_host.as_deref())
+        .ok_or_else(|| io::Error::other("local VM tenant channels are not configured"))
+}
+
+trait ChannelListener {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    fn accept(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+}
+
+async fn serve_channels<L: ChannelListener>(
     runner: Runner,
-    jobs: UnixListener,
-    events: UnixListener,
-    admin: UnixListener,
+    jobs: L,
+    events: L,
+    admin: L,
 ) -> io::Result<()> {
     let event_runner = runner.clone();
     let lifecycle = async move {
         loop {
-            let (socket, _) = events.accept().await?;
-            // As on vsock, only one event consumer can advance the ack cursor.
+            let socket = events.accept().await?;
+            // Only one event consumer can advance the ack cursor.
             if let Err(error) = crate::tenant::event_session(&event_runner, socket).await {
                 tracing::warn!(%error, "local tenant event channel detached");
             }
@@ -91,11 +110,16 @@ async fn serve_listeners(
     };
     let connections = async move {
         let mut tasks = tokio::task::JoinSet::new();
+        let mut service_stop = runner.service_stop_signal();
         loop {
+            if *service_stop.borrow() {
+                return Ok(());
+            }
             let runner = runner.clone();
             tokio::select! {
+                _ = service_stop.changed() => return Ok(()),
                 socket = jobs.accept() => {
-                    let (socket, _) = socket?;
+                    let socket = socket?;
                     tasks.spawn(async move {
                         if let Err(error) = crate::server::tenant_channel(runner, socket).await {
                             tracing::warn!(%error, "local tenant job channel detached");
@@ -103,7 +127,7 @@ async fn serve_listeners(
                     });
                 }
                 socket = admin.accept() => {
-                    let (socket, _) = socket?;
+                    let socket = socket?;
                     tasks.spawn(async move {
                         if let Err(error) = admin_session(runner, socket).await {
                             tracing::warn!(%error, "local tenant admin channel detached");
@@ -120,7 +144,10 @@ async fn serve_listeners(
     tokio::select! { result = lifecycle => result, result = connections => result }
 }
 
-pub(crate) async fn admin_session(runner: Runner, mut socket: UnixStream) -> io::Result<()> {
+async fn admin_session(
+    runner: Runner,
+    mut socket: impl AsyncRead + AsyncWrite + Unpin,
+) -> io::Result<()> {
     let len = socket.read_u32().await? as usize;
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(io::Error::other("invalid admin frame length"));
@@ -147,7 +174,7 @@ async fn dispatch(runner: Runner, request: TenantAgentRequest) -> io::Result<Val
         })
         .await
         .map_err(io::Error::other)?,
-        TenantAgentRequest::Status => Ok(json!({"ok":true,"status":runner.runner_status()})),
+        TenantAgentRequest::Status => Ok(json!({"ok":true,"status":runner.tenant_admin_status()?})),
         TenantAgentRequest::Resume => {
             runner.resume();
             Ok(json!({"ok":true}))
@@ -171,5 +198,5 @@ async fn dispatch(runner: Runner, request: TenantAgentRequest) -> io::Result<Val
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

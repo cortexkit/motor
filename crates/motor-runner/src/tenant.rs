@@ -180,7 +180,6 @@ impl EventLog {
         *guard = state;
         Ok(())
     }
-    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn idle(&self, idle: bool) -> io::Result<()> {
         let mut guard = self.state.lock().unwrap();
         if guard.idle == idle {
@@ -195,17 +194,14 @@ impl EventLog {
         *guard = state;
         Ok(())
     }
-    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn first(&self) -> Option<TenantEvent> {
         self.state.lock().unwrap().pending.front().cloned()
     }
-    #[cfg(any(target_os = "linux", test))]
     fn replay_boundary(&self) -> TenantReplayBoundary {
         TenantReplayBoundary {
             through_seq: self.state.lock().unwrap().next_seq,
         }
     }
-    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn ack(&self, seq: u64) -> io::Result<()> {
         let mut guard = self.state.lock().unwrap();
         if guard.pending.front().map(|e| e.event_seq) != Some(seq) {
@@ -227,24 +223,30 @@ pub(crate) fn host_platform() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("linux-x64"),
         ("linux", "aarch64") => Some("linux-arm64"),
+        ("macos", "aarch64") => Some("macos-arm64"),
+        ("windows", "x86_64") => Some("windows-x64"),
         _ => None,
     }
 }
 
-pub(crate) fn matches(lease: &VerifiedLease, run: &Run) -> bool {
+pub(crate) fn matches(platform: Option<&str>, lease: &VerifiedLease, run: &Run) -> bool {
+    let vm_backend = match platform {
+        Some("macos-arm64") => Some(Platform::Macos),
+        Some("windows-x64") => Some(Platform::Windows),
+        _ => None,
+    };
+    let placement_matches = match vm_backend {
+        Some(expected) => {
+            run.platform.as_ref() == Some(&expected) && !lease.net && run.network.is_none()
+        }
+        None => {
+            run.platform.as_ref().is_none_or(|p| p == &Platform::Linux)
+                && (run.network == Some(Network::Outbound)) == lease.net
+        }
+    };
     run.weight_hint == Some(lease.vcpus)
-        && run
-            .network
-            .as_ref()
-            .map(|n| n == &Network::Outbound)
-            .unwrap_or(false)
-            == lease.net
-        && run
-            .platform
-            .as_ref()
-            .map(|p| p == &Platform::Linux)
-            .unwrap_or(true)
-        && host_platform().is_some_and(|platform| lease.platform == platform)
+        && placement_matches
+        && platform.is_some_and(|platform| lease.platform == platform)
         && run.timeout.is_some_and(|s| s <= lease.max_s)
 }
 
@@ -317,7 +319,6 @@ pub async fn serve_tenant(runner: crate::Runner) -> io::Result<()> {
     tokio::select! { result = lifecycle => result, result = job_connections => result }
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) async fn event_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     runner: &crate::Runner,
     socket: S,
@@ -337,6 +338,7 @@ pub(crate) async fn event_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrit
     writer.write_all(&bytes).await?;
     writer.flush().await?;
     loop {
+        #[cfg(any(target_os = "linux", test))]
         log.send_samples(&mut writer).await?;
         log.idle(runner.tenant_idle())?;
         if let Some(event) = log.first() {
@@ -351,6 +353,7 @@ pub(crate) async fn event_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 tokio::select! {
                     result = &mut ack => break result.map_err(io::Error::other)??,
                     _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
+                        #[cfg(any(target_os = "linux", test))]
                         log.send_samples(&mut writer).await?;
                     }
                 }

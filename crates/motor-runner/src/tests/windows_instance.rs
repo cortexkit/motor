@@ -884,8 +884,11 @@ fn windows_cache_container_allocation_threshold_uses_virtual_size() {
         let caches = vm.caches();
         let usage = caches.reported_usage(&key, Ok(output(report)));
         assert!(usage.is_some(), "{report}");
-        let log =
-            capture_runner_logs(|| caches.complete(&key, 9, true, true, true, usage).unwrap());
+        let log = capture_runner_logs(|| {
+            caches
+                .complete(&key, 9u64, true, true, true, usage)
+                .unwrap()
+        });
         assert_eq!(disk.exists(), keep, "{report}");
         assert!(!caches.marker(&disk).exists());
         if !keep {

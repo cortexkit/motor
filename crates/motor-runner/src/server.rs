@@ -183,7 +183,6 @@ impl TenantConnection {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) async fn tenant_channel<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     runner: Runner,
     mut socket: S,
@@ -822,7 +821,11 @@ async fn session(
             }
             Frame::Run(mut request) => {
                 if let Some(ctx) = tenant {
-                    if !crate::tenant::matches(&ctx.lease, &request) {
+                    if !crate::tenant::matches(
+                        runner.config().tenant_platform(),
+                        &ctx.lease,
+                        &request,
+                    ) {
                         ctx.state.lock().await.cause = RefusedCause::Mismatch;
                         send(
                             tx,
@@ -841,18 +844,12 @@ async fn session(
                 }
                 request.gate_job &= supports_gate_jobs;
                 let admitted = request.clone();
-                let tenant_memory = tenant.map(|ctx| {
-                    (
-                        ctx.lease.mem_mib,
-                        ctx.lease.mem_burst_mib,
-                        ctx.lease.cache_write.then(|| ctx.lease.sub.clone()),
-                    )
-                });
+                let lease = tenant.map(|ctx| ctx.lease.clone());
                 match locked(&runner, move |r| {
                     if qualification {
                         r.accept_for_qualification(admitted)
-                    } else if let Some((memory, burst, cache_account)) = tenant_memory {
-                        r.accept_tenant(admitted, memory, burst, cache_account.as_deref())
+                    } else if let Some(lease) = lease {
+                        r.accept_tenant(admitted, &lease)
                     } else {
                         r.accept(admitted)
                     }

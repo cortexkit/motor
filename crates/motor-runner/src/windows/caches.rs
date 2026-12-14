@@ -25,8 +25,27 @@ pub(crate) struct CacheDisks {
     toolchain: String,
 }
 #[derive(Serialize, Deserialize)]
-struct Usage {
+pub(crate) struct Usage {
     last_used_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_key_hash: Option<String>,
+}
+impl From<u64> for Usage {
+    fn from(last_used_ms: u64) -> Self {
+        Self {
+            last_used_ms,
+            workspace_key_hash: None,
+        }
+    }
+}
+impl Usage {
+    #[cfg(windows)]
+    pub(super) fn completed(config: &Config, id: Uuid) -> Self {
+        Self {
+            last_used_ms: (config.clock)(),
+            workspace_key_hash: config.job_workspace_key(id),
+        }
+    }
 }
 pub(crate) struct CacheCandidate {
     pub path: PathBuf,
@@ -160,7 +179,7 @@ impl CacheDisks {
         {
             return Err(invalid("Windows cache disk is not a regular file"));
         }
-        atomic_json(&self.usage(&disk), &Usage { last_used_ms: now }).map_err(|error| {
+        atomic_json(&self.usage(&disk), &Usage::from(now)).map_err(|error| {
             super::vm::path_error("write cache usage", &self.usage(&disk), error)
         })?;
         let marker_path = self.marker(&disk);
@@ -208,7 +227,7 @@ impl CacheDisks {
     pub(crate) fn complete(
         &self,
         workspace: &str,
-        now: u64,
+        usage_record: impl Into<Usage>,
         known_outcome: bool,
         clean_dismount: bool,
         normal_exit: bool,
@@ -228,14 +247,15 @@ impl CacheDisks {
             if !self.attached(&disk)? {
                 return Err(invalid("Windows cache completion lacks attachment marker"));
             }
-            atomic_json(&self.usage(&disk), &Usage { last_used_ms: now }).map_err(|error| {
+            let usage = usage_record.into();
+            atomic_json(&self.usage(&disk), &usage).map_err(|error| {
                 super::vm::path_error("write cache usage", &self.usage(&disk), error)
             })?;
             // Both VM backends call completion only after proving the VM stopped.
             super::source_mtimes::ended(
                 super::source_mtimes::Store::File(&disk),
                 &self.source_mtimes(workspace),
-                now,
+                usage.last_used_ms,
             )?;
             let marker = self.marker(&disk);
             fs::remove_file(&marker).map_err(|error| {
@@ -321,5 +341,69 @@ impl CacheDisks {
             }
         }
         Ok(candidates)
+    }
+
+    pub(crate) fn warm_disks(&self) -> io::Result<Vec<(u64, String)>> {
+        self.real_root()?;
+        let mut warm = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            if !self.valid_disk(&path)
+                || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                || !matches!(self.attached(&path), Ok(false))
+            {
+                continue;
+            }
+            let note = self.usage(&path);
+            if fs::symlink_metadata(&note).is_ok_and(|metadata| metadata.is_file()) {
+                if let Ok(Usage {
+                    last_used_ms,
+                    workspace_key_hash: Some(hash),
+                }) = read_json(&note)
+                {
+                    warm.push((last_used_ms, hash));
+                }
+            }
+        }
+        Ok(warm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_clean_kept_cache_disk_advertises_its_workspace_key() {
+        let scratch = cortexkit_test_support::ScratchDir::new("windows-cache-affinity");
+        let caches = CacheDisks {
+            root: scratch.join("vm/caches"),
+            locks: scratch.join("vm/locks"),
+            baseline: "baseline".into(),
+            toolchain: "toolchain".into(),
+        };
+        fs::create_dir_all(&caches.root).unwrap();
+        let usage = || Usage {
+            last_used_ms: 20,
+            workspace_key_hash: Some("broker-affinity-key".into()),
+        };
+        for (workspace, clean) in [("kept", true), ("discarded", false)] {
+            fs::write(caches.disk(workspace), b"fixture disk").unwrap();
+            caches.attach(workspace, 10).unwrap();
+            caches
+                .complete(workspace, usage(), true, clean, true, None)
+                .unwrap();
+        }
+        assert_eq!(
+            caches.warm_disks().unwrap(),
+            vec![(20, "broker-affinity-key".into())]
+        );
+        caches.attach("kept", 30).unwrap();
+        assert!(caches.warm_disks().unwrap().is_empty());
+        caches
+            .complete("kept", 40u64, true, true, true, None)
+            .unwrap();
+        assert!(caches.disk("kept").is_file());
+        assert!(caches.warm_disks().unwrap().is_empty());
     }
 }

@@ -13,7 +13,7 @@ fn platform_runner(f: &Fixture, kind: BackendKind) -> Runner {
     Runner::open_with_backend(config, Box::new(backend::HostBackend)).unwrap()
 }
 
-fn platform_config(f: &Fixture, kind: BackendKind) -> Config {
+pub(super) fn platform_config(f: &Fixture, kind: BackendKind) -> Config {
     let mut config = f.config();
     if kind == BackendKind::WindowsVm {
         config = windows_instance::config(f);
@@ -384,7 +384,7 @@ fn macos_path_refusal_is_durable_before_platform_or_workspace_setup() {
 }
 
 #[cfg(unix)]
-fn macos_request(f: &Fixture) -> Run {
+pub(super) fn macos_request(f: &Fixture) -> Run {
     let (mut request, _) = f.run("true");
     request.platform = Some(Platform::Macos);
     request.repository_root = "/Users/motor/project".into();

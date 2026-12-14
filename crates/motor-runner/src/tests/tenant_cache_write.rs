@@ -37,8 +37,9 @@ fn eligibility_config(runner: &Runner, cache: &Arc<Runtime>) -> Config {
 
 fn admit(runner: &Runner, config: &Config, run: Run, account: Option<&str>) -> Admission {
     runner
-        .accept_from(run, false, None, None, |id| {
-            config.tenant_cache_grant(id, account)
+        .accept_from(run, false, None, |job| {
+            job.cache_write_account = config.tenant_cache_grant(job.id, account);
+            job.cache_write = job.cache_write_account.is_some();
         })
         .unwrap()
 }
@@ -196,7 +197,9 @@ async fn attach_without_a_job_never_grants_cache_access() {
     drop(client);
     task.await.unwrap().unwrap();
     assert!(!runner.has_job_record(run.job_id));
-    runner.accept_tenant(run.clone(), None, None, None).unwrap();
+    let mut token = lease(run.job_id, LeasePurpose::Run);
+    token.mem_mib = None;
+    runner.accept_tenant(run.clone(), &token).unwrap();
     assert_eq!(decision(&runner, run.job_id), (false, None));
 }
 
