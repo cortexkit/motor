@@ -13,7 +13,7 @@ ran, provably did not start, or is reported as unknown.
 Motor is the `exec-remote/v1` provider for the
 [CortexKit](https://github.com/cortexkit) daemon. The daemon, its callers
 (agent tooling such as AFT, agent-file-tools, and `ck motor run`) and the
-broker that places Linux jobs, part of CortexKit's cloud service, are separate
+broker that places jobs, part of CortexKit's cloud service, are separate
 projects. This document names the parts, traces a job through them, and lists
 the rules that matter most when changing them. `STRUCTURE.md` is the directory
 map and says where new code goes.
@@ -22,11 +22,11 @@ map and says where new code goes.
 
 | Part | Where | Runs on | Role |
 | --- | --- | --- | --- |
-| `ck-motor` | `crates/motor-module` | Caller's machine | CortexKit daemon module: admits callers, captures snapshots, asks the broker for a lease for each Linux job, reaches Windows and macOS runners over SSH, follows job streams. [docs/module.md](docs/module.md) |
+| `ck-motor` | `crates/motor-module` | Caller's machine | CortexKit daemon module: admits callers, captures snapshots, requests broker leases for Linux, macOS and Windows jobs, follows job streams. [docs/module.md](docs/module.md) |
 | Protocol | `crates/motor-protocol` | Both ends | Framed client-runner protocol and codec; re-exports the caller types from `cortexkit-exec-remote-types`. [docs/wire-protocol.md](docs/wire-protocol.md) |
-| Broker | Not in this repository | Cloud service | Issues signed leases, places each Linux job on a registered host (or an overflow sandbox), bills usage. Motor keeps a byte-pinned copy of its contract and vectors in `crates/motor-lease/contracts/cloud/`. |
+| Broker | Not in this repository | Cloud service | Places jobs on registered hosts by platform and capacity, issues signed leases, and bills usage. Eligible Linux jobs can also use an overflow sandbox. Motor keeps a byte-pinned copy of the broker contract and vectors in `crates/motor-lease/contracts/cloud/`. |
 | Lease library | `crates/motor-lease` | Used by `ck-motor`, `motor-host` and `motor-runner` | Lease tokens and signatures, without I/O; `motor-fake-broker` is a test broker. |
-| `motor-host` | `crates/motor-host` | Hosted server, unprivileged | TLS admission for leases, VM scheduling and relay, heartbeats, usage and metrics to the broker, drain, SQLite state and per-job replay. [docs/hosted-host.md](docs/hosted-host.md) |
+| `motor-host` | `crates/motor-host` | Registered host | TLS admission for leases, relay to the runner, heartbeats, usage and metrics to the broker, drain, SQLite state and per-job replay. Runs beside the runner in local-runner mode on macOS and Windows. [docs/hosted-host.md](docs/hosted-host.md) |
 | `motor-vm-helper` | `crates/motor-vm-helper` | Hosted server, root | Owns Firecracker tenant and job VMs, disks, cgroups, network and per-account cache credentials. [docs/linux-microvm.md](docs/linux-microvm.md) |
 | `motor-runner` | `crates/motor-runner` | Linux: a tenant VM, job VM or overflow sandbox. Windows and macOS: the runner host | Admission, queueing, Git mirrors, workspaces, execution, retained output. A job VM uses the tenant runner restricted to one job and workspace. |
 | Linux sandbox | `crates/motor-runner/src/isolation*`, `systemd.rs`, `network*.rs` | Wherever a Linux runner runs | Runs each Linux job as `motor-job` in a transient systemd service. [docs/job-isolation.md](docs/job-isolation.md) |
@@ -50,14 +50,14 @@ map and says where new code goes.
    working-tree changes and untracked non-ignored files, under a cap on
    untracked content. The caller's checkout is not modified.
    [docs/snapshot-contents.md](docs/snapshot-contents.md)
-3. **Connect.** For Linux, `ck-motor` asks the broker for a lease. The broker
-   places the job on a registered host, preferring one where the checkout is
-   already warm, and `ck-motor` connects over TLS to that host's `motor-host`,
-   which authenticates the lease and relays to a VM's runner. A lease refusal
-   is a typed refusal; it never falls back to another path. If the broker
-   places the job on an overflow sandbox instead, `ck-motor` reaches that
-   sandbox's runner over the provider's SSH proxy. Windows and macOS jobs go
-   to the configured runner over SSH. Both sides exchange `hello`.
+3. **Connect.** `ck-motor` asks the broker for a lease. The broker places the
+   job on a registered host, preferring one where the checkout is already warm.
+   `ck-motor` connects over TLS and presents the lease to that host's
+   `motor-host`, which authenticates it and relays to the runner. For macOS and
+   Windows, the broker selects a host running `motor-host` in local-runner mode.
+   If the broker places an eligible Linux job on an overflow sandbox instead,
+   `ck-motor` reaches its runner over the provider's SSH proxy. A lease refusal
+   is typed and does not fall back to another route. Both sides exchange `hello`.
 4. **Admit.** `ck-motor` sends `have` to learn which commits the runner holds,
    then `run`. The runner checks platform, capacity, queue depth, drain state
    and disk space, and replies `accepted` or `refusal`.
@@ -106,13 +106,27 @@ capacity is free.
 - **Caller.** `ck-motor` keeps an append-only journal of job records with
   periodic checkpoints. [docs/module.md](docs/module.md)
 
+## Local-runner mode on macOS and Windows
+
+Hosts register as `macos-arm64` or `windows-x64`. With `"mode": "local_runner"`,
+`motor-host` requires a matching native platform and a non-empty
+`local_runner.accounts` list. The broker uses its host registration to select an
+eligible host; `motor-host` independently requires the subject of each run or
+attach lease to match an `acct:` or `org:` entry on its own list.
+
+`motor-host` relays over authenticated local channels: Unix sockets on macOS,
+named pipes on Windows. The runner starts and owns each job VM without
+`motor-vm-helper`. The host reports capacity from the runner's free slots and VM
+size, along with drain state, hold deadlines and warm workspace hints. An
+unusable runner status makes the host report unhealthy with no free capacity.
+
 ## Per-job Linux VM mode
 
-`motor-host` accepts `tenant` (the default) or `per_job` in its JSON `mode`
-setting. Per-job startup wires the image manager and existing scheduler into the
-executable, cold-booting one Firecracker VM per job with no memory snapshot or
-warm VM hold. The tenant image build produces job `rootfs.ext4`/`toolchain.ext4`;
-the helper supplies guest runner arguments on the boot line. Startup requires a
+Linux Firecracker hosts use `tenant` (the default) or `per_job` in the
+`motor-host` JSON `mode` setting. Per-job mode cold-boots one Firecracker VM
+per job with no memory snapshot or warm VM hold. The tenant image build produces
+job `rootfs.ext4`/`toolchain.ext4`; the helper supplies guest runner arguments
+on the boot line. Startup requires a
 configured helper and an active published, verified generation. A host moves
 between modes with the
 [drained switch procedure](docs/hosted-host.md#switch-a-drained-host-between-modes).

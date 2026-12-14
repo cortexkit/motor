@@ -2,9 +2,9 @@
 
 `ck-motor` is motor's client. It runs on the caller's machine as a reserved module
 of the CortexKit daemon (SubC). It receives `exec-remote/v1` requests, captures a
-snapshot of the caller's checkout, and sends it with the command to
-`motor-runner` over SSH. This document covers how it is placed, who may call it,
-how it authenticates to the runner, and what it stores.
+snapshot of the caller's checkout, and uses a broker lease to send the snapshot
+and command to a runner. This document covers how the module is installed,
+who may call it, how it authenticates to the runner, and what it stores.
 [ARCHITECTURE.md](../ARCHITECTURE.md) shows where it sits in the whole system;
 [snapshot-contents.md](snapshot-contents.md) defines what it captures.
 
@@ -57,6 +57,30 @@ Help prints usage and option descriptions to stdout and exits 0 without
 contacting the daemon, even if other arguments are invalid. An argument error
 prints one line to stderr with a pointer to the relevant help and exits 204.
 
+### Job placement
+
+`ck-motor` requests a signed lease for `linux-x64`, `macos-arm64`, or
+`windows-x64`. The broker places the job on an eligible registered host.
+`ck-motor` connects over TLS and checks the host's public key against the TLS
+pin in the broker's grant before presenting the lease to `motor-host`.
+
+For macOS and Windows, the broker selects a host running `motor-host` in
+local-runner mode (`"mode": "local_runner"`). The broker limits placement to
+eligible accounts, and `motor-host` independently checks the subject of each
+run or attach lease against its non-empty `local_runner.accounts` list of
+`acct:` or `org:` subjects. The host relays requests and job records on local
+channels to `motor-runner`, which starts one VM per job. Attach and cancel
+return to the same job; reconnecting or restarting the module does not run
+the command again.
+
+macOS and Windows jobs run offline. They require a timeout of 10–21,600 seconds
+and paths that pass the [hosted checkout path checks](#checkouts-and-wsl).
+They do not spill to Boat. If the broker refuses the platform or cannot fit the
+requested size, `ck-motor` reports `hosted_platform_unsupported` or
+`hosted_no_host_fits`, with the broker's reason and size details when provided.
+It does not retry at a smaller size, fall back to another transport, or upload
+the snapshot. A temporary capacity wait uses the job's queue-wait budget.
+
 ### Dispatch capacity and route ordering
 
 The SDK has two independent handler pools: 256 long-held slots for `exec.run`
@@ -71,16 +95,13 @@ and attach operation names precede params, including on keyed resubmissions.
 The closing quote and following comma or object end delimit the operation;
 names such as `exec.run_x` and `exec.attachment` use the default pool.
 
-The former fleet-wide 56-run admission cap and eight-slot control reservation
-are gone. The 256 slots are a dispatch budget, not a job-capacity refusal:
-runners and hosted tenants make the actual admission decision. They cover a
-96-permit runner plus a 64-slot tenant with room for additional streams,
-including attach. Above 256 open streams the SDK waits in the long-held pool,
-not the default pool; sustained multiple attaches per job can consume that
-headroom. The SDK warns after two seconds waiting and immediately answers a
-request cancelled while waiting. Local Windows pre-admission refusals retain
-`windows_slots_busy` detail; hosted capacity refusals retain their `hosted_*`
-cause. Runner-originated refusals keep the runner's detail.
+The 256 slots are a dispatch budget, not a job-capacity limit: the broker
+places jobs and hosts and runners enforce admission. Above 256 open streams
+the SDK waits in the long-held pool, not the default pool; multiple attaches
+per job can consume that headroom. The SDK warns after two seconds waiting and
+immediately answers a request cancelled while waiting. Hosted capacity
+refusals retain their `hosted_*` cause. Runner-originated refusals keep the
+runner's detail.
 
 The management surface declares `stateless_parallel`, allowing 1024 in-flight
 requests per route instead of `module_managed`'s 32. **There is no FIFO
@@ -119,9 +140,8 @@ For broker-leased jobs, `Accepted` includes display-only `placement` with a
 include the host name (the broker's grant names a provider only for overflow
 sandboxes, so a grant without one is a registered host); overflow sandboxes use
 provider `overflow` and omit the host. Placement is never a routing or retry
-input and is preserved when `Accepted` is re-sent for a keyed submission. It is
-absent for Windows and macOS jobs and after a reattach that has no stored
-`Accepted`.
+input and is preserved when `Accepted` is re-sent for a keyed submission. A
+reattach that has no stored `Accepted` has no placement metadata.
 
 `exec.cancel {job_id}` can stop a job that is still waiting for placement. When
 no Run was sent to a runner, the job ends `cancelled` with `ran: none`. An
@@ -153,15 +173,12 @@ degrades health when a full pool has waited more than two seconds.
 hosted infrastructure. Its detail and metrics name that machine, report daemon,
 connection and sign-in readiness, and summarize `linux`, `windows` and `macos`
 in text as `available`, `busy` or `unavailable` with an actionable reason.
-Platforms that are not set up on the caller's machine say so without counts.
 The machine name appears once, and zero counts are left out. Machine-readable
 status retains `busy (queueing)` and the complete per-platform counts.
-For hosted Linux, **available
-(requests accepted)** means the broker accepts this machine's account bearer,
-not that capacity is guaranteed: clients do not receive live fleet
-inventory. A current placement or capacity wait from this machine makes that
-platform busy. Direct platforms use cached runner reachability and capacity
-samples. Windows endpoints are aggregated, and macOS has its own probe.
+On all three platforms, **available (requests accepted)** means the broker
+accepts this machine's account bearer, not that the account is eligible for
+the platform or that capacity is guaranteed. A current placement or capacity
+wait from this machine makes that platform busy.
 
 The `machine.jobs` metric counts only jobs retained by this installation, per
 platform, as `running`, `waiting_for_capacity` or `unknown`. Workspace, upload
@@ -171,17 +188,14 @@ snapshot is null. No host names, slot counts, VM state, host memory, host disk,
 repository usage or historical queue percentiles enter module health, including
 its machine-readable metrics. Tests:
 `health_hides_retained_host_leases_from_text_and_metrics`,
-`machine_counts_only_its_jobs_per_platform_and_live_capacity_waits`,
-`windows_aggregates_all_endpoints_without_names_or_limits`.
+`machine_counts_only_its_jobs_per_platform_and_live_capacity_waits`.
 
-Linux availability comes from a read-only `GET /v1/tenant` with the account
-bearer. A successful read confirms that the broker accepts the bearer, not that
-the account is open or that a lease will be granted. The sampler caches the
-account result between checks, which run at most once every five minutes. It
-does not probe a direct Linux runner. Windows, macOS and machine-job samples
-continue on the 15-second schedule. The Linux aggregate `exec.status`
-placeholder is not a health sample.
-Test: `health_sampler_skips_direct_linux_and_keeps_windows_sampling`.
+Availability comes from a read-only `GET /v1/tenant` with the account bearer.
+The sampler caches the account result between checks, which run at most once
+every five minutes. Machine-job samples run every 15 seconds. The sampler does
+not poll individual runners for platform capacity. The Linux aggregate
+`exec.status` placeholder is not a health sample.
+Test: `health_sampler_keeps_the_account_result_for_five_minutes`.
 
 For an admitted caller, Linux `workspace.prepare` returns `request_rejected`
 with `hosted_prepare_unsupported: hosted_no_fallback` after local WSL-path checks:
@@ -245,11 +259,9 @@ the daemon refuses leaves a restarted ck-motor waiting for settings. Test:
 | `network_routing` | `false` | Live | Allow outbound internet access for Linux jobs. |
 | `linux_jobs_online_by_default` | `false` | Live | Give Linux jobs that don't say otherwise outbound internet access. Needs `network_routing` to be on. A job with network access can send anything it can read to the internet. |
 | `cancel_other_checkout_requires_force` | `true` | Live | Ask for `--force` before cancelling a job that another checkout started. |
-| `memory_sizes` | `false` | Live | Accept Linux and Windows `memory_mib` requests. |
+| `memory_sizes` | `false` | Live | Accept `memory_mib` requests for Linux, macOS and Windows. |
 | `allow_named_ignored_files` | `false` | Live | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). |
 | `worktree_roots` | `cortexkit/alfonso/worktrees` under the data home, or `[]` without a data home | Live | Absolute roots under which linked worktrees are recognised as task workspaces. |
-| `windows_runners` | `[]` | Module restart | Ordered Windows endpoints: `name`, `host`, `port` (22), `user`, pinned OpenSSH `host_key`, `instance`, `state_root` (absolute POSIX or drive-letter path), `max_concurrent` (1). See [windows-jobs.md](windows-jobs.md). |
-| `macos_runner` | Not set | Module restart | Optional Mac endpoint: `host`, `port` (22), `user` (`motor`), pinned OpenSSH `host_key`, `instance`, and absolute `state_root`. |
 
 The data home is the absolute `$XDG_DATA_HOME`, or `$HOME/.local/share` if
 `$XDG_DATA_HOME` is unset, empty or relative (as required by the XDG
@@ -273,9 +285,9 @@ Gate jobs keep their fixed 30-minute budget regardless of the request's queue
 limit or execution timeout. The resolved budget is stored per job and reused
 after restart. Test: `ordinary_two_vcpu_linux_job_defaults_to_thirty_minutes`.
 
-Every new Linux job requires a hosted lease; a refusal retains its typed
-reason rather than selecting a direct runner. To pin an operator canary rather
-than a checkout, see [pinned hosted runs](#pinned-hosted-runs).
+The module does not take runner endpoints in its settings; job placement comes
+from the broker. For a Linux operator canary that selects a specific host and
+VM through the broker, see [pinned hosted runs](#pinned-hosted-runs).
 
 Source: `crates/motor-module/src/config.rs`.
 
@@ -301,29 +313,21 @@ Tests (`crates/motor-module/tests/it/placement.rs`): `aft_bind_is_admitted`,
 `retired_core_id_is_refused_at_bind`.
 
 The daemon's `health.check` reads an in-memory snapshot; it never connects to a
-runner or broker itself. The background sampler ticks every 15 seconds, with a
-bounded platform, job-status and account
-probes. The account probe uses the same non-booking credential check as
-`hosted.check`, without publishing token claims. Three consecutive account-probe
-timeouts or two minutes without a successful refresh degrade module health.
-Busy queues alone remain healthy, and startup and SSH credential
-failures still report failing health. Failing detail starts with the
-machine-readable reason followed by `; `, before the caller-machine summary,
-so the cause is visible first.
+runner or broker itself. The background sampler runs bounded job-status and
+account probes. The account probe uses the same non-booking credential check as
+`hosted.check`, without publishing token claims. Three failed account probes
+or a stale sample degrade module health. Busy queues alone do not degrade it.
+Failing detail starts with the machine-readable reason followed by `; `,
+before the caller-machine summary.
 
 Module metrics contain `daemon`, `connection`, `platforms`, `machine`, plus the
-existing local `request_pools` and `unreachable_refusals_since_boot` diagnostics.
-The old `build_server`, `queue_wait_1h`, `top_repos`, `sample_age_ms`, `headline`,
-`history`, `windows_runners`, `direct_linux_workload` and `hosted` keys are removed;
-the daemon's `HealthReport` envelope (`status`, `detail`, `metrics`) is unchanged.
-Hourly queue percentiles describe waits of jobs that already started, so they
-cannot establish current queueing and are no longer presented as current wait
-estimates. Tests:
+local `request_pools` and `unreachable_refusals_since_boot` diagnostics in the
+daemon's `HealthReport` envelope (`status`, `detail`, `metrics`). Job samples
+show current waits, not historical queue percentiles. Tests:
 `health_check_reads_only_cache_without_runner_calls`,
 `busy_platform_is_healthy_without_host_telemetry`,
-`idle_runner_does_not_report_historical_queue_wait_as_current_capacity`,
 `idle_cache_stales_after_two_minutes_and_recovers`,
-`unreachable_samples_and_three_failures_degrade`.
+`unreachable_samples_and_three_failures_degrade_and_recover`.
 
 For scoped `exec.run` requests, `ck-motor` stores the caller's session, scope
 reference and epoch, and the optional `preset` with the job, for attribution
@@ -332,64 +336,25 @@ only. It never validates or chooses presets. Test:
 
 ## Authenticating to the runner
 
-`ck-motor` signs in to the runner's SSH account with an Ed25519 key that lives
-only in the credential vault (Claustrum). It never holds the private key.
+`ck-motor` uses the caller machine's CortexKit account bearer to ask the broker
+for a lease. For registered hosts, `ck-motor` verifies the broker-provided TLS
+pin and proves possession of the requester key bound to the lease.
+`motor-host` verifies the signed lease before relaying to the runner. Eligible
+Linux overflow jobs use the provider's SSH proxy with credentials from the
+lease instead.
 
-1. Mint the signing credential `signing:ck-motor-ssh:1` in the vault and grant
-   `reserved:motor` `sign` and `read` on it with the vault's own tooling.
-2. Read the credential's public key through authenticated vault access, encode
-   it as an OpenSSH `ssh-ed25519` line, and add it to the runner account's
-   `authorized_keys`.
-3. Define an SSH alias named `alfonso-runner` (the name is fixed in this build)
-   with the runner's `HostName`, `User` and `Port`. `ck-motor` reads only those
-   three values from `ssh -G alfonso-runner`. Aliases that need `ProxyJump` or
-   `ProxyCommand` are not supported.
-
-At runtime `ck-motor` serves its own SSH agent on a socket in a fresh `0700`
-directory under its storage root. The agent offers only the vault's public key
-and forwards each signature request to the vault. SSH runs with
-`-F /dev/null`, `IdentitiesOnly=yes`, `BatchMode=yes`, `ForwardAgent=no`, and
-one multiplexed control master that `ck-motor` owns. Known-hosts files still
-apply. Test: `vault_agent_has_no_private_material_on_disk_and_shuts_down`.
-
-The macOS endpoint gets its own multiplexed control master, separate from the
-build-server one: `ck-motor` starts it with the endpoint's pinned host key, the
-vault agent and a ten-second connect timeout on the first macOS job, and later
-jobs open a session on that connection instead of a new TCP and SSH handshake,
-which a saturated uplink can stretch past the timeout. Its control socket sits
-in the agent's runtime directory. A master that died, or one opened for other
-endpoint settings, is killed and its socket removed before a new one starts; a
-left-over socket is never reused. The shared macOS SSH connection sends
-keepalives, and ck-motor replaces a dead connection before opening the next
-session. Windows endpoints keep one connection per job. Tests:
-`macos_jobs_share_one_endpoint_master_and_replace_a_dead_one`,
-`macos_endpoint_uses_its_own_pin_vault_identity_and_ten_second_timeout`.
-
-For direct macOS and Windows runs, an `unreachable` refusal means `ck-motor`
-could not complete the runner handshake. No job command was sent, so it is safe
-to retry. The refusal detail names the endpoint, and `ck motor run` displays it
-on the refusal line. When a handshake attempt fails, `ck-motor` logs the
-handshake step and a bounded, sanitized tail of any SSH stderr it collected.
-That tail may include SSH errors or, on macOS, timing messages from
-`motor-runner connect`.
-Background polls (health checks, Windows placement and queue moves) warn once
-when a runner stops answering and log its recovery at INFO; repeats in between
-log at DEBUG. A handshake for a specific job warns on every failed attempt.
-
-Keep the storage root path short: the agent socket's absolute path must fit the
-Unix socket limit (103 bytes on macOS), with room for OpenSSH's temporary
-control-socket suffix. An overlong path fails at startup.
-
-Rotating the key means updating `authorized_keys` and restarting `ck-motor`; a
-signature from an unexpected key ID is refused.
+A stored direct Linux job uses its runner binding for attach, status and
+cancellation. For these connections, the SSH agent offers the public key for the
+vault credential `signing:ck-motor-ssh:1` and forwards signature requests to
+the vault without exporting private key material. Unknown job IDs do not
+select a direct runner. Test:
+`vault_agent_has_no_private_material_on_disk_and_shuts_down`.
 
 ### Credential failures
 
-Health reports these codes, and `exec.run` refuses before taking a snapshot or
-opening a connection, so the caller can fall back to running locally. Caller
-run and Prepare refusals use the typed `runner_authentication_failed` reason;
-`refusal_detail` retains the specific safe code. Health and background credential
-recovery continue to distinguish the codes below.
+These are codes from the direct Linux SSH connector, not from broker lease
+requests. A typed `runner_authentication_failed` refusal retains the safe code
+in `refusal_detail`.
 
 | Code | Cause |
 | --- | --- |
@@ -397,8 +362,8 @@ recovery continue to distinguish the codes below.
 | `runner_agent_start_failed` | The agent could not start. Retried the same way. |
 | `runner_ssh_config_invalid` | The SSH alias could not be resolved. Not retried. |
 | `runner_agent_stopped` | The agent stopped. |
-| `runner_sign_missing`, `runner_sign_grant_refused` | The vault had no signing credential, or refused the grant. New jobs are refused for 30 seconds, then the next sign request asks the vault again; re-creating the credential or re-approving the grant does not need a restart. |
-| `runner_sign_invalid_response`, `runner_sign_unavailable` | The vault sent a reply the agent could not use, or was unavailable. New jobs are refused for 2 seconds, then the next sign request asks the vault again. |
+| `runner_sign_missing`, `runner_sign_grant_refused` | The vault had no signing credential, or refused the grant. Signing backs off for 30 seconds; re-creating the credential or re-approving the grant does not need a restart. |
+| `runner_sign_invalid_response`, `runner_sign_unavailable` | The vault sent a reply the agent could not use, or was unavailable. Signing backs off for 2 seconds. |
 
 Tests: `missing_key_fails_health_and_run_before_snapshot_or_ssh`,
 `refused_grant_fails_health_and_run_before_snapshot_or_ssh`,
@@ -423,11 +388,9 @@ somewhere else. It does not promise the vault has recovered.
 | `runner_sign_missing`, `runner_sign_grant_refused` | Absent. An operator must re-create the credential or re-approve the grant; a wait-and-retry hint would make a caller retry in a loop. |
 | `runner_credential_*`, `runner_agent_start_failed`, `runner_agent_stopped`, `runner_ssh_config_invalid` | Absent. Most need an operator to fix the vault, the agent or the SSH alias; the background retries above have no fixed time a caller could wait for. |
 
-The hint is set wherever a connector refusal becomes a refusal: the check
-before the snapshot, and a refusal found while opening the runner channel. Both
-the agent route and `ck motor run` receive it, and `ck motor run` prints it in
-its refusal line as `(retry after N ms)`. The field is omitted, not `null`,
-when there is no hint, and older callers that know it read it as written. Tests:
+When a run surfaces a connector refusal with a hint, `ck motor run` prints
+`(retry after N ms)`. The field is omitted, not `null`, when there is no hint.
+Tests:
 `transient_sign_failures_hint_the_time_left_in_their_backoff`,
 `repairable_sign_failures_carry_no_hint`,
 `transient_sign_refusal_hints_the_backoff_left_and_the_hint_shrinks`,
@@ -437,25 +400,15 @@ when there is no hint, and older callers that know it read it as written. Tests:
 
 ### Retry hints on capacity refusals
 
-A job the build server refuses because its queue wait ran out
+A job the runner refuses because its queue wait ran out
 (`refused_before_start`, reason `queue_wait_exceeded`) carries a
 `retry_after_ms` hint when another job's completion is what frees it: enough
 free permits, a running job's workspace, a queued job ahead in the same files,
 or a job using this checkout as a sibling. The hint is the median queue wait of
 the jobs the runner started in the last hour, clamped to 1000-60000 ms, and it
-is absent when the job can never fit or when nothing started recently. A job
-moved to hosted capacity by a spill withdrawal carries none: its caller is never
-refused. The exact rules are in
-[wire-protocol.md](wire-protocol.md#5-refusals-and-the-no-start-proof) (5.5 and
-5.6). The field is the same one signing refusals use, so a client that already
-reads it needs no change, and can wait out the hint and retry remotely instead of
-running the job somewhere else. The runner computes the hint, so it appears once
-the runner is deployed: `ck-motor` passes the hint through as the runner set
-it.
-
-Persisted pre-cutover direct jobs retain their runner binding for attach,
-status and cancellation, including an earlier spill attempt's refusal detail.
-Unknown job IDs never select the former Linux runner.
+is absent when the job can never fit or when nothing started recently. The exact
+rules are in [wire-protocol.md](wire-protocol.md#5-refusals-and-the-no-start-proof) (5.5 and
+5.6). The runner computes the hint; `ck-motor` passes it through to the caller.
 
 Tests: `capacity_refusal_carries_the_recent_median_queue_wait_as_its_retry_hint`,
 `capacity_retry_hint_is_clamped_to_its_bounds`,
@@ -641,8 +594,8 @@ job and sends `Accepted` with `attached: true` and the existing job ID. A fresh
 admission omits `attached`. An absent replay cursor starts at the beginning;
 `resume_from_seq` is exclusive, unlike the inclusive `exec.attach.from_seq`.
 Returned-byte expiration and outcome-unknown rules remain those of ordinary
-attach. Persisted pre-cutover resubmissions retain their original key and
-caller-visible job ID, even when their stored runner-side ID differs.
+attach. Resubmissions retain their key and caller-visible job ID, even when
+the stored runner-side ID differs.
 
 The SHA-256 digest uses RFC 8785 canonical JSON of the caller request, before
 snapshotting or converting return paths, with the key and replay cursor removed
@@ -699,8 +652,8 @@ These additions to AFT's `exec.run`, `exec.attach` and `exec.status` follow
 
 **Hosted usage.** A job whose Run frame went to a hosted runner (first-party or
 Boat) has `hosted` on its terminal record. It holds `placement`, the lease's
-host (for example `ovh-1` or `boat:<sandbox_id>`), and `billed_vcpu_ms` once
-billing has settled. Persisted pre-cutover direct jobs omit `hosted`.
+host, and `billed_vcpu_ms` once billing has settled. Jobs without a hosted
+lease omit `hosted`.
 ck-motor adds no wait for billing. The job stream
 already holds a first-party hosted terminal up to five seconds for the host's
 settlement record, and settles a Boat job with the broker before sending its
@@ -710,19 +663,26 @@ later `exec.attach` re-sends the terminal record and `exec.status` returns it,
 both with the figure as it stands at that moment.
 
 **Job memory.** With `memory_sizes` on, ck-motor lists `exec-remote-memory/v1`
-and accepts `memory_mib` for Linux and Windows. For Linux, ck-motor forwards the
-size to the broker. The size is in MiB, in whole GiB (multiples of 1024), up to
-262,144 MiB. For registered hosts, the default is 1.5 GiB per vCPU rounded up to
-a whole GiB, at least 4 GiB but no more than 2 GiB per vCPU, then clamped to the
-host's per-job memory ceiling. The broker uses that default for an omitted or
-smaller size and refuses a size no eligible host can fit. On Windows, the
-requested size is a minimum for the job VM. The job gets the whole
-VM, not a separate limit. See [Windows job routing](windows-jobs.md#1-requesting-windows).
-macOS refuses `memory_mib` as `request_rejected` before start. With the switch off,
-a stated size is refused before start, naming `exec-remote-memory/v1` for Linux
-and Windows. Nothing runs in either case (`ran: none`).
+and accepts `memory_mib` for Linux, macOS and Windows. With the switch off, an
+explicit size is refused before start. Linux sizes are in whole GiB (multiples
+of 1024 MiB), up to 262,144 MiB, and are forwarded to the broker. For registered
+Linux hosts, the default is 1.5 GiB per vCPU rounded up to a whole GiB, at least
+4 GiB but no more than 2 GiB per vCPU, then clamped to the host's per-job memory
+ceiling. The broker uses that default for an omitted or smaller size and
+refuses a size no eligible host can fit.
 
-The per-job hosted VM caps the job's whole memory cgroup at the broker-signed
+macOS and Windows jobs get a whole VM, not a separate memory limit. Omitted
+or smaller requests round up to a supported VM size:
+
+| Platform | vCPUs in the lease | Memory in the lease |
+| --- | --- | --- |
+| macOS | 4 when omitted or at most 4 | 6144 MiB when omitted or at most 6144 MiB |
+| Windows | 4 when omitted or at most 4 | 8192 MiB when omitted or at most 8192 MiB; 16384 MiB for 8193–16384 MiB |
+
+Requests above those limits are refused before upload, naming the field and
+the supported sizes. The Run frame's `weight_hint` matches the lease's 4 vCPUs.
+
+The per-job Linux VM caps the job's whole memory cgroup at the broker-signed
 memory plus any signed burst. Reclaimable file cache is reclaimed before a
 process is killed, so size the job by its working set: heap, shared memory and
 kernel memory. Job results
@@ -835,17 +795,19 @@ Other commands refuse `--json` by name. Use `ck motor attach JOB_ID --status`
 for JSON job status. Words after `ck motor run --` go to the job, including
 `--help`, `-h`, or `--json`.
 
-`ck motor run [--vcpus N] [--memory N] [--sibling PATH]... [--env NAME=VALUE]... [--timeout SECONDS] [--cwd PATH] [--secret-file PATH] [--hosted | --boat-only] -- COMMAND...`
+`ck motor run [--platform linux|macos|windows] [--vcpus N] [--memory N] [--sibling PATH]... [--env NAME=VALUE]... [--timeout SECONDS] [--cwd PATH] [--secret-file PATH] [--hosted | --boat-only] -- COMMAND...`
 runs one command on the runner from a script with no agent behind it, streams
 its output, and exits with its status. It works only when `admit_direct_exec`
-is `true` in the configuration file ([Configuration](#configuration)).
+is `true` in the configuration file ([Configuration](#configuration)). Linux
+is the default; `--platform macos` and `--platform windows` select the
+corresponding broker platform.
 While a hosted Linux job waits for a lease, `ck motor run` reports `queued: waiting
 for a free Linux server` on stderr, with the broker's reason when available.
 Hosted Linux jobs from one checkout run on up to four server-side copies of the
 checkout. When all four are busy, `ck motor run` says
 `waiting for an earlier job on this checkout` while waiting for a checkout copy,
-and `ck motor attach --status` shows the same wait in `waiting_on`. Windows and
-macOS run one job per checkout.
+and `ck motor attach --status` shows the same wait in `waiting_on`. A Windows
+or macOS runner serializes jobs using the same checkout.
 
 `--return-path PATH` writes a file returned by the job back to the local
 checkout. Returned files from Linux and macOS keep their executable bit.
@@ -857,9 +819,10 @@ non-executable when the bit is reported. A runner that doesn't report the bit
 from the build folder (`target/`) don't report the bit yet and are left as
 before.
 
-`--memory N`: On Linux, the job's memory limit in GiB. Without it, the server's
-default applies; a job that exceeds its limit is stopped. On Windows, the minimum
-job VM size in GiB. Not supported on macOS.
+`--memory N`: Requires `memory_sizes`. On Linux, it requests a job memory limit
+in GiB. On macOS and Windows, it requests a minimum VM size in GiB; the lease
+uses the corresponding size from the table above. Without the flag, the
+platform's default applies.
 
 `--queue-wait N`: seconds the job may wait for a runner before it is refused (default 1800).
 
@@ -915,18 +878,16 @@ a 30-minute queue-wait budget and, when the runner supports it, run ahead of
 agent jobs; see [scheduling.md](scheduling.md). Source:
 `crates/motor-module/src/cli.rs`.
 
-`--hosted` sends that one job straight to a hosted lease instead of the build
-server, as the operator's test of the hosted path; without a configured broker
-it exits 204 and submits nothing. See
-[hosted-cutover.md](hosted-cutover.md#smoke-test-the-hosted-path).
+`--hosted` is an operator probe of the hosted path. The flag is not required
+for ordinary runs to request a lease. Without a configured broker, it exits
+204 and submits nothing.
 
-`ck motor run --boat-only` sends one spill-eligible job straight to a Boat
-overflow sandbox, without considering the first-party hosts, to compare Boat
-with them before spill is enabled. It is an operator CLI flag; the broker accepts
-it only for accounts allowed Boat-only leases. The job must be spill-eligible:
-a timeout within the broker's Boat limit, and not networked, a gate job or
-repository-routed. Each run is a Boat start and counts against the account's
-Boat start limits.
+`ck motor run --boat-only` sends one spill-eligible Linux job to a Boat
+overflow sandbox without considering registered hosts. It is an operator CLI
+flag; the broker accepts it only for accounts allowed Boat-only leases. The job
+must have a timeout within the broker's Boat limit and cannot be networked,
+marked for [gate priority](scheduling.md#queue-order), or pinned to a host and
+VM. Each run counts against the account's Boat start limits.
 
 ### Checkouts and WSL
 

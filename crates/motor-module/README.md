@@ -2,8 +2,13 @@
 
 `ck-motor` is motor's client: a reserved module of the CortexKit daemon that
 admits `exec-remote/v1` callers, captures snapshots of their checkouts, and
-sends jobs to `motor-runner` over SSH. It also provides `ck motor run` for
-scripts, `ck motor attach JOB_ID` to reconnect with a job's one-time secret, and
+requests broker leases for Linux, macOS and Windows jobs. The broker places
+macOS and Windows jobs on registered hosts running `motor-host` in local-runner
+mode. `ck-motor` presents the lease over TLS; `motor-host` checks the lease
+subject against its account allowlist and relays the job to `motor-runner`.
+
+The module also provides `ck motor run` for scripts,
+`ck motor attach JOB_ID` to reconnect with a job's one-time secret, and
 `ck motor cancel JOB_ID` to stop a job whose run process is gone.
 By default, `run` saves the secret in a private file and prints only its path;
 `attach JOB_ID` finds that file automatically. `--secret-file PATH` selects an

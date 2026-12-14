@@ -14,7 +14,7 @@ crates/
   motor-protocol/        exec-remote/v1 frames and codec shared by client and runner
   motor-lease/           lease tokens and signatures; contracts/cloud/ is the byte-pinned broker contract
   motor-runner/          the runner daemon: admission, queue, workspaces, sandbox, VM backends
-  motor-host/            hosted server agent: TLS admission, relay to the tenant VM, broker reporting
+  motor-host/            host agent: TLS admission, relay to runners, broker reporting
   motor-vm-helper/       root service owning Firecracker tenant and job VMs
   motor-vm-loader/       userfaultfd snapshot loader for per-job VMs (unused)
   motor-macvm/           macOS VM driver for the macOS backend (Virtualization.framework)
@@ -59,8 +59,9 @@ test-vectors/exec-remote-v1/
 - `sibling_snapshots.rs`, `sibling_snapshots/`: read-only sibling checkouts.
 - `caller_path.rs`, `caller_path/`: caller path checks and caller-root mapping.
 - `retirement.rs`: retiring unused Git mirrors.
-- `tenant.rs`, `tenant_agent/`, `tenant_local/`: running inside a tenant VM and
-  answering `motor-host`.
+- `tenant.rs`, `tenant_agent/`: lease admission and tenant VM channels.
+  `tenant_local/`: local job, event and admin channels to `motor-host`, including
+  Unix sockets on macOS and named pipes on Windows.
 - `windows.rs`, `windows/`: the Windows backend (`vm.rs` for QEMU, `hyperv.rs`
   for Hyper-V).
 - `macos.rs`, `macos/`: the macOS backend.
@@ -72,17 +73,24 @@ test-vectors/exec-remote-v1/
 - `module.rs`: the daemon module: operations, caller admission, health.
 - `motor.rs`, `motor/`: the client job engine: submit, follow, attach, cancel,
   health probes.
-- `hosted.rs`, `hosted/`: the broker client and the TLS connection to hosts.
+- `hosted.rs`, `hosted/`: broker lease requests for Linux, macOS and Windows, TLS
+  connections to registered hosts, and SSH for eligible Linux overflow jobs.
 - `snapshot.rs`: snapshot capture.
-- `transport.rs`: SSH to Windows and macOS runners.
+- `transport.rs`: client-runner channels and the SSH connector for stored
+  direct Linux jobs.
 - `storage.rs`, `storage/`: the job journal and checkpoints.
 - `cli.rs`, `cli/`: `ck motor run`, `attach`, `cancel` and operator commands.
 - `config.rs`: the module's configuration.
 
 ## `crates/motor-host/src`
 
-- `server.rs`, `ingress.rs`, `relay.rs`: TLS admission and the relay to the
-  tenant VM.
+The broker places macOS and Windows jobs on registered hosts running
+`motor-host` in local-runner mode. The agent runs beside `motor-runner` on those
+hosts and relays each leased job to it.
+
+- `server.rs`, `ingress.rs`, `relay.rs`: TLS lease admission and runner relay.
+- `config.rs`, `local_runner/`: local-runner settings and authenticated local
+  channels. `local_runner.accounts` is the host's lease subject allowlist.
 - `broker.rs`: heartbeats, usage reports and metrics to the broker.
 - `billing.rs`, `store.rs`, `state.rs`: lease records, the SQLite store and
   in-memory admission state.
