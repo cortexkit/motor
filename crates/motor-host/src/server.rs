@@ -1,4 +1,5 @@
 use crate::helper::{read_json, write_json, Control, FRAME_LIMIT};
+use crate::local_runner::{ControlStream, RelayStream};
 use crate::state::{ConnectionState, Error, Host, LeaseState, QuotaUpdate, Refusal};
 use anyhow::{bail, ensure, Context, Result};
 use motor_lease::{
@@ -184,24 +185,36 @@ fn log_refusal(stage: &'static str, reason: Refusal, check: &str, jti: Option<&s
 
 pub struct Runtime {
     write_block_operation: Mutex<()>,
+    #[cfg(unix)]
     job_resolvers: Arc<RwLock<Vec<String>>>,
+    #[cfg(unix)]
     image_generations: Option<Arc<crate::jobs::images::Images>>,
+    #[cfg(unix)]
     job_resources: Arc<dyn crate::jobs::Resources>,
+    #[cfg(unix)]
     job_stops: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     /// Job VMs this host process already stopped through the helper, so exit
     /// collection releases only VMs that ended by themselves. Lost on restart,
     /// which costs one more (idempotent) helper stop.
+    #[cfg(unix)]
     helper_stopped_jobs: Mutex<std::collections::BTreeSet<String>>,
     /// Finished jobs whose resources this process has released, so the tick
     /// retries only failed releases instead of releasing every finished job
     /// it still keeps records of. Lost on restart, which costs one more
     /// (idempotent) release of each.
+    #[cfg(unix)]
     released_jobs: Mutex<std::collections::BTreeSet<String>>,
+    #[cfg(unix)]
     job_exits: Mutex<Option<u64>>,
+    #[cfg(unix)]
     job_adoptions: Mutex<BTreeMap<String, job::Adoption>>,
+    #[cfg(unix)]
     job_launches: Mutex<BTreeMap<String, Arc<job::Launch>>>,
+    #[cfg(unix)]
     job_recoveries: Mutex<BTreeMap<String, job::recovery::Worker>>,
+    #[cfg(unix)]
     job_balloon: Mutex<job::balloon::Controller>,
+    #[cfg(unix)]
     job_streams: Mutex<BTreeMap<String, Arc<job::stream::Stream>>>,
     pub broker_endpoint: String,
     pub jwks_url: String,
@@ -220,9 +233,11 @@ pub struct Runtime {
     removal_workers: Mutex<BTreeSet<String>>,
     /// Start-refused tenants whose start retry is running on its own thread.
     start_retry_workers: Mutex<BTreeSet<String>>,
+    #[cfg(unix)]
     pub(crate) sandbox_identity: Option<crate::sandbox::IdentityFile>,
 }
 impl Runtime {
+    #[cfg(unix)]
     pub fn configure_job_resolvers(&self, resolvers: Vec<String>) -> Result<()> {
         ensure!(
             !resolvers.is_empty()
@@ -235,6 +250,7 @@ impl Runtime {
         Ok(())
     }
     /// Construct a runtime with durable image-generation support.
+    #[cfg(unix)]
     pub fn with_image_generations(
         host_id: String,
         host: Host,
@@ -249,6 +265,7 @@ impl Runtime {
         )
     }
 
+    #[cfg(unix)]
     pub fn with_broker_and_image_generations(
         host_id: String,
         host: Host,
@@ -267,6 +284,7 @@ impl Runtime {
         runtime
     }
 
+    #[cfg(unix)]
     pub fn publish_job_images(&self, generation: &str, now_ms: u64) -> Result<()> {
         self.image_generations
             .as_ref()
@@ -274,6 +292,7 @@ impl Runtime {
             .publish(generation, now_ms)
     }
 
+    #[cfg(unix)]
     fn ready_job_images(&self) -> Result<Vec<String>> {
         let readiness = self.control.per_job_readiness()?;
         ensure!(
@@ -296,6 +315,7 @@ impl Runtime {
 
     /// Check before recovery or opening ingress, so a misconfigured host cannot
     /// advertise capacity and then reject every job at boot.
+    #[cfg(unix)]
     pub fn validate_job_startup(&self) -> Result<()> {
         if !self.per_job() {
             return Ok(());
@@ -333,6 +353,7 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub fn prepare_job_startup(&self) -> Result<()> {
         self.validate_job_startup()?;
         if self.per_job() {
@@ -352,6 +373,7 @@ impl Runtime {
 
     /// Bootstrap only. Later rollouts use the running admin publication path;
     /// a stale offline command must not change an established active generation.
+    #[cfg(unix)]
     pub fn select_initial_job_images(&self, generation: &str, now_ms: u64) -> Result<()> {
         self.select_job_images(generation, false, now_ms)
     }
@@ -362,10 +384,12 @@ impl Runtime {
     /// per-job mode again may name a newer one. The old generation is replaced
     /// only while no unfinished job or recovery holds it; the image manager
     /// collects it afterwards like any superseded generation.
+    #[cfg(unix)]
     pub fn select_job_images_replacing_idle(&self, generation: &str, now_ms: u64) -> Result<()> {
         self.select_job_images(generation, true, now_ms)
     }
 
+    #[cfg(unix)]
     fn select_job_images(&self, generation: &str, replace_idle: bool, now_ms: u64) -> Result<()> {
         ensure!(self.per_job(), "select-job-images requires per_job mode");
         motor_vm_helper::images::validate_generation(generation)?;
@@ -396,6 +420,7 @@ impl Runtime {
         self.publish_job_images(generation, now_ms)
     }
     /// Inject storage and image managers, for example for an isolated test runtime.
+    #[cfg(unix)]
     pub fn with_job_resources(
         host_id: String,
         host: Host,
@@ -427,10 +452,19 @@ impl Runtime {
         broker_endpoint: String,
         jwks_url: String,
     ) -> Arc<Self> {
-        Self::build(host_id, host, control, broker_endpoint, jwks_url, None)
+        Self::build(
+            host_id,
+            host,
+            control,
+            broker_endpoint,
+            jwks_url,
+            #[cfg(unix)]
+            None,
+        )
     }
     /// An in-sandbox endpoint for the real broker that reads its sandbox
     /// identity fresh for each connection.
+    #[cfg(unix)]
     pub(crate) fn with_identity(
         host_id: String,
         host: Host,
@@ -452,7 +486,7 @@ impl Runtime {
         control: Arc<dyn Control>,
         broker_endpoint: String,
         jwks_url: String,
-        sandbox_identity: Option<crate::sandbox::IdentityFile>,
+        #[cfg(unix)] sandbox_identity: Option<crate::sandbox::IdentityFile>,
     ) -> Arc<Self> {
         host.set_job_storage(control.clone());
         let tenant_operations = host
@@ -463,17 +497,29 @@ impl Runtime {
         let host = Arc::new(HostMutex::new(host));
         Arc::new(Self {
             write_block_operation: Mutex::new(()),
+            #[cfg(unix)]
             job_resolvers: Arc::new(RwLock::new(Vec::new())),
+            #[cfg(unix)]
             job_resources: Arc::new(crate::jobs::Unavailable),
+            #[cfg(unix)]
             image_generations: None,
+            #[cfg(unix)]
             job_stops: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
             helper_stopped_jobs: Mutex::new(Default::default()),
+            #[cfg(unix)]
             released_jobs: Mutex::new(Default::default()),
+            #[cfg(unix)]
             job_exits: Mutex::new(None),
+            #[cfg(unix)]
             job_adoptions: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
             job_launches: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
             job_recoveries: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
             job_balloon: Mutex::new(Default::default()),
+            #[cfg(unix)]
             job_streams: Mutex::new(BTreeMap::new()),
             broker_endpoint,
             jwks_url,
@@ -490,8 +536,24 @@ impl Runtime {
             start_retry_workers: Mutex::new(BTreeSet::new()),
             last_key_refresh: Mutex::new(0),
             fetch_keys: AtomicBool::new(false),
+            #[cfg(unix)]
             sandbox_identity,
         })
+    }
+    fn sandboxed(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.sandbox_identity.is_some()
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn per_job(&self) -> bool {
+        false
     }
     pub fn refresh_keys(&self, minimum_interval_s: u64) {
         if !self.fetch_keys.load(Ordering::Relaxed) {
@@ -523,6 +585,20 @@ impl Runtime {
             .expect("keys lock")
             .refresh(fetched.map_err(|_| AuthError::Auth));
     }
+    #[cfg(any(windows, test))]
+    pub fn begin_service_stop(&self, now_ms: u64) -> Result<()> {
+        let mut host = self.host.lock().expect("host lock");
+        host.service_draining = true;
+        let heartbeat = host.heartbeat(now_ms, 0, true);
+        host.queue_heartbeat(&self.host_id, &heartbeat, now_ms)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn flush_usage_at_stop(&self, now_ms: u64) -> Result<()> {
+        self.host.lock().expect("host lock").billing_tick(now_ms)?;
+        Ok(())
+    }
     pub fn recover(self: &Arc<Self>) -> Result<()> {
         if self.local_runner() {
             self.host
@@ -532,6 +608,15 @@ impl Runtime {
             self.start_events(crate::local_runner::RUNNER_KEY.into());
             return Ok(());
         }
+        #[cfg(windows)]
+        bail!("Windows motor-host requires local_runner mode");
+        #[cfg(unix)]
+        {
+            self.recover_helper()
+        }
+    }
+    #[cfg(unix)]
+    fn recover_helper(self: &Arc<Self>) -> Result<()> {
         let per_job = self.per_job();
         if !per_job {
             let mut host = self.host.lock().expect("host lock");
@@ -549,7 +634,7 @@ impl Runtime {
                 host.save(next)?;
             }
         }
-        if self.sandbox_identity.is_none() {
+        if !self.sandboxed() {
             self.host
                 .lock()
                 .expect("host lock")
@@ -614,16 +699,20 @@ impl Runtime {
             check,
             jti: None,
         };
+        #[cfg(unix)]
         let identity = self
             .sandbox_identity
             .as_ref()
             .map(|file| file.read())
             .transpose()
             .map_err(|_| refuse("identity"))?;
+        #[cfg(unix)]
         let audience = identity
             .as_deref()
             .map(crate::sandbox::audience)
             .unwrap_or_else(|| self.host_id.clone());
+        #[cfg(windows)]
+        let audience = self.host_id.clone();
         let keys = self.keys.read().expect("keys lock");
         // A token is accepted for either purpose. Try `attach` only when the run
         // check failed on purpose alone; any other failure applies to both, and
@@ -684,6 +773,7 @@ impl Runtime {
         if claims.platform != "linux-x64" {
             return Err(refuse("platform"));
         }
+        #[cfg(unix)]
         if identity
             .as_ref()
             .is_some_and(|id| claims.placement.vm.as_ref() != Some(id))
@@ -719,7 +809,7 @@ impl Runtime {
         let retained = claims.mem_mib == motor_lease::job_memory_mib(claims.vcpus)
             || claims.mem_mib == motor_lease::memory_max_mib(claims.vcpus)
             || claims.mem_mib == motor_lease::first_party_default_mem_mib(claims.vcpus);
-        if identity.is_none()
+        if !self.sandboxed()
             && host
                 .stated_memory_ceiling_mib(tenant)
                 .map_or(!retained, |ceiling| claims.mem_mib > ceiling)
@@ -728,6 +818,7 @@ impl Runtime {
         }
         Ok(claims)
     }
+    #[cfg(unix)]
     fn ensure(self: &Arc<Self>, tenant: &str) -> Result<()> {
         self.ensure_at(tenant, unix_ms())
     }
@@ -842,6 +933,7 @@ impl Runtime {
     /// Tenants that are neither ready nor removed. In a sandbox, where the
     /// broker owns the VM and nothing suspends it, such a tenant is one whose
     /// recovery failed: until it is ready, no job can be admitted.
+    #[cfg(unix)]
     pub(crate) fn recovery_pending(&self) -> Vec<String> {
         let host = self.host.lock().expect("host lock");
         self.tenant_operations
@@ -853,6 +945,7 @@ impl Runtime {
     /// Repeats startup recovery for every tenant [`Self::recovery_pending`]
     /// names, returning the first failure. Startup recovers only once, and in
     /// a sandbox whose readiness is withdrawn no admission arrives to retry.
+    #[cfg(unix)]
     pub(crate) fn retry_recovery(self: &Arc<Self>) -> Result<()> {
         let mut failure = None;
         for tenant in self.recovery_pending() {
@@ -1156,11 +1249,12 @@ impl Runtime {
         });
     }
     pub fn tick(self: &Arc<Self>, now_ms: u64) -> Result<()> {
+        #[cfg(unix)]
         if self.per_job() {
             return self.tick_jobs(now_ms);
         }
         let local = self.local_runner();
-        if self.sandbox_identity.is_none() {
+        if !self.sandboxed() {
             self.fetch_detached_terminals();
         }
         let (cancels, quotas, candidates, diagnostics) = {
@@ -1221,7 +1315,7 @@ impl Runtime {
                 if let Some(update) = host.quota_update(tenant, now_ms)? {
                     quotas.push(update);
                 }
-                if self.sandbox_identity.is_none() && host.suspend_candidate(tenant, now_ms) {
+                if !self.sandboxed() && host.suspend_candidate(tenant, now_ms) {
                     candidates.push(tenant.clone());
                 }
             }
@@ -1422,7 +1516,7 @@ impl Runtime {
     }
 
     fn remove_closed_account(&self, subject: &str, now_ms: u64) {
-        let (disks, jobs): (Vec<_>, Vec<_>) = {
+        let (disks, _jobs): (Vec<_>, Vec<_>) = {
             let host = self.host.lock().expect("host lock");
             if !host.account_removal_ready(subject, now_ms) {
                 return;
@@ -1471,7 +1565,8 @@ impl Runtime {
                     .expect("host lock")
                     .finish_workspace_deletion(&deletion)?;
             }
-            for job in jobs {
+            #[cfg(unix)]
+            for job in _jobs {
                 if let Err(error) = self.erase_closed_job_replay(&job) {
                     failed.get_or_insert_with(|| error.context(format!("delete job replay {job}")));
                 }
@@ -1693,17 +1788,18 @@ impl Runtime {
         }
         result
     }
-    fn close_connection(&self, id: u64, tenant: &str, purpose: Purpose) -> Result<()> {
+    fn close_connection(&self, id: u64, tenant: &str, _purpose: Purpose) -> Result<()> {
         if self.local_runner() {
             self.host.lock().expect("host lock").close(id)?;
             return Ok(());
         }
+        #[cfg(unix)]
         if self.per_job() {
             {
                 let mut host = self.host.lock().expect("host lock");
                 // Replacing an Attach has already removed its record. Its
                 // cleanup must not stop a job still waiting for Run delivery.
-                if purpose == Purpose::Attach && !host.connection_live(id) {
+                if _purpose == Purpose::Attach && !host.connection_live(id) {
                     return Ok(());
                 }
                 host.close(id)?;
@@ -1731,6 +1827,7 @@ impl Runtime {
         }
         Ok(())
     }
+    #[cfg(unix)]
     pub fn host_admin(&self, request: &Value) -> Result<Value> {
         let op = request["op"].as_str().context("admin operation")?;
         if op == "set_remote_cache_write_block" {
@@ -1827,6 +1924,7 @@ impl Runtime {
         Ok(reply)
     }
 
+    #[cfg(unix)]
     fn operator_storage_admin(&self, op: &str, request: &Value) -> Result<Value> {
         use crate::state::jobs::storage::StorageCheck;
 
@@ -1881,6 +1979,7 @@ impl Runtime {
     }
 
     pub fn admin(&self, tenant: &str, request: &Value) -> Result<Value> {
+        #[cfg(unix)]
         if self.per_job() {
             return self.job_admin(tenant, request);
         }
@@ -2114,7 +2213,7 @@ impl Runtime {
         claims: &Claims,
         id: u64,
         alive: &AtomicBool,
-    ) -> Result<std::os::unix::net::UnixStream> {
+    ) -> Result<RelayStream> {
         let local = self.local_runner();
         let tenant = self
             .host
@@ -2177,9 +2276,12 @@ impl Runtime {
     }
 }
 
+#[cfg(unix)]
 mod job;
+#[cfg(unix)]
 mod rollback;
 mod write_block;
+#[cfg(unix)]
 pub(crate) use job::host_available_mib;
 #[cfg(target_os = "linux")]
 pub(crate) use job::job_vm_memory;
@@ -2214,10 +2316,12 @@ struct ConnectionGuard {
 
 enum ConnectionCleanup {
     Normal,
+    #[cfg(unix)]
     ReplayWriteTimedOut,
 }
 
 impl ConnectionGuard {
+    #[cfg(unix)]
     async fn finish_per_job(self, outcome: Result<job::ConnectionEnd>) -> Result<()> {
         // A Run write timeout is an ordinary disconnect: cleanup settles an
         // undelivered Run as never started and leaves a delivered job running.
@@ -2232,14 +2336,15 @@ impl ConnectionGuard {
         outcome.map(|_| ())
     }
 
-    fn cleanup(&self, cause: ConnectionCleanup) -> impl FnOnce() + Send + 'static {
+    fn cleanup(&self, _cause: ConnectionCleanup) -> impl FnOnce() + Send + 'static {
         let runtime = self.runtime.clone();
         let id = self.id;
         let tenant = self.tenant.clone();
         let jti = self.jti.clone();
         let purpose = self.purpose;
         move || {
-            if matches!(cause, ConnectionCleanup::ReplayWriteTimedOut) {
+            #[cfg(unix)]
+            if matches!(_cause, ConnectionCleanup::ReplayWriteTimedOut) {
                 runtime
                     .host
                     .lock()
@@ -2319,6 +2424,7 @@ where
     };
     let auth_runtime = runtime.clone();
     let auth_requester = requester_jwk.clone();
+    #[cfg(unix)]
     let raw_token = token.clone();
     let authentication = tokio::task::spawn_blocking(move || {
         let result = auth_runtime.authenticate(&token, &auth_requester, unix_ms() / 1000);
@@ -2438,7 +2544,7 @@ where
                 return Err((Error::Refused(Refusal::Capacity), "runner_capacity"));
             }
         }
-        let (id, execution, first_claim) = {
+        let (id, _execution, first_claim) = {
             let mut host = runtime.host.lock().expect("host lock");
             host.consume_nonce(challenge.nonce, challenge.ts, unix_ms() / 1000)
                 .map_err(|error| (error, "challenge_nonce"))?;
@@ -2467,8 +2573,9 @@ where
         // generation, and std's Mutex is not reentrant: acquiring with the guard
         // above still held hangs the first per-job admission and, with it, every
         // later heartbeat and admin request.
-        let helper_admission = execution.is_some() && first_claim;
-        if let Some(execution) = execution {
+        let helper_admission = _execution.is_some() && first_claim;
+        #[cfg(unix)]
+        if let Some(execution) = _execution {
             if let Err(error) = runtime.job_resources.acquire(&execution) {
                 tracing::error!(jti = claims.jti, %error, "job_resources_refused");
                 let mut host = runtime.host.lock().expect("host lock");
@@ -2489,7 +2596,7 @@ where
         ))
     }
     .await;
-    let (id, mut updates, helper_admission) = match verified {
+    let (id, mut updates, _helper_admission) = match verified {
         Ok(value) => value,
         Err((Error::Refused(r), check)) => {
             log_refusal("challenge", r, check, Some(&claims.jti));
@@ -2529,8 +2636,9 @@ where
         armed: true,
     };
     drop(prelude_guard);
+    #[cfg(unix)]
     if runtime.per_job() {
-        if helper_admission {
+        if _helper_admission {
             let r = runtime.clone();
             let c = claims.clone();
             tokio::task::spawn_blocking(move || r.admit_job_cache_write(true, &c, &raw_token))
@@ -2638,8 +2746,7 @@ where
                 }
             }
         };
-        stream.set_nonblocking(true).at(Side::Host, "relay_start")?;
-        let mut guest = tokio::net::UnixStream::from_std(stream).at(Side::Host, "relay_start")?;
+        let mut guest = stream.into_async().at(Side::Host, "relay_start")?;
         write_frame(&mut guest, &first).await.at(Side::Guest, "relay_start")?;
         guest.write_all(&buffered).await.at(Side::Guest, "relay_start")?;
         streamed.store(true, Ordering::Release);
@@ -2647,7 +2754,10 @@ where
         // still needs the client stream to close it gracefully.
         let (mut cr, cw) = tokio::io::split(&mut client);
         let cw = tokio::sync::Mutex::new(cw);
+        #[cfg(unix)]
         let (gr, mut gw) = guest.split();
+        #[cfg(windows)]
+        let (gr, mut gw) = tokio::io::split(&mut guest);
         // Buffered, so the output pump can tell which frames have already
         // arrived in full and take them as one batch.
         let mut gr = tokio::io::BufReader::with_capacity(RELAY_READ_BUFFER, gr);
@@ -2800,7 +2910,7 @@ where
                     // Client heartbeats must not cancel Terminal/hosted_terminal
                     // forwarding while this connection waits for billing.
                     draining_terminal.store(true, Ordering::Release);
-                    if runtime.sandbox_identity.is_some() {
+                    if runtime.sandboxed() {
                         relay_trace.client_frame(&mut *cw.lock().await, &frame).await.at(Side::Client, "relay")?;
                         terminal_written.store(true, Ordering::Release);
                         return Ok::<(),anyhow::Error>(());
@@ -3089,6 +3199,7 @@ pub async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), frame: &Value) 
     Ok(())
 }
 
+#[cfg(unix)]
 pub async fn admin_socket(runtime: Arc<Runtime>, path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     if let Ok(metadata) = std::fs::symlink_metadata(path) {

@@ -1,16 +1,24 @@
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use crate::local_runner::{ControlStream, RelayStream};
+#[cfg(unix)]
+use anyhow::{anyhow, bail};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::{
+    collections::BTreeMap,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    time::Instant,
+};
+use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
 pub const FRAME_LIMIT: usize = 1_048_576;
 
-pub trait Control: Send + Sync {
+pub trait Control<S: ControlStream = RelayStream>: Send + Sync {
+    #[cfg(unix)]
     fn per_job_readiness(&self) -> Result<motor_vm_helper::images::Readiness> {
         anyhow::bail!("helper does not support per-job readiness")
     }
@@ -20,12 +28,14 @@ pub trait Control: Send + Sync {
     fn install_tenant_cache(&self, _tenant: &str, _account: &str) -> Result<()> {
         anyhow::bail!("tenant cache install unavailable")
     }
+    #[cfg(unix)]
     fn fork_workspace(
         &self,
         _fork: &motor_vm_helper::job::Fork,
     ) -> Result<motor_vm_helper::job::Forked> {
         anyhow::bail!("workspace forking unavailable")
     }
+    #[cfg(unix)]
     fn inspect_job_images(&self, _generation: &str) -> Result<motor_vm_helper::images::Manifest> {
         anyhow::bail!("image publication unavailable")
     }
@@ -61,15 +71,18 @@ pub trait Control: Send + Sync {
     fn balloon_job(&self, _job: &str, _amount_mib: u64) -> Result<()> {
         Err(BalloonUnavailable.into())
     }
+    #[cfg(unix)]
     fn job_exits(&self) -> Result<Vec<motor_vm_helper::job::ExitReport>> {
         anyhow::bail!("job VM exit reports unavailable")
     }
+    #[cfg(unix)]
     fn ack_job_exit(&self, _report: &motor_vm_helper::job::ExitReport) -> Result<()> {
         anyhow::bail!("job VM exit acknowledgement unavailable")
     }
     fn admit_cache_write(&self, _token: &str) -> Result<()> {
         anyhow::bail!("cache-write admission unavailable")
     }
+    #[cfg(unix)]
     fn start_job(&self, _start: &motor_vm_helper::job::Start) -> Result<Value> {
         anyhow::bail!("job VM start unavailable")
     }
@@ -83,16 +96,12 @@ pub trait Control: Send + Sync {
     fn stop_job(&self, _job: &str) -> Result<()> {
         anyhow::bail!("job VM stop unavailable")
     }
-    fn job_relay(&self, _job: &str, _port: u32) -> Result<UnixStream> {
+    fn job_relay(&self, _job: &str, _port: u32) -> Result<S> {
         anyhow::bail!("job VM relay unavailable")
     }
     fn job_admin(&self, job: &str, request: &Value) -> Result<Value> {
-        exchange_control(
-            self.job_relay(job, 54)?,
-            job,
-            request,
-            control_read_deadline(request),
-        )
+        self.job_relay(job, 54)?
+            .exchange_control(job, request, control_read_deadline(request))
     }
     /// The first control exchange with a VM that was just started. Its guest
     /// agent listens on port 54 only once the guest kernel and init are up,
@@ -124,7 +133,7 @@ pub trait Control: Send + Sync {
     fn adopt(&self, tenant: &str) -> Result<bool>;
     fn wake(&self, tenant: &str, initialized_generation: Option<u64>) -> Result<u64>;
     fn quota(&self, tenant: &str, vcpus: u32) -> Result<()>;
-    fn relay(&self, tenant: &str, port: u32) -> Result<UnixStream>;
+    fn relay(&self, tenant: &str, port: u32) -> Result<S>;
     fn admin(&self, tenant: &str, request: &Value) -> Result<Value>;
     fn suspend(&self, tenant: &str) -> Result<()>;
     fn available_bytes(&self) -> Result<u64>;
@@ -170,6 +179,7 @@ impl std::fmt::Display for BalloonUnavailable {
 }
 impl std::error::Error for BalloonUnavailable {}
 
+#[cfg(unix)]
 fn balloon_reply(error: anyhow::Error) -> anyhow::Error {
     // Older helpers reject the new operation at deserialization, before dispatch.
     if error
@@ -246,6 +256,7 @@ impl std::fmt::Display for RecoveryTimeout {
 }
 impl std::error::Error for RecoveryTimeout {}
 
+#[cfg(unix)]
 pub struct Helper {
     pub socket: PathBuf,
     pub storage: PathBuf,
@@ -255,6 +266,7 @@ pub struct Helper {
     pub vcpu_ceiling: BTreeMap<String, u32>,
     pub pressure_cgroups: BTreeMap<String, PathBuf>,
 }
+#[cfg(unix)]
 impl Helper {
     fn request(&self, request: Value) -> Result<(Value, Vec<OwnedFd>)> {
         self.request_logged(request, false)
@@ -323,14 +335,17 @@ impl Helper {
     }
 }
 
+#[cfg(unix)]
 const ORDINARY_HELPER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Both stop and suspend flush the guest's dirty pages before freezing. The
 /// guest's 300 s sync limit fits inside the helper's 400 s prepare budget, which
 /// must in turn fit inside this 600 s reply deadline. Stop now matches suspend
 /// so a large dirty cache does not make the host abandon a still-cleaning guest.
 /// Suspend also writes memory within that budget; control writes stay short.
+#[cfg(unix)]
 const SNAPSHOT_HELPER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
 
+#[cfg(unix)]
 fn helper_reply_deadline(request: &Value) -> Duration {
     if request["op"] == "per_job_readiness" {
         Duration::from_secs(300)
@@ -348,10 +363,12 @@ fn helper_reply_deadline(request: &Value) -> Duration {
     }
 }
 
+#[cfg(unix)]
 fn exchange_helper(stream: UnixStream, request: &Value) -> Result<(Value, Vec<OwnedFd>)> {
     exchange_helper_with_deadline(stream, request, helper_reply_deadline(request))
 }
 
+#[cfg(unix)]
 fn exchange_helper_with_deadline(
     mut stream: UnixStream,
     request: &Value,
@@ -393,6 +410,7 @@ fn exchange_helper_with_deadline(
     Ok((reply, fds))
 }
 
+#[cfg(unix)]
 impl Control for Helper {
     fn per_job_readiness(&self) -> Result<motor_vm_helper::images::Readiness> {
         let (reply, fds) = self
@@ -813,6 +831,7 @@ impl Control for Helper {
     }
 }
 
+#[cfg(unix)]
 impl Helper {
     fn activate(&self, tenant: &str) -> Result<()> {
         let result = (|| {
@@ -844,6 +863,7 @@ impl Helper {
     }
 }
 
+#[cfg(unix)]
 fn check_start_reply(reply: &Value) -> Result<()> {
     if reply["result"] == "start_refused" {
         return Err(StartRefused {
@@ -884,6 +904,7 @@ pub fn control_read_deadline(request: &Value) -> Duration {
 /// Until the guest agent listens, Firecracker closes the vsock connection
 /// without an acknowledgement and the helper refuses the relay. A relay open
 /// sends nothing to the guest, so a retry cannot repeat any guest action.
+#[cfg(unix)]
 fn open_after_start(
     mut open: impl FnMut() -> Result<UnixStream>,
     wait: Duration,
@@ -903,6 +924,7 @@ fn open_after_start(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn exchange_control(
     mut stream: UnixStream,
     tenant: &str,
@@ -994,6 +1016,7 @@ pub fn read_json(reader: &mut impl Read) -> Result<Value> {
 
 // Receive ancillary data with the first response bytes, never with a later read:
 // stream reads would otherwise silently discard the helper's relay descriptor.
+#[cfg(unix)]
 fn receive(stream: &UnixStream) -> Result<(Vec<u8>, Vec<OwnedFd>)> {
     let mut bytes = vec![0u8; 4096];
     let mut control = [0usize; 32];
@@ -1039,6 +1062,7 @@ fn receive(stream: &UnixStream) -> Result<(Vec<u8>, Vec<OwnedFd>)> {
         Ok((bytes, fds))
     }
 }
+#[cfg(unix)]
 fn available_bytes(path: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
@@ -1055,6 +1079,7 @@ fn available_bytes(path: &Path) -> Result<u64> {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod helper_deadline_tests {
     #[test]
     fn control_relay_after_start_waits_for_the_guest_agent_then_gives_up() {

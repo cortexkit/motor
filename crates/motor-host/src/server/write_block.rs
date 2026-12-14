@@ -1,6 +1,7 @@
 use super::*;
 
 impl Runtime {
+    #[cfg(unix)]
     pub(super) fn admit_job_cache_write(&self, first_claim: bool, claims: &Claims, token: &str) {
         if !first_claim
             || claims.purpose != Purpose::Run
@@ -33,6 +34,7 @@ impl Runtime {
             .remote_cache_write_blocked
     }
 
+    #[cfg(unix)]
     pub(super) fn set_remote_cache_write_block(&self, request: &Value) -> Result<Value> {
         let blocked = request["blocked"]
             .as_bool()
@@ -147,6 +149,7 @@ impl Runtime {
         }
         drop(_operation);
         if job {
+            #[cfg(unix)]
             self.stop_job(id, true, true)?;
             anyhow::bail!("job VM did not acknowledge the cache write block after 3 attempts");
         }

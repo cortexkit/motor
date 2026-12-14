@@ -7,6 +7,7 @@ use std::io;
 
 mod advertise;
 #[cfg(test)]
+#[cfg(unix)]
 mod cache_write_tests;
 pub mod jobs;
 pub mod settlement;
@@ -259,6 +260,8 @@ pub(crate) struct QuotaUpdate {
 /// All callers serialize this owner. Persisting a candidate before publishing it
 /// prevents a failed fsync from authorizing a relay or a lifecycle acknowledgement.
 pub struct Host {
+    // Process-local: a service stop does not leave the restarted host drained.
+    pub(crate) service_draining: bool,
     pub settings: crate::config::HostSettings,
     pub(crate) local_runner_status: Option<crate::local_runner::Status>,
     pub tenants: BTreeMap<String, Tenant>,
@@ -298,6 +301,7 @@ pub struct Host {
     job_storage: Option<std::sync::Arc<dyn crate::helper::Control>>,
     // These operator reservations are lost on restart. The image builder's
     // own disk meter still stops the build if free space falls below its floor.
+    #[cfg(unix)]
     operator_storage_reservations: BTreeMap<String, jobs::storage::OperatorReservation>,
     fork_holds: BTreeMap<String, jobs::forks::Hold>,
     /// The jobs whose lease has not ended, kept in step with `snapshot` by
@@ -312,6 +316,7 @@ impl Host {
         self.save(next)
     }
 
+    #[cfg(unix)]
     pub(crate) fn journal_directory(&self) -> Option<std::path::PathBuf> {
         self.journal.directory()
     }
@@ -321,6 +326,7 @@ impl Host {
         journal: Box<dyn Journal>,
     ) -> Self {
         Self {
+            service_draining: false,
             settings: Default::default(),
             local_runner_status: None,
             tenants,
@@ -352,6 +358,7 @@ impl Host {
             job_memory_waiter_hold: None,
             host_resources_failed: std::cell::RefCell::new(None),
             job_storage: None,
+            #[cfg(unix)]
             operator_storage_reservations: BTreeMap::new(),
             fork_holds: BTreeMap::new(),
             unended: std::collections::BTreeSet::new(),
@@ -368,6 +375,7 @@ impl Host {
     pub fn replace_journal(&mut self, journal: Box<dyn Journal>) {
         self.journal = journal;
     }
+    #[cfg(unix)]
     pub(crate) fn sandbox(ceiling: u32, snapshot: Snapshot, journal: Box<dyn Journal>) -> Self {
         let mut host = Self::new(
             BTreeMap::from([(
@@ -755,6 +763,9 @@ impl Host {
         now_ms: u64,
     ) -> Result<(u64, Admission), crate::claim_log::ClaimError> {
         use crate::claim_log::RefusalCause;
+        if self.service_draining {
+            return Err(Refusal::Capacity.into());
+        }
         self.observed_at_ms = now_ms;
         if claims.purpose == Purpose::Run
             && !self.snapshot.draining

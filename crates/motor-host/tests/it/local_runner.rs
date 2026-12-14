@@ -247,6 +247,49 @@ fn admission_uses_fixed_vm_sizes_and_refuses_unavailable_capacity() {
     assert!(f.peers.try_recv().is_err());
 }
 
+#[test]
+fn service_stop_drains_both_purposes_without_persisting_the_drain() {
+    let f = Fixture::new();
+    f.set_memory(6144);
+    let now = unix_ms();
+    Heartbeats::new(f.runtime.clone()).step(now).unwrap();
+    let mut claims = f.claims.clone();
+    {
+        let mut host = f.runtime.host.lock().unwrap();
+        assert!(host.heartbeat(now, 0, true).free_vcpus > 0);
+        let (id, _) = host.claim(claims.clone(), now).unwrap();
+        host.delivered(id).unwrap();
+        host.close(id).unwrap();
+    }
+    f.runtime.begin_service_stop(now + 1).unwrap();
+    let mut host = f.runtime.host.lock().unwrap();
+    let queued = host
+        .snapshot
+        .outbox
+        .iter()
+        .find(|r| r.path.ends_with("/heartbeat"))
+        .unwrap();
+    let heartbeat: motor_lease::Heartbeat = serde_json::from_slice(&queued.body).unwrap();
+    assert!(heartbeat.draining);
+    assert_eq!(heartbeat.free_vcpus, 0);
+    assert_eq!(heartbeat.free_mem_mib, 0);
+    assert!(
+        !host.snapshot.draining,
+        "SCM stop must not set the operator's durable drain"
+    );
+    claims.purpose = Purpose::Attach;
+    assert!(matches!(
+        host.claim(claims.clone(), now + 1),
+        Err(Error::Refused(Refusal::Capacity))
+    ));
+    claims.purpose = Purpose::Run;
+    claims.jti = uuid::Uuid::now_v7().to_string();
+    assert!(matches!(
+        host.claim(claims, now + 1),
+        Err(Error::Refused(Refusal::Capacity))
+    ));
+}
+
 async fn tls_loopback(
     runtime: Arc<Runtime>,
 ) -> (

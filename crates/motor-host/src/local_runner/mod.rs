@@ -1,14 +1,56 @@
 use crate::config::LocalRunnerSettings;
 use crate::helper::{read_json, write_json, Control};
+#[cfg(unix)]
 use crate::state::{Error, Refusal};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+pub use std::os::unix::net::UnixStream as RelayStream;
+#[cfg(windows)]
+pub use windows::RelayStream;
+
+#[cfg(windows)]
+pub(crate) fn validate_windows_channels(settings: &LocalRunnerSettings) -> Result<()> {
+    for channel in [
+        &settings.job_channel,
+        &settings.event_channel,
+        &settings.admin_channel,
+    ] {
+        windows::validate_path(channel)?;
+    }
+    Ok(())
+}
+
+/// A control backend hands off an authenticated relay to the async data pump.
+pub trait ControlStream: std::io::Read + std::io::Write + Send {
+    type Async: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin;
+
+    fn into_async(self) -> std::io::Result<Self::Async>;
+    fn exchange_control(self, runner: &str, request: &Value, deadline: Duration) -> Result<Value>;
+}
+
+#[cfg(unix)]
+impl ControlStream for RelayStream {
+    type Async = tokio::net::UnixStream;
+
+    fn into_async(self) -> std::io::Result<Self::Async> {
+        self.set_nonblocking(true)?;
+        Self::Async::from_std(self)
+    }
+
+    fn exchange_control(self, runner: &str, request: &Value, deadline: Duration) -> Result<Value> {
+        crate::helper::exchange_control(self, runner, request, deadline)
+    }
+}
 
 // Used only to group leases and sequence lifecycle events, never as a tenant
 // registry lookup. The colon keeps it distinct from real tenant names.
@@ -100,6 +142,7 @@ pub struct LocalRunner {
     jobs: PathBuf,
     events: PathBuf,
     admin: PathBuf,
+    #[cfg(unix)]
     verify_server: bool,
 }
 
@@ -109,10 +152,12 @@ impl LocalRunner {
             jobs: settings.job_channel.clone(),
             events: settings.event_channel.clone(),
             admin: settings.admin_channel.clone(),
+            #[cfg(unix)]
             verify_server: true,
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn sandbox(jobs: PathBuf, events: PathBuf, admin: PathBuf) -> Self {
         // The sandbox uses its own private, provisioned sockets. Its existing
         // trust arrangement is separate from the machine-wide runner channels.
@@ -136,21 +181,31 @@ impl Control for LocalRunner {
     fn quota(&self, _: &str, _: u32) -> Result<()> {
         Ok(())
     }
-    fn relay(&self, _: &str, port: u32) -> Result<UnixStream> {
+    fn relay(&self, _: &str, port: u32) -> Result<RelayStream> {
         let path = match port {
             52 => &self.jobs,
             53 => &self.events,
             54 => &self.admin,
             _ => bail!("invalid local runner channel"),
         };
-        if self.verify_server {
-            return unix::connect(path);
+        #[cfg(unix)]
+        {
+            if self.verify_server {
+                return unix::connect(path);
+            }
+            RelayStream::connect(path).map_err(|_| Error::Refused(Refusal::Capacity).into())
         }
-        UnixStream::connect(path).map_err(|_| Error::Refused(Refusal::Capacity).into())
+        #[cfg(windows)]
+        windows::connect(path)
     }
     fn admin(&self, tenant: &str, request: &Value) -> Result<Value> {
+        #[cfg(unix)]
         if self.verify_server && request["op"] == "status" {
             return unix::status(&self.admin, request);
+        }
+        #[cfg(windows)]
+        if request["op"] == "status" {
+            return windows::status(&self.admin, request);
         }
         let mut socket = self.relay(tenant, 54)?;
         socket.set_read_timeout(Some(Duration::from_secs(30)))?;

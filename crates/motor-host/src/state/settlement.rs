@@ -2,6 +2,7 @@
 use super::{Error, Host, LeaseState, Refusal, Snapshot};
 use anyhow::Context;
 use motor_lease::{memory_limit_mib, OomKill, Usage, UsageOutcome};
+#[cfg(unix)]
 use motor_vm_helper::job::ExitReport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,6 +36,7 @@ fn is_false(value: &bool) -> bool {
 impl Evidence {
     // A deadline records a host winner and unclean intent without adding a
     // new persisted stop cause. Retry until the helper proves the VM exited.
+    #[cfg(unix)]
     pub(crate) fn hard_stop_pending(&self) -> bool {
         self.exit.is_none()
             && (self.stop.is_some()
@@ -106,6 +108,7 @@ pub struct Receipt {
     pub egress_bytes: Option<u64>,
 }
 impl Receipt {
+    #[cfg(unix)]
     pub fn report(&self) -> ExitReport {
         ExitReport {
             job_id: self.job_id.clone(),
@@ -221,6 +224,7 @@ impl Host {
 
     /// A deadline says why the host is tearing down the VM, not how the
     /// command ended. Keep the existing winner and receipt rules for billing.
+    #[cfg(unix)]
     pub(crate) fn job_deadline_stop(
         &mut self,
         job: &str,
@@ -259,6 +263,7 @@ impl Host {
     }
 
     /// Sync the full receipt and settlement together before acknowledging the helper.
+    #[cfg(unix)]
     pub fn job_exit_received(&mut self, report: &ExitReport, now_ms: u64) -> Result<bool, Error> {
         let mut next = self.snapshot.clone();
         let Some(execution) = next.per_job.executions.get_mut(&report.job_id) else {
@@ -316,6 +321,7 @@ impl Host {
         Ok(true)
     }
 
+    #[cfg(unix)]
     pub fn job_exit_acknowledged(&mut self, report: &ExitReport) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
         let evidence = next

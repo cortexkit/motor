@@ -5,9 +5,11 @@ use anyhow::Result;
 use serde_json::Value;
 use std::path::PathBuf;
 
+#[cfg(unix)]
 pub mod images;
 
 /// Builds the guest agent attach request with the job VM’s network slot and identity.
+#[cfg(unix)]
 pub(crate) fn guest_attach_request(
     guest_init: &Value,
     resolvers: &std::sync::RwLock<Vec<String>>,

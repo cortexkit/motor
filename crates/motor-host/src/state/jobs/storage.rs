@@ -12,8 +12,9 @@ pub const RETURN_BYTES: u64 = 128 * 1024 * 1024;
 /// The replay store must bound output and index growth within these allowances;
 /// admission accounting does not itself enforce the frame store's write limits.
 pub const REPLAY_RECORD_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const REPLAY_SEGMENT_BYTES: u64 = 1024 * 1024;
 pub const REPLAY_RESERVATION_BYTES: u64 =
-    REPLAY_BYTES + crate::replay::SEGMENT_BYTES + REPLAY_RECORD_BYTES + RETURN_BYTES;
+    REPLAY_BYTES + REPLAY_SEGMENT_BYTES + REPLAY_RECORD_BYTES + RETURN_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,12 +68,14 @@ impl WorkspaceDeletion {
 }
 
 #[derive(Serialize)]
+#[cfg(unix)]
 pub(crate) struct OperatorReservation {
     owner: String,
     bytes: u64,
     expires_at_ms: u64,
 }
 
+#[cfg(unix)]
 pub(crate) enum StorageCheck {
     Available {
         free_bytes: u64,
@@ -83,6 +86,7 @@ pub(crate) enum StorageCheck {
 }
 
 impl Host {
+    #[cfg(unix)]
     pub(crate) fn job_relayed_run(&mut self, job: &str, has_returns: bool) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
         let execution = next
@@ -97,6 +101,7 @@ impl Host {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(crate) fn job_run_accepted(&mut self, job: &str) -> Result<u64, Error> {
         let mut next = self.snapshot.clone();
         let execution = next
@@ -120,11 +125,13 @@ impl Host {
         self.job_storage = Some(control);
     }
 
+    #[cfg(unix)]
     fn expire_operator_storage(&mut self, now_ms: u64) {
         self.operator_storage_reservations
             .retain(|_, reservation| reservation.expires_at_ms > now_ms);
     }
 
+    #[cfg(unix)]
     pub(crate) fn operator_storage_reservations(
         &mut self,
         now_ms: u64,
@@ -133,11 +140,13 @@ impl Host {
         self.operator_storage_reservations.values().collect()
     }
 
+    #[cfg(unix)]
     pub(crate) fn release_operator_storage(&mut self, owner: &str, now_ms: u64) {
         self.expire_operator_storage(now_ms);
         self.operator_storage_reservations.remove(owner);
     }
 
+    #[cfg(unix)]
     pub(crate) fn reserve_operator_storage(
         &mut self,
         owner: &str,
@@ -167,12 +176,14 @@ impl Host {
         Ok(check)
     }
 
+    #[cfg(unix)]
     pub(crate) fn quarantine_workspace(&mut self, job: &str) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
         super::recovery::quarantine(&mut next, job);
         self.save(next)
     }
 
+    #[cfg(unix)]
     pub(crate) fn job_replay_closed(
         &mut self,
         job: &str,
@@ -219,6 +230,7 @@ impl Host {
         self.reserve_storage(next, disk_id, now_ms)
     }
 
+    #[cfg(unix)]
     pub(crate) fn reserve_storage(
         &mut self,
         next: &mut Snapshot,
@@ -236,6 +248,7 @@ impl Host {
         }
     }
 
+    #[cfg(unix)]
     fn check_storage(
         &mut self,
         next: &mut Snapshot,
@@ -335,6 +348,17 @@ impl Host {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn reserve_storage(
+        &mut self,
+        _: &mut Snapshot,
+        _: &str,
+        _: u64,
+    ) -> Result<(), ClaimError> {
+        Err(RefusalCause::Storage.into())
+    }
+
+    #[cfg(unix)]
     fn evict_job_storage(
         &mut self,
         next: &mut Snapshot,

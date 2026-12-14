@@ -15,12 +15,16 @@ pub mod local_runner;
 mod lost_diagnostics;
 pub mod metrics;
 mod relay;
+#[cfg(unix)]
 mod replay;
+#[cfg(unix)]
 pub mod sandbox;
 pub mod server;
 pub mod state;
 pub mod store;
 pub mod tls;
+#[cfg(windows)]
+pub mod windows_state;
 pub mod wire;
 
 #[cfg(test)]
@@ -28,5 +32,10 @@ extern crate self as motor_host;
 #[cfg(test)]
 mod test_logs;
 #[cfg(test)]
+#[cfg(unix)]
 #[path = "../tests/it/mod.rs"]
 mod tests;
+#[cfg(test)]
+#[cfg(windows)]
+#[path = "../tests/it/windows_service.rs"]
+mod windows_service_tests;

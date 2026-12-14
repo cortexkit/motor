@@ -31,6 +31,7 @@ pub const REPLAY_RETENTION_MS: u64 = (24 * 60 * 60 + 300) * 1000;
 /// latest of them, as the record pruning in `prune_retention` does, and never
 /// from before the job's start (a provider-managed host keeps no observation
 /// times).
+#[cfg(unix)]
 pub(crate) fn chunk_retention_over(snapshot: &Snapshot, job: &str, now_ms: u64) -> bool {
     let Some(lease) = snapshot.leases.get(job) else {
         return false;
@@ -725,7 +726,7 @@ impl Host {
     /// one with a placeholder free-memory figure on every tick only to compare
     /// lifecycle state; logging that placeholder would record a false zero.
     pub fn heartbeat_unlogged(&self, now_ms: u64, free_mem_mib: u64, healthy: bool) -> Heartbeat {
-        let host_draining = self.snapshot.draining;
+        let host_draining = self.snapshot.draining || self.service_draining;
         let host_bound = self.snapshot.accept_until_ms.filter(|_| !host_draining);
         let (free_vcpus, free_mem_mib, healthy, draining, accept_until_ms) =
             if self.settings.local_runner().is_some() {
@@ -1182,6 +1183,7 @@ impl Host {
             || next.expired_outbox.len() != snapshot.expired_outbox.len()
             || next.rejected_outbox.len() != snapshot.rejected_outbox.len();
         if changed {
+            #[cfg(unix)]
             if let Some(directory) = self.journal_directory() {
                 for job in &expired {
                     if snapshot.per_job.executions.contains_key(job) {

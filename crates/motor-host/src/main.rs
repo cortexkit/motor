@@ -1,13 +1,21 @@
 use anyhow::{bail, ensure, Context, Result};
 use motor_host::config::{HostMode, HostSettings, LocalRunnerSettings};
 use motor_host::enroll;
-use motor_host::helper::{Control, Helper};
+use motor_host::helper::Control;
+#[cfg(unix)]
+use motor_host::helper::Helper;
 use motor_host::local_runner::LocalRunner;
-use motor_host::server::{admin_socket, serve_with_slot, unix_ms, Runtime};
-use motor_host::state::{Host, Tenant};
+#[cfg(unix)]
+use motor_host::server::admin_socket;
+use motor_host::server::{serve_with_slot, unix_ms, Runtime};
+use motor_host::state::Host;
+#[cfg(unix)]
+use motor_host::state::Tenant;
 use motor_host::store::SqliteJournal;
+#[cfg(unix)]
 use motor_vm_helper::tenant::{validate_name, Registry};
 use serde::Deserialize;
+#[cfg(unix)]
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -15,6 +23,9 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(windows)]
+mod native_service;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +48,7 @@ struct Config {
     bindings: Option<PathBuf>,
     #[serde(default, deserialize_with = "present")]
     resolvers: Option<Vec<std::net::Ipv4Addr>>,
+    #[cfg(unix)]
     admin_socket: PathBuf,
     storage: PathBuf,
     #[serde(default)]
@@ -52,6 +64,7 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 impl Config {
+    #[cfg(unix)]
     fn helper(&self) -> Result<Helper> {
         Ok(Helper {
             socket: self
@@ -67,6 +80,17 @@ impl Config {
     }
 
     fn checked_settings(&self, control: &dyn Control) -> Result<HostSettings> {
+        #[cfg(windows)]
+        {
+            ensure!(
+                self.fake_broker_url.is_none(),
+                "fake_broker_url is not supported on Windows"
+            );
+            ensure!(
+                self.per_job.is_none(),
+                "per_job settings are not supported on Windows"
+            );
+        }
         if self.mode == HostMode::LocalRunner {
             ensure!(
                 self.helper_socket.is_none(),
@@ -121,6 +145,7 @@ impl Config {
         self.checked_settings(control)
     }
 }
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -128,8 +153,7 @@ struct Binding {
     sub: String,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if let Some(version) = version_output(std::env::args_os().skip(1)) {
         println!("{version}");
@@ -159,6 +183,9 @@ async fn main() -> Result<()> {
             println!("host config settings valid");
             return Ok(());
         }
+        #[cfg(windows)]
+        Some("service") => return native_service::dispatch(),
+        #[cfg(unix)]
         Some("select-job-images") => {
             let mut args: Vec<_> = std::env::args_os().skip(2).collect();
             // `--replace-idle` is only for switching a host from tenant mode back
@@ -196,12 +223,24 @@ async fn main() -> Result<()> {
             let directory = std::env::args_os()
                 .nth(2)
                 .context("usage: motor-host export-journal <journal_dir>")?;
+            #[cfg(windows)]
+            let _protected = {
+                let directory = std::path::Path::new(&directory);
+                let tree = motor_host::windows_state::Tree::open(
+                    directory
+                        .parent()
+                        .context("journal directory needs a protected parent")?,
+                )?;
+                tree.validate_journal(directory, true)?;
+                tree
+            };
             let written = SqliteJournal::export(std::path::Path::new(&directory))?;
             println!("{}", written.display());
             return Ok(());
         }
         _ => {}
     }
+    #[cfg(unix)]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--sandbox")
@@ -210,22 +249,53 @@ async fn main() -> Result<()> {
             .nth(2)
             .context("usage: motor-host --sandbox <config.json>")?;
         let config = serde_json::from_reader(File::open(path)?)?;
-        return motor_host::sandbox::run(config).await;
+        return tokio_runtime()?.block_on(motor_host::sandbox::run(config));
     }
     let path = std::env::args_os()
         .nth(1)
         .context("usage: motor-host <config.json>")?;
+    tokio_runtime()?.block_on(run_host(
+        path.into(),
+        #[cfg(windows)]
+        None,
+    ))
+}
+
+fn tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+}
+
+async fn run_host(
+    path: PathBuf,
+    #[cfg(windows)] mut service: Option<native_service::Service>,
+) -> Result<()> {
+    #[cfg(windows)]
+    let protected = motor_host::windows_state::Tree::for_config(&path)?;
     let config: Config = serde_json::from_reader(File::open(&path)?)?;
+    #[cfg(windows)]
+    validate_windows_keys(&protected, &config, true)?;
+    #[cfg(windows)]
+    protected.validate_journal(&config.journal_dir, false)?;
     let (settings, tenants, control): (_, _, Arc<dyn Control>) =
         if config.mode == HostMode::LocalRunner {
             let (settings, runner) = config.local_settings()?;
             (settings, BTreeMap::new(), Arc::new(runner))
         } else {
-            let mut helper = config.helper()?;
-            let settings = config.startup_settings(&helper)?;
-            let tenants = configure_tenant_helper(&config, &mut helper)?;
-            (settings, tenants, Arc::new(helper))
+            #[cfg(windows)]
+            bail!("Windows motor-host requires local_runner mode");
+            #[cfg(unix)]
+            {
+                let mut helper = config.helper()?;
+                let settings = config.startup_settings(&helper)?;
+                let tenants = configure_tenant_helper(&config, &mut helper)?;
+                (settings, tenants, Arc::new(helper))
+            }
         };
+    #[cfg(windows)]
+    let (broker_endpoint, jwks_url) = (motor_lease::ISSUER.into(), motor_lease::JWKS_URL.into());
+    #[cfg(unix)]
     let (broker_endpoint, jwks_url) = if let Some(url) = &config.fake_broker_url {
         motor_host::broker::trusted_override_config(std::path::Path::new(&path))?;
         let endpoint = motor_host::broker::fake_broker_endpoint(url, &config.listen)?;
@@ -245,6 +315,11 @@ async fn main() -> Result<()> {
         "host identity and resolvers are required"
     );
     let (journal, snapshot) = SqliteJournal::open(&config.journal_dir)?;
+    #[cfg(windows)]
+    ensure!(
+        snapshot.per_job == Default::default(),
+        "Windows cannot open a helper-backed host ledger"
+    );
     let mut host = Host::new(tenants, snapshot, Box::new(journal));
     host.settings = settings;
     // Starts latched: no lease is admitted until a probe finds the capacity
@@ -253,6 +328,7 @@ async fn main() -> Result<()> {
         host.enforce_storage();
     }
     let runtime = configured_runtime(config.host_id, host, control, broker_endpoint, jwks_url);
+    #[cfg(unix)]
     if let Some(resolvers) = config.resolvers {
         runtime.configure_job_resolvers(resolvers.iter().map(ToString::to_string).collect())?;
     }
@@ -261,6 +337,7 @@ async fn main() -> Result<()> {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let startup = runtime.clone();
     tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
         startup.prepare_job_startup()?;
         startup.refresh_keys(0);
         startup.recover()
@@ -268,8 +345,16 @@ async fn main() -> Result<()> {
     .await??;
     let seed = enroll::read_signing_seed(&config.host_signing_key)?;
     let sender = runtime.clone();
+    #[cfg(windows)]
+    let (broker_stop, stopping) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if motor_host::broker::run(
+        #[cfg(unix)]
+        let run = motor_host::broker::run;
+        #[cfg(windows)]
+        let run = |runtime, key, storage| {
+            motor_host::broker::run_service(runtime, key, storage, stopping)
+        };
+        if run(
             sender,
             ed25519_dalek::SigningKey::from_bytes(&seed),
             config.storage,
@@ -284,6 +369,7 @@ async fn main() -> Result<()> {
         std::thread::sleep(Duration::from_secs(600));
         refresher.refresh_keys(0);
     });
+    #[cfg(unix)]
     if config.mode == HostMode::PerJob {
         let sampler = runtime.clone();
         std::thread::spawn(move || loop {
@@ -298,7 +384,9 @@ async fn main() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     });
+    #[cfg(unix)]
     let admin = runtime.clone();
+    #[cfg(unix)]
     tokio::spawn(async move {
         if admin_socket(admin, &config.admin_socket).await.is_err() {
             tracing::error!("admin_socket_failed");
@@ -321,8 +409,22 @@ async fn main() -> Result<()> {
             summary.summarize();
         }
     });
+    #[cfg(windows)]
+    if let Some(service) = &service {
+        service.ready()?;
+    }
+    #[cfg(windows)]
+    let mut connections = tokio::task::JoinSet::new();
     loop {
+        #[cfg(unix)]
         let (socket, peer) = listener.accept().await?;
+        #[cfg(windows)]
+        let (socket, peer) = tokio::select! {
+            biased;
+            _ = native_service::stop_requested(service.as_mut()) => break,
+            Some(_) = connections.join_next() => continue,
+            accepted = listener.accept() => accepted?,
+        };
         let Some(slot) = ingress.admit(peer) else {
             drop(socket);
             continue;
@@ -330,7 +432,7 @@ async fn main() -> Result<()> {
         let acceptor = acceptor.clone();
         let runtime = runtime.clone();
         let ingress = ingress.clone();
-        tokio::spawn(async move {
+        let connection = async move {
             let accepted =
                 tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await;
             match accepted {
@@ -343,10 +445,20 @@ async fn main() -> Result<()> {
                 Ok(Err(_)) => ingress.tls_closed(peer, "invalid TLS handshake"),
                 Err(_) => ingress.tls_closed(peer, "timed out"),
             }
-        });
+        };
+        #[cfg(unix)]
+        tokio::spawn(connection);
+        #[cfg(windows)]
+        connections.spawn(connection);
+    }
+    #[cfg(windows)]
+    {
+        drop(listener);
+        native_service::finish_stop(runtime, connections, broker_stop).await
     }
 }
 
+#[cfg(unix)]
 fn configure_tenant_helper(
     config: &Config,
     helper: &mut Helper,
@@ -426,36 +538,6 @@ fn version_output(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<
     ))
 }
 
-#[cfg(test)]
-mod version_tests {
-    #[test]
-    fn version_is_an_exact_early_flag_and_reports_the_compile_time_stamp() {
-        let args = |values: &[&str]| {
-            values
-                .iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>()
-                .into_iter()
-        };
-        let output = super::version_output(args(&["--version"])).unwrap();
-        assert_eq!(
-            output,
-            format!(
-                "motor-host 0.1.0 {}",
-                option_env!("MOTOR_BUILD_COMMIT").unwrap_or("unstamped")
-            )
-        );
-        for values in [
-            vec![],
-            vec!["host.json"],
-            vec!["--version", "host.json"],
-            vec!["--version-extra"],
-        ] {
-            assert!(super::version_output(args(&values)).is_none());
-        }
-    }
-}
-
 fn configured_runtime(
     host_id: String,
     host: Host,
@@ -463,17 +545,17 @@ fn configured_runtime(
     broker_endpoint: String,
     jwks_url: String,
 ) -> Arc<Runtime> {
+    #[cfg(unix)]
     if host.settings.mode() == motor_host::config::HostMode::PerJob {
-        Runtime::with_broker_and_image_generations(
+        return Runtime::with_broker_and_image_generations(
             host_id,
             host,
             control,
             broker_endpoint,
             jwks_url,
-        )
-    } else {
-        Runtime::with_broker(host_id, host, control, broker_endpoint, jwks_url)
+        );
     }
+    Runtime::with_broker(host_id, host, control, broker_endpoint, jwks_url)
 }
 
 // Validate settings without opening keys, journals or sockets. Installation can
@@ -483,6 +565,9 @@ fn check_config(path: &std::path::Path) -> Result<()> {
     if config.mode == HostMode::LocalRunner {
         config.local_settings()?;
     } else {
+        #[cfg(windows)]
+        bail!("Windows motor-host requires local_runner mode");
+        #[cfg(unix)]
         config.checked_settings(&config.helper()?)?;
     }
     Ok(())
@@ -549,7 +634,12 @@ fn flags(args: &[String], names: &[&str], usage: &str) -> Result<BTreeMap<String
 fn keygen(args: Vec<String>) -> Result<enroll::Enrollment> {
     if args.chunks(2).any(|pair| pair[0] == "--config") {
         let values = flags(&args, &["config", "endpoint"], KEYGEN_USAGE)?;
+        #[cfg(windows)]
+        let protected =
+            motor_host::windows_state::Tree::for_config(std::path::Path::new(&values["config"]))?;
         let config = enrollment_config(&values["config"])?;
+        #[cfg(windows)]
+        validate_windows_keys(&protected, &config, false)?;
         let endpoint = local_enrollment_endpoint(&config, &values["endpoint"])?;
         let paths = enroll::KeyPaths {
             signing_key: config.host_signing_key,
@@ -558,24 +648,33 @@ fn keygen(args: Vec<String>) -> Result<enroll::Enrollment> {
         };
         return enroll::keygen_for(&paths, &config.host_id, endpoint);
     }
-    let values = flags(
-        &args,
-        &["signing-key", "tls-cert", "tls-key", "host-id", "endpoint"],
-        KEYGEN_USAGE,
-    )?;
-    let paths = enroll::KeyPaths {
-        signing_key: values["signing-key"].clone().into(),
-        tls_certificate: values["tls-cert"].clone().into(),
-        tls_key: values["tls-key"].clone().into(),
-    };
-    let endpoint = enroll::parse_endpoint(&values["endpoint"])?;
-    enroll::keygen(&paths, &values["host-id"], endpoint)
+    #[cfg(windows)]
+    bail!("Windows motor-host keygen requires --config inside the protected host state directory");
+    #[cfg(unix)]
+    {
+        let values = flags(
+            &args,
+            &["signing-key", "tls-cert", "tls-key", "host-id", "endpoint"],
+            KEYGEN_USAGE,
+        )?;
+        let paths = enroll::KeyPaths {
+            signing_key: values["signing-key"].clone().into(),
+            tls_certificate: values["tls-cert"].clone().into(),
+            tls_key: values["tls-key"].clone().into(),
+        };
+        let endpoint = enroll::parse_endpoint(&values["endpoint"])?;
+        enroll::keygen(&paths, &values["host-id"], endpoint)
+    }
 }
 
 fn show_enrollment(args: Vec<String>) -> Result<enroll::Enrollment> {
     let (path, rest) = args.split_first().context(SHOW_USAGE)?;
     let values = flags(rest, &["endpoint"], SHOW_USAGE)?;
+    #[cfg(windows)]
+    let protected = motor_host::windows_state::Tree::for_config(std::path::Path::new(path))?;
     let config = enrollment_config(path)?;
+    #[cfg(windows)]
+    validate_windows_keys(&protected, &config, true)?;
     if config.mode == HostMode::LocalRunner {
         let target = local_enrollment_endpoint(&config, &values["endpoint"])?;
         return enroll::show_for(
@@ -608,6 +707,22 @@ fn enrollment_config(path: &str) -> Result<Config> {
     Ok(config)
 }
 
+#[cfg(windows)]
+fn validate_windows_keys(
+    tree: &motor_host::windows_state::Tree,
+    config: &Config,
+    have_keys: bool,
+) -> Result<()> {
+    for path in [
+        &config.host_signing_key,
+        &config.private_key,
+        &config.certificate,
+    ] {
+        tree.validate_file(path, have_keys)?;
+    }
+    Ok(())
+}
+
 fn local_enrollment_endpoint(config: &Config, text: &str) -> Result<enroll::EnrollmentEndpoint> {
     ensure!(
         config.mode == HostMode::LocalRunner,
@@ -629,6 +744,37 @@ fn log_tick_failure(error: &anyhow::Error) {
 }
 
 #[cfg(test)]
+mod version_tests {
+    #[test]
+    fn version_is_an_exact_early_flag_and_reports_the_compile_time_stamp() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let output = super::version_output(args(&["--version"])).unwrap();
+        assert_eq!(
+            output,
+            format!(
+                "motor-host 0.1.0 {}",
+                option_env!("MOTOR_BUILD_COMMIT").unwrap_or("unstamped")
+            )
+        );
+        for values in [
+            vec![],
+            vec!["host.json"],
+            vec!["--version", "host.json"],
+            vec!["--version-extra"],
+        ] {
+            assert!(super::version_output(args(&values)).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
 mod config_tests {
     use super::*;
     use motor_host::config::{HostMode, HostSettings};

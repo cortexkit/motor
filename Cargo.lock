@@ -1202,6 +1202,8 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "uuid",
+ "windows-service",
+ "windows-sys 0.61.2",
  "x509-cert",
  "zeroize",
 ]

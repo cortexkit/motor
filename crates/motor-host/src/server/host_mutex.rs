@@ -22,6 +22,7 @@ impl HostMutex {
     }
 
     #[track_caller]
+    #[cfg(any(unix, test))]
     pub(super) fn lock_for(&self, operation: &'static str) -> LockResult<HostGuard<'_>> {
         self.lock_named(Some(operation))
     }

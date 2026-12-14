@@ -162,6 +162,7 @@ impl HostResources {
             .saturating_sub(host_reserve_mib)
     }
 
+    #[cfg(unix)]
     pub(crate) fn memory_pressure(&self, host_reserve_mib: u64) -> bool {
         self.available_mem_mib.min(self.job_vm_headroom_mib) < host_reserve_mib
     }
@@ -219,6 +220,7 @@ impl Host {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_dax_failed(&mut self, failed: bool) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
         next.per_job.dax_failed = failed;
@@ -680,6 +682,7 @@ impl Host {
         Ok((id, Admission::Ready))
     }
 
+    #[cfg(unix)]
     pub(crate) fn detach_job_connection(&mut self, id: u64) {
         // An Attach replay write timeout ends the transport, not its execution.
         self.connections.retain(|connection| {
@@ -944,6 +947,7 @@ impl Host {
 
     /// A sole owner may cancel an upload it had to close under backpressure.
     /// Once any result or usage can have escaped the host, keep it immutable.
+    #[cfg(unix)]
     pub(crate) fn cancel_interrupted_upload(&mut self, job: &str) -> Result<bool, Error> {
         let Some(execution) = self.snapshot.per_job.executions.get(job) else {
             return Ok(false);

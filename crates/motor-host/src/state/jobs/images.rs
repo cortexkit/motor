@@ -5,13 +5,19 @@ use crate::{
     claim_log::{ClaimError, RefusalCause},
     state::{Error, Host},
 };
+#[cfg(unix)]
 use motor_vm_helper::images::Manifest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Generation {
+    #[cfg(unix)]
     pub manifest: Manifest,
+    // Keep the journal shape readable without linking a helper on Windows.
+    // The Windows service refuses to run with a helper-backed ledger.
+    #[cfg(windows)]
+    pub manifest: serde_json::Value,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub current: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -53,6 +59,7 @@ pub(super) fn reserve_account(ledger: &mut Ledger, job: &str) {
     }
 }
 
+#[cfg(unix)]
 pub(super) fn reserved_bytes(ledger: &Ledger) -> Option<u64> {
     ledger.images.values().try_fold(0u64, |total, generation| {
         let bytes = if generation.pending && !generation.artifacts_ready {
@@ -88,6 +95,7 @@ impl Host {
 
     /// Reserve the entire publication before the helper performs any image work.
     /// An interrupted publication remains pending and cannot be assigned.
+    #[cfg(unix)]
     pub fn begin_image_publication(
         &mut self,
         id: &str,
