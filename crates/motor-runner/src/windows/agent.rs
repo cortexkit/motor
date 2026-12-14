@@ -237,20 +237,92 @@ pub(super) fn qualification_disconnect_proof(
             .parse()
             .ok()
     }
-    let (_, episode) = log.rsplit_once(&format!("boot nonce={nonce}"))?;
+    fn timed_message(line: &str) -> Option<&str> {
+        let (timestamp, rest) = line.split_once(" elapsed_ms=")?;
+        let (elapsed, message) = rest.split_once(' ')?;
+        timestamp.parse::<u64>().ok()?;
+        elapsed.parse::<u64>().ok()?;
+        Some(message)
+    }
+    let mut episode = log.lines().map(|line| timed_message(line).unwrap_or(line));
+    episode.find(|line| line.strip_prefix("boot nonce=") == Some(nonce))?;
+    if episode.clone().any(|line| {
+        line.starts_with("boot nonce=")
+            || line.starts_with("reader frame ")
+            || line.starts_with("reader unexpected host frame")
+            || line.starts_with("Dismount received")
+            || line.starts_with("staging ")
+    }) {
+        return None;
+    }
+
+    if episode
+        .clone()
+        .any(|line| line.starts_with("reader ended:") || line.starts_with("session ended:"))
+    {
+        // The host received Hello before sending the partial frame. Any bytes
+        // beyond that one guest frame would be a successful reply to the probe.
+        let mut hello = Vec::new();
+        motor_winagent::write_frame(
+            &mut hello,
+            &Frame::Hello {
+                version: motor_winagent::PROTOCOL_VERSION,
+                nonce: nonce.into(),
+            },
+        )
+        .ok()?;
+        let expected = format!(
+            "read_total={written} write_total={} frame_handed_off=false",
+            hello.len()
+        );
+        let mut terminal = None;
+        let mut session_ended = false;
+        for line in episode {
+            if let Some(record) = line.strip_prefix("reader ended:") {
+                if terminal.is_some() || session_ended {
+                    return None;
+                }
+                let (fields, _) = record.strip_prefix(' ')?.split_once("; ")?;
+                terminal = Some(
+                    match fields.strip_prefix(&expected)?.strip_prefix(" terminal=")? {
+                        "clean-eof" => "clean-eof",
+                        "reader-aborted-10053" => "reader-aborted-10053",
+                        "reader-reset-10054" => "reader-reset-10054",
+                        _ => return None,
+                    },
+                );
+            } else if let Some(record) = line.strip_prefix("session ended:") {
+                let (fields, _) = record.strip_prefix(' ')?.split_once("; ")?;
+                if session_ended || terminal.is_none() || fields != expected {
+                    return None;
+                }
+                session_ended = true;
+            } else if line.starts_with("io read failed:") || line.starts_with("io write failed:") {
+                if number(line, "read_total=")? > written
+                    || number(line, "write_total=")? > hello.len()
+                    || (terminal.is_some() && line.starts_with("io read failed:"))
+                {
+                    return None;
+                }
+            } else if line.starts_with("io read start ")
+                || line.starts_with("io read done ")
+                || line.starts_with("io write done ")
+                || line.starts_with("reader error:")
+            {
+                return None;
+            }
+        }
+        return terminal;
+    }
+
+    // Older images record each successful transfer instead of terminal totals.
     let mut total = 0usize;
     let mut last_success = None;
     let mut pending_read = None;
     let mut inbound_started = false;
     let mut terminal = None;
-    for line in episode.lines() {
-        if line.contains("reader frame ")
-            || line.contains("reader unexpected host frame")
-            || line.contains("staging ReceiveTree")
-            || line.contains("staging TreeReceived sent")
-        {
-            return None;
-        }
+    let mut reported_eof = false;
+    for line in episode {
         if inbound_started
             && line.contains("io write done bytes=")
             && number(line, "io write done bytes=")? > 0
@@ -284,7 +356,11 @@ pub(super) fn qualification_disconnect_proof(
                 last_success = Some(total);
             }
         } else if line.contains("reader error:") {
-            if terminal == Some("clean-eof") {
+            if terminal == Some("clean-eof")
+                && !reported_eof
+                && line.ends_with("reader error: failed to fill whole buffer")
+            {
+                reported_eof = true;
                 continue;
             }
             if terminal.is_some()
@@ -1316,6 +1392,81 @@ mod tests {
         }
         let extra_read = format!("{prefix}reader error: ended (os error 10053)\nio read start requested=1\nio read done bytes=1 total=98323\n");
         assert!(qualification_disconnect_proof(&extra_read, "current", 98322).is_none());
+    }
+
+    const DISCONNECT_NONCE: &str = "01a276a7f7f070478706bf7b2a115bf3";
+    const DISCONNECT_READER_END: &str = r#"1797290668242 elapsed_ms=1880 reader ended: read_total=98322 write_total=76 frame_handed_off=false terminal=clean-eof; read error: Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }"#;
+    const DISCONNECT_SESSION_END: &str = r#"1797290668244 elapsed_ms=1882 session ended: read_total=98322 write_total=76 frame_handed_off=false; Err(Error { kind: UnexpectedEof, message: "failed to fill whole buffer" })"#;
+
+    fn disconnect_log(reader_end: &str, session_end: &str) -> String {
+        format!(
+            "1797290666390 elapsed_ms=27 service starting\n\
+             1797290666397 elapsed_ms=34 boot nonce={DISCONNECT_NONCE}\n\
+             1797290666399 elapsed_ms=36 hvsock listening vm_id=00000000000000000000000000000000 service_id=92c268b0cddd40a4a664f32e50ad35ea\n\
+             1797290666400 elapsed_ms=37 hvsock accepted peer vm_id=a42e7cdad03f480c9cc2a4de20abb878 listen=Wildcard\n\
+             {reader_end}\n{session_end}\n"
+        )
+    }
+
+    #[test]
+    fn qualification_disconnect_accepts_durable_reader_end() {
+        let log = disconnect_log(DISCONNECT_READER_END, DISCONNECT_SESSION_END);
+        assert_eq!(
+            qualification_disconnect_proof(&log, DISCONNECT_NONCE, 98322),
+            Some("clean-eof")
+        );
+    }
+
+    #[test]
+    fn qualification_disconnect_accepts_reader_abort_and_reset_milestones() {
+        for (code, terminal) in [
+            (10053, "reader-aborted-10053"),
+            (10054, "reader-reset-10054"),
+        ] {
+            let reader_end = format!(
+                "1797290668242 elapsed_ms=1880 reader ended: read_total=98322 write_total=76 frame_handed_off=false terminal={terminal}; read error: Os {{ code: {code} }}"
+            );
+            let log = disconnect_log(&reader_end, "");
+            assert_eq!(
+                qualification_disconnect_proof(&log, DISCONNECT_NONCE, 98322),
+                Some(terminal)
+            );
+        }
+    }
+
+    #[test]
+    fn qualification_disconnect_rejects_missing_or_inconsistent_milestones() {
+        for reader_end in [
+            r#"1797290668242 elapsed_ms=1880 reader ended: read error: Error { kind: UnexpectedEof, message: "failed to fill whole buffer" }"#.into(),
+            DISCONNECT_READER_END.replace("read_total=98322", "read_total=98321"),
+            DISCONNECT_READER_END.replace("read_total=98322", "read_total=98323"),
+            DISCONNECT_READER_END.replace("write_total=76", "write_total=77"),
+            DISCONNECT_READER_END.replace("frame_handed_off=false", "frame_handed_off=true"),
+            DISCONNECT_READER_END.replace("terminal=clean-eof", "terminal=other"),
+            format!("{DISCONNECT_READER_END}\n{DISCONNECT_READER_END}"),
+            format!("boot nonce=other\n{DISCONNECT_READER_END}"),
+            format!("boot nonce={DISCONNECT_NONCE}\n{DISCONNECT_READER_END}"),
+        ] {
+            let log = disconnect_log(&reader_end, DISCONNECT_SESSION_END);
+            assert!(
+                qualification_disconnect_proof(&log, DISCONNECT_NONCE, 98322).is_none(),
+                "{reader_end}"
+            );
+        }
+        for later_evidence in [
+            "reader frame ReceiveTree bytes=65536",
+            "staging archive opened",
+            "io write done bytes=1 total=77",
+            "io read failed: extra read; read_total=98323 write_total=76",
+            &DISCONNECT_SESSION_END.replace("frame_handed_off=false", "frame_handed_off=true"),
+            &DISCONNECT_SESSION_END.replace("write_total=76", "write_total=77"),
+        ] {
+            let log = disconnect_log(DISCONNECT_READER_END, later_evidence);
+            assert!(
+                qualification_disconnect_proof(&log, DISCONNECT_NONCE, 98322).is_none(),
+                "{later_evidence}"
+            );
+        }
     }
 
     fn running_transport(stream: UnixStream, control: Arc<Control>) -> Transport {

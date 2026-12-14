@@ -69,6 +69,8 @@ mod guest {
         returned::{CacheRoot, CacheTarget, collect_with_cache_target},
         unpack_tree, write_frame,
     };
+    #[cfg(feature = "hyperv-spike")]
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::{
         ffi::OsString,
         fs::{File, OpenOptions},
@@ -200,6 +202,44 @@ mod guest {
         }
     }
 
+    #[cfg(feature = "hyperv-spike")]
+    #[derive(Default)]
+    struct SessionDiagnostics {
+        read_total: AtomicU64,
+        write_total: AtomicU64,
+        frame_handed_off: AtomicBool,
+    }
+    #[cfg(feature = "hyperv-spike")]
+    impl SessionDiagnostics {
+        fn end(&self, event: &str, detail: std::fmt::Arguments<'_>) {
+            milestone!(
+                "{event}: read_total={} write_total={} frame_handed_off={}{detail}",
+                self.read_total.load(Relaxed),
+                self.write_total.load(Relaxed),
+                self.frame_handed_off.load(Relaxed),
+            );
+        }
+
+        fn record_transfer(&self, result: &io::Result<usize>, write: bool) {
+            match result {
+                Ok(count) => {
+                    let counter = if write {
+                        &self.write_total
+                    } else {
+                        &self.read_total
+                    };
+                    counter.fetch_add(*count as u64, Relaxed);
+                }
+                Err(error) => diagnostic!(
+                    "io {} failed: {error}; read_total={} write_total={}",
+                    if write { "write" } else { "read" },
+                    self.read_total.load(Relaxed),
+                    self.write_total.load(Relaxed)
+                ),
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct Port {
         #[cfg(not(feature = "hyperv-hvsock"))]
@@ -208,13 +248,11 @@ mod guest {
         socket: Arc<crate::hvsock::Socket>,
         stop: Arc<Handle>,
         #[cfg(feature = "hyperv-spike")]
-        read_total: Arc<std::sync::atomic::AtomicU64>,
-        #[cfg(feature = "hyperv-spike")]
-        write_total: Arc<std::sync::atomic::AtomicU64>,
+        diagnostics: Arc<SessionDiagnostics>,
     }
     impl Port {
         #[cfg(feature = "hyperv-hvsock")]
-        fn open(stop: Arc<Handle>) -> io::Result<Self> {
+        fn open(stop: Arc<Handle>, diagnostics: Arc<SessionDiagnostics>) -> io::Result<Self> {
             let address = motor_winagent::transport::hvsock_listen_address(
                 match std::fs::read_to_string(motor_winagent::transport::HVSOCK_LISTEN_FILE) {
                     Ok(text) => Some(text),
@@ -240,13 +278,15 @@ mod guest {
             Ok(Self {
                 socket: Arc::new(socket),
                 stop,
-                read_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                write_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                diagnostics,
             })
         }
 
         #[cfg(not(feature = "hyperv-hvsock"))]
-        fn open(stop: Arc<Handle>) -> io::Result<Self> {
+        fn open(
+            stop: Arc<Handle>,
+            #[cfg(feature = "hyperv-spike")] diagnostics: Arc<SessionDiagnostics>,
+        ) -> io::Result<Self> {
             let path = wide(&motor_winagent::transport::port_path());
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
@@ -311,9 +351,7 @@ mod guest {
                             handle,
                             stop,
                             #[cfg(feature = "hyperv-spike")]
-                            read_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                            #[cfg(feature = "hyperv-spike")]
-                            write_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                            diagnostics,
                         });
                     }
                     Err(error) if stop.signalled() || Instant::now() >= deadline => {
@@ -321,28 +359,6 @@ mod guest {
                     }
                     Err(_) => thread::sleep(Duration::from_millis(200)),
                 }
-            }
-        }
-
-        #[cfg(feature = "hyperv-spike")]
-        fn record_transfer(&self, result: &io::Result<usize>, write: bool) {
-            use std::sync::atomic::Ordering::Relaxed;
-
-            match result {
-                Ok(count) => {
-                    let counter = if write {
-                        &self.write_total
-                    } else {
-                        &self.read_total
-                    };
-                    counter.fetch_add(*count as u64, Relaxed);
-                }
-                Err(error) => diagnostic!(
-                    "io {} failed: {error}; read_total={} write_total={}",
-                    if write { "write" } else { "read" },
-                    self.read_total.load(Relaxed),
-                    self.write_total.load(Relaxed)
-                ),
             }
         }
 
@@ -358,7 +374,7 @@ mod guest {
             #[cfg(not(feature = "hyperv-hvsock"))]
             let result = self.transfer_file(bytes, length, write);
             #[cfg(feature = "hyperv-spike")]
-            self.record_transfer(&result, write);
+            self.diagnostics.record_transfer(&result, write);
             result
         }
 
@@ -539,8 +555,15 @@ mod guest {
             )?;
             return Err(error.into());
         }
-        let result = serve(stop.clone());
-        milestone!("session ended: {result:?}");
+        #[cfg(feature = "hyperv-spike")]
+        let diagnostics = Arc::new(SessionDiagnostics::default());
+        let result = serve(
+            stop.clone(),
+            #[cfg(feature = "hyperv-spike")]
+            diagnostics.clone(),
+        );
+        #[cfg(feature = "hyperv-spike")]
+        diagnostics.end("session ended", format_args!("; {result:?}"));
         stop.signal();
         report(ServiceState::Stopped, if result.is_ok() { 0 } else { 1 })?;
         result.map_err(Into::into)
@@ -1116,14 +1139,15 @@ mod guest {
         PipeClosed,
         Lost(io::Error),
     }
-    fn post(tx: &mpsc::SyncSender<Event>, stop: &Handle, mut event: Event) {
+    fn post(tx: &mpsc::SyncSender<Event>, stop: &Handle, mut event: Event) -> bool {
         loop {
             match tx.try_send(event) {
-                Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return,
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
                 Err(mpsc::TrySendError::Full(value)) => event = value,
             }
             if stop.signalled() {
-                return;
+                return false;
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -1161,10 +1185,18 @@ mod guest {
                             Frame::Cancel {} => diagnostic!("reader frame Cancel"),
                             _ => diagnostic!("reader unexpected host frame"),
                         }
-                        post(&tx, &reader_stop, Event::Host(frame));
+                        let _handed_off = post(&tx, &reader_stop, Event::Host(frame));
+                        #[cfg(feature = "hyperv-spike")]
+                        if _handed_off {
+                            port.diagnostics.frame_handed_off.store(true, Relaxed);
+                        }
                     }
                     Ok(None) => {
-                        milestone!("reader ended: host closed the agent port");
+                        #[cfg(feature = "hyperv-spike")]
+                        port.diagnostics.end(
+                            "reader ended",
+                            format_args!(" terminal=clean-eof; host closed the agent port"),
+                        );
                         post(
                             &tx,
                             &reader_stop,
@@ -1179,14 +1211,34 @@ mod guest {
                         // Preserve the read error before posting it: a full
                         // queue or service stop may keep it from reaching serve.
                         #[cfg(feature = "hyperv-spike")]
-                        if !reader_stop.signalled() {
-                            milestone!("reader ended: read error: {error:?}");
+                        {
+                            use windows_sys::Win32::Networking::WinSock::{
+                                WSAECONNABORTED, WSAECONNRESET,
+                            };
+
+                            let terminal = match error.raw_os_error() {
+                                Some(WSAECONNABORTED) => "reader-aborted-10053",
+                                Some(WSAECONNRESET) => "reader-reset-10054",
+                                // read_exact turns a zero-byte read in a partial
+                                // frame into UnexpectedEof without an OS error.
+                                None if error.kind() == io::ErrorKind::UnexpectedEof => "clean-eof",
+                                _ => "other",
+                            };
+                            port.diagnostics.end(
+                                "reader ended",
+                                format_args!(" terminal={terminal}; read error: {error:?}"),
+                            );
                         }
                         post(&tx, &reader_stop, Event::Lost(error));
                         break;
                     }
                 }
                 if reader_stop.signalled() {
+                    #[cfg(feature = "hyperv-spike")]
+                    port.diagnostics.end(
+                        "reader ended",
+                        format_args!(" terminal=other; service stopped"),
+                    );
                     break;
                 }
             }
@@ -1414,7 +1466,7 @@ mod guest {
                                 break;
                             }
                             Ok(count) => {
-                                post(&tx, &stop, Event::Output(stream, buffer[..count].to_vec()))
+                                post(&tx, &stop, Event::Output(stream, buffer[..count].to_vec()));
                             }
                             Err(error)
                                 if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) =>
@@ -2054,7 +2106,10 @@ mod guest {
         }
     }
 
-    fn serve(stop: Arc<Handle>) -> io::Result<()> {
+    fn serve(
+        stop: Arc<Handle>,
+        #[cfg(feature = "hyperv-spike")] diagnostics: Arc<SessionDiagnostics>,
+    ) -> io::Result<()> {
         for privilege in [
             "SeBackupPrivilege",
             "SeRestorePrivilege",
@@ -2065,7 +2120,11 @@ mod guest {
         let nonce = boot_nonce()?;
         diagnostic!("boot nonce={nonce}");
         let mut protocol = Protocol::new(&nonce)?;
-        let mut port = Port::open(stop)?;
+        let mut port = Port::open(
+            stop,
+            #[cfg(feature = "hyperv-spike")]
+            diagnostics,
+        )?;
         let (tx, rx) = mpsc::sync_channel(16);
         let _reader = reader(port.clone(), tx.clone());
         send(
