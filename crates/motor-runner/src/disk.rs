@@ -865,6 +865,87 @@ impl Runner {
         }))
     }
 
+    pub(crate) fn tenant_admin_status(&self) -> io::Result<serde_json::Value> {
+        use super::exclusive_hold::VmHoldStatus;
+        use serde_json::json;
+        let mut status = serde_json::to_value(self.runner_status())?;
+        let config = self.config();
+        if config.vm_tenant_channels.is_none() {
+            return Ok(status);
+        }
+        let vm_vcpus = super::tenant_admission::VM_VCPUS;
+        let vm_memory_mib = config
+            .vm_memory_mib()
+            .ok_or_else(|| invalid("VM memory is not configured"))?;
+        self.observe_hold();
+        let now = self.now();
+        let slots_total = config.max_weight / vm_vcpus;
+        let (slots_free, draining, hold) = {
+            let inner = self.core.inner.lock().unwrap();
+            let draining = self.admission_closed(&inner);
+            let hold = self.vm_hold_status(&inner, now);
+            let held = match hold.as_ref() {
+                Some(VmHoldStatus::Granted) => true,
+                Some(VmHoldStatus::Waiting { accept_until_ms }) => *accept_until_ms <= now,
+                None => false,
+            };
+            let unavailable = draining
+                || self.qualification_required()
+                || config.backend_degraded()
+                || !self.core.quarantined.is_empty()
+                || held;
+            #[cfg(windows)]
+            let unavailable = unavailable
+                || config.windows_runtime.cleanup_in_progress()
+                || crate::windows::guest_agent_refusal(
+                    config.windows_runtime.guest_agent_readiness().as_ref(),
+                )
+                .is_some();
+            let occupied = inner
+                .jobs
+                .values()
+                .filter(|job| job.terminal.is_none())
+                .count()
+                + inner.admission_saves.len();
+            let slots_free = if unavailable {
+                0
+            } else {
+                slots_total.saturating_sub(u32::try_from(occupied).unwrap_or(u32::MAX))
+            };
+            (slots_free, draining, hold)
+        };
+        let mut warm = self.vm_warm_disks().unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot enumerate kept VM disks");
+            Vec::new()
+        });
+        warm.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        status["slots_total"] = json!(slots_total);
+        status["slots_free"] = json!(slots_free);
+        status["vm_vcpus"] = json!(vm_vcpus);
+        status["vm_memory_mib"] = json!(vm_memory_mib);
+        status["draining"] = json!(draining);
+        if let Some(hold) = hold {
+            status["hold"] = json!(hold);
+        }
+        status["warm"] = json!(warm
+            .into_iter()
+            .take(64)
+            .map(|(_, hash)| hash)
+            .collect::<Vec<_>>());
+        Ok(status)
+    }
+
+    fn vm_warm_disks(&self) -> io::Result<Vec<(u64, String)>> {
+        #[cfg(unix)]
+        if self.config().macos_instance() {
+            return crate::macos::warm_disks(self.config());
+        }
+        self.config()
+            .windows
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |vm| vm.caches().warm_disks())
+    }
+
     pub fn runner_status(&self) -> RunnerStatusReply {
         let now = self.now();
         // Keep retained job history out of the state-lock path of each probe.

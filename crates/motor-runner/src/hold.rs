@@ -279,6 +279,21 @@ impl State {
         self.admission_refusal(now, false, || false)
     }
 
+    /// None means no honoured hold; Some(false) is an honoured request that
+    /// has not yet been granted.
+    pub(crate) fn granted(&self, now: u64) -> Option<bool> {
+        let hold = self.honoured(now, &self.latest)?;
+        Some(self.granted.as_ref() == Some(&hold))
+    }
+
+    pub(crate) fn granted_refusal(&mut self, now: u64, record: bool) -> bool {
+        let granted = self.granted(now) == Some(true);
+        if granted && record {
+            self.refused_owner = self.granted.as_ref().map(|hold| hold.owner.clone());
+        }
+        granted
+    }
+
     pub(crate) fn admission_refusal(
         &mut self,
         now: u64,

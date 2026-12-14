@@ -28,6 +28,7 @@ mod process;
 mod source_seal;
 pub(crate) use execution::MacosBackend;
 pub(crate) use lifecycle::evict;
+pub(crate) use lifecycle::warm_disks;
 pub(crate) use lifecycle::{Runtime, VmConfig};
 #[cfg(test)]
 mod tests;

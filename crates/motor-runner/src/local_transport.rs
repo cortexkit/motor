@@ -12,7 +12,11 @@ pub async fn connect(path: &std::path::Path) -> std::io::Result<Stream> {
 }
 
 #[cfg(windows)]
+mod tenant_pipe;
+#[cfg(windows)]
 pub use native::{connect, Listener, Stream};
+#[cfg(windows)]
+pub use tenant_pipe::TenantPipe;
 #[cfg(windows)]
 mod native {
     use std::{
@@ -46,10 +50,15 @@ mod native {
         next: Mutex<NamedPipeServer>,
     }
     fn pipe(name: &Path, sid: Option<&str>, first: bool) -> io::Result<NamedPipeServer> {
-        let descriptor: Vec<_> = super::pipe_descriptor(sid)?
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        pipe_with_descriptor(name, &super::pipe_descriptor(sid)?, first)
+    }
+
+    pub(crate) fn pipe_with_descriptor(
+        name: &Path,
+        descriptor: &str,
+        first: bool,
+    ) -> io::Result<NamedPipeServer> {
+        let descriptor: Vec<_> = descriptor.encode_utf16().chain(Some(0)).collect();
         let mut security = null_mut();
         if unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -178,6 +187,28 @@ fn pipe_descriptor(sid: Option<&str>) -> std::io::Result<String> {
     Ok(descriptor)
 }
 
+pub(crate) fn tenant_pipe_descriptor(sid: &str) -> std::io::Result<String> {
+    // A service SID consists of five u32 subauthorities after S-1-5-80.
+    let valid = sid.strip_prefix("S-1-5-80-").is_some_and(|tail| {
+        let mut parts = tail.split('-');
+        (0..5).all(|_| {
+            parts.next().is_some_and(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && part.parse::<u32>().is_ok()
+            })
+        }) && parts.next().is_none()
+    });
+    if !valid {
+        return Err(std::io::Error::other(
+            "--vm-tenant-host requires a Windows service SID",
+        ));
+    }
+    // SYSTEM needs duplex access (including FILE_CREATE_PIPE_INSTANCE) to
+    // replenish listeners. The tenant token check still applies to SYSTEM.
+    Ok(format!("D:P(A;;GRGW;;;SY)(A;;GRGW;;;{sid})"))
+}
+
 #[cfg(test)]
 mod qualification_tests {
     #[test]
@@ -191,5 +222,25 @@ mod qualification_tests {
             format!("{descriptor}(A;;GRGW;;;{fleet_sid})")
         );
         assert!(super::pipe_descriptor(Some("SY)(A;;GA;;;WD)")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tenant_tests {
+    #[test]
+    fn tenant_pipe_dacl_names_only_the_runner_and_configured_service() {
+        let sid = "S-1-5-80-123-456-789-1001-1002";
+        assert_eq!(
+            super::tenant_pipe_descriptor(sid).unwrap(),
+            "D:P(A;;GRGW;;;SY)(A;;GRGW;;;S-1-5-80-123-456-789-1001-1002)"
+        );
+        for invalid in [
+            "SY",
+            "S-1-5-21-1-2-3-4",
+            "S-1-5-80-0",
+            "S-1-5-80-1-2-3-4-5)(A;;GA;;;WD)",
+        ] {
+            assert!(super::tenant_pipe_descriptor(invalid).is_err());
+        }
     }
 }

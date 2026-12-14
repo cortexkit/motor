@@ -105,7 +105,6 @@ mod source_mtimes;
 mod tenant;
 #[cfg(target_os = "linux")]
 mod tenant_agent;
-#[cfg(any(target_os = "linux", test))]
 mod tenant_local;
 #[cfg(test)]
 mod test_cleanup;
@@ -197,6 +196,8 @@ pub use tenant::serve_tenant;
 pub use tenant_agent::serve_agent;
 #[cfg(target_os = "linux")]
 pub use tenant_local::serve_tenant_local;
+#[cfg(any(target_os = "macos", windows))]
+pub use tenant_local::serve_vm_tenant_local;
 
 /// Serves one tenant job connection whose first frame is motor-host's
 /// `verified_lease`, exactly as the vsock and local tenant listeners do.

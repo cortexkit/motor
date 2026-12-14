@@ -31,12 +31,13 @@ fn open(f: &Fixture) -> Runner {
     config.tenant_vm = true;
     Runner::open(config).unwrap()
 }
-fn lease(id: Uuid, purpose: LeasePurpose) -> VerifiedLease {
+pub(super) fn lease(id: Uuid, purpose: LeasePurpose) -> VerifiedLease {
     VerifiedLease {
         jti: id,
         purpose,
         sub: "acct:test".into(),
         vcpus: 2,
+        workspace_key_hash: None,
         mem_mib: Some(16384),
         mem_burst_mib: None,
         mirror_reports: false,
@@ -71,7 +72,7 @@ fn hello_with_gate_jobs(gate_jobs: bool) -> Frame {
         platforms: vec![],
     }
 }
-async fn frame(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Frame> {
+pub(super) async fn frame(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Frame> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match motor_protocol::read_frame_async(socket).await.unwrap() {
@@ -83,7 +84,7 @@ async fn frame(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Frame
     .await
     .expect("tenant response timed out")
 }
-async fn connect(
+pub(super) async fn connect(
     runner: &Runner,
     lease: VerifiedLease,
 ) -> (DuplexStream, tokio::task::JoinHandle<io::Result<()>>) {
@@ -170,12 +171,13 @@ fn burst_job_record_preserves_attribution_and_job_local_limits_on_reopen() {
     let (legacy_run, _) = f.run("true");
     let burst_id = burst_run.job_id;
     let legacy_id = legacy_run.job_id;
-    runner
-        .accept_tenant(burst_run, Some(6144), Some(3072), None)
-        .unwrap();
-    runner
-        .accept_tenant(legacy_run, Some(4096), None, None)
-        .unwrap();
+    let mut burst_lease = lease(burst_id, LeasePurpose::Run);
+    burst_lease.mem_mib = Some(6144);
+    burst_lease.mem_burst_mib = Some(3072);
+    runner.accept_tenant(burst_run, &burst_lease).unwrap();
+    let mut legacy_lease = lease(legacy_id, LeasePurpose::Run);
+    legacy_lease.mem_mib = Some(4096);
+    runner.accept_tenant(legacy_run, &legacy_lease).unwrap();
     let legacy_bytes = fs::read(runner.record_path(legacy_id)).unwrap();
     let legacy: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
     assert!(legacy.get("memory_burst_mib").is_none());
@@ -1249,7 +1251,11 @@ async fn tenant_wrong_architecture_refuses_before_admission() {
         "linux-arm64"
     }
     .into();
-    assert!(!crate::tenant::matches(&token, &run));
+    assert!(!crate::tenant::matches(
+        crate::tenant::host_platform(),
+        &token,
+        &run
+    ));
     let (mut client, task) = connect(&runner, token).await;
     motor_protocol::write_frame_async(&mut client, &Frame::Run(run.clone()))
         .await
@@ -1270,6 +1276,8 @@ fn tenant_compile_target_determines_lease_platform() {
         Some("linux-x64")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some("linux-arm64")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("macos-arm64")
     } else {
         None
     };
@@ -1278,15 +1286,17 @@ fn tenant_compile_target_determines_lease_platform() {
     let (mut run, _) = f.run("true");
     run.weight_hint = Some(2);
     run.timeout = Some(30);
-    run.platform = None;
+    run.platform = (expected == Some("macos-arm64")).then_some(Platform::Macos);
     let mut token = lease(run.job_id, LeasePurpose::Run);
-    assert_eq!(crate::tenant::matches(&token, &run), expected.is_some());
+    assert_eq!(
+        crate::tenant::matches(expected, &token, &run),
+        expected.is_some()
+    );
     token.platform = "linux".into();
-    assert!(!crate::tenant::matches(&token, &run));
+    assert!(!crate::tenant::matches(expected, &token, &run));
 }
 
-// This requires the runner to accept a valid tenant Run lease, which is only
-// supported on Linux hosts.
+// This exercises the Linux tenant checkout and its return paths.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn return_paths_tenant_cap_one_returns_failure_before_real_terminal_and_replays() {

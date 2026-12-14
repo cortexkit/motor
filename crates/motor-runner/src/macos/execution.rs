@@ -630,6 +630,8 @@ pub(super) fn target_out(config: &Config, entry: &Entry) -> io::Result<()> {
         hook("macos-target-before-publish");
     }
     let targets = Dir::open(&config.state_root.join("targets"), false)?;
+    let key_note = lifecycle::workspace_key_note(&record.workspace);
+    let hash = config.job_workspace_key(record.id);
     // The commit point: a cancel either lands before it and nothing is
     // published, or waits until the rename is done and the job is recorded
     // as published.
@@ -638,12 +640,20 @@ pub(super) fn target_out(config: &Config, entry: &Entry) -> io::Result<()> {
         if let Some(hook) = &config.long_work {
             hook("macos-target-publishing");
         }
+        // A replaced image must never inherit the old image's affinity key.
+        targets.remove(key_note.as_ref())?;
         clone.replace_into(
             motor_macvm::BUILD_DISK.as_ref(),
             &targets,
             lifecycle::image(&record.workspace).as_ref(),
         )
     })?;
+    if let Some(hash) = hash {
+        let path = config.state_root.join("targets").join(&key_note);
+        if let Err(error) = crate::storage::atomic_json_private(&path, &hash) {
+            tracing::warn!(job_id = %record.id, %error, "cannot record kept macOS build disk's workspace key");
+        }
+    }
     if let Err(error) = targets.remove(lifecycle::key(&record.workspace).as_ref()) {
         tracing::warn!(job_id = %record.id, %error, "old macOS build folder removal failed; eviction will retry");
     }

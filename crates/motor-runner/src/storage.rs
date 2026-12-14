@@ -160,6 +160,8 @@ pub(crate) struct Job {
     pub cache_write: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_key_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mappings: Vec<crate::caller_path::CallerRoot>,
     pub request: Option<Run>,
@@ -364,6 +366,7 @@ impl Job {
             id,
             cache_write: false,
             cache_write_account: None,
+            workspace_key_hash: None,
             mappings: vec![],
             request,
             state: JobState::AwaitingBundles,

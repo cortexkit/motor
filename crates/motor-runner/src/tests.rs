@@ -3,6 +3,8 @@ use super::*;
 mod activation;
 #[path = "tests/tenant.rs"]
 mod tenant;
+#[path = "tests/tenant_local_vm.rs"]
+mod tenant_local_vm;
 #[path = "tests/terminal_record.rs"]
 mod terminal_record;
 use crate::spool::Upload;

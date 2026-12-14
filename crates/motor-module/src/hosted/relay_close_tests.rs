@@ -347,6 +347,7 @@ async fn accepted_hosted_job_queued_past_read_inactivity_keeps_heartbeats_and_de
             }
             .into(),
             net: false,
+            workspace_key_hash: None,
             max_s: 180,
             exp: unix_ms() / 1000 + 300,
         }),

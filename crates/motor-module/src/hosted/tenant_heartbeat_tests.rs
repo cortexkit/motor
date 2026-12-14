@@ -100,6 +100,7 @@ async fn hosted_channel_heartbeats_keep_a_tenant_job_streaming_to_its_terminal()
         }
         .into(),
         net: false,
+        workspace_key_hash: None,
         max_s: 30,
         exp: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -733,6 +733,43 @@ fn kept_build_disk_is_cloned_per_job_and_replaced_only_after_stop_proof() {
     finish(&runtime, &root, &entry);
     assert_eq!(build_disk_marker(&kept(&root), 3), b"new");
 }
+
+#[test]
+fn publishing_a_kept_build_disk_records_only_its_own_workspace_key() {
+    let scratch = ScratchDir::new("macos-build-disk-affinity");
+    let root = scratch.join("state");
+    let mut config = Config::new(&root, "macos");
+    config.vm_tenant_channels = Some(scratch.join("channels"));
+    let runtime = Runtime::default();
+    let entry = job(&root, &runtime);
+    let id = entry.owned.lock().unwrap().record.id;
+    let path = config.state_dir().join("jobs").join(id.to_string());
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(
+        path.join("record.json"),
+        br#"{"workspace_key_hash":"broker-affinity-key"}"#,
+    )
+    .unwrap();
+    assert!(lifecycle::warm_disks(&config).unwrap().is_empty());
+    runtime.stop(&root, &entry).unwrap();
+    target_out(&config, &entry).unwrap();
+    assert_eq!(
+        lifecycle::warm_disks(&config).unwrap()[0].1,
+        "broker-affinity-key"
+    );
+    finish(&runtime, &root, &entry);
+
+    let direct = job(&root, &runtime);
+    let id = direct.owned.lock().unwrap().record.id;
+    let path = config.state_dir().join("jobs").join(id.to_string());
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("record.json"), b"{}").unwrap();
+    runtime.stop(&root, &direct).unwrap();
+    target_out(&config, &direct).unwrap();
+    assert!(kept(&root).is_file());
+    assert!(lifecycle::warm_disks(&config).unwrap().is_empty());
+    finish(&runtime, &root, &direct);
+}
 #[test]
 fn nearly_full_kept_disk_is_set_aside_at_ninety_percent_allocated() {
     let size = motor_macvm::BUILD_DISK_SIZE;

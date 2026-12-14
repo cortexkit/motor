@@ -197,6 +197,69 @@ fn pending_hold_admits_short_job_into_free_slot() {
     wait_for(&runner, || granted(&runner));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn vm_tenant_status_and_wire_admission_distinguish_waiting_and_granted_holds() {
+    use super::super::tenant::{connect, frame, lease};
+    use motor_protocol::{write_frame_async, LeasePurpose};
+
+    let f = Fixture::new();
+    let mut long = macos_request(&f);
+    long.timeout = Some(900);
+    let (finish_long, receive_long) = mpsc::channel();
+    let backend = HoldBackend(Mutex::new(BTreeMap::from([(long.job_id, receive_long)])));
+    let mut config = config(&f);
+    config.vm_tenant_test_platform = Some("macos-arm64");
+    config.vm_tenant_channels = Some(f.scratch.join("channels"));
+    config.vm_tenant_host = Some(unsafe { libc::geteuid() }.to_string());
+    let runner = Runner::open_with_backend(config, Box::new(backend)).unwrap();
+    let status = runner.tenant_admin_status().unwrap();
+    assert_eq!(status["slots_total"], 2);
+    assert_eq!(status["slots_free"], 2);
+    assert_eq!(status["vm_vcpus"], 4);
+    assert_eq!(status["vm_memory_mib"], 6144);
+    assert_eq!(status["draining"], false);
+    assert!(status.get("hold").is_none());
+
+    submit(&f, &runner, &long);
+    wait_for(&runner, || running(&runner, long.job_id));
+    let start = runner.core.inner.lock().unwrap().jobs[&long.job_id]
+        .started_ms
+        .unwrap();
+    write_hold(&runner);
+    runner.tick().unwrap();
+    let waiting = runner.tenant_admin_status().unwrap();
+    assert_eq!(waiting["slots_free"], 1);
+    assert_eq!(
+        waiting["hold"],
+        serde_json::json!({"state":"waiting","accept_until_ms":start + 600_000})
+    );
+    assert_eq!(waiting["draining"], false);
+
+    finish_long.send(()).unwrap();
+    wait_for(&runner, || granted(&runner));
+    let granted = runner.tenant_admin_status().unwrap();
+    assert_eq!(granted["slots_free"], 0);
+    assert_eq!(granted["hold"], serde_json::json!({"state":"granted"}));
+    assert_eq!(granted["draining"], false);
+
+    let mut run = other_workspace_request(&f, Some(30));
+    run.weight_hint = Some(4);
+    let mut lease = lease(run.job_id, LeasePurpose::Run);
+    lease.vcpus = 4;
+    lease.mem_mib = Some(6144);
+    lease.platform = "macos-arm64".into();
+    let (mut client, task) = connect(&runner, lease).await;
+    write_frame_async(&mut client, &Frame::Run(run))
+        .await
+        .unwrap();
+    assert!(
+        matches!(frame(&mut client).await, Some(Frame::Refusal(refusal)) if refusal.reason == RefusalReason::RunnerFull)
+    );
+    assert!(frame(&mut client).await.is_none());
+    task.await.unwrap().unwrap();
+}
+
 #[test]
 fn pending_hold_refuses_job_that_would_outlast_running_job() {
     let f = Fixture::new();
