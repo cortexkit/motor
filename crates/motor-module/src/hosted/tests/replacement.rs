@@ -729,7 +729,13 @@ async fn restart_after_old_release_retires_unsent_fresh_request_without_releasin
             .lease_request
             .unwrap();
         client
-            .rebook(id, &mut body, &storage, false, Some("first-host"))
+            .rebook(
+                id,
+                &mut body,
+                &storage,
+                false,
+                RebookCause::ConnectCapacity("first-host"),
+            )
             .unwrap();
         client.release_booking(id).await.unwrap();
         storage

@@ -1171,7 +1171,7 @@ impl Motor {
         caller: &str,
         progress: &progress::Reporter,
     ) -> io::Result<bool> {
-        let (mut request, mut returns) = submission;
+        let (mut request, returns) = submission;
         let resume_deadline = resume_placement.map(|saved| saved.deadline);
         let expired_probe = resume_placement.is_some_and(|saved| saved.probe);
         let mut try_recovery_probe = expired_probe;
@@ -1200,12 +1200,16 @@ impl Motor {
         let mut caller_placement = None;
         // A fresh broker booking still belongs to the same submission.
         let mut hosted_deadline = resume_deadline;
-        let (mut channel, held) = loop {
-            let opened = if let Some(state) = self.hosted_state(id) {
-                let client = self
-                    .hosted_client(state)
+        let (admission, channel, upload) = loop {
+            let state = self.hosted_state(id);
+            let runner_full_rebook = state.as_ref().is_some_and(|s| s.runner_full_rebook);
+            let client = state.map(|state| {
+                self.hosted_client(state)
                     .with_progress(progress.clone())
-                    .with_cancellation(id, self.storage.clone(), wake.clone());
+                    .with_cancellation(id, self.storage.clone(), wake.clone())
+            });
+            let mut registered_host = false;
+            let opened = if let Some(client) = &client {
                 match client
                     .run_for_caller(
                         id,
@@ -1221,6 +1225,8 @@ impl Motor {
                         return Err(io::Error::other("hosted booking stopped during shutdown"));
                     }
                     Ok((channel, lease)) => {
+                        registered_host =
+                            lease.ssh.is_none() && !lease.placement.host.starts_with("boat:");
                         caller_placement = lease.caller_placement();
                         request.timeout = Some(lease.max_s);
                         request.weight_hint = Some(crate::hosted::lease_vcpus(&request));
@@ -1347,6 +1353,7 @@ impl Motor {
             }
             // Direct CLI callers can consume either return format. Negotiate
             // before sending Run, without resubmitting a command that ran.
+            let mut returns = returns.clone();
             if returns.return_chunked
                 && returns.return_max_bytes <= motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP
                 && !channel.return_chunked
@@ -1440,160 +1447,198 @@ impl Motor {
                         .map(|_| false);
                 }
             };
-            break (channel, held);
-        };
-        let hash = snapshots.main.tree_hash.clone();
-        let transfer_snapshots = snapshots.clone();
-        let network = request.network == Some(Network::Outbound);
-        let git_dependency_cache = self.git_dependency_cache.clone();
-        let bundles = tokio::task::spawn_blocking(move || {
-            transfer_snapshots.transfer_bundles(
-                id,
-                &held.0,
-                held.1.as_deref(),
-                &git_dependency_cache,
-                network,
-            )
-        })
-        .await
-        .map_err(io::Error::other)
-        .and_then(|bundles| bundles);
-        let (bundles, git_dependencies, upload) = match bundles {
-            Ok(b) => b,
-            Err(error) => {
-                self.log_hosted_failure(id, "transfer_bundles", &error);
-                let detail = error
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<crate::git_dependency_cache::FetchFailure>())
-                    .map(|failure| {
-                        snapshot_refusal_detail(
-                            failure.to_string(),
-                            &self.spool_root,
-                            request.env.values().cloned(),
+            let hash = snapshots.main.tree_hash.clone();
+            let transfer_snapshots = snapshots.clone();
+            let network = request.network == Some(Network::Outbound);
+            let git_dependency_cache = self.git_dependency_cache.clone();
+            let bundles = tokio::task::spawn_blocking(move || {
+                transfer_snapshots.transfer_bundles(
+                    id,
+                    &held.0,
+                    held.1.as_deref(),
+                    &git_dependency_cache,
+                    network,
+                )
+            })
+            .await
+            .map_err(io::Error::other)
+            .and_then(|bundles| bundles);
+            let (bundles, git_dependencies, upload) = match bundles {
+                Ok(b) => b,
+                Err(error) => {
+                    self.log_hosted_failure(id, "transfer_bundles", &error);
+                    let detail = error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<crate::git_dependency_cache::FetchFailure>())
+                        .map(|failure| {
+                            snapshot_refusal_detail(
+                                failure.to_string(),
+                                &self.spool_root,
+                                request.env.values().cloned(),
+                            )
+                        });
+                    drop(channel);
+                    return self
+                        .refused(id, RefusalReason::SnapshotFailed, Some(hash), detail, tx)
+                        .await
+                        .map(|_| false);
+                }
+            };
+            let workspace_kind =
+                match snapshot::workspace_kind(&self.config, &request.workspace_key) {
+                    Ok(kind) => kind,
+                    Err(error) => {
+                        self.log_hosted_failure(id, "workspace_kind", &error);
+                        drop(channel);
+                        return Err(error);
+                    }
+                };
+            let wire_wait = if let Some(deadline) = resume_deadline.and(hosted_deadline) {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() && !expired_probe {
+                    drop(channel);
+                    return self
+                        .restart_refusal(id, "the original queue-wait budget expired", tx)
+                        .await
+                        .map(|_| false);
+                }
+                (remaining.as_millis().div_ceil(1000) as u64).min(wait)
+            } else if let Some(deadline) = hosted_deadline.filter(|_| runner_full_rebook) {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    drop(channel);
+                    let client = client.as_ref().expect("hosted capacity retry");
+                    let error = client.wait_expired(crate::hosted::Error::HostFull);
+                    return self
+                        .refused_with_retry(
+                            id,
+                            error.reason(),
+                            Some(hash),
+                            Some(client.refusal_detail(error, error.detail())),
+                            error.retry_after_ms(),
+                            tx,
                         )
-                    });
-                drop(channel);
-                return self
-                    .refused(id, RefusalReason::SnapshotFailed, Some(hash), detail, tx)
+                        .await
+                        .map(|_| false);
+                }
+                (remaining.as_millis().div_ceil(1000) as u64).min(wait)
+            } else {
+                wait
+            };
+            let run = Run {
+                return_chunked: returns.return_chunked && !returns.return_paths.is_empty(),
+                return_paths: returns.return_paths,
+                return_max_bytes: returns.return_max_bytes,
+                gate_job: self.storage.job(id).is_some_and(|job| job.gate_job) && channel.gate_jobs,
+                network: request.network.clone(),
+                platform: if fixed_vm {
+                    request.platform.clone()
+                } else {
+                    None
+                },
+                job_id: self.build_server_id(id),
+                workspace_key: request.workspace_key.clone(),
+                workspace_kind: Some(workspace_kind),
+                repository_root: request.repository_root.clone(),
+                cwd: request.cwd.clone(),
+                command: request.command.clone(),
+                env: request.env.clone(),
+                weight_hint: request.weight_hint,
+                timeout: request.timeout,
+                queue_wait_limit_s: wire_wait,
+                snapshot_commit: snapshots.main.commit.clone(),
+                tree_hash: if self.config.inject_tree_hash_mismatch {
+                    "0".repeat(40)
+                } else {
+                    hash
+                },
+                // A hosted runner gets the fill tip only when its channel offered
+                // fill tips: a registered host's tenant runner fills its own cache
+                // with its own capacity, while Boat only reads the cache.
+                integration_tip: if hosted && !channel.fill_tips {
+                    String::new()
+                } else {
+                    snapshots.main.tip.clone().unwrap_or_default()
+                },
+                siblings: snapshots.sibling_frames(),
+                bundles: bundles.clone(),
+                git_dependencies,
+                base_commit: Some(snapshots.main.head.clone()),
+            };
+            if hosted && *self.hosted_cleanup.shutdown.borrow() {
+                return Err(io::Error::other(
+                    "hosted submission stopped during shutdown",
+                ));
+            }
+            // A cancellation recorded while the lease was provisioning belongs to
+            // the destination job too, including a newly minted resubmission ID.
+            // Install the cancellation marker before Run so an empty upload cannot race it.
+            let cancel_wins = resume_deadline.is_some() || runner_full_rebook;
+            if !cancel_wins && self.pending(id) {
+                self.send_cancel(id)
                     .await
-                    .map(|_| false);
+                    .inspect_err(|error| self.log_hosted_failure(id, "cancel_before_run", error))?;
             }
-        };
-        let workspace_kind = match snapshot::workspace_kind(&self.config, &request.workspace_key) {
-            Ok(kind) => kind,
-            Err(error) => {
-                self.log_hosted_failure(id, "workspace_kind", &error);
-                drop(channel);
-                return Err(error);
+            if self.storage.job(id).is_some_and(|job| {
+                job.local_terminal.is_some()
+                    || job.hosted.is_some_and(|route| {
+                        route.terminal.is_some() && !route.awaiting_cancel_terminal()
+                    })
+            }) {
+                return Err(io::Error::other("job already terminal before Run"));
             }
-        };
-        let wire_wait = if let Some(deadline) = resume_deadline.and(hosted_deadline) {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() && !expired_probe {
-                drop(channel);
-                return self
-                    .restart_refusal(id, "the original queue-wait budget expired", tx)
-                    .await
-                    .map(|_| false);
-            }
-            (remaining.as_millis().div_ceil(1000) as u64).min(wait)
-        } else {
-            wait
-        };
-        let run = Run {
-            return_chunked: returns.return_chunked && !returns.return_paths.is_empty(),
-            return_paths: returns.return_paths,
-            return_max_bytes: returns.return_max_bytes,
-            gate_job: self.storage.job(id).is_some_and(|job| job.gate_job) && channel.gate_jobs,
-            network: request.network.clone(),
-            platform: if fixed_vm {
-                request.platform.clone()
+            // From this point on even a failed write might have reached the runner.
+            // Resubmission now requires a definitive before-start refusal; a lost
+            // connection cannot prove that the command never ran.
+            // A hosted Run is also fenced against shutdown, so the shutdown
+            // inventory cannot miss a booking whose Run is about to be sent.
+            let booking_open = if hosted {
+                let open = self.hosted_cleanup.booking_open.lock().unwrap();
+                if !*open {
+                    return Err(io::Error::other("hosted Run stopped during shutdown"));
+                }
+                Some(open)
             } else {
                 None
-            },
-            job_id: self.build_server_id(id),
-            workspace_key: request.workspace_key.clone(),
-            workspace_kind: Some(workspace_kind),
-            repository_root: request.repository_root,
-            cwd: request.cwd,
-            command: request.command,
-            env: request.env,
-            weight_hint: request.weight_hint,
-            timeout: request.timeout,
-            queue_wait_limit_s: wire_wait,
-            snapshot_commit: snapshots.main.commit.clone(),
-            tree_hash: if self.config.inject_tree_hash_mismatch {
-                "0".repeat(40)
-            } else {
-                hash
-            },
-            // A hosted runner gets the fill tip only when its channel offered
-            // fill tips: a registered host's tenant runner fills its own cache
-            // with its own capacity, while Boat only reads the cache.
-            integration_tip: if hosted && !channel.fill_tips {
-                String::new()
-            } else {
-                snapshots.main.tip.clone().unwrap_or_default()
-            },
-            siblings: snapshots.sibling_frames(),
-            bundles: bundles.clone(),
-            git_dependencies,
-            base_commit: Some(snapshots.main.head.clone()),
-        };
-        if hosted && *self.hosted_cleanup.shutdown.borrow() {
-            return Err(io::Error::other(
-                "hosted submission stopped during shutdown",
-            ));
-        }
-        // A cancellation recorded while the lease was provisioning belongs to
-        // the destination job too, including a newly minted resubmission ID.
-        // Install its tombstone before Run so an empty upload cannot race it.
-        if resume_deadline.is_none() && self.pending(id) {
-            self.send_cancel(id)
-                .await
-                .inspect_err(|error| self.log_hosted_failure(id, "cancel_before_run", error))?;
-        }
-        if self.storage.job(id).is_some_and(|job| {
-            job.local_terminal.is_some()
-                || job.hosted.is_some_and(|route| {
-                    route.terminal.is_some() && !route.awaiting_cancel_terminal()
-                })
-        }) {
-            return Err(io::Error::other("job already terminal before Run"));
-        }
-        // From this point on even a failed write might have reached the runner.
-        // Resubmission now requires a definitive before-start refusal; a lost
-        // connection cannot prove that the command never ran.
-        // A hosted Run is also fenced against shutdown, so the shutdown
-        // inventory cannot miss a booking whose Run is about to be sent.
-        let booking_open = if hosted {
-            let open = self.hosted_cleanup.booking_open.lock().unwrap();
-            if !*open {
-                return Err(io::Error::other("hosted Run stopped during shutdown"));
+            };
+            let committed = self
+                .storage
+                .commit_run(id, hosted, cancel_wins)
+                .inspect_err(|error| self.log_hosted_failure(id, "persist_run", error))?;
+            drop(booking_open);
+            if !committed {
+                drop(channel);
+                return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
             }
-            Some(open)
-        } else {
-            None
+            let runner_id = run.job_id;
+            if let Err(error) = channel.send(Frame::Run(run)).await {
+                self.log_hosted_failure(id, "run_send", &error);
+                drop(channel);
+                drop(snapshots);
+                return self.follow_inner(id, 0, None, tx, wake).await;
+            }
+            if hosted {
+                tracing::info!(job_id = %id, step = "run_send", cause = "Run frame written; awaiting admission", "hosted Run sent");
+            }
+            let admission = channel.next().await;
+            // Only a refusal of this Run, before Accepted or upload, proves that
+            // the booking can be released without losing a possibly running job.
+            if registered_host
+                && matches!(&admission, Ok(Incoming::Frame(Frame::Refusal(refusal)))
+                if refusal.job_id == Some(runner_id)
+                    && refusal.transfer_id.is_none()
+                    && refusal.reason == RefusalReason::RunnerFull
+                    && refusal.disk_full.is_none())
+            {
+                drop(channel);
+                let state = self.hosted_state(id).expect("hosted Run has a booking");
+                self.hosted_client(state)
+                    .rebook_after_runner_full(id, &self.storage)
+                    .map_err(|error| io::Error::other(error.detail()))?;
+                continue;
+            }
+            break (admission, channel, upload);
         };
-        let committed = self
-            .storage
-            .commit_run(id, hosted, resume_deadline.is_some())
-            .inspect_err(|error| self.log_hosted_failure(id, "persist_run", error))?;
-        drop(booking_open);
-        if !committed {
-            drop(channel);
-            return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
-        }
-        if let Err(error) = channel.send(Frame::Run(run)).await {
-            self.log_hosted_failure(id, "run_send", &error);
-            drop(channel);
-            drop(snapshots);
-            return self.follow_inner(id, 0, None, tx, wake).await;
-        }
-        if hosted {
-            tracing::info!(job_id = %id, step = "run_send", cause = "Run frame written; awaiting admission", "hosted Run sent");
-        }
-        let admission = channel.next().await;
         match admission {
             Ok(Incoming::Frame(Frame::Accepted(mut accepted))) => {
                 accepted.attached = false;

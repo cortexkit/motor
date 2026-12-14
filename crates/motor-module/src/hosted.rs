@@ -133,6 +133,10 @@ pub struct HostedJobState {
     /// recover remain held until the broker's expiry backstop releases them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending_releases: Vec<Uuid>,
+    /// The preceding registered runner refused Run before admission. The current
+    /// booking is unsent; this field preserves why it is waiting after restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) runner_full_rebook: bool,
     #[serde(default)]
     pub(crate) finish_done: bool,
     #[serde(default)]
@@ -243,6 +247,7 @@ impl HostedJobState {
 
     pub(crate) fn mark_run_sent(&mut self) {
         self.run_delivery = RunDelivery::Sent;
+        self.runner_full_rebook = false;
     }
 
     pub(crate) fn can_recover_sent_upload(&self) -> bool {
@@ -1297,6 +1302,12 @@ enum LeaseDeadline<'a> {
     RecoveryProbe,
 }
 
+enum RebookCause<'a> {
+    Restart,
+    ConnectCapacity(&'a str),
+    RunnerFull(&'a str),
+}
+
 impl LeaseDeadline<'_> {
     fn at(&self) -> Option<tokio::time::Instant> {
         match self {
@@ -1412,7 +1423,7 @@ impl Client {
         }
         detail
     }
-    fn wait_expired(&self, pending: Error) -> Error {
+    pub(crate) fn wait_expired(&self, pending: Error) -> Error {
         self.wait_answers.lock().unwrap().expire(pending)
     }
     /// The broker's 4xx status for the latest request, if it answered one.
@@ -1849,6 +1860,14 @@ impl Client {
         let provisioning_deadline = job_deadline.get_or_insert_with(|| {
             placement_started + Duration::from_millis(job.queue_wait_limit_s.saturating_mul(1000))
         });
+        // After a capacity refusal, a request cut off by the deadline still
+        // ends a wait for a free slot, not a wait for a reachable broker.
+        let mut cut_off = Error::Provisioning(MIN_PROVISIONING_RETRY_MS);
+        if self.route.runner_full_rebook {
+            cut_off = Error::HostFull;
+            self.wait_answers.lock().unwrap().observe(cut_off);
+            self.wait_rebook(*provisioning_deadline, cut_off).await?;
+        }
         let salt = storage.hosted_salt.get().await.map_err(Error::Vault)?;
         let avoid_host = job
             .hosted
@@ -1929,14 +1948,6 @@ impl Client {
             warn_lease_body(id, &body, route, None, None, Some(field));
             return Err(Error::RequestInvalid(RequestField::new(field)));
         }
-        // The refusal returned if the queue-wait deadline passes before the
-        // broker answers the next lease request. By default a broker that
-        // has not answered in time is treated as unreachable. After the
-        // granted host refused the job as full, the deadline ends a wait for
-        // that host to free a slot, so a request cut off by the deadline
-        // returns the host-full refusal (runner full) rather than the
-        // transport failure the cut-off causes.
-        let mut cut_off = Error::Provisioning(MIN_PROVISIONING_RETRY_MS);
         let mut boat_host_full = false;
         // Keep retries and fresh bookings bound to this submission's requester.
         // Restart recovery rotates the booking ID before entering this loop.
@@ -2137,7 +2148,13 @@ impl Client {
                 {
                     return Err(Error::BoatHostFull);
                 }
-                self.rebook(id, &mut body, storage, true, Some(&lease.placement.host))?;
+                self.rebook(
+                    id,
+                    &mut body,
+                    storage,
+                    true,
+                    RebookCause::ConnectCapacity(&lease.placement.host),
+                )?;
                 boat_host_full = true;
                 cut_off = Error::BoatHostFull;
                 self.wait_rebook(*provisioning_deadline, cut_off).await?;
@@ -2148,7 +2165,13 @@ impl Client {
                 && !state.run_sent()
                 && state.repository_placement_hint.is_none()
             {
-                self.rebook(id, &mut body, storage, false, Some(&lease.placement.host))?;
+                self.rebook(
+                    id,
+                    &mut body,
+                    storage,
+                    false,
+                    RebookCause::ConnectCapacity(&lease.placement.host),
+                )?;
                 cut_off = connected.err().unwrap().error;
                 self.wait_rebook(*provisioning_deadline, cut_off).await?;
                 continue 'lease_requests;
@@ -2206,6 +2229,17 @@ impl Client {
             }
         }
     }
+    pub(crate) fn rebook_after_runner_full(
+        &self,
+        id: Uuid,
+        storage: &Storage,
+    ) -> Result<(), Error> {
+        let mut body = self.route.lease_request.clone().ok_or(Error::Broker)?;
+        body.queue_key.clone_from(&self.route.lease_queue_key);
+        let host = &self.route.placement.as_ref().ok_or(Error::Broker)?.host;
+        self.rebook(id, &mut body, storage, false, RebookCause::RunnerFull(host))
+    }
+
     pub(crate) async fn rebook_after_restart(
         &self,
         id: Uuid,
@@ -2221,6 +2255,11 @@ impl Client {
             };
         };
         let attempted = self.route.booked_or_attempted();
+        if self.route.runner_full_rebook && !attempted {
+            // The refusal already rotated this booking. Its predecessor is
+            // recovered independently; no request has used the new ID yet.
+            return Ok(());
+        }
         let mut settled = self.route.finish_done || !attempted;
         if !settled
             && !self.route.run_sent()
@@ -2274,7 +2313,7 @@ impl Client {
             .lease_queue_key
             .clone()
             .or_else(|| Some(id.to_string()));
-        self.rebook(id, &mut body, storage, settled, None)
+        self.rebook(id, &mut body, storage, settled, RebookCause::Restart)
     }
 
     fn rebook(
@@ -2283,10 +2322,13 @@ impl Client {
         body: &mut LeaseRequest,
         storage: &Storage,
         settled: bool,
-        capacity_host: Option<&str>,
+        cause: RebookCause<'_>,
     ) -> Result<(), Error> {
+        let runner_full = matches!(cause, RebookCause::RunnerFull(_));
         let gate = self.booking_open.as_ref().map(|gate| gate.lock().unwrap());
-        if gate.as_ref().is_some_and(|open| !**open) {
+        // Keep the refusal even if shutdown closed the gate. The write only
+        // moves an existing booking to cleanup; a new lease still needs the gate.
+        if !runner_full && gate.as_ref().is_some_and(|open| !**open) {
             return Err(Error::Shutdown);
         }
         let old_id = Uuid::parse_str(&body.job_id).map_err(|_| Error::Broker)?;
@@ -2294,7 +2336,7 @@ impl Client {
         // Transfer ownership before releasing or sending HTTP. A crash can now
         // recover the refused booking without confusing it with the fresh one.
         storage
-            .hosted_rebook(id, |s| {
+            .hosted_rebook(id, runner_full, |s| {
                 if !settled {
                     s.pending_releases.push(old_id);
                     // Capacity waits are not failed transport attempts.
@@ -2302,11 +2344,12 @@ impl Client {
                 }
                 s.lease_request = Some(body.clone());
                 s.lease_queue_key.clone_from(&body.queue_key);
-                if capacity_host.is_none() {
+                if matches!(cause, RebookCause::Restart) {
                     s.placement_attempts = 0;
                 }
                 // A fresh booking did not lose its connection in the restart.
                 s.run_delivery = RunDelivery::Unsent;
+                s.runner_full_rebook |= runner_full;
                 s.placement = None;
                 s.endpoint = None;
                 s.endpoint_spki_sha256 = None;
@@ -2323,7 +2366,7 @@ impl Client {
         if let Some(recover) = &self.release_recovery {
             recover(id);
         }
-        if let Some(host) = capacity_host {
+        if let RebookCause::ConnectCapacity(host) | RebookCause::RunnerFull(host) = cause {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 host, "hosted capacity refusal; re-booking");
         } else {
@@ -2338,7 +2381,7 @@ impl Client {
         refusal: Error,
     ) -> Result<(), Error> {
         self.progress
-            .phase(motor_protocol::ProgressPhase::PlacementWait);
+            .hosted_rebook_wait(refusal.lease_wait_label(self.progress.hosted_lease_wait_target()));
         let retry_at = tokio::time::Instant::now() + Duration::from_millis(HOST_FULL_RETRY_MS);
         self.while_placing(tokio::time::sleep_until(retry_at.min(deadline)))
             .await?;

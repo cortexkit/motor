@@ -18,6 +18,7 @@ pub(crate) const UPDATE_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 struct Phase {
     checkout_copy: Option<u8>,
+    detail: Option<String>,
     kind: ProgressPhase,
     started: Instant,
     upload: Option<UploadCount>,
@@ -154,6 +155,7 @@ impl Reporter {
         self.record(
             &Phase {
                 checkout_copy: None,
+                detail: None,
                 kind: ProgressPhase::PlacementWait,
                 started: Instant::now(),
                 upload: None,
@@ -171,11 +173,20 @@ impl Reporter {
     }
 
     pub(crate) fn phase(&self, kind: ProgressPhase) {
-        self.set_phase(kind, None);
+        self.set_phase(kind, None, None);
     }
 
     pub(crate) fn hosted_connect(&self, checkout_copy: Option<u8>) {
-        self.set_phase(ProgressPhase::Connect, checkout_copy);
+        self.set_phase(ProgressPhase::Connect, checkout_copy, None);
+    }
+
+    pub(crate) fn hosted_rebook_wait(&self, label: Option<String>) {
+        self.report_hosted_lease_wait(label.clone());
+        self.set_phase(
+            ProgressPhase::PlacementWait,
+            None,
+            label.map(|label| format!("waiting for {label}")),
+        );
     }
 
     pub(crate) fn report_hosted_lease_wait(&self, label: Option<String>) {
@@ -186,17 +197,19 @@ impl Reporter {
         self.hosted_lease_wait.borrow().clone()
     }
 
-    fn set_phase(&self, kind: ProgressPhase, checkout_copy: Option<u8>) {
+    fn set_phase(&self, kind: ProgressPhase, checkout_copy: Option<u8>, detail: Option<String>) {
         self.phase.send_if_modified(|current| {
             if let Some(phase) = current.as_mut().filter(|phase| phase.kind == kind) {
-                if phase.checkout_copy != checkout_copy {
+                if phase.checkout_copy != checkout_copy || phase.detail != detail {
                     phase.checkout_copy = checkout_copy;
+                    phase.detail = detail;
                     return true;
                 }
                 return false;
             }
             *current = Some(Phase {
                 checkout_copy,
+                detail,
                 kind,
                 started: Instant::now(),
                 upload: None,
@@ -217,6 +230,7 @@ impl Reporter {
         let sent = Arc::new(AtomicU64::new(0));
         self.phase.send_replace(Some(Phase {
             checkout_copy: None,
+            detail: None,
             kind: ProgressPhase::Upload,
             started: Instant::now(),
             upload: Some(UploadCount {
@@ -290,7 +304,7 @@ impl Reporter {
 
     fn record(&self, phase: &Phase, upload: Option<(u64, u64)>) -> StreamRecord {
         let elapsed = u64::try_from(phase.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let detail = match phase.kind {
+        let detail = phase.detail.clone().or_else(|| match phase.kind {
             ProgressPhase::PlacementWait => {
                 Some(format!("waiting for a host with {} free vCPUs", self.vcpus))
             }
@@ -303,7 +317,7 @@ impl Reporter {
                 None => "uploading inputs".into(),
             }),
             _ => None,
-        };
+        });
         let record = Progress::new(phase.kind.clone(), elapsed, detail)
             .unwrap_or_else(|_| Progress::new(phase.kind.clone(), elapsed, None).unwrap());
         let record = match self.job_id {
@@ -330,6 +344,7 @@ impl Reporter {
         let mut pending_ordered = None;
         let mut pending_display = None;
         let mut last_tick = None;
+        let mut last_placement_detail = None;
         let mut stopped = false;
         // Queue-wait reporting runs from the first Accepted until Started or
         // the terminal record; `queue_since` holds when it began.
@@ -340,6 +355,15 @@ impl Reporter {
         tokio::pin!(future);
         let result = loop {
             let phase = phases.borrow_and_update().clone();
+            let placement_detail = phase.as_ref().and_then(|phase| phase.detail.as_ref());
+            // A rebooking pause can end before the first periodic update.
+            if !stopped && placement_detail != last_placement_detail.as_ref() {
+                last_placement_detail = placement_detail.cloned();
+                if let Some(phase) = phase.as_ref().filter(|_| placement_detail.is_some()) {
+                    pending_display = Some(self.record(phase, None));
+                    last_tick = Some(Instant::now());
+                }
+            }
             let upload = phase.as_ref().and_then(|phase| {
                 let count = phase.upload.as_ref()?;
                 queue_since.map(|_| (phase.started, count))
