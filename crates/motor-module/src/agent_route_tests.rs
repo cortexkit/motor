@@ -348,25 +348,31 @@ fn route(run_sent: bool, billing: crate::BillingStatus, billed: Option<u64>) -> 
 #[test]
 fn hosted_usage_needs_a_sent_run_and_reports_only_settled_billing() {
     use crate::BillingStatus::*;
-    assert_eq!(hosted_usage(None), None);
-    assert_eq!(hosted_usage(Some(&route(false, Available, Some(5)))), None);
+    assert_eq!(hosted_usage(None, false), None);
     assert_eq!(
-        hosted_usage(Some(&HostedJobState {
-            placement: None,
-            ..route(true, Pending, None)
-        })),
+        hosted_usage(Some(&route(false, Available, Some(5))), false),
         None
     );
     assert_eq!(
-        hosted_usage(Some(&route(true, Pending, None))),
+        hosted_usage(
+            Some(&HostedJobState {
+                placement: None,
+                ..route(true, Pending, None)
+            }),
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        hosted_usage(Some(&route(true, Pending, None)), false),
         Some(HostedUsage::new("boat:bx_1"))
     );
     assert_eq!(
-        hosted_usage(Some(&route(true, Unavailable, None))),
+        hosted_usage(Some(&route(true, Unavailable, None)), false),
         Some(HostedUsage::new("boat:bx_1"))
     );
     assert_eq!(
-        hosted_usage(Some(&route(true, Available, Some(1234)))),
+        hosted_usage(Some(&route(true, Available, Some(1234))), false),
         Some(HostedUsage::new("boat:bx_1").with_billed_vcpu_ms(1234))
     );
 }
@@ -470,6 +476,7 @@ mod hosted {
         let status = status_with_hosted(
             motor.job_status(id).await.unwrap(),
             motor.hosted_state(id).as_ref(),
+            false,
         );
         assert_eq!(
             status.terminal.unwrap().hosted(),

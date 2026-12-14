@@ -203,6 +203,16 @@ impl Motor {
             accepted
         });
         accepted.job_id = id;
+        // An older client may have saved the host even when the job hides it.
+        if self
+            .storage
+            .job(id)
+            .is_some_and(|job| job.hides_hosted_names())
+        {
+            accepted = accepted.with_placement(cortexkit_exec_remote_types::Placement::new(
+                crate::hosted::placement::FIRST_PARTY,
+            ));
+        }
         self.storage.submission_accepted(id, accepted.clone())?;
         accepted.attached = true;
         let (stream, tx, _) = self.stream(id);

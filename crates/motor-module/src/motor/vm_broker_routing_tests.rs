@@ -40,6 +40,187 @@ async fn terminal(mut stream: JobStream) -> TerminalRecord {
 }
 
 #[tokio::test]
+async fn broker_placement_hides_native_host_names_but_preserves_linux() {
+    const HOST: &str = "named-test-host";
+    const VM: &str = "test-vm";
+    const PRINCIPAL: &str = "reserved:aft";
+
+    let h = Harness::with_host(Behavior::CompleteRun, HOST).await;
+    let (scratch, repo) = committed_repo();
+    let root = scratch.0.join("state");
+    let open = || test_motor(h.config(), &root, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();
+    let mut motor = open();
+    for (platform, key, host, status_label, usage_label) in [
+        (
+            Platform::Linux,
+            "placement-linux",
+            Some(HOST),
+            "first_party/named-test-host",
+            HOST,
+        ),
+        (
+            Platform::Macos,
+            "placement-mac",
+            None,
+            "first_party",
+            "first_party",
+        ),
+        (
+            Platform::Windows,
+            "placement-win",
+            None,
+            "first_party",
+            "first_party",
+        ),
+    ] {
+        let request = Harness::request(&repo)
+            .with_platform(platform.clone())
+            .with_progress(true)
+            .with_submission_key(key);
+        let stream = motor
+            .submit_agent(request.clone(), None, PRINCIPAL)
+            .await
+            .unwrap();
+        let id = stream.job_id;
+        let records = crate::agent_route::agent_stream(stream, 0).await;
+        let accepted = records
+            .iter()
+            .find_map(|r| match r {
+                StreamRecord::Accepted(accepted) => Some(accepted),
+                _ => None,
+            })
+            .expect("initial acceptance");
+        let placement = cortexkit_exec_remote_types::Placement::new("first_party");
+        let expected = host.map_or_else(
+            || placement.clone(),
+            |host| placement.clone().with_host(host),
+        );
+        assert_eq!(
+            accepted.placement,
+            Some(expected.clone()),
+            "{platform:?} Accepted"
+        );
+        let Some(StreamRecord::Terminal(terminal)) = records.last() else {
+            panic!("expected a terminal record");
+        };
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
+        assert_eq!(
+            terminal.hosted(),
+            Some(
+                &cortexkit_exec_remote_types::HostedUsage::new(usage_label)
+                    .with_billed_vcpu_ms(6001)
+            )
+        );
+        let (state, hide_names) = motor.caller_hosted_state(id).unwrap();
+        assert_eq!(state.placement.as_ref().unwrap().host, HOST);
+        assert_eq!(state.placement.as_ref().unwrap().vm.as_deref(), Some(VM));
+        let sidecar = crate::module::direct_hosted_value(&state, hide_names).unwrap();
+        if host.is_none() {
+            let json = serde_json::to_string(&records).unwrap();
+            assert!(!json.contains(HOST) && !json.contains(VM), "{json}");
+            let json = serde_json::to_string(&sidecar).unwrap();
+            assert!(!json.contains(HOST) && !json.contains(VM), "{json}");
+            assert_eq!(sidecar["billed_vcpu_ms"], 6001);
+            // Model an acceptance saved by an older client before replaying the key.
+            motor
+                .storage
+                .submission_accepted(
+                    id,
+                    accepted.clone().with_placement(placement.with_host(HOST)),
+                )
+                .unwrap();
+        } else {
+            assert_eq!(
+                serde_json::to_vec(&sidecar).unwrap(),
+                serde_json::to_vec(&serde_json::to_value(&state).unwrap()).unwrap()
+            );
+        }
+
+        motor.close().await;
+        motor = open();
+        let subc_client_rs::HandlerOutcome::Response(bytes) =
+            crate::module::status_reply(&motor, &serde_json::json!({"job_id": id}))
+                .await
+                .unwrap()
+        else {
+            panic!("expected status response");
+        };
+        let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["placement"], status_label);
+        assert_eq!(status["terminal"]["hosted"]["placement"], usage_label);
+        let replay = motor.submit_agent(request, None, PRINCIPAL).await.unwrap();
+        assert_eq!(replay.job_id, id);
+        let replay = crate::agent_route::agent_stream(replay, 0).await;
+        assert!(
+            matches!(&replay[0], StreamRecord::Accepted(a) if a.attached && a.placement == Some(expected))
+        );
+        if host.is_none() {
+            let status = String::from_utf8(bytes).unwrap();
+            assert!(!status.contains(HOST) && !status.contains(VM), "{status}");
+            let replay = serde_json::to_string(&replay).unwrap();
+            assert!(!replay.contains(HOST) && !replay.contains(VM), "{replay}");
+        }
+    }
+    assert_eq!(h.runs.load(Ordering::SeqCst), 3);
+    motor.close().await;
+}
+
+#[tokio::test]
+async fn native_runner_refusal_redacts_both_names_from_stream_and_status() {
+    let h = Harness::with_host(
+        Behavior::RefuseRun(
+            "runner_draining",
+            Some("maintenance on named-test-host/test-vm"),
+            Some(25),
+        ),
+        "named-test-host",
+    )
+    .await;
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let stream = motor.run(request(&repo)).unwrap();
+    let id = stream.job_id;
+    let records = crate::agent_route::agent_stream(stream, 0).await;
+    let Some(StreamRecord::Terminal(terminal)) = records.last() else {
+        panic!("expected a terminal record");
+    };
+    assert_eq!(
+        terminal.refusal_detail.as_deref(),
+        Some("maintenance on ***/***")
+    );
+    assert_eq!(terminal.retry_after_ms, Some(25));
+    let stored = motor.storage.job(id).unwrap().local_terminal.unwrap();
+    assert_eq!(
+        stored.refusal_detail.as_deref(),
+        Some("maintenance on named-test-host/test-vm")
+    );
+    // An admission refusal is saved locally. Also model a refusal retained as
+    // the hosted terminal, so status has the original runner detail to redact.
+    motor
+        .storage
+        .hosted_update(id, |state| state.terminal = Some(stored))
+        .unwrap();
+    let subc_client_rs::HandlerOutcome::Response(bytes) =
+        crate::module::status_reply(&motor, &serde_json::json!({"job_id": id}))
+            .await
+            .unwrap()
+    else {
+        panic!("expected status response");
+    };
+    let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        status["terminal"]["refusal_detail"],
+        "maintenance on ***/***"
+    );
+    motor.close().await;
+}
+
+#[tokio::test]
 async fn macos_runner_full_rebooks_the_same_submission_before_upload() {
     let h = Harness::new(Behavior::RefuseFirstRun("runner_full")).await;
     let (scratch, repo) = committed_repo();

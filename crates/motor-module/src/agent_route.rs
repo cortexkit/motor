@@ -4,12 +4,17 @@
 //!
 //! The direct route (`ck motor run`) attaches its own JSON fields instead; see
 //! `pump_direct_secret` in `module.rs`.
-use crate::{module::forward, storage::Storage, HostedJobState, JobStream, ReturnOptions};
+use crate::{
+    hosted::placement::{redact_names, FIRST_PARTY},
+    module::forward,
+    storage::Storage,
+    HostedJobState, JobStream, ReturnOptions,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_exec_remote_types as shared;
 use motor_protocol::{
-    BytePayload, HostedUsage, JobStatusReply, RunRequest, StreamRecord, TerminalRecord, Uuid,
-    RETURN_MAX_BYTES,
+    BytePayload, HostedUsage, JobStatusReply, Outcome, RefusalReason, RunRequest, StreamRecord,
+    TerminalRecord, Uuid, RETURN_MAX_BYTES,
 };
 use std::{io, path::Path};
 use subc_client_rs::RequestCtx;
@@ -161,9 +166,14 @@ pub(crate) struct ReturnRequest {
 /// terminal up to five seconds for the host's settlement record, and settles a
 /// Boat job with the broker first. A later `exec.attach` or `exec.status`
 /// reads whatever figure has settled by then.
-pub(crate) fn hosted_usage(state: Option<&HostedJobState>) -> Option<HostedUsage> {
+fn hosted_usage(state: Option<&HostedJobState>, hide_names: bool) -> Option<HostedUsage> {
     let state = state.filter(|state| state.run_sent())?;
-    let usage = HostedUsage::new(state.placement.as_ref()?.host.clone());
+    let placement = state.placement.as_ref()?;
+    let usage = HostedUsage::new(if hide_names {
+        FIRST_PARTY
+    } else {
+        &placement.host
+    });
     Some(
         match state
             .billed_vcpu_ms
@@ -175,8 +185,27 @@ pub(crate) fn hosted_usage(state: Option<&HostedJobState>) -> Option<HostedUsage
     )
 }
 
-fn with_hosted(terminal: TerminalRecord, usage: Option<HostedUsage>) -> TerminalRecord {
-    match usage {
+pub(crate) fn redact_terminal(terminal: &mut TerminalRecord, state: &HostedJobState) {
+    if let Some(detail) = &mut terminal.refusal_detail {
+        redact_names(detail, state);
+    }
+    if let Outcome::RefusedBeforeStart {
+        reason: RefusalReason::Unknown(code),
+    } = &mut terminal.outcome
+    {
+        redact_names(code, state);
+    }
+}
+
+fn caller_terminal(
+    mut terminal: TerminalRecord,
+    state: Option<&HostedJobState>,
+    hide_names: bool,
+) -> TerminalRecord {
+    if let Some(state) = state.filter(|_| hide_names) {
+        redact_terminal(&mut terminal, state);
+    }
+    match hosted_usage(state, hide_names) {
         Some(usage) => terminal.with_hosted(usage),
         None => terminal,
     }
@@ -186,10 +215,19 @@ fn with_hosted(terminal: TerminalRecord, usage: Option<HostedUsage>) -> Terminal
 pub(crate) fn status_with_hosted(
     mut reply: JobStatusReply,
     state: Option<&HostedJobState>,
+    hide_names: bool,
 ) -> JobStatusReply {
+    if let Some(state) = state.filter(|_| hide_names) {
+        for text in std::iter::once(&mut reply.state)
+            .chain(reply.waiting_on.as_mut())
+            .chain(reply.unit.as_mut())
+        {
+            redact_names(text, state);
+        }
+    }
     reply.terminal = reply
         .terminal
-        .map(|terminal| with_hosted(terminal, hosted_usage(state)));
+        .map(|terminal| caller_terminal(terminal, state, hide_names));
     reply
 }
 
@@ -286,8 +324,11 @@ pub(crate) fn agent_records(
             }
         }
     }
-    let usage = hosted_usage(job.and_then(|job| job.hosted_route()).as_ref());
-    records.push(StreamRecord::Terminal(with_hosted(terminal, usage)));
+    let state = job.as_ref().and_then(|job| job.hosted_route_ref());
+    let hide_names = job.as_ref().is_some_and(|job| job.hides_hosted_names());
+    records.push(StreamRecord::Terminal(caller_terminal(
+        terminal, state, hide_names,
+    )));
     records
 }
 

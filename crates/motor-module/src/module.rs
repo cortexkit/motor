@@ -1617,15 +1617,20 @@ pub(crate) async fn status_reply(
             .terminal
             .as_ref()
             .map(|terminal| terminal.queue_wait_ms);
-        let state = motor.hosted_state(id);
+        let hosted = motor.caller_hosted_state(id);
+        let state = hosted.as_ref().map(|(state, _)| state);
+        let hide_names = hosted.as_ref().is_some_and(|(_, hide)| *hide);
         let mut value = serde_json::to_value(crate::agent_route::status_with_hosted(
-            reply,
-            state.as_ref(),
+            reply, state, hide_names,
         ))
         .map_err(io::Error::other)?;
         if let Some(state) = state {
             if let Some(placement) = state.placement.as_ref() {
-                value["placement"] = crate::hosted::placement::terminal_placement(placement).into();
+                value["placement"] = if hide_names {
+                    crate::hosted::placement::FIRST_PARTY.into()
+                } else {
+                    crate::hosted::placement::terminal_placement(placement).into()
+                };
             }
             if let Some(wait) = state.placement_wait_ms {
                 value["placement_wait_ms"] = wait.into();
@@ -1685,6 +1690,17 @@ async fn pump_direct(ctx: &RequestCtx, stream: JobStream) -> io::Result<()> {
     pump_direct_secret(ctx, stream, None).await
 }
 
+pub(crate) fn direct_hosted_value(
+    hosted: &crate::HostedJobState,
+    hide_names: bool,
+) -> serde_json::Result<Value> {
+    if hide_names {
+        serde_json::to_value(crate::hosted::placement::DirectHostedDisplay::without_runner(hosted))
+    } else {
+        serde_json::to_value(hosted)
+    }
+}
+
 async fn pump_direct_secret(
     ctx: &RequestCtx,
     stream: JobStream,
@@ -1694,7 +1710,7 @@ async fn pump_direct_secret(
     let storage = stream.storage();
     let mut terminal = false;
     let mut return_context_sent = false;
-    let result = forward(ctx.cancelled(), stream, |record| {
+    let result = forward(ctx.cancelled(), stream, |mut record| {
         match &record {
             StreamRecord::Accepted(_) => {
                 tracing::info!(caller = "direct", job_id = %id, "direct job accepted")
@@ -1712,7 +1728,14 @@ async fn pump_direct_secret(
         let direct_job = secret
             .take()
             .map(|secret| serde_json::json!({"job_id": id, "secret": secret.expose()}));
-        let hosted = storage.job(id).and_then(|j| j.hosted_route());
+        let job = storage.job(id);
+        let hide_names = job.as_ref().is_some_and(|job| job.hides_hosted_names());
+        let hosted = job.and_then(|j| j.hosted_route());
+        if hide_names {
+            if let (Some(hosted), StreamRecord::Terminal(terminal)) = (&hosted, &mut record) {
+                crate::agent_route::redact_terminal(terminal, hosted);
+            }
+        }
         let return_result = storage.job(id).and_then(|j| j.return_result);
         let return_paths = if return_context_sent {
             None
@@ -1730,7 +1753,8 @@ async fn pump_direct_secret(
                 value["direct_job"] = direct_job;
             }
             if let Some(hosted) = hosted {
-                value["hosted"] = serde_json::to_value(hosted).map_err(io::Error::other)?;
+                value["hosted"] =
+                    direct_hosted_value(&hosted, hide_names).map_err(io::Error::other)?;
             }
             if let Some(result) = return_result {
                 value["return_result"] = serde_json::to_value(result).map_err(io::Error::other)?;
