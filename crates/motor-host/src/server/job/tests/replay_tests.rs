@@ -291,6 +291,14 @@ async fn launched_with_returns(
     tokio::task::JoinHandle<Result<()>>,
     tokio::net::UnixStream,
 ) {
+    // The guest's hello comes from this test, not a timed boot. On a busy
+    // machine it can arrive after the fixture's 1 s boot deadline, which would
+    // stop the job and close the guest channel under the test.
+    if let crate::config::HostSettings::PerJob(settings) =
+        &mut runtime.host.lock().unwrap().settings
+    {
+        settings.boot_deadline_ms = 60_000;
+    }
     let mut guest = peer(fake);
     let c = claims(JOB);
     let id = claim(runtime, &c);
