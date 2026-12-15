@@ -131,10 +131,14 @@ def owned_directory(path, uid, gid, mode):
         os.close(fd)
 
 
-def daemon(binary, config):
+def daemon(binary, config, state):
+    # The host agent logs to stderr; keep it in its own private state folder,
+    # so a failing agent leaves a record an operator can read.
+    log = str(Path(state) / "motor-host.log")
     return {"Label": LABEL, "UserName": ACCOUNT, "InitGroups": True,
             "ProgramArguments": [str(binary), str(config)], "RunAtLoad": True,
-            "KeepAlive": True, "Umask": 0o077}
+            "KeepAlive": True, "Umask": 0o077,
+            "StandardOutPath": log, "StandardErrorPath": log}
 
 
 def stop(run):
@@ -168,7 +172,7 @@ def install(root, source, runner, config, run, private_write):
         raise ValueError("incomplete motor-host keys; restore the enrolled identity before retrying")
     else:
         registration = run(*as_host, "keygen", "--config", path, "--endpoint", config["listen"])
-    private_write(PLIST, plistlib.dumps(daemon(binary, path)))
+    private_write(PLIST, plistlib.dumps(daemon(binary, path, config["storage"])))
     PLIST.chmod(0o644)
     return host.pw_uid, registration
 

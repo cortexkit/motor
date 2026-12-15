@@ -692,6 +692,13 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(before, {path: path.read_bytes() for path in before})
             self.assertFalse((self.config / "host.json").exists())
 
+    def test_host_daemon_logs_to_its_private_state_folder(self):
+        plist = install.hosted.daemon(Path("/opt/motor/motor-host"), Path("/opt/motor/host.json"),
+                                      "/opt/motor/host-state")
+        self.assertEqual(plist["UserName"], "motorhost")
+        self.assertEqual(plist["StandardErrorPath"], "/opt/motor/host-state/motor-host.log")
+        self.assertEqual(plist["StandardOutPath"], plist["StandardErrorPath"])
+
     def test_host_account_creation_adds_both_channel_peers_to_group(self):
         hosted = install.hosted
         runner = SimpleNamespace(pw_uid=502)
