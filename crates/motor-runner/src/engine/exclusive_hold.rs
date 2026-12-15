@@ -5,6 +5,9 @@ use crate::hold::{Snapshot, State};
 // those slower starts when deciding whether another job fits.
 const SETUP_MARGIN_MS: u64 = 5 * 60 * 1_000;
 
+// Leave the macOS hold owner time to work before the hold expires.
+const MACOS_HOLD_WORK_MARGIN_MS: u64 = 30 * 60 * 1_000;
+
 #[derive(serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(super) enum VmHoldStatus {
@@ -150,8 +153,8 @@ impl Runner {
         let mut hold = self.core.hold.as_ref()?.lock().unwrap();
         let now = self.now();
         let mut check = RunHoldCheck::default();
-        let refusal = hold.admission_refusal(now, final_check.is_some(), || {
-            match self.pending_hold_fit(inner, request, now) {
+        let refusal = hold.admission_refusal(now, final_check.is_some(), |hold_expires_ms| {
+            match self.pending_hold_fit(inner, request, now, hold_expires_ms) {
                 Ok(fit) => {
                     check.fit = Some(fit);
                     true
@@ -173,6 +176,7 @@ impl Runner {
         inner: &Inner,
         request: &Run,
         now: u64,
+        hold_expires_ms: u64,
     ) -> Result<(u64, u64), Option<String>> {
         let (committed_end_ms, weight) = hold_commitments(inner)?;
         let committed_end_ms = committed_end_ms.ok_or(None)?;
@@ -188,8 +192,18 @@ impl Runner {
             )));
         }
 
-        let workspace = paths::request(request).caller_workspace_key.text();
         let config = &self.core.config;
+        if config.macos_instance()
+            && latest_end_ms
+                .checked_add(MACOS_HOLD_WORK_MARGIN_MS)
+                .is_none_or(|end_with_margin| end_with_margin > hold_expires_ms)
+        {
+            return Err(Some(format!(
+                "this job would end less than 30 minutes before the hold expires (latest end {latest_end_ms}, hold expires {hold_expires_ms}; Unix ms)"
+            )));
+        }
+
+        let workspace = paths::request(request).caller_workspace_key.text();
         if weight.saturating_add(VM_VCPUS) > config.max_weight
             || !inner.admission_saves.is_empty()
             || inner.restoring_reserve

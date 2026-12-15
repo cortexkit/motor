@@ -205,7 +205,7 @@ impl State {
         // writer can refresh the same hold or replace it without an observed gap.
         if self.refused_owner.as_ref().is_some_and(|owner| {
             self.honoured(now, &self.latest)
-                .is_none_or(|hold| &hold.owner != owner)
+                .is_none_or(|(hold, _)| &hold.owner != owner)
         }) {
             self.refused_owner = None;
             self.fleet_turn_until = now.saturating_add(FLEET_TURN);
@@ -214,15 +214,18 @@ impl State {
         self.latest.clone()
     }
 
-    fn honoured(&self, now: u64, snapshot: &Snapshot) -> Option<Hold> {
+    fn honoured(&self, now: u64, snapshot: &Snapshot) -> Option<(Hold, u64)> {
         if now < self.fleet_turn_until {
             return None;
         }
         let limit = self.window?.expiry_limit(now)?;
         let hold = snapshot.hold.as_ref()?;
-        let expiry = hold.expiry().ok()?.unix_timestamp_nanos();
-        (expiry > i128::from(now) * 1_000_000 && expiry <= i128::from(limit) * 1_000_000)
-            .then_some(hold.clone())
+        let expiry_ns = hold.expiry().ok()?.unix_timestamp_nanos();
+        if expiry_ns <= i128::from(now) * 1_000_000 || expiry_ns > i128::from(limit) * 1_000_000 {
+            return None;
+        }
+        let expiry_ms = u64::try_from(expiry_ns / 1_000_000).ok()?;
+        Some((hold.clone(), expiry_ms))
     }
 
     fn remove_grant(&mut self) {
@@ -259,7 +262,7 @@ impl State {
         } else {
             &snapshot
         };
-        let hold = self.honoured(now, snapshot);
+        let hold = self.honoured(now, snapshot).map(|(hold, _)| hold);
         match hold.as_ref() {
             Some(hold) if idle => {
                 if self.granted.as_ref() != Some(hold) {
@@ -276,13 +279,13 @@ impl State {
     }
 
     pub(crate) fn status(&mut self, now: u64) -> Option<String> {
-        self.admission_refusal(now, false, || false)
+        self.admission_refusal(now, false, |_| false)
     }
 
     /// None means no honoured hold; Some(false) is an honoured request that
     /// has not yet been granted.
     pub(crate) fn granted(&self, now: u64) -> Option<bool> {
-        let hold = self.honoured(now, &self.latest)?;
+        let (hold, _) = self.honoured(now, &self.latest)?;
         Some(self.granted.as_ref() == Some(&hold))
     }
 
@@ -298,15 +301,15 @@ impl State {
         &mut self,
         now: u64,
         record_refusal: bool,
-        allow_pending: impl FnOnce() -> bool,
+        allow_pending: impl FnOnce(u64) -> bool,
     ) -> Option<String> {
         let hold = self.honoured(now, &self.latest);
-        if hold.as_ref() != self.granted.as_ref() {
+        if hold.as_ref().map(|(hold, _)| hold) != self.granted.as_ref() {
             self.remove_grant();
         }
-        let hold = hold?;
+        let (hold, expiry_ms) = hold?;
         let granted = self.granted.as_ref() == Some(&hold);
-        if !granted && allow_pending() {
+        if !granted && allow_pending(expiry_ms) {
             return None;
         }
         if record_refusal {

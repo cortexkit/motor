@@ -32,8 +32,9 @@ Symlinks, non-regular files, files larger than 4 KiB and malformed holds are
 ignored, with invalid content logged once.
 
 While a hold waits, a new job may use a free VM slot only if it cannot delay
-the hold. The new job's time limit plus a setup allowance must fit before the
-latest deadline of the running jobs, which all need explicit time limits.
+the hold. The new job's time limit plus a setup allowance must end no later than
+the latest deadline of the running jobs, which all need explicit time limits, and
+at least 30 minutes before the hold expires.
 `motor-host` reports the runner's finish-by time as `accept_until_ms`. A granted
 hold alone reports zero free capacity without marking the host as draining.
 If a placement races a granted hold, it can be refused before upload as a

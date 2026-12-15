@@ -97,10 +97,14 @@ fn write_hold(runner: &Runner) {
 }
 
 fn write_hold_for(runner: &Runner, owner: &str) {
+    write_hold_expiring(runner, owner, "2026-01-01T04:00:00Z");
+}
+
+fn write_hold_expiring(runner: &Runner, owner: &str, expires_at: &str) {
     let paths = runner.config().macos_hold_paths.as_ref().unwrap();
     fs::write(
         paths.0.join("hold.json"),
-        serde_json::json!({"owner": owner, "expires_at": "2026-01-01T04:00:00Z"}).to_string(),
+        serde_json::json!({"owner": owner, "expires_at": expires_at}).to_string(),
     )
     .unwrap();
 }
@@ -169,6 +173,16 @@ fn hold_refusal_detail(runner: &Runner, request: Run) -> String {
 
 #[test]
 fn pending_hold_admits_short_job_into_free_slot() {
+    assert_pending_hold_admits_short_job("2026-01-01T04:30:00Z");
+}
+
+#[test]
+fn pending_hold_admits_job_ending_exactly_30_minutes_before_expiry() {
+    // The job's five-minute timeout and five minutes of setup put its latest end at 03:40 UTC.
+    assert_pending_hold_admits_short_job("2026-01-01T04:10:00Z");
+}
+
+fn assert_pending_hold_admits_short_job(expires_at: &str) {
     let f = Fixture::new();
     let mut long = macos_request(&f);
     long.timeout = Some(70 * 60);
@@ -182,7 +196,7 @@ fn pending_hold_admits_short_job_into_free_slot() {
     let runner = Runner::open_with_backend(config(&f), Box::new(backend)).unwrap();
     submit(&f, &runner, &long);
     wait_for(&runner, || running(&runner, long.job_id));
-    write_hold(&runner);
+    write_hold_expiring(&runner, "nightly-check", expires_at);
     runner.tick().unwrap();
     assert!(!granted(&runner));
 
@@ -193,6 +207,31 @@ fn pending_hold_admits_short_job_into_free_slot() {
     finish_short.send(()).unwrap();
     wait_for(&runner, || finished(&runner, short.job_id));
     assert!(!granted(&runner));
+    finish_long.send(()).unwrap();
+    wait_for(&runner, || granted(&runner));
+}
+
+#[test]
+fn pending_hold_refuses_job_ending_less_than_30_minutes_before_expiry() {
+    let f = Fixture::new();
+    let mut long = macos_request(&f);
+    long.timeout = Some(70 * 60);
+    let (finish_long, receive_long) = mpsc::channel();
+    let backend = HoldBackend(Mutex::new(BTreeMap::from([(long.job_id, receive_long)])));
+    let runner = Runner::open_with_backend(config(&f), Box::new(backend)).unwrap();
+    submit(&f, &runner, &long);
+    wait_for(&runner, || running(&runner, long.job_id));
+    write_hold_expiring(&runner, "nightly-check", "2026-01-01T04:09:59.999Z");
+    runner.tick().unwrap();
+    assert!(!granted(&runner));
+
+    let short = other_workspace_request(&f, Some(5 * 60));
+    let detail = hold_refusal_detail(&runner, short);
+    assert_eq!(
+        detail,
+        "runner_draining: this job would end less than 30 minutes before the hold expires (latest end 1767238800000, hold expires 1767240599999; Unix ms)"
+    );
+
     finish_long.send(()).unwrap();
     wait_for(&runner, || granted(&runner));
 }
