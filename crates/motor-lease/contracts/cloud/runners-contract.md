@@ -1538,8 +1538,10 @@ has room now, or 422 `no_host_fits` with both ceilings counting registered hosts
 ceiling could ever fit it.
 
 **Order.** The budget candidate is computed first, exactly as for hosts; below 10 seconds the
-lease is 402 `budget_exhausted` and no Boat call is made. While the shared Boat breaker is open
-(after a Boat 429 or 503), the lease is 503 `no_capacity` at once with that wait as Retry-After.
+lease is 402 `budget_exhausted` and no Boat call is made. After Boat refuses a create with 402
+or returns 429 or 503, the shared gate refuses new Boat placements with 503 `no_capacity` and
+the remaining wait as Retry-After. A billing or start-limit refusal on create does not pause
+setup or status checks on machines already started.
 Then, in one transaction that computes the budget candidate again (402 `budget_exhausted` below
 10 seconds), a provisioning record keyed by `job_id` claims a pool slot. A sandbox records the
 `workspace_key_hash` of the lease last booked on it; an entry with no recorded workspace matches
