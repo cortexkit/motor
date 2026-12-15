@@ -1391,17 +1391,14 @@ impl Snapshots {
             if git(&snapshot.path, &missing)?.is_empty() {
                 continue;
             }
-            let mut refs = Refs {
-                path: snapshot.path.clone(),
-                names: Vec::new(),
-            };
+            let index = manifests.len() as u32;
+            let mut refs = Refs::new(&self.spool.0, index, snapshot)?;
             refs.add(format!("refs/ck-motor/{id}/snapshot"), &snapshot.commit)?;
             if let Some(tip) = &snapshot.tip {
                 if !held.contains(tip) {
                     refs.add(format!("refs/ck-motor/{id}/tip"), tip)?;
                 }
             }
-            let index = manifests.len() as u32;
             let path = self.spool.0.join(format!("bundle-{index}"));
             let mut parents = vec![snapshot.commit.clone()];
             for commit in &excluded {
@@ -1424,7 +1421,7 @@ impl Snapshots {
                     &snapshot.path,
                     &["rev-parse", &format!("{}^{{tree}}", snapshot.commit)],
                 )?;
-                let mut anchor = command(&snapshot.path);
+                let mut anchor = refs.command();
                 anchor.envs(SNAPSHOT_IDENTITY).arg("commit-tree").arg(tree);
                 for parent in parents {
                     anchor.args(["-p", &parent]);
@@ -1433,13 +1430,13 @@ impl Snapshots {
                 let commit = output(&mut anchor)?;
                 refs.add(format!("refs/ck-motor/{id}/delta"), &commit)?;
             }
-            let mut cmd = command(&snapshot.path);
+            let mut cmd = refs.command();
             cmd.args(["bundle", "create"]).arg(&path).args(&refs.names);
             for commit in excluded {
                 cmd.arg(format!("^{commit}"));
             }
             output(&mut cmd)?;
-            refs.clear()?;
+            drop(refs);
             let mut file = File::open(path)?;
             let length = file.metadata()?.len();
             let mut digest = Sha256::new();
@@ -1841,22 +1838,65 @@ struct Refs {
     names: Vec<String>,
 }
 impl Refs {
-    fn add(&mut self, name: String, commit: &str) -> io::Result<()> {
-        self.names.push(name.clone());
-        git(&self.path, &["update-ref", &name, commit])?;
-        Ok(())
-    }
-    fn clear(&mut self) -> io::Result<()> {
-        for name in &self.names {
-            git(&self.path, &["update-ref", "-d", name])?;
+    fn new(spool: &Path, index: u32, snapshot: &Snapshot) -> io::Result<Self> {
+        // The caller's Git commands must never see or race the bundle refs.
+        let path = spool.join(format!("bundle-repo-{index}-{}", Uuid::now_v7()));
+        fs::create_dir(&path)?;
+        let refs = Self {
+            path,
+            names: Vec::new(),
+        };
+        let object_format = if snapshot.commit.len() == 64 {
+            "--object-format=sha256"
+        } else {
+            "--object-format=sha1"
+        };
+        output(
+            refs.command()
+                .args(["init", "--bare", "-q", "--template=", object_format]),
+        )?;
+
+        let common = PathBuf::from(git(
+            &snapshot.path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?);
+        let objects = common.join("objects");
+        let objects = text(&objects)?;
+        if objects.contains('\n') {
+            return Err(io::Error::other("newline in Git object directory path"));
         }
-        self.names.clear();
+        fs::write(
+            refs.path.join("objects/info/alternates"),
+            format!("{objects}\n"),
+        )?;
+        match fs::copy(common.join("shallow"), refs.path.join("shallow")) {
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        Ok(refs)
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = command(&self.path);
+        cmd.env_remove("GIT_OBJECT_DIRECTORY").args([
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ]);
+        cmd
+    }
+
+    fn add(&mut self, name: String, commit: &str) -> io::Result<()> {
+        output(self.command().args(["update-ref", &name, commit]))?;
+        self.names.push(name);
         Ok(())
     }
 }
 impl Drop for Refs {
     fn drop(&mut self) {
-        let _ = self.clear();
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -2402,8 +2442,114 @@ mod tests {
         let root = build_snapshots(&checkout, &checkout, &spool);
         let feature = build_snapshots(&linked, &checkout, &spool);
         assert_ne!(feature.main.commit, head);
-        assert_eq!(root.main.tip, Some(head));
+        assert_eq!(root.main.tip.as_ref(), Some(&head));
         assert_eq!(feature.main.tip, root.main.tip);
+
+        fs::write(checkout.join("source.txt"), "feature work\n").unwrap();
+        let root = build_snapshots(&checkout, &checkout, &spool);
+        assert_eq!(feature.main.commit, root.main.commit);
+        let id = Uuid::now_v7();
+        let mut heads = vec![
+            format!("{} refs/ck-motor/{id}/snapshot", root.main.commit),
+            format!("{head} refs/ck-motor/{id}/tip"),
+        ];
+        heads.sort_unstable();
+        for snapshots in [root, feature] {
+            assert_eq!(snapshots.bundle(id, &[]).unwrap().len(), 1);
+            let path = snapshots.spool.0.join("bundle-0");
+            let listed = git(&checkout, &["bundle", "list-heads", text(&path).unwrap()]).unwrap();
+            let mut listed: Vec<_> = listed.lines().collect();
+            listed.sort_unstable();
+            assert_eq!(listed, heads);
+        }
+    }
+
+    #[test]
+    fn dirty_snapshot_bundles_with_read_only_caller_refs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(PathBuf, fs::Permissions);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                fs::set_permissions(&self.0, self.1.clone()).unwrap();
+            }
+        }
+
+        let (scratch, checkout, spool, head) = repository();
+        git(&checkout, &["branch", "-m", "main"]).unwrap();
+        fs::write(checkout.join("source.txt"), "dirty\n").unwrap();
+        let common = git(
+            &checkout,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .unwrap();
+        let refs = Path::new(&common).join("refs");
+        let original = fs::metadata(&refs).unwrap().permissions();
+        let read_only = fs::Permissions::from_mode(original.mode() & !0o222);
+        let restore = RestorePermissions(refs, original);
+        fs::set_permissions(&restore.0, read_only).unwrap();
+
+        let snapshots = build_snapshots(&checkout, &checkout, &spool);
+        assert_ne!(snapshots.main.commit, head);
+        let id = Uuid::now_v7();
+        assert_eq!(snapshots.bundle(id, &[]).unwrap().len(), 1);
+        let mirror = scratch.join("mirror");
+        fs::create_dir(&mirror).unwrap();
+        git(&mirror, &["init", "--bare", "-q"]).unwrap();
+        let path = snapshots.spool.0.join("bundle-0");
+        git(&mirror, &["bundle", "verify", text(&path).unwrap()]).unwrap();
+        assert!(git(&checkout, &["for-each-ref", "refs/ck-motor/"])
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(fs::read_dir(&snapshots.spool.0).unwrap().count(), 1);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(snapshots.bundle(id, &[]).is_err());
+        assert_eq!(fs::read_dir(&snapshots.spool.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn dirty_snapshot_bundles_from_shallow_checkout() {
+        let (scratch, checkout, spool, head) = repository();
+        fs::write(checkout.join("source.txt"), "second commit\n").unwrap();
+        let tip = prepare_commit(&checkout, &head);
+        git(&checkout, &["reset", "--hard", &tip]).unwrap();
+        let shallow = scratch.join("shallow");
+        git(
+            &checkout,
+            &[
+                "clone",
+                "--depth=1",
+                "--no-local",
+                ".",
+                text(&shallow).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            git(&shallow, &["rev-parse", "--is-shallow-repository"]).unwrap(),
+            "true"
+        );
+        fs::write(shallow.join("source.txt"), "dirty\n").unwrap();
+        let snapshots = build_snapshots(&shallow, &shallow, &spool);
+        assert_ne!(snapshots.main.commit, tip);
+        let id = Uuid::now_v7();
+        assert_eq!(snapshots.bundle(id, &[]).unwrap().len(), 1);
+        let path = snapshots.spool.0.join("bundle-0");
+        assert_eq!(
+            git(
+                &shallow,
+                &[
+                    "bundle",
+                    "list-heads",
+                    text(&path).unwrap(),
+                    &format!("refs/ck-motor/{id}/snapshot"),
+                ],
+            )
+            .unwrap(),
+            format!("{} refs/ck-motor/{id}/snapshot", snapshots.main.commit)
+        );
     }
 
     #[test]
@@ -2445,11 +2591,59 @@ mod tests {
             git(&mirror, &["show", &format!("{feature}:Cargo.lock")]).unwrap(),
             "# unmerged lockfile"
         );
-        let held = [RepositoryCandidates {
+        let held_feature = [RepositoryCandidates {
             repository: snapshots.main.repository.clone(),
             commits: vec![feature],
         }];
-        assert_eq!(snapshots.bundle(Uuid::now_v7(), &held).unwrap().len(), 1);
+        assert_eq!(
+            snapshots
+                .bundle(Uuid::now_v7(), &held_feature)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        fs::write(checkout.join("source.txt"), "previous edit\n").unwrap();
+        let previous = build_snapshots(&checkout, &checkout, &spool).main.commit;
+        fs::write(checkout.join("source.txt"), "current edit\n").unwrap();
+        let snapshots = build_snapshots(&checkout, &checkout, &spool);
+        let held = [held(&snapshots.main.repository, &[&previous])];
+        let id = Uuid::now_v7();
+        assert_eq!(snapshots.bundle(id, &held).unwrap().len(), 1);
+        let path = snapshots.spool.0.join("bundle-0");
+        let path = text(&path).unwrap();
+        git(
+            &mirror,
+            &[
+                "fetch",
+                text(&checkout).unwrap(),
+                &format!("{previous}:refs/held"),
+            ],
+        )
+        .unwrap();
+        git(&mirror, &["bundle", "verify", path]).unwrap();
+        git(&mirror, &["fetch", path, "refs/ck-motor/*:refs/ck-motor/*"]).unwrap();
+
+        let delta_ref = format!("refs/ck-motor/{id}/delta");
+        let anchor = git(&mirror, &["rev-parse", &delta_ref]).unwrap();
+        let snapshot = &snapshots.main.commit;
+        let listed = git(&mirror, &["bundle", "list-heads", path]).unwrap();
+        assert_eq!(
+            listed.lines().map(str::to_owned).collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                format!("{snapshot} refs/ck-motor/{id}/snapshot"),
+                format!("{reviewed} refs/ck-motor/{id}/tip"),
+                format!("{anchor} {delta_ref}"),
+            ])
+        );
+        assert_eq!(
+            git(&mirror, &["show", "-s", "--format=%T%n%P%n%s", &anchor]).unwrap(),
+            format!(
+                "{}\n{snapshot} {previous}\nck-motor transport reachability",
+                snapshots.main.tree_hash,
+            )
+        );
+        assert!(git(&checkout, &["cat-file", "-e", &anchor]).is_err());
     }
 
     #[test]
