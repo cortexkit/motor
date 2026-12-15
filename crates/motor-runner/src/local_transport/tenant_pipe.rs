@@ -10,8 +10,8 @@ use tokio::{net::windows::named_pipe::NamedPipeServer, sync::Mutex};
 use windows_sys::Win32::{
     Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE},
     Security::{
-        Authorization::ConvertStringSidToSidW, EqualSid, GetTokenInformation, TokenGroups, PSID,
-        SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY,
+        Authorization::ConvertStringSidToSidW, EqualSid, GetTokenInformation, TokenGroups,
+        TokenUser, PSID, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
     },
     System::{
         Pipes::GetNamedPipeClientProcessId,
@@ -23,8 +23,10 @@ use windows_sys::Win32::{
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
 
-/// Local tenant listener that yields only clients with the configured enabled
-/// service SID in their process token groups.
+/// Local tenant listener that yields only clients whose process token carries
+/// the configured service SID: as the token user (a service running as its
+/// virtual account, `NT SERVICE\<name>`) or as an enabled group (a service
+/// running as another account with an unrestricted service SID).
 pub struct TenantPipe {
     name: PathBuf,
     sid: String,
@@ -94,10 +96,34 @@ fn client_has_service_sid(pipe: &NamedPipeServer, sid: &str) -> io::Result<bool>
     if unsafe { ConvertStringSidToSidW(encoded_sid.as_ptr(), &mut expected) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    token_has_group(&token, LocalSid(expected))
+    let expected = LocalSid(expected);
+    Ok(token_user_is(&token, &expected)? || token_has_group(&token, &expected)?)
 }
 
-fn token_has_group(token: &OwnedHandle, sid: LocalSid) -> io::Result<bool> {
+fn token_user_is(token: &OwnedHandle, sid: &LocalSid) -> io::Result<bool> {
+    let mut required = 0;
+    let token = token.as_raw_handle();
+    if unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut required) } != 0
+        || io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        || (required as usize) < size_of::<TOKEN_USER>()
+    {
+        return Err(io::Error::other("cannot size client token user"));
+    }
+    // TOKEN_USER is followed by the SID it points to, so keep pointer alignment.
+    let mut buffer = vec![0usize; (required as usize).div_ceil(size_of::<usize>())];
+    let mut written = 0;
+    let user = buffer.as_mut_ptr();
+    if unsafe { GetTokenInformation(token, TokenUser, user.cast(), required, &mut written) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (written as usize) < size_of::<TOKEN_USER>() {
+        return Err(io::Error::other("invalid client token user length"));
+    }
+    let user = unsafe { user.cast::<TOKEN_USER>().read() };
+    Ok(unsafe { EqualSid(user.User.Sid, sid.0) } != 0)
+}
+
+fn token_has_group(token: &OwnedHandle, sid: &LocalSid) -> io::Result<bool> {
     let mut required = 0;
     let token = token.as_raw_handle();
     if unsafe { GetTokenInformation(token, TokenGroups, null_mut(), 0, &mut required) } != 0

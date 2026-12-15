@@ -50,18 +50,12 @@ impl FixtureService {
         let command = format!("\"{}\" --ignored --exact {PROBE_TEST}", exe.display());
         // CreateService fails if a service of this name already exists. Never
         // stop, reconfigure or delete a deployed MotorHost service.
-        sc(&[
-            "create",
-            SERVICE,
-            "binPath=",
-            &command,
-            "start=",
-            "demand",
-            "obj=",
-            r"NT AUTHORITY\LocalService",
-        ])
-        .expect("requires a disposable Windows machine where MotorHost is not installed");
+        sc(&["create", SERVICE, "binPath=", &command, "start=", "demand"])
+            .expect("requires a disposable Windows machine where MotorHost is not installed");
         let service = Self;
+        // Run it as the installer does: as its own virtual account, whose token
+        // user (not a group) is the MotorHost service SID.
+        sc(&["config", SERVICE, "obj=", r"NT SERVICE\MotorHost"]).unwrap();
         sc(&["sidtype", SERVICE, "unrestricted"]).unwrap();
         service
     }
@@ -135,12 +129,12 @@ async fn operator_windows_vm_pipe_refuses_a_second_first_instance() {
 
 #[tokio::test]
 #[ignore = "requires LocalSystem on native Windows and no deployed MotorHost service"]
-async fn operator_windows_vm_pipe_checks_enabled_motorhost_group_before_reading() {
+async fn operator_windows_vm_pipe_checks_motorhost_service_identity_before_reading() {
     let path = pipe_name();
     let sid = motorhost_sid();
     let channel = TenantPipe::bind(path.clone(), &sid).unwrap();
     // The DACL lets SYSTEM try to connect. Unlike the fixture service below,
-    // this process does not have the MotorHost service group in its token.
+    // this process's token carries no MotorHost service SID.
     let mut unlisted = ClientOptions::new().open(&path).unwrap();
     let server = tokio::spawn(async move {
         let mut listed = channel.accept().await.unwrap();
