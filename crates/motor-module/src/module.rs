@@ -161,6 +161,8 @@ pub(crate) const RETURN_CHUNKED_CAPABILITY: &str =
 
 /// The name the CortexKit apps and `ck` show for this module instead of its id.
 pub const DISPLAY_NAME: &str = "Remote Builds";
+/// Lucide icon name the apps show beside the module.
+pub const ICON: &str = "hammer";
 
 /// The project's own name, which the desktop Settings page shows under
 /// [`DISPLAY_NAME`].
@@ -216,6 +218,8 @@ fn build_manifest(module_id: &str, config: Option<&Config>) -> ModuleManifest {
         .expect("the display name is a valid constant")
         .module_name(Some(MODULE_NAME.into()))
         .expect("the module name is a valid constant")
+        .icon(ICON)
+        .expect("the icon is a valid constant")
         .trust_tier(Some(TrustTier::FirstParty))
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .capabilities(Some(capabilities(config)))
