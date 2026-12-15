@@ -10745,7 +10745,27 @@ impl Runner {
         if let Some(exit) = self.core.inner.lock().unwrap().exit_statuses.get(&id) {
             status = Ok(*exit);
         }
-        if let Err(error) = &status {
+        let log = self.job_log(id);
+        let vm_interruption = status
+            .as_ref()
+            .err()
+            .and_then(backend::VmInterruption::from_error);
+        #[cfg(unix)]
+        let macos_cancelled =
+            self.core.config.macos_instance() && self.core.config.macos_runtime.cancelled(id);
+        let stopped_by_runner = match vm_interruption {
+            // Kill intent is persisted before the liveness check and signal.
+            // An agent failure in that gap must not be reported as a stop.
+            Some(_) if matches!(job.kill, Some((Killed::Deadline, _))) => log
+                .deadline_signalled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            // The caller can interrupt macOS output before it gets the job log
+            // lock to persist Cancel. The runtime has already recorded it.
+            #[cfg(unix)]
+            Some(backend::VmInterruption::Macos) => macos_cancelled,
+            _ => false,
+        };
+        if let Some(error) = status.as_ref().err().filter(|_| !stopped_by_runner) {
             if let Err(write_error) = self.output(
                 id,
                 OutputStream::Stderr,
@@ -10824,7 +10844,6 @@ impl Runner {
             None => (return_result, returned),
         };
         self.finish_step(id, &job.kill, "returned files collected", finish_started);
-        let log = self.job_log(id);
         // The last persistence error, logged at WARN only when it changes.
         let mut failing: Option<String> = None;
         let (mut inner, success) = loop {
@@ -10854,15 +10873,14 @@ impl Runner {
                 && lock_check.is_ok()
                 && writer_stats.is_ok()
                 && status.as_ref().is_ok_and(|s| s.success());
-            let monitoring_error = status.as_ref().err().map(ToString::to_string);
-            #[cfg(unix)]
-            let macos_cancelled =
-                self.core.config.macos_instance() && self.core.config.macos_runtime.cancelled(id);
-            #[cfg(not(unix))]
-            let macos_cancelled = false;
+            let monitoring_error = status
+                .as_ref()
+                .err()
+                .filter(|_| !stopped_by_runner)
+                .map(ToString::to_string);
             let outcome = match &status {
                 Ok(s) => s.wire(),
-                Err(_) if macos_cancelled => Outcome::Cancelled,
+                Err(_) if stopped_by_runner => Outcome::Cancelled,
                 Err(_) => Outcome::OutcomeUnknown,
             };
             let mut finished = inner.jobs[&id].clone();
@@ -10871,10 +10889,7 @@ impl Runner {
                 finished.remote_cache_totals = remote_cache_totals;
             }
             #[cfg(unix)]
-            if self.core.config.macos_instance()
-                && finished.kill.is_none()
-                && self.core.config.macos_runtime.cancelled(id)
-            {
+            if finished.kill.is_none() && macos_cancelled {
                 finished.kill = Some((Killed::Cancel, self.now()));
             }
             if let Some(mut result) = return_result.clone() {

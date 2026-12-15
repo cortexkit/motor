@@ -525,12 +525,13 @@ struct Transport {
 }
 impl Transport {
     fn check(&self) -> io::Result<()> {
-        if self.control.abandoned.load(Ordering::Acquire)
-            || self.control.cancel.load(Ordering::Acquire) == 2
-        {
+        if self.control.abandoned.load(Ordering::Acquire) {
             return Err(io::Error::other(
                 "Windows VM destroyed by cancellation or owner drop",
             ));
+        }
+        if self.control.cancel.load(Ordering::Acquire) == 2 {
+            return Err(io::Error::other(backend::VmInterruption::WindowsHardStop));
         }
         self.bounds.check(self.clock.now())
     }

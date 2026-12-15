@@ -1,6 +1,7 @@
 //! Durable VM ownership, serialized admission, and conservative restart recovery.
 use super::{fs::Dir, Cancellation, Control, ScopedLock, Staging, Tools, PREP_TIMEOUT};
 use crate::{
+    backend::VmInterruption,
     engine::Config,
     storage::{atomic_json, invalid},
 };
@@ -123,6 +124,7 @@ pub(super) struct Owned {
 pub(super) struct Entry {
     pub owned: Mutex<Owned>,
     pub cancel: Cancellation,
+    runner_interrupted: AtomicBool,
     pub active: AtomicBool,
     pub failed: AtomicBool,
     cleanup: Mutex<()>,
@@ -142,6 +144,7 @@ impl Entry {
                 helper: None,
             }),
             cancel: Cancellation::default(),
+            runner_interrupted: AtomicBool::new(false),
             active: AtomicBool::new(active),
             failed: AtomicBool::new(false),
             cleanup: Mutex::new(()),
@@ -152,7 +155,14 @@ impl Entry {
     }
     pub fn check(&self) -> io::Result<()> {
         if self.cancel.0.load(Ordering::Acquire) {
-            Err(invalid("macOS job cancelled"))
+            if self.runner_interrupted.load(Ordering::Relaxed) {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    VmInterruption::Macos,
+                ))
+            } else {
+                Err(invalid("macOS job cancelled"))
+            }
         } else {
             Ok(())
         }
@@ -160,8 +170,13 @@ impl Entry {
     /// Cancels the job. A cancel either lands before the build disk's
     /// publication commits, which then publishes nothing, or waits for it to
     /// finish; returns whether the disk was already published.
-    pub fn cancel_job(&self) -> bool {
+    pub fn cancel_job(&self, runner_requested: bool) -> bool {
         let published = self.publication.lock().unwrap();
+        // A later stop request cannot claim an interruption already caused by
+        // cleanup or loss of the execution owner.
+        if runner_requested && !self.cancel.0.load(Ordering::Relaxed) {
+            self.runner_interrupted.store(true, Ordering::Relaxed);
+        }
         self.cancel.cancel();
         *published
     }
@@ -428,7 +443,7 @@ impl Runtime {
     pub fn cancel(&self, id: Uuid) {
         self.cancelled.lock().unwrap().insert(id);
         if let Some(entry) = self.entry(id) {
-            if entry.cancel_job() {
+            if entry.cancel_job(true) {
                 tracing::info!(job_id = %id, "cancel arrived after the build disk was published");
             }
         }
@@ -436,7 +451,7 @@ impl Runtime {
     pub fn interrupt(&self, id: Uuid) {
         if let Some(entry) = self.entry(id) {
             self.cancelled.lock().unwrap().insert(id);
-            entry.cancel_job();
+            entry.cancel_job(true);
         }
     }
     pub fn cancelled(&self, id: Uuid) -> bool {

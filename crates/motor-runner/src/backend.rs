@@ -335,6 +335,30 @@ pub(crate) trait Execution: Send {
     fn reap(&self);
 }
 
+/// The VM transport stopped in response to local cancellation, rather than
+/// losing the guest session on its own. This is not a guest exit status.
+#[derive(Debug)]
+pub(crate) enum VmInterruption {
+    #[cfg(unix)]
+    Macos,
+    WindowsHardStop,
+}
+impl VmInterruption {
+    pub(crate) fn from_error(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+impl std::fmt::Display for VmInterruption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            #[cfg(unix)]
+            Self::Macos => "output_incomplete: macOS job cancelled",
+            Self::WindowsHardStop => "Windows VM destroyed by cancellation or owner drop",
+        })
+    }
+}
+impl std::error::Error for VmInterruption {}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ExecutionOutcome {
     Unix(ExitStatus),

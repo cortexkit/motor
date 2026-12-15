@@ -13,6 +13,26 @@ fn transport(root: &Path, running: bool) -> (Transport, UnixStream) {
     let entry = runtime
         .begin(root, Uuid::now_v7(), "/Users/test/repo")
         .unwrap();
+    transport_for_entry(entry, running)
+}
+
+pub(crate) fn running_test_session(
+    config: &Config,
+    request: &motor_protocol::Run,
+) -> (impl FnOnce() -> io::Result<ExecutionOutcome>, UnixStream) {
+    let entry = config
+        .macos_runtime
+        .begin(&config.state_root, request.job_id, &request.workspace_key)
+        .unwrap();
+    let (mut transport, peer) = transport_for_entry(entry, true);
+    let wait = move || {
+        let (tx, _rx) = mpsc::sync_channel(4);
+        run_output(&mut transport, &tx, &tx).map(|(outcome, _)| outcome)
+    };
+    (wait, peer)
+}
+
+fn transport_for_entry(entry: Arc<Entry>, running: bool) -> (Transport, UnixStream) {
     let (socket, peer) = UnixStream::pair().unwrap();
     socket.set_nonblocking(true).unwrap();
     let mut protocol = Protocol::with_profile(Profile::Macos, NONCE).unwrap();
@@ -529,8 +549,9 @@ fn blocked_output_and_unresponsive_agent_both_observe_cancel_within_two_seconds(
             }
         }
         let now = Instant::now();
-        entry.cancel.cancel();
-        assert!(worker.join().unwrap().is_err());
+        entry.cancel_job(false);
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(backend::VmInterruption::from_error(&error).is_none());
         assert!(now.elapsed() < Duration::from_secs(2));
         drop(rx);
         drop(peer);

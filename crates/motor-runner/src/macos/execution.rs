@@ -669,7 +669,7 @@ struct VmExecution {
 }
 impl Drop for VmExecution {
     fn drop(&mut self) {
-        self.entry.cancel_job();
+        self.entry.cancel_job(false);
     }
 }
 impl Execution for VmExecution {
@@ -686,7 +686,7 @@ impl Execution for VmExecution {
             .ok_or_else(|| invalid("macOS output already taken"))
     }
     fn abort(&self) -> io::Result<()> {
-        self.entry.cancel_job();
+        self.entry.cancel_job(false);
         Ok(())
     }
     fn wait(&mut self) -> io::Result<ExecutionOutcome> {
@@ -695,7 +695,7 @@ impl Execution for VmExecution {
             .unwrap_or_else(|_| Err(invalid("macOS I/O worker stopped: output_incomplete")))
     }
     fn reap(&self) {
-        self.entry.cancel_job();
+        self.entry.cancel_job(false);
         if let Some(thread) = self.thread.lock().unwrap().take() {
             let _ = thread.join();
         }
@@ -1011,10 +1011,14 @@ fn forward_output(
     let mut diagnostics = DiagnosticLines::default();
     let mut released = false;
     loop {
-        match transport
-            .receive()
-            .map_err(|e| invalid(format!("output_incomplete: {e}")))?
-        {
+        let frame = transport.receive().map_err(|error| {
+            if backend::VmInterruption::from_error(&error).is_some() {
+                error
+            } else {
+                invalid(format!("output_incomplete: {error}"))
+            }
+        })?;
+        match frame {
             Frame::Output { stream, bytes } => {
                 if stream == Stream::Stderr {
                     diagnostics.push(&bytes, |line| match line {
@@ -1195,7 +1199,7 @@ struct Transport {
 
 #[cfg(test)]
 #[path = "execution_tests.rs"]
-mod tests;
+pub(super) mod tests;
 impl Transport {
     fn pause(&self) -> io::Result<()> {
         self.entry.check()?;

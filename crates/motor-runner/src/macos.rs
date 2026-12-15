@@ -26,6 +26,8 @@ mod lifecycle;
 mod preflight;
 mod process;
 mod source_seal;
+#[cfg(test)]
+pub(crate) use execution::tests::running_test_session;
 pub(crate) use execution::MacosBackend;
 pub(crate) use lifecycle::evict;
 pub(crate) use lifecycle::warm_disks;

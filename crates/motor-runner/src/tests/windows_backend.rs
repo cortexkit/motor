@@ -1977,6 +1977,36 @@ async fn windows_backend_silent_commands_have_no_agent_deadline_and_cancel_never
 }
 
 #[tokio::test]
+async fn windows_backend_deadline_hard_stop_does_not_require_agent_exit() {
+    let f = Fixture::new();
+    source(&f);
+    let (mut config, agent) = configure(&f, Fault::Silent, 0);
+    config.manual_tick = true;
+    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let (mut request, bytes) = request(&f);
+    request.timeout = Some(1);
+    f.submit(&runner, &request, &bytes);
+    runner.tick().unwrap();
+    phase(&agent, 5).await;
+
+    // The guest never answers Cancel. Advance past the command deadline and
+    // the soft-stop grace period so one scheduler pass requests a hard stop.
+    f.clock.fetch_add(3_000, Ordering::SeqCst);
+    runner.enforce_kills(std::time::Instant::now()).unwrap();
+    let id = request.job_id;
+    let t = terminal(&runner, id).await;
+    assert_eq!(t.outcome, Outcome::Cancelled);
+    assert_eq!(t.killed, Some(Killed::Deadline));
+    assert_eq!(t.refusal_detail(), None);
+    let job: Job = read_json(&runner.record_path(id)).unwrap();
+    assert_eq!(job.monitoring_error, None);
+    assert!(!runner.replay(id, 0).unwrap().iter().any(|frame| {
+        matches!(frame, Frame::Output(o) if String::from_utf8_lossy(&o.bytes.0).contains("outcome_unknown"))
+    }));
+    cleaned(runner.config(), id, &agent);
+}
+
+#[tokio::test]
 async fn windows_backend_cancel_during_boot_never_releases_command() {
     let f = Fixture::new();
     source(&f);

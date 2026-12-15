@@ -704,6 +704,106 @@ impl Backend for MacosTerminalBackend {
 }
 
 #[cfg(unix)]
+fn macos_running_session(
+    f: &Fixture,
+) -> (
+    Runner,
+    Uuid,
+    impl FnOnce() -> io::Result<backend::ExecutionOutcome>,
+    std::os::unix::net::UnixStream,
+) {
+    let mut config = platform_config(f, BackendKind::MacosVm);
+    config.manual_tick = true;
+    let runner = Runner::open_with_backend(config, Box::new(MacosTerminalBackend)).unwrap();
+    let mut request = macos_request(f);
+    request.timeout = Some(1);
+    runner.accept(request.clone()).unwrap();
+    let id = request.job_id;
+    {
+        let mut inner = runner.core.inner.lock().unwrap();
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.state = JobState::Running;
+        job.started_ms = Some(runner.now());
+        job.process = Some(platform::ProcessIdentity {
+            pid: 0,
+            start: 0,
+            unit: Some(id),
+        });
+        runner.save(job).unwrap();
+    }
+    let (wait, peer) = crate::macos::running_test_session(runner.config(), &request);
+    (runner, id, wait, peer)
+}
+
+#[cfg(unix)]
+fn assert_macos_stop(runner: &Runner, id: Uuid, reason: Killed) {
+    let job: Job = read_json(&runner.record_path(id)).unwrap();
+    let terminal = job.terminal.unwrap();
+    assert_eq!(terminal.outcome, Outcome::Cancelled);
+    assert_eq!(terminal.killed, Some(reason));
+    assert_eq!(job.monitoring_error, None);
+    assert_eq!(terminal.refusal_detail(), None);
+    assert!(!runner.replay(id, 0).unwrap().iter().any(|frame| {
+        matches!(frame, Frame::Output(o) if String::from_utf8_lossy(&o.bytes.0).contains("outcome_unknown"))
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_deadline_stop_does_not_report_unknown_without_agent_exit() {
+    let f = Fixture::new();
+    let (runner, id, wait, _peer) = macos_running_session(&f);
+    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    runner.enforce_kills(std::time::Instant::now()).unwrap();
+    runner.finish_execution(id, wait(), false).unwrap();
+    assert_macos_stop(&runner, id, Killed::Deadline);
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_caller_cancel_still_reports_cancel() {
+    let f = Fixture::new();
+    let (runner, id, wait, _peer) = macos_running_session(&f);
+    runner.cancel(id).unwrap();
+    runner.finish_execution(id, wait(), false).unwrap();
+    assert_macos_stop(&runner, id, Killed::Cancel);
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_missing_agent_exit_stays_unknown_even_if_deadline_has_elapsed() {
+    let f = Fixture::new();
+    let (runner, id, wait, peer) = macos_running_session(&f);
+    drop(peer);
+    let status = wait();
+    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    runner.enforce_kills(std::time::Instant::now()).unwrap();
+    runner.finish_execution(id, status, false).unwrap();
+    let job: Job = read_json(&runner.record_path(id)).unwrap();
+    assert_eq!(job.terminal.unwrap().outcome, Outcome::OutcomeUnknown);
+    assert!(job
+        .monitoring_error
+        .unwrap()
+        .contains("closed without Exit or Signal"));
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_deadline_stop_preserves_an_observed_signal() {
+    let f = Fixture::new();
+    let (runner, id, wait, mut peer) = macos_running_session(&f);
+    motor_winagent::write_frame(&mut peer, &motor_winagent::Frame::Signal { signal: 15 }).unwrap();
+    let status = wait();
+    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    runner.enforce_kills(std::time::Instant::now()).unwrap();
+    runner.finish_execution(id, status, true).unwrap();
+    let job: Job = read_json(&runner.record_path(id)).unwrap();
+    let terminal = job.terminal.unwrap();
+    assert_eq!(terminal.outcome, Outcome::Signal { signal: 15 });
+    assert_eq!(terminal.killed, Some(Killed::Deadline));
+}
+
+#[cfg(unix)]
 fn macos_terminal_after_workspace_scan(failed_scan: bool) -> TerminalRecord {
     use std::os::unix::process::ExitStatusExt;
     let f = Fixture::new();
