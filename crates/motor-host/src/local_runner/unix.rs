@@ -106,6 +106,7 @@ mod tests {
             job_channel: directory.join("j"),
             event_channel: directory.join("e"),
             admin_channel: directory.join("a"),
+            report_reservation: false,
         };
         let listeners: Vec<_> = [
             &settings.job_channel,

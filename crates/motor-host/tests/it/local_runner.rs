@@ -125,6 +125,7 @@ impl Fixture {
             job_channel: scratch.path().join("jobs"),
             event_channel: scratch.path().join("events"),
             admin_channel: scratch.path().join("admin"),
+            report_reservation: false,
         });
         // Even when the host storage latch is set, local admission must not
         // probe storage or refuse the job on storage grounds.
@@ -521,6 +522,7 @@ async fn operator_macos_tls_job_through_local_runner_channels() {
         job_channel: channels.join("jobs.sock"),
         event_channel: channels.join("events.sock"),
         admin_channel: channels.join("admin.sock"),
+        report_reservation: false,
     };
     settings.validate().unwrap();
     let (journal, snapshot) =

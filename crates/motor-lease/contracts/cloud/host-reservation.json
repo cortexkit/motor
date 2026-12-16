@@ -1,0 +1,241 @@
+{
+  "note": "TEST-ONLY signed Mac heartbeats through the broker: waiting with room, waiting without room, granted, released, explicit false refused, free capacity without a deadline refused, full drain during a reservation.",
+  "test_only_host_seed_hex": "3535353535353535353535353535353535353535353535353535353535353535",
+  "clock_ms": 1792195200456,
+  "host": {
+    "host_id": "host-mac-reservation",
+    "public_key_hex": "a6d2455ea3a5771aba9fcb037924114c92f9f325049f6b4269e739d9048bb869",
+    "endpoint": "reservation.example:7443",
+    "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "platform": "macos-arm64"
+  },
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 4,
+          "free_mem_mib": 6144,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "accept_until_ms": 1792195800456,
+          "reservation_active": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "1",
+          "CK-Signature": "a0568c47a0cd6c1e1292c65d887356e048fa50b791efd9fbd671e3479373c6326e387744d488a5231d0718ee8d144b8ed6a8dde357dd078af2fea614d3e27d06"
+        },
+        "body_bytes": "{\"free_vcpus\":4,\"free_mem_mib\":6144,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"accept_until_ms\":1792195800456,\"reservation_active\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\nc12653ea0f61934ee682e8a082559bf529d48e8066ac1c78c9c1a8adf2237490\n1792195200456\n1",
+      "reply": {
+        "status": 200,
+        "body": {
+          "ignored": [],
+          "closed_subjects": []
+        },
+        "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 0,
+          "free_mem_mib": 0,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "accept_until_ms": 1792195200456,
+          "reservation_active": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "2",
+          "CK-Signature": "43d04c42edde1ddfcc083c0c8e6c32bae95dddc1a4ac5344d7b877013d2485659f616eded4ad77ee8162886e99e259b7bd0dfcac3a0337c962c3629f6084b700"
+        },
+        "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"accept_until_ms\":1792195200456,\"reservation_active\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\n4f781c70103952606aabcdae87495cb7346b7d9f06e2f67a3a0b441b013a01ce\n1792195200456\n2",
+      "reply": {
+        "status": 200,
+        "body": {
+          "ignored": [],
+          "closed_subjects": []
+        },
+        "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 0,
+          "free_mem_mib": 0,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "reservation_active": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "3",
+          "CK-Signature": "c02d9cdc73c90db420e1625cc62b923ff04b2e1e00a59564b64471c13de847cfc7fa44c8d428c93e975093580523f332875a37837f8addeccd56352542c30707"
+        },
+        "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"reservation_active\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\nc2cb1d272ec12f53bc1975df78eb70ef983ca3359cdcbc258113fc53272775d7\n1792195200456\n3",
+      "reply": {
+        "status": 200,
+        "body": {
+          "ignored": [],
+          "closed_subjects": []
+        },
+        "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 8,
+          "free_mem_mib": 16384,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "4",
+          "CK-Signature": "87579e3d1c080bb61e0fed94965cb9159d76bbc6297a659f18d4f2ea325a37ab571d476f5aa9f2976e1ec048cf95382749d1f01145acc7be64709d8a2ccbfe0d"
+        },
+        "body_bytes": "{\"free_vcpus\":8,\"free_mem_mib\":16384,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\ne40f7045a5ab1234a1a56ab3915b19ac6c4c31baf8ff66fb9f2c1f916f257130\n1792195200456\n4",
+      "reply": {
+        "status": 200,
+        "body": {
+          "ignored": [],
+          "closed_subjects": []
+        },
+        "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 0,
+          "free_mem_mib": 0,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "reservation_active": false
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "5",
+          "CK-Signature": "20a1ab56956f64750f488b00d8050f43efadd496fe4427d002bd6081186f5583e289378a2a3745e1f55d2987662e0d1560aca9b93c85c2e472a161651e5a560d"
+        },
+        "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"reservation_active\":false}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\n749c227592fddd722aaf8dabead1ca4bcc83dca75705239757ee67078e911157\n1792195200456\n5",
+      "reply": {
+        "status": 400,
+        "body": {
+          "error": "bad_request",
+          "field": "reservation_active"
+        },
+        "body_bytes": "{\"error\":\"bad_request\",\"field\":\"reservation_active\"}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 8,
+          "free_mem_mib": 16384,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "reservation_active": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "6",
+          "CK-Signature": "1d14830f44ab8d0f4bf1c141e937d3ba4ae0be367e3b671e7a42957361544ef2f1e5ba20d11b91035555a2e663297ec99429a567439a5b5dae7326ac5bb59d0d"
+        },
+        "body_bytes": "{\"free_vcpus\":8,\"free_mem_mib\":16384,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"reservation_active\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\n8a6d0cc684c1b901e14372a727b8acb5bff2df15d38770db0208ed5e0b5e085d\n1792195200456\n6",
+      "reply": {
+        "status": 400,
+        "body": {
+          "error": "bad_request",
+          "field": "reservation_active"
+        },
+        "body_bytes": "{\"error\":\"bad_request\",\"field\":\"reservation_active\"}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 0,
+          "free_mem_mib": 0,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "draining": true,
+          "reservation_active": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "7",
+          "CK-Signature": "b8d4ecdc1723fc54793d888175622c5f985ad3f72d1ac1cc958a4514b436287598eee94c9924d6ff9825aff6d46bcb2a2c9924e9f4fb815452fea6dbdbb51402"
+        },
+        "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"draining\":true,\"reservation_active\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\n0c17074bec85cdfcd58395f8010be0e264e3fb7bbb61089b2f3858239ca83eb6\n1792195200456\n7",
+      "reply": {
+        "status": 200,
+        "body": {
+          "ignored": [],
+          "closed_subjects": [],
+          "draining": true
+        },
+        "body_bytes": "{\"ignored\":[],\"closed_subjects\":[],\"draining\":true}"
+      }
+    }
+  ]
+}

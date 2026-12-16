@@ -450,6 +450,25 @@ pub struct Heartbeat {
     pub tenant_disk: Vec<TenantDisk>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed_gone: Vec<String>,
+    /// Granted whole-machine reservation on a macOS host. Omitted otherwise.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "deserialize_reservation_active"
+    )]
+    pub reservation_active: bool,
+}
+
+fn deserialize_reservation_active<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "reservation_active must be true or omitted",
+        ))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -900,7 +900,7 @@ The exact body is:
 ```text
 {free_vcpus, free_mem_mib, queued, warm:[{tenant, workspace_key_hash, vm, busy?}],
  running:[{job_id, state, elapsed_ms}], healthy, draining?, revoked_ack?:[job_id,…], accept_until_ms?,
- tenant_disk?:[{tenant, disk_free_gib, disk_total_gib}], closed_gone?:[subject,…]}
+ tenant_disk?:[{tenant, disk_free_gib, disk_total_gib}], closed_gone?:[subject,…], reservation_active?:true}
 ```
 
 Integers are non-negative safe integers. `healthy` is boolean. `warm` and `running` each have at
@@ -908,13 +908,28 @@ most 64 entries. `state` is exactly `reserved`, `admitted` or `started`. The hea
 the host capacity snapshot, timestamped at broker receive time. `queued` is stored but does not
 affect placement.
 
-The optional member `draining` is boolean; absent and `false` mean the same. Apart from
-`revoked_ack`, `accept_until_ms`, `tenant_disk` and `closed_gone` described below, every other
-unknown body member is still refused.
-Only the latest accepted snapshot stored by PlacementDO
-controls draining: a delayed older heartbeat cannot set or clear it. The next accepted heartbeat
-that omits `draining` or sends `false` clears the drain.
+The broker refuses members outside the list above.
 
+Only a `macos-arm64` host sends `reservation_active: true`, from the **request** for a
+whole-machine GitHub build reservation through its grant. While waiting for running jobs to
+finish, it sends `accept_until_ms` and the actual free capacity, which can be zero. Once the
+reservation is granted, it omits `accept_until_ms` and reports zero free vCPUs and zero free
+memory. It omits the flag after release, cancellation or expiry and for ordinary maintenance.
+A value other than `true`, nonzero free capacity with the flag but no bound, or use on another
+platform returns 400 `bad_request` with `field: "reservation_active"`. The reply to a valid
+heartbeat never echoes this flag.
+
+This is an alert signal, not a drain or a broker queue reservation. It does not change placement,
+job accounting or the meaning of either drain field. The first accepted heartbeat with the flag
+starts the reservation clock. Waiting time counts toward the three-hour warning. Granting the
+reservation does not restart the clock. Only a newer accepted heartbeat without the flag or a new
+host generation resets it. A full maintenance drain still sends `draining: true` even during a
+reservation. Enable the sender only after the broker accepts the flag; stop sending it
+before reverting to a broker that does not. See `test-vectors/runners/host-reservation.json`.
+
+The optional member `draining` is boolean; absent and `false` mean the same. Only the latest
+accepted snapshot stored by PlacementDO controls draining: a delayed older heartbeat cannot set
+or clear it. The next accepted heartbeat that omits `draining` or sends `false` clears the drain.
 While that snapshot has `draining: true`, fleet placement treats the host as absent, including
 warm affinity, and ordinary Boat spill proceeds normally. A lease whose `placement_hint.host`
 names the draining host is a canary: the hint is binding, exactly as for `explicit_only`. It can

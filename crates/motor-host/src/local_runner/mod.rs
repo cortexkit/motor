@@ -104,8 +104,18 @@ impl Status {
         Ok(status)
     }
 
+    pub(crate) fn hold_granted(&self) -> bool {
+        matches!(self.hold, Some(Hold::Granted))
+    }
+
+    /// A whole-machine hold has been requested, whether it is still waiting
+    /// for running jobs to finish or already granted.
+    pub(crate) fn hold_active(&self) -> bool {
+        self.hold.is_some()
+    }
+
     fn placeable_slots(&self) -> u64 {
-        if matches!(self.hold, Some(Hold::Granted)) {
+        if self.hold_granted() {
             0
         } else {
             u64::from(self.slots_free)

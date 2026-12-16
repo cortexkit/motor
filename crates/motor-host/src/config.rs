@@ -61,6 +61,8 @@ pub struct LocalRunnerSettings {
     pub job_channel: PathBuf,
     pub event_channel: PathBuf,
     pub admin_channel: PathBuf,
+    #[serde(default)]
+    pub report_reservation: bool,
 }
 
 impl LocalRunnerSettings {
@@ -199,5 +201,27 @@ impl HostSettings {
             Self::LocalRunner(settings) => Some(settings),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reservation_reporting_is_opt_in() {
+        let mut config = json!({
+            "platform": "macos-arm64",
+            "accounts": ["acct:01ARZ3NDEKTSV4RRFFQ69G5FAW"],
+            "job_channel": "/runner/jobs.sock",
+            "event_channel": "/runner/events.sock",
+            "admin_channel": "/runner/admin.sock",
+        });
+        let settings: LocalRunnerSettings = serde_json::from_value(config.clone()).unwrap();
+        assert!(!settings.report_reservation);
+        config["report_reservation"] = json!(true);
+        let settings: LocalRunnerSettings = serde_json::from_value(config).unwrap();
+        assert!(settings.report_reservation);
     }
 }

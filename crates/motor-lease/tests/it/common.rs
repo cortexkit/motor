@@ -109,6 +109,7 @@ pub fn heartbeat(state: JobState, elapsed_ms: u64) -> Heartbeat {
         tenant_disk: Vec::new(),
         closed_gone: Vec::new(),
         revoked_ack: Vec::new(),
+        reservation_active: false,
         running: vec![RunningJob {
             job_id: "019e4567-89ab-7cde-8012-3456789abcde".into(),
             state,

@@ -37,6 +37,10 @@ the latest deadline of the running jobs, which all need explicit time limits, an
 at least 30 minutes before the hold expires.
 `motor-host` reports the runner's finish-by time as `accept_until_ms`. A granted
 hold alone reports zero free capacity without marking the host as draining.
+With `local_runner.report_reservation` enabled, `motor-host` also sends
+`reservation_active: true` in its broker heartbeat from the hold's request
+until it ends. While the hold waits, the heartbeat keeps the runner's free
+capacity and finish-by time; once granted, it reports zero free capacity.
 If a placement races a granted hold, it can be refused before upload as a
 retryable capacity error. Accepted work finishes normally.
 

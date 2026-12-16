@@ -9,9 +9,9 @@
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "0ba0d11cdf837914d717dbd2493db13bae156b2d47c43b3d13dd364b855055ec",
+      "sha256": "5876f5e97a7d15ba43fae0c005c7b70015d0de699d96aba403afb52def096d71",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "8e8b640db22d41dd019b1a8eb2a8614ab45306ce",
+      "source_commit": "8c81b740330410a4801b6304cd0ad7efb0d08343",
       "source_path": "docs/runners-contract.md",
       "canonical": true
     },
@@ -245,6 +245,14 @@
       "source_repository": "cortexkit-cloud",
       "source_commit": "4c365592c871c03876aaaf8a8a2acd6747a1e723",
       "source_path": "test-vectors/runners/listed-host-leases.json",
+      "canonical": true
+    },
+    {
+      "path": "cloud/host-reservation.json",
+      "sha256": "49177e68eb16704c403846032fa818a4be442233d174e6917e32eed6b022816c",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "8c81b740330410a4801b6304cd0ad7efb0d08343",
+      "source_path": "test-vectors/runners/host-reservation.json",
       "canonical": true
     }
   ]
