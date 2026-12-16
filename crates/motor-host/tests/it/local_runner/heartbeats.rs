@@ -3,6 +3,10 @@ use crate::state::{Lease, LeaseState};
 use motor_lease::Heartbeat;
 
 pub(super) fn latest(f: &Fixture) -> Heartbeat {
+    latest_body(f)
+}
+
+fn latest_body<T: serde::de::DeserializeOwned>(f: &Fixture) -> T {
     let host = f.runtime.host.lock().unwrap();
     let request = host
         .snapshot
@@ -19,6 +23,73 @@ pub(super) fn reply(free: u32) -> Value {
         "slots_total":2, "slots_free":free, "vm_vcpus":4, "vm_memory_mib":6144,
         "draining":false, "warm":[],
     }})
+}
+
+fn set_reservation_reporting(f: &Fixture, platform: LocalPlatform, enabled: bool) {
+    let mut host = f.runtime.host.lock().unwrap();
+    let HostSettings::LocalRunner(settings) = &mut host.settings else {
+        panic!("expected a local-runner fixture");
+    };
+    settings.platform = platform;
+    settings.report_reservation = enabled;
+}
+
+#[test]
+fn granted_mac_hold_reports_reservation_and_matches_cloud_vector() {
+    let f = Fixture::new();
+    set_reservation_reporting(&f, LocalPlatform::MacosArm64, true);
+    let mut granted = reply(2);
+    granted["status"]["hold"] = json!({"state":"granted"});
+    f.reply(granted);
+    Heartbeats::new(f.runtime.clone()).step(unix_ms()).unwrap();
+
+    let body: Value = latest_body(&f);
+    assert_eq!(body["reservation_active"], true);
+    assert_eq!(body["free_vcpus"], 0);
+    assert_eq!(body["free_mem_mib"], 0);
+
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../../motor-lease/contracts/cloud/host-reservation.json"
+    ))
+    .unwrap();
+    let expected: Value = serde_json::from_str(
+        vector["exchanges"][0]["request"]["body_bytes"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    for field in ["reservation_active", "free_vcpus", "free_mem_mib"] {
+        assert_eq!(body.get(field), expected.get(field), "{field}");
+    }
+}
+
+#[test]
+fn reservation_flag_is_omitted_without_an_enabled_granted_mac_hold() {
+    let f = Fixture::new();
+    let mut publisher = Heartbeats::new(f.runtime.clone());
+    let mut at = unix_ms();
+    let mut granted = reply(2);
+    granted["status"]["hold"] = json!({"state":"granted"});
+    let mut waiting = reply(2);
+    waiting["status"]["hold"] = json!({"state":"waiting","accept_until_ms":at + 120_000});
+
+    for (platform, enabled, status) in [
+        (LocalPlatform::MacosArm64, true, waiting),
+        (LocalPlatform::MacosArm64, true, reply(2)),
+        (LocalPlatform::MacosArm64, false, granted.clone()),
+        (LocalPlatform::WindowsX64, true, granted.clone()),
+        (LocalPlatform::LinuxX64, true, granted),
+    ] {
+        set_reservation_reporting(&f, platform, enabled);
+        f.reply(status.clone());
+        publisher.step(at).unwrap();
+        let body: Value = latest_body(&f);
+        assert!(
+            body.get("reservation_active").is_none(),
+            "{platform:?}, reporting enabled: {enabled}, status reply: {status}"
+        );
+        at += 15_000;
+    }
 }
 
 #[test]

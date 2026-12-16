@@ -1133,6 +1133,84 @@ fn heartbeat_replies_close_bound_accounts_and_malformed_replies_are_harmless() {
 }
 
 #[test]
+fn persisted_heartbeat_reservation_respects_current_reporting_setting() {
+    use crate::{
+        config::{HostSettings, LocalPlatform, LocalRunnerSettings},
+        local_runner::Status,
+        store::SqliteJournal,
+    };
+
+    for enabled in [false, true] {
+        let dir = scratch();
+        let open_host = |report_reservation| {
+            let (journal, snapshot) = SqliteJournal::open(dir.path()).unwrap();
+            let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
+            host.settings = HostSettings::LocalRunner(LocalRunnerSettings {
+                platform: LocalPlatform::MacosArm64,
+                accounts: vec![claims(JOB).sub],
+                job_channel: dir.path().join("jobs"),
+                event_channel: dir.path().join("events"),
+                admin_channel: dir.path().join("admin"),
+                report_reservation,
+            });
+            host.local_runner_status = Some(
+                Status::from_reply(json!({"ok":true,"status":{
+                    "slots_total":2, "slots_free":2, "vm_vcpus":4, "vm_memory_mib":6144,
+                    "draining":false, "warm":[], "hold":{"state":"granted"},
+                }}))
+                .unwrap(),
+            );
+            host
+        };
+        let ms = NOW * 1000;
+        {
+            let mut host = open_host(true);
+            let heartbeat = host.heartbeat(ms, 0, true);
+            host.queue_heartbeat("host", &heartbeat, ms).unwrap();
+        }
+        let reopened = open_host(enabled);
+        let mut expected: Value =
+            serde_json::from_slice(&reopened.snapshot.outbox[0].body).unwrap();
+        assert_eq!(expected["reservation_active"], true);
+        if !enabled {
+            expected
+                .as_object_mut()
+                .unwrap()
+                .remove("reservation_active");
+        }
+
+        let runtime = Runtime::new("host".into(), reopened, Arc::new(NoVm));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = Sender::new(
+            runtime.clone(),
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+        )
+        .unwrap();
+        sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
+        let broker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, body, _) = signed_request(&stream);
+            let reply = r#"{"ignored":[],"closed_subjects":[]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            assert_eq!(path, "/v1/hosts/host/heartbeat");
+            serde_json::from_slice::<Value>(&body).unwrap()
+        });
+        sender.send_next(ms).unwrap();
+        assert!(runtime.host.lock().unwrap().snapshot.outbox.is_empty());
+        assert_eq!(
+            broker.join().unwrap(),
+            expected,
+            "reporting enabled: {enabled}"
+        );
+    }
+}
+
+#[test]
 fn heartbeat_closed_gone_matches_cloud_and_repeats_until_unlisted_or_restarted() {
     let vectors: Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/account-deletion/runners.json"

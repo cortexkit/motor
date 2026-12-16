@@ -179,8 +179,14 @@ impl Sender {
             if request.path.ends_with("/heartbeat") {
                 let mut heartbeat: Heartbeat = serde_json::from_slice(&request.body)?;
                 let gone = host.closed_gone(&self.last_closed_subjects);
-                if heartbeat.closed_gone != gone {
+                // A persisted heartbeat can outlive the hold or an enabled setting.
+                // Only clear the flag here; the queued capacity reflects the old status.
+                let reservation_active = heartbeat.reservation_active && host.reservation_active();
+                if heartbeat.closed_gone != gone
+                    || heartbeat.reservation_active != reservation_active
+                {
                     heartbeat.closed_gone = gone;
+                    heartbeat.reservation_active = reservation_active;
                     sent.body = serde_json::to_vec(&heartbeat)?;
                 }
             }

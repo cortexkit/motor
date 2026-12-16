@@ -50,6 +50,9 @@ fn job_id(value: &str) -> bool {
 
 /// The first rule this heartbeat breaks, or None when the broker accepts it.
 pub fn heartbeat_violation(heartbeat: &Heartbeat) -> Option<&'static str> {
+    if heartbeat.reservation_active && (heartbeat.free_vcpus != 0 || heartbeat.free_mem_mib != 0) {
+        return Some("reservation_active requires zero free capacity");
+    }
     if !motor_lease::valid_closed_gone(&heartbeat.closed_gone) {
         return Some("closed_gone must contain at most 1024 acct:<ULID> or org:<ULID> subjects in strictly increasing order");
     }
@@ -182,7 +185,34 @@ mod tests {
             accept_until_ms: None,
             tenant_disk: Vec::new(),
             closed_gone: Vec::new(),
+            reservation_active: false,
         }
+    }
+
+    #[test]
+    fn reservation_heartbeat_requires_true_and_zero_capacity() {
+        let mut body = heartbeat();
+        body.reservation_active = true;
+        for (cpu, memory) in [(1, 0), (0, 1)] {
+            body.free_vcpus = cpu;
+            body.free_mem_mib = memory;
+            assert_eq!(
+                heartbeat_violation(&body),
+                Some("reservation_active requires zero free capacity")
+            );
+        }
+        let mut value = serde_json::to_value(body).unwrap();
+        value["free_mem_mib"] = 0.into();
+        let path = "/v1/hosts/host/heartbeat";
+        assert_eq!(
+            request_violation(path, &serde_json::to_vec(&value).unwrap()),
+            None
+        );
+        value["reservation_active"] = false.into();
+        assert_eq!(
+            request_violation(path, &serde_json::to_vec(&value).unwrap()),
+            Some("heartbeat body does not decode")
+        );
     }
 
     #[test]

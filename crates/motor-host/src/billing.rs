@@ -722,6 +722,16 @@ impl Host {
         heartbeat
     }
 
+    pub(crate) fn reservation_active(&self) -> bool {
+        self.settings.local_runner().is_some_and(|settings| {
+            settings.report_reservation
+                && settings.platform == crate::config::LocalPlatform::MacosArm64
+        }) && self
+            .local_runner_status
+            .as_ref()
+            .is_some_and(|s| s.hold_granted())
+    }
+
     /// The heartbeat body without the memory log line. The broker loop builds
     /// one with a placeholder free-memory figure on every tick only to compare
     /// lifecycle state; logging that placeholder would record a false zero.
@@ -797,6 +807,7 @@ impl Host {
             healthy,
             draining,
             accept_until_ms,
+            reservation_active: self.reservation_active(),
             tenant_disk: self.tenant_disk(now_ms),
             closed_gone: Vec::new(),
             revoked_ack: self

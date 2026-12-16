@@ -327,6 +327,7 @@ async fn operator_windows_squatted_channels_receive_no_frame() -> Result<()> {
         job_channel: format!("{prefix}-jobs").into(),
         event_channel: format!("{prefix}-events").into(),
         admin_channel: format!("{prefix}-admin").into(),
+        report_reservation: false,
     };
     for (port, name) in [
         (52, &settings.job_channel),
