@@ -222,7 +222,8 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
                 .as_ref()
                 .and_then(|t| t["outcome"]["type"].as_str())
             {
-                Some("exit") => UsageOutcome::Exit,
+                // Windows preserves its unsigned exit status in a distinct wire variant.
+                Some("exit" | "windows_exit") => UsageOutcome::Exit,
                 Some("signal") => UsageOutcome::Signal,
                 _ => UsageOutcome::Cancelled,
             }

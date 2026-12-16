@@ -9,7 +9,7 @@ use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use motor_lease::fake::{FakeBroker, FakeConfig};
 use motor_lease::{base64url, sign_token, Claims, Purpose, RequesterJwk};
-use motor_protocol::TenantEventKind;
+use motor_protocol::{Frame, Outcome, PathMapping, TenantEventKind};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
@@ -84,6 +84,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_platform(LocalPlatform::native().unwrap())
+    }
+
+    fn with_platform(platform: LocalPlatform) -> Self {
         let scratch = scratch();
         let mut claims = claims(JOB);
         claims.iat = unix_ms() / 1000;
@@ -91,7 +95,7 @@ impl Fixture {
         claims.placement.vm = None;
         claims.vcpus = 4;
         claims.mem_mib = 6144;
-        claims.platform = LocalPlatform::native().unwrap().as_str().into();
+        claims.platform = platform.as_str().into();
         // A fixed-size VM should ignore even a burst that Linux will reject.
         claims.mem_burst_mib = Some(9999);
         let requester = SigningKey::from_bytes(&[3; 32]);
@@ -116,7 +120,7 @@ impl Fixture {
         let (journal, snapshot) = SqliteJournal::open(scratch.path()).unwrap();
         let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
         host.settings = HostSettings::LocalRunner(LocalRunnerSettings {
-            platform: LocalPlatform::native().unwrap(),
+            platform,
             accounts: vec![claims.sub.clone(), claims.sub.replace("acct:", "org:")],
             job_channel: scratch.path().join("jobs"),
             event_channel: scratch.path().join("events"),
@@ -387,8 +391,26 @@ async fn silent_lifecycle_subscriptions_time_out_and_retry_until_the_runner_repl
 
 #[tokio::test]
 async fn listed_job_relays_over_tls_and_sends_a_usage_report_without_burst() {
+    assert_exit_usage(LocalPlatform::native().unwrap(), Outcome::Exit { code: 0 }).await;
+}
+
+#[tokio::test]
+async fn windows_local_runner_exit_zero_is_reported_as_exit() {
+    assert_exit_usage(LocalPlatform::WindowsX64, Outcome::WindowsExit { code: 0 }).await;
+}
+
+#[tokio::test]
+async fn windows_local_runner_ntstatus_is_reported_as_exit() {
+    assert_exit_usage(
+        LocalPlatform::WindowsX64,
+        Outcome::WindowsExit { code: 0xC000_0005 },
+    )
+    .await;
+}
+
+async fn assert_exit_usage(platform: LocalPlatform, outcome: Outcome) {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut f = Fixture::new();
+        let mut f = Fixture::with_platform(platform);
         f.set_memory(16_384);
         f.claims.mem_mib = 8192;
         f.runtime.recover().unwrap();
@@ -421,16 +443,24 @@ async fn listed_job_relays_over_tls_and_sends_a_usage_report_without_burst() {
             assert_eq!(read_frame(&mut events).await.unwrap(), json!({"type":"ack", "event_seq":seq}));
         }
         let heartbeat = json!({"type":"heartbeat"});
+        let started = serde_json::to_value(Frame::Started {
+            job_id: JOB.parse().unwrap(),
+            seq: 0,
+            queue_wait_ms: 66,
+            started_at_ms: 1,
+            path_mapping: (platform == LocalPlatform::WindowsX64)
+                .then(|| PathMapping::new("/", r"C:\m")),
+        }).unwrap();
         for frame in [
             heartbeat.clone(),
-            json!({"type":"started","job_id":JOB,"seq":0,"queue_wait_ms":66,"started_at_ms":unix_ms()}),
+            started,
             json!({"type":"heartbeat","queue_status":{"state":"running"}}),
             heartbeat,
         ] {
             write_frame(&mut job, &frame).await.unwrap();
             assert_eq!(read_frame(&mut client).await.unwrap(), frame);
         }
-        let terminal = json!({"type":"terminal","job_id":JOB,"last_seq":0,"outcome":{"type":"exit","code":0},"wall_ms":3000,"queue_wait_ms":66,"bundle_bytes":349,"ran":"remote","mem_over_mib_ms":999});
+        let terminal = json!({"type":"terminal","job_id":JOB,"last_seq":0,"outcome":outcome,"wall_ms":3000,"queue_wait_ms":66,"bundle_bytes":349,"ran":"remote","mem_over_mib_ms":999});
         write_frame(&mut job, &terminal).await.unwrap();
         drop(job);
 
@@ -457,6 +487,9 @@ async fn listed_job_relays_over_tls_and_sends_a_usage_report_without_burst() {
         let usage: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(usage["job_id"], JOB);
         assert_eq!(usage["outcome"], "exit");
+        let lease = &host.snapshot.leases[JOB];
+        assert_eq!(usage["started_at_ms"], lease.started_at_ms.unwrap());
+        assert_eq!(usage["ended_at_ms"], lease.ended_at_ms.unwrap());
         assert_eq!(usage["vcpus"], 4);
         assert!(usage.get("mem_over_mib_ms").is_none());
         assert_eq!(usage.get("egress_bytes"), Some(&Value::Null));
