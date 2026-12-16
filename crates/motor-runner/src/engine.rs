@@ -1084,8 +1084,8 @@ impl Config {
 
 /// The OOM advice for a job that stated its memory: it names the whole limit (stated plus burst).
 /// It suggests no size, because only the broker knows the servers' per-job maximum and a guess can
-/// exceed it. A too-large request is refused before upload with the largest size named, so the
-/// caller learns the maximum from that refusal.
+/// exceed it. A too-large request is refused before upload with the per-job maximum named, so the
+/// caller learns it from that refusal.
 pub(crate) fn stated_memory_limit_detail(
     stated_mib: u64,
     burst_mib: Option<u64>,
@@ -1098,7 +1098,7 @@ pub(crate) fn stated_memory_limit_detail(
     } else {
         format!("{limit} MiB limit")
     };
-    format!("out of memory: the job reached its {reached}; split the work into smaller jobs, or ask for more memory (linux,{weight}c,<N>gb); a size above the servers' per-job maximum is refused before upload, and the refusal names the largest size available")
+    format!("out of memory: the job reached its {reached}; split the work into smaller jobs, or ask for more memory (linux,{weight}c,<N>gb); a size above the servers' per-job maximum is refused before upload, and the refusal names the most memory a job may ask for")
 }
 
 /// The OOM advice for a stopped job. `slice_ceiling` is the jobs slice's

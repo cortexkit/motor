@@ -47,7 +47,7 @@ fn oom_detail_keeps_per_job_limit_and_advice_without_claiming_which_budget_was_h
 /// produced advice to ask for 36gb against a 32 GiB maximum.
 #[test]
 fn stated_memory_oom_detail_names_the_limit_including_burst() {
-    let advice = "split the work into smaller jobs, or ask for more memory (linux,8c,<N>gb); a size above the servers' per-job maximum is refused before upload, and the refusal names the largest size available";
+    let advice = "split the work into smaller jobs, or ask for more memory (linux,8c,<N>gb); a size above the servers' per-job maximum is refused before upload, and the refusal names the most memory a job may ask for";
     assert_eq!(
         crate::engine::stated_memory_limit_detail(16384, Some(8192), 8),
         format!("out of memory: the job reached its 24576 MiB limit (16384 MiB stated plus 8192 MiB burst); {advice}")

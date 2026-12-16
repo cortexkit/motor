@@ -615,9 +615,9 @@ fn no_host_fits_limits(vcpus: Option<u64>, memory_mib: Option<u64>) -> Option<St
         (None, Some(memory)) => format!("{} GiB memory", memory / 1024),
         (None, None) => return None,
     };
-    Some(format!(
-        "the largest job a server can hold now is {capacity}"
-    ))
+    // The broker's figures are per-job maxima across the eligible servers,
+    // independent of the room free right now.
+    Some(format!("a job may ask for at most {capacity}"))
 }
 
 impl Error {

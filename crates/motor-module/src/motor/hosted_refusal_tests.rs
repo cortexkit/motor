@@ -47,7 +47,7 @@ async fn hosted_status_reports_held_lease_and_no_host_fits_without_connecting() 
     assert_eq!(status.queue_wait_ms, None);
     assert_eq!(
         status.waiting_on.as_deref(),
-        Some("a free Linux server (the largest job a server can hold now is 8 vCPUs and 16 GiB memory)")
+        Some("a free Linux server (a job may ask for at most 8 vCPUs and 16 GiB memory)")
     );
     assert_eq!(
         h.requests.lock().unwrap().as_slice(),
