@@ -1820,7 +1820,7 @@ async fn direct_net_runs_still_require_network_routing() {
 }
 
 #[tokio::test]
-async fn only_direct_routes_mark_gates_and_extend_the_queue_wait() {
+async fn only_direct_routes_mark_gates_and_explicit_queue_waits_win() {
     let f = Fixture::new(Cut::None, 28).await;
     let daemon = Daemon::start(&f, direct_config(&f)).await;
     for (channel, principal) in [(DIRECT_CHANNEL, direct()), (AFT_CHANNEL, aft())] {
@@ -1831,7 +1831,8 @@ async fn only_direct_routes_mark_gates_and_extend_the_queue_wait() {
     }
     for (channel, override_wait, expected_wait, expected_gate) in [
         (DIRECT_CHANNEL, None, 1800, true),
-        (DIRECT_CHANNEL, Some(1), 1800, true),
+        // A direct run's `--queue-wait` is its budget, as for any job.
+        (DIRECT_CHANNEL, Some(123), 123, true),
         // An ordinary job's 60 s execution timeout doesn't shorten its wait.
         (AFT_CHANNEL, None, 1800, false),
         (AFT_CHANNEL, Some(123), 123, false),

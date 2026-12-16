@@ -279,12 +279,12 @@ The test controls and `broker_token_source: fake` are refused on instance
 the running module's launch configuration; `hosted-fence-probe` requires an
 explicit broker URL and takes a `HOST/VM` placement argument.
 
-An ordinary job's explicit `queue_wait_limit_s` always wins. Without one, the
-budget is 30 minutes regardless of the job's execution timeout. The execution
-timeout limits the command, not the wait for it to start.
-Gate jobs keep their fixed 30-minute budget regardless of the request's queue
-limit or execution timeout. The resolved budget is stored per job and reused
-after restart. Test: `ordinary_two_vcpu_linux_job_defaults_to_thirty_minutes`.
+A job's explicit `queue_wait_limit_s` always wins, for gate jobs (direct runs,
+`--queue-wait`) too. Without one, the budget is 30 minutes regardless of the
+job's execution timeout. The execution timeout limits the command, not the
+wait for it to start. The resolved budget is stored per job and reused after
+restart. Tests: `ordinary_two_vcpu_linux_job_defaults_to_thirty_minutes`,
+`queue_budget_gate_uses_explicit_limit_else_thirty_minutes`.
 
 The module does not take runner endpoints in its settings; job placement comes
 from the broker. For a Linux operator canary that selects a specific host and
@@ -875,7 +875,7 @@ Tests: `command_line_one_word_is_verbatim`,
 
 Every direct run has a timeout (default 3600 seconds), because a disconnected
 caller may never reconnect. Direct runs get
-a 30-minute queue-wait budget and, when the runner supports it, run ahead of
+a 30-minute queue-wait budget unless `--queue-wait` sets another and, when the runner supports it, run ahead of
 agent jobs; see [scheduling.md](scheduling.md). Source:
 `crates/motor-module/src/cli.rs`.
 

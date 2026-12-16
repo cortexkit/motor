@@ -146,14 +146,16 @@ async fn ordinary_two_vcpu_linux_job_with_short_timeout_keeps_thirty_minute_queu
 }
 
 #[tokio::test]
-async fn queue_budget_gate_keeps_thirty_minutes_despite_explicit_limit_and_timeout() {
-    let mut request = queue_budget_request();
-    request.queue_wait_limit_s = Some(7);
-    request.timeout = Some(600);
-    assert_eq!(
-        submitted_queue_budget(queue_budget_config(), request, true),
-        1800
-    );
+async fn queue_budget_gate_uses_explicit_limit_else_thirty_minutes() {
+    for (limit, expected) in [(Some(7), 7), (Some(5400), 5400), (None, 1800)] {
+        let mut request = queue_budget_request();
+        request.queue_wait_limit_s = limit;
+        request.timeout = Some(600);
+        assert_eq!(
+            submitted_queue_budget(queue_budget_config(), request, true),
+            expected
+        );
+    }
 }
 
 struct ClockPeer {

@@ -314,7 +314,8 @@ async fn new_direct_client_negotiates_gate_mark_with_pinned_runner() {
         } else {
             assert!(wire.get("gate_job").is_none());
         }
-        assert_eq!(run.queue_wait_limit_s, 1800);
+        // The fixture request's explicit 900 s limit, which a direct run keeps.
+        assert_eq!(run.queue_wait_limit_s, 900);
     }
     let record: serde_json::Value = serde_json::from_slice(
         &fs::read(
@@ -469,7 +470,8 @@ async fn legacy_runner_hello_omits_direct_gate_mark() {
         .unwrap();
     assert_eq!(run.gate_job, gate_jobs);
     assert!(serde_json::to_value(run).unwrap().get("gate_job").is_none());
-    assert_eq!(run.queue_wait_limit_s, 1800);
+    // The fixture request's explicit 900 s limit, which a direct run keeps.
+    assert_eq!(run.queue_wait_limit_s, 900);
     let job = f
         .jobs()
         .into_iter()

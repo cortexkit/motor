@@ -250,7 +250,8 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
     let peer = Arc::new(DirectPeer(AtomicUsize::new(0)));
     let motor = test_motor(config(&h), &scratch.0.join("state"), peer.clone()).unwrap();
     let mut request = request(&repo);
-    request.queue_wait_limit_s = Some(1);
+    // A direct run's explicit `--queue-wait` is its budget, as for any job.
+    request.queue_wait_limit_s = Some(5400);
     let stream = motor
         .run_direct_authorized(request, None, Default::default(), false, [7; 32])
         .unwrap();
@@ -261,7 +262,7 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
     assert!(route.fleet_routed && route.fleet_no_spill && route.run_sent());
     let job = motor.storage.job(id).unwrap();
     assert!(job.gate_job);
-    assert_eq!(job.queue_wait_limit_s, 30 * 60);
+    assert_eq!(job.queue_wait_limit_s, 5400);
     let leases = lease_bodies(&h);
     assert_eq!(leases.len(), 1);
     assert_eq!(leases[0]["allow_spill"], false);
@@ -271,7 +272,7 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
         .lock()
         .unwrap()
         .iter()
-        .any(|frame| { matches!(frame, Frame::Run(run) if run.job_id == id && run.gate_job && run.queue_wait_limit_s == 1800) }));
+        .any(|frame| { matches!(frame, Frame::Run(run) if run.job_id == id && run.gate_job && run.queue_wait_limit_s == 5400) }));
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);
 }
 

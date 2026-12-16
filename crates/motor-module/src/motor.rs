@@ -508,12 +508,10 @@ impl Motor {
         // Filter before the request can enter storage, logging, or a wire frame.
         request.env.retain(|name, _| allowed_env(name));
         let id = Uuid::now_v7();
-        let wait = if gate_job {
-            30 * 60
-        } else {
-            // VM boot and checkout upload can outlast a short command's timeout.
-            request.queue_wait_limit_s.unwrap_or(30 * 60)
-        };
+        // An explicit limit wins for every job, direct runs (`--queue-wait`)
+        // included. The 30-minute default ignores the command's timeout,
+        // because VM boot and checkout upload can outlast a short command.
+        let wait = request.queue_wait_limit_s.unwrap_or(30 * 60);
         #[cfg(not(any(test, feature = "operator-direct-probe")))]
         let instance = None;
         #[cfg(any(test, feature = "operator-direct-probe"))]
