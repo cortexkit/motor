@@ -16,7 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 mod heartbeats;
@@ -329,6 +329,63 @@ async fn tls_loopback(
 }
 
 #[tokio::test]
+async fn silent_lifecycle_subscriptions_time_out_and_retry_until_the_runner_replies() {
+    let mut f = Fixture::new();
+    let logs = crate::test_logs::Capture::start();
+    f.runtime.recover().unwrap();
+
+    let boundary = json!({"type":"event_replay","through_seq":0});
+    for _ in 0..2 {
+        let mut queued = f.peer(53).await;
+        // A connect can succeed before the runner accepts it. Give the host
+        // no boundary, then try sending it after the host has closed the socket.
+        let bytes = tokio::time::timeout(Duration::from_secs(10), queued.read(&mut [0]))
+            .await
+            .expect("host did not close the event socket after its initial read deadline")
+            .unwrap();
+        assert_eq!(bytes, 0);
+        assert!(write_frame(&mut queued, &boundary).await.is_err());
+    }
+
+    let mut events = f.peer(53).await;
+    write_frame(&mut events, &boundary).await.unwrap();
+    let idle = serde_json::to_value(motor_protocol::Frame::Event(event(
+        1,
+        TenantEventKind::Idle,
+        None,
+        None,
+    )))
+    .unwrap();
+    write_frame(&mut events, &idle).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut events))
+            .await
+            .expect("host did not process lifecycle events after reconnecting")
+            .unwrap(),
+        json!({"type":"ack","event_seq":1})
+    );
+    let lines = logs.lines();
+    let failures: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("tenant_lifecycle_channel_failed"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{lines:?}");
+    assert!(failures[0].starts_with("WARN"), "{lines:?}");
+    assert!(
+        failures[0].contains("no lifecycle boundary within 5 s; another host process may own the runner's event subscription"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("tenant_lifecycle_channel_recovered"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
 async fn listed_job_relays_over_tls_and_sends_a_usage_report_without_burst() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut f = Fixture::new();
@@ -358,16 +415,37 @@ async fn listed_job_relays_over_tls_and_sends_a_usage_report_without_burst() {
         write_frame(&mut client, &run).await.unwrap();
         assert_eq!(read_frame(&mut job).await.unwrap(), run);
 
-        for (seq, kind) in [(1, TenantEventKind::Admitted), (2, TenantEventKind::Started), (3, TenantEventKind::Terminal)] {
-            let mut frame = serde_json::to_value(event(seq, kind, Some(JOB), None)).unwrap();
-            frame["type"] = json!("event");
-            // Even if the runner reports burst telemetry, this mode never bills it.
-            frame["mem_over_mib_ms"] = json!(999);
+        for (seq, kind) in [(1, TenantEventKind::Admitted), (2, TenantEventKind::Started)] {
+            let frame = serde_json::to_value(motor_protocol::Frame::Event(event(seq, kind, Some(JOB), None))).unwrap();
             write_frame(&mut events, &frame).await.unwrap();
             assert_eq!(read_frame(&mut events).await.unwrap(), json!({"type":"ack", "event_seq":seq}));
         }
-        let terminal = json!({"type":"terminal","job_id":JOB,"seq":1,"outcome":{"type":"exit","code":0},"mem_over_mib_ms":999});
+        let heartbeat = json!({"type":"heartbeat"});
+        for frame in [
+            heartbeat.clone(),
+            json!({"type":"started","job_id":JOB,"seq":0,"queue_wait_ms":66,"started_at_ms":unix_ms()}),
+            json!({"type":"heartbeat","queue_status":{"state":"running"}}),
+            heartbeat,
+        ] {
+            write_frame(&mut job, &frame).await.unwrap();
+            assert_eq!(read_frame(&mut client).await.unwrap(), frame);
+        }
+        let terminal = json!({"type":"terminal","job_id":JOB,"last_seq":0,"outcome":{"type":"exit","code":0},"wall_ms":3000,"queue_wait_ms":66,"bundle_bytes":349,"ran":"remote","mem_over_mib_ms":999});
         write_frame(&mut job, &terminal).await.unwrap();
+        drop(job);
+
+        // The job socket can finish before the independent lifecycle channel
+        // delivers Ended. Both final frames wait for that billing observation.
+        while f.runtime.host.lock().unwrap().snapshot.billing[JOB].terminal.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(150), read_frame(&mut client)).await.is_err());
+        let mut ended = event(3, TenantEventKind::Terminal, Some(JOB), None);
+        // Even if the runner reports burst telemetry, this mode never bills it.
+        ended.mem_over_mib_ms = Some(Some(999));
+        let ended = serde_json::to_value(motor_protocol::Frame::Event(ended)).unwrap();
+        write_frame(&mut events, &ended).await.unwrap();
+        assert_eq!(read_frame(&mut events).await.unwrap(), json!({"type":"ack", "event_seq":3}));
         assert_eq!(read_frame(&mut client).await.unwrap(), terminal);
         assert_eq!(read_frame(&mut client).await.unwrap()["type"], "hosted_terminal");
         client.shutdown().await.unwrap();
@@ -385,6 +463,9 @@ async fn listed_job_relays_over_tls_and_sends_a_usage_report_without_burst() {
     }).await.unwrap();
 }
 
+// Stop the installed motor-host agent before running this test. The runner
+// serves lifecycle events to one host at a time; the test's host needs them
+// to settle the job and send both terminal frames.
 #[tokio::test]
 #[ignore = "requires a native macOS runner and a qualified VM image"]
 async fn operator_macos_tls_job_through_local_runner_channels() {

@@ -34,6 +34,41 @@ impl LifecycleStream {
     }
 }
 
+fn read_local_lifecycle_start(stream: &mut RelayStream) -> Result<Value> {
+    // A successful connect may only have queued the socket behind the runner's
+    // current subscriber. Bound the first frame, not the normally idle stream.
+    struct InitialRead<'a> {
+        stream: &'a mut RelayStream,
+        deadline: std::time::Instant,
+    }
+    impl std::io::Read for InitialRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use std::io::ErrorKind;
+            let remaining = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(remaining))?;
+            self.stream.read(buf).map_err(|error| {
+                // Blocking Unix socket read timeouts can return EAGAIN.
+                if error.kind() == ErrorKind::WouldBlock {
+                    ErrorKind::TimedOut.into()
+                } else {
+                    error
+                }
+            })
+        }
+    }
+    let first = read_json(&mut InitialRead {
+        stream,
+        deadline: std::time::Instant::now() + Duration::from_secs(5),
+    })?;
+    stream.set_read_timeout(None)?;
+    Ok(first)
+}
+
 /// Leases that can still put a job in the guest. Ended and Released leases
 /// stay in the store for about an hour as usage evidence, so counting every
 /// stored lease made a drained host look busy long after its last job.
@@ -1153,7 +1188,10 @@ impl Runtime {
         }
         let local = self.local_runner();
         let runtime = self.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
+            let _dispatch = tracing::dispatcher::set_default(&dispatch);
+            let mut failed = false;
             loop {
                 if !local && !runtime.host.lock().expect("host lock").is_ready(&tenant) {
                     let operations = runtime
@@ -1171,6 +1209,7 @@ impl Runtime {
                         return;
                     }
                 }
+                let mut step = "connect";
                 let result = (|| -> Result<()> {
                     let mut stream = if local {
                         runtime.control.relay(&tenant, 53)?
@@ -1190,9 +1229,23 @@ impl Runtime {
                         .expect("host lock")
                         .events_connected(&tenant, Some(unix_ms()));
                     let mut observation = LifecycleStream::default();
+                    let mut initial_local_read = local;
+                    let mut recovered = || {
+                        if std::mem::take(&mut failed) {
+                            tracing::info!(tenant, "tenant_lifecycle_channel_recovered");
+                        }
+                    };
                     loop {
-                        let frame = read_json(&mut stream)?;
+                        let frame = if std::mem::take(&mut initial_local_read) {
+                            step = "read_initial";
+                            read_local_lifecycle_start(&mut stream)?
+                        } else {
+                            step = "read";
+                            read_json(&mut stream)?
+                        };
+                        step = "decode";
                         if observation.boundary(&frame)? {
+                            recovered();
                             continue;
                         }
                         // Optional memory telemetry must not interrupt sequenced
@@ -1202,6 +1255,7 @@ impl Runtime {
                         }
                         ensure!(frame["type"] == "event", "invalid lifecycle frame");
                         let event: motor_protocol::TenantEvent = serde_json::from_value(frame)?;
+                        step = "process_event";
                         if let Some(phase) = &event.setup {
                             tracing::info!(tenant, jti = ?event.jti, phase = phase.phase,
                                 finished = phase.finished, elapsed_ms = phase.elapsed_ms,
@@ -1231,10 +1285,12 @@ impl Runtime {
                         if let Some(update) = update {
                             runtime.apply_quota(update)?;
                         }
+                        step = "ack";
                         write_json(
                             &mut stream,
                             &json!({"type":"ack", "event_seq":event.event_seq}),
                         )?;
+                        recovered();
                     }
                 })();
                 runtime
@@ -1242,7 +1298,23 @@ impl Runtime {
                     .lock()
                     .expect("host lock")
                     .events_connected(&tenant, None);
-                if result.is_err() {
+                if let Err(error) = result {
+                    if !failed {
+                        let cause = if step == "read_initial"
+                            && error
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+                        {
+                            "no lifecycle boundary within 5 s; another host process may own the runner's event subscription".to_owned()
+                        } else if local && step == "connect" {
+                            // Local connection errors describe the socket or peer check.
+                            format!("{error:#}")
+                        } else {
+                            describe_close(&error).cause
+                        };
+                        tracing::warn!(tenant, step, cause, "tenant_lifecycle_channel_failed");
+                        failed = true;
+                    }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
