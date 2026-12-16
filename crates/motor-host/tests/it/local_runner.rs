@@ -492,7 +492,13 @@ async fn operator_macos_tls_job_through_local_runner_channels() {
             "snapshot_commit":commit, "tree_hash":tree, "integration_tip":commit, "siblings":[],
             "bundles":[{"index":0,"repository":workspace,"length":bundle.len(),"sha256":motor_lease::sha256_hex(&bundle)}],
         })).await.unwrap();
-        let accepted = read_frame(&mut client).await.unwrap();
+        // The host sends keepalive heartbeats while the run waits to be accepted.
+        let accepted = loop {
+            let frame = read_frame(&mut client).await.unwrap();
+            if frame["type"] != "heartbeat" {
+                break frame;
+            }
+        };
         assert_eq!(accepted["type"], "accepted", "{accepted}");
         write_frame(&mut client, &json!({"type":"bundle_chunk", "index":0, "offset":0, "data":base64::engine::general_purpose::STANDARD.encode(bundle)})).await.unwrap();
         let (mut reader, mut writer) = tokio::io::split(&mut client);
