@@ -35,46 +35,65 @@ fn set_reservation_reporting(f: &Fixture, platform: LocalPlatform, enabled: bool
 }
 
 #[test]
-fn granted_mac_hold_reports_reservation_and_matches_cloud_vector() {
+fn mac_hold_reports_reservation_from_request_through_grant_and_matches_cloud_vectors() {
     let f = Fixture::new();
     set_reservation_reporting(&f, LocalPlatform::MacosArm64, true);
-    let mut granted = reply(2);
-    granted["status"]["hold"] = json!({"state":"granted"});
-    f.reply(granted);
-    Heartbeats::new(f.runtime.clone()).step(unix_ms()).unwrap();
-
-    let body: Value = latest_body(&f);
-    assert_eq!(body["reservation_active"], true);
-    assert_eq!(body["free_vcpus"], 0);
-    assert_eq!(body["free_mem_mib"], 0);
-
+    let mut publisher = Heartbeats::new(f.runtime.clone());
+    let at = unix_ms();
     let vector: Value = serde_json::from_str(include_str!(
         "../../../../motor-lease/contracts/cloud/host-reservation.json"
     ))
     .unwrap();
-    let expected: Value = serde_json::from_str(
-        vector["exchanges"][0]["request"]["body_bytes"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let exchange = |index: usize| -> Value {
+        serde_json::from_str(
+            vector["exchanges"][index]["request"]["body_bytes"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    // A waiting hold keeps its real capacity and finish-by bound: CLOUD's
+    // "waiting with room" exchange.
+    let mut waiting = reply(1);
+    waiting["status"]["hold"] = json!({"state":"waiting","accept_until_ms":at + 120_000});
+    f.reply(waiting);
+    publisher.step(at).unwrap();
+    let body: Value = latest_body(&f);
+    let expected = exchange(0);
     for field in ["reservation_active", "free_vcpus", "free_mem_mib"] {
-        assert_eq!(body.get(field), expected.get(field), "{field}");
+        assert_eq!(body.get(field), expected.get(field), "waiting {field}");
+    }
+    assert_eq!(body["accept_until_ms"], at + 120_000);
+    assert!(expected["accept_until_ms"].is_u64());
+
+    // The flag stays on through the grant, with no bound and no capacity:
+    // CLOUD's "granted" exchange.
+    let mut granted = reply(2);
+    granted["status"]["hold"] = json!({"state":"granted"});
+    f.reply(granted);
+    publisher.step(at + 15_000).unwrap();
+    let body: Value = latest_body(&f);
+    let expected = exchange(2);
+    for field in [
+        "reservation_active",
+        "free_vcpus",
+        "free_mem_mib",
+        "accept_until_ms",
+    ] {
+        assert_eq!(body.get(field), expected.get(field), "granted {field}");
     }
 }
 
 #[test]
-fn reservation_flag_is_omitted_without_an_enabled_granted_mac_hold() {
+fn reservation_flag_is_omitted_without_an_enabled_mac_hold() {
     let f = Fixture::new();
     let mut publisher = Heartbeats::new(f.runtime.clone());
     let mut at = unix_ms();
     let mut granted = reply(2);
     granted["status"]["hold"] = json!({"state":"granted"});
-    let mut waiting = reply(2);
-    waiting["status"]["hold"] = json!({"state":"waiting","accept_until_ms":at + 120_000});
 
     for (platform, enabled, status) in [
-        (LocalPlatform::MacosArm64, true, waiting),
         (LocalPlatform::MacosArm64, true, reply(2)),
         (LocalPlatform::MacosArm64, false, granted.clone()),
         (LocalPlatform::WindowsX64, true, granted.clone()),

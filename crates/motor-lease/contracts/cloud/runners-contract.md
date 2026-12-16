@@ -910,16 +910,21 @@ affect placement.
 
 The broker refuses members outside the list above.
 
-Only a `macos-arm64` host with a **granted whole-machine reservation** for a GitHub build sends
-`reservation_active: true`. It reports zero free vCPUs and zero free memory while reserved. It
-omits the flag while waiting for the reservation and after release. A value other than `true`,
-nonzero free capacity with the flag, or use on another platform returns 400 `bad_request`
-with `field: "reservation_active"`. The reply to a valid heartbeat never echoes this flag.
+Only a `macos-arm64` host sends `reservation_active: true`, from the **request** for a
+whole-machine GitHub build reservation through its grant. While waiting for running jobs to
+finish, it sends `accept_until_ms` and the actual free capacity, which can be zero. Once the
+reservation is granted, it omits `accept_until_ms` and reports zero free vCPUs and zero free
+memory. It omits the flag after release, cancellation or expiry and for ordinary maintenance.
+A value other than `true`, nonzero free capacity with the flag but no bound, or use on another
+platform returns 400 `bad_request` with `field: "reservation_active"`. The reply to a valid
+heartbeat never echoes this flag.
 
 This is an alert signal, not a drain or a broker queue reservation. It does not change placement,
 job accounting or the meaning of either drain field. The first accepted heartbeat with the flag
-starts the reservation clock. Only a newer accepted heartbeat without the flag or a new host
-generation resets it. Enable the sender only after the broker accepts the flag; stop sending it
+starts the reservation clock. Waiting time counts toward the three-hour warning. Granting the
+reservation does not restart the clock. Only a newer accepted heartbeat without the flag or a new
+host generation resets it. A full maintenance drain still sends `draining: true` even during a
+reservation. Enable the sender only after the broker accepts the flag; stop sending it
 before reverting to a broker that does not. See `test-vectors/runners/host-reservation.json`.
 
 The optional member `draining` is boolean; absent and `false` mean the same. Only the latest

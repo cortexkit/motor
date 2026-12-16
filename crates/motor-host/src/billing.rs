@@ -729,7 +729,7 @@ impl Host {
         }) && self
             .local_runner_status
             .as_ref()
-            .is_some_and(|s| s.hold_granted())
+            .is_some_and(|s| s.hold_active())
     }
 
     /// The heartbeat body without the memory log line. The broker loop builds

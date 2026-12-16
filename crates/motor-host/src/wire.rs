@@ -50,8 +50,13 @@ fn job_id(value: &str) -> bool {
 
 /// The first rule this heartbeat breaks, or None when the broker accepts it.
 pub fn heartbeat_violation(heartbeat: &Heartbeat) -> Option<&'static str> {
-    if heartbeat.reservation_active && (heartbeat.free_vcpus != 0 || heartbeat.free_mem_mib != 0) {
-        return Some("reservation_active requires zero free capacity");
+    // A waiting reservation keeps its real capacity, but only under a
+    // finish-by bound; a granted one has neither.
+    if heartbeat.reservation_active
+        && heartbeat.accept_until_ms.is_none()
+        && (heartbeat.free_vcpus != 0 || heartbeat.free_mem_mib != 0)
+    {
+        return Some("reservation_active with free capacity requires accept_until_ms");
     }
     if !motor_lease::valid_closed_gone(&heartbeat.closed_gone) {
         return Some("closed_gone must contain at most 1024 acct:<ULID> or org:<ULID> subjects in strictly increasing order");
@@ -190,17 +195,21 @@ mod tests {
     }
 
     #[test]
-    fn reservation_heartbeat_requires_true_and_zero_capacity() {
+    fn reservation_heartbeat_requires_true_and_a_bound_for_free_capacity() {
         let mut body = heartbeat();
         body.reservation_active = true;
         for (cpu, memory) in [(1, 0), (0, 1)] {
             body.free_vcpus = cpu;
             body.free_mem_mib = memory;
+            body.accept_until_ms = None;
             assert_eq!(
                 heartbeat_violation(&body),
-                Some("reservation_active requires zero free capacity")
+                Some("reservation_active with free capacity requires accept_until_ms")
             );
+            body.accept_until_ms = Some(1);
+            assert_eq!(heartbeat_violation(&body), None);
         }
+        body.accept_until_ms = None;
         let mut value = serde_json::to_value(body).unwrap();
         value["free_mem_mib"] = 0.into();
         let path = "/v1/hosts/host/heartbeat";

@@ -81,8 +81,8 @@ is required with no default, except `report_reservation`:
   On Windows, it checks that the process serving each pipe is the running
   `MotorRunner` service. These checks happen before the host sends any frame.
 - `report_reservation` (default `false`): on `macos-arm64`, send
-  `reservation_active: true` in the heartbeat while a whole-machine hold is
-  granted. Turn it on only after the broker accepts that field, and off again
+  `reservation_active: true` in the heartbeat from the moment a whole-machine
+  hold is requested until it ends, both while it waits and once granted. Turn it on only after the broker accepts that field, and off again
   before rolling back to a broker that does not.
 
 There is no helper or tenant binding in this mode. The runner supplies a fixed
