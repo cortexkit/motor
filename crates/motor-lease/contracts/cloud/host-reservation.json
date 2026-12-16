@@ -1,0 +1,109 @@
+{
+  "note": "TEST-ONLY signed Mac heartbeats through the broker: active reservation, omission after release, and refusal of explicit false.",
+  "test_only_host_seed_hex": "3535353535353535353535353535353535353535353535353535353535353535",
+  "clock_ms": 1792195200456,
+  "host": {
+    "host_id": "host-mac-reservation",
+    "public_key_hex": "a6d2455ea3a5771aba9fcb037924114c92f9f325049f6b4269e739d9048bb869",
+    "endpoint": "reservation.example:7443",
+    "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "platform": "macos-arm64"
+  },
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 0,
+          "free_mem_mib": 0,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "reservation_active": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "1",
+          "CK-Signature": "b6daa5d73a33010ad3bd95de15aa6c0eae79d90135bf0a359f08dda9e37ec4d25e2eff93babea1e795a24abb8a5af8af722487a21da0459bb0c33af2f69e5a02"
+        },
+        "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"reservation_active\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\nc2cb1d272ec12f53bc1975df78eb70ef983ca3359cdcbc258113fc53272775d7\n1792195200456\n1",
+      "reply": {
+        "status": 200,
+        "body": {
+          "ignored": [],
+          "closed_subjects": []
+        },
+        "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 8,
+          "free_mem_mib": 16384,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "2",
+          "CK-Signature": "55ceb8bb89a15e015fa9c4b863385c4a87a74165443243d65d957b79b2d348031992c99e45e4c77713bd309ea6ef7f108e866b7f6152671b8b5af38462a39508"
+        },
+        "body_bytes": "{\"free_vcpus\":8,\"free_mem_mib\":16384,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\ne40f7045a5ab1234a1a56ab3915b19ac6c4c31baf8ff66fb9f2c1f916f257130\n1792195200456\n2",
+      "reply": {
+        "status": 200,
+        "body": {
+          "ignored": [],
+          "closed_subjects": []
+        },
+        "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "pathname": "/v1/hosts/host-mac-reservation/heartbeat",
+        "body": {
+          "free_vcpus": 0,
+          "free_mem_mib": 0,
+          "queued": 0,
+          "warm": [],
+          "running": [],
+          "healthy": true,
+          "reservation_active": false
+        },
+        "headers": {
+          "Content-Type": "application/json",
+          "CK-Host": "host-mac-reservation",
+          "CK-Timestamp": "1792195200456",
+          "CK-Counter": "3",
+          "CK-Signature": "941ace70a9325dfe6769c33eeda16358c71f449971cb6af0e4b6ecd2a4268ba580d106c1950121ee30bdbb65514ef0625fbdc9bd9183e465547c7104314ad40c"
+        },
+        "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"reservation_active\":false}"
+      },
+      "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-reservation/heartbeat\n749c227592fddd722aaf8dabead1ca4bcc83dca75705239757ee67078e911157\n1792195200456\n3",
+      "reply": {
+        "status": 400,
+        "body": {
+          "error": "bad_request",
+          "field": "reservation_active"
+        },
+        "body_bytes": "{\"error\":\"bad_request\",\"field\":\"reservation_active\"}"
+      }
+    }
+  ]
+}

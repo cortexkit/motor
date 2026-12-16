@@ -64,6 +64,7 @@ fn cloud_final_files_match_their_manifest_digests() {
     for path in [
         "cloud/runners-contract.md",
         "cloud/workspace-busy.json",
+        "cloud/host-reservation.json",
         "cloud/account-deletion/runners.json",
         "cloud/account-deletion/SHA256SUMS",
         "cloud/bad-request.json",
@@ -114,7 +115,11 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "0ba0d11cdf837914d717dbd2493db13bae156b2d47c43b3d13dd364b855055ec",
+            "b54fd56d3b4dd036877ec630492e1a0c0257b804a3c146d163b41a9a3874be14",
+        ),
+        (
+            "host-reservation.json",
+            "e526baff915ebf2e2c8d58e8d917ba93e315c5d72752d8b88b2b4ecfb742974d",
         ),
         (
             "workspace-busy.json",
