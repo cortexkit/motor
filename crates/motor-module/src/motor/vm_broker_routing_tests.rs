@@ -451,6 +451,8 @@ async fn macos_broker_rounds_up_lease_claims_and_run_weight() {
         (None, None, 10),
         (Some(2), Some(4096), 600),
         (Some(4), Some(6144), 21600),
+        // The VM's size is fixed, so a larger vCPU request still runs on it.
+        (Some(8), None, 600),
     ] {
         let mut req = request(&repo).with_timeout(timeout).with_progress(true);
         req.weight_hint = weight;
@@ -492,7 +494,7 @@ async fn macos_broker_rounds_up_lease_claims_and_run_weight() {
         assert!(frames.iter().any(|frame| matches!(frame, Frame::Run(run)
             if run.job_id == id && run.platform == Some(Platform::Macos) && run.weight_hint == Some(4))));
     }
-    assert_eq!(h.runs.load(Ordering::SeqCst), 3);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 4);
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
     motor.close().await;
 }
@@ -505,14 +507,11 @@ async fn macos_broker_refuses_invalid_size_timeout_and_path_before_contact() {
     let mut config = h.config();
     config.memory_sizes = true;
     let motor = test_motor(config, &scratch.0.join("state"), ssh.clone()).unwrap();
-    let mut too_many_cpus = request(&repo);
-    too_many_cpus.weight_hint = Some(5);
     let mut no_timeout = request(&repo);
     no_timeout.timeout = None;
     let mut forbidden_path = request(&repo);
     forbidden_path.cwd = "/outside-hosted-roots".into();
     for (req, field, limit) in [
-        (too_many_cpus, "vcpus", "4"),
         (request(&repo).with_memory_mib(6145), "memory_mib", "6144"),
         (no_timeout, "timeout_s", "10..=21600"),
         (request(&repo).with_timeout(9), "timeout_s", "10..=21600"),
@@ -600,6 +599,8 @@ async fn windows_broker_rounds_up_lease_claims_and_run_weight() {
         (Some(4), Some(8192), 8192),
         (None, Some(8193), 16384),
         (Some(4), Some(16384), 16384),
+        // The VM's size is fixed, so a larger vCPU request still runs on it.
+        (Some(8), None, 8192),
     ] {
         let mut req = Harness::request(&repo).with_platform(Platform::Windows);
         req.weight_hint = weight;
@@ -629,7 +630,7 @@ async fn windows_broker_rounds_up_lease_claims_and_run_weight() {
         assert!(frames.iter().any(|frame| matches!(frame, Frame::Run(run)
             if run.job_id == id && run.platform == Some(Platform::Windows) && run.weight_hint == Some(4))));
     }
-    assert_eq!(h.runs.load(Ordering::SeqCst), 5);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 6);
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
     motor.close().await;
 }
@@ -643,13 +644,10 @@ async fn windows_broker_refuses_oversized_jobs_before_contact() {
     config.memory_sizes = true;
     let motor = test_motor(config, &scratch.0.join("state"), ssh.clone()).unwrap();
     let request = Harness::request(&repo).with_platform(Platform::Windows);
-    for (request, expected) in [
-        (request.clone().with_weight_hint(5), &["vcpus", "4"][..]),
-        (
-            request.with_memory_mib(16385),
-            &["memory_mib", "8192", "16384"][..],
-        ),
-    ] {
+    for (request, expected) in [(
+        request.with_memory_mib(16385),
+        &["memory_mib", "8192", "16384"][..],
+    )] {
         let refused = terminal(motor.run(request).unwrap()).await;
         assert_eq!(
             refused.outcome,

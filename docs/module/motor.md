@@ -234,7 +234,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **No network.** The job VM has no network adapter. A request for network is refused.
 - **Paths.** The checkout appears at its own absolute path. Siblings are read-only.
 - **Build disk.** Each checkout keeps its build folder on its own disk on the runner, so `target/` survives between jobs from the same checkout. Inside the job, `CARGO_TARGET_DIR` points at that disk and `target` links to it.
-- **Memory.** With [`/memory_sizes`](#/memory_sizes) on, a request may ask for up to 6144 MiB. The lease requests 4 vCPUs and 6144 MiB for an omitted or fitting request; the memory request does not resize the VM. Larger memory requests, and CPU requests above 4, are refused before upload.
+- **Memory.** With [`/memory_sizes`](#/memory_sizes) on, a request may ask for up to 6144 MiB. The lease requests 4 vCPUs, the VM's fixed size, whatever the request asks for, and 6144 MiB for an omitted or fitting memory request; the memory request does not resize the VM. Larger memory requests are refused before upload.
 - **Returned files.** Files returned from `target/` don't keep their executable bit yet; files elsewhere do.
 
 ## Security

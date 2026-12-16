@@ -865,12 +865,10 @@ pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
         return Err(Error::RequestInvalid(RequestField::new("timeout_s")));
     }
     if fixed_vm(request.platform.as_ref()) {
-        if request
-            .weight_hint
-            .is_some_and(|vcpus| vcpus > FIXED_VM_VCPUS)
-        {
-            return Err(Error::RequestInvalid(RequestField::new("vcpus")));
-        }
+        // Any vCPU count is accepted: the job runs on the machine's fixed VM
+        // and the lease asks for that VM's size (`lease_vcpus`), as the direct
+        // macOS and Windows runners did. Memory is still refused above the
+        // largest VM, because a job that needs more would run out of it.
         let max_memory = if request.platform == Some(motor_protocol::Platform::Windows) {
             WINDOWS_LARGE_MEMORY_MIB
         } else {
@@ -912,12 +910,6 @@ pub(crate) fn validation_detail(request: &RunRequest, error: Error) -> String {
         Error::NoTimeout => "timeout_s: set a timeout in 10..=21600 seconds".into(),
         Error::RequestInvalid(Some(field)) if field.as_str() == "timeout_s" => {
             "set timeout_s in 10..=21600 seconds".into()
-        }
-        Error::RequestInvalid(Some(field)) if macos && field.as_str() == "vcpus" => {
-            format!("macOS supports at most {FIXED_VM_VCPUS} vcpus")
-        }
-        Error::RequestInvalid(Some(field)) if windows && field.as_str() == "vcpus" => {
-            format!("Windows supports at most {FIXED_VM_VCPUS} vcpus")
         }
         Error::RequestInvalid(Some(field)) if macos && field.as_str() == "memory_mib" => {
             format!("macOS supports memory_mib at most {MACOS_MEMORY_MIB} MiB")

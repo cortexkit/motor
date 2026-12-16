@@ -2394,6 +2394,23 @@ fn invalid_lease_field_names_each_member_the_broker_refuses() {
     assert_eq!(invalid_lease_field(&no_spill), None);
 }
 
+/// macOS and Windows jobs run on the machine's fixed VM, so a larger vCPU
+/// request is accepted and the lease asks for the VM's size.
+#[test]
+fn fixed_vm_platforms_accept_any_vcpu_count_and_lease_the_vm_size() {
+    for platform in [Platform::Macos, Platform::Windows] {
+        for weight in [None, Some(1), Some(8), Some(64)] {
+            let mut request =
+                RunRequest::new("/home/a/repo", "/home/a/repo", "/home/a/repo", "true");
+            request.timeout = Some(600);
+            request.platform = Some(platform.clone());
+            request.weight_hint = weight;
+            assert_eq!(validate(&request), Ok(()), "{platform:?} {weight:?}");
+            assert_eq!(lease_vcpus(&request), 4, "{platform:?} {weight:?}");
+        }
+    }
+}
+
 /// A run request whose timeout or vCPU count no lease body can carry is
 /// refused before any lease, naming the member; a missing timeout keeps its
 /// own refusal.

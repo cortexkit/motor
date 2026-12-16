@@ -25,11 +25,11 @@ registered host allowed for the caller's account, and `ck-motor` connects to
 and relays the job to its local `motor-runner`. Remote Builds has no SSH route
 for Windows jobs and does not send them to Linux overflow sandboxes.
 
-1.3. The lease and Run use 4 vCPUs when the request omits `vcpus` or asks for at
-most 4. With `memory_sizes` enabled, a request may state a minimum `memory_mib`
+1.3. The lease and Run use 4 vCPUs, the VM's fixed size, whatever `vcpus` the
+request asks for. With `memory_sizes` enabled, a request may state a minimum `memory_mib`
 (CLI: `--memory` in GiB). The lease requests 8192 MiB if memory is omitted or at
 most 8192 MiB, and 16384 MiB for values from 8193 to 16384 MiB. Requests above
-4 vCPUs or 16384 MiB are refused before upload. The job gets the host's fixed VM;
+16384 MiB are refused before upload. The job gets the host's fixed VM;
 requesting more memory does not resize it. The module surfaces the broker's
 `platform_unsupported` or `no_host_fits` refusal before upload rather than
 retrying at a smaller size. Temporary capacity waits use the job's queue budget.

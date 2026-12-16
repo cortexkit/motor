@@ -677,11 +677,11 @@ or smaller requests round up to a supported VM size:
 
 | Platform | vCPUs in the lease | Memory in the lease |
 | --- | --- | --- |
-| macOS | 4 when omitted or at most 4 | 6144 MiB when omitted or at most 6144 MiB |
-| Windows | 4 when omitted or at most 4 | 8192 MiB when omitted or at most 8192 MiB; 16384 MiB for 8193–16384 MiB |
+| macOS | 4, the VM's fixed size, for any request | 6144 MiB when omitted or at most 6144 MiB |
+| Windows | 4, the VM's fixed size, for any request | 8192 MiB when omitted or at most 8192 MiB; 16384 MiB for 8193–16384 MiB |
 
-Requests above those limits are refused before upload, naming the field and
-the supported sizes. The Run frame's `weight_hint` matches the lease's 4 vCPUs.
+Memory requests above those limits are refused before upload, naming the field
+and the supported sizes. The Run frame's `weight_hint` matches the lease's 4 vCPUs.
 
 The per-job Linux VM caps the job's whole memory cgroup at the broker-signed
 memory plus any signed burst. Reclaimable file cache is reclaimed before a
