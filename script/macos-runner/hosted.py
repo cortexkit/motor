@@ -23,7 +23,7 @@ def channels(root):
     return root / "channels"
 
 
-def host_config(root, accounts, endpoint, host_id):
+def host_config(root, accounts, endpoint, host_id, report_reservation=False):
     if not accounts or any(not re.fullmatch(r"(?:acct|org):[0-7][0-9A-HJKMNP-TV-Z]{25}", a) for a in accounts):
         raise ValueError("supply at least one --account (acct: or org: followed by a ULID)")
     match = re.fullmatch(r"([0-9.]+):([1-9][0-9]{0,4})", endpoint or "")
@@ -51,6 +51,8 @@ def host_config(root, accounts, endpoint, host_id):
             "job_channel": str(channels(root) / "jobs.sock"),
             "event_channel": str(channels(root) / "events.sock"),
             "admin_channel": str(channels(root) / "admin.sock"),
+            # Written only when asked for: the broker must accept the flag first.
+            **({"report_reservation": True} if report_reservation else {}),
         },
     }
 
@@ -68,7 +70,8 @@ def trusted_directory(path, *, create=False):
 
 
 def preflight(root, args):
-    config = host_config(root, args.account, args.endpoint, args.host_id)
+    config = host_config(root, args.account, args.endpoint, args.host_id,
+                         getattr(args, "report_reservation", False))
     if args.motor_host is None or not args.motor_host.is_file():
         raise ValueError("install requires --motor-host pointing at the motor-host binary")
     trusted_directory(root)

@@ -692,6 +692,18 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(before, {path: path.read_bytes() for path in before})
             self.assertFalse((self.config / "host.json").exists())
 
+    def test_host_settings_report_reservation_only_when_asked(self):
+        account = "acct:01JTESTACCT00000000000000N"
+        plain = install.hosted.host_config(Path("/opt/motor"), [account], "192.168.1.20:7443", "broker-mac")
+        self.assertNotIn("report_reservation", plain["local_runner"])
+        args = SimpleNamespace(account=[account], endpoint="192.168.1.20:7443", host_id="broker-mac",
+                               report_reservation=True)
+        asked = install.hosted.host_config(Path("/opt/motor"), args.account, args.endpoint, args.host_id,
+                                           args.report_reservation)
+        self.assertIs(asked["local_runner"]["report_reservation"], True)
+        self.assertEqual({k: v for k, v in asked["local_runner"].items() if k != "report_reservation"},
+                         plain["local_runner"])
+
     def test_host_daemon_logs_to_its_private_state_folder(self):
         plist = install.hosted.daemon(Path("/opt/motor/motor-host"), Path("/opt/motor/host.json"),
                                       "/opt/motor/host-state")

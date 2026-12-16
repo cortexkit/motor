@@ -882,6 +882,9 @@ def main():
     parser.add_argument("--account", action="append", help="broker acct: or org: subject (repeat for each allowed subject)")
     parser.add_argument("--endpoint", help="motor-host LAN IPv4:port")
     parser.add_argument("--host-id", help="broker host identity (must match on reinstall)")
+    parser.add_argument("--report-reservation", action="store_true",
+                        help="tell the broker while a whole-machine hold is requested or granted; "
+                             "only once the broker accepts it, and repeat on every reinstall")
     parser.add_argument("--vm-helper", type=Path)
     parser.add_argument("--metrics-endpoint", help="HTTPS origin; requires --metrics-host-id (install preserves existing settings; first install defaults off)")
     parser.add_argument("--metrics-host-id", help="monitor host id: [A-Za-z0-9._-]{1,64}")
