@@ -66,8 +66,8 @@ generation skips initialization and rebuilds its CPU quota from the journal.
 
 ## Local-runner mode
 
-Use `mode: "local_runner"` with the required `local_runner` object. None of its
-fields has a default:
+Use `mode: "local_runner"` with the required `local_runner` object. Every field
+is required with no default, except `report_reservation`:
 
 - `platform`: `macos-arm64`, `windows-x64`, or `linux-x64`. The host refuses
   startup if the platform does not match its OS and architecture. Windows
@@ -80,6 +80,10 @@ fields has a default:
   socket directory and checks the runner's peer UID against the directory owner.
   On Windows, it checks that the process serving each pipe is the running
   `MotorRunner` service. These checks happen before the host sends any frame.
+- `report_reservation` (default `false`): on `macos-arm64`, send
+  `reservation_active: true` in the heartbeat while a whole-machine hold is
+  granted. Turn it on only after the broker accepts that field, and off again
+  before rolling back to a broker that does not.
 
 There is no helper or tenant binding in this mode. The runner supplies a fixed
 VM size per slot, and each new job takes one slot. The lease's vCPU count must
