@@ -627,6 +627,64 @@ async fn queue_wait_reports_each_change_once_between_accepted_and_started() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn queue_wait_carries_the_runners_live_jobs_ahead_and_omits_an_unknown_count() {
+    let _clock = HeldClock::new();
+    let id = Uuid::now_v7();
+    let reporter = progress::Reporter::new(true, 4).with_job_id(id);
+    let (events, receive) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(8);
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let task_reporter = reporter.clone();
+    let task = tokio::spawn(async move {
+        task_reporter
+            .forward(
+                async {
+                    done.await.unwrap();
+                    Ok(())
+                },
+                receive,
+                &tx,
+            )
+            .await
+            .unwrap();
+    });
+    events
+        .send(Ok(StreamRecord::Accepted(Accepted::new(id, 0))))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await.unwrap().unwrap(),
+        StreamRecord::Accepted(_)
+    ));
+    let ahead = |n: Option<u32>| QueueStatus {
+        jobs_ahead: n,
+        ..queued("permits", None)
+    };
+    reporter.queue_status(&ahead(Some(2)));
+    assert_eq!(
+        queue_wait(rx.recv().await.unwrap().unwrap()).jobs_ahead(),
+        Some(2)
+    );
+    // The same place repeats nothing; a new place is reported once.
+    reporter.queue_status(&ahead(Some(2)));
+    settle().await;
+    assert!(rx.try_recv().is_err(), "an unchanged place is not repeated");
+    reporter.queue_status(&ahead(Some(0)));
+    assert_eq!(
+        queue_wait(rx.recv().await.unwrap().unwrap()).jobs_ahead(),
+        Some(0)
+    );
+    // A runner that reports no count gives a record without one, never zero.
+    reporter.queue_status(&ahead(None));
+    assert_eq!(
+        queue_wait(rx.recv().await.unwrap().unwrap()).jobs_ahead(),
+        None
+    );
+    finish.send(()).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn queue_wait_ignores_heartbeats_read_after_started() {
     let _clock = HeldClock::new();
     let id = Uuid::now_v7();
@@ -762,6 +820,7 @@ fn queue_wait_maps_runner_and_host_labels() {
         Some(progress::QueueWait {
             waiting_on: Some(ProgressWaitingOn::CheckoutDisk),
             blocker_job_id: Some(holder),
+            jobs_ahead: None,
         })
     );
     assert_eq!(
@@ -774,6 +833,7 @@ fn queue_wait_maps_runner_and_host_labels() {
         Some(progress::QueueWait {
             waiting_on: None,
             blocker_job_id: None,
+            jobs_ahead: None,
         })
     );
     for state in ["uploading", "running", "starting"] {

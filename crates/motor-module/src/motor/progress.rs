@@ -54,6 +54,9 @@ impl Drop for Upload<'_> {
 pub(crate) struct QueueWait {
     pub(crate) waiting_on: Option<ProgressWaitingOn>,
     pub(crate) blocker_job_id: Option<Uuid>,
+    /// The runner's live count of jobs it will start first, when it reports
+    /// one. A change is a new wait, so the caller sees the place move.
+    pub(crate) jobs_ahead: Option<u32>,
 }
 
 impl QueueWait {
@@ -70,6 +73,7 @@ impl QueueWait {
             // waiting job's own account, never another account's job, so it
             // can be passed on as is.
             blocker_job_id: status.blocker.as_ref().map(|blocker| blocker.job_id),
+            jobs_ahead: status.jobs_ahead,
         })
     }
 }
@@ -283,6 +287,9 @@ impl Reporter {
         }
         if let Some(blocker) = wait.blocker_job_id {
             record = record.with_blocker_job_id(blocker);
+        }
+        if let Some(jobs_ahead) = wait.jobs_ahead {
+            record = record.with_jobs_ahead(jobs_ahead);
         }
         StreamRecord::Progress(record)
     }

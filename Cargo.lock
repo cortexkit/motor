@@ -233,9 +233,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-exec-remote-types"
-version = "0.2.24"
+version = "0.2.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec87edea5bdc865e66a6d39bbb90c1c09cd8bfdd01a63ee93af41629bd6897d7"
+checksum = "2e182b4388b90a6f8dc97e6bb34a29011c6450779d09b1bb5d981399108337b4"
 dependencies = [
  "base64 0.22.1",
  "serde",

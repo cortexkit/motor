@@ -136,9 +136,12 @@ another job holds the same checkout on Windows or macOS, or the same copy of
 the checkout on hosted Linux. It is `sibling_checkout` for a sibling checkout,
 `capacity` for runner permits and other capacity waits, `memory`, or
 `checkout_disk`; it is absent for any other wait. `blocker_job_id` names the
-job holding the checkout, and only ever a job of the same account. A job that
-reports no queue status sends no `queue_wait` record. These fields are never
-an input to retry, cancellation or routing.
+job holding the checkout, and only ever a job of the same account.
+`jobs_ahead` is the runner's live count of jobs it will start before this one;
+it is present only when the runner reports it (0 means next), and a new count
+is a change that sends a new record. A job that reports no queue status sends
+no `queue_wait` record. These fields are never an input to retry, cancellation
+or routing.
 
 For broker-leased jobs, `Accepted` includes display-only `placement` with a
 `provider` and, when available, a `host`. macOS and Windows jobs name only the
