@@ -1,6 +1,5 @@
 //! Client-side executor. Submitted commands only ever reach the remote runner;
 //! transport loss after submission is recovered by attach, never by rerunning.
-mod agent;
 mod agent_route;
 #[cfg(test)]
 mod allocation_tests;
@@ -32,8 +31,7 @@ pub use hosted::account::AccountTokens;
 pub use hosted::{BillingStatus, HostedJobState};
 pub use managed_settings::check_file as check_settings_file;
 pub use motor::{JobStream, Motor};
-pub use transport::{Connector, Duplex, SshConnector};
-pub use transport::{RUNNER_CREDENTIAL_CATEGORY, RUNNER_CREDENTIAL_ID};
+pub use transport::{Connector, Duplex};
 
 pub use motor_protocol::allowed_env;
 

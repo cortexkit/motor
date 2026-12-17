@@ -11,11 +11,9 @@ pub struct Config {
     pub broker_url: Option<String>,
     #[serde(skip_serializing_if = "BrokerTokenSource::is_default")]
     pub broker_token_source: BrokerTokenSource,
-    /// Storage namespace and endpoint for persisted pre-cutover direct jobs.
-    /// New Linux jobs never select this instance.
+    /// Storage namespace when the daemon does not supply a storage location.
     pub runner_instance: String,
     pub worktree_roots: Vec<PathBuf>,
-    pub ssh_config_override: Option<PathBuf>,
     pub inject_tree_hash_mismatch: bool,
     pub inject_snapshot_failure: bool,
     /// Relay outbound-network requests only when explicitly enabled. Omit the
@@ -63,8 +61,6 @@ pub struct DevConfig {
     pub broker_url: Option<String>,
     pub broker_token_source: BrokerTokenSource,
     pub runner_instance: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ssh_config_override: Option<PathBuf>,
     #[serde(skip_serializing_if = "is_false")]
     pub inject_tree_hash_mismatch: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -77,7 +73,6 @@ impl Default for DevConfig {
             broker_url: None,
             broker_token_source: BrokerTokenSource::default(),
             runner_instance: "main".into(),
-            ssh_config_override: None,
             inject_tree_hash_mismatch: false,
             inject_snapshot_failure: false,
         }
@@ -91,13 +86,9 @@ impl DevConfig {
         let value: serde_json::Value = serde_json::from_str(&json).map_err(io::Error::other)?;
         let config: Self = serde_json::from_value(value.clone()).map_err(io::Error::other)?;
         if config.runner_instance == "main"
-            && [
-                "ssh_config_override",
-                "inject_tree_hash_mismatch",
-                "inject_snapshot_failure",
-            ]
-            .iter()
-            .any(|name| value.get(*name).is_some())
+            && ["inject_tree_hash_mismatch", "inject_snapshot_failure"]
+                .iter()
+                .any(|name| value.get(*name).is_some())
         {
             return Err(io::Error::other(
                 "test control fields are forbidden for runner_instance main",
@@ -112,7 +103,6 @@ impl DevConfig {
             broker_url: self.broker_url,
             broker_token_source: self.broker_token_source,
             runner_instance: self.runner_instance,
-            ssh_config_override: self.ssh_config_override,
             inject_tree_hash_mismatch: self.inject_tree_hash_mismatch,
             inject_snapshot_failure: self.inject_snapshot_failure,
             ..Config::default()
@@ -124,9 +114,7 @@ impl DevConfig {
             &self.runner_instance,
             self.broker_token_source,
             self.broker_url.as_deref(),
-            self.ssh_config_override.is_some()
-                || self.inject_tree_hash_mismatch
-                || self.inject_snapshot_failure,
+            self.inject_tree_hash_mismatch || self.inject_snapshot_failure,
         )
     }
 }
@@ -188,7 +176,6 @@ impl Default for Config {
                 .into_iter()
                 .map(|data| data.join("cortexkit/alfonso/worktrees"))
                 .collect(),
-            ssh_config_override: None,
             inject_tree_hash_mismatch: false,
             inject_snapshot_failure: false,
             network_routing: false,
@@ -208,9 +195,7 @@ impl Config {
             &self.runner_instance,
             self.broker_token_source,
             self.broker_url.as_deref(),
-            self.ssh_config_override.is_some()
-                || self.inject_tree_hash_mismatch
-                || self.inject_snapshot_failure,
+            self.inject_tree_hash_mismatch || self.inject_snapshot_failure,
         )?;
         self.validate_settings().map_err(|error| error.reason)
     }
@@ -242,7 +227,6 @@ impl Config {
 
     pub(crate) fn stored_target(&self, instance: Option<&str>) -> io::Result<RunnerTarget> {
         if instance.is_none() || instance == Some(self.runner_instance.as_str()) {
-            // Only persisted pre-cutover jobs may use the former Linux instance.
             return Ok(RunnerTarget {
                 instance: self.runner_instance.clone(),
                 state_root: None,

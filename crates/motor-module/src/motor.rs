@@ -4,7 +4,7 @@ use crate::{
     snapshot::{self, Snapshots},
     storage::{JobAttribution, JobLease, Storage},
     transport::{Channel, Incoming, InstanceConnector},
-    Config, Connector, SshConnector,
+    Config, Connector,
 };
 use motor_protocol::*;
 use std::{
@@ -56,7 +56,7 @@ impl JobStream {
 pub struct Motor {
     config: Config,
     storage: Arc<Storage>,
-    connector: Arc<dyn Connector>,
+    connector: Option<Arc<dyn Connector>>,
     spool_root: PathBuf,
     git_dependency_cache: crate::git_dependency_cache::Cache,
     account_tokens: Option<Arc<crate::AccountTokens>>,
@@ -157,17 +157,24 @@ impl Motor {
         self.storage.hosted_salt.set_resolver(resolver);
         self
     }
+    #[cfg(test)]
     pub(crate) fn set_connector(&mut self, connector: Arc<dyn Connector>) {
-        self.connector = connector;
+        self.connector = Some(connector);
     }
     pub fn open(config: Config, storage_root: &Path) -> io::Result<Self> {
-        let connector = Arc::new(SshConnector::new(config.clone()));
-        Self::with_connector(config, storage_root, connector)
+        Self::open_inner(config, storage_root, None)
     }
     pub fn with_connector(
         config: Config,
         storage_root: &Path,
         connector: Arc<dyn Connector>,
+    ) -> io::Result<Self> {
+        Self::open_inner(config, storage_root, Some(connector))
+    }
+    fn open_inner(
+        config: Config,
+        storage_root: &Path,
+        connector: Option<Arc<dyn Connector>>,
     ) -> io::Result<Self> {
         config.validate()?;
         let storage = Arc::new(Storage::open(storage_root)?);
@@ -1077,11 +1084,6 @@ impl Motor {
                 )
                 .await;
         }
-        let connector = if hosted {
-            None
-        } else {
-            Some(self.connector_for_job(id)?)
-        };
         if request.network.is_some() && (!self.config.network_routing || fixed_vm) {
             return self
                 .refused(
@@ -1095,15 +1097,6 @@ impl Motor {
                     tx,
                 )
                 .await;
-        }
-        if let Some(connector) = &connector {
-            if let Some(code) = connector.refusal() {
-                let (reason, detail) = request_refusal_fields(RefusalReason::Unknown(code.into()));
-                let retry_after_ms = connector.retry_after_ms(code);
-                return self
-                    .refused_with_retry(id, reason, None, detail, retry_after_ms, tx)
-                    .await;
-            }
         }
         let snapshots = match restored {
             Some(saved) => saved.snapshots,
@@ -1300,8 +1293,14 @@ impl Motor {
                 }
             } else {
                 progress.phase(ProgressPhase::Connect);
-                let connector = connector.as_deref().unwrap();
-                open_for_request(connector, build_server_id, "direct_placement").await
+                let connector = connector.as_ref().unwrap();
+                Channel::open(
+                    connector,
+                    build_server_id,
+                    connector.handshake_context("direct_placement"),
+                )
+                .await
+                .map_err(|reason| (reason, None, None))
             };
             let mut channel = match opened {
                 Ok(c) => c,
@@ -2221,7 +2220,7 @@ impl Motor {
                 .connector_for_job(id)
                 .map_err(|_| crate::hosted::Error::Connect)?;
             Channel::open(
-                connector.as_ref(),
+                &connector,
                 self.build_server_id(id),
                 connector.handshake_context(initiator),
             )
@@ -3418,8 +3417,8 @@ impl Motor {
     ) -> io::Result<RunnerStatusReply> {
         #[cfg(any(test, feature = "operator-direct-probe"))]
         if self.test_fixture_direct_route && matches!(platform, None | Some(Platform::Linux)) {
-            let connector = self.connector_for_target(self.config.stored_target(None)?);
-            return Self::status_from_connector(connector.as_ref(), initiator).await;
+            let connector = self.connector_for_target(self.config.stored_target(None)?)?;
+            return Self::status_from_connector(&connector, initiator).await;
         }
         let _ = initiator;
         Err(self.config.direct_platform_error(platform))
@@ -3450,19 +3449,6 @@ impl Motor {
             Incoming::Frame(Frame::StatusReply(reply)) => Ok(reply),
             _ => Err(io::Error::other("expected runner status_reply")),
         }
-    }
-    pub async fn runner_health(&self) -> io::Result<RunnerHealth> {
-        self.runner_health_for(None).await
-    }
-    pub(crate) async fn runner_health_for(
-        &self,
-        platform: Option<&Platform>,
-    ) -> io::Result<RunnerHealth> {
-        self.direct_runner_status_for(platform, "health_probe")
-            .await?
-            .health
-            .map(|health| *health)
-            .ok_or_else(|| io::Error::other("runner does not report health (upgrade required)"))
     }
     pub async fn job_status(&self, id: Uuid) -> io::Result<JobStatusReply> {
         tokio::time::timeout(Duration::from_secs(5), self.job_status_inner(id))
@@ -3644,65 +3630,26 @@ impl Motor {
         Ok(prepare_refused(id, RefusalReason::RequestRejected)
             .with_refusal_detail("hosted_prepare_unsupported: hosted_no_fallback"))
     }
-    fn connector_for_target(&self, target: crate::config::RunnerTarget) -> Arc<InstanceConnector> {
-        Arc::new(InstanceConnector {
-            connector: self.connector.clone(),
-            target,
-        })
+    fn connector_for_target(
+        &self,
+        target: crate::config::RunnerTarget,
+    ) -> io::Result<InstanceConnector> {
+        let connector = self
+            .connector
+            .clone()
+            .ok_or_else(|| io::Error::other("the job used the retired direct Linux route"))?;
+        Ok(InstanceConnector { connector, target })
     }
-    fn connector_for_job(&self, id: Uuid) -> io::Result<Arc<InstanceConnector>> {
+    fn connector_for_job(&self, id: Uuid) -> io::Result<InstanceConnector> {
         let job = self.storage.job(id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "job not recorded by this client")
         })?;
         Self::check_followup_route(Some(&job))?;
-        // Each job record names the runner instance it was submitted to, so attach,
-        // status and cancel reach the same instance after a restart. Records
-        // written before that field existed were all submitted to the Linux runner.
+        // Keep validating stored bindings, including records that predate the
+        // instance field. Only a caller that injects a connector can use them.
         let target = self.config.stored_target(job.runner_instance.as_deref())?;
-        Ok(self.connector_for_target(target))
+        self.connector_for_target(target)
     }
-}
-
-fn request_refusal_fields(reason: RefusalReason) -> (RefusalReason, Option<String>) {
-    match reason {
-        RefusalReason::Unknown(code)
-            if matches!(
-                code.as_str(),
-                "runner_credential_unavailable"
-                    | "runner_credential_missing"
-                    | "runner_credential_grant_refused"
-                    | "runner_agent_start_failed"
-                    | "runner_ssh_config_invalid"
-                    | "runner_agent_stopped"
-                    | "runner_sign_invalid_response"
-                    | "runner_sign_missing"
-                    | "runner_sign_grant_refused"
-                    | "runner_sign_unavailable"
-            ) =>
-        {
-            (RefusalReason::RunnerAuthenticationFailed, Some(code))
-        }
-        reason => (reason, None),
-    }
-}
-
-/// Open a job's runner channel. A refusal comes back as its reason, its
-/// caller-facing detail code and the connector's `retry_after_ms` hint for
-/// that code, which only a transient signing failure carries.
-async fn open_for_request(
-    connector: &InstanceConnector,
-    id: Uuid,
-    initiator: &'static str,
-) -> Result<Channel, (RefusalReason, Option<String>, Option<u64>)> {
-    Channel::open(connector, id, connector.handshake_context(initiator))
-        .await
-        .map_err(|reason| {
-            let (reason, detail) = request_refusal_fields(reason);
-            let retry_after_ms = detail
-                .as_deref()
-                .and_then(|code| connector.retry_after_ms(code));
-            (reason, detail, retry_after_ms)
-        })
 }
 
 fn prepare_refused(id: Uuid, reason: RefusalReason) -> PrepareReply {

@@ -150,12 +150,7 @@ command_for() {
       trap '\''rm -rf "$scratch"'\'' EXIT
       printf reflink >"$scratch/source"
       cp --reflink=always "$scratch/source" "$scratch/copy"
-      # This test needs a real SSH login shell, which a sandboxed runner job
-      # never has (CI installs sshd on its own VM). Run it directly on a host
-      # with sshd, outside a job; left in here, it fails first and nextest
-      # stops the whole suite.
-      cargo nextest run --workspace --locked --no-tests fail \
-        -E '\''not test(=transport::master_tests::two_ssh_runs_share_one_master_and_one_vault_sign)'\''
+      cargo nextest run --workspace --locked --no-tests fail
       # The Windows guest agent is its own Cargo project, outside the workspace,
       # so the workspace run above never tests it.
       cargo nextest run --manifest-path crates/motor-winagent/Cargo.toml --locked --no-tests fail' ;;

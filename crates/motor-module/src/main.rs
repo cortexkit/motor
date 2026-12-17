@@ -127,7 +127,6 @@ async fn serve(
     let handler = Handler::new(dev_config.into_config())
         .with_managed_settings(user_file)?
         .with_module_id(id.clone())
-        .with_credentials(resolver.clone())
         .with_module_secrets(resolver)
         .with_account_tokens(Arc::new(motor_module::AccountTokens::new(
             connection.clone(),

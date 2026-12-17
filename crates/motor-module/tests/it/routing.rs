@@ -1,12 +1,12 @@
 use super::recovery::{collect, Cut, Fixture};
-use crate::{transport::Duplex, Config, Connector, Motor, SshConnector};
+use crate::{transport::Duplex, Config, Connector, Motor};
 use motor_protocol::*;
 use serde_json::json;
 use std::{
     fs,
     future::Future,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -185,14 +185,14 @@ impl Connector for RoutingPeer {
     }
 }
 
-fn write_job(peer: &RoutingPeer, id: Uuid, instance: Option<&str>, pending: bool) {
-    fs::create_dir_all(&peer.module_state).unwrap();
+fn write_job(root: &Path, id: Uuid, instance: Option<&str>, pending: bool) {
+    fs::create_dir_all(root).unwrap();
     let mut job = json!({"queue_wait_limit_s":900,"pending_cancel":pending,"local_terminal":null});
     if let Some(instance) = instance {
         job["runner_instance"] = json!(instance);
     }
     fs::write(
-        peer.module_state.join("state.json"),
+        root.join("state.json"),
         serde_json::to_vec(&json!({"jobs":{id.to_string():job},"snapshots":{}})).unwrap(),
     )
     .unwrap();
@@ -203,19 +203,6 @@ async fn response_bytes(result: io::Result<HandlerOutcome>) -> Vec<u8> {
         panic!("expected response")
     };
     bytes
-}
-
-#[test]
-fn bridge_command_preserves_linux_bytes() {
-    let id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
-    let connector = SshConnector::new(Config::default());
-    let linux = connector.command(id);
-    let linux_args: Vec<_> = linux
-        .as_std()
-        .get_args()
-        .map(|s| s.to_str().unwrap())
-        .collect();
-    assert_eq!(linux_args.last().unwrap(), &"~/.cargo/bin/motor-runner connect --instance main --job 00000000-0000-0000-0000-000000000001");
 }
 
 #[tokio::test]
@@ -316,7 +303,7 @@ async fn legacy_record_with_pending_cancel_stays_on_linux_and_missing_records_ar
     let f = Fixture::new(Cut::None, 28).await;
     let peer = RoutingPeer::new(&f);
     let id = Uuid::now_v7();
-    write_job(&peer, id, None, true);
+    write_job(&peer.module_state, id, None, true);
     let motor = peer.motor(f.config.clone());
     collect(motor.attach(AttachRequest::new(id, 0)).unwrap()).await;
     assert!(!motor.pending(id));
@@ -348,7 +335,7 @@ async fn removed_or_unknown_stored_instance_fails_closed_without_channels() {
     let peer = RoutingPeer::new(&f);
     let id = Uuid::now_v7();
     for (index, instance) in ["windows", "retired-linux"].into_iter().enumerate() {
-        write_job(&peer, id, Some(instance), true);
+        write_job(&peer.module_state, id, Some(instance), true);
         let motor = if index == 0 {
             peer.motor(f.config.clone())
         } else {
@@ -371,6 +358,34 @@ async fn removed_or_unknown_stored_instance_fails_closed_without_channels() {
             "refusing an unconfigured binding must not clear cancel intent"
         );
         drop(motor);
+    }
+}
+
+#[tokio::test]
+async fn stored_linux_bindings_are_read_but_followups_are_refused_without_an_injected_connector() {
+    let scratch = cortexkit_test_support::ScratchDir::new("motor-retired-linux");
+    for (name, instance) in [("bound", Some("main")), ("unlabelled", None)] {
+        let root = scratch.join(name);
+        let id = Uuid::now_v7();
+        write_job(&root, id, instance, true);
+        let motor = Motor::open(Config::default(), &root).unwrap();
+
+        assert_eq!(motor.direct_placement(id).as_deref(), instance);
+        let error = motor.attach(AttachRequest::new(id, 0)).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "the job used the retired direct Linux route"
+        );
+        assert!(motor.job_status(id).await.is_err());
+        let error = motor.cancel(CancelRequest::new(id)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the job used the retired direct Linux route"
+        );
+        assert!(
+            motor.pending(id),
+            "refusing a follow-up must preserve cancel intent"
+        );
     }
 }
 

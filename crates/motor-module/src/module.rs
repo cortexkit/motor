@@ -1,7 +1,4 @@
-use crate::{
-    managed_settings::Declaration, storage::JobAttribution, Config, JobStream, Motor, SshConnector,
-};
-use cortexkit_claustrum_client::{CredentialResolver, UnavailableCredentialResolver};
+use crate::{managed_settings::Declaration, storage::JobAttribution, Config, JobStream, Motor};
 use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use motor_protocol::*;
 use serde::Deserialize;
@@ -346,8 +343,6 @@ pub struct Handler {
     managed: Option<Arc<Managed>>,
     module_id: String,
     motor: Arc<OnceLock<Motor>>,
-    ssh: Arc<OnceLock<Arc<SshConnector>>>,
-    resolver: Arc<dyn CredentialResolver>,
     module_secrets: Option<Arc<dyn crate::vault::ModuleSecrets>>,
     account_tokens: Option<Arc<crate::AccountTokens>>,
     routes: Arc<Mutex<HashMap<RouteHandle, RouteBindRequest>>>,
@@ -366,8 +361,6 @@ pub struct Handler {
     /// a permit, so tests can observe requests that arrive during the open.
     #[cfg(test)]
     storage_gate: Option<Arc<tokio::sync::Semaphore>>,
-    #[cfg(test)]
-    test_fixture_direct_route: bool,
     health_cache: Arc<Mutex<crate::health_cache::HealthCache>>,
     health_sampler: Arc<Mutex<crate::health_cache::Sampler>>,
     write_engram_catalog: bool,
@@ -445,8 +438,6 @@ impl Handler {
             managed: None,
             module_id: DEFAULT_MODULE_ID.into(),
             motor: Arc::new(OnceLock::new()),
-            ssh: Arc::new(OnceLock::new()),
-            resolver: Arc::new(UnavailableCredentialResolver),
             module_secrets: None,
             account_tokens: None,
             routes: Arc::new(Mutex::new(HashMap::new())),
@@ -459,8 +450,6 @@ impl Handler {
             storage_ready_deadline: STORAGE_READY_DEADLINE,
             #[cfg(test)]
             storage_gate: None,
-            #[cfg(test)]
-            test_fixture_direct_route: false,
             health_cache: Arc::new(Mutex::new(health_cache)),
             health_sampler: Arc::new(Mutex::new(crate::health_cache::Sampler::default())),
             write_engram_catalog: false,
@@ -495,11 +484,6 @@ impl Handler {
         self.write_engram_catalog = true;
         self
     }
-    #[cfg(test)]
-    pub(crate) fn test_fixture_direct_route(mut self) -> Self {
-        self.test_fixture_direct_route = true;
-        self
-    }
     pub fn with_module_id(mut self, module_id: impl Into<String>) -> Self {
         self.module_id = module_id.into();
         self
@@ -521,14 +505,6 @@ impl Handler {
     #[cfg(test)]
     pub(crate) fn with_storage_ready_deadline(mut self, deadline: std::time::Duration) -> Self {
         self.storage_ready_deadline = deadline;
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn ssh_connector(&self) -> Option<Arc<SshConnector>> {
-        self.ssh.get().cloned()
-    }
-    pub fn with_credentials(mut self, resolver: Arc<dyn CredentialResolver>) -> Self {
-        self.resolver = resolver;
         self
     }
     pub fn with_module_secrets(mut self, resolver: Arc<dyn crate::vault::ModuleSecrets>) -> Self {
@@ -569,9 +545,6 @@ impl Handler {
                     "storage shutdown export failed; run ck-motor store-checkpoint before rollback"
                 ),
             }
-        }
-        if let Some(ssh) = self.ssh.get() {
-            ssh.shutdown().await;
         }
     }
     fn storage_root(&self, ack: &ModuleHelloAckBody) -> io::Result<PathBuf> {
@@ -639,20 +612,9 @@ impl Handler {
                     if let Some(resolver) = &self.module_secrets {
                         motor = motor.with_module_secrets(resolver.clone());
                     }
-                    #[cfg(test)]
-                    if self.test_fixture_direct_route {
-                        motor = motor.test_fixture_direct_route();
-                    }
                     if let Some(tokens) = &self.account_tokens {
                         motor = motor.with_account_tokens(tokens.clone());
                     }
-                    // The lease must be held before initialization can replace an
-                    // earlier process's private SSH agent directory.
-                    let ssh = Arc::new(
-                        SshConnector::initialize(config.clone(), &root, Arc::clone(&self.resolver))
-                            .await,
-                    );
-                    motor.set_connector(ssh.clone());
                     motor.resume_finishes().await;
                     if self.write_engram_catalog {
                         // Catalog I/O must not delay readiness on a slow data volume.
@@ -667,7 +629,6 @@ impl Handler {
                             )
                         }));
                     }
-                    self.ssh.set(ssh).ok();
                     self.motor.set(motor).ok();
                     self.start_health_sampler();
                     *self.startup_error.lock().unwrap() = None;
@@ -1329,10 +1290,7 @@ impl ModuleHandler for Handler {
                     },
                 );
             }
-            self.ssh
-                .get()
-                .and_then(|ssh| ssh.health_refusal())
-                .map(str::to_owned)
+            None
         });
         let mut report = {
             let cache = self.health_cache.lock().unwrap();

@@ -1,25 +1,17 @@
 use crate::diagnostics::{record_unreachable, UnreachableStep};
-use crate::{agent::VaultAgent, Config};
-use cortexkit_claustrum_client::{CredentialErrorClass, CredentialResolver};
 use motor_protocol::*;
 use std::{
     any::Any,
     collections::{HashMap, VecDeque},
     future::Future,
     io,
-    path::{Path, PathBuf},
     pin::Pin,
-    process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex, OnceLock,
-    },
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    process::{Child, Command},
-    sync::{mpsc, oneshot, watch, Mutex},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -39,15 +31,6 @@ impl std::error::Error for HostedHelloRefusal {}
 type ConnectFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + 'a>>;
 
 pub trait Connector: Send + Sync {
-    fn refusal(&self) -> Option<&'static str> {
-        None
-    }
-    /// The `retry_after_ms` hint for a job this connector refused with
-    /// `code`: how long until the refusal may clear without an operator.
-    /// `None` unless the refusal is transient.
-    fn retry_after_ms(&self, _code: &str) -> Option<u64> {
-        None
-    }
     fn connect(&self, id: Uuid) -> ConnectFuture<'_>;
     fn connect_to<'a>(
         &'a self,
@@ -76,459 +59,12 @@ impl InstanceConnector {
     }
 }
 impl Connector for InstanceConnector {
-    fn refusal(&self) -> Option<&'static str> {
-        self.connector.refusal()
-    }
-    fn retry_after_ms(&self, code: &str) -> Option<u64> {
-        self.connector.retry_after_ms(code)
-    }
     fn connect(
         &self,
         id: Uuid,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + '_>> {
         self.connector
             .connect_to(id, &self.target.instance, self.target.state_root.as_deref())
-    }
-}
-
-pub struct SshConnector {
-    config: Config,
-    // The foreground master is killed on drop, before the agent is retired.
-    master: Mutex<Option<Child>>,
-    credentials: Arc<CredentialState>,
-    retry: Option<JoinHandle<()>>,
-}
-struct Credentials {
-    agent: Option<Arc<VaultAgent>>,
-    failure: Option<&'static str>,
-    endpoint: Option<SshEndpoint>,
-}
-struct CredentialState {
-    current: StdMutex<Credentials>,
-    source: Option<(PathBuf, Arc<dyn CredentialResolver>)>,
-    initializing: Mutex<()>,
-    stopped: AtomicBool,
-}
-impl CredentialState {
-    fn unresolved(&self) -> bool {
-        matches!(
-            self.current.lock().unwrap().failure,
-            Some(
-                "runner_credential_unavailable"
-                    | "runner_agent_start_failed"
-                    | "runner_credential_missing"
-                    | "runner_credential_grant_refused"
-            )
-        )
-    }
-    async fn refresh(&self) {
-        // Background and demand-driven attempts share a lock: never start two
-        // agents or let an older credential failure overwrite a newer success.
-        let _attempt = self.initializing.lock().await;
-        if self.stopped.load(Ordering::Acquire) || !self.unresolved() {
-            return;
-        }
-        let Some((root, resolver)) = &self.source else {
-            return;
-        };
-        let failure = match resolver.public_key(RUNNER_CREDENTIAL_ID).await {
-            Ok(key) => match VaultAgent::start(root, key, Arc::clone(resolver)).await {
-                Ok(agent) => {
-                    let endpoint = SshEndpoint::resolve().await;
-                    let mut current = self.current.lock().unwrap();
-                    current.agent = Some(Arc::new(agent));
-                    match endpoint {
-                        Ok(endpoint) => {
-                            current.endpoint = Some(endpoint);
-                            current.failure = None;
-                        }
-                        Err(_) => current.failure = Some("runner_ssh_config_invalid"),
-                    }
-                    return;
-                }
-                Err(_) => "runner_agent_start_failed",
-            },
-            Err(error) => match error.class {
-                CredentialErrorClass::CredentialAbsent => "runner_credential_missing",
-                CredentialErrorClass::Unauthorized | CredentialErrorClass::AuthRequired => {
-                    "runner_credential_grant_refused"
-                }
-                _ => "runner_credential_unavailable",
-            },
-        };
-        self.current.lock().unwrap().failure = Some(failure);
-    }
-}
-struct SshEndpoint {
-    hostname: String,
-    user: String,
-    port: String,
-    #[cfg(test)]
-    known_hosts: Option<std::path::PathBuf>,
-}
-impl SshEndpoint {
-    async fn resolve() -> io::Result<Self> {
-        // Read only non-secret connection settings for the existing host alias.
-        // The actual SSH connection uses no user config or disk identities.
-        let mut command = Command::new("ssh");
-        command
-            .args(["-G", "alfonso-runner"])
-            .env_remove("SUBC_LAUNCH_NONCE")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(3), command.output())
-            .await
-            .map_err(io::Error::other)??;
-        if !output.status.success() {
-            return Err(io::Error::other("cannot resolve runner SSH alias"));
-        }
-        let text = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
-        let field = |name: &str| -> io::Result<String> {
-            text.lines()
-                .find_map(|line| line.strip_prefix(&format!("{name} ")))
-                .map(str::to_owned)
-                .ok_or_else(|| io::Error::other("missing SSH endpoint setting"))
-        };
-        Ok(Self {
-            hostname: field("hostname")?,
-            user: field("user")?,
-            port: field("port")?,
-            #[cfg(test)]
-            known_hosts: None,
-        })
-    }
-}
-pub const RUNNER_CREDENTIAL_ID: &str = "signing:ck-motor-ssh:1";
-pub const RUNNER_CREDENTIAL_CATEGORY: &str = "exec-remote-runner";
-impl SshConnector {
-    pub fn new(config: Config) -> Self {
-        Self {
-            config,
-            master: Mutex::new(None),
-            credentials: Arc::new(CredentialState {
-                current: StdMutex::new(Credentials {
-                    agent: None,
-                    failure: Some("runner_credential_unavailable"),
-                    endpoint: None,
-                }),
-                source: None,
-                initializing: Mutex::new(()),
-                stopped: AtomicBool::new(false),
-            }),
-            retry: None,
-        }
-    }
-    pub(crate) async fn initialize(
-        config: Config,
-        root: &Path,
-        resolver: Arc<dyn CredentialResolver>,
-    ) -> Self {
-        // The override is deliberately limited to non-main test instances by
-        // Config::validate. It may name a fixture identity instead of Claustrum.
-        let mut connector = Self::new(config);
-        if connector.config.ssh_config_override.is_some()
-            && connector.config.runner_instance != "main"
-        {
-            connector.credentials.current.lock().unwrap().failure = None;
-            return connector;
-        }
-        Arc::get_mut(&mut connector.credentials).unwrap().source =
-            Some((root.to_path_buf(), resolver));
-        connector.credentials.refresh().await;
-        if connector.credentials.unresolved() {
-            let credentials = Arc::downgrade(&connector.credentials);
-            connector.retry = Some(tokio::spawn(async move {
-                let mut delay = Duration::from_secs(1);
-                loop {
-                    tokio::time::sleep(delay).await;
-                    let Some(credentials) = credentials.upgrade() else {
-                        break;
-                    };
-                    if credentials.stopped.load(Ordering::Acquire) || !credentials.unresolved() {
-                        break;
-                    }
-                    // Missing enrollment and refused grants remain failing until
-                    // an operator repairs them, but must not require a restart.
-                    credentials.refresh().await;
-                    if !credentials.unresolved() {
-                        break;
-                    }
-                    delay = (delay * 2).min(Duration::from_secs(30));
-                }
-            }));
-        }
-        connector
-    }
-    pub(crate) async fn shutdown(&self) {
-        // Fence new connects before waiting for a concurrent master creation.
-        self.credentials.stopped.store(true, Ordering::Release);
-        if let Some(retry) = &self.retry {
-            retry.abort();
-        }
-        let _attempt = self.credentials.initializing.lock().await;
-        // Never leave an authenticated connection alive after removing its signer.
-        if let Some(mut master) = self.master.lock().await.take() {
-            let _ = master.kill().await;
-            let _ = master.wait().await;
-        }
-        let agent = self.credentials.current.lock().unwrap().agent.clone();
-        if let Some(agent) = agent {
-            agent.shutdown().await;
-        }
-    }
-    fn ssh_command(&self) -> Command {
-        let mut cmd = Command::new("ssh");
-        if let Some(path) = &self.config.ssh_config_override {
-            cmd.arg("-F").arg(path);
-        }
-        cmd.args([
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ForwardAgent=no",
-            "-o",
-            "IdentitiesOnly=yes",
-        ]);
-        let current = self.credentials.current.lock().unwrap();
-        if let Some(agent) = &current.agent {
-            // Ignore ambient user configuration identities. A public-only file
-            // selects exactly the public identity offered by the vault agent.
-            cmd.arg("-F")
-                .arg("/dev/null")
-                .arg("-o")
-                .arg(format!("IdentityAgent={}", agent.socket.display()))
-                .arg("-o")
-                .arg("ControlMaster=auto")
-                .arg("-o")
-                .arg("ControlPersist=no")
-                .arg("-o")
-                .arg(format!("ControlPath={}", agent.control_path.display()))
-                .arg("-i")
-                .arg(&agent.identity);
-            if let Some(endpoint) = &current.endpoint {
-                cmd.arg("-o")
-                    .arg(format!("HostName={}", endpoint.hostname))
-                    .arg("-o")
-                    .arg(format!("User={}", endpoint.user))
-                    .arg("-p")
-                    .arg(&endpoint.port);
-                #[cfg(test)]
-                if let Some(path) = &endpoint.known_hosts {
-                    cmd.arg("-o")
-                        .arg(format!("UserKnownHostsFile={}", path.display()));
-                }
-            }
-        } else {
-            cmd.args([
-                "-o",
-                "IdentityAgent=none",
-                "-o",
-                "ControlMaster=no",
-                "-o",
-                "ControlPath=none",
-            ]);
-        }
-        cmd.env_remove("SSH_AUTH_SOCK")
-            .env_remove("SSH_AGENT_PID")
-            .env_remove("SUBC_LAUNCH_NONCE");
-        cmd
-    }
-    pub fn command(&self, id: Uuid) -> Command {
-        self.command_for(id, &self.config.runner_instance, None)
-    }
-    pub(crate) fn command_for(
-        &self,
-        id: Uuid,
-        instance: &str,
-        state_root: Option<&str>,
-    ) -> Command {
-        let mut cmd = self.ssh_command();
-        let state_root = state_root
-            .map(|root| format!(" --state-root {root}"))
-            .unwrap_or_default();
-        cmd.arg("alfonso-runner").arg(format!(
-            "~/.cargo/bin/motor-runner connect --instance {instance}{state_root} --job {id}"
-        ));
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        cmd
-    }
-    async fn ensure_master(&self) -> io::Result<()> {
-        let agent = self.credentials.current.lock().unwrap().agent.clone();
-        let Some(agent) = agent else {
-            return Ok(());
-        };
-        let mut owned = self.master.lock().await;
-        if let Some(reason) = self.refusal() {
-            return Err(io::Error::other(reason));
-        }
-        if let Some(master) = owned.as_mut() {
-            if master.try_wait()?.is_none() {
-                return Ok(());
-            }
-            *owned = None;
-            let _ = std::fs::remove_file(&agent.control_path);
-        }
-        // A foreground -M master is motor-owned, unlike a detached ControlPersist
-        // process. Serialize its creation so concurrent jobs share one auth/sign.
-        let mut command = Command::new("ssh");
-        let _ = std::fs::remove_file(&agent.control_path);
-        command.args(["-M", "-N"]);
-        let settings = self.ssh_command();
-        command.args(settings.as_std().get_args());
-        command
-            .arg("alfonso-runner")
-            .env_remove("SSH_AUTH_SOCK")
-            .env_remove("SSH_AGENT_PID")
-            .env_remove("SUBC_LAUNCH_NONCE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut master = command.spawn()?;
-        let ready = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                if master.try_wait()?.is_some() {
-                    return Err(io::Error::other(
-                        self.refusal().unwrap_or("runner_master_failed"),
-                    ));
-                }
-                if agent.control_path.exists() {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| Err(io::Error::other("runner_master_timeout")));
-        if let Err(error) = ready {
-            let _ = master.kill().await;
-            let _ = master.wait().await;
-            return Err(error);
-        }
-        *owned = Some(master);
-        Ok(())
-    }
-    /// The code health reports. Unlike `refusal`, which lets a job try again
-    /// once a sign failure's backoff has passed, this keeps showing the sign
-    /// failure until a sign succeeds.
-    pub(crate) fn health_refusal(&self) -> Option<&'static str> {
-        self.refusal_from(VaultAgent::health_refusal)
-    }
-    fn refusal_from(
-        &self,
-        agent_refusal: fn(&VaultAgent) -> Option<&'static str>,
-    ) -> Option<&'static str> {
-        if self.credentials.stopped.load(Ordering::Acquire) {
-            return Some("runner_agent_stopped");
-        }
-        let current = self.credentials.current.lock().unwrap();
-        current
-            .failure
-            .or_else(|| current.agent.as_deref().and_then(agent_refusal))
-    }
-    #[cfg(test)]
-    pub(crate) fn agent(&self) -> Option<Arc<VaultAgent>> {
-        self.credentials.current.lock().unwrap().agent.clone()
-    }
-}
-
-impl Drop for SshConnector {
-    fn drop(&mut self) {
-        self.credentials.stopped.store(true, Ordering::Release);
-        if let Some(retry) = &self.retry {
-            retry.abort();
-        }
-    }
-}
-
-struct SshPipe {
-    read: tokio::process::ChildStdout,
-    write: tokio::process::ChildStdin,
-    _child: Child,
-}
-
-impl SshPipe {
-    fn new(mut child: Child) -> Self {
-        Self {
-            read: child.stdout.take().unwrap(),
-            write: child.stdin.take().unwrap(),
-            _child: child,
-        }
-    }
-}
-impl AsyncRead for SshPipe {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        Pin::new(&mut self.read).poll_read(cx, buf)
-    }
-}
-impl AsyncWrite for SshPipe {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        Pin::new(&mut self.write).poll_write(cx, buf)
-    }
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        Pin::new(&mut self.write).poll_flush(cx)
-    }
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        Pin::new(&mut self.write).poll_shutdown(cx)
-    }
-}
-
-impl Connector for SshConnector {
-    fn refusal(&self) -> Option<&'static str> {
-        self.refusal_from(VaultAgent::refusal)
-    }
-    /// Only the signing agent's transient failures carry a hint. Credential,
-    /// agent and SSH configuration refusals need an operator.
-    fn retry_after_ms(&self, code: &str) -> Option<u64> {
-        let agent = self.credentials.current.lock().unwrap().agent.clone()?;
-        agent.retry_after_ms(code)
-    }
-    fn connect(
-        &self,
-        id: Uuid,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + '_>> {
-        self.connect_to(id, &self.config.runner_instance, None)
-    }
-    fn connect_to<'a>(
-        &'a self,
-        id: Uuid,
-        instance: &'a str,
-        state_root: Option<&'a str>,
-    ) -> ConnectFuture<'a> {
-        Box::pin(async move {
-            if self.credentials.unresolved() {
-                self.credentials.refresh().await;
-            }
-            if let Some(reason) = self.refusal() {
-                return Err(io::Error::other(reason));
-            }
-            self.ensure_master().await?;
-            if let Some(reason) = self.refusal() {
-                return Err(io::Error::other(reason));
-            }
-            let child = self.command_for(id, instance, state_root).spawn()?;
-            Ok(Box::new(SshPipe::new(child)) as Box<dyn Duplex>)
-        })
     }
 }
 
@@ -831,20 +367,14 @@ impl Channel {
             VersionMismatch(u32),
         }
 
-        // This bound includes process creation and the complete hello exchange,
+        // This bound includes connecting and the complete hello exchange,
         // rather than restarting a timer for every heartbeat before hello.
-        let unavailable = || {
-            connector
-                .refusal()
-                .map(|code| RefusalReason::Unknown(code.into()))
-                .unwrap_or(RefusalReason::Unreachable)
-        };
         let refuse = |step, cause: &dyn std::fmt::Display| {
-            let reason = unavailable();
-            if matches!(reason, RefusalReason::Unreachable) {
-                record_unreachable(id, step, cause);
-            }
-            (reason, format!("{}: {cause}", step.label()))
+            record_unreachable(id, step, cause);
+            (
+                RefusalReason::Unreachable,
+                format!("{}: {cause}", step.label()),
+            )
         };
         let mut attempt = HandshakeAttempt {
             id,
@@ -932,12 +462,6 @@ impl Channel {
                     }
                     Err(AttemptFailure::Step(step, cause)) => {
                         attempt.failed(&cause);
-                        if let Some(code) = connector.refusal() {
-                            return Err((
-                                RefusalReason::Unknown(code.into()),
-                                format!("{}: {cause}", step.label()),
-                            ));
-                        }
                         last_failure = Some(format!("{}: {cause}", step.label()));
                         tracing::info!(
                             job_or_workspace_id = %id,
@@ -1140,10 +664,6 @@ impl Channel {
             .ok_or_else(|| io::Error::other("channel detached"))?
     }
 }
-#[cfg(test)]
-#[path = "../tests/it/master.rs"]
-mod master_tests;
-
 #[cfg(test)]
 #[path = "transport_retry_tests.rs"]
 mod transport_retry_tests;

@@ -420,16 +420,8 @@ async fn transport_spy_filters_names_and_values_before_serialization() {
 fn test_control_fields_are_refused_at_main_dev_config_load_even_if_disabled() {
     let scratch = ScratchDir::new("motor-config");
     let path = scratch.join("config.jsonc");
-    for field in [
-        "ssh_config_override",
-        "inject_tree_hash_mismatch",
-        "inject_snapshot_failure",
-    ] {
-        let value = if field == "ssh_config_override" {
-            serde_json::Value::Null
-        } else {
-            serde_json::json!(false)
-        };
+    for field in ["inject_tree_hash_mismatch", "inject_snapshot_failure"] {
+        let value = serde_json::json!(false);
         fs::write(&path, serde_json::json!({field: value}).to_string()).unwrap();
         assert!(
             crate::DevConfig::load(&path).is_err(),
@@ -742,21 +734,6 @@ async fn hello_times_out_at_fifteen_seconds_and_ssh_connect_timeout_is_ten() {
     assert_eq!(start.elapsed(), Duration::from_secs(15));
     assert_step_incremented(step, before);
     assert_eq!(step.label(), "timeout_15s");
-    let cmd = SshConnector::new(Config::default()).command(Uuid::now_v7());
-    let args: Vec<_> = cmd
-        .as_std()
-        .get_args()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    for arg in [
-        "ConnectTimeout=10",
-        "BatchMode=yes",
-        "ForwardAgent=no",
-        "ControlMaster=no",
-    ] {
-        assert!(args.contains(&arg.into()));
-    }
-    assert!(args.last().unwrap().contains("--instance main --job "));
 }
 #[tokio::test]
 async fn status_and_incremental_bundles_use_runner_replies_while_linux_drop_is_noop() {

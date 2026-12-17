@@ -275,9 +275,13 @@ async fn only_observed_permit_wait_can_withdraw_not_elapsed_acceptance() {
     motor.storage.create(id, 1, None, None, false).unwrap();
     let (tx, _rx) = mpsc::channel(32);
     let (_wake, wake) = watch::channel(false);
-    let mut channel = Channel::open(motor.connector.as_ref(), id, HandshakeContext::TEST)
-        .await
-        .unwrap();
+    let mut channel = Channel::open(
+        motor.connector.as_deref().unwrap(),
+        id,
+        HandshakeContext::TEST,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         channel.next().await.unwrap(),
         Incoming::Frame(Frame::Accepted(_))
@@ -331,9 +335,13 @@ async fn queued_then_running_uses_only_the_jobs_existing_channel() {
     .unwrap();
     let id = Uuid::now_v7();
     motor.storage.create(id, 60, None, None, false).unwrap();
-    let mut channel = Channel::open(motor.connector.as_ref(), id, HandshakeContext::TEST)
-        .await
-        .unwrap();
+    let mut channel = Channel::open(
+        motor.connector.as_deref().unwrap(),
+        id,
+        HandshakeContext::TEST,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         channel.next().await.unwrap(),
         Incoming::Frame(Frame::Accepted(_))
@@ -387,9 +395,13 @@ async fn streamed_elapsed_queue_time_sets_a_local_deadline() {
     .unwrap();
     let id = Uuid::now_v7();
     motor.storage.create(id, 1, None, None, false).unwrap();
-    let mut channel = Channel::open(motor.connector.as_ref(), id, HandshakeContext::TEST)
-        .await
-        .unwrap();
+    let mut channel = Channel::open(
+        motor.connector.as_deref().unwrap(),
+        id,
+        HandshakeContext::TEST,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         channel.next().await.unwrap(),
         Incoming::Frame(Frame::Accepted(_))
@@ -1187,9 +1199,13 @@ async fn follow_queued(
     .unwrap();
     let id = Uuid::now_v7();
     motor.storage.create(id, 300, None, None, false).unwrap();
-    let mut channel = Channel::open(motor.connector.as_ref(), id, HandshakeContext::TEST)
-        .await
-        .unwrap();
+    let mut channel = Channel::open(
+        motor.connector.as_deref().unwrap(),
+        id,
+        HandshakeContext::TEST,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         channel.next().await.unwrap(),
         Incoming::Frame(Frame::Accepted(_))

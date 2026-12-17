@@ -220,7 +220,7 @@ not know, still proves no start. Test: `unknown_refusal_retains_the_before_start
 | `platform_unsupported` | The requested platform is not served. |
 | `lost_to_restart` | Runner recovery lost an unstarted foreground admission; internal interrupted background-fill history also uses this tag. |
 | `request_rejected` | The operation or parameters are not permitted: Windows Prepare or a direct run without an allowed timeout. |
-| `runner_authentication_failed` | Credentials, a grant, an agent, SSH configuration or signing prevented authentication to the runner. |
+| `runner_authentication_failed` | Authentication to the broker or runner failed. |
 
 5.4. The reason is a stable tag; human diagnostics belong in `refusal_detail`,
 not in the reason string. A queue-wait refusal uses `queue_wait_exceeded`. A
@@ -261,21 +261,15 @@ before-start refusal. Tests: `upload_stall_bound_ignores_heartbeats_and_empty_ch
 `output_handle_failure_stops_and_reaps_unreleased_execution`,
 `partial_release_failure_stops_and_reaps_without_no_start_claim`.
 
-Authentication refusals from the connector for stored direct-Linux jobs use
-`runner_authentication_failed` and put the exact safe fault code in detail. The
-known codes are `runner_credential_unavailable`,
+Records from before the switch to broker-only placement may still contain
+`runner_authentication_failed` with one of these detail codes:
+`runner_credential_unavailable`,
 `runner_credential_missing`, `runner_credential_grant_refused`,
 `runner_agent_start_failed`, `runner_agent_stopped`, `runner_ssh_config_invalid`,
 `runner_sign_invalid_response`, `runner_sign_missing`,
-`runner_sign_grant_refused` and `runner_sign_unavailable`. Health still reports
-these specific codes and retains its credential-recovery behavior. Raw vault
-or handshake errors are not exposed as caller refusal detail. Unknown future
-connector codes remain unknown reasons rather than being classified by a prefix.
-Tests: the `has_grouped_reason_and_detail` cases in
-`crates/motor-module/tests/it/recovery.rs`,
-`authentication_fault_after_connect_keeps_safe_code_in_run_refusal`,
-`future_connector_fault_keeps_unknown_reason_without_private_cause`,
-`refused_sign_returns_agent_failure_typed_run_refusal_and_failing_health`.
+`runner_sign_grant_refused` and `runner_sign_unavailable`. Old records with
+`runner_sign_unavailable` or `runner_sign_invalid_response` may also contain
+`retry_after_ms`.
 
 Request rejection retains the specific code and explanation in detail; callers
 should correct or avoid the request rather than retrying it unchanged. The
@@ -313,15 +307,11 @@ Tests: `execution_ended_wire_real_status`,
 
 5.5. `retry_after_ms` is a hint that a refusal is transient: how long a caller
 should wait before asking again, never shorter than the caller's own remaining
-budget allows. A started job's terminal never carries one. The runner and
-credential retry hints are:
+budget allows. A started job's terminal never carries one. Runner retry hints
+are:
 
 - `runner_draining`, on the private `refusal` frame: the time left to the drain
   deadline. Test: `drain_retry_hint_is_bounded_by_the_deadline_on_the_private_frame`.
-- `runner_authentication_failed` with a transient signing detail
-  (`runner_sign_unavailable`, `runner_sign_invalid_response`): the time left in
-  the signing agent's backoff. The other signing details carry no hint, because
-  they need an operator. See [module.md](module.md#retry-hints-on-credential-refusals).
 - `queue_wait_exceeded`, on the runner's terminal record: the recent runner
   queue wait, in the rules 5.6 gives.
 

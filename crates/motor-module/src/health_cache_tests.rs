@@ -359,19 +359,19 @@ fn linux_health_never_mentions_a_direct_runner() {
 fn failing_detail_leads_with_reason_before_caller_facing_summary() {
     let now = Instant::now();
     let cache = hosted_text_cache(now);
-    let report = cache.report_with_refusal(now, Some("runner_credential_grant_refused"));
+    let report = cache.report_with_refusal(now, Some("module_not_initialized"));
     assert_eq!(report.status, HealthStatus::Failing);
     let detail = report.detail.unwrap();
     assert!(
         detail.starts_with(&format!(
-            "runner_credential_grant_refused; {}: daemon running;",
+            "module_not_initialized; {}: daemon running;",
             machine_name(),
         )),
         "{detail}"
     );
-    assert_eq!(detail.matches("runner_credential_grant_refused").count(), 1);
+    assert_eq!(detail.matches("module_not_initialized").count(), 1);
     assert_eq!(
         report.metrics.unwrap()["connection"]["error"],
-        "runner_credential_grant_refused"
+        "module_not_initialized"
     );
 }

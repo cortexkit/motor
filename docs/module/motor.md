@@ -35,37 +35,6 @@ Windows and macOS jobs request `windows-x64` and `macos-arm64` leases for regist
 
 If no host for the requested platform admits your account, the job is refused before upload as `platform_unsupported` with refusal detail `hosted_platform_unsupported`. If no eligible host fits the requested CPU or memory size, it is refused before upload as `request_rejected` with refusal detail `hosted_no_host_fits`, including the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or switch to another transport.
 
-### Set up the runner key
-
-New jobs do not use this key. Remote Builds uses the Ed25519 credential `signing:ck-motor-ssh:1` only to follow or recover a stored Linux job that has a direct runner binding. A public-only SSH agent offers the credential's public key for that connection and forwards signature requests to the CortexKit credential vault without exporting private key material. Registered Windows and macOS hosts authenticate broker leases instead, and Linux overflow sandboxes use the SSH credentials supplied by their leases.
-
-If you still need to follow such a stored Linux job, its bound runner account must accept this key. To create or repair the credential:
-
-1. Create the key:
-
-   ```sh
-   ck auth mint-signing-key --id signing:ck-motor-ssh:1
-   ```
-
-   It prints the key's `public_key_hex`.
-
-2. Let Remote Builds sign with the key and read its public key:
-
-   ```sh
-   ck auth grant --principal reserved:motor --selector-kind exact --selector signing:ck-motor-ssh:1 --operation sign
-   ck auth grant --principal reserved:motor --selector-kind exact --selector signing:ck-motor-ssh:1 --operation read
-   ```
-
-3. Turn the public key into an OpenSSH line. `ck auth public-key --id signing:ck-motor-ssh:1` prints the key again at any time; pass its `public_key_hex` to:
-
-   ```sh
-   python3 -c 'import base64,struct,sys; a=b"ssh-ed25519"; k=bytes.fromhex(sys.argv[1]); print("ssh-ed25519 " + base64.b64encode(struct.pack(">I", len(a)) + a + struct.pack(">I", len(k)) + k).decode())' PUBLIC_KEY_HEX
-   ```
-
-4. Add that line to `authorized_keys` for the account on the Linux runner named by the stored job's binding. Do not add it to Windows or macOS hosts for new jobs.
-
-To replace the key, run `ck auth mint-signing-key --id signing:ck-motor-ssh:1 --replace`, update that Linux runner's `authorized_keys`, and restart Remote Builds with `ck module restart motor`.
-
 ### Let your agents run commands remotely
 
 With Remote Builds installed and your account signed in, agents that use Agent Foundational Toolkit can send a command to a remote machine by setting `runon` on it. Runner endpoints are not module settings; the broker places jobs on every platform. While a job waits, the agent sees a status such as "waiting for a free Linux server" with the broker's reason, or "reconnecting to the server".
@@ -273,7 +242,6 @@ These records are marked as local to this device and are not included in CortexK
 
 In the CortexKit credential vault:
 
-- The SSH signing key for following or recovering stored Linux jobs that have a direct runner binding. New jobs, registered Windows and macOS hosts, and Linux overflow sandboxes do not use it.
 - A private key used to hash the names of your checkouts and repositories before they are sent to CortexKit's servers. If it is lost, your next job from each checkout starts in a fresh remote workspace.
 
 On the remote side:
@@ -289,8 +257,6 @@ Remote Builds doesn't ask for approval per job. Instead, everything that widens 
 - giving jobs internet access ([`/network_routing`](#/network_routing)),
 - sending files Git ignores ([`/allow_named_ignored_files`](#/allow_named_ignored_files)),
 - choosing job memory sizes ([`/memory_sizes`](#/memory_sizes)).
-
-For stored direct-Linux jobs only, the credential vault controls Remote Builds' use of the runner signing key. If the vault refuses that grant, follow-ups to those jobs fail until it is approved again; no restart is needed. New Windows and macOS jobs authenticate with broker leases, not this key.
 
 ### Known limits
 
@@ -504,7 +470,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`unreachable` for a Windows or macOS job.** Remote Builds could not reach the broker or the selected registered host before Run. The refusal detail identifies the hosted connection failure. Remote Builds does not try SSH. This is a before-start refusal, so it is safe to retry.
 
-**`runner_authentication_failed`.** For a broker-placed job, authentication to the broker or registered host failed; the refusal detail starts with a hosted code. Run `ck account login` when the detail is `hosted_account_auth_required`. A stored direct-Linux job can instead report a missing runner key or a refused vault grant; repair that existing credential or grant. New Windows and macOS jobs do not use the runner signing key.
+**`runner_authentication_failed`.** Authentication to the broker or runner failed. Run `ck account login` when the detail is `hosted_account_auth_required`.
 
 **`git` fails inside a Windows job with "not a git repository".** Windows checkouts have no `.git` folder. Run Git commands on Linux or on your computer, and use `CK_REMOTE_SOURCE_COMMIT` if the build needs the commit.
 
@@ -524,7 +490,7 @@ A job refused before start never ran. The most common reasons:
 | `network_unsupported` | The job asked for network that isn't available. |
 | `platform_unsupported` | The broker cannot place the requested platform for your account, or the selected runner does not serve it. |
 | `request_rejected` | The request isn't allowed, for example a memory size no server can hold or a direct run without an allowed timeout. |
-| `runner_authentication_failed` | Authentication to the broker or registered host failed, or a stored direct-Linux job could not use its runner credential. |
+| `runner_authentication_failed` | Authentication to the broker or runner failed. |
 | `transfer_interrupted` | The upload was cut off or stalled. |
 | `runner_disk_full` | The runner is low on disk space. |
 | `runner_draining` | The runner is shutting down for maintenance. |

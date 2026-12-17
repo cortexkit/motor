@@ -277,7 +277,7 @@ async fn hosted_internal_failure_is_not_retried_before_or_after_lease_ok() {
 }
 
 #[test]
-fn explicit_broker_roundtrips_without_changing_ssh_defaults() {
+fn explicit_broker_roundtrips_without_changing_other_defaults() {
     let config: Config = serde_json::from_value(serde_json::json!({
         "broker_url": "https://runners.cortexkit.io"
     }))
@@ -291,10 +291,6 @@ fn explicit_broker_roundtrips_without_changing_ssh_defaults() {
         serde_json::to_value(Config::default()).unwrap()
     );
     assert_eq!(config.runner_instance, Config::default().runner_instance);
-    assert_eq!(
-        config.ssh_config_override,
-        Config::default().ssh_config_override
-    );
 }
 
 #[test]

@@ -278,7 +278,7 @@ variables in the error.
 Development launches may pass `--dev-config FILE`, a separate JSONC file with
 `runner_instance` (default `main`), `broker_url` (default the production broker),
 `broker_token_source` (default `ck_account`), and the test controls
-`ssh_config_override`, `inject_tree_hash_mismatch` and `inject_snapshot_failure`.
+`inject_tree_hash_mismatch` and `inject_snapshot_failure`.
 The test controls and `broker_token_source: fake` are refused on instance
 `main`. Production launches do not pass `--dev-config`. Operator commands use
 the running module's launch configuration; `hosted-fence-probe` requires an
@@ -348,61 +348,6 @@ pin and proves possession of the requester key bound to the lease.
 `motor-host` verifies the signed lease before relaying to the runner. Eligible
 Linux overflow jobs use the provider's SSH proxy with credentials from the
 lease instead.
-
-A stored direct Linux job uses its runner binding for attach, status and
-cancellation. For these connections, the SSH agent offers the public key for the
-vault credential `signing:ck-motor-ssh:1` and forwards signature requests to
-the vault without exporting private key material. Unknown job IDs do not
-select a direct runner. Test:
-`vault_agent_has_no_private_material_on_disk_and_shuts_down`.
-
-### Credential failures
-
-These are codes from the direct Linux SSH connector, not from broker lease
-requests. A typed `runner_authentication_failed` refusal retains the safe code
-in `refusal_detail`.
-
-| Code | Cause |
-| --- | --- |
-| `runner_credential_missing`, `runner_credential_grant_refused`, `runner_credential_unavailable` | The public-key lookup failed. Retried in the background from 1 second, doubling to 30 seconds; fixing the vault does not need a restart. |
-| `runner_agent_start_failed` | The agent could not start. Retried the same way. |
-| `runner_ssh_config_invalid` | The SSH alias could not be resolved. Not retried. |
-| `runner_agent_stopped` | The agent stopped. |
-| `runner_sign_missing`, `runner_sign_grant_refused` | The vault had no signing credential, or refused the grant. Signing backs off for 30 seconds; re-creating the credential or re-approving the grant does not need a restart. |
-| `runner_sign_invalid_response`, `runner_sign_unavailable` | The vault sent a reply the agent could not use, or was unavailable. Signing backs off for 2 seconds. |
-
-Tests: `missing_key_fails_health_and_run_before_snapshot_or_ssh`,
-`refused_grant_fails_health_and_run_before_snapshot_or_ssh`,
-`missing_enrollment_recovers_health_without_restart`,
-`credential_backoff_doubles_caps_and_stops_on_shutdown`,
-`agent_start_failure_recovers_without_restart`,
-`transient_sign_failure_is_retried_after_backoff_and_health_recovers`,
-`refused_sign_grant_is_retried_after_longer_backoff_once_reapproved`.
-
-### Retry hints on credential refusals
-
-Only a transient signing failure (`runner_sign_unavailable`,
-`runner_sign_invalid_response`) puts the terminal record's optional
-`retry_after_ms` on its refusal. The hint is the time left in the agent's
-backoff for that failure: once it passes, the next job's sign request asks the
-vault again, so a caller can wait and retry remotely instead of running the job
-somewhere else. It does not promise the vault has recovered.
-
-| Code | `retry_after_ms` |
-| --- | --- |
-| `runner_sign_unavailable`, `runner_sign_invalid_response` | The milliseconds left in the agent's 2-second backoff for that failure, rounded up: at least 1, at most 2000. |
-| `runner_sign_missing`, `runner_sign_grant_refused` | Absent. An operator must re-create the credential or re-approve the grant; a wait-and-retry hint would make a caller retry in a loop. |
-| `runner_credential_*`, `runner_agent_start_failed`, `runner_agent_stopped`, `runner_ssh_config_invalid` | Absent. Most need an operator to fix the vault, the agent or the SSH alias; the background retries above have no fixed time a caller could wait for. |
-
-When a run surfaces a connector refusal with a hint, `ck motor run` prints
-`(retry after N ms)`. The field is omitted, not `null`, when there is no hint.
-Tests:
-`transient_sign_failures_hint_the_time_left_in_their_backoff`,
-`repairable_sign_failures_carry_no_hint`,
-`transient_sign_refusal_hints_the_backoff_left_and_the_hint_shrinks`,
-`connector_retry_hint_reaches_run_refusals`,
-`a_refusal_line_names_its_retry_hint_only_when_it_has_one`,
-`oldest_production_client_decodes_new_refusal_tags_as_unknown_with_detail`.
 
 ### Retry hints on capacity refusals
 
@@ -569,10 +514,7 @@ does not recover reattachment to those jobs. Tests:
 `direct_secret_hash_survives_reopen_and_expires_with_its_job`,
 `direct_secret_reattaches_replays_and_never_leaks`.
 
-On shutdown `ck-motor` exports its storage checkpoint, stops its SSH control
-master before stopping the agent, and removes its runtime directory. A force-kill
-skips that cleanup: stop any
-orphaned SSH master before reusing a crashed installation's storage root.
+On shutdown `ck-motor` exports its storage checkpoint.
 
 ## Caller submission keys
 
