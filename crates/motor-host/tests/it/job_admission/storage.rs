@@ -2,7 +2,7 @@ use super::*;
 mod images;
 use motor_host::server::{unix_ms, Runtime};
 use motor_host::state::jobs::storage::{
-    ReplayCompletion, REPLAY_RECORD_BYTES, REPLAY_RESERVATION_BYTES, RETURN_BYTES,
+    ReplayCompletion, StorageCheck, REPLAY_RECORD_BYTES, REPLAY_RESERVATION_BYTES, RETURN_BYTES,
 };
 use motor_host::{capacity::Capacity, helper::Control};
 use serde_json::{json, Value};
@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
 const CAP: u64 = 1024 * 1024 * 1024;
 const FLOOR: u64 = 4096;
@@ -37,6 +38,7 @@ struct Storage {
     fail_prepare: std::sync::atomic::AtomicBool,
     free: AtomicU64,
     exclusive: Mutex<BTreeMap<String, u64>>,
+    usage_probes: Mutex<Vec<String>>,
     evicted: Mutex<Vec<String>>,
     reclaimed: u64,
     fail_delete: std::sync::atomic::AtomicBool,
@@ -48,6 +50,7 @@ impl Storage {
             fail_prepare: false.into(),
             free: AtomicU64::new(free),
             exclusive: Mutex::new(BTreeMap::new()),
+            usage_probes: Mutex::new(Vec::new()),
             evicted: Mutex::new(Vec::new()),
             reclaimed: CAP,
             fail_delete: false.into(),
@@ -81,6 +84,7 @@ impl Control for Storage {
         Ok(4)
     }
     fn workspace_usage(&self, _: &str, disk: &str) -> anyhow::Result<Option<u64>> {
+        self.usage_probes.lock().unwrap().push(disk.into());
         Ok(self.exclusive.lock().unwrap().get(disk).copied())
     }
     fn delete_workspace(&self, _: &str, disk: &str) -> anyhow::Result<()> {
@@ -350,6 +354,67 @@ fn idle(h: &mut Host, id: &str, hash: u8, at: u64) -> String {
     h.job_stopped(id, false).unwrap();
     h.job_replay_closed(id, ReplayCompletion::Terminal).unwrap();
     disk(h, id)
+}
+
+#[test]
+fn storage_check_stops_at_the_eviction_budget_and_the_next_check_resumes() {
+    let mut h = memory_host(10_000);
+    let oldest = idle(&mut h, JOB, 1, AT);
+    let middle = idle(&mut h, JOB2, 2, AT + 1);
+    let newest = idle(&mut h, JOB3, 3, AT + 2);
+    let mut storage = Storage::new(0);
+    Arc::get_mut(&mut storage).unwrap().reclaimed = 0;
+    enable(&mut h, &storage);
+    let start = Instant::now();
+    // Each delete uses five seconds, even when shared extents free nothing.
+    let clock = || start + Duration::from_secs(5 * storage.evicted.lock().unwrap().len() as u64);
+    let check = |h: &mut Host| {
+        let mut next = h.snapshot.clone();
+        h.check_storage(&mut next, "", AT + 2, None, clock)
+            .map_err(|e| e.error)
+            .unwrap()
+    };
+
+    assert!(matches!(check(&mut h), StorageCheck::Short(FLOOR)));
+    assert_eq!(
+        *storage.evicted.lock().unwrap(),
+        [oldest.clone(), middle.clone()]
+    );
+    assert!(h.snapshot.per_job.disks[&oldest].deleted);
+    assert!(h.snapshot.per_job.disks[&middle].deleted);
+    assert!(!h.snapshot.per_job.disks[&newest].deleted);
+
+    assert!(matches!(check(&mut h), StorageCheck::Short(FLOOR)));
+    assert_eq!(
+        *storage.evicted.lock().unwrap(),
+        [oldest, middle, newest.clone()]
+    );
+    assert!(h.snapshot.per_job.disks[&newest].deleted);
+}
+
+#[test]
+fn storage_check_probes_each_active_disk_once_across_eviction_rounds() {
+    const FOURTH: &str = "00000000-0000-7000-8000-000000000004";
+    let mut h = memory_host(10_000);
+    let oldest = idle(&mut h, JOB, 1, AT);
+    let newest = idle(&mut h, JOB2, 2, AT + 1);
+    h.claim(other(JOB3, 3), AT + 2).unwrap();
+    h.claim(other(FOURTH, 4), AT + 2).unwrap();
+    let mut active = [disk(&h, JOB3), disk(&h, FOURTH)];
+    active.sort();
+    let storage = Storage::new(FLOOR + 2 * JOB_BYTES);
+    enable(&mut h, &storage);
+
+    let mut next = h.snapshot.clone();
+    let start = Instant::now();
+    assert!(matches!(
+        h.check_storage(&mut next, "", AT + 2, None, || start)
+            .map_err(|e| e.error)
+            .unwrap(),
+        StorageCheck::Available { .. }
+    ));
+    assert_eq!(*storage.evicted.lock().unwrap(), [oldest, newest]);
+    assert_eq!(*storage.usage_probes.lock().unwrap(), active);
 }
 
 fn reserve(runtime: &Runtime, owner: &str, bytes: u64, ttl_s: u64) -> Value {

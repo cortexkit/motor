@@ -427,6 +427,8 @@ workspace's incremental directories, not its base. Test:
 - Per-job hosts copy an eligible warm checkout disk for a new worktree when
   forking is enabled; otherwise, or if no donor can be copied, the disk starts
   empty. Host storage admission evicts idle checkout disks, not build bases.
+  Each host storage check stops starting new evictions after its 10-second
+  budget, and a later admission can continue reclaiming space.
 - In a job VM the disk holds only the incoming job's own checkout, which the
   passes above protect. So whenever free space is still under the soft goal,
   admission deletes that checkout's incremental state and then, if needed,

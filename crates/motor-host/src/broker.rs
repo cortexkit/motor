@@ -61,6 +61,8 @@ pub struct Sender {
     metrics: Option<std::sync::mpsc::Receiver<Request>>,
     #[cfg(test)]
     heartbeats: Heartbeats,
+    #[cfg(test)]
+    pub(crate) signing_clock: Option<Box<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 /// The heartbeat interval. After a failure the sender waits at least this
@@ -100,6 +102,8 @@ impl Sender {
         Ok(Self {
             #[cfg(test)]
             heartbeats: Heartbeats::new(runtime.clone()),
+            #[cfg(test)]
+            signing_clock: None,
             endpoint: runtime.broker_endpoint.clone(),
             runtime,
             key,
@@ -118,6 +122,13 @@ impl Sender {
     pub fn step(&mut self, now_ms: u64) -> Result<()> {
         self.heartbeats.step(now_ms)?;
         self.send_next(now_ms)
+    }
+    fn signing_time(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.signing_clock {
+            return clock();
+        }
+        unix_ms()
     }
     pub fn send_next(&mut self, now_ms: u64) -> Result<()> {
         // Drain even during backoff: diagnostics must never build an outbox
@@ -190,7 +201,14 @@ impl Sender {
                     sent.body = serde_json::to_vec(&heartbeat)?;
                 }
             }
-            let headers = sign_request(&mut host, &self.runtime.host_id, &sent, now_ms, &self.key)?;
+            // Waiting for the host lock can outlast the broker's timestamp window.
+            let headers = sign_request(
+                &mut host,
+                &self.runtime.host_id,
+                &sent,
+                self.signing_time(),
+                &self.key,
+            )?;
             (headers, sent.body)
         };
         let response = self
@@ -298,7 +316,7 @@ impl Sender {
                 &mut host,
                 &self.runtime.host_id,
                 &request,
-                now_ms,
+                self.signing_time(),
                 &self.key,
             )?
         };

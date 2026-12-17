@@ -5,6 +5,12 @@
 use super::*;
 use crate::state::Snapshot;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+// Limit time under the host lock so heartbeats and reattaches can make progress.
+#[cfg(unix)]
+const WORKSPACE_EVICTION_BUDGET: Duration = Duration::from_secs(10);
 
 pub const REPLAY_BYTES: u64 = 64 * 1024 * 1024;
 pub const RETURN_BYTES: u64 = 128 * 1024 * 1024;
@@ -159,7 +165,7 @@ impl Host {
         }
         let mut next = self.snapshot.clone();
         let check = self
-            .check_storage(&mut next, "", now_ms(), Some((owner, bytes)))
+            .check_storage(&mut next, "", now_ms(), Some((owner, bytes)), Instant::now)
             .map_err(|e| e.error)?;
         if matches!(check, StorageCheck::Available { .. }) {
             // Start the TTL after eviction: a slow helper must not consume
@@ -242,20 +248,22 @@ impl Host {
         if !self.storage_enforced() {
             return Ok(());
         }
-        match self.check_storage(next, protected, now_ms, None)? {
+        match self.check_storage(next, protected, now_ms, None, Instant::now)? {
             StorageCheck::Available { .. } => Ok(()),
             StorageCheck::Short(_) => Err(RefusalCause::Storage.into()),
         }
     }
 
     #[cfg(unix)]
-    fn check_storage(
+    pub(crate) fn check_storage(
         &mut self,
         next: &mut Snapshot,
         protected: &str,
         now_ms: u64,
         replacement: Option<(&str, u64)>,
+        monotonic_now: impl Fn() -> Instant,
     ) -> Result<StorageCheck, ClaimError> {
+        let eviction_deadline = monotonic_now() + WORKSPACE_EVICTION_BUDGET;
         let HostSettings::PerJob(settings) = &self.settings else {
             return Err(RefusalCause::Storage.into());
         };
@@ -272,31 +280,35 @@ impl Host {
             .sum::<u128>()
             + u128::from(replacement.map_or(0, |(_, bytes)| bytes));
         let control = self.job_storage.clone().ok_or(RefusalCause::Storage)?;
-        let mut attempted = std::collections::BTreeSet::new();
-        loop {
-            let mut reserved =
-                super::images::reserved_bytes(&next.per_job).ok_or(RefusalCause::Storage)?;
-            for (id, disk) in next.per_job.disks.iter_mut() {
-                let active = !disk.deleted
-                    && (disk.attached_job.is_some()
-                        || !disk.queue.is_empty()
-                        || disk.recovery.is_some());
-                if !active {
-                    continue;
-                }
-                let cap = disk.storage.as_ref().map_or(default_cap, |s| s.cap_bytes);
-                let exclusive = control
-                    .workspace_usage(&disk.sub, id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0)
-                    .min(cap);
-                let storage = disk.storage.get_or_insert_with(|| Disk::new(cap, now_ms));
-                storage.growth_reservation_bytes = (cap - exclusive).min(growth_bound);
-                reserved = reserved
-                    .checked_add(storage.growth_reservation_bytes)
-                    .ok_or(RefusalCause::Storage)?;
+        let mut disk_and_image_bytes =
+            super::images::reserved_bytes(&next.per_job).ok_or(RefusalCause::Storage)?;
+        // Removing an idle disk can only increase active disks' exclusive
+        // usage. A measurement before eviction can only over-reserve growth.
+        for (id, disk) in next.per_job.disks.iter_mut() {
+            let active = !disk.deleted
+                && (disk.attached_job.is_some()
+                    || !disk.queue.is_empty()
+                    || disk.recovery.is_some());
+            if !active {
+                continue;
             }
+            let cap = disk.storage.as_ref().map_or(default_cap, |s| s.cap_bytes);
+            let exclusive = control
+                .workspace_usage(&disk.sub, id)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                .min(cap);
+            let storage = disk.storage.get_or_insert_with(|| Disk::new(cap, now_ms));
+            storage.growth_reservation_bytes = (cap - exclusive).min(growth_bound);
+            disk_and_image_bytes = disk_and_image_bytes
+                .checked_add(storage.growth_reservation_bytes)
+                .ok_or(RefusalCause::Storage)?;
+        }
+        let mut attempted = std::collections::BTreeSet::new();
+        let mut zero_byte_evictions = 0;
+        loop {
+            let mut reserved = disk_and_image_bytes;
             for (job, execution) in &next.per_job.executions {
                 if execution.ended {
                     reserved = reserved
@@ -337,14 +349,27 @@ impl Host {
                     reserved_bytes: reserved as u64,
                 });
             }
-            if !self.evict_job_storage(next, protected, &*control, &mut attempted)? {
-                // A request can exceed the size representable by the reply
-                // once the threshold and existing promises are added to it.
-                let short = required - u128::from(free);
-                return Ok(StorageCheck::Short(
-                    u64::try_from(short).unwrap_or(u64::MAX),
-                ));
+            if monotonic_now() >= eviction_deadline {
+                tracing::info!(
+                    attempted = attempted.len(),
+                    zero_byte_evictions,
+                    "workspace_disk_eviction_budget_exhausted"
+                );
+            } else if self.evict_job_storage(
+                next,
+                protected,
+                &*control,
+                &mut attempted,
+                &mut zero_byte_evictions,
+            )? {
+                continue;
             }
+            // A request can exceed the size representable by the reply
+            // once the threshold and existing promises are added to it.
+            let short = required - u128::from(free);
+            return Ok(StorageCheck::Short(
+                u64::try_from(short).unwrap_or(u64::MAX),
+            ));
         }
     }
 
@@ -365,6 +390,7 @@ impl Host {
         protected: &str,
         control: &dyn crate::helper::Control,
         attempted: &mut std::collections::BTreeSet<String>,
+        zero_byte_evictions: &mut usize,
     ) -> Result<bool, ClaimError> {
         let idle = self
             .snapshot
@@ -412,11 +438,9 @@ impl Host {
         let after = control
             .available_bytes()
             .map_err(|_| RefusalCause::Storage)?;
-        tracing::info!(
-            disk_id = id,
-            bytes_freed = after.saturating_sub(before),
-            "workspace_disk_evicted"
-        );
+        let bytes_freed = after.saturating_sub(before);
+        *zero_byte_evictions += usize::from(bytes_freed == 0);
+        tracing::info!(disk_id = id, bytes_freed, "workspace_disk_evicted");
         Ok(true)
     }
 

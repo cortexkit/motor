@@ -5,6 +5,7 @@ use motor_host::{broker::Sender, helper::Control, server::Runtime};
 use motor_lease::{HostAuthenticator, HostHeaders};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct NoVm;
 impl Control for NoVm {
@@ -399,6 +400,51 @@ fn signed_request(stream: &std::net::TcpStream) -> (String, Vec<u8>, HostHeaders
 }
 
 #[test]
+fn send_next_signs_with_the_clock_sampled_under_the_host_lock() {
+    let ms = NOW * 1000;
+    let signing_ms = ms + 90_000;
+    let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
+    queue_heartbeat(&runtime, ms);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let public = key.verifying_key();
+    let mut sender = Sender::new(runtime.clone(), key).unwrap();
+    sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
+    sender.signing_clock = Some(Box::new(move || {
+        assert!(
+            runtime.host.try_lock().is_err(),
+            "sample after locking host"
+        );
+        signing_ms
+    }));
+    let broker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let (path, body, headers) = signed_request(&stream);
+        let reply = r#"{"ignored":[]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
+        let mut auth = HostAuthenticator::default();
+        auth.register("host".into(), public);
+        assert_eq!(headers.timestamp, signing_ms);
+        auth.verify("POST", &path, &body, &headers, signing_ms)
+            .unwrap();
+    });
+    sender.send_next(ms).unwrap();
+    broker.join().unwrap();
+}
+
+fn manual_signing_clock(sender: &mut Sender, ms: u64) -> Arc<AtomicU64> {
+    let time = Arc::new(AtomicU64::new(ms));
+    let clock = time.clone();
+    sender.signing_clock = Some(Box::new(move || clock.load(Ordering::Relaxed)));
+    time
+}
+
+#[test]
 fn metrics_yield_to_heartbeat_and_usage_and_share_counters_in_send_order() {
     let ms = NOW * 1000;
     let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
@@ -409,6 +455,7 @@ fn metrics_yield_to_heartbeat_and_usage_and_share_counters_in_send_order() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut sender = Sender::new(runtime.clone(), key).unwrap();
     sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
+    manual_signing_clock(&mut sender, ms);
     let tx = sender.test_metrics();
     let broker = std::thread::spawn(move || {
         let mut auth = HostAuthenticator::default();
@@ -873,6 +920,7 @@ fn signed_sender_heartbeats_at_fifteen_seconds_and_on_change_and_resigns_unchang
     });
     let mut sender = Sender::new(runtime.clone(), key).unwrap();
     sender.test_endpoint(endpoint);
+    let signing_clock = manual_signing_clock(&mut sender, ms);
     sender.step(ms).unwrap();
     sender.step(ms + 14_999).unwrap();
     sender.step(ms + 15_000).unwrap();
@@ -884,6 +932,7 @@ fn signed_sender_heartbeats_at_fifteen_seconds_and_on_change_and_resigns_unchang
         h.terminal_delivered(JOB, ms + 18_000).unwrap();
     }
     sender.step(ms + 18_000).unwrap();
+    signing_clock.store(ms + 90_000, Ordering::Relaxed);
     sender.step(ms + 90_000).unwrap();
     sender.step(ms + 90_001).unwrap();
     worker.join().unwrap();
@@ -1020,6 +1069,7 @@ fn a_refused_heartbeat_is_set_aside_and_never_holds_back_the_usage_report() {
     )
     .unwrap();
     sender.test_endpoint(endpoint);
+    let signing_clock = manual_signing_clock(&mut sender, ms);
     sender.step(ms).unwrap();
     {
         let mut h = runtime.host.lock().unwrap();
@@ -1028,6 +1078,7 @@ fn a_refused_heartbeat_is_set_aside_and_never_holds_back_the_usage_report() {
     }
     // The sender loop runs every 250 ms.
     for now in (ms + 1_000..=ms + 20_000).step_by(250) {
+        signing_clock.store(now, Ordering::Relaxed);
         sender.step(now).unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1306,6 +1357,7 @@ fn heartbeat_closed_gone_matches_cloud_and_repeats_until_unlisted_or_restarted()
         assert_eq!(runtime.host.lock().unwrap().is_closed(&sub), restart);
         let mut sender = Sender::new(runtime.clone(), seed.clone()).unwrap();
         sender.test_endpoint(endpoint.clone());
+        manual_signing_clock(&mut sender, ms);
         for _ in 0..3 {
             runtime
                 .host
