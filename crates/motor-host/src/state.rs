@@ -635,6 +635,25 @@ impl Host {
     pub fn share(&self, tenant: &str, now_ms: u64) -> u32 {
         self.checked_share(tenant, now_ms).unwrap_or(u32::MAX)
     }
+
+    /// The local runner counts a job only after it arrives. Count the host's
+    /// leases so a pending job's slot is not offered or admitted twice.
+    pub(crate) fn live_run_leases(&self, except_job: Option<&str>) -> u64 {
+        self.unended
+            .iter()
+            .filter(|job| Some(job.as_str()) != except_job)
+            .filter(|job| {
+                self.snapshot.leases.get(job).is_some_and(|lease| {
+                    lease.claims.purpose == Purpose::Run
+                        && matches!(
+                            lease.state,
+                            LeaseState::Reserved | LeaseState::Admitted | LeaseState::Started
+                        )
+                })
+            })
+            .count() as u64
+    }
+
     fn checked_share(&self, tenant: &str, now_ms: u64) -> Option<u32> {
         self.snapshot
             .leases

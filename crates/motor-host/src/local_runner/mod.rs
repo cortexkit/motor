@@ -86,8 +86,9 @@ impl Status {
             status.vm_vcpus > 0 && status.vm_memory_mib > 0,
             "local runner status has a zero VM size"
         );
+        let (free_vcpus, free_mem_mib) = status.free_capacity(0);
         anyhow::ensure!(
-            [status.free_vcpus(), status.free_mem_mib()]
+            [free_vcpus, free_mem_mib]
                 .into_iter()
                 .chain(status.accept_until_ms())
                 .all(|value| value <= crate::wire::SAFE_INTEGER),
@@ -132,12 +133,18 @@ impl Status {
         }
     }
 
-    pub(crate) fn free_vcpus(&self) -> u64 {
-        self.placeable_slots() * u64::from(self.vm_vcpus)
+    pub(crate) fn remaining_slots(&self, live_run_leases: u64) -> u64 {
+        u64::from(self.slots_total).saturating_sub(live_run_leases)
     }
 
-    pub(crate) fn free_mem_mib(&self) -> u64 {
-        self.placeable_slots().saturating_mul(self.vm_memory_mib)
+    pub(crate) fn free_capacity(&self, live_run_leases: u64) -> (u64, u64) {
+        let slots = self
+            .placeable_slots()
+            .min(self.remaining_slots(live_run_leases));
+        (
+            slots * u64::from(self.vm_vcpus),
+            slots.saturating_mul(self.vm_memory_mib),
+        )
     }
 
     pub(crate) fn accept_until_ms(&self) -> Option<u64> {

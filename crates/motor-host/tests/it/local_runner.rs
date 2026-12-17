@@ -252,6 +252,74 @@ fn admission_uses_fixed_vm_sizes_and_refuses_unavailable_capacity() {
     assert!(f.peers.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn full_runner_refuses_new_run_but_allows_reclaim_and_attach() {
+    use super::{transport, JOB2, JOB3};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut f = Fixture::new();
+        let at = unix_ms();
+        // Neither lease has reached the runner, so it still reports both slots free.
+        f.set_memory(6144);
+        Heartbeats::new(f.runtime.clone()).step(at).unwrap();
+        {
+            let mut host = f.runtime.host.lock().unwrap();
+            for job in [JOB, JOB2] {
+                host.claim(
+                    Claims {
+                        jti: job.into(),
+                        iat: f.claims.iat - 1,
+                        ..f.claims.clone()
+                    },
+                    at,
+                )
+                .unwrap();
+            }
+        }
+
+        for (job, purpose, expected) in [
+            (
+                JOB3,
+                Purpose::Run,
+                json!({"type":"lease_refused","reason":"capacity"}),
+            ),
+            (JOB2, Purpose::Attach, json!({"type":"lease_ok"})),
+            (JOB, Purpose::Run, json!({"type":"lease_ok"})),
+        ] {
+            let claims = Claims {
+                jti: job.into(),
+                purpose,
+                ..f.claims.clone()
+            };
+            let (mut client, server) = tokio::io::duplex(8192);
+            let task = tokio::spawn(serve(f.runtime.clone(), server));
+            let challenge =
+                transport::hello(&mut client, &f.broker_key, &f.requester, &claims).await;
+            let response = transport::respond(&mut client, &f.requester, &claims, challenge).await;
+            assert_eq!(response, expected, "{purpose:?} for {job}");
+            drop(client);
+            let result = task.await.unwrap();
+            if job == JOB3 {
+                result.unwrap();
+            } else {
+                // Admitted connections were closed before sending their first frame.
+                result.unwrap_err();
+            }
+        }
+        assert!(f.peers.try_recv().is_err());
+        assert!(!f
+            .runtime
+            .host
+            .lock()
+            .unwrap()
+            .snapshot
+            .leases
+            .contains_key(JOB3));
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn service_stop_drains_both_purposes_without_persisting_the_drain() {
     let f = Fixture::new();

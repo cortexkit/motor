@@ -743,9 +743,11 @@ impl Host {
             if self.settings.local_runner().is_some() {
                 let status = self.local_runner_status.as_ref();
                 let placeable = status.filter(|_| !host_draining);
+                let (free_vcpus, free_mem_mib) =
+                    placeable.map_or((0, 0), |s| s.free_capacity(self.live_run_leases(None)));
                 (
-                    placeable.map_or(0, |s| s.free_vcpus()),
-                    placeable.map_or(0, |s| s.free_mem_mib()),
+                    free_vcpus,
+                    free_mem_mib,
                     status.is_some(),
                     host_draining || status.is_some_and(|s| s.draining),
                     host_bound
