@@ -109,6 +109,7 @@ pub(crate) struct Reporter {
     hosted_lease_wait_target: &'static str,
     enabled: bool,
     vcpus: u32,
+    memory_mib: Option<u64>,
     job_id: Option<motor_protocol::Uuid>,
 }
 
@@ -133,7 +134,29 @@ impl Reporter {
             hosted_lease_wait_target: crate::hosted::LEASE_WAIT_LABEL,
             enabled,
             vcpus,
+            memory_mib: None,
             job_id: None,
+        }
+    }
+
+    /// The job's stated memory, named in the placement wait because memory
+    /// often limits placement more than vCPUs do.
+    pub(crate) fn with_memory_mib(mut self, memory_mib: Option<u64>) -> Self {
+        self.memory_mib = memory_mib;
+        self
+    }
+
+    pub(super) fn placement_detail(&self) -> String {
+        let vcpus = self.vcpus;
+        match self.memory_mib {
+            Some(mib) if mib % 1024 == 0 => {
+                format!(
+                    "waiting for a host with room for {vcpus} vCPUs and {} GiB",
+                    mib / 1024
+                )
+            }
+            Some(mib) => format!("waiting for a host with room for {vcpus} vCPUs and {mib} MiB"),
+            None => format!("waiting for a host with room for {vcpus} vCPUs"),
         }
     }
 
@@ -312,9 +335,7 @@ impl Reporter {
     fn record(&self, phase: &Phase, upload: Option<(u64, u64)>) -> StreamRecord {
         let elapsed = u64::try_from(phase.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let detail = phase.detail.clone().or_else(|| match phase.kind {
-            ProgressPhase::PlacementWait => {
-                Some(format!("waiting for a host with {} free vCPUs", self.vcpus))
-            }
+            ProgressPhase::PlacementWait => Some(self.placement_detail()),
             ProgressPhase::Connect => Some(match phase.checkout_copy {
                 Some(copy) => format!("connecting to a runner, checkout copy {copy}"),
                 None => "connecting to a runner".into(),

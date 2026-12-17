@@ -596,6 +596,7 @@ impl Motor {
                 true,
                 crate::hosted::lease_vcpus(&request),
             )
+            .with_memory_mib(request.memory_mib)
             .with_job_id(id)
             .initial()))
                 .map_err(io::Error::other)?;
@@ -996,6 +997,7 @@ impl Motor {
             submission.0.progress(),
             crate::hosted::lease_vcpus(&submission.0),
         )
+        .with_memory_mib(submission.0.memory_mib)
         .with_platform(submission.0.platform.as_ref())
         .with_job_id(id);
         let _health = self.observe_health_submission(

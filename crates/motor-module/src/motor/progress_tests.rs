@@ -111,6 +111,23 @@ async fn hosted_wait(opt_in: bool) -> Vec<StreamRecord> {
     original
 }
 
+#[test]
+fn placement_wait_names_stated_memory() {
+    let reporter = |memory| progress::Reporter::new(true, 8).with_memory_mib(memory);
+    assert_eq!(
+        reporter(Some(24576)).placement_detail(),
+        "waiting for a host with room for 8 vCPUs and 24 GiB"
+    );
+    assert_eq!(
+        reporter(Some(6000)).placement_detail(),
+        "waiting for a host with room for 8 vCPUs and 6000 MiB"
+    );
+    assert_eq!(
+        reporter(None).placement_detail(),
+        "waiting for a host with room for 8 vCPUs"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn hosted_no_capacity_progress_cadence_and_no_replay() {
     let records = hosted_wait(true).await;
@@ -140,7 +157,7 @@ async fn hosted_no_capacity_progress_cadence_and_no_replay() {
         assert_eq!(record.phase(), &ProgressPhase::PlacementWait);
         assert_eq!(
             record.detail(),
-            Some("waiting for a host with 16 free vCPUs")
+            Some("waiting for a host with room for 16 vCPUs")
         );
     }
     let accepted = records
