@@ -2596,28 +2596,36 @@ where
         nonces
             .verify(&challenge, &claims, &requester_jwk, &sig, unix_ms() / 1000)
             .map_err(|_| (Error::Refused(Refusal::Auth), "challenge_signature"))?;
-        if claims.purpose == Purpose::Run && runtime.local_runner() {
+        let local_status = if claims.purpose == Purpose::Run && runtime.local_runner() {
             // A hold can take effect after the last broker heartbeat. Check
             // before accepting the lease so the caller can retry without Run
             // or bundle delivery. The runner still decides final admission.
             let runner = runtime.clone();
             let max_s = claims.max_s;
-            let allowed = tokio::task::spawn_blocking(move || {
+            let status = tokio::task::spawn_blocking(move || {
                 runner
                     .read_local_runner_status()
-                    .is_ok_and(|status| status.hold_allows_run(unix_ms(), max_s))
+                    .ok()
+                    .filter(|status| status.hold_allows_run(unix_ms(), max_s))
             })
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "local_runner_status_unavailable");
-                false
+                None
             });
-            if !allowed {
-                return Err((Error::Refused(Refusal::Capacity), "runner_capacity"));
-            }
-        }
+            Some(status.ok_or((Error::Refused(Refusal::Capacity), "runner_capacity"))?)
+        } else {
+            None
+        };
         let (id, _execution, first_claim) = {
             let mut host = runtime.host.lock().expect("host lock");
+            // Count and claim under one lock so concurrent requests cannot
+            // both take the same slot. A re-claim already owns its own slot.
+            if local_status.as_ref().is_some_and(|status| {
+                status.remaining_slots(host.live_run_leases(Some(&claims.jti))) == 0
+            }) {
+                return Err((Error::Refused(Refusal::Capacity), "runner_capacity"));
+            }
             host.consume_nonce(challenge.nonce, challenge.ts, unix_ms() / 1000)
                 .map_err(|error| (error, "challenge_nonce"))?;
             let first_claim = !host.snapshot.per_job.executions.contains_key(&claims.jti)

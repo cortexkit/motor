@@ -31,6 +31,9 @@ workspace hashes. A granted hold alone leaves the host healthy with zero free
 capacity. A timeout, error, or incomplete or inconsistent status makes the host
 advertise `healthy: false` and zero free capacity instead of reusing stale data.
 
+The agent limits advertised capacity and new Run admissions to the runner's slot
+count. It counts jobs that have been admitted but haven't reached the runner yet.
+
 On macOS and Windows, the runner reports metrics under its monitor ID;
 `motor-host` sends heartbeats but does not sample or push host metrics.
 

@@ -147,6 +147,69 @@ fn runner_slots_drain_and_holds_reach_the_broker_heartbeat() {
 }
 
 #[test]
+fn runner_capacity_accounts_for_run_leases_not_yet_at_the_runner() {
+    let f = Fixture::new();
+    let mut publisher = Heartbeats::new(f.runtime.clone());
+    let at = unix_ms();
+    let mut check_capacity = |now, expected| {
+        publisher.step(now).unwrap();
+        let published = latest(&f);
+        assert!(published.healthy);
+        assert_eq!((published.free_vcpus, published.free_mem_mib), expected);
+    };
+
+    f.reply(reply(1));
+    check_capacity(at, (4, 6144));
+    f.runtime
+        .host
+        .lock()
+        .unwrap()
+        .claim(f.claims.clone(), at)
+        .unwrap();
+    check_capacity(at + 15_000, (4, 6144));
+
+    let running = super::super::JOB2;
+    {
+        let mut host = f.runtime.host.lock().unwrap();
+        let claims = Claims {
+            jti: running.into(),
+            ..f.claims.clone()
+        };
+        let (id, _) = host.claim(claims, at + 15_000).unwrap();
+        host.delivered(id).unwrap();
+        for (seq, kind) in [
+            (1, TenantEventKind::Admitted),
+            (2, TenantEventKind::Started),
+        ] {
+            host.event(
+                crate::local_runner::RUNNER_KEY,
+                &event(seq, kind, Some(running), None),
+                at + 15_000,
+            )
+            .unwrap();
+        }
+    }
+    check_capacity(at + 30_000, (0, 0));
+
+    f.runtime
+        .host
+        .lock()
+        .unwrap()
+        .event(
+            crate::local_runner::RUNNER_KEY,
+            &event(3, TenantEventKind::Terminal, Some(running), None),
+            at + 30_000,
+        )
+        .unwrap();
+    check_capacity(at + 45_000, (4, 6144));
+
+    let mut granted = reply(1);
+    granted["status"]["hold"] = json!({"state":"granted"});
+    f.reply(granted);
+    check_capacity(at + 60_000, (0, 0));
+}
+
+#[test]
 fn status_failures_publish_zero_instead_of_the_previous_capacity() {
     let f = Fixture::new();
     let mut publisher = Heartbeats::new(f.runtime.clone());
