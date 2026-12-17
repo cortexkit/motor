@@ -197,6 +197,14 @@ user, through Git Bash (`bash -c <command>`), inside a Windows Job Object that
 is killed as a whole on cancel. The guest agent refuses an elevated token. Test:
 `windows_qualification_cancel_kills_detached_grandchild` (operator-only).
 
+Because Git Bash runs the command, it converts any argument that looks like a
+POSIX path before starting a native Windows program. A Windows switch such as
+`/c` is such an argument: `cmd /c "echo hi"` reaches `cmd.exe` as `C:/` and
+opens an interactive `cmd` that prints its banner and exits. Write the switch
+with a doubled slash (`cmd //c "echo hi"`), turn conversion off for that
+command (`MSYS_NO_PATHCONV=1 cmd /c "echo hi"`), or use PowerShell
+(`pwsh -NoProfile -Command "..."`). Not covered by a test.
+
 3.4. The environment starts with Windows' `CreateEnvironmentBlock` for the job
 user, after loading that user's profile, without inheriting the agent service's
 environment. Failure to obtain the block refuses the job before launch. The
@@ -229,7 +237,7 @@ Git `ucrt64\bin` (or `mingw64\bin`), Git's `usr\bin`, and PowerShell 7 before
 Windows' machine-then-user `PATH`. Equivalent case-insensitive path entries are
 deduplicated, keeping the first; managed tools win executable-name conflicts.
 So a bare name that both Git and Windows provide resolves to Git's GNU tool,
-even from `cmd /c`: `timeout`, `find`, `sort` and similar take GNU arguments.
+even from `cmd //c`: `timeout`, `find`, `sort` and similar take GNU arguments.
 Call the Windows tool by its full path when that is what you need, for example
 `%SystemRoot%\System32\timeout.exe`.
 Git Bash may prepend its own normal shell directories. A caller cannot replace
