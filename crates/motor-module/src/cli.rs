@@ -2139,7 +2139,7 @@ fn memory_kill_message(terminal: &TerminalRecord) -> Option<String> {
     };
     Some(match cause {
         cortexkit_exec_remote_types::OOM_KILL_CAUSE_HOST_PRESSURE => format!(
-            "job_id={id} was stopped because the server ran short of memory, not by its own limit{figures}; rerun it as is, and a job that stays within its stated memory is stopped last"
+            "job_id={id} was stopped because the server ran short of memory, not by its own limit{figures}; rerun it as is"
         ),
         cortexkit_exec_remote_types::OOM_KILL_CAUSE_HOST_OOM => format!(
             "job_id={id} was killed by the server's out-of-memory killer, not by its own limit{figures}; rerun it as is"
@@ -3787,7 +3787,7 @@ mod tests {
         for (cause, line) in [
             (
                 "host_pressure",
-                format!("ck motor run: job_id={id} was stopped because the server ran short of memory, not by its own limit (peak 6486 MiB, 6144 MiB stated); rerun it as is, and a job that stays within its stated memory is stopped last\n"),
+                format!("ck motor run: job_id={id} was stopped because the server ran short of memory, not by its own limit (peak 6486 MiB, 6144 MiB stated); rerun it as is\n"),
             ),
             (
                 "host_oom",
