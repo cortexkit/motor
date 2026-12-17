@@ -2112,7 +2112,40 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
     if let Some(message) = message {
         let _ = writeln!(err, "ck motor {name}: {message}");
     }
+    if let Some(message) = memory_kill_message(terminal) {
+        let _ = writeln!(err, "ck motor {name}: {message}");
+    }
     exit_code(terminal)
+}
+
+/// Why the server stopped a job for memory when the job itself could not say:
+/// a job that reaches its own limit already prints the runner's advice in its
+/// output, but a server stopping the whole job VM leaves only the terminal's
+/// memory-kill cause.
+fn memory_kill_message(terminal: &TerminalRecord) -> Option<String> {
+    let cause = terminal.oom_kill()?.cause();
+    if cause == cortexkit_exec_remote_types::OOM_KILL_CAUSE_JOB_LIMIT {
+        return None;
+    }
+    let id = terminal.job_id;
+    let figures = match (
+        terminal.memory_peak_working_mib(),
+        terminal.memory_stated_mib(),
+    ) {
+        (Some(peak), Some(stated)) => format!(" (peak {peak} MiB, {stated} MiB stated)"),
+        (Some(peak), None) => format!(" (peak {peak} MiB)"),
+        (None, Some(stated)) => format!(" ({stated} MiB stated)"),
+        (None, None) => String::new(),
+    };
+    Some(match cause {
+        cortexkit_exec_remote_types::OOM_KILL_CAUSE_HOST_PRESSURE => format!(
+            "job_id={id} was stopped because the server ran short of memory, not by its own limit{figures}; rerun it as is, and a job that stays within its stated memory is stopped last"
+        ),
+        cortexkit_exec_remote_types::OOM_KILL_CAUSE_HOST_OOM => format!(
+            "job_id={id} was killed by the server's out-of-memory killer, not by its own limit{figures}; rerun it as is"
+        ),
+        other => format!("job_id={id} was stopped for memory ({other}){figures}"),
+    })
 }
 
 /// The documented exit status for a terminal record.
@@ -3743,6 +3776,32 @@ mod tests {
         );
         assert_eq!(settle(&terminal, &mut err), EXIT_TIMEOUT);
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    }
+
+    #[test]
+    fn a_server_memory_stop_is_reported_but_a_job_limit_stop_is_left_to_the_runner() {
+        let id = Uuid::now_v7();
+        let killed = TerminalRecord::new(id, Outcome::Signal { signal: 9 }, 0, 0, 0)
+            .with_memory_peak_working_mib(6486)
+            .with_memory_stated_mib(6144);
+        for (cause, line) in [
+            (
+                "host_pressure",
+                format!("ck motor run: job_id={id} was stopped because the server ran short of memory, not by its own limit (peak 6486 MiB, 6144 MiB stated); rerun it as is, and a job that stays within its stated memory is stopped last\n"),
+            ),
+            (
+                "host_oom",
+                format!("ck motor run: job_id={id} was killed by the server's out-of-memory killer, not by its own limit (peak 6486 MiB, 6144 MiB stated); rerun it as is\n"),
+            ),
+            ("job_limit", String::new()),
+        ] {
+            let terminal = killed
+                .clone()
+                .with_oom_kill(cortexkit_exec_remote_types::OomKill::new(cause));
+            let mut err = Vec::new();
+            assert_eq!(settle(&terminal, &mut err), 137);
+            assert_eq!(String::from_utf8(err).unwrap(), line, "{cause}");
+        }
     }
 
     #[test]
