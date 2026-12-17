@@ -393,6 +393,34 @@ fn storage_check_stops_at_the_eviction_budget_and_the_next_check_resumes() {
 }
 
 #[test]
+fn storage_check_evicts_once_even_when_measuring_used_the_whole_budget() {
+    let mut h = memory_host(10_000);
+    let oldest = idle(&mut h, JOB, 1, AT);
+    idle(&mut h, JOB2, 2, AT + 1);
+    let mut storage = Storage::new(0);
+    Arc::get_mut(&mut storage).unwrap().reclaimed = 0;
+    enable(&mut h, &storage);
+    let start = Instant::now();
+    let calls = AtomicU64::new(0);
+    // The first reading sets the deadline; every later one is past it.
+    let clock = || {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            start
+        } else {
+            start + Duration::from_secs(60)
+        }
+    };
+    let mut next = h.snapshot.clone();
+    assert!(matches!(
+        h.check_storage(&mut next, "", AT + 1, None, clock)
+            .map_err(|e| e.error)
+            .unwrap(),
+        StorageCheck::Short(FLOOR)
+    ));
+    assert_eq!(*storage.evicted.lock().unwrap(), [oldest]);
+}
+
+#[test]
 fn storage_check_probes_each_active_disk_once_across_eviction_rounds() {
     const FOURTH: &str = "00000000-0000-7000-8000-000000000004";
     let mut h = memory_host(10_000);

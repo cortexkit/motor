@@ -349,7 +349,9 @@ impl Host {
                     reserved_bytes: reserved as u64,
                 });
             }
-            if monotonic_now() >= eviction_deadline {
+            // Always make one eviction per check, so a check whose disk
+            // measurements use up the budget still frees space.
+            if !attempted.is_empty() && monotonic_now() >= eviction_deadline {
                 tracing::info!(
                     attempted = attempted.len(),
                     zero_byte_evictions,
