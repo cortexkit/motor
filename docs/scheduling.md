@@ -186,6 +186,10 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
 
 ## Queue wait
 
+- A hosted job waiting for capacity during placement uses its queue-wait
+  budget. If the budget runs out with capacity as the final cause, `ck-motor`
+  reports `refused_before_start` / `queue_wait_exceeded`, the same reason as
+  for an expired wait in a machine's queue.
 - A job's queue-wait clock starts when its bundles are verified and pinned, not
   at acceptance; upload, fetch and setup do not count. Test:
   `upload_fetch_and_setup_do_not_spend_queue_wait_budget`.

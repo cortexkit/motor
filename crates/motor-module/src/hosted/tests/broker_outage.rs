@@ -145,10 +145,12 @@ async fn exhaust_outage(queue_wait_s: u64, expected_wait_s: u64) {
             reason: RefusalReason::Unreachable
         }
     );
-    assert!(terminal
-        .refusal_detail
-        .unwrap()
-        .contains("hosted_broker_unreachable"));
+    let expected_detail = if queue_wait_s == expected_wait_s {
+        "hosted_broker_unreachable; queue wait expired; final_cause=hosted_broker_unreachable; last_response=hosted_broker_unreachable"
+    } else {
+        "hosted_broker_unreachable"
+    };
+    assert_eq!(terminal.refusal_detail(), Some(expected_detail));
     assert_eq!(terminal.ran, Some(Ran::None));
     assert_eq!(motor.hosted_state(id).unwrap().placement_attempts, 1);
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);

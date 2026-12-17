@@ -335,7 +335,7 @@ async fn macos_runner_full_cannot_rebook_after_queue_wait_expires() {
     assert_eq!(
         result.outcome,
         Outcome::RefusedBeforeStart {
-            reason: RefusalReason::RunnerFull
+            reason: RefusalReason::QueueWaitExceeded
         }
     );
     assert_eq!(result.ran, Some(Ran::None));
@@ -631,6 +631,53 @@ async fn windows_broker_rounds_up_lease_claims_and_run_weight() {
             if run.job_id == id && run.platform == Some(Platform::Windows) && run.weight_hint == Some(4))));
     }
     assert_eq!(h.runs.load(Ordering::SeqCst), 6);
+    assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
+    motor.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_broker_capacity_expiry_is_queue_wait_exceeded() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies.lock().unwrap().push_back((
+        503,
+        serde_json::json!({"error":"no_capacity"}),
+        "4",
+    ));
+    let (scratch, repo) = committed_repo();
+    let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let motor = test_motor(h.config(), &scratch.0.join("state"), ssh.clone()).unwrap();
+    let request = Harness::request(&repo)
+        .with_platform(Platform::Windows)
+        .with_queue_wait_limit_s(1);
+    let result = tokio::spawn(records(motor.run(request).unwrap()));
+    until("the broker retry wait", || {
+        waits.text().contains("hosted broker retry wait")
+    })
+    .await;
+    assert!(!result.is_finished());
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let terminal = terminal_without_more_time(result).await;
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::QueueWaitExceeded
+        }
+    );
+    assert_eq!(terminal.ran, Some(Ran::None));
+    assert_eq!(terminal.retry_after_ms(), Some(4_000));
+    assert_eq!(
+        terminal.refusal_detail(),
+        Some("hosted_capacity; queue wait expired; final_cause=hosted_capacity; last_response=hosted_capacity")
+    );
+    let bookings = lease_requests(&h);
+    assert_eq!(bookings.len(), 1);
+    assert_eq!(bookings[0].platform, "windows-x64");
+    assert_eq!(bookings[0].allow_spill, Some(false));
+    assert_eq!(h.runs.load(Ordering::SeqCst), 0);
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
     motor.close().await;
 }

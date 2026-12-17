@@ -180,7 +180,7 @@ Some refusals carry a hint such as `(retry after 1500 ms)`, telling you how long
 
 ### Waiting in the queue
 
-When no machine is free, a job waits in a queue. It waits up to 30 minutes unless the request sets its own limit, however long the job's own timeout is. The timeout limits how long the command may run once it starts, not how long it waits to start. If the wait runs out, the job is refused before start, so it is safe to submit again later.
+When no machine is free, a job waits at the broker or in a machine's queue. It waits up to 30 minutes unless the request sets its own limit, however long the job's own timeout is. The timeout limits how long the command may run once it starts, not how long it waits to start. If the queue-wait budget runs out while waiting for capacity, the job is refused before start with `queue_wait_exceeded`, so it is safe to submit again later.
 
 While it waits, `ck motor run` shows why on stderr, for example:
 
@@ -516,7 +516,7 @@ A job refused before start never ran. The most common reasons:
 
 | Reason | What it means |
 | --- | --- |
-| `queue_wait_exceeded` | The job waited longer than its queue-wait limit. |
+| `queue_wait_exceeded` | The job's queue-wait budget ran out while it waited for a free machine, at the broker or in a machine's queue. |
 | `runner_full` | No machine could take the job, or the Windows runner's VM slot was busy. |
 | `unreachable` | Remote Builds couldn't reach the server or runner. |
 | `snapshot_failed` | The snapshot couldn't be captured, or untracked files are over 2 GiB. |

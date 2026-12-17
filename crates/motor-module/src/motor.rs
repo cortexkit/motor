@@ -1289,7 +1289,11 @@ impl Motor {
                                     error.detail()
                                 };
                                 let detail = client.refusal_detail(error, detail);
-                                Err((error.reason(), Some(detail), error.retry_after_ms()))
+                                Err((
+                                    client.refusal_reason(error),
+                                    Some(detail),
+                                    error.retry_after_ms(),
+                                ))
                             }
                         }
                     }
@@ -1520,7 +1524,7 @@ impl Motor {
                     return self
                         .refused_with_retry(
                             id,
-                            error.reason(),
+                            client.refusal_reason(error),
                             Some(hash),
                             Some(client.refusal_detail(error, error.detail())),
                             error.retry_after_ms(),

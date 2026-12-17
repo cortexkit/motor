@@ -119,14 +119,14 @@ async fn rebooks_keep_original_queue_deadline_and_capacity_reason() {
     assert_eq!(
         terminal.outcome,
         Outcome::RefusedBeforeStart {
-            reason: RefusalReason::RunnerFull
+            reason: RefusalReason::QueueWaitExceeded
         }
     );
     assert_eq!(terminal.ran, Some(Ran::None));
-    assert!(terminal
-        .refusal_detail
-        .unwrap()
-        .contains("hosted_host_full"));
+    assert_eq!(
+        terminal.refusal_detail(),
+        Some("hosted_capacity; queue wait expired; final_cause=hosted_capacity; last_response=hosted_host_full")
+    );
     assert!(
         started.elapsed() < Duration::from_secs(8),
         "re-books must not renew the queue budget"
@@ -194,10 +194,11 @@ async fn replacement_validation_keeps_reservation_shape_and_excludes_retired_hos
 
 #[test]
 fn queue_expiry_uses_last_definite_answer_and_explains_mixed_attempts() {
-    for (answers, expected, mixed) in [
+    for (answers, expected, reason, mixed) in [
         (
             vec![Error::HostFull, Error::ReplacePending(15_000)],
             Error::NoCapacity(15_000),
+            RefusalReason::QueueWaitExceeded,
             false,
         ),
         (
@@ -207,21 +208,25 @@ fn queue_expiry_uses_last_definite_answer_and_explains_mixed_attempts() {
                 Error::ReplacePending(15_000),
             ],
             Error::NoCapacity(15_000),
+            RefusalReason::QueueWaitExceeded,
             true,
         ),
         (
             vec![Error::NoCapacity(1000), Error::Connect],
             Error::Connect,
+            RefusalReason::Unreachable,
             true,
         ),
         (
             vec![Error::NoCapacity(1000), Error::Broker],
             Error::Broker,
+            RefusalReason::Unreachable,
             true,
         ),
         (
             vec![Error::ReplacePending(15_000)],
             Error::ReplacePending(15_000),
+            RefusalReason::Unreachable,
             false,
         ),
     ] {
@@ -230,6 +235,7 @@ fn queue_expiry_uses_last_definite_answer_and_explains_mixed_attempts() {
             wait.observe(answer);
         }
         assert_eq!(wait.expire(Error::ReplacePending(15_000)), expected);
+        assert_eq!(wait.reason(expected), reason);
         let detail = wait.detail(expected, expected.detail());
         assert!(
             detail.contains(&format!("final_cause={}", expected.code())),
@@ -240,6 +246,16 @@ fn queue_expiry_uses_last_definite_answer_and_explains_mixed_attempts() {
             assert!(detail.contains("using last definite answer"), "{detail}");
         }
     }
+}
+
+#[test]
+fn workspace_busy_counts_as_capacity_if_the_wait_expires() {
+    let mut wait = WaitAnswers::default();
+    let error = Error::WorkspaceBusy(1_000);
+    assert_eq!(wait.reason(error), RefusalReason::RunnerFull);
+    let error = wait.expire(error);
+    assert_eq!(wait.reason(error), RefusalReason::QueueWaitExceeded);
+    assert_eq!(error.retry_after_ms(), Some(1_000));
 }
 
 #[tokio::test]

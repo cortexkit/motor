@@ -79,7 +79,12 @@ They do not spill to Boat. If the broker refuses the platform or cannot fit the
 requested size, `ck-motor` reports `hosted_platform_unsupported` or
 `hosted_no_host_fits`, with the broker's reason and size details when provided.
 It does not retry at a smaller size, fall back to another transport, or upload
-the snapshot. A temporary capacity wait uses the job's queue-wait budget.
+the snapshot.
+
+A temporary capacity wait during hosted placement uses the job's queue-wait
+budget. If the budget runs out waiting for capacity, the job ends as
+`refused_before_start` with reason `queue_wait_exceeded`, just as it does
+when its wait in a machine's queue runs out.
 
 ### Dispatch capacity and route ordering
 

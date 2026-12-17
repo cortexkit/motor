@@ -1223,6 +1223,12 @@ fn reattach_body(key: &SigningKey) -> ReattachRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpiryDetail {
+    Append,
+    KeepBoatDetail,
+}
+
 /// Observations from one queue wait, not lease identity. A replacement fence
 /// says nothing about why placement is waiting; keep the last definite answer
 /// so its deadline cannot turn a full host into an unreachable host.
@@ -1231,7 +1237,7 @@ struct WaitAnswers {
     last: Option<Error>,
     last_response: Option<Error>,
     mixed: bool,
-    expired: bool,
+    expired: Option<ExpiryDetail>,
 }
 impl WaitAnswers {
     fn observe(&mut self, error: Error) {
@@ -1258,7 +1264,7 @@ impl WaitAnswers {
     }
 
     fn expire(&mut self, pending: Error) -> Error {
-        self.expired = true;
+        self.expired = Some(ExpiryDetail::Append);
         // An overflow sandbox (Boat) that was full keeps its own refusal, whose
         // detail says the job tried overflow capacity, instead of becoming the
         // ordinary refusal for a full registered host.
@@ -1275,8 +1281,27 @@ impl WaitAnswers {
         }
     }
 
+    fn reason(&self, error: Error) -> RefusalReason {
+        // Callers use queue_wait_exceeded for a wait that ran out, whether
+        // it was at the broker or in a machine's own queue.
+        if self.expired.is_some()
+            && matches!(
+                error,
+                Error::HostFull
+                    | Error::BoatHostFull
+                    | Error::Capacity
+                    | Error::NoCapacity(_)
+                    | Error::WorkspaceBusy(_)
+            )
+        {
+            RefusalReason::QueueWaitExceeded
+        } else {
+            error.reason()
+        }
+    }
+
     fn detail(&self, error: Error, mut detail: String) -> String {
-        if self.expired {
+        if self.expired == Some(ExpiryDetail::Append) {
             detail.push_str(&format!(
                 "; queue wait expired; final_cause={}",
                 error.code()
@@ -1409,6 +1434,9 @@ impl Client {
     pub(crate) fn broker_code(&self) -> Option<String> {
         self.broker_code.lock().unwrap().clone()
     }
+    pub(crate) fn refusal_reason(&self, error: Error) -> RefusalReason {
+        self.wait_answers.lock().unwrap().reason(error)
+    }
     pub(crate) fn refusal_detail(&self, error: Error, detail: String) -> String {
         let mut detail = self.wait_answers.lock().unwrap().detail(error, detail);
         if !self.route.run_sent()
@@ -1421,6 +1449,11 @@ impl Client {
     }
     pub(crate) fn wait_expired(&self, pending: Error) -> Error {
         self.wait_answers.lock().unwrap().expire(pending)
+    }
+    fn boat_wait_expired(&self) -> Error {
+        // Boat's settlement and rebooking waits already have their own detail.
+        self.wait_answers.lock().unwrap().expired = Some(ExpiryDetail::KeepBoatDetail);
+        Error::BoatHostFull
     }
     /// The broker's 4xx status for the latest request, if it answered one.
     fn broker_client_error(&self) -> Option<u16> {
@@ -2140,6 +2173,9 @@ impl Client {
                     self.finish_never_ran(id, storage),
                 )
                 .await;
+                if settled.is_err() {
+                    return Err(self.boat_wait_expired());
+                }
                 if !matches!(settled, Ok(Ok(())))
                     || !storage
                         .job(id)
@@ -2388,7 +2424,7 @@ impl Client {
             .await?;
         if retry_at >= deadline {
             return Err(if refusal == Error::BoatHostFull {
-                refusal
+                self.boat_wait_expired()
             } else {
                 self.wait_expired(refusal)
             });

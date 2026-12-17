@@ -187,7 +187,7 @@ async fn fleet_workspace_busy_preserves_capacity_budget_across_rebooking() {
     assert_eq!(
         terminal.outcome,
         Outcome::RefusedBeforeStart {
-            reason: RefusalReason::RunnerFull
+            reason: RefusalReason::QueueWaitExceeded
         }
     );
     assert_eq!(terminal.retry_after_ms, Some(4_000));
@@ -556,7 +556,7 @@ async fn fleet_without_capacity_refuses_at_the_queue_budget_not_after_three_plac
     assert_eq!(
         terminal.outcome,
         Outcome::RefusedBeforeStart {
-            reason: RefusalReason::RunnerFull
+            reason: RefusalReason::QueueWaitExceeded
         }
     );
     assert_eq!(terminal.ran, Some(Ran::None));
@@ -827,7 +827,7 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
             assert_eq!(
                 terminal.outcome,
                 Outcome::RefusedBeforeStart {
-                    reason: RefusalReason::RunnerFull
+                    reason: RefusalReason::QueueWaitExceeded
                 }
             );
             assert!(!state.run_sent());

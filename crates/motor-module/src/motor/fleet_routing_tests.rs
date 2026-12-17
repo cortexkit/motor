@@ -821,11 +821,15 @@ async fn fleet_capacity_budget_ends_with_a_retryable_refusal_not_a_lost_job() {
     assert_eq!(
         terminal.outcome,
         Outcome::RefusedBeforeStart {
-            reason: RefusalReason::RunnerFull
+            reason: RefusalReason::QueueWaitExceeded
         }
     );
     assert_eq!(terminal.ran, Some(Ran::None));
     assert_eq!(terminal.retry_after_ms, Some(30000));
+    assert_eq!(
+        terminal.refusal_detail(),
+        Some("hosted_capacity; queue wait expired; final_cause=hosted_capacity; last_response=hosted_capacity")
+    );
     assert!(!motor.hosted_state(id).unwrap().run_sent());
     assert_eq!(lease_bodies(&h).len(), 1);
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);

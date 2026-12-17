@@ -258,12 +258,12 @@ async fn boat_host_full_stops_after_three_grants_or_the_queue_budget() {
         let stream = motor.run(request).unwrap();
         let id = stream.job_id;
         let (_, terminal) = records(stream).await;
-        assert_eq!(
-            terminal.outcome,
-            Outcome::RefusedBeforeStart {
-                reason: RefusalReason::RunnerFull
-            }
-        );
+        let reason = if budget == 1 {
+            RefusalReason::QueueWaitExceeded
+        } else {
+            RefusalReason::RunnerFull
+        };
+        assert_eq!(terminal.outcome, Outcome::RefusedBeforeStart { reason });
         assert_eq!(terminal.job_id, id);
         assert_eq!(
             terminal.refusal_detail.as_deref(),

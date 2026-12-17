@@ -211,7 +211,7 @@ not know, still proves no start. Test: `unknown_refusal_retains_the_before_start
 | `runner_full` | The queue is full, the vCPU claim cannot fit the host, or the Windows VM slot is busy. |
 | `runner_draining` | The runner is draining. |
 | `runner_disk_full` | Free disk space is below the floor. |
-| `queue_wait_exceeded` | The job waited longer than its queue-wait budget. |
+| `queue_wait_exceeded` | The job's queue-wait budget ran out while it waited for a free machine, at the broker or in a machine's queue. |
 | `transfer_interrupted` | The upload was cut before the runner had every bundle, or an upload or fetch stalled. |
 | `tree_hash_mismatch` | The runner's checkout does not match the snapshot's tree hash. The diagnostic detail names its computed tree and at most five differing paths, with a count of the rest (or says the caller tree cannot be compared). |
 | `bundle_rejected` | A bundle failed verification or fetch. |
@@ -223,8 +223,9 @@ not know, still proves no start. Test: `unknown_refusal_retains_the_before_start
 | `runner_authentication_failed` | Credentials, a grant, an agent, SSH configuration or signing prevented authentication to the runner. |
 
 5.4. The reason is a stable tag; human diagnostics belong in `refusal_detail`,
-not in the reason string. A queue-wait refusal uses `queue_wait_exceeded` and
-reports `waiting_on`, permit holders and other scheduler context in the detail.
+not in the reason string. A queue-wait refusal uses `queue_wait_exceeded`. A
+runner's queue-wait refusal reports `waiting_on`, permit holders and other
+scheduler context in the detail.
 A setup refusal uses `workspace_setup_failed` and puts the setup step and error
 in the detail. Details are bounded and redacted as in rule 4; do not parse them
 for policy. Tests: `queue_wait_refusal_names_permit_holders_and_their_start_time`,
@@ -312,8 +313,8 @@ Tests: `execution_ended_wire_real_status`,
 
 5.5. `retry_after_ms` is a hint that a refusal is transient: how long a caller
 should wait before asking again, never shorter than the caller's own remaining
-budget allows. A started job's terminal never carries one. Three refusals carry
-it:
+budget allows. A started job's terminal never carries one. The runner and
+credential retry hints are:
 
 - `runner_draining`, on the private `refusal` frame: the time left to the drain
   deadline. Test: `drain_retry_hint_is_bounded_by_the_deadline_on_the_private_frame`.
@@ -321,13 +322,16 @@ it:
   (`runner_sign_unavailable`, `runner_sign_invalid_response`): the time left in
   the signing agent's backoff. The other signing details carry no hint, because
   they need an operator. See [module.md](module.md#retry-hints-on-credential-refusals).
-- `queue_wait_exceeded`, on the job's terminal record: the recent runner
+- `queue_wait_exceeded`, on the runner's terminal record: the recent runner
   queue wait, in the rules 5.6 gives.
+
+A `queue_wait_exceeded` refusal during hosted placement can carry a capacity
+retry hint instead of a runner queue estimate.
 
 Disk-full refusals carry no hint, because nothing re-probes on a schedule.
 Test: `retry_hint_is_removed_from_started_job_terminal`.
 
-5.6. A queue-wait refusal (`refused_before_start`, reason
+5.6. A queue-wait refusal from the runner (`refused_before_start`, reason
 `queue_wait_exceeded`) carries `retry_after_ms` when — and only when — the job
 was waiting for something another job's completion frees: enough free permits
 (`waiting_on=permits`), a running job's workspace (`workspace owner`), a queued
