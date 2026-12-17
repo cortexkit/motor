@@ -373,8 +373,10 @@ impl Staging {
             cancel,
             deadline: Instant::now() + timeout,
         };
+        let mut steps = StepClock::new(request.job_id);
         control.check()?;
         self.tools.verify(&control)?;
+        steps.done("tool_check");
         let job = self.state.join("jobs").join(request.job_id.to_string());
         let prep = self.state.join("prep").join(request.job_id.to_string());
         // A job ID is single-use; never reuse a tree that may have been guest-written.
@@ -414,6 +416,7 @@ impl Staging {
             let parent = Dir::open(canonical.parent().unwrap(), true)?;
             parent.remove(canonical.file_name().unwrap())?;
             parent.child(canonical.file_name().unwrap(), true)?;
+            steps.done("checkout_lock_and_clear");
             self.checkout(repository, &canonical, commit, caller, tree_hash, &control)?;
             if logical == &request.workspace_key {
                 source_files = source_seal::regular_files(&crate::workspace::snapshot_tree(
@@ -421,8 +424,10 @@ impl Staging {
                     commit,
                 )?)?;
             }
+            steps.done("checkout");
             let destination = job.join(mapped(logical)?);
             Dir::open(&canonical, false)?.clone_into(&Dir::open(&destination, true)?, &control)?;
+            steps.done("clone_into_job");
         }
         let prep_roots: Vec<_> = roots
             .iter()
@@ -432,6 +437,7 @@ impl Staging {
             Dir::open(&job.join(mapped(logical)?), false)?
                 .copy_inputs(&Dir::open(dest, true)?, &control)?;
         }
+        steps.done("copy_inputs");
         let preflight::Validated {
             routes,
             nested_cargo,
@@ -442,7 +448,9 @@ impl Staging {
             &self.trees,
             &control,
         )?;
+        steps.done("preflight");
         let _lock = control.lock(&self.state.join("prep.lock"))?;
+        steps.done("prep_lock_wait");
         let locks: Vec<_> = routes
             .values()
             .map(|path| self.trees.dependency_lock(path))
@@ -493,6 +501,7 @@ impl Staging {
                 fetch_cargo(root, &control)?;
             }
         }
+        steps.done("cargo_fetch");
         let mut cargo_warnings = String::new();
         let mut nested_aliases_touched = false;
         // Fetch all Cargo graphs while the trees still contain only the inputs
@@ -529,6 +538,7 @@ impl Staging {
                 .unwrap();
             }
         }
+        steps.done("nested_cargo_fetch");
         if nested_limit_reached {
             writeln!(
                 cargo_warnings,
@@ -564,6 +574,7 @@ impl Staging {
                 process::run(&mut cmd, &prep, &control)?;
             }
         }
+        steps.done("bun_install");
         // Validate all installations before publishing any of them.
         for root in &prep_roots {
             preflight::validate_links(root, &prep_roots, &control)?;
@@ -591,6 +602,7 @@ impl Staging {
                 )?;
             }
         }
+        steps.done("javascript_publish");
         let job_cargo = job.join("cargo-home");
         Dir::open(&job_cargo, true)?;
         for relative in [
@@ -608,6 +620,7 @@ impl Staging {
                 Err(e) => return Err(e),
             }
         }
+        steps.done("cargo_home_clone");
         control.check()?;
         Ok(Prepared {
             workspace: job.join(mapped(&request.workspace_key)?),
@@ -725,7 +738,13 @@ impl Staging {
         // into the job's tree, so the job inherits this exclude file.
         std::fs::create_dir_all(path.join(".git/info"))?;
         std::fs::write(path.join(".git/info/exclude"), "/target\n")?;
+        let repack = Instant::now();
         git(path, &["repack".as_ref(), "-a".as_ref(), "-d".as_ref()])?;
+        tracing::info!(
+            path = %path.display(),
+            elapsed_ms = u64::try_from(repack.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "macOS staging repacked the job's own Git history"
+        );
         fs::remove(&path.join(".git/objects/info/alternates"))?;
         git(
             path,
@@ -738,5 +757,33 @@ impl Staging {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Logs how long each step of a macOS job's workspace staging took, so a slow
+/// staging phase can be attributed to checkout, the shared preparation lock,
+/// dependency fetches or the cargo-home copy.
+struct StepClock {
+    job_id: uuid::Uuid,
+    last: Instant,
+}
+
+impl StepClock {
+    fn new(job_id: uuid::Uuid) -> Self {
+        Self {
+            job_id,
+            last: Instant::now(),
+        }
+    }
+
+    fn done(&mut self, step: &str) {
+        let now = Instant::now();
+        tracing::info!(
+            job_id = %self.job_id,
+            step,
+            elapsed_ms = u64::try_from(now.duration_since(self.last).as_millis()).unwrap_or(u64::MAX),
+            "macOS staging step finished"
+        );
+        self.last = now;
     }
 }
