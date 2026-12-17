@@ -88,8 +88,8 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-gnu
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy -p motor-runner --target x86_64-pc-windows-gnu --lib --bins --locked -- -D warnings
-      # The ordinary transport test verifies connection reuse against a real
-      # /usr/sbin/sshd. Runner fixtures clone workspaces with FICLONE, which
+      # The overflow sandbox SSH tests run against a real /usr/sbin/sshd.
+      # Runner fixtures clone workspaces with FICLONE, which
       # requires native reflinks: ext4 /tmp is not a valid scratch root.
       # A sparse XFS image supplies native reflinks; mounting must fail loudly.
       - name: Prepare SSH fixture and XFS reflink scratch

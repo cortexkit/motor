@@ -49,7 +49,7 @@ python3 crates/motor-protocol/tests/generate_vectors.py --check
 
 On Linux, point `TMPDIR` at a reflink-capable filesystem such as XFS; runner
 tests clone workspaces with reflinks. The runner's JavaScript tests also need
-Node, npm, Bun and pnpm, and the SSH transport test needs `sshd`.
+Node, npm, Bun and pnpm, and the overflow sandbox SSH tests need `sshd`.
 
 Release builds pass the commit in `MOTOR_BUILD_COMMIT`; the `ck-motor` release
 binary is built with `scripts/build-ck-motor-card.sh`, which records that
