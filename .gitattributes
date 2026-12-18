@@ -1,0 +1,3 @@
+# Generated canonical doctor manifest: its bytes are checked exactly, so never
+# convert its line ending.
+crates/motor-module/doctor-manifest.json -text
