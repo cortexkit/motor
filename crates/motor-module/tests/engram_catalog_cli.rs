@@ -2,6 +2,8 @@ use std::{fs, path::Path, process::Command};
 
 #[path = "it/command_line.rs"]
 mod command_line;
+#[path = "it/doctor.rs"]
+mod doctor;
 
 #[test]
 fn cli_commands_do_not_write_the_module_backup_catalog() {

@@ -11,6 +11,7 @@ pub enum Command {
     HostedCheck,
     HostedFenceProbe,
     StoreCheckpoint,
+    Doctor,
     Launch,
     Manifest,
     PrintManifest,
@@ -208,6 +209,7 @@ const COMMANDS: &[Spec] = &[
     Spec::new(Command::Version, "--version", "", "Print the version and build commit."),
     Spec::new(Command::Domain, "--ck-domain", "", "Print the command description for the ck launcher."),
     Spec::new(Command::CheckSettings, "--check-settings", "FILE", "Validate a candidate settings file without contacting the daemon."),
+    Spec::new(Command::Doctor, "doctor", "manifest|check|fix", "Check the local job store and disk space without contacting the daemon."),
     Spec {
         options: &[value(O::Root, "--root", "STORE_DIR", "directory containing the existing store and journal")],
         ..Spec::new(Command::StoreCheckpoint, "store-checkpoint", "--root STORE_DIR", "Export a compatible checkpoint from an offline store.")

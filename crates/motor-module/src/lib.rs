@@ -9,6 +9,8 @@ pub mod cli;
 mod config;
 mod default_tip;
 mod diagnostics;
+#[doc(hidden)]
+pub mod doctor;
 mod engram_catalog;
 mod git_dependency_cache;
 mod health_cache;

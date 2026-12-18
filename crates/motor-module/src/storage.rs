@@ -2,6 +2,7 @@ pub(crate) mod checkout_copies;
 mod compaction;
 pub(crate) mod history;
 mod journal;
+pub(crate) use journal::{verify_store, StoreIssue, FORMAT_VERSION};
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]

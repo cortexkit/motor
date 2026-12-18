@@ -6,6 +6,10 @@ use motor_module::{
 use std::{io, path::PathBuf, process::ExitCode, sync::Arc};
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "doctor").is_some() {
+        return motor_module::doctor::run(&args.collect::<Vec<_>>());
+    }
     let (command, args) = match cli::dispatch(std::env::args().skip(1).collect()) {
         Ok(invocation) => invocation,
         Err(status) => return ExitCode::from(status),
@@ -22,6 +26,7 @@ fn main() -> ExitCode {
 fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::Error>> {
     match command {
         Command::Top => unreachable!("top-level help exits before dispatch"),
+        Command::Doctor => unreachable!("doctor dispatches before the normal CLI"),
         Command::Domain | Command::Version | Command::Manifest => {
             if !args.is_empty() {
                 return Ok(command.usage_error(cli::unexpected_args(args, "unexpected argument")));
