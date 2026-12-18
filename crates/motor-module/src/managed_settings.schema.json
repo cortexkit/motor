@@ -86,6 +86,7 @@
       "items": {
         "title": "Worktree folder",
         "type": "string",
+        "pattern": "^(/|[A-Za-z]:[\\\\/]|\\\\\\\\)",
         "description": "An absolute path to a folder containing task worktrees.",
         "x-ck-required": true
       }
