@@ -2326,13 +2326,27 @@ fn submit_error(error: CallError, module_id: &str) -> SubmitError {
 }
 
 fn connection_error(error: CallError) -> SubmitError {
-    if error.code() == Some("capability_unprovided") {
+    if error.code() == Some("capability_unprovided")
+        || route_open_refusal_is_transient(error.not_sent_cause())
+    {
         SubmitError::CapabilityUnavailable(error.to_string())
     } else if error.code().is_some() {
         SubmitError::NotSent(error.to_string())
     } else {
         SubmitError::Unknown(error.to_string())
     }
+}
+
+/// A route.open the daemon refused because the module was changing state, for
+/// example `target_unavailable` while a new ck-motor build is placed. The SDK
+/// retries these only within its own route deadline, which can end before the
+/// new placement is up, so the caller keeps waiting within its 60 s window.
+fn route_open_refusal_is_transient(cause: Option<subc_client_rs::NotSentCause>) -> bool {
+    matches!(
+        cause,
+        Some(subc_client_rs::NotSentCause::RouteOpenRefused { code })
+            if subc_client_rs::is_retryable_route_open_code(&code)
+    )
 }
 
 #[async_trait]
@@ -2856,6 +2870,23 @@ mod tests {
             stream_failure(error).code.as_deref(),
             Some("outcome_unknown")
         );
+    }
+
+    #[test]
+    fn route_open_refused_while_motor_is_replaced_keeps_waiting() {
+        use super::*;
+        use subc_client_rs::NotSentCause;
+        let refused = |code: &str| Some(NotSentCause::RouteOpenRefused { code: code.into() });
+        // A placement swap drains the module first; the daemon then refuses
+        // route.open with target_unavailable until the new build is up.
+        for code in ["target_unavailable", "module_reloading", "module_warming"] {
+            assert!(route_open_refusal_is_transient(refused(code)), "{code}");
+        }
+        assert!(!route_open_refusal_is_transient(refused("unknown_module")));
+        assert!(!route_open_refusal_is_transient(Some(
+            NotSentCause::BeforeQueue
+        )));
+        assert!(!route_open_refusal_is_transient(None));
     }
 
     #[tokio::test(start_paused = true)]
