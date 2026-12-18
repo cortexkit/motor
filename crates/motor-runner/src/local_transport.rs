@@ -1,4 +1,4 @@
-//! Local-only runner transport. SSH is the authenticated public boundary.
+//! Local runner transport, including the Windows status and qualification pipes.
 #[cfg(any(windows, test))]
 fn service_owns_pipe(pipe_pid: u32, service_pid: Option<u32>, running: bool) -> bool {
     running && pipe_pid != 0 && service_pid == Some(pipe_pid)
@@ -46,11 +46,11 @@ mod native {
     pub type Stream = NamedPipeServer;
     pub struct Listener {
         name: PathBuf,
-        sid: Option<String>,
+        qualification: bool,
         next: Mutex<NamedPipeServer>,
     }
-    fn pipe(name: &Path, sid: Option<&str>, first: bool) -> io::Result<NamedPipeServer> {
-        pipe_with_descriptor(name, &super::pipe_descriptor(sid)?, first)
+    fn pipe(name: &Path, first: bool) -> io::Result<NamedPipeServer> {
+        pipe_with_descriptor(name, super::OPERATOR_PIPE_DESCRIPTOR, first)
     }
 
     pub(crate) fn pipe_with_descriptor(
@@ -89,26 +89,26 @@ mod native {
         result
     }
     impl Listener {
-        pub fn bind(name: &Path, sid: String) -> io::Result<Self> {
-            Self::bind_with_sid(name, Some(sid))
+        pub fn bind(name: &Path) -> io::Result<Self> {
+            Self::bind_operator(name, false)
         }
         pub fn bind_qualification(name: &Path) -> io::Result<Self> {
-            Self::bind_with_sid(name, None)
+            Self::bind_operator(name, true)
         }
         pub fn is_qualification(&self) -> bool {
-            self.sid.is_none()
+            self.qualification
         }
-        fn bind_with_sid(name: &Path, sid: Option<String>) -> io::Result<Self> {
+        fn bind_operator(name: &Path, qualification: bool) -> io::Result<Self> {
             Ok(Self {
                 name: name.into(),
-                next: Mutex::new(pipe(name, sid.as_deref(), true)?),
-                sid,
+                next: Mutex::new(pipe(name, true)?),
+                qualification,
             })
         }
         pub async fn accept(&self) -> io::Result<(Stream, ())> {
             let mut next = self.next.lock().await;
             next.connect().await?;
-            let replacement = pipe(&self.name, self.sid.as_deref(), false)?;
+            let replacement = pipe(&self.name, false)?;
             Ok((std::mem::replace(&mut *next, replacement), ()))
         }
     }
@@ -172,20 +172,7 @@ mod tests {
     }
 }
 #[cfg(any(windows, test))]
-fn pipe_descriptor(sid: Option<&str>) -> std::io::Result<String> {
-    let mut descriptor = "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_owned();
-    if let Some(sid) = sid {
-        if !sid.starts_with("S-1-5-")
-            || !sid
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b"S-".contains(&b))
-        {
-            return Err(std::io::Error::other("invalid SSH entry SID"));
-        }
-        descriptor.push_str(&format!("(A;;GRGW;;;{sid})"));
-    }
-    Ok(descriptor)
-}
+const OPERATOR_PIPE_DESCRIPTOR: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 pub(crate) fn tenant_pipe_descriptor(sid: &str) -> std::io::Result<String> {
     // A service SID consists of five u32 subauthorities after S-1-5-80.
@@ -210,18 +197,13 @@ pub(crate) fn tenant_pipe_descriptor(sid: &str) -> std::io::Result<String> {
 }
 
 #[cfg(test)]
-mod qualification_tests {
+mod operator_tests {
     #[test]
-    fn qualification_pipe_descriptor_excludes_the_fleet_sid() {
-        let fleet_sid = "S-1-5-21-123-456-789-1001";
-        let descriptor = super::pipe_descriptor(None).unwrap();
-        assert_eq!(descriptor, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-        assert!(!descriptor.contains(fleet_sid));
+    fn status_and_qualification_pipe_descriptor_names_only_system_and_administrators() {
         assert_eq!(
-            super::pipe_descriptor(Some(fleet_sid)).unwrap(),
-            format!("{descriptor}(A;;GRGW;;;{fleet_sid})")
+            super::OPERATOR_PIPE_DESCRIPTOR,
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
         );
-        assert!(super::pipe_descriptor(Some("SY)(A;;GA;;;WD)")).is_err());
     }
 }
 

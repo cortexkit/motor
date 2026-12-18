@@ -8,7 +8,7 @@ $endpoint = '192.168.10.8:4433'
 $hostId = 'broker-windows'
 
 foreach ($missing in @('Accounts','Endpoint','HostId')) {
-    $installArgs = @{Bundle='must-not-open'; ParentPath='must-not-open'; VaultPublicKeyFile='must-not-open'; LicenseAcknowledged=$true;
+    $installArgs = @{Bundle='must-not-open'; ParentPath='must-not-open'; LicenseAcknowledged=$true;
               Accounts=@($subject); Endpoint=$endpoint; HostId=$hostId}
     $installArgs.Remove($missing)
     $failure = $null

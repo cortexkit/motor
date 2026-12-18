@@ -4,8 +4,8 @@ This bundle is for a Windows 11 Pro Hyper-V host. It contains the native
 `motor-runner.exe`, a `hyperv-runner` agent (hvsock, admitting only the Hyper-V
 host partition's peer VM ID, immutable nonce DVD), and the pinned **prebuilt** Rust fetch-only toolkit. The toolkit is
 not rustup and is never used to build a job on the host. Jobs build only inside
-fresh offline Generation 2 VMs. Git for Windows, Windows OpenSSH Server and
-Python are host prerequisites. Installation copies the pinned prebuilt
+fresh offline Generation 2 VMs. Git for Windows and Python are host
+prerequisites. Installation copies the pinned prebuilt
 Cargo/rustc components that Cargo uses to fetch and query target metadata;
 it does not bootstrap rustup, modify a user toolchain, or compile artifacts on
 the host.
@@ -13,10 +13,11 @@ the host.
 ## Security and qualification boundary
 
 - The existing runner wire protocol and guest conversation are shared with the
-  Linux QEMU runner. SSH uses the installed binary's `connect` bridge, through a
-  local-only named pipe whose DACL names SYSTEM, Administrators and `motor-ssh`.
-  Before sending job data, the bridge requires the kernel-reported pipe-server
-  PID to match the running `MotorRunner` service's SCM process ID.
+  Linux QEMU runner. The host agent relays broker jobs over local tenant pipes.
+  The updater reads status through a separate local-only named pipe that grants
+  access only to SYSTEM and Administrators. The `connect` bridge checks that
+  the kernel-reported pipe-server PID matches the running `MotorRunner`
+  service's SCM process ID.
 - Install and host update create `state\ally\qualification-required` in the
   protected service state before starting the service. While that marker exists,
   ordinary jobs are refused before admission with `runner_full`, `ran: none`,
@@ -26,7 +27,7 @@ the host.
   drain or ordinary `resume` cannot clear it.
 - Full qualification runs locally as SYSTEM. Its bridge uses the separate
   `ally-qualification` pipe, whose protected DACL grants only SYSTEM and
-  Administrators, never `motor-ssh`; both pipes reject remote pipe clients.
+  Administrators. The status and qualification pipes both reject remote clients.
   Qualification jobs can run while fleet admission is held. Only the final
   successful full qualification resumes admission through this protected pipe.
   Failed or diagnostic-only qualification leaves the marker in place.
@@ -38,28 +39,7 @@ the host.
     --instance ally-qualification --state-root 'C:\ProgramData\MotorRunner\state'
   ```
 
-  The SSH forced command cannot select that pipe, and the SSH account cannot
-  connect to it even by supplying an instance name in a request. Ordinary
-  `resume` reports that admission is still refused while the marker exists.
-- `motor-ssh` is a dedicated non-admin account with exactly one supplied vault
-  Ed25519 public key. An owned OpenSSH `Match User` block forces the bridge and
-  disables password authentication, PTY, agent/TCP/X11 forwarding. Installation
-  stores the key at `C:\ProgramData\MotorRunner\ssh\authorized_keys`; the file
-  and directory are Administrators-owned, with protected ACLs granting only
-  SYSTEM and Administrators. The Match block uses
-  `__PROGRAMDATA__/MotorRunner/ssh/authorized_keys`, so a temporary Windows
-  logon profile cannot change key lookup. No installer step needs a `motor-ssh`
-  profile: the forced command, binary access, pipe ACL and service-status grant
-  use absolute paths or the account SID. Uninstall removes the key directory
-  and still cleans recorded profiles from older installations.
-  `ssh-key-fixed-directory-exact-private-acl-and-idempotent-repair` and
-  `ssh-cleanup-old-hand-fixed-and-profile-free-layouts-is-idempotent` in
-  `test_scripts.ps1` exercise both layouts. Installation checks `sshd` syntax
-  before restart, restores the original configuration on validation failure,
-  and verifies effective public-key-only authentication,
-  password, TCP/agent forwarding, PTY and forced-command settings. It also
-  configures X11 forwarding off where Windows OpenSSH supports that option. It
-  prints sshd's public host key for the client pin. No ambient client SSH configuration is required.
+  Ordinary `resume` reports that admission is still refused while the marker exists.
  - VM management is a boot-start SCM service running as SYSTEM. Production preparation
    does not run Cargo or Rustup on the Ally host. Without a root `Cargo.lock`,
    jobs skip local-registry preparation. Otherwise the runner reads the copied Cargo.lock,
@@ -337,17 +317,16 @@ downloaded and SHA-256-verified during image provisioning, then installed beside
 Cargo at `C:\rust\cargo\bin` for offline jobs. Updating these tools requires a
 fresh parent image, not a host-side Cargo installation.
 
-Supply the exact public key line from the vault in a file; never transfer the
-private key. A registration with `MotorOwner=motor-hyperv-spike` can be
+A registration with `MotorOwner=motor-hyperv-spike` can be
 explicitly adopted with `-AdoptSpikeRegistration`:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File script\windows-runner\install.ps1 `
   -Bundle $src -ParentPath "$provision\parent.vhdx" `
-  -VaultPublicKeyFile C:\Transfer\motor-vault.pub -LicenseAcknowledged -AdoptSpikeRegistration -AdoptProvisioningRoot
+  -LicenseAcknowledged -AdoptSpikeRegistration -AdoptProvisioningRoot `
+  -Accounts $accounts -Endpoint $endpoint -HostId $hostId
 if ($LASTEXITCODE -ne 0) { throw 'Installation failed; preserve the root and installation.json' }
 Get-Service MotorRunner
-Get-Content C:\ProgramData\ssh\ssh_host_ed25519_key.pub
 ```
 
 Resolve the host's actual Python executable as the operator, then pass that path
@@ -425,8 +404,8 @@ to finish, then run `update.ps1` from the verified, freshly extracted release in
 an elevated administrator PowerShell shell (not SYSTEM). It refuses existing job
 VMs, active/queued service jobs, invalid release checksums, or a guest-agent hash
 different from the installed parent's pin. By default it swaps only `bin` and the
-service definition; state, registry cache, mirrors, sealed parent, accounts, SSH setup and
-their access control lists stay in place, with the qualification hold re-created.
+service definition; state, registry cache, mirrors, sealed parent and accounts
+stay in place, with the qualification hold re-created.
 A failed start/readiness check restores the old payload and exits nonzero.
 Every automatic service start requires the binary to report
 `qualification-gate-v1`. An older restored binary without that capability is
@@ -458,6 +437,13 @@ existing parent. No new parent is built. Ready does not open fleet admission:
 run the full `run-system.ps1` qualification after each install or update. Only
 its successful completion, or the elevated override above, removes the hold.
 The previous payload survives one successful swap; a later update replaces it.
+
+If the installation still has a runner SSH login, leave it in place until the
+updated runner passes full qualification and fleet admission reopens. Then run
+`update.ps1 -RetireLegacySsh` in an elevated administrator PowerShell. This
+removes the login and discards any previous payload that still requires it, so
+`-Rollback` cannot restore that payload. On a clean installation this command
+changes nothing.
 
 ## One removal
 

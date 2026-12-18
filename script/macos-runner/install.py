@@ -2,6 +2,7 @@
 """Install or inspect the dedicated macOS VM runner (sudo from the operator account)."""
 
 import argparse
+import grp
 import json
 import os
 from pathlib import Path
@@ -40,7 +41,6 @@ BEGIN = "# BEGIN motor macos runner"
 END = "# END motor macos runner"
 FLOOR = 20 * 1024 ** 3
 ENTITLEMENT = "com.apple.security.virtualization"
-SSH_ACCESS_GROUP = "com.apple.access_ssh"
 HOLD_DIRECTORY = Path("/Users/Shared/motor-macos-hold")
 GRANT_DIRECTORY = Path("/Users/Shared/motor-macos-grant")
 
@@ -63,12 +63,34 @@ def remove_block(text):
     return text[:start - 1] + text[end + 1:]
 
 
-# ck-motor signs with one plain Ed25519 key held in the credential vault (no
-# CA, no certificates), so sshd pins exactly that public key for `motor`, in a
-# root-owned file the account cannot edit.
-def ssh_block(keys=SSH_ROOT / "authorized_keys"):
-    return (f"\n{BEGIN}\nMatch all\nMatch User motor\n"
-            f"    AuthorizedKeysFile {keys}\n    PubkeyAuthentication yes\nMatch all\n" + END + "\n")
+def remove_legacy_ssh():
+    if SSH_ROOT.is_symlink():
+        raise ValueError(f"refusing to remove symlink {SSH_ROOT}")
+    if SSH_ROOT.exists() and not SSH_ROOT.is_dir():
+        raise ValueError(f"expected a directory at {SSH_ROOT}")
+    try:
+        original = SSHD.read_bytes()
+    except FileNotFoundError:
+        original = b""
+    updated = remove_block(original.decode(errors="surrogateescape")).encode(errors="surrogateescape")
+    if updated != original:
+        SSHD.write_bytes(updated)
+        try:
+            run("/usr/sbin/sshd", "-t", "-f", SSHD)
+        except Exception:
+            SSHD.write_bytes(original)
+            raise
+    if updated != original or SSH_ROOT.exists():
+        # Older installs explicitly admitted motor through the Remote Login ACL.
+        group_name = "com.apple.access_ssh"
+        try:
+            members = grp.getgrnam(group_name).gr_mem
+        except KeyError:
+            members = []
+        if "motor" in members:
+            run("/usr/sbin/dseditgroup", "-o", "edit", "-d", "motor", "-t", "user", group_name)
+    if SSH_ROOT.exists():
+        shutil.rmtree(SSH_ROOT)
 
 
 def metrics_flags(endpoint=None, host_id=None):
@@ -146,13 +168,6 @@ def stage_metrics(endpoint, host_id):
 
 def log_directory():
     return HOME / "Library/Logs/motor-runner"
-
-
-def connect_link():
-    # ck-motor's SSH session runs `~/.cargo/bin/motor-runner connect ...` as
-    # motor (crates/motor-module/src/transport.rs), the same command it uses for
-    # Linux and Windows runners, so the installed runner must be reachable there.
-    return HOME / ".cargo/bin/motor-runner"
 
 
 def agent(runner, state_root, instance, vm_config, metrics_endpoint=None, metrics_host_id=None, data_volume=None,
@@ -424,6 +439,7 @@ def restore_login():
 
 
 def uninstall():
+    remove_legacy_ssh()
     if hosted.PLIST.exists():
         hosted.stop(run)
         hosted.PLIST.unlink()
@@ -435,14 +451,7 @@ def uninstall():
     PLIST.unlink(missing_ok=True)
     restore_automount()
     restore_login()
-    original = SSHD.read_text()
-    SSHD.write_text(remove_block(original))
-    try:
-        run("/usr/sbin/sshd", "-t", "-f", SSHD)
-    except Exception:
-        SSHD.write_text(original)
-        raise
-    print("Removed runner jobs and managed SSH block; restored login settings/keychain and revoked the saved motor password. "
+    print("Removed runner jobs and any managed SSH state; restored login settings/keychain and revoked the saved motor password. "
           "Account, image and runner state are retained. Restart to leave the auto-login session; "
           "also restart before installing again, because macOS keeps motor's old keychain binding until then.")
 
@@ -598,21 +607,6 @@ def image_errors(image, manifest_sha256):
     return errors
 
 
-def ssh_errors(text, effective, keys):
-    errors = []
-    if ssh_block(keys) not in text:
-        errors.append("managed sshd Match User motor block is missing or changed")
-    # sshd -T prints keywords in lower case on older OpenSSH and in mixed case on
-    # macOS 27.2; keywords are case-insensitive either way.
-    values = {key.lower(): value for key, value in
-              (line.split(None, 1) for line in effective.splitlines() if " " in line)}
-    if values.get("authorizedkeysfile") != str(keys):
-        errors.append("sshd does not pin the runner key file for motor")
-    if values.get("trustedusercakeys", "none") != "none":
-        errors.append("sshd trusts a user CA for motor")
-    return errors
-
-
 def keychain_errors():
     keychain = HOME / "Library/Keychains/login.keychain-db"
     result = subprocess.run([str(arg) for arg in as_motor("/usr/bin/security", "show-keychain-info", keychain)],
@@ -623,7 +617,7 @@ def keychain_errors():
 
 
 def check_install(state_root, image, instance, manifest, config=CONFIG, plist_path=PLIST,
-                  sshd=SSHD, ssh_root=SSH_ROOT, metrics_endpoint=None, metrics_host_id=None,
+                  metrics_endpoint=None, metrics_host_id=None,
                   data_volume=None):
     errors = []
     installed = json.loads((config / "install.json").read_text())
@@ -682,8 +676,6 @@ def check_install(state_root, image, instance, manifest, config=CONFIG, plist_pa
     if (config / "vm.toml").read_text() != vm_configuration(image, helper, state_root / "tools", manifest,
                                                         installed.get("hold_window")):
         errors.append("VM configuration differs from installed pins")
-    if connect_link().is_symlink() is False or os.readlink(connect_link()) != str(config / "motor-runner"):
-        errors.append("ck-motor's connect path " + str(connect_link()) + " must link to the installed runner; rerun install")
     socket = state_root / instance / "runner.sock"
     if not socket.exists():
         errors.append("runner socket is missing; wait for the Aqua LaunchAgent after restarting")
@@ -692,11 +684,6 @@ def check_install(state_root, image, instance, manifest, config=CONFIG, plist_pa
         if not stat.S_ISSOCK(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_uid != account.pw_uid:
             errors.append("runner socket must be motor-owned mode 0600")
     errors.extend(tool_errors(state_root / "tools", manifest))
-    keys = ssh_root / "authorized_keys"
-    if parity.digest(keys) != installed["authorized_keys_sha256"]:
-        errors.append("pinned runner key changed")
-    effective = run("/usr/sbin/sshd", "-T", "-f", sshd, "-C", "user=motor,host=localhost,addr=127.0.0.1")
-    errors.extend(ssh_errors(sshd.read_text(), effective, keys))
     errors.extend(image_errors(image, parity.digest(config / "toolchain.json")))
     return errors
 
@@ -717,9 +704,6 @@ def create_account():
         raise ValueError("motor must be a dedicated non-admin account")
     Path("/Users/motor").mkdir(exist_ok=True)
     os.chown("/Users/motor", account.pw_uid, account.pw_gid)
-    # When Remote Login is limited to listed users, PAM refuses any account
-    # outside com.apple.access_ssh before key authentication is considered.
-    run("/usr/sbin/dseditgroup", "-o", "edit", "-a", "motor", "-t", "user", SSH_ACCESS_GROUP)
     return account
 
 
@@ -764,9 +748,7 @@ def install(args, manifest):
     errors = image_errors(args.image, parity.digest(args.manifest))
     if errors:
         raise ValueError("; ".join(errors))
-    runner_key = args.runner_key.read_text()
-    if len(runner_key.splitlines()) != 1 or len(runner_key.split()) != 2 or not runner_key.startswith("ssh-ed25519 "):
-        raise ValueError("runner key must be one bare OpenSSH ed25519 public key line")
+    remove_legacy_ssh()
     account = create_account()
     configure_hold_directories(account)
     hosted.trusted_directory(CONFIG, create=True)
@@ -809,34 +791,17 @@ def install(args, manifest):
         path.chmod(0o555 if path.is_dir() or os.access(path, os.X_OK) else 0o444)
     shutil.copyfile(args.manifest, CONFIG / "toolchain.json")
     (CONFIG / "vm.toml").write_text(vm_configuration(args.image, CONFIG / "motor-macvm", tools, manifest, args.hold_window))
-    SSH_ROOT.mkdir(mode=0o755, exist_ok=True)
-    keys = SSH_ROOT / "authorized_keys"
-    keys.write_text(runner_key.strip() + "\n")
-    os.chown(keys, 0, 0)
-    keys.chmod(0o644)
-    original = SSHD.read_text()
-    SSHD.write_text(remove_block(original) + ssh_block())
-    try:
-        run("/usr/sbin/sshd", "-t", "-f", SSHD)
-    except Exception:
-        SSHD.write_text(original)
-        raise
     installed: dict[str, object] = {"runner": str(CONFIG / "motor-runner"), "helper": str(CONFIG / "motor-macvm"),
                  "manifest_sha256": parity.digest(CONFIG / "toolchain.json"),
-                 "authorized_keys_sha256": parity.digest(SSH_ROOT / "authorized_keys"),
                  "operator_account": args.operator_account, "data_volume": args.data_volume,
                  "automount_managed": bool(args.data_volume)}
     installed["hold_window"] = args.hold_window
     if args.signing_team:
         installed["signing_team"] = args.signing_team
-    for directory in (HOME / "Library", PLIST.parent, HOME / ".cargo", connect_link().parent):
+    for directory in (HOME / "Library", PLIST.parent):
         directory.mkdir(parents=True, exist_ok=True)
         os.chown(directory, account.pw_uid, account.pw_gid)
         directory.chmod(0o755)
-    if connect_link().is_symlink() or connect_link().exists():
-        connect_link().unlink()
-    connect_link().symlink_to(CONFIG / "motor-runner")
-    os.lchown(connect_link(), account.pw_uid, account.pw_gid)
     if args.data_volume:
         log_directory().mkdir(parents=True, exist_ok=True)
         os.chown(log_directory(), account.pw_uid, account.pw_gid)
@@ -890,8 +855,6 @@ def main():
     parser.add_argument("--metrics-host-id", help="monitor host id: [A-Za-z0-9._-]{1,64}")
     parser.add_argument("--disable-metrics", action="store_true", help="metrics-config: stage metrics removal")
     parser.add_argument("--tool-bundle", type=Path)
-    parser.add_argument("--runner-key", type=Path,
-                        help="ck-motor's vault SSH public key line (its agent's identity.pub)")
     args = parser.parse_args()
     try:
         metrics_flags(args.metrics_endpoint, args.metrics_host_id)
@@ -930,9 +893,9 @@ def main():
             metrics = metrics_report(plistlib.loads(PLIST.read_bytes()).get("ProgramArguments", []))
         except ValueError as error:
             metrics = {"error": str(error)}
-        print(json.dumps({"passed": not errors, "checks": 15, "errors": errors, "metrics": metrics}, indent=2))
+        print(json.dumps({"passed": not errors, "checks": 12, "errors": errors, "metrics": metrics}, indent=2))
         return int(bool(errors))
-    for name in ("runner", "vm_helper", "tool_bundle", "runner_key"):
+    for name in ("runner", "vm_helper", "tool_bundle"):
         if getattr(args, name) is None:
             parser.error("install requires --" + name.replace("_", "-"))
     try:

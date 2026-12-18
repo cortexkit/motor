@@ -116,8 +116,7 @@ function Get-RunnerUpdateServiceDefinition {
 }
 
 function Set-RunnerUpdateServiceDefinition($Definition, [string]$LogPath) {
-    # Reconfigure in place: deleting/recreating the service would lose the SSH
-    # bridge's query-only service DACL and the existing recovery policy.
+    # Reconfigure in place to preserve the service DACL and recovery policy.
     $null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @('config','MotorRunner','binPath=', $Definition.binary, 'DisplayName=', $Definition.display_name, 'start=', $Definition.start, 'depend=', ($Definition.dependencies -join '/')) -Operation 'configure runner host payload' -LogPath $LogPath
     Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\MotorRunner' -Name Environment -Value ([string[]]$Definition.environment)
     Assert-RunnerServiceCommand $Definition.binary
@@ -155,6 +154,74 @@ function Write-RunnerUpdateManifest([string]$Directory) {
         @{ path=$_.FullName.Substring($Directory.Length + 1).Replace('\','/'); sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
     })
     @{schema=1; files=$files} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$Directory\manifest.json" -Encoding UTF8
+}
+
+function Test-RunnerSshIndependent([string]$Binary) {
+    try {
+        $marker = & $Binary windows-no-ssh-version 2>$null
+        return ($LASTEXITCODE -eq 0 -and [string]$marker -ceq 'windows-no-ssh-v1')
+    } catch { return $false }
+}
+
+function Get-RunnerUpdateOwnershipRecord([string]$Root) {
+    $path = "$Root\installation.json"
+    Assert-RunnerUpdateTree $path
+    $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if ($record.root -cne $Root -or $record.schema -ne 1 -or $null -eq $record.accounts) { throw 'Invalid installation ownership record' }
+    return $record
+}
+
+function Remove-RunnerLegacySsh {
+    param([string]$Root, [string]$SshdConfig)
+    Assert-RunnerPrivateDirectory $Root
+    if ((Get-Content -LiteralPath "$Root\.motor-runner-root" -Raw).Trim() -cne 'motor-runner-hyperv-v1') { throw 'Installed runner root marker is missing or invalid' }
+    Assert-RunnerUpdateTree "$Root\bin"
+    if (-not (Test-RunnerSshIndependent "$Root\bin\motor-runner.exe")) { throw 'The installed runner still requires SSH; update and qualify it before retiring SSH' }
+    $record = Get-RunnerUpdateOwnershipRecord $Root
+    $sidPath = "$Root\ssh-sid.txt"
+    $recordFields = @('ssh_home', 'ssh_block')
+    $hasRecordState = $record.accounts.PSObject.Properties['motor-ssh'] -or
+        ($recordFields | Where-Object { $record.PSObject.Properties[$_] })
+    $sshBlock = Get-RunnerSshConfigBlock $SshdConfig
+    if (-not ($hasRecordState -or $sshBlock -or (Test-Path -LiteralPath $sidPath) -or (Test-Path -LiteralPath "$Root\ssh"))) {
+        Write-Host 'No legacy runner SSH state to retire.'
+        return
+    }
+    if (Test-Path -LiteralPath "$Root\state\ally\qualification-required") { throw 'Run full qualification and reopen runner admission before retiring SSH' }
+    if ((Get-Service -Name MotorRunner).Status -ne 'Running') { throw 'Start the qualified runner before retiring SSH' }
+    foreach ($path in @('payload-next','payload-backup','payload-retired')) {
+        if (Test-Path -LiteralPath "$Root\$path") { throw "Incomplete host update at $Root\$path; resolve it before retiring SSH" }
+    }
+    if (Test-Path -LiteralPath $sidPath) { Assert-RunnerUpdateTree $sidPath }
+    $stagedRecord = "$Root\installation.json.next"
+    if (Get-Item -LiteralPath $stagedRecord -Force -ErrorAction SilentlyContinue) { throw "Inspect $stagedRecord before retrying SSH retirement" }
+    $previous = "$Root\payload-previous"
+    if (Test-Path -LiteralPath $previous) {
+        Assert-RunnerPrivateDirectory $previous
+        $null = Test-RunnerUpdateManifest $previous
+        if (-not (Test-RunnerSshIndependent "$previous\bin\motor-runner.exe")) {
+            # The previous executable cannot start after its SSH SID file is removed.
+            Remove-Item -LiteralPath $previous -Recurse -Force
+        }
+    }
+    $null = Remove-RunnerSshInstallState -Installation $record -SshdConfig $SshdConfig -LogPath "$Root\installation-native.jsonl"
+    if (Test-Path -LiteralPath $sidPath) { Remove-Item -LiteralPath $sidPath -Force }
+    $record.accounts.PSObject.Properties.Remove('motor-ssh')
+    foreach ($field in $recordFields) { $record.PSObject.Properties.Remove($field) }
+    # Create a new file without following a pre-existing path, then replace the record.
+    $stream = [IO.File]::Open($stagedRecord, [IO.FileMode]::CreateNew)
+    try {
+        try {
+            $encoding = [Text.UTF8Encoding]::new($true)
+            $bom = $encoding.GetPreamble()
+            $json = $encoding.GetBytes(($record | ConvertTo-Json -Depth 6))
+            $stream.Write($bom, 0, $bom.Length)
+            $stream.Write($json, 0, $json.Length)
+        } finally { $stream.Dispose() }
+        Set-RunnerUpdatePrivateFile $stagedRecord
+        [IO.File]::Replace($stagedRecord, "$Root\installation.json", [NullString]::Value)
+    } finally { if (Test-Path -LiteralPath $stagedRecord) { Remove-Item -LiteralPath $stagedRecord -Force } }
+    Write-Host 'Retired the legacy runner SSH login.'
 }
 
 function Invoke-RunnerHostUpdate {
@@ -201,7 +268,7 @@ function Invoke-RunnerHostUpdate {
         $files = Test-RunnerUpdateManifest $source
         $payload = @{}
         foreach ($path in $files.Keys) { if ($path -match '^bin/[^/]+$') { $payload[$path] = $path } }
-        foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','verify-sshd-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) {
+        foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) {
             $payload["bin/$name"] = "script/windows-runner/$name"
         }
         if ($payload.ContainsKey('bin/motor-host.exe')) { $payload['bin/hosted.ps1'] = 'script/windows-runner/hosted.ps1' }
@@ -239,7 +306,7 @@ function Invoke-RunnerHostUpdate {
     } elseif ($previouslyEnrolled -or $HostSettings) {
         throw 'Cannot update an enrolled runner or enroll with a release that omits motor-host.exe'
     }
-    $binAcl = Get-Acl -LiteralPath "$Root\bin"
+    $binAcl = if ($Rollback) { Get-Acl -LiteralPath "$source\bin" } else { Get-Acl -LiteralPath "$Root\bin" }
     # All refusal checks above are read-only. Stage on the same volume so each
     # directory rename is atomic, without touching state, the parent or caches.
     New-Item -ItemType Directory -Path $next | Out-Null
@@ -271,9 +338,17 @@ function Invoke-RunnerHostUpdate {
             Copy-Item -LiteralPath (Join-Path $source $payload[$target]) -Destination $destination
             if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ine $files[$payload[$target]]) { throw "Staged release hash mismatch: $target" }
         }
-        # Preserve the existing bridge read/execute grant, but give every newly
-        # copied file the trusted owner required on Windows client editions.
+        # A rollback needs the saved payload's ACL. Drop the SSH grant only on
+        # the new SSH-independent copy so the old payload remains usable.
         Set-Acl -LiteralPath "$next\bin" -AclObject $binAcl
+        if (-not $Rollback -and (Test-Path -LiteralPath "$Root\ssh-sid.txt") -and
+            (Test-RunnerSshIndependent "$next\bin\motor-runner.exe")) {
+            $legacy = Get-RunnerUpdateOwnershipRecord $Root
+            $sid = $legacy.accounts.PSObject.Properties['motor-ssh']
+            if (-not $sid) { throw 'Legacy SSH grant lacks a recorded account SID' }
+            $trustee = [Security.Principal.SecurityIdentifier]::new([string]$sid.Value)
+            $null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\icacls.exe" -ArgumentList @("$next\bin", '/remove:g', "*$($trustee.Value)", '/Q') -Operation 'remove legacy SSH grant from staged payload' -LogPath $log
+        }
         $null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\icacls.exe" -ArgumentList @("$next\bin", '/setowner', '*S-1-5-32-544', '/T', '/Q') -Operation 'set staged payload owners' -LogPath $log
         Assert-RunnerUpdateIdle $Root
         if ($installedHost -and $installedHost.WasRunning) {

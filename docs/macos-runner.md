@@ -552,7 +552,7 @@ refusal, not a skipped check. `InstallerTests` and `AutoLoginTests` in
 
 Uninstall stops/removes the host and runner launchd jobs, restores the backed-up
 auto-login settings and login keychain/default, removes the generated password
-and backup, and removes only the managed SSH block. It revokes the saved motor
+and backup, and removes any managed runner SSH block and key directory. It revokes the saved motor
 credential by rotating to a fresh random password and discarding it; the account
 remains enabled, and the unknown prior password is not recovered. If the previous
 auto-login user was motor, uninstall instead clears auto-login and removes

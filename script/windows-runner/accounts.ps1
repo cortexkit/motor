@@ -247,44 +247,16 @@ function Initialize-RunnerHoldDirectories([string]$Root, [Security.Principal.Sec
     Set-RunnerHoldDirectory (Join-Path $Root 'grant') 'O:BAG:BAD:P(A;OI;FA;;;SY)(A;OI;FRFX;;;BU)'
 }
 
-function Set-RunnerSshAuthorizedKey {
-    param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$KeyLine)
-    $keyPath = Join-Path $Directory 'authorized_keys'
-    foreach ($path in @($Directory, $keyPath)) {
-        if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing reparse SSH key state' }
-    }
-    New-Item -Path $Directory -ItemType Directory -Force | Out-Null
-    # Replace the entire DACL, not just named grants: a reused key must not
-    # retain explicit access for the SSH account or any other local user.
-    $directoryAcl = [Security.AccessControl.DirectorySecurity]::new()
-    $directoryAcl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
-    Set-Acl -LiteralPath $Directory -AclObject $directoryAcl
-    if (-not (Test-Path -LiteralPath $keyPath)) { New-Item -Path $keyPath -ItemType File | Out-Null }
-    $fileAcl = [Security.AccessControl.FileSecurity]::new()
-    $fileAcl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
-    Set-Acl -LiteralPath $keyPath -AclObject $fileAcl
-    [IO.File]::WriteAllText($keyPath, $KeyLine + "`r`n", [Text.UTF8Encoding]::new($false))
-}
-
-function Set-RunnerSshConfigBlock {
-    param(
-        [Parameter(Mandatory)][string]$ConfigPath,
-        [Parameter(Mandatory)][string]$Block,
-        [Parameter(Mandatory)][string]$LogPath,
-        [string]$SshdPath,
-        [string[]]$SshdArguments
-    )
-    $before = [IO.File]::ReadAllText($ConfigPath)
-    if ($before -match '(?m)^# BEGIN MOTOR RUNNER') { throw 'Existing Motor SSH block requires removal first' }
-    [IO.File]::WriteAllText($ConfigPath, $before.TrimEnd() + "`r`n" + $Block + "`r`n", [Text.UTF8Encoding]::new($false))
-    if (-not $SshdPath) { $SshdPath = "$env:SystemRoot\System32\OpenSSH\sshd.exe" }
-    if (-not $PSBoundParameters.ContainsKey('SshdArguments')) { $SshdArguments = @('-t', '-f', $ConfigPath) }
-    try {
-        $null = Invoke-RunnerNative -FilePath $SshdPath -ArgumentList $SshdArguments -Operation 'validate SSH configuration' -LogPath $LogPath
-    } catch {
-        [IO.File]::WriteAllText($ConfigPath, $before, [Text.UTF8Encoding]::new($false))
-        throw "OpenSSH rejected the restricted entry configuration; original restored: $_"
-    }
+function Get-RunnerSshConfigBlock([string]$ConfigPath) {
+    $item = Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a reparse SSH config' }
+    $config = [IO.File]::ReadAllText($ConfigPath)
+    $markers = [regex]::Matches($config, '(?m)^# (?:BEGIN|END) MOTOR RUNNER[^\r\n]*')
+    if ($markers.Count -eq 0) { return }
+    $match = [regex]::Match($config, '(?ms)^# BEGIN MOTOR RUNNER\r?\n.*?^# END MOTOR RUNNER(?:\r?\n|\z)')
+    if ($markers.Count -ne 2 -or -not $match.Success) { throw 'Ambiguous or malformed SSH ownership block; manual reconciliation required' }
+    return @{ Original = $config; Updated = $config.Remove($match.Index, $match.Length) }
 }
 
 function Remove-RunnerSshConfigBlock {
@@ -294,19 +266,15 @@ function Remove-RunnerSshConfigBlock {
         [string]$SshdPath,
         [string[]]$SshdArguments
     )
-    $config = [IO.File]::ReadAllText($ConfigPath)
-    $pattern = '(?ms)^# BEGIN MOTOR RUNNER\r?\n.*?^# END MOTOR RUNNER\r?\n?'
-    $matches = [regex]::Matches($config, $pattern)
-    if ($matches.Count -gt 1) { throw 'Multiple SSH ownership blocks; manual reconciliation required' }
-    if ($matches.Count -eq 0) { return $false }
-    $updated = [regex]::Replace($config, $pattern, '')
-    [IO.File]::WriteAllText($ConfigPath, $updated, [Text.UTF8Encoding]::new($false))
+    $block = Get-RunnerSshConfigBlock $ConfigPath
+    if (-not $block) { return $false }
+    [IO.File]::WriteAllText($ConfigPath, $block.Updated, [Text.UTF8Encoding]::new($false))
     if (-not $SshdPath) { $SshdPath = "$env:SystemRoot\System32\OpenSSH\sshd.exe" }
     if (-not $PSBoundParameters.ContainsKey('SshdArguments')) { $SshdArguments = @('-t', '-f', $ConfigPath) }
     try {
         $null = Invoke-RunnerNative -FilePath $SshdPath -ArgumentList $SshdArguments -Operation 'validate SSH config after runner block removal' -LogPath $LogPath
     } catch {
-        [IO.File]::WriteAllText($ConfigPath, $config, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($ConfigPath, $block.Original, [Text.UTF8Encoding]::new($false))
         throw "SSH configuration removal failed validation; original restored: $_"
     }
     return $true
@@ -321,39 +289,35 @@ function Remove-RunnerSshInstallState {
         [string]$SshdPath,
         [string[]]$SshdArguments
     )
+    $sshAccount = $Installation.accounts.PSObject.Properties['motor-ssh']
+    $account = Get-LocalUser motor-ssh -ErrorAction SilentlyContinue
+    if ($account -and (-not $sshAccount -or $account.SID.Value -ne $sshAccount.Value)) { throw 'Account SID changed: motor-ssh; refusing deletion' }
+    $homeRecord = $Installation.PSObject.Properties['ssh_home']
+    if ($homeRecord -and -not $sshAccount) { throw 'SSH profile lacks an owned account SID' }
+    $homePath = if ($homeRecord) { $homeRecord.Value }
+    $profiles = if ($sshAccount) { Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sshAccount.Value }
+    if (@($profiles).Count -gt 1) { throw 'Ambiguous SSH profile ownership' }
+    if ($profiles) {
+        if (($homeRecord -and $profiles.LocalPath -ine $homePath) -or $profiles.Loaded) { throw 'SSH profile path changed or is still loaded; close its sessions and retry removal' }
+        $homePath = $profiles.LocalPath
+    }
+    $profileDirectory = if ($homeRecord -or $profiles) {
+        if ($homePath -notmatch '^C:\\Users\\motor-ssh(?:\.[^\\/:]+)?$') { throw 'Unexpected SSH home path' }
+        Get-Item -LiteralPath $homePath -Force -ErrorAction SilentlyContinue
+    }
+    if ($profileDirectory -and ($profileDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing a reparse SSH home' }
+    $sshDirectory = Join-Path $Installation.root 'ssh'
+    $keys = Get-Item -LiteralPath $sshDirectory -Force -ErrorAction SilentlyContinue
+    if ($keys -and ($keys.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing a reparse SSH key directory' }
+
     $sshValidation = @{ConfigPath=$SshdConfig; LogPath=$LogPath}
     if ($SshdPath) { $sshValidation.SshdPath = $SshdPath }
     if ($PSBoundParameters.ContainsKey('SshdArguments')) { $sshValidation.SshdArguments = $SshdArguments }
     $removedBlock = Remove-RunnerSshConfigBlock @sshValidation
     if ($removedBlock) { Restart-Service sshd }
-    # The directory is owned by the marked runner root, including installations
-    # repaired before the installer recorded a separate SSH key directory.
-    $sshDirectory = Join-Path $Installation.root 'ssh'
-    if (Test-Path -LiteralPath $sshDirectory) {
-        if ((Get-Item -LiteralPath $sshDirectory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a reparse SSH key directory' }
-        Remove-Item -LiteralPath $sshDirectory -Recurse -Force
-    }
-    if ($Installation.PSObject.Properties['ssh_home']) {
-        if ($Installation.ssh_home -notmatch '^C:\\Users\\motor-ssh(?:\.[^\\]+)?$') { throw 'Unexpected SSH home path' }
-        $sidRecord = $Installation.accounts.PSObject.Properties['motor-ssh']
-        if (-not $sidRecord) { throw 'SSH profile lacks an owned account SID' }
-        $sid = $sidRecord.Value
-        $profiles = @(Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid)
-        if ($profiles.Count -gt 1) { throw 'Ambiguous SSH profile ownership' }
-        if ($profiles.Count -eq 1) {
-            if ($profiles[0].LocalPath -ine $Installation.ssh_home -or $profiles[0].Loaded) { throw 'SSH profile path changed or is still loaded; close its sessions and retry removal' }
-            $profiles[0] | Remove-CimInstance
-        }
-        if (Test-Path -LiteralPath $Installation.ssh_home) {
-            if ((Get-Item -LiteralPath $Installation.ssh_home -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a reparse SSH home' }
-            Remove-Item -LiteralPath $Installation.ssh_home -Recurse -Force
-        }
-    }
-    $sshAccount = $Installation.accounts.PSObject.Properties['motor-ssh']
-    if ($sshAccount) {
-        $account = Get-LocalUser motor-ssh -ErrorAction SilentlyContinue
-        if ($account -and $account.SID.Value -ne $sshAccount.Value) { throw 'Account SID changed: motor-ssh; refusing deletion' }
-        if ($account) { Remove-LocalUser motor-ssh }
-    }
+    if ($keys) { Remove-Item -LiteralPath $sshDirectory -Recurse -Force }
+    if ($profiles) { $profiles | Remove-CimInstance }
+    if ($profileDirectory -and (Test-Path -LiteralPath $homePath)) { Remove-Item -LiteralPath $homePath -Recurse -Force }
+    if ($account) { Remove-LocalUser motor-ssh }
     return $removedBlock
 }

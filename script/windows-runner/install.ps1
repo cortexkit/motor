@@ -3,7 +3,6 @@
 param(
     [Parameter(Mandatory, ParameterSetName='Install')][string]$Bundle,
     [Parameter(Mandatory, ParameterSetName='Install')][string]$ParentPath,
-    [Parameter(Mandatory, ParameterSetName='Install')][string]$VaultPublicKeyFile,
     [Parameter(Mandatory, ParameterSetName='Install')][switch]$LicenseAcknowledged,
     [Parameter(ParameterSetName='Install')][string[]]$Accounts,
     [Parameter(ParameterSetName='Install')][string]$Endpoint,
@@ -59,8 +58,6 @@ if ($AdoptProvisioningRoot) {
     if ($ParentPath -cne 'C:\motor-spike\hyperv-ally\parent.vhdx' -or -not (Test-Path -LiteralPath 'C:\motor-spike\hyperv-ally\.hyperv-spike-root')) { throw 'Only the explicitly marked fresh provisioning root C:\motor-spike\hyperv-ally can be adopted for removal' }
 }
 if (-not (Get-Item -LiteralPath $ParentPath).IsReadOnly) { throw 'Parent is not sealed read-only' }
-$keyLine = (Get-Content -LiteralPath $VaultPublicKeyFile -Raw).Trim()
-if ($keyLine -notmatch '^ssh-ed25519 [A-Za-z0-9+/]+={0,2}(?: [^\r\n]+)?$') { throw 'Supply exactly one vault Ed25519 public key line, not a private key or authorized_keys options' }
 $manifest = Get-Content -LiteralPath "$Bundle\manifest.json" -Raw | ConvertFrom-Json
 if (@($manifest.files | Where-Object path -ceq 'bin/motor-host.exe').Count -ne 1) { throw 'Release manifest must pin bin/motor-host.exe' }
 Assert-MotorHostOrdinaryPath "$Bundle\bin\motor-host.exe"
@@ -70,7 +67,6 @@ foreach ($file in $manifest.files) {
 }
 Import-Module Hyper-V
 if (-not (Test-Path 'C:\Program Files\Git\cmd\git.exe')) { throw 'Machine-wide Git for Windows is required; installer does not bootstrap rustup or build anything on this host' }
-if ((Get-Service sshd).Status -ne 'Running') { throw 'Install/configure Windows OpenSSH server first; installer only adds its owned Match block' }
 if (-not $installedHost) { Set-MotorHostInstallerTokenOwner }
 if ($holdSetting) { Initialize-RunnerHoldDirectories $holdRoot $holdWriterSid }
 New-Item $Root -ItemType Directory | Out-Null
@@ -89,7 +85,7 @@ Close-RunnerQualificationGate $Root
 Protect-RunnerPath "$Root\staging" $nativeLogPath
 Copy-Item "$Bundle\bin\*" "$Root\bin" -Recurse
 Copy-Item "$Bundle\prep-toolchain" $Root -Recurse
-foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','verify-sshd-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) { Copy-Item "$PSScriptRoot\$name" "$Root\bin" }
+foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) { Copy-Item "$PSScriptRoot\$name" "$Root\bin" }
 Copy-Item -LiteralPath "$PSScriptRoot\hosted.ps1" -Destination "$Root\bin"
 foreach ($name in @('common.ps1','process.ps1')) { Copy-Item "$PSScriptRoot\..\hyperv-spike\$name" "$Root\bin" }
 $parent = "$Root\baselines\ally-hvsock.vhdx"
@@ -107,99 +103,6 @@ if ($AdoptProvisioningRoot) {
     $installation.provision_parent_sha256 = $parentHash
     Save-Installation
 }
-# The SSH bridge is the only runner-owned local account. Cargo preparation runs as SYSTEM.
-function New-OwnedUser([string]$Name) {
-    $bytes = New-Object byte[] 48
-    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
-    $secret = 'Aa1!' + (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
-    New-LocalUser -Name $Name -Password (ConvertTo-SecureString $secret -AsPlainText -Force) -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires -Description 'Owned by MotorRunner; remove with its uninstall' | Out-Null
-    $user = Get-LocalUser $Name
-    $users = Get-LocalGroup -SID 'S-1-5-32-545'
-    if (-not (Get-LocalGroupMember $users | Where-Object SID -eq $user.SID)) { Add-LocalGroupMember $users -Member $Name }
-    $installation.accounts[$Name] = $user.SID.Value
-    Save-Installation
-    return $secret
-}
-
-function Invoke-RunnerSshPolicyAsSystem([string]$ConfigPath) {
-    $operation = 'verify restricted SSH policy as SYSTEM'
-    $resultPath = Join-Path "$Root\evidence" ("sshd-policy-system-" + [Guid]::NewGuid().ToString('N') + '.json')
-    $taskName = 'MotorRunnerSshPolicy-' + [Guid]::NewGuid().ToString('N')
-    $helperPath = Join-Path "$Root\bin" 'verify-sshd-system.ps1'
-    $powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $taskArguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$helperPath,'-ConfigPath',$ConfigPath,'-ResultPath',$resultPath,'-NativeLogPath',$nativeLogPath)
-    $arguments = [string]::Join(' ', [string[]]@($taskArguments | ForEach-Object { ConvertTo-RunnerNativeArgument $_ }))
-    $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 60) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    $registered = $false
-    try {
-        Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-        $registered = $true
-        Start-ScheduledTask -TaskName $taskName
-        $deadline = [DateTime]::UtcNow.AddSeconds(65)
-        while (-not (Test-Path -LiteralPath $resultPath)) {
-            if ([DateTime]::UtcNow -ge $deadline) {
-                try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { }
-                throw "$operation timed out after 65 seconds; see $nativeLogPath"
-            }
-            Start-Sleep -Milliseconds 250
-        }
-        $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
-        if (-not $result.success) { throw "$operation failed: $($result.error); see $nativeLogPath" }
-        return [string]$result.stdout
-    } finally {
-        if ($registered) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }
-    }
-}
-
-$null = New-OwnedUser 'motor-ssh'
-$sshSid = $installation.accounts['motor-ssh']
-$resolvedSshSid = Resolve-RunnerTrusteeSid 'motor-ssh'
-$localResolvedSshSid = Resolve-RunnerTrusteeSid "$env:COMPUTERNAME\motor-ssh"
-if ($resolvedSshSid -cne $sshSid -or $localResolvedSshSid -cne $sshSid) { throw "motor-ssh name resolution returned short=$resolvedSshSid local=$localResolvedSshSid instead of $sshSid; SSH configuration was not changed" }
-Set-Content "$Root\ssh-sid.txt" $sshSid -Encoding ascii
-# Only the dedicated SSH entry can open the pipe. It can read the bridge binary,
-# but the forced command cannot launch a shell or read service state/secrets.
-$null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\icacls.exe" -ArgumentList @("$Root\bin", '/grant:r', "*${sshSid}:(OI)(CI)RX", '/Q') -Operation 'grant bridge binary read access' -LogPath $nativeLogPath
-# OpenSSH may select a temporary profile for the account. Neither the key nor
-# the absolute forced command depends on a user profile being registered.
-Set-RunnerSshAuthorizedKey -Directory "$Root\ssh" -KeyLine $keyLine
-$sshdConfig = 'C:\ProgramData\ssh\sshd_config'
-$before = [IO.File]::ReadAllText($sshdConfig)
-if ($before -match '(?m)^# BEGIN MOTOR RUNNER') { throw 'Existing Motor SSH block requires removal first' }
-[IO.File]::WriteAllText("$Root\sshd_config.before", $before, [Text.UTF8Encoding]::new($false))
-$block = @'
-# BEGIN MOTOR RUNNER
-Match User motor-ssh
-    AuthenticationMethods publickey
-    PasswordAuthentication no
-    PubkeyAuthentication yes
-    AuthorizedKeysFile __PROGRAMDATA__/MotorRunner/ssh/authorized_keys
-    AllowTcpForwarding no
-    AllowAgentForwarding no
-    X11Forwarding no
-    PermitTTY no
-    ForceCommand C:/ProgramData/MotorRunner/bin/motor-runner.exe connect --instance ally --state-root C:/ProgramData/MotorRunner/state
-Match all
-# END MOTOR RUNNER
-'@
-Set-RunnerSshConfigBlock -ConfigPath $sshdConfig -Block $block -LogPath $nativeLogPath
-try {
-    $effectiveOutput = Invoke-RunnerSshPolicyAsSystem $sshdConfig
-    $effective = @($effectiveOutput -split '\r?\n' | Where-Object { $_ })
-    $policy = $effective -join "`n"
-    foreach ($rule in @('(?m)^authenticationmethods publickey$','(?m)^passwordauthentication no$','(?m)^allowtcpforwarding no$','(?m)^allowagentforwarding no$','(?m)^permittty no$','(?m)^forcecommand C:/ProgramData/MotorRunner/bin/motor-runner.exe connect --instance ally --state-root C:/ProgramData/MotorRunner/state$')) {
-        if ($policy -notmatch $rule) { throw "Effective SSH restriction missing: $rule" }
-    }
-    $effective | Set-Content "$Root\evidence\sshd-effective-motor-ssh.txt" -Encoding ascii
-} catch {
-    [IO.File]::WriteAllText($sshdConfig, $before, [Text.UTF8Encoding]::new($false))
-    throw "OpenSSH did not accept the restricted motor-ssh context; original config restored: $_"
-}
-$installation.ssh_block = $true
-Save-Installation
-Restart-Service sshd
 $keyPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\92c268b0-cddd-40a4-a664-f32e50ad35ea'
 if (Test-Path -LiteralPath $keyPath) {
     $existing = Get-ItemProperty -LiteralPath $keyPath
@@ -257,17 +160,6 @@ $enrollment = Invoke-MotorHostEnrollment $Root $hostSettings $installedHost $nat
 $serviceDefinition.binary += Get-MotorHostRunnerFlags $enrollment.Sid
 New-Service -Name MotorRunner -BinaryPathName $serviceDefinition.binary -DisplayName $serviceDefinition.display_name -StartupType Automatic -DependsOn $serviceDefinition.dependencies | Out-Null
 Assert-RunnerServiceCommand $serviceDefinition.binary
-# The bridge authenticates the pipe against SCM's registered process ID. Grant
-# only SERVICE_QUERY_STATUS to its SID, never service control/configuration.
-$sddlResult = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @('sdshow', 'MotorRunner') -Operation 'read runner service security descriptor' -LogPath $nativeLogPath
-$sddl = ($sddlResult.stdout -split '\r?\n' | Where-Object { $_ -match '^[DOGS]:' }) -join ''
-if (-not $sddl) { throw 'Cannot read runner service security descriptor' }
-$descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
-if ($null -eq $descriptor.DiscretionaryAcl) { throw 'Runner service has an unexpected null DACL' }
-$ace = [Security.AccessControl.CommonAce]::new([Security.AccessControl.AceFlags]::None, [Security.AccessControl.AceQualifier]::AccessAllowed, 4, [Security.Principal.SecurityIdentifier]::new($sshSid), $false, $null)
-$descriptor.DiscretionaryAcl.InsertAce($descriptor.DiscretionaryAcl.Count, $ace)
-$updatedSddl = $descriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::All)
-$null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @('sdset', 'MotorRunner', $updatedSddl) -Operation 'set runner service security descriptor' -LogPath $nativeLogPath
 Grant-MotorHostRunnerStatus $enrollment.Sid $nativeLogPath
 New-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\MotorRunner' -Name Environment -PropertyType MultiString -Value $serviceDefinition.environment -Force | Out-Null
 Set-RunnerServiceRecovery $nativeLogPath
@@ -280,5 +172,3 @@ if (-not $NoStart) { Start-Service -Name MotorHost }
 Write-MotorHostRegistration $enrollment $MemoryMiB
 Write-Host "EVIDENCE sealed-parent SHA256=$parentHash path=$parent"
 Write-Host 'Installed with one slot, AC-only admission. Fleet routing remains disabled until qualification evidence is reviewed.'
-Get-Content 'C:\ProgramData\ssh\ssh_host_ed25519_key.pub'
-Write-Host 'Use the host public key line above as the pinned Ally sshd key; the dedicated SSH username is motor-ssh.'

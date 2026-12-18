@@ -25,7 +25,7 @@ foreach ($file in $files) {
 }
 foreach ($fixture in @(
     @{name='hyperv'; arguments=@{Operation='Prepare'; Root='unused-before-memory-refusal'}},
-    @{name='install'; arguments=@{Bundle='unused'; ParentPath='unused'; VaultPublicKeyFile='unused'; LicenseAcknowledged=$true}},
+    @{name='install'; arguments=@{Bundle='unused'; ParentPath='unused'; LicenseAcknowledged=$true}},
     @{name='update-release'; script='update'; arguments=@{Bundle='unused'}},
     @{name='update-rollback'; script='update'; arguments=@{Rollback=$true}}
 )) {
@@ -316,7 +316,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                 $configTemplate = "guest_agent_sha256 = '$hash'`r`nhold_window = 'always'`r`nmemory_mib = {0} # VM startup memory`n"
                 $expectedMemory = '12288'
                 [IO.File]::WriteAllText("$installed\vm.toml", ($configTemplate -f $expectedMemory))
-                foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','verify-sshd-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) {
+                foreach ($name in @('hyperv.ps1','parent-identity.ps1','guest-agent-identity.ps1','guest-evidence.ps1','accounts.ps1','qualify.ps1','qualify-peer.ps1','uninstall.ps1','run-system.ps1','qualify-jobs.py','qualify-crash-dumps.ps1','update.ps1','update-functions.ps1','service-definition.ps1')) {
                     [IO.File]::WriteAllText("$bundle\script\windows-runner\$name", 'new-script')
                 }
                 Copy-Item -LiteralPath "$PSScriptRoot\service-definition.ps1" -Destination "$bundle\script\windows-runner\service-definition.ps1" -Force
@@ -426,7 +426,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('motor-runner-script-tests-' + [Gu
 New-Item $root -ItemType Directory | Out-Null
 $script:effective = @('[Unicode]','Unicode=yes','[Version]','signature="$CHICAGO$"','Revision=1','[Privilege Rights]','SeBatchLogonRight = motor-prep,*S-1-5-32-544','SeDenyInteractiveLogonRight = *S-1-5-32-546')
 # The old installation's policy export names motor-prep, so resolve it to the recorded SID.
-$script:RunnerResolveTrusteeName = { param($name) if ($name -in @('motor-prep','motor-ssh',"$env:COMPUTERNAME\motor-ssh")) { 'S-1-5-21-111-222-333-1001' } else { throw "unknown account $name" } }
+$script:RunnerResolveTrusteeName = { param($name) if ($name -eq 'motor-prep') { 'S-1-5-21-111-222-333-1001' } else { throw "unknown account $name" } }
 function global:secedit.exe {
     $cfg = $args[[array]::IndexOf($args,'/cfg') + 1]
     if ($args -contains '/export') { $script:effective | ForEach-Object { $_ -replace '\*S-1-5-21-111-222-333-1001','motor-prep' } | Set-Content -LiteralPath $cfg -Encoding Unicode }
@@ -468,9 +468,6 @@ try {
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     & "$PSScriptRoot\test_hold.ps1" -ScratchRoot $ScratchRoot
     $count += 5
-    if ((Resolve-RunnerTrusteeSid 'motor-ssh') -cne 'S-1-5-21-111-222-333-1001' -or (Resolve-RunnerTrusteeSid "$env:COMPUTERNAME\motor-ssh") -cne 'S-1-5-21-111-222-333-1001') { throw 'FAIL sshd-account-name-resolves-to-recorded-sid' }
-    Write-Host 'PASS sshd-account-name-resolves-to-recorded-sid'
-    $count++
     $nativeFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('motor-runner-native-tests-' + [Guid]::NewGuid())
     New-Item -ItemType Directory -Path $nativeFixtureRoot | Out-Null
     try {
@@ -520,44 +517,21 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         Write-Host 'PASS protect-runner-path-sets-administrators-owner'
         $count++
 
-        $sshDirectory = Join-Path $nativeFixtureRoot 'ssh'
-        $keyLine = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture fixture'
-        Set-RunnerSshAuthorizedKey -Directory $sshDirectory -KeyLine $keyLine
-        foreach ($pass in 1..2) {
-            foreach ($path in @($sshDirectory, (Join-Path $sshDirectory 'authorized_keys'))) {
-                $acl = Get-Acl -LiteralPath $path
-                $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-                $trustees = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object)
-                if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or -not $acl.AreAccessRulesProtected -or ($trustees -join ',') -cne 'S-1-5-18,S-1-5-32-544' -or @($rules | Where-Object { $_.IsInherited -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' }).Count) {
-                    throw "FAIL ssh-key-exact-private-acl pass=$pass path=$path"
-                }
-                if ($pass -eq 1) {
-                    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'), 'Read', 'Allow'))
-                    Set-Acl -LiteralPath $path -AclObject $acl
-                }
-            }
-            if ([IO.File]::ReadAllText((Join-Path $sshDirectory 'authorized_keys')) -cne ($keyLine + "`r`n")) { throw 'FAIL ssh-key-content' }
-            Set-RunnerSshAuthorizedKey -Directory $sshDirectory -KeyLine $keyLine
-        }
-        Write-Host 'PASS ssh-key-fixed-directory-exact-private-acl-and-idempotent-repair'
-        $count++
-
-        $installText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'install.ps1'))
-        $sshBlock = [regex]::Match($installText, '(?ms)^# BEGIN MOTOR RUNNER\r?\n.*?^# END MOTOR RUNNER').Value
-        if (-not $sshBlock.Contains('AuthorizedKeysFile __PROGRAMDATA__/MotorRunner/ssh/authorized_keys')) { throw 'FAIL ssh-key-fixed-config-path' }
+        $sshBlock = "# BEGIN MOTOR RUNNER`r`nMatch User motor-ssh`r`n    ForceCommand C:/ProgramData/MotorRunner/bin/motor-runner.exe connect`r`nMatch all`r`n# END MOTOR RUNNER`r`n"
         $configFixture = Join-Path $nativeFixtureRoot 'sshd_config'
         $originalConfig = "Port 22`r`n# unrelated configuration`r`n"
-        [IO.File]::WriteAllText($configFixture, $originalConfig, [Text.UTF8Encoding]::new($false))
+        $configWithBlock = $originalConfig + $sshBlock
+        [IO.File]::WriteAllText($configFixture, $configWithBlock, [Text.UTF8Encoding]::new($false))
         $rejectScript = Join-Path $nativeFixtureRoot 'sshd-reject.cmd'
         [IO.File]::WriteAllText($rejectScript, "@echo off`r`nexit /b 1`r`n", [Text.Encoding]::ASCII)
         $configRejected = $false
         try {
-            Set-RunnerSshConfigBlock -ConfigPath $configFixture -Block $sshBlock -LogPath $nativeLog -SshdPath "$env:SystemRoot\System32\cmd.exe" -SshdArguments @('/d', '/c', $rejectScript)
+            $null = Remove-RunnerSshConfigBlock -ConfigPath $configFixture -LogPath $nativeLog -SshdPath "$env:SystemRoot\System32\cmd.exe" -SshdArguments @('/d', '/c', $rejectScript)
         } catch { $configRejected = $true }
-        if (-not $configRejected -or [IO.File]::ReadAllText($configFixture) -cne $originalConfig) { throw 'FAIL ssh-config-validation-restores-original' }
-        Set-RunnerSshConfigBlock -ConfigPath $configFixture -Block $sshBlock -LogPath $nativeLog -SshdPath "$env:SystemRoot\System32\cmd.exe" -SshdArguments @('/d', '/c', $nativeScript)
-        if (-not [IO.File]::ReadAllText($configFixture).Contains($sshBlock)) { throw 'FAIL ssh-config-validated-block-installed' }
-        Write-Host 'PASS ssh-config-validation-restores-original-and-accepts-valid-block'
+        if (-not $configRejected -or [IO.File]::ReadAllText($configFixture) -cne $configWithBlock) { throw 'FAIL ssh-removal-validation-restores-original' }
+        $removed = Remove-RunnerSshConfigBlock -ConfigPath $configFixture -LogPath $nativeLog -SshdPath "$env:SystemRoot\System32\cmd.exe" -SshdArguments @('/d', '/c', $nativeScript)
+        if (-not $removed -or [IO.File]::ReadAllText($configFixture) -cne $originalConfig) { throw 'FAIL ssh-removal-preserves-unrelated-config' }
+        Write-Host 'PASS ssh-removal-validation-restores-original-and-preserves-unrelated-config'
         $count++
 
         $partialRoot = Join-Path $nativeFixtureRoot 'partial-install'
@@ -569,7 +543,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         $partialRecordPath = Join-Path $partialRoot 'installation.json'
         [IO.File]::WriteAllText($partialRecordPath, (ConvertTo-Json -InputObject $partialRecord -Compress), [Text.UTF8Encoding]::new($false))
         $originalSshd = "Port 22`r`n"
-        $ownedSshd = $originalSshd + "# BEGIN MOTOR RUNNER`r`nMatch User motor-ssh`r`n    ForceCommand C:/ProgramData/MotorRunner/bin/motor-runner.exe connect`r`nMatch all`r`n# END MOTOR RUNNER`r`n"
+        $ownedSshd = $originalSshd + $sshBlock
         $sshdConfig = Join-Path $partialRoot 'sshd_config'
         [IO.File]::WriteAllText($sshdConfig, $ownedSshd, [Text.UTF8Encoding]::new($false))
         $partialRecordRead = Get-Content -LiteralPath $partialRecordPath -Raw | ConvertFrom-Json
@@ -593,9 +567,12 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             if ($Name -eq 'sshd') { $global:partialSshdRestarted = $true }
         }
         try {
+            $keyLine = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture fixture'
+            $sshDirectory = Join-Path $partialRoot 'ssh'
             New-Item -Path "$sshHomeFixture\.ssh" -ItemType Directory -Force | Out-Null
             Set-Content -LiteralPath "$sshHomeFixture\.ssh\authorized_keys" -Value $keyLine
-            Set-RunnerSshAuthorizedKey -Directory (Join-Path $partialRoot 'ssh') -KeyLine $keyLine
+            New-Item -Path $sshDirectory -ItemType Directory | Out-Null
+            Set-Content -LiteralPath "$sshDirectory\authorized_keys" -Value $keyLine
             $removedSshState = Remove-RunnerSshInstallState -Installation $partialRecordRead -SshdConfig $sshdConfig -LogPath $nativeLog -SshdPath "$env:SystemRoot\System32\cmd.exe" -SshdArguments @('/d', '/c', $nativeScript)
             if (-not $removedSshState -or [IO.File]::ReadAllText($sshdConfig) -cne $originalSshd -or -not $global:partialSshAccountRemoved -or -not $global:partialSshdRestarted) {
                 throw 'FAIL partial-install-ssh-account-and-block-cleanup'
@@ -604,7 +581,8 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             $removedAgain = Remove-RunnerSshInstallState -Installation $partialRecordRead -SshdConfig $sshdConfig -LogPath $nativeLog -SshdPath "$env:SystemRoot\System32\cmd.exe" -SshdArguments @('/d', '/c', $nativeScript)
             if ($removedAgain -or [IO.File]::ReadAllText($sshdConfig) -cne $originalSshd) { throw 'FAIL ssh-cleanup-idempotent' }
             $freshRecord = [pscustomobject]@{schema=1; root=$partialRoot; accounts=[pscustomobject]@{}}
-            Set-RunnerSshAuthorizedKey -Directory (Join-Path $partialRoot 'ssh') -KeyLine $keyLine
+            New-Item -Path $sshDirectory -ItemType Directory | Out-Null
+            Set-Content -LiteralPath "$sshDirectory\authorized_keys" -Value $keyLine
             $null = Remove-RunnerSshInstallState -Installation $freshRecord -SshdConfig $sshdConfig -LogPath $nativeLog
             if (Test-Path -LiteralPath (Join-Path $partialRoot 'ssh')) { throw 'FAIL ssh-cleanup-without-profile-record' }
             Write-Host 'PASS ssh-cleanup-old-hand-fixed-and-profile-free-layouts-is-idempotent'

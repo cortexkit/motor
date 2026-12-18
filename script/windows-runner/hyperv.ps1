@@ -202,7 +202,6 @@ switch ($Operation) {
             foreach ($rule in $acl.Access) {
                 $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
                 if ($rule.AccessControlType -eq 'Allow' -and $sid -notin @('S-1-5-18','S-1-5-32-544')) {
-                    if ($path -eq "$Root\bin" -and $sid -eq (Get-Content "$Root\ssh-sid.txt" -Raw).Trim() -and -not ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Write)) { continue }
                     throw "Unexpected root grant $sid at $path"
                 }
             }

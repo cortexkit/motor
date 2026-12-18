@@ -199,6 +199,11 @@ async fn run(args: Vec<String>) -> io::Result<()> {
             Ok(())
         }
         #[cfg(windows)]
+        "windows-no-ssh-version" => {
+            println!("windows-no-ssh-v1");
+            Ok(())
+        }
+        #[cfg(windows)]
         "qualify-prep" => motor_runner::hyperv_qualify_prep(config),
         #[cfg(windows)]
         "qualify-prep-offline-cargo" => motor_runner::hyperv_qualify_prep_offline_cargo(config),
@@ -383,8 +388,7 @@ async fn run(args: Vec<String>) -> io::Result<()> {
             listener
             };
             #[cfg(windows)]
-            let listener = motor_runner::local_transport::Listener::bind(&socket,
-                std::fs::read_to_string(runner.config().state_root.parent().unwrap().join("ssh-sid.txt"))?.trim().to_owned())?;
+            let listener = motor_runner::local_transport::Listener::bind(&socket)?;
             tracing::info!(
                 instance = %runner.config().instance,
                 socket = %socket.display(),

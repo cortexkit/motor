@@ -234,29 +234,16 @@ class InstallScriptTests(unittest.TestCase):
         self.assertIn('start=$start', update)
         self.assertIn("'config','MotorRunner'", update)
 
-    def test_ssh_key_is_profile_independent_and_validated_before_restart(self):
-        install = (HERE / "install.ps1").read_text()
+    def test_legacy_ssh_cleanup_validates_config_before_restart(self):
         accounts = (HERE / "accounts.ps1").read_text()
         fixture = (HERE / "test_scripts.ps1").read_text()
-        self.assertIn('Set-RunnerSshAuthorizedKey -Directory "$Root\\ssh" -KeyLine $keyLine', install)
-        self.assertIn('AuthorizedKeysFile __PROGRAMDATA__/MotorRunner/ssh/authorized_keys', install)
-        for profile_dependency in ('CreateProfile', 'ProfileList', '$sshHome', '.ssh/authorized_keys'):
-            self.assertNotIn(profile_dependency, install)
-        self.assertLess(install.index('Set-RunnerSshConfigBlock -ConfigPath $sshdConfig'),
-                        install.index('Restart-Service sshd'))
-        config_writer = accounts.split('function Set-RunnerSshConfigBlock', 1)[1].split('function Remove-RunnerSshConfigBlock', 1)[0]
+        config_writer, cleanup = accounts.split('function Remove-RunnerSshConfigBlock', 1)[1].split('function Remove-RunnerSshInstallState', 1)
         self.assertIn("$SshdArguments = @('-t', '-f', $ConfigPath)", config_writer)
-        self.assertIn('[IO.File]::WriteAllText($ConfigPath, $before,', config_writer)
-        key_writer = accounts.split('function Set-RunnerSshAuthorizedKey', 1)[1].split('function Set-RunnerSshConfigBlock', 1)[0]
-        self.assertIn("'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'", key_writer)
-        self.assertIn("'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)'", key_writer)
-        self.assertIn('Set-Acl -LiteralPath $Directory -AclObject $directoryAcl', key_writer)
-        self.assertIn('Set-Acl -LiteralPath $keyPath -AclObject $fileAcl', key_writer)
-        cleanup = accounts.split('function Remove-RunnerSshInstallState', 1)[1]
+        self.assertIn('[IO.File]::WriteAllText($ConfigPath, $block.Original,', config_writer)
+        self.assertIn('$removedBlock = Remove-RunnerSshConfigBlock @sshValidation\n    if ($removedBlock) { Restart-Service sshd }', cleanup)
         self.assertIn("$sshDirectory = Join-Path $Installation.root 'ssh'", cleanup)
         self.assertIn('Remove-Item -LiteralPath $sshDirectory -Recurse -Force', cleanup)
-        self.assertIn('ssh-key-fixed-directory-exact-private-acl-and-idempotent-repair', fixture)
-        self.assertIn('ssh-config-validation-restores-original-and-accepts-valid-block', fixture)
+        self.assertIn('ssh-removal-validation-restores-original-and-preserves-unrelated-config', fixture)
         self.assertIn('ssh-cleanup-old-hand-fixed-and-profile-free-layouts-is-idempotent', fixture)
 
     def test_installer_rejects_system_before_modifying_host(self):
@@ -350,13 +337,10 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(found, [], 'use a name of your own')
 
     def test_local_user_descriptions_fit_windows_limit(self):
-        found = 0
         for script in sorted(HERE.glob("*.ps1")):
             for match in re.finditer(r"New-LocalUser\b[^\n]*?-Description\s+'([^']*)'", script.read_text()):
-                found += 1
                 self.assertLessEqual(len(match.group(1)), LOCAL_USER_DESCRIPTION_MAX,
                                      f"{script.name}: {match.group(1)!r}")
-        self.assertGreater(found, 0, "no New-LocalUser -Description literal found to check")
 
     def test_installer_native_commands_capture_stderr_and_check_exit_code(self):
         install = (HERE / "install.ps1").read_text()
@@ -385,31 +369,44 @@ class InstallScriptTests(unittest.TestCase):
         self.assertIn("native-timeout-fixture", fixture)
         self.assertIn("termination_confirmed = $terminated", accounts)
 
-    def test_sshd_effective_policy_check_uses_system_without_weakening_match(self):
+    def test_fresh_install_does_not_provision_ssh(self):
         install = (HERE / "install.ps1").read_text()
-        helper = (HERE / "verify-sshd-system.ps1").read_text()
-        self.assertIn("Invoke-RunnerSshPolicyAsSystem $sshdConfig", install)
-        self.assertIn("Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -User 'SYSTEM'", install)
-        self.assertIn("verify-sshd-system.ps1", install)
-        self.assertIn("-Operation 'verify restricted SSH policy as SYSTEM'", helper)
-        self.assertIn("-TimeoutSeconds 30", helper)
-        self.assertIn("user=motor-ssh,host=localhost,addr=127.0.0.1", helper)
-        self.assertIn("Match User motor-ssh", install)
-        self.assertIn("AuthenticationMethods publickey", install)
-        self.assertIn("PasswordAuthentication no", install)
+        for legacy in ('VaultPublicKeyFile', 'New-LocalUser', 'sshd', 'ForceCommand', 'authorized_keys', 'ssh-sid.txt'):
+            self.assertNotIn(legacy, install)
+        self.assertFalse((HERE / 'verify-sshd-system.ps1').exists())
+        self.assertNotIn('ssh-sid.txt', (HERE / 'hyperv.ps1').read_text())
 
+    def test_update_and_rollback_preserve_legacy_ssh_state(self):
+        entry = (HERE / 'update.ps1').read_text()
+        self.assertRegex(entry, r'if \(\$RetireLegacySsh\) \{\n\s+Remove-RunnerLegacySsh [^\n]+\n\s+return\n\}')
+        transaction = (HERE / 'update-functions.ps1').read_text().split('function Invoke-RunnerHostUpdate', 1)[1]
+        for cleanup in ('Remove-RunnerLegacySsh', 'Remove-RunnerSshInstallState', 'Remove-RunnerSshConfigBlock', 'Remove-LocalUser'):
+            self.assertNotIn(cleanup, transaction)
+        self.assertIn('if ($Rollback) { Get-Acl -LiteralPath "$source\\bin" }', transaction)
+        acl_staging = transaction.split('Set-Acl -LiteralPath "$next\\bin" -AclObject $binAcl', 1)[1].split("'/setowner'", 1)[0]
+        self.assertIn('if (-not $Rollback -and (Test-Path -LiteralPath "$Root\\ssh-sid.txt") -and', acl_staging)
+        self.assertIn('Test-RunnerSshIndependent "$next\\bin\\motor-runner.exe"', acl_staging)
+        self.assertIn('@("$next\\bin", \'/remove:g\',', acl_staging)
 
-    def test_ssh_account_resolution_precedes_config_rewrite(self):
-        install = (HERE / "install.ps1").read_text()
-        create = install.index("$null = New-OwnedUser 'motor-ssh'")
-        self.assertIn("Resolve-RunnerTrusteeSid 'motor-ssh'", install)
-        resolve = install.index("Resolve-RunnerTrusteeSid 'motor-ssh'")
-        local_resolve = install.index(r'Resolve-RunnerTrusteeSid "$env:COMPUTERNAME\motor-ssh"')
-        rewrite = install.index("[IO.File]::WriteAllText($sshdConfig")
-        self.assertLess(create, resolve)
-        self.assertLess(resolve, local_resolve)
-        self.assertLess(local_resolve, rewrite)
-        self.assertIn("motor-ssh name resolution returned short=", install)
+    def test_explicit_ssh_retirement_requires_new_runner_and_retires_old_rollback_first(self):
+        helpers = (HERE / 'update-functions.ps1').read_text()
+        retire = helpers.split('function Remove-RunnerLegacySsh', 1)[1].split('function Invoke-RunnerHostUpdate', 1)[0]
+        self.assertIn('& $Binary windows-no-ssh-version', helpers)
+        self.assertIn('if (-not (Test-RunnerSshIndependent "$Root\\bin\\motor-runner.exe")) { throw', retire)
+        self.assertIn('if (-not (Test-RunnerSshIndependent "$previous\\bin\\motor-runner.exe")) {', retire)
+        cleanup = retire.index('Remove-RunnerSshInstallState')
+        self.assertLess(retire.index('qualification-required'), retire.index('Remove-Item -LiteralPath $previous'))
+        self.assertLess(retire.index('Remove-Item -LiteralPath $previous'), cleanup)
+        self.assertLess(cleanup, retire.index("$record.accounts.PSObject.Properties.Remove('motor-ssh')"))
+        self.assertIn("@('ssh_home', 'ssh_block')", retire)
+
+    def test_explicit_ssh_retirement_returns_before_mutations_on_clean_host(self):
+        retire = (HERE / 'update-functions.ps1').read_text().split('function Remove-RunnerLegacySsh', 1)[1].split('function Invoke-RunnerHostUpdate', 1)[0]
+        early_exit = retire.index("Write-Host 'No legacy runner SSH state to retire.'\n        return")
+        for mutation in ('Remove-Item', 'Remove-RunnerSshInstallState', '[IO.File]::Replace'):
+            self.assertLess(early_exit, retire.index(mutation))
+        for check in ('if (-not ($hasRecordState -or $sshBlock', 'Test-Path -LiteralPath $sidPath', 'Test-Path -LiteralPath "$Root\\ssh"'):
+            self.assertIn(check, retire[:early_exit])
 
     def test_installer_pins_guest_agent_hash_from_sealed_provisioning_record(self):
         install = (HERE / "install.ps1").read_text()

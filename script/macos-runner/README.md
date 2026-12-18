@@ -281,15 +281,14 @@ The installer records that account in
 `/Library/Application Support/Motor/macos/install.json`; updates must come from
 the recorded account and may omit the flag. To bind a different operator account,
 uninstall first, then reinstall with an explicit `--operator-account`.
-Supply the submitting client's SSH public key as one plain OpenSSH Ed25519 public
-key line (not a CA or certificate):
 
 ```sh
 sudo python3 script/macos-runner/install.py install \
   --operator-account "$OPERATOR_ACCOUNT" \
   --image "$IMAGE" --state-root /Users/motor/.motor --instance macos \
   --runner "$RUNNER" --vm-helper "$MACVM" \
-  --tool-bundle target/scratch/macos-image/tools --runner-key "$RUNNER_IDENTITY_PUB"
+  --tool-bundle target/scratch/macos-image/tools \
+  --motor-host "$MOTOR_HOST" --account "$ACCOUNT" --endpoint "$ENDPOINT" --host-id "$HOST_ID"
 # Restart the host yourself when prompted, then verify the logged-in runner:
 sudo python3 script/macos-runner/install.py --check \
   --image "$IMAGE" --state-root /Users/motor/.motor --instance macos
@@ -309,7 +308,8 @@ sudo python3 script/macos-runner/install.py install \
   --operator-account "$OPERATOR_ACCOUNT" --data-volume "$DATA_VOLUME_UUID" \
   --image "$IMAGE" --state-root "$DATA_MOUNT/motor-state" --instance macos \
   --runner "$RUNNER" --vm-helper "$MACVM" \
-  --tool-bundle target/scratch/macos-image/tools --runner-key "$RUNNER_IDENTITY_PUB"
+  --tool-bundle target/scratch/macos-image/tools \
+  --motor-host "$MOTOR_HOST" --account "$ACCOUNT" --endpoint "$ENDPOINT" --host-id "$HOST_ID"
 # Restart the host yourself when prompted, then check the recorded volume:
 sudo python3 script/macos-runner/install.py --check \
   --image "$IMAGE" --state-root "$DATA_MOUNT/motor-state" --instance macos
@@ -351,9 +351,8 @@ native launchd behavior. Verify refusal on a real host with the disk unmounted
 before relying on the missing-disk protection.
 
 The installer creates `motor` if absent and refuses an existing admin motor
-account. It links `/Users/motor/.cargo/bin/motor-runner` to the installed runner,
-because ck-motor's SSH session runs `~/.cargo/bin/motor-runner connect` as motor,
-and `--check` refuses a missing or different link. It installs the runner/helper under `/Library/Application Support/Motor`,
+account. The host agent relays broker jobs to the runner through local Unix
+sockets. The installer places the runner/helper under `/Library/Application Support/Motor`,
 **re-signs the installed VM-creating helper on every install/update**, and verifies
 its virtualization entitlement. Prep binaries and libraries are copied under
 `<state_root>/tools`, with all four executable hashes checked before and after
@@ -395,13 +394,12 @@ bootstrapping it into a different domain. **Restart is required when the auto-lo
 user changes; the installer never restarts the host itself.** Keep motor logged in
 at the console, and do not switch the auto-login user back while serving jobs.
 
-The marked sshd block applies only to `motor` and accepts only the pinned key in
-the root-owned `/etc/ssh/motor/authorized_keys`, with no user CA. When the vault
-key is rotated, rerun the install with the new public key. `sshd -t` validates edits; `--check`
-also checks `sshd -T -C user=motor,...`, not merely a matching comment. Existing
-provider SSH settings are preserved. `sudo python3 script/macos-runner/install.py
-uninstall` stops the runner in both launchd domains, removes both runner plists
-and the marked SSH block, restores the backed-up auto-login settings and login
+No runner SSH login or key is needed. Install and uninstall remove any marked
+runner block from the SSH server configuration, validate the edit with
+`sshd -t`, and remove the runner's Remote Login grant and key directory. Other
+SSH settings are preserved. `sudo python3 script/macos-runner/install.py uninstall` stops the
+runner in both launchd domains, removes both runner plists, and restores the
+backed-up auto-login settings and login
 keychain/default, and removes the generated password and backup. The old account
 password is not recoverable: uninstall revokes the saved motor credential by
 rotating to a fresh random password and discarding it, without disabling the
@@ -423,7 +421,7 @@ that mounted APFS volume, with ownership enabled, fixed media, and
 `AutomountDisksWithoutUserLogin` true; a missing condition is a refusal with a
 remedy. It also verifies the external-volume LaunchAgent working directory.
 It refuses missing entitlement,
-wrong effective SSH CA/principals, a non-motor or non-0600 socket, changed tool
+a non-motor or non-0600 socket, changed tool
 bytes, less than 20 GiB free, or a plist without the VM backend/with a development
 flag. It also verifies the sealed-image inventory and installed lock, mounts the
 image read-only to compare the agent's current code-signing requirement with its
@@ -513,8 +511,8 @@ contact that URL. The negative
 job must refuse with its source named and no Started record. The guest's absent
 NIC alone cannot prove host prep stayed offline. Run host tests as `motor` with
 read access to the configured state root's ownership records and job trees.
-Provision the installed private ck-motor service with vault SSH signing
-access for the `motor` runner route. That service setup, cold-cache provisioning
+Register the host agent with the broker for the submitting account.
+That service setup, cold-cache provisioning
 and live network observation remain owner work; never open state permissions or
 evict shared live caches to make a lane start.
 

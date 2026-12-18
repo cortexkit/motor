@@ -10,6 +10,7 @@ param(
     [Parameter(Mandatory, ParameterSetName='Rollback')][switch]$Rollback,
     [Parameter(Mandatory, ParameterSetName='Metrics')][switch]$StageMetrics,
     [Parameter(Mandatory, ParameterSetName='Key')][switch]$PrintMetricsKey,
+    [Parameter(Mandatory, ParameterSetName='RetireSsh')][switch]$RetireLegacySsh,
     [Parameter(ParameterSetName='Release')][Parameter(ParameterSetName='Rollback')]
     [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB,
     [Parameter(ParameterSetName='Release')][string[]]$Accounts,
@@ -30,6 +31,10 @@ if (-not $admin -or $identity.User.Value -eq 'S-1-5-18') { throw 'Run update.ps1
 . "$PSScriptRoot\update-functions.ps1"
 . "$PSScriptRoot\service-definition.ps1"
 $Root = 'C:\ProgramData\MotorRunner'
+if ($RetireLegacySsh) {
+    Remove-RunnerLegacySsh -Root $Root -SshdConfig 'C:\ProgramData\ssh\sshd_config'
+    return
+}
 $null = Get-RunnerMetricsArguments $MetricsEndpoint $MetricsHostId
 if ($DisableMetrics -and ($MetricsEndpoint -or $MetricsHostId)) { throw 'DisableMetrics cannot be combined with metrics settings' }
 if ($PrintMetricsKey) {

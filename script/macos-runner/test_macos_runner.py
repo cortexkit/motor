@@ -523,6 +523,12 @@ class RebuildRecipeTests(unittest.TestCase):
             guest.unpack(archive, self.root / "unpack", include=["contents/share"])
 
 
+def legacy_ssh_block(keys):
+    return ("\n# BEGIN motor macos runner\nMatch all\nMatch User motor\n"
+            f"    AuthorizedKeysFile {keys}\n    PubkeyAuthentication yes\nMatch all\n"
+            "# END motor macos runner\n")
+
+
 class InstallerTests(unittest.TestCase):
     def test_metrics_default_off_and_opt_in_arguments(self):
         args = (Path('/runner'), Path('/state'), 'macos', Path('/vm.toml'))
@@ -591,14 +597,11 @@ class InstallerTests(unittest.TestCase):
         self.manifest = ready()
         (self.config / "toolchain.json").write_text(json.dumps(self.manifest))
         self.ssh = self.root / "ssh"
-        self.ssh.mkdir()
-        (self.ssh / "authorized_keys").write_text("ssh-ed25519 AAAA\n")
         self.sshd = self.root / "sshd_config"
-        self.sshd.write_text("Port 22\n" + install.ssh_block(self.ssh / "authorized_keys"))
+        self.sshd.write_text("Port 2222\n")
         installed = {"manifest_sha256": parity.digest(self.config / "toolchain.json"),
                      "operator_account": "operator",
-                     "helper": str(self.config / "motor-macvm"), "runner": str(self.config / "motor-runner"),
-                     "authorized_keys_sha256": parity.digest(self.ssh / "authorized_keys")}
+                     "helper": str(self.config / "motor-macvm"), "runner": str(self.config / "motor-runner")}
         (self.config / "install.json").write_text(json.dumps(installed))
         (self.config / "vm.toml").write_text(install.vm_configuration(self.image, Path(installed["helper"]), self.state / "tools", self.manifest))
         self.plist = self.root / "agent.plist"
@@ -625,9 +628,6 @@ class InstallerTests(unittest.TestCase):
             self.skipTest("temporary path exceeds this platform's AF_UNIX path limit")
         self.addCleanup(self.socket.close)
         self.socket_path.chmod(0o600)
-        self.connect = self.root / "home/.cargo/bin/motor-runner"
-        self.connect.parent.mkdir(parents=True)
-        self.connect.symlink_to(self.config / "motor-runner")
         self.host_plist = self.root / "host.plist"
         self.host_binary = self.root / "motor-host"
         self.host_binary.write_bytes(b"host executable")
@@ -674,7 +674,7 @@ class InstallerTests(unittest.TestCase):
                 elif operation == "show-enrollment":
                     self.assertEqual(path.read_bytes(), name.encode())
             return self.registration
-        return f"trustedusercakeys none\nauthorizedkeysfile {self.ssh}/authorized_keys"
+        return ""
 
     def host_arguments(self):
         return {"account": [self.account], "endpoint": self.endpoint,
@@ -733,7 +733,7 @@ class InstallerTests(unittest.TestCase):
             self.assertIn(("/usr/sbin/dseditgroup", "-o", "edit", "-a", user, "-t", "user", "motorchannels"), calls)
 
     def check(self):
-        return install.check_install(self.state, self.image, "macos", self.manifest, self.config, self.plist, self.sshd, self.ssh)
+        return install.check_install(self.state, self.image, "macos", self.manifest, self.config, self.plist)
 
     def test_valid_installed_fixture_passes(self):
         self.assertEqual(self.check(), [])
@@ -772,12 +772,12 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(window=invalid), self.assertRaises(ValueError):
                 install.vm_configuration(*args, invalid)
 
-    def test_check_requires_the_connect_link_to_the_installed_runner(self):
-        # ck-motor's SSH session runs ~/.cargo/bin/motor-runner as motor.
-        self.connect.unlink()
-        self.assertIn("connect path", " ".join(self.check()))
-        self.connect.symlink_to(self.root / "elsewhere/motor-runner")
-        self.assertIn("connect path", " ".join(self.check()))
+    def test_check_accepts_old_record_even_without_ssh_state(self):
+        record = self.config / "install.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "authorized_keys_sha256": "unused"}))
+        with patch.object(install, "run", wraps=self.command) as run:
+            self.assertEqual(self.check(), [])
+        self.assertFalse(any(call.args[0] == "/usr/sbin/sshd" for call in run.call_args_list))
 
     def test_no_aqua_session_reports_restart_even_without_socket(self):
         self.socket_path.unlink()
@@ -848,26 +848,6 @@ class InstallerTests(unittest.TestCase):
         with patch.object(install, "entitlement", return_value=False):
             self.assertIn("lacks virtualization entitlement", " ".join(self.check()))
 
-    def test_unpinned_or_ca_trusting_effective_sshd_is_refused(self):
-        cases = {"authorizedkeysfile .ssh/authorized_keys": "does not pin the runner key file",
-                 f"trustedusercakeys /etc/ca.pub\nauthorizedkeysfile {self.ssh}/authorized_keys": "trusts a user CA"}
-        # The sshd on macOS 27.2 prints keywords in mixed case, older ones in
-        # lower case; both must be read.
-        cases[f"TrustedUserCAKeys /etc/ca.pub\nAuthorizedKeysFile {self.ssh}/authorized_keys"] = "trusts a user CA"
-        cases["AuthorizedKeysFile .ssh/authorized_keys"] = "does not pin the runner key file"
-        for effective, expected in cases.items():
-            with self.subTest(effective=effective), patch.object(install, "run", side_effect=lambda *args: effective if args[:2] == ("/usr/sbin/sshd", "-T") else self.command(*args)):
-                self.assertIn(expected, " ".join(self.check()))
-
-    def test_mixed_case_pinned_effective_sshd_passes(self):
-        effective = f"TrustedUserCAKeys none\nAuthorizedKeysFile {self.ssh}/authorized_keys"
-        with patch.object(install, "run", side_effect=lambda *args: effective if args[:2] == ("/usr/sbin/sshd", "-T") else self.command(*args)):
-            self.assertFalse([error for error in self.check() if "sshd" in error])
-
-    def test_changed_pinned_runner_key_is_refused(self):
-        (self.ssh / "authorized_keys").write_text("ssh-ed25519 BBBB\n")
-        self.assertIn("pinned runner key changed", self.check())
-
     def test_world_readable_runner_socket_is_refused(self):
         self.socket_path.chmod(0o666)
         self.assertIn("socket must be", " ".join(self.check()))
@@ -899,11 +879,79 @@ class InstallerTests(unittest.TestCase):
 
     def test_uninstall_removes_only_owned_match_block(self):
         original = "Port 2222\n# provider settings\nMatch User provider\n    X11Forwarding no\n"
-        managed = original + install.ssh_block()
+        block = legacy_ssh_block(self.ssh / "authorized_keys")
+        managed = original + block
         self.assertEqual(install.remove_block(managed), original)
-        self.assertEqual(install.remove_block(install.remove_block(managed) + install.ssh_block()), original)
+        self.assertEqual(install.remove_block(install.remove_block(managed) + block), original)
         with self.assertRaisesRegex(ValueError, "ambiguous"):
-            install.remove_block(managed + install.ssh_block())
+            install.remove_block(managed + block)
+
+    def seed_legacy_ssh(self):
+        self.ssh.mkdir()
+        keys = self.ssh / "authorized_keys"
+        keys.write_text("ssh-ed25519 AAAA\n")
+        with self.sshd.open("a") as config:
+            config.write(legacy_ssh_block(keys))
+        record = self.config / "install.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "authorized_keys_sha256": parity.digest(keys)}))
+
+    def test_upgrade_removes_legacy_ssh_only_after_sshd_validation(self):
+        before = self.sshd.read_bytes()
+        self.seed_legacy_ssh()
+        validates = []
+        login_removals = []
+
+        def command(*args):
+            if args[0] == "/usr/sbin/sshd":
+                self.assertEqual(args, ("/usr/sbin/sshd", "-t", "-f", self.sshd))
+                self.assertEqual(self.sshd.read_bytes(), before)
+                self.assertTrue((self.ssh / "authorized_keys").is_file())
+                validates.append(args)
+            elif args[0] == "/usr/sbin/dseditgroup":
+                login_removals.append(args)
+            return self.command(*args)
+
+        with patch.object(install, "run", side_effect=command), \
+                patch.object(install.grp, "getgrnam", return_value=SimpleNamespace(gr_mem=["motor", "operator"])):
+            self.install_for_metrics(operator_account=None)
+            self.install_for_metrics(operator_account=None)
+        self.assertEqual(len(validates), 1)
+        self.assertEqual(login_removals, [("/usr/sbin/dseditgroup", "-o", "edit", "-d", "motor", "-t", "user", "com.apple.access_ssh")])
+        self.assertEqual(self.sshd.read_bytes(), before)
+        self.assertFalse(self.ssh.exists())
+        self.assertNotIn("authorized_keys_sha256", json.loads((self.config / "install.json").read_text()))
+
+    def test_upgrade_refuses_ambiguous_sshd_block(self):
+        self.seed_legacy_ssh()
+        with self.sshd.open("a") as config:
+            config.write(legacy_ssh_block(self.ssh / "authorized_keys"))
+        before = self.sshd.read_bytes()
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.install_for_metrics(operator_account=None)
+        self.assertEqual(self.sshd.read_bytes(), before)
+        self.assertTrue((self.ssh / "authorized_keys").is_file())
+
+    def test_upgrade_restores_ssh_config_if_validation_fails(self):
+        self.seed_legacy_ssh()
+        before = self.sshd.read_bytes()
+
+        def command(*args):
+            if args[:2] == ("/usr/sbin/sshd", "-t"):
+                raise subprocess.CalledProcessError(1, args)
+            return self.command(*args)
+
+        with patch.object(install, "run", side_effect=command), self.assertRaises(subprocess.CalledProcessError):
+            self.install_for_metrics(operator_account=None)
+        self.assertEqual(self.sshd.read_bytes(), before)
+        self.assertTrue((self.ssh / "authorized_keys").is_file())
+
+    def test_upgrade_refuses_symlinked_ssh_directory(self):
+        self.ssh.symlink_to(self.root / "absent", target_is_directory=True)
+        before = self.sshd.read_bytes()
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.install_for_metrics(operator_account=None)
+        self.assertTrue(self.ssh.is_symlink())
+        self.assertEqual(self.sshd.read_bytes(), before)
 
     def test_install_and_update_sign_the_installed_vm_creator(self):
         manifest_path = self.root / "reviewed.json"
@@ -913,17 +961,14 @@ class InstallerTests(unittest.TestCase):
         runner, helper = self.root / "runner", self.root / "helper"
         runner.write_bytes(b"runner")
         helper.write_bytes(b"helper")
-        key = self.root / "identity.pub"
-        key.write_text("ssh-ed25519 AAAA\n")
         args = SimpleNamespace(state_root=self.state, image=self.image, tool_bundle=bundle, manifest=manifest_path,
-                               runner=runner, vm_helper=helper, runner_key=key, instance="macos",
+                               runner=runner, vm_helper=helper, instance="macos",
                                data_volume=None, operator_account=None, signing_team=None,
                                hold_window="03:00-05:00",
                                metrics_endpoint='https://metrics.example', metrics_host_id='monitor-1',
                                **self.host_arguments())
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
         install.LEGACY_PLIST.touch()
-        self.connect.unlink()
         output = io.StringIO()
         with patch.multiple(install, CONFIG=self.config, PLIST=self.plist, SSHD=self.sshd, SSH_ROOT=self.ssh, HOME=self.root / "home"), \
                 patch.object(install.hosted, "create_account", return_value=(SimpleNamespace(pw_uid=298, pw_gid=400), 400)), \
@@ -942,7 +987,6 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(install.LEGACY_PLIST.exists())
         self.assertIn('hold_window = "03:00-05:00"', (self.config / "vm.toml").read_text())
         self.assertEqual(json.loads((self.config / "install.json").read_text())["hold_window"], "03:00-05:00")
-        self.assertEqual(os.readlink(self.connect), str(self.config / "motor-runner"))
         self.assertEqual(self.plist.stat().st_mode & 0o777, 0o644)
         bootstraps = [call.args for call in run.call_args_list if call.args[:2] == ("/bin/launchctl", "bootstrap")]
         self.assertEqual(bootstraps, [("/bin/launchctl", "bootstrap", f"gui/{account.pw_uid}", self.plist),
@@ -993,10 +1037,8 @@ class InstallerTests(unittest.TestCase):
         runner, helper = self.root / "runner", self.root / "helper"
         runner.write_bytes(b"runner")
         helper.write_bytes(b"helper")
-        key = self.root / "identity.pub"
-        key.write_text("ssh-ed25519 AAAA\n")
         args = SimpleNamespace(state_root=self.state, image=self.image, tool_bundle=bundle, manifest=manifest_path,
-                               runner=runner, vm_helper=helper, runner_key=key, instance="macos",
+                               runner=runner, vm_helper=helper, instance="macos",
                                data_volume=data_volume, operator_account=operator_account, signing_team=signing_team,
                                metrics_endpoint=endpoint, metrics_host_id=host_id, **self.host_arguments())
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
@@ -1104,7 +1146,7 @@ class InstallerTests(unittest.TestCase):
                 with self.subTest(automount=value), patch.object(install, "preference", side_effect=lambda domain, key: value if domain == install.AUTODISKMOUNT else "motor"):
                     self.assertIn("rerun install to set AutomountDisksWithoutUserLogin", " ".join(self.check()))
             self.assertIn("uninstall first", " ".join(install.check_install(
-                self.state, self.image, "macos", self.manifest, self.config, self.plist, self.sshd, self.ssh,
+                self.state, self.image, "macos", self.manifest, self.config, self.plist,
                 data_volume="other")))
             plist = plistlib.loads(self.plist.read_bytes())
             del plist["WorkingDirectory"]
@@ -1135,7 +1177,7 @@ class InstallerTests(unittest.TestCase):
                 patch.object(install, "preference", side_effect=lambda domain, key: True if domain == install.AUTODISKMOUNT else "motor"), \
                 patch.object(install.shutil, "disk_usage", side_effect=AssertionError("must not probe absent state")):
             errors = install.check_install(self.root / "missing/state", self.image, "macos", self.manifest,
-                                           self.config, self.plist, self.sshd, self.ssh)
+                                           self.config, self.plist)
         self.assertIn("mount the recorded volume", " ".join(errors))
 
     def test_updates_refuse_changed_volume_or_operator_before_mutation(self):
@@ -1258,7 +1300,7 @@ class AutoLoginTests(unittest.TestCase):
         self.plist = self.home / "Library/LaunchAgents" / (install.LABEL + ".plist")
         self.legacy = self.root / "legacy.plist"
         self.sshd = self.root / "sshd_config"
-        self.sshd.write_text("Port 2222\n" + install.ssh_block())
+        self.sshd.write_text("Port 2222\n" + legacy_ssh_block(self.root / "ssh/authorized_keys"))
         self.user = "operator"
         self.automount = None
         self.default_keychain = str(self.keychain)
