@@ -177,6 +177,7 @@ pub fn manifest_with_config(module_id: &str, config: &Config) -> ModuleManifest 
 fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
     let mut provides = vec![
         CAPABILITY.into(),
+        "doctor/v1".into(),
         MACOS_CAPABILITY.into(),
         WINDOWS_CAPABILITY.into(),
         FLOW_SCOPES_CAPABILITY.into(),

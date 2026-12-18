@@ -22,10 +22,13 @@ mod delta_tests;
 #[cfg(test)]
 mod memory_tests;
 mod scan;
+mod verify;
+pub(crate) use verify::{verify_store, StoreIssue};
 
 pub(super) const SOFT_BYTES: u64 = 1024 * 1024;
 pub(super) const HARD_BYTES: u64 = 8 * SOFT_BYTES;
 pub(super) const MAX_AGE: Duration = Duration::from_secs(5 * 60);
+pub(crate) const FORMAT_VERSION: u8 = 1;
 
 #[derive(Default)]
 pub(super) struct Metrics {
@@ -313,6 +316,49 @@ enum OpenMode {
     Existing,
 }
 
+enum CheckpointError {
+    Read(io::Error),
+    Decode(serde_json::Error),
+    UnsupportedVersion(u8),
+}
+
+impl From<CheckpointError> for io::Error {
+    fn from(error: CheckpointError) -> Self {
+        match error {
+            CheckpointError::Read(error) => error,
+            CheckpointError::Decode(error) => Self::other(error),
+            CheckpointError::UnsupportedVersion(_) => {
+                invalid("unsupported storage journal version")
+            }
+        }
+    }
+}
+
+fn read_checkpoint(
+    root: &Path,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+) -> Result<(Value, Option<Position>), CheckpointError> {
+    let file = open(&root.join("state.json")).map_err(CheckpointError::Read)?;
+    let value: Value =
+        serde_json::from_reader(BufReader::new(file)).map_err(CheckpointError::Decode)?;
+    let position = value
+        .get("_journal")
+        .cloned()
+        .map(serde_json::from_value::<Position>)
+        .transpose()
+        .map_err(CheckpointError::Decode)?;
+    if let Some(position) = &position {
+        if position.version != FORMAT_VERSION {
+            return Err(CheckpointError::UnsupportedVersion(position.version));
+        }
+    }
+    Ok((value, position))
+}
+
+fn decode_state(value: Value) -> io::Result<State> {
+    serde_json::from_value(value).map_err(io::Error::other)
+}
+
 pub(super) fn missing_checkpoint() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
@@ -333,42 +379,32 @@ fn open_with_mode(
     metrics: &Arc<Metrics>,
     mode: OpenMode,
 ) -> io::Result<(State, Backend)> {
-    let mut value = match File::open(root.join("state.json")) {
-        Ok(file) => {
-            serde_json::from_reader::<_, Value>(BufReader::new(file)).map_err(io::Error::other)?
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match mode {
-            OpenMode::Initialize => {
-                serde_json::to_value(State::default()).map_err(io::Error::other)?
-            }
+    let (mut value, position) = match read_checkpoint(root, |path| File::open(path)) {
+        Ok(checkpoint) => checkpoint,
+        Err(CheckpointError::Read(e)) if e.kind() == io::ErrorKind::NotFound => match mode {
+            OpenMode::Initialize => (
+                serde_json::to_value(State::default()).map_err(io::Error::other)?,
+                None,
+            ),
             OpenMode::Existing => return Err(missing_checkpoint()),
         },
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
-    let position = value
-        .get("_journal")
-        .cloned()
-        .map(serde_json::from_value::<Position>)
-        .transpose()
-        .map_err(io::Error::other)?;
     if let Some(position) = position {
-        if position.version != 1 {
-            return Err(invalid("unsupported storage journal version"));
-        }
         let checkpoint_seq = position.seq;
         let mut j = recover(root, &mut value, position)?;
         j.checkpoint_seq = checkpoint_seq;
-        let state = serde_json::from_value(value).map_err(io::Error::other)?;
+        let state = decode_state(value)?;
         Ok((state, Backend::Journal(j)))
     } else {
-        let state: State = serde_json::from_value(value).map_err(io::Error::other)?;
+        let state = decode_state(value)?;
         // An old writer drops unknown checkpoint metadata. Its JSON is authoritative;
         // stale journal epochs must never be replayed over its subsequent changes.
         let epoch = Uuid::now_v7();
         let migrated = (|| {
             let (file, segment) = create_segment(root, epoch, 1)?;
             let position = Position {
-                version: 1,
+                version: FORMAT_VERSION,
                 epoch,
                 seq: 0,
                 checkpoint_at_ms: super::now_ms(),
@@ -419,15 +455,22 @@ fn segments(root: &Path, epoch: Uuid) -> io::Result<Vec<Segment>> {
     Ok(segments)
 }
 
+struct Replay {
+    position: Position,
+    segments: Vec<Segment>,
+    torn_tail: bool,
+}
+
 fn replay(
     root: &Path,
     value: &mut Value,
     mut position: Position,
-    repair: bool,
-) -> io::Result<(Position, Vec<Segment>)> {
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> io::Result<Replay> {
     let checkpoint_seq = position.seq;
     let mut segments = segments(root, position.epoch)?;
     let count = segments.len();
+    let mut torn_tail = false;
     for (index, segment) in segments.iter_mut().enumerate() {
         if segment.first <= checkpoint_seq {
             continue;
@@ -440,20 +483,19 @@ fn replay(
         {
             return Err(invalid("gap between journal segments"));
         }
-        let mut reader = BufReader::new(File::open(&segment.path)?);
+        let mut reader = BufReader::new(open(&segment.path)?);
         let mut valid = 0;
-        while let Some((length, valid_checksum)) = scan::frame(&mut reader)? {
+        // Read only the observed prefix; an append may finish during the scan.
+        while let Some((length, valid_checksum)) =
+            scan::frame(&mut reader.by_ref().take(segment.bytes - valid))?
+        {
             let end = valid + length;
             let last = index + 1 == count && end == segment.bytes;
             if !valid_checksum {
                 if !last {
                     return Err(invalid("corrupt interior journal frame"));
                 }
-                if repair {
-                    let file = OpenOptions::new().write(true).open(&segment.path)?;
-                    file.set_len(valid)?;
-                    file.sync_all()?;
-                }
+                torn_tail = true;
                 break;
             }
             // Verify before applying. A second pass parses only this frame,
@@ -471,12 +513,28 @@ fn replay(
         }
         segment.bytes = valid;
     }
-    Ok((position, segments))
+    Ok(Replay {
+        position,
+        segments,
+        torn_tail,
+    })
 }
 
 fn recover(root: &Path, value: &mut Value, position: Position) -> io::Result<Journal> {
     let checkpoint_seq = position.seq;
-    let (position, mut segments) = replay(root, value, position, true)?;
+    let Replay {
+        position,
+        mut segments,
+        torn_tail,
+    } = replay(root, value, position, |path| File::open(path))?;
+    if torn_tail {
+        let segment = segments
+            .last()
+            .expect("a torn tail belongs to the last segment");
+        let file = OpenOptions::new().write(true).open(&segment.path)?;
+        file.set_len(segment.bytes)?;
+        file.sync_all()?;
+    }
     let file = if let Some(segment) = segments.last().filter(|s| s.first > checkpoint_seq) {
         OpenOptions::new()
             .read(true)
@@ -586,7 +644,7 @@ pub(crate) fn durable_value(root: &Path) -> io::Result<Value> {
             root,
             &mut value,
             serde_json::from_value(position).map_err(io::Error::other)?,
-            false,
+            |path| File::open(path),
         )?;
     }
     Ok(value)

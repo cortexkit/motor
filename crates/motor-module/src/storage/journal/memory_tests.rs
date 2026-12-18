@@ -36,7 +36,7 @@ fn replay_memory_does_not_grow_with_segment_or_torn_tail() {
     drop(file);
     let mut value = serde_json::json!({});
     let (result, peak) = crate::allocation_tests::peak(|| {
-        replay(
+        recover(
             &root,
             &mut value,
             Position {
@@ -45,14 +45,16 @@ fn replay_memory_does_not_grow_with_segment_or_torn_tail() {
                 seq: 0,
                 checkpoint_at_ms: 0,
             },
-            true,
         )
     });
-    let (position, segments) = result.unwrap();
+    let journal = result.unwrap();
     eprintln!("journal replay: peak_heap_bytes={peak}");
     assert!(peak < 256 * 1024, "journal replay allocated {peak} bytes");
-    assert_eq!(position.seq, 20_000);
-    assert_eq!(segments[0].bytes, valid_len);
-    assert_eq!(fs::metadata(&segments[0].path).unwrap().len(), valid_len);
+    assert_eq!(journal.position.seq, 20_000);
+    assert_eq!(journal.segments[0].bytes, valid_len);
+    assert_eq!(
+        fs::metadata(&journal.segments[0].path).unwrap().len(),
+        valid_len
+    );
     assert_eq!(value["snapshots"]["repository"]["commit"], "a".repeat(256));
 }
