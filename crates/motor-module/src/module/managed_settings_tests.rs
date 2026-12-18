@@ -252,10 +252,14 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
         .await;
     let (corr, refusal) = daemon.request("config.applied").await;
     assert_eq!(refusal["result"], "nack");
-    assert!(refusal["reasons"][0]
-        .as_str()
-        .unwrap()
-        .contains("worktree_roots must be absolute"));
+    // The schema's absolute-path pattern refuses the entry before Config's own guard.
+    assert!(
+        refusal["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("worktree_roots"),
+        "{refusal}"
+    );
     daemon.reply(corr, json!({"op":"config.applied"})).await;
     let retained = daemon.handler.current_config();
     assert!(retained.admit_direct_exec && retained.memory_sizes && !retained.network_routing);
