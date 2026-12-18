@@ -1,5 +1,5 @@
 use cortexkit_doctor::{
-    runner, CheckOutput, EvidenceValue, FixClass, FixResult, Mode, PathCategory,
+    runner, CheckOutput, EvidenceValue, FixClass, FixResult, LogSource, Mode, PathCategory,
 };
 use cortexkit_doctor_conformance::{Adapter, Outcome};
 use cortexkit_test_support::{ckdev_binary, ScratchDir};
@@ -234,14 +234,11 @@ fn doctor_v1_conformance() {
         .provides
         .iter()
         .any(|name| name == "doctor/v1"));
-    assert_eq!(
-        runner::manifest(
-            program(),
-            &options(&ScratchDir::new("motor-doctor-manifest"))
-        )
-        .unwrap()
-        .module_id()
-        .as_str(),
-        "motor"
-    );
+    let manifest = runner::manifest(
+        program(),
+        &options(&ScratchDir::new("motor-doctor-manifest")),
+    )
+    .unwrap();
+    assert_eq!(manifest.module_id().as_str(), "motor");
+    assert_eq!(manifest.logs(), [LogSource::run(manifest.module_id())]);
 }
