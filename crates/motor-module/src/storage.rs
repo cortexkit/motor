@@ -29,6 +29,9 @@ use std::{
 // starting at successful terminal delivery or the caller's latest access.
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const RETENTION_RENEWAL_MS: u64 = 60 * 1000;
+// Missing terminal observation or delivery stops pinning a record once its
+// retention deadline has passed by this grace period. Cleanup holds still win.
+const STALE_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 // Only records whose stored keys are exactly local_terminal, pending_cancel,
 // and queue_wait_limit_s use this migration horizon. Agent jobs can run without
 // a timeout, so mint time alone cannot expire current job records.
@@ -506,10 +509,15 @@ impl State {
             self.verified_tips.remove(&oldest);
         }
         self.jobs.retain(|id, job| {
+            let retention_stale = job.retain_until_ms.is_some_and(|until| {
+                now.checked_sub(until)
+                    .is_some_and(|elapsed| elapsed > STALE_GRACE_MS)
+            });
             self.active_jobs.contains_key(id)
                 || job.pending_cancel
                 || job.hosted.as_ref().is_some_and(|s| s.needs_cleanup())
-                || (!job.legacy_expired(*id, now)
+                || (!retention_stale
+                    && !job.legacy_expired(*id, now)
                     && (job.terminal_observed_at_ms.is_none()
                         || (job.terminal_delivered_at_ms.is_none()
                             && !job.health_retired()
@@ -1909,7 +1917,7 @@ mod retention_tests {
         fs::write(temp.join("state.json"), serde_json::to_vec(&json!({
             "jobs": {
                 expired.to_string(): job(json!(1), 1, false),
-                undelivered.to_string(): job(serde_json::Value::Null, 1, false),
+                undelivered.to_string(): job(serde_json::Value::Null, now.saturating_sub(60_000), false),
                 attachable.to_string(): job(json!(1), now + 60_000, false),
                 cancelling.to_string(): job(json!(1), 1, true),
                 legacy.to_string(): {"queue_wait_limit_s": 60, "pending_cancel": false, "local_terminal": null},
@@ -1934,6 +1942,125 @@ mod retention_tests {
         let reopened = Storage::open(&temp).unwrap();
         assert!(reopened.job(expired).is_none());
         assert!(reopened.job(undelivered).is_some());
+    }
+
+    #[test]
+    fn stale_grace_prunes_unresolved_jobs_but_not_cleanup_holds() {
+        let until = 1_000_000;
+        let boundary = until + STALE_GRACE_MS;
+        let observed_undelivered = Uuid::now_v7();
+        let never_observed = Uuid::now_v7();
+        let no_deadline_undelivered = Uuid::now_v7();
+        let no_deadline_unobserved = Uuid::now_v7();
+        let active = Uuid::now_v7();
+        let cancelling = Uuid::now_v7();
+        let cleanup = Uuid::now_v7();
+        let record = |observed: bool, delivered: bool| Job {
+            queue_wait_limit_s: 60,
+            terminal_observed_at_ms: observed.then_some(1),
+            terminal_delivered_at_ms: delivered.then_some(1),
+            retain_until_ms: Some(until),
+            ..Job::default()
+        };
+        let mut state = State::default();
+        state
+            .jobs
+            .insert(observed_undelivered, Arc::new(record(true, false)));
+        state
+            .jobs
+            .insert(never_observed, Arc::new(record(false, false)));
+        for (id, observed) in [
+            (no_deadline_undelivered, true),
+            (no_deadline_unobserved, false),
+        ] {
+            let mut job = record(observed, false);
+            job.retain_until_ms = None;
+            state.jobs.insert(id, Arc::new(job));
+        }
+        state.jobs.insert(active, Arc::new(record(true, true)));
+        state.active_jobs.insert(active, 1);
+        state.jobs.insert(
+            cancelling,
+            Arc::new(Job {
+                pending_cancel: true,
+                ..record(true, true)
+            }),
+        );
+        state.jobs.insert(
+            cleanup,
+            Arc::new(Job {
+                hosted: Some(crate::HostedJobState {
+                    lease_attempted: true,
+                    ..crate::HostedJobState::default()
+                }),
+                ..record(true, true)
+            }),
+        );
+
+        state.prune(boundary);
+        assert!(state.jobs.contains_key(&observed_undelivered));
+        assert!(state.jobs.contains_key(&never_observed));
+
+        state.prune(boundary + 1);
+        assert!(!state.jobs.contains_key(&observed_undelivered));
+        assert!(!state.jobs.contains_key(&never_observed));
+        for id in [active, cancelling, cleanup] {
+            assert!(state.jobs.contains_key(&id), "cleanup hold lost: {id}");
+        }
+        for id in [no_deadline_undelivered, no_deadline_unobserved] {
+            assert!(
+                state.jobs.contains_key(&id),
+                "a record without a retention deadline changed rules: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_job_pruning_survives_journal_and_checkpoint_reopen() {
+        let temp = cortexkit_test_support::ScratchDir::new("motor-storage-stale-reopen");
+        let storage = Storage::open(&temp).unwrap();
+        let observed_undelivered = Uuid::now_v7();
+        let never_observed = Uuid::now_v7();
+        for id in [observed_undelivered, never_observed] {
+            storage.create(id, 60, None, None, false).unwrap();
+        }
+        storage.terminal_observed(observed_undelivered).unwrap();
+        let stale_until = now_ms().saturating_sub(STALE_GRACE_MS + 1);
+        {
+            let mut state = storage.state.lock().unwrap();
+            for id in [observed_undelivered, never_observed] {
+                Arc::make_mut(state.jobs.get_mut(&id).unwrap()).retain_until_ms = Some(stale_until);
+            }
+        }
+        storage.update(|_| {}).unwrap();
+        for id in [observed_undelivered, never_observed] {
+            assert!(storage.job(id).is_none(), "stale job survived: {id}");
+        }
+
+        let durable = durable_value(&temp).unwrap();
+        let checkpoint_jobs = durable["jobs"].as_object().unwrap();
+        for id in [observed_undelivered, never_observed] {
+            assert!(
+                !checkpoint_jobs.contains_key(&id.to_string()),
+                "journal replay resurrected {id}"
+            );
+        }
+        storage.shutdown().unwrap();
+        let checkpoint: serde_json::Value =
+            serde_json::from_slice(&fs::read(temp.join("state.json")).unwrap()).unwrap();
+        let checkpoint_jobs = checkpoint["jobs"].as_object().unwrap();
+        for id in [observed_undelivered, never_observed] {
+            assert!(
+                !checkpoint_jobs.contains_key(&id.to_string()),
+                "checkpoint retained {id}"
+            );
+        }
+        drop(storage);
+
+        let reopened = Storage::open(&temp).unwrap();
+        for id in [observed_undelivered, never_observed] {
+            assert!(reopened.job(id).is_none(), "reopen resurrected {id}");
+        }
     }
 
     #[test]

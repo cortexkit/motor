@@ -295,6 +295,24 @@ mod tests {
     }
 
     #[test]
+    fn schema_requires_absolute_worktree_roots_on_every_platform() {
+        let declaration = declaration();
+        let validate = |path: &str| {
+            declaration.tuple(
+                "motor",
+                &[LayerValue::new(
+                    Layer::User,
+                    json!({"worktree_roots": [path]}),
+                )],
+            )
+        };
+        assert!(validate("relative/dir").is_err());
+        for path in ["/Users/x/wt", r"C:\wt", "C:/wt", r"\\srv\share\wt"] {
+            assert!(validate(path).is_ok(), "{path} must be accepted");
+        }
+    }
+
+    #[test]
     fn declaration_advertises_safety_levels_without_changing_defaults() {
         let request = declaration().request();
         let settings = request.schema["properties"].as_object().unwrap();
