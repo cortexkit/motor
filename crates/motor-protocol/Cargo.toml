@@ -10,6 +10,7 @@ description = "exec-remote/v1 types and length-prefixed JSON wire contract"
 cortexkit-exec-remote-types = "=0.2.25"
 serde = { workspace = true }
 serde_json = { workspace = true }
+time = { version = "=0.3.55", features = ["parsing"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["serde"] }

@@ -104,8 +104,12 @@ pub(super) fn init(state: &std::path::Path) -> io::Result<()> {
     let directory = state.join("logs");
     fs::create_dir_all(&directory)?;
     let writer = BoundedLog::open(directory.join("runner.log"), MAX_BYTES)?;
-    motor_protocol::logging::init_with_writer(super::LOG_PREFIX, writer)
-        .map_err(io::Error::other)?;
+    motor_protocol::logging::init_with_writer_and_timestamp(
+        super::LOG_PREFIX,
+        writer,
+        motor_protocol::logging::utc_timestamp,
+    )
+    .map_err(io::Error::other)?;
     let _ = INITIALIZED.set(());
     Ok(())
 }

@@ -115,8 +115,19 @@ pub(super) fn init(
     protected.validate_file(&previous_log(&path), false)?;
     let writer =
         ServiceLog::open(path, io::stderr(), MAX_BYTES).context("open MotorHost service log")?;
-    motor_protocol::logging::init_with_writer("[motor-host]", writer)?;
+    init_writer(writer)?;
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn init_writer(
+    writer: impl Write + Send + 'static,
+) -> Result<(), tracing::dispatcher::SetGlobalDefaultError> {
+    motor_protocol::logging::init_with_writer_and_timestamp(
+        "[motor-host]",
+        writer,
+        motor_protocol::logging::utc_timestamp,
+    )
 }
 
 #[cfg(test)]
@@ -136,6 +147,23 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn service_log_initialization_adds_timestamp() {
+        let scratch = cortexkit_test_support::ScratchDir::new("motor-host-service-log-timestamp");
+        let path = scratch.path().join("motor-host.log");
+        let stderr = Capture::default();
+        let log = ServiceLog::open(path.clone(), stderr.clone(), 1024).unwrap();
+        init_writer(log).unwrap();
+        tracing::info!(target: "host", "serving");
+        let line = fs::read_to_string(path).unwrap();
+        assert!(
+            line.starts_with("[motor-host] INFO host: serving timestamp="),
+            "{line:?}"
+        );
+        assert!(line.ends_with("Z\n"), "{line:?}");
+        assert_eq!(stderr.0.lock().unwrap().as_slice(), line.as_bytes());
     }
 
     #[test]

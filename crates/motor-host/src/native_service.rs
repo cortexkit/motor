@@ -73,7 +73,7 @@ fn status(state: ServiceState, code: u32) -> ServiceStatus {
 fn service_main(_: Vec<OsString>) {
     if let Err(error) = serve() {
         // If startup failed before validating the private log location, only stderr is safe.
-        let _ = motor_protocol::logging::init("[motor-host]");
+        let _ = motor_protocol::logging::init_stderr("[motor-host]");
         tracing::error!(%error, "MotorHost service failed");
     }
 }

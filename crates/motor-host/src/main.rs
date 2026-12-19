@@ -169,7 +169,7 @@ fn main() -> Result<()> {
     {
         return native_service::dispatch();
     }
-    motor_protocol::logging::init("[motor-host]")?;
+    motor_protocol::logging::init_stderr("[motor-host]")?;
     match std::env::args().nth(1).as_deref() {
         Some("keygen") => {
             print!("{}", keygen(std::env::args().skip(2).collect())?.render());

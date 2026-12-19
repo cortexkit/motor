@@ -27,6 +27,63 @@ use tracing::{
 /// transport chatter (for example detached channels) does not flood the log.
 pub const MAX_LEVEL: Level = Level::INFO;
 
+/// Return the current UTC time with millisecond precision.
+pub fn utc_timestamp() -> String {
+    format_timestamp(time::OffsetDateTime::now_utc())
+}
+
+fn format_timestamp(utc: time::OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.millisecond(),
+    )
+}
+
+/// Select a clock unless the journal stream identifies this stderr descriptor.
+#[cfg(unix)]
+pub fn stderr_log_clock(
+    journal_stream: Option<&str>,
+    stderr_id: impl FnOnce() -> Option<(u64, u64)>,
+) -> Option<fn() -> String> {
+    // A child can inherit JOURNAL_STREAM even when stderr is a file or pipe.
+    let journal_id = journal_stream
+        .and_then(|value| value.split_once(':'))
+        .and_then(|(device, inode)| Some((device.parse().ok()?, inode.parse().ok()?)));
+    if journal_id.is_some() && journal_id == stderr_id() {
+        None
+    } else {
+        Some(utc_timestamp)
+    }
+}
+
+/// Install a stderr sink, omitting timestamps only for the journal stream.
+pub fn init_stderr(prefix: &'static str) -> Result<(), tracing::dispatcher::SetGlobalDefaultError> {
+    #[cfg(unix)]
+    {
+        use std::os::{fd::AsFd, unix::fs::MetadataExt};
+        if let Some(clock) =
+            stderr_log_clock(std::env::var("JOURNAL_STREAM").ok().as_deref(), || {
+                let fd = io::stderr().as_fd().try_clone_to_owned().ok()?;
+                let metadata = std::fs::File::from(fd).metadata().ok()?;
+                Some((metadata.dev(), metadata.ino()))
+            })
+        {
+            return init_with_timestamp(prefix, clock);
+        }
+        init(prefix)
+    }
+    #[cfg(not(unix))]
+    {
+        init_with_timestamp(prefix, utc_timestamp)
+    }
+}
+
 /// Install the stderr sink as the process-wide subscriber. Call it once, as
 /// early in `main` as possible; a second call returns an error and leaves the
 /// first sink in place. `prefix` names the binary on every line, for example
@@ -40,7 +97,16 @@ pub fn init_with_timestamp(
     prefix: &'static str,
     timestamp: fn() -> String,
 ) -> Result<(), tracing::dispatcher::SetGlobalDefaultError> {
-    let mut subscriber = LineSubscriber::new(prefix, io::stderr());
+    init_with_writer_and_timestamp(prefix, io::stderr(), timestamp)
+}
+
+/// Install a sink writing timestamped lines to the supplied writer.
+pub fn init_with_writer_and_timestamp(
+    prefix: &'static str,
+    writer: impl Write + Send + 'static,
+    timestamp: fn() -> String,
+) -> Result<(), tracing::dispatcher::SetGlobalDefaultError> {
+    let mut subscriber = LineSubscriber::new(prefix, writer);
     subscriber.timestamp = Some(timestamp);
     tracing::subscriber::set_global_default(subscriber)
 }
@@ -149,6 +215,29 @@ impl Visit for Fields {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[test]
+    fn timestamps_plain_stderr_but_not_the_journal_stream() {
+        let stderr = || Some((11, 22));
+        assert!(stderr_log_clock(Some("11:22"), stderr).is_none());
+        assert!(stderr_log_clock(Some("11:23"), stderr).is_some());
+        assert!(stderr_log_clock(Some("11:22"), || None).is_some());
+        assert!(stderr_log_clock(Some("not a stream"), stderr).is_some());
+        assert!(stderr_log_clock(None, stderr).is_some());
+    }
+
+    #[test]
+    fn renders_rfc3339_in_utc_with_exactly_three_fractional_digits() {
+        use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+        for (input, expected) in [
+            ("2000-02-29T01:02:03Z", "2000-02-29T01:02:03.000Z"),
+            ("2000-02-29T01:02:03.004999Z", "2000-02-29T01:02:03.004Z"),
+        ] {
+            let utc = OffsetDateTime::parse(input, &Rfc3339).unwrap();
+            assert_eq!(format_timestamp(utc), expected);
+        }
+    }
 
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
