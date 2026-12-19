@@ -43,6 +43,55 @@ pub(super) fn wait_after_ready(
 pub(super) fn run(cmd: &mut Command, logs: &Path, control: &Control) -> io::Result<()> {
     output(cmd, logs, control).map(|_| ())
 }
+/// Runs a command whose standard output is data rather than a log, such as a
+/// JSON document. Standard output goes to its own file and is returned whole,
+/// up to `limit` bytes; standard error is kept only for the failure message.
+/// Both files live in `logs` and are removed before returning.
+pub(super) fn data_output(
+    cmd: &mut Command,
+    logs: &Path,
+    control: &Control,
+    limit: u64,
+) -> io::Result<Vec<u8>> {
+    control.check()?;
+    let dir = Dir::open(logs, false)?;
+    let id = uuid::Uuid::now_v7();
+    let data_name = format!("process-{id}.out");
+    let log_name = format!("process-{id}.log");
+    let mut data = dir.file(data_name.as_ref(), true)?;
+    let result = (|| {
+        let mut log = dir.file(log_name.as_ref(), true)?;
+        let result = (|| {
+            cmd.process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(data.try_clone()?))
+                .stderr(Stdio::from(log.try_clone()?));
+            let mut group = Group(cmd.spawn()?);
+            let status = wait(&mut group, control)?;
+            if !status.success() {
+                log.rewind()?;
+                let mut output = String::new();
+                (&mut log).take(65536).read_to_string(&mut output)?;
+                return Err(invalid(format!(
+                    "dependency preparation failed ({status}): {output}"
+                )));
+            }
+            data.rewind()?;
+            let mut output = Vec::new();
+            (&mut data).take(limit + 1).read_to_end(&mut output)?;
+            if output.len() as u64 > limit {
+                return Err(invalid(format!(
+                    "dependency preparation output exceeds {limit} bytes"
+                )));
+            }
+            Ok(output)
+        })();
+        dir.remove(log_name.as_ref())?;
+        result
+    })();
+    dir.remove(data_name.as_ref())?;
+    result
+}
 pub(super) fn output(cmd: &mut Command, logs: &Path, control: &Control) -> io::Result<String> {
     control.check()?;
     let dir = Dir::open(logs, false)?;

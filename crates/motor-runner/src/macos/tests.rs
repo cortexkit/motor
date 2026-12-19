@@ -1324,6 +1324,126 @@ esac
     );
 }
 
+/// Stages a root and two nested Cargo graphs with a fake Cargo whose fetches
+/// fill the shared Cargo home with checkouts, some used and some not, and
+/// whose metadata lists the used ones next to paths that must be ignored.
+/// Returns the job's Cargo home.
+fn stage_cargo_checkouts(f: &mut Fixture, root_metadata_fails: bool) -> PathBuf {
+    for directory in ["", "fixtures/broken", "fixtures/working"] {
+        write(
+            &f.source.join(directory).join("Cargo.toml"),
+            "[workspace]\n",
+        );
+        write(&f.source.join(directory).join("Cargo.lock"), "version=4\n");
+    }
+    let outside = f.scratch.join("outside");
+    write(&outside.join("Cargo.toml"), "runner file");
+    let root_metadata = if root_metadata_fails {
+        "exit 1".to_owned()
+    } else {
+        format!(
+            r#"printf '{{"packages":[%s,%s,%s,%s,%s,%s]}}' \
+                "$(package used-1/rev1/Cargo.toml)" \
+                "$(package used-1/rev1/inner/Cargo.toml)" \
+                "$(package link-5/rev5/Cargo.toml)" \
+                "$(package ../../../outside/Cargo.toml)" \
+                "$(git_package "$CARGO_HOME/git/db/used-1/Cargo.toml")" \
+                "$(git_package '{}')""#,
+            outside.join("Cargo.toml").display()
+        )
+    };
+    f.staging.tools.cargo = tool(
+        f.scratch.join("tools/cargo"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+checkout() {{
+    mkdir -p "$CARGO_HOME/git/checkouts/$1"
+    echo "$1" > "$CARGO_HOME/git/checkouts/$1/Cargo.toml"
+}}
+git_package() {{
+    printf '{{"source":"git+https://example.invalid/dep","manifest_path":"%s"}}' "$1"
+}}
+package() {{
+    git_package "$CARGO_HOME/git/checkouts/$1"
+}}
+case "$1 $2 $3 $4" in
+    'fetch --locked --manifest-path '*/project/Cargo.toml)
+        checkout used-1/rev1
+        checkout unused-2/rev2
+        mkdir -p "$CARGO_HOME/git/db/used-1" "$CARGO_HOME/git/checkouts/link-5"
+        ln -s '{outside}' "$CARGO_HOME/git/checkouts/link-5/rev5" ;;
+    'fetch --locked --manifest-path '*/fixtures/working/Cargo.toml) checkout nested-3/rev3 ;;
+    'fetch --locked --manifest-path '*/fixtures/broken/Cargo.toml) checkout broken-4/rev4; exit 1 ;;
+    'metadata --locked --manifest-path '*)
+        [ "$5 $6 $7" = '--offline --format-version 1' ]
+        case "$4" in
+            */project/Cargo.toml) {root_metadata} ;;
+            */fixtures/working/Cargo.toml) printf '{{"packages":[%s,%s]}}' \
+                "$(package nested-3/rev3/Cargo.toml)" \
+                "$(printf '{{"source":null,"manifest_path":"%s"}}' "$CARGO_HOME/git/checkouts/unused-2/rev2/Cargo.toml")" ;;
+            *) exit 1 ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#,
+            outside = outside.display()
+        ),
+    );
+    let prepared = f
+        .staging
+        .prepare(&f.request(), Cancellation::default())
+        .unwrap();
+    assert_eq!(
+        prepared.cargo_warnings,
+        "warning: nested Cargo fetch failed in \"/Users/motor/project/fixtures/broken\"\n",
+    );
+    assert!(prepared.cargo_home.join("git/db/used-1").is_dir());
+    prepared.cargo_home
+}
+
+#[test]
+fn job_cargo_home_gets_only_the_git_checkouts_its_graphs_use() {
+    let mut f = Fixture::new();
+    let cargo_home = stage_cargo_checkouts(&mut f, false);
+    let checkouts = cargo_home.join("git/checkouts");
+    for used in ["used-1/rev1", "nested-3/rev3"] {
+        assert_eq!(
+            host::read_to_string(checkouts.join(used).join("Cargo.toml")).unwrap(),
+            format!("{used}\n")
+        );
+    }
+    // Unlisted, listed only by a failed nested graph, a symlink, or outside
+    // the checkouts: none of these reach the job.
+    let mut names: Vec<_> = host::read_dir(&checkouts)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["nested-3", "used-1"]);
+}
+
+#[test]
+fn failed_checkout_listing_copies_every_checkout() {
+    let mut f = Fixture::new();
+    let cargo_home = stage_cargo_checkouts(&mut f, true);
+    let checkouts = cargo_home.join("git/checkouts");
+    for checkout in [
+        "used-1/rev1",
+        "unused-2/rev2",
+        "nested-3/rev3",
+        "broken-4/rev4",
+    ] {
+        assert!(
+            checkouts.join(checkout).join("Cargo.toml").is_file(),
+            "{checkout}"
+        );
+    }
+    assert!(host::symlink_metadata(checkouts.join("link-5/rev5"))
+        .unwrap()
+        .is_symlink());
+}
+
 #[test]
 fn nested_package_inside_enclosing_workspace_is_not_fetched() {
     let mut f = Fixture::new();
@@ -1343,6 +1463,8 @@ fn nested_package_inside_enclosing_workspace_is_not_fetched() {
         f.scratch.join("tools/cargo"),
         r#"#!/bin/sh
 set -eu
+# Record fetches only; listing checkouts afterwards is not a fetch.
+[ "$1" = fetch ] || exit 1
 mkdir -p "$CARGO_HOME/registry/cache"
 cache="$CARGO_HOME/registry/cache/fetch-order"
 case "$4" in
@@ -1375,6 +1497,8 @@ fn nested_package_without_enclosing_workspace_is_fetched() {
         f.scratch.join("tools/cargo"),
         r#"#!/bin/sh
 set -eu
+# Record fetches only; listing checkouts afterwards is not a fetch.
+[ "$1" = fetch ] || exit 1
 mkdir -p "$CARGO_HOME/registry/cache"
 cache="$CARGO_HOME/registry/cache/fetch-order"
 case "$4" in
@@ -1503,7 +1627,20 @@ fn check_bundled_private_commit(workspace_subdir: &Path, test: &str) {
     assert!(!f.staging.state.join("prep-cargo").exists());
     import_private_commit(&f, &private, url, &oid);
     r.job_id = uuid::Uuid::now_v7();
+    // A checkout left in the shared Cargo home by an earlier job must not be
+    // copied into this job, which shows the real `cargo metadata` listing chose
+    // the checkouts rather than staging falling back to copying them all.
+    write(
+        &f.staging
+            .state
+            .join("prep-cargo/git/checkouts/unrelated-0/0000000/Cargo.toml"),
+        "",
+    );
     let prepared = f.staging.prepare(&r, Cancellation::default()).unwrap();
+    assert!(!prepared
+        .cargo_home
+        .join("git/checkouts/unrelated-0")
+        .exists());
     // The resulting job cache is sufficient even after both host-only caches disappear.
     f.staging.evict_prep(Cancellation::default()).unwrap();
     let mut cmd = Command::new(&f.staging.tools.cargo.path);

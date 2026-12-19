@@ -19,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod cargo_checkouts;
 pub(crate) mod drain;
 mod execution;
 mod fs;
@@ -43,6 +44,9 @@ pub(crate) use tests::capture_finished_workspace_after_stop;
 /// Maximum preparation runtime: ten minutes, including time spent waiting for locks.
 pub const PREP_TIMEOUT: Duration = Duration::from_secs(600);
 const NESTED_CARGO_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Largest `cargo metadata` document read when choosing a job's Git checkouts;
+/// a larger one makes staging copy every checkout instead.
+const CARGO_METADATA_LIMIT: u64 = 128 << 20;
 
 /// Validate identifiers without inspecting or touching the corresponding host paths.
 pub fn validate_paths(request: &Run) -> io::Result<()> {
@@ -496,9 +500,13 @@ impl Staging {
             );
             process::run(&mut cmd, &prep, control)
         };
+        // Cargo graphs whose Git checkouts the job needs, each with the control
+        // that bounds its fetch; the bool marks a nested graph.
+        let mut fetched_graphs = Vec::new();
         for root in &prep_roots {
             if Dir::open(root, false)?.contains("Cargo.toml".as_ref())? {
                 fetch_cargo(root, &control)?;
+                fetched_graphs.push((root.clone(), false));
             }
         }
         steps.done("cargo_fetch");
@@ -527,7 +535,9 @@ impl Staging {
                 }
                 fetch_cargo(&directory, &nested)
             })();
-            if result.is_err() {
+            if result.is_ok() {
+                fetched_graphs.push((directory, true));
+            } else {
                 control.check()?;
                 let folder = Path::new("/").join(directory.strip_prefix(&prep).map_err(invalid)?);
                 // Quote untrusted folder names so even embedded newlines stay on one line.
@@ -539,6 +549,58 @@ impl Staging {
             }
         }
         steps.done("nested_cargo_fetch");
+        // List the Git checkouts the fetched graphs use while the trees still
+        // hold only the inputs preflight validated. A nested graph whose fetch
+        // failed is left out: the job was already warned about it, and its
+        // checkouts may not exist. `None` means every checkout is cloned.
+        let canonical_cargo_home = std::fs::canonicalize(&cargo_home)?;
+        let mut selected_checkouts = Some(BTreeSet::new());
+        for (root, nested) in &fetched_graphs {
+            control.check()?;
+            let graph_control = Control {
+                cancel: control.cancel.clone(),
+                deadline: if *nested {
+                    control
+                        .deadline
+                        .min(Instant::now() + NESTED_CARGO_FETCH_TIMEOUT)
+                } else {
+                    control.deadline
+                },
+            };
+            // The same environment as the fetch, so metadata reads the store
+            // the fetch just filled, with the network refused by `--offline`.
+            let mut cmd = self.command(
+                &self.tools.cargo.path,
+                &prep,
+                &home,
+                &canonical_cargo_home,
+                &bun_cache,
+            );
+            cmd.args(["metadata", "--locked", "--manifest-path"])
+                .arg(root.join("Cargo.toml"))
+                .args(["--offline", "--format-version", "1"]);
+            let selected =
+                process::data_output(&mut cmd, &prep, &graph_control, CARGO_METADATA_LIMIT)
+                    .and_then(|metadata| {
+                        cargo_checkouts::git_checkouts(&metadata, &canonical_cargo_home)
+                    });
+            match selected {
+                Ok(checkouts) => selected_checkouts.as_mut().unwrap().extend(checkouts),
+                Err(error) => {
+                    control.check()?;
+                    // The fetch succeeded, so this is unexpected. Copying every
+                    // checkout, as before, keeps the job working.
+                    tracing::warn!(
+                        job_id = %request.job_id,
+                        error = ?error.to_string(),
+                        "macOS staging could not list the Git checkouts a Cargo graph uses; copying every checkout"
+                    );
+                    selected_checkouts = None;
+                    break;
+                }
+            }
+        }
+        steps.done("cargo_checkout_select");
         if nested_limit_reached {
             writeln!(
                 cargo_warnings,
@@ -605,12 +667,18 @@ impl Staging {
         steps.done("javascript_publish");
         let job_cargo = job.join("cargo-home");
         Dir::open(&job_cargo, true)?;
-        for relative in [
+        let whole = [
             "registry/index",
             "registry/cache",
             "git/db",
             "git/checkouts",
-        ] {
+        ];
+        let whole = if selected_checkouts.is_some() {
+            &whole[..3]
+        } else {
+            &whole[..]
+        };
+        for relative in whole {
             let path = cargo_home.join(relative);
             match Dir::open(&path, false) {
                 Ok(dir) => {
@@ -618,6 +686,11 @@ impl Staging {
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
+            }
+        }
+        for relative in selected_checkouts.iter().flatten() {
+            if let Some(source) = real_directory(&canonical_cargo_home, relative)? {
+                source.clone_into(&Dir::open(&job_cargo.join(relative), true)?, &control)?;
             }
         }
         steps.done("cargo_home_clone");
@@ -758,6 +831,25 @@ impl Staging {
         }
         Ok(())
     }
+}
+
+/// Opens `relative` below `base` only when each of its parts is a real
+/// directory, never a symlink. Returns `None` when a part is missing or is not
+/// a directory, so a checkout Cargo listed but did not leave is skipped.
+fn real_directory(base: &Path, relative: &Path) -> io::Result<Option<Dir>> {
+    let mut dir = Dir::open(base, false)?;
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(invalid("checkout path is not a plain relative path"));
+        };
+        match dir.kind(name) {
+            Ok(libc::S_IFDIR) => dir = dir.child(name, false)?,
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(dir))
 }
 
 /// Logs how long each step of a macOS job's workspace staging took, so a slow
