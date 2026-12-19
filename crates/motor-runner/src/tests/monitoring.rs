@@ -2428,6 +2428,124 @@ fn ref_pruning_cannot_delete_a_pin_published_after_its_snapshot() {
     );
 }
 
+/// Pruning takes the ref lock for one mirror at a time, so a have reply or a
+/// job's ref pin waits for one mirror's Git step, not for the whole pass. The
+/// test pauses the pass after it has pruned the first of two mirrors. There,
+/// the lock must be free and a have reply must complete. A ref pinned for a
+/// job and a held ref from that have reply, both in the mirror the pass has
+/// not reached yet, must survive: each mirror's held refs are read from the
+/// state when its turn comes, not once at the start of the pass.
+#[test]
+fn ref_pruning_frees_the_ref_lock_between_mirrors_and_keeps_pins_made_there() {
+    let f = Fixture::new();
+    let (pause, entered) = IoPause::new();
+    let release = ReleaseIo(pause.clone());
+    let armed = Arc::new(AtomicBool::new(false));
+    let pruned_one = Arc::new(AtomicBool::new(false));
+    let mut config = f.config();
+    // Only the prune_refs call below may visit the mirrors.
+    config.manual_tick = true;
+    config.long_work = Some({
+        let armed = armed.clone();
+        let pruned_one = pruned_one.clone();
+        Arc::new(move |label| {
+            if !armed.load(Ordering::SeqCst) {
+                return;
+            }
+            if label == "prune_refs_git" {
+                pruned_one.store(true, Ordering::SeqCst);
+            }
+            // The step before the next mirror, once the first one is pruned.
+            if label == "prune_refs_wait"
+                && pruned_one.load(Ordering::SeqCst)
+                && armed.swap(false, Ordering::SeqCst)
+            {
+                pause.block();
+            }
+        })
+    });
+    let runner = Runner::open(config).unwrap();
+    let mut roots = [f.root.clone(), text(&f.sibling).to_owned()];
+    // Mirrors are visited in path order.
+    roots.sort_by_key(|root| runner.core.trees.mirror(root));
+    let [first, second] = roots.map(|root| (runner.core.trees.mirror(&root), root));
+    let mut commit = String::new();
+    for (mirror, _) in [&first, &second] {
+        fs::create_dir_all(mirror).unwrap();
+        git(mirror, &["init", "--bare"]);
+        git(mirror, &["fetch", text(&f.main), "HEAD"]);
+        commit = git(mirror, &["rev-parse", "FETCH_HEAD"]);
+        git(mirror, &["update-ref", "refs/snapshots/stale", &commit]);
+    }
+    let refs = |mirror: &Path| {
+        git(
+            mirror,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/snapshots",
+                "refs/tips",
+                "refs/held",
+            ],
+        )
+    };
+    armed.store(true, Ordering::SeqCst);
+    let pruner = std::thread::spawn({
+        let runner = runner.clone();
+        move || runner.prune_refs()
+    });
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        refs(&first.0),
+        "",
+        "the first mirror is pruned before the pause"
+    );
+    assert_eq!(refs(&second.0), "refs/snapshots/stale");
+    assert!(
+        runner.core.ref_mutation.try_lock().is_ok(),
+        "ref pruning held the ref lock between mirrors"
+    );
+    let held = runner.have(vec![RepositoryCandidates {
+        repository: second.1.clone(),
+        commits: vec![commit.clone()],
+    }]);
+    assert_eq!(held[0].commits, vec![commit.clone()]);
+    // Pin the next mirror's refs for a job the way a prepare does: the refs
+    // and the record that holds them change under the ref lock together.
+    {
+        let _refs = runner.core.ref_mutation.lock().unwrap();
+        runner
+            .core
+            .trees
+            .pin(&second.1, &commit, &commit, &[])
+            .unwrap();
+        runner
+            .core
+            .inner
+            .lock()
+            .unwrap()
+            .catalog
+            .transferred
+            .insert(
+                Uuid::now_v7(),
+                RetainedTransfer {
+                    repository: second.1.clone(),
+                    snapshot: commit.clone(),
+                    tip: commit.clone(),
+                    siblings: vec![],
+                    finished_ms: runner.now(),
+                },
+            );
+    }
+    drop(release);
+    pruner.join().unwrap().unwrap();
+    assert_eq!(
+        refs(&second.0),
+        format!("refs/held/{commit}\nrefs/snapshots/{commit}\nrefs/tips/{commit}"),
+        "the pass must prune the second mirror and keep the refs pinned during the pause"
+    );
+}
+
 #[test]
 fn ref_pruning_batches_stale_deletions_without_dropping_held_refs() {
     let f = Fixture::new();
