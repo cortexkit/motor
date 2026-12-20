@@ -21,7 +21,7 @@ impl Fixture {
             snapshots: Vec::new(),
             routes: BTreeMap::new(),
             workspace: "/repository".into(),
-            cwd: None,
+            caller_cwd: None,
             tree_hash: String::new(),
             cargo: PathBuf::new(),
             rustup: PathBuf::new(),
@@ -144,7 +144,7 @@ fn check_workspace_tiers(name: &str, body: &str, reason: &str) {
     );
     assert!(skipped[0].1.contains(reason), "{skipped:?}");
 
-    f.plan.cwd = Some("/repository/tool/src".into());
+    f.plan.caller_cwd = Some("/repository/tool/src".into());
     let error = f
         .select(|_, _| panic!("a strict workspace must not warn and continue"))
         .err()

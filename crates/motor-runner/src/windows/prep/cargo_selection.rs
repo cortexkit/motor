@@ -44,9 +44,9 @@ fn select_with_warning(
     mut skip: impl FnMut(&Path, io::Error),
 ) -> io::Result<Selection> {
     let root = plan.staging.join(mapped(&plan.workspace)?);
-    let cwd = plan
-        .staging
-        .join(mapped(plan.cwd.as_deref().unwrap_or(&plan.workspace))?);
+    let cwd = plan.staging.join(mapped(
+        plan.caller_cwd.as_deref().unwrap_or(&plan.workspace),
+    )?);
     if !cwd.starts_with(&root) {
         return Err(invalid("cwd outside Cargo checkout"));
     }

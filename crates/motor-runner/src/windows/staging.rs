@@ -260,7 +260,7 @@ mod tests {
             }],
             routes: BTreeMap::from([(url.to_owned(), mirror.to_path_buf())]),
             workspace: "/repository".into(),
-            cwd: None,
+            caller_cwd: None,
             tree_hash: git(repository, &["rev-parse", "HEAD^{tree}"]),
             cargo: cargo.clone(),
             rustup: std::env::var_os("RUSTUP_HOME")

@@ -23,8 +23,9 @@ pub(super) struct Plan {
     pub(super) snapshots: Vec<Snapshot>,
     pub(super) routes: BTreeMap<String, PathBuf>,
     pub(super) workspace: String,
-    #[serde(default)]
-    pub(super) cwd: Option<String>,
+    // Both prep paths take this value from the typed caller path in RunPlan.
+    #[serde(default, rename = "cwd")]
+    pub(super) caller_cwd: Option<String>,
     pub(super) tree_hash: String,
     #[cfg(any(unix, test))]
     pub(super) cargo: PathBuf,
@@ -196,7 +197,7 @@ pub(super) fn prepare(
             .caller_workspace_key
             .text()
             .clone(),
-        cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
+        caller_cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
         tree_hash: request.tree_hash.clone(),
         cargo: "/opt/motor-prep-toolchain/bin/cargo".into(),
         rustup: "/opt/motor-prep-toolchain".into(),
@@ -221,7 +222,7 @@ pub(super) fn prepare(
                 .caller_workspace_key
                 .text()
                 .clone(),
-            cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
+            caller_cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
             tree_hash: request.tree_hash.clone(),
             #[cfg(test)]
             cargo: toolchain.join("bin/cargo.exe"),
@@ -1445,7 +1446,7 @@ mod trusted_cargo_config_tests {
             snapshots: Vec::new(),
             routes: BTreeMap::new(),
             workspace: "m/repository".into(),
-            cwd: None,
+            caller_cwd: None,
             tree_hash: String::new(),
             cargo: cargo.clone(),
             rustup: std::env::var_os("RUSTUP_HOME")
@@ -1545,7 +1546,7 @@ mod git_source_validation_tests {
             }],
             routes: BTreeMap::new(),
             workspace: "/repository".into(),
-            cwd: None,
+            caller_cwd: None,
             tree_hash: git(&["rev-parse", "HEAD^{tree}"]),
             cargo: PathBuf::new(),
             rustup: PathBuf::new(),
@@ -1734,7 +1735,7 @@ mod repository_cargo_source_tests {
             snapshots: Vec::new(),
             routes: BTreeMap::new(),
             workspace: "/repository".into(),
-            cwd: None,
+            caller_cwd: None,
             tree_hash: String::new(),
             cargo: PathBuf::new(),
             rustup: PathBuf::new(),
@@ -1876,7 +1877,7 @@ mod nested_lockfile_tests {
             snapshots: Vec::new(),
             routes: BTreeMap::new(),
             workspace: "/repository".into(),
-            cwd: None,
+            caller_cwd: None,
             tree_hash: String::new(),
             cargo: PathBuf::new(),
             rustup: PathBuf::new(),
