@@ -4,6 +4,8 @@ use super::*;
 use crate::replay::Store;
 use crate::state::jobs::storage::ReplayCompletion;
 use std::cell::Cell;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -979,13 +981,124 @@ async fn replay_write(write: impl std::future::Future<Output = Result<()>>) -> R
     }
 }
 
+#[derive(Default)]
+pub(super) struct ReplayProgress {
+    pub attached: bool,
+    pub position: u64,
+    pub last_delivered_seq: Option<u64>,
+    pub timeout_bytes: Option<(usize, usize)>,
+}
+
+struct CountedWrite<'a, W> {
+    inner: &'a mut W,
+    accepted: usize,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWrite<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match Pin::new(&mut *self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                self.accepted += n;
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn replay_frame<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    bytes: &[u8],
+    progress: &mut ReplayProgress,
+) -> Result<bool> {
+    let mut counted = CountedWrite {
+        inner: write,
+        accepted: 0,
+    };
+    let completed = replay_write(async {
+        counted
+            .write_all(bytes)
+            .await
+            .map_err(anyhow::Error::from)
+            .map_err(client_io)
+    })
+    .await?;
+    if !completed {
+        progress.timeout_bytes = Some((bytes.len(), counted.accepted));
+    }
+    Ok(completed)
+}
+
+async fn replay_json_frame<W: AsyncWrite + Unpin>(
+    write: &mut W,
+    frame: &Value,
+    progress: &mut ReplayProgress,
+) -> Result<bool> {
+    let mut counted = CountedWrite {
+        inner: write,
+        accepted: 0,
+    };
+    let completed = replay_write(write_frame(&mut counted, frame)).await?;
+    if !completed {
+        progress.timeout_bytes = Some((serde_json::to_vec(frame)?.len() + 4, counted.accepted));
+    }
+    Ok(completed)
+}
+
+async fn replay_before_ordered<W: AsyncWrite + Unpin>(
+    liveness: &mut LivenessWrite,
+    write: &mut W,
+    progress: &mut ReplayProgress,
+) -> Result<bool> {
+    let completed = replay_write(liveness.before_ordered(write)).await?;
+    if !completed {
+        progress.timeout_bytes = Some((liveness.bytes.len(), liveness.written));
+    }
+    Ok(completed)
+}
+
+#[cfg(test)]
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    runtime: &Arc<Runtime>,
+    claims: &Claims,
+    client: &mut S,
+    hello: bool,
+    reader: Reader,
+    attached: bool,
+) -> Result<ConnectionEnd> {
+    serve_with_progress(
+        runtime,
+        claims,
+        client,
+        hello,
+        reader,
+        attached,
+        &mut ReplayProgress::default(),
+    )
+    .await
+}
+
+pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
     runtime: &Arc<Runtime>,
     claims: &Claims,
     client: &mut S,
     hello: bool,
     mut reader: Reader,
     mut attached: bool,
+    progress: &mut ReplayProgress,
 ) -> Result<ConnectionEnd> {
     let stream = runtime.job_stream(&claims.jti)?;
     // Subscribing starts after the latest heartbeat: only a new runner frame
@@ -1002,6 +1115,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         stream.with_store(|s| Ok(s.next_id())).unwrap_or(0)
     };
     let mut minimum = 0;
+    progress.attached = attached;
+    progress.position = position;
     if hello {
         ensure!(
             reader.next(client).await?.value["type"] == "hello",
@@ -1043,11 +1158,12 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) if !attached => None,
             Err(_) => {
                 note_input("caller_output", &liveness);
-                if !replay_write(liveness.before_ordered(&mut write)).await?
-                    || !replay_write(write_frame(
+                if !replay_before_ordered(&mut liveness, &mut write, progress).await?
+                    || !replay_json_frame(
                         &mut write,
                         &json!({"type":"terminal","job_id":claims.jti,"outcome":{"type":"outcome_unknown"},"wall_ms":0,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,"workspace_changes":null}),
-                    ))
+                        progress,
+                    )
                     .await?
                 {
                     return Ok(ConnectionEnd::ReplayWriteTimedOut);
@@ -1058,6 +1174,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         if let Some((next, bytes)) = frame {
             let value = crate::replay::decode(&bytes)?;
             position = next;
+            progress.position = position;
             started |= value["seq"].is_u64();
             if attached
                 && !is_reply(&value)
@@ -1084,21 +1201,15 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         .terminal_delivered(&claims.jti, unix_ms())?;
                 }
                 note_input("caller_output", &liveness);
-                if !replay_write(liveness.before_ordered(&mut write)).await?
-                    || !replay_write(async {
-                        write
-                            .write_all(&bytes)
-                            .await
-                            .map_err(anyhow::Error::from)
-                            .map_err(client_io)
-                    })
-                    .await?
+                if !replay_before_ordered(&mut liveness, &mut write, progress).await?
+                    || !replay_frame(&mut write, &bytes, progress).await?
                 {
                     return Ok(ConnectionEnd::ReplayWriteTimedOut);
                 }
                 last_write = tokio::time::Instant::now();
                 if let Some(seq) = value["seq"].as_u64() {
                     minimum = seq.saturating_add(1);
+                    progress.last_delivered_seq = Some(seq);
                 }
                 if value["type"] == "terminal" {
                     stream.terminal_delivered.store(true, Ordering::Release);
@@ -1114,7 +1225,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         .get(&claims.jti)
                         .and_then(|billing| billing.hosted_terminal.clone());
                     if let Some(hosted) = hosted {
-                        if !replay_write(write_frame(&mut write, &hosted)).await? {
+                        if !replay_json_frame(&mut write, &hosted, progress).await? {
                             return Ok(ConnectionEnd::ReplayWriteTimedOut);
                         }
                     }
@@ -1157,6 +1268,8 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         minimum = request.value["from_seq"].as_u64().context("attach cursor")?;
                         position = 0;
                         attached = true;
+                        progress.position = position;
+                        progress.attached = attached;
                         heartbeats.mark_unchanged();
                         last_runner_heartbeat = None;
                     }

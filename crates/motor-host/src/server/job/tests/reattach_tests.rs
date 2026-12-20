@@ -343,6 +343,46 @@ async fn blackholed_replay_write_times_out_without_ending_job() {
     assert!(host.snapshot.leases[JOB].delivered);
 }
 
+#[test]
+fn replay_timeout_logs_frame_progress() {
+    let frame = json!({"type":"started","job_id":JOB,"seq":0});
+    let frame_bytes = serde_json::to_vec(&frame).unwrap().len() + 4;
+    let logs = crate::test_logs::capture(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (runtime, _, _) = fixture();
+                let c = claims(JOB);
+                claim(&runtime, &c);
+                append(&runtime, frame).await;
+                let (_client, mut server) = tokio::io::duplex(3);
+                let end = serve_stream(&runtime, &c, &mut server, false, Reader::default(), true)
+                    .await
+                    .unwrap();
+                assert!(matches!(end, ConnectionEnd::ReplayWriteTimedOut));
+            });
+    });
+    let line = logs
+        .iter()
+        .find(|line| line.contains("job_stream_ended"))
+        .expect("missing stream end log");
+    for expected in [
+        "WARN".to_string(),
+        format!("jti=\"{JOB}\""),
+        "reason=\"ReplayWriteTimedOut\"".to_string(),
+        "attached=true".to_string(),
+        "replay_cursor=1".to_string(),
+        "last_delivered_seq=None".to_string(),
+        format!("frame_bytes=Some({frame_bytes})"),
+        "accepted_bytes=Some(3)".to_string(),
+    ] {
+        assert!(line.contains(&expected), "missing {expected} in {line}");
+    }
+}
+
 #[tokio::test]
 async fn run_replay_timeout_before_delivery_settles_as_never_started() {
     let (runtime, _, storage) = fixture();

@@ -1765,7 +1765,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send>(
             tokio::task::spawn_blocking(move || r.stop_job(&job, true, false)).await??;
             if reason == "transfer_interrupted" {
                 if error.downcast_ref::<CleanClientEof>().is_some() {
-                    return stream::serve(&runtime, claims, client, false, Reader::default(), true)
+                    return serve_stream(&runtime, claims, client, false, Reader::default(), true)
                         .await;
                 }
                 // The upload transport is broken. Deliver its durable result
@@ -1787,7 +1787,48 @@ async fn live<S: AsyncRead + AsyncWrite + Unpin>(
     claims: &Claims,
     client: &mut S,
 ) -> Result<ConnectionEnd> {
-    stream::serve(runtime, claims, client, true, Reader::default(), false).await
+    serve_stream(runtime, claims, client, true, Reader::default(), false).await
+}
+
+async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    runtime: &Arc<Runtime>,
+    claims: &Claims,
+    client: &mut S,
+    hello: bool,
+    reader: Reader,
+    attached: bool,
+) -> Result<ConnectionEnd> {
+    let mut progress = stream::ReplayProgress {
+        attached,
+        ..Default::default()
+    };
+    let result = stream::serve_with_progress(
+        runtime,
+        claims,
+        client,
+        hello,
+        reader,
+        attached,
+        &mut progress,
+    )
+    .await;
+    let reason = match &result {
+        Ok(ConnectionEnd::SentFinalFrames) => "SentFinalFrames",
+        Ok(ConnectionEnd::Disconnected) => "Disconnected",
+        Ok(ConnectionEnd::ReplayWriteTimedOut) => "ReplayWriteTimedOut",
+        Err(_) => "Error",
+    };
+    let (frame_bytes, accepted_bytes) = progress
+        .timeout_bytes
+        .map_or((None, None), |(size, accepted)| {
+            (Some(size), Some(accepted))
+        });
+    if matches!(result, Ok(ConnectionEnd::ReplayWriteTimedOut) | Err(_)) {
+        tracing::warn!(jti = claims.jti, reason, attached = progress.attached, replay_cursor = progress.position, last_delivered_seq = ?progress.last_delivered_seq, frame_bytes = ?frame_bytes, accepted_bytes = ?accepted_bytes, "job_stream_ended");
+    } else {
+        tracing::info!(jti = claims.jti, reason, attached = progress.attached, replay_cursor = progress.position, last_delivered_seq = ?progress.last_delivered_seq, "job_stream_ended");
+    }
+    result
 }
 
 async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
@@ -1903,7 +1944,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         });
         if state.is_some_and(|(ended, _)| ended) {
             drop(spool);
-            return stream::serve(runtime, claims, client, false, reader, true).await;
+            return serve_stream(runtime, claims, client, false, reader, true).await;
         }
         // Drain buffered frames into the spool only while it has room. Once
         // full, hand them to the live reader or neither side can make progress.
@@ -2060,7 +2101,7 @@ async fn replay<S: AsyncRead + AsyncWrite + Unpin + Send>(
         buffered: prelude.reader.buffered.clone(),
     };
     runtime.launch_job_stream(claims.clone(), guest.into_std()?, Some((id, prelude)))?;
-    stream::serve(runtime, claims, client, false, reader, true).await
+    serve_stream(runtime, claims, client, false, reader, true).await
 }
 
 fn promised_hello(assignment: &Assignment, client: &Value) -> Value {
