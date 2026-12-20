@@ -76,6 +76,10 @@ the job command has not run.
 
 ## Host preparation
 
+Tracked files in the job's checkout are read-only, as on Linux and Windows.
+Files named in `return_paths` stay writable; a job that needs to edit other
+source files works on its own copy, for example under `$TMPDIR`.
+
 Unchanged source files keep their modification times between jobs of the same
 checkout, so Cargo can reuse the checkout's build disk (see
 [Build disk and `target/`](#build-disk-and-target)). Reuse applies only to files
