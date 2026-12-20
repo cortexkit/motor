@@ -42,6 +42,10 @@ pub(crate) fn refusal(class: &str) -> Value {
     json!({"result":{"error":{"class":class, "code":"private-vault-code", "retry_after_ms":4321}}})
 }
 
+pub(crate) async fn expire_cached_token(client: &AccountTokens) {
+    client.cached.lock().await.as_mut().unwrap().expires_at_ms = 0;
+}
+
 #[tokio::test]
 async fn account_token_repeated_calls_hit_vault_once() {
     let vault = FakeVault::new(vec![

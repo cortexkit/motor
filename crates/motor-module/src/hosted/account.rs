@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{future::Future, io, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use subc_client_rs::{CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 pub(super) const BROKER_TIMEOUT: Duration = Duration::from_secs(15);
 // Cover the HTTP deadline with room for dispatch between the vault and broker.
@@ -24,32 +24,50 @@ pub(crate) trait Target: Send + Sync {
 pub struct AccountTokens {
     target: Arc<dyn Target>,
     cached: Mutex<Option<Token>>,
+    identity: watch::Sender<AccountIdentity>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct AccountIdentity {
+    pub(crate) revision: u64,
+    pub(crate) account: Option<Arc<str>>,
 }
 impl AccountTokens {
     pub fn new(connection: PathBuf, module_id: String) -> Self {
-        Self {
-            target: Arc::new(Vault {
-                connection,
-                module_id,
-            }),
-            cached: Mutex::new(None),
-        }
+        Self::with_target(Arc::new(Vault {
+            connection,
+            module_id,
+        }))
     }
-    #[cfg(test)]
     pub(crate) fn with_target(target: Arc<dyn Target>) -> Self {
         Self {
             target,
             cached: Mutex::new(None),
+            identity: watch::Sender::default(),
         }
     }
     pub(crate) async fn bearer(&self) -> Result<String, Error> {
+        self.fetch(false).await.1
+    }
+
+    pub(crate) fn subscribe_identity(&self) -> watch::Receiver<AccountIdentity> {
+        self.identity.subscribe()
+    }
+
+    pub(crate) fn identity(&self) -> watch::Ref<'_, AccountIdentity> {
+        self.identity.borrow()
+    }
+
+    // The operator health check refreshes even a cached bearer, so a revoked
+    // grant can't look healthy until that bearer expires.
+    pub(super) async fn fetch(&self, refresh: bool) -> (AccountIdentity, Result<String, Error>) {
         // Hold the lock through refresh so concurrent callers share one fetch.
         let mut cached = self.cached.lock().await;
-        if let Some(token) = cached.as_ref().filter(|token| token.fresh()) {
-            return Ok(token.jwt.clone());
+        if let Some(token) = cached.as_ref().filter(|token| !refresh && token.fresh()) {
+            return (self.identity.borrow().clone(), Ok(token.jwt.clone()));
         }
         *cached = None;
-        let reply = self
+        let token = self
             .target
             .request(json!({
                 "method": "credential.account_token",
@@ -61,19 +79,35 @@ impl AccountTokens {
                     Error::AccountInvalid
                 }
                 _ => Error::AccountTransient(None),
-            })?;
-        let token = decode(reply)?;
-        let bearer = token.jwt.clone();
-        *cached = Some(token);
-        Ok(bearer)
+            })
+            .and_then(decode);
+        let bearer = match token {
+            Ok(token) => {
+                self.observe_account(Some(&token.account));
+                let bearer = token.jwt.clone();
+                *cached = Some(token);
+                Ok(bearer)
+            }
+            Err(error) => {
+                if matches!(error, Error::AccountNotFound | Error::AccountAuthRequired) {
+                    self.observe_account(None);
+                }
+                Err(error)
+            }
+        };
+        (self.identity.borrow().clone(), bearer)
     }
-    /// A bearer fetched from the vault now, ignoring the cache, for the operator
-    /// check: it must report what the vault answers today, so a revoked grant
-    /// can't look healthy until a cached bearer expires. The result is cached
-    /// for later broker calls.
-    pub(super) async fn fresh_bearer(&self) -> Result<String, Error> {
-        self.cached.lock().await.take();
-        self.bearer().await
+
+    fn observe_account(&self, account: Option<&str>) {
+        self.identity.send_if_modified(|identity| {
+            if identity.account.as_deref() == account {
+                return false;
+            }
+            identity.account = account.map(Arc::from);
+            // A -> B -> A must still invalidate a reply from the first A.
+            identity.revision += 1;
+            true
+        });
     }
     pub(super) async fn invalidate(&self, bearer: &str) {
         let mut cached = self.cached.lock().await;

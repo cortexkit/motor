@@ -132,11 +132,15 @@ impl PoolFallbacks {
         );
     }
 }
+mod eligibility;
+use eligibility::OPERATION as ELIGIBILITY_OP;
+
 pub const OPERATIONS: &[&str] = &[
     "exec.run",
     "exec.attach",
     "exec.cancel",
     "exec.status",
+    ELIGIBILITY_OP,
     "workspace.prepare",
     "workspace.drop",
 ];
@@ -186,6 +190,7 @@ fn capabilities(config: Option<&Config>) -> CapabilityDeclarations {
         motor_protocol::RETURN_LARGE_CAPABILITY.into(),
         motor_protocol::SUBMISSION_KEY_CAPABILITY.into(),
         motor_protocol::PROGRESS_CAPABILITY.into(),
+        subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(),
         // Route admission uses the principal; attribution uses the session and
         // scope. Neither reads the bind identity's project fields, so the daemon
         // can omit them.
@@ -240,7 +245,7 @@ fn build_manifest(module_id: &str, config: Option<&Config>) -> ModuleManifest {
                 .iter()
                 .map(|name| ManagementOperation {
                     name: (*name).into(),
-                    kind: if *name == "exec.status" {
+                    kind: if matches!(*name, "exec.status" | ELIGIBILITY_OP) {
                         ManagementOperationKind::Query
                     } else {
                         ManagementOperationKind::Mutate
@@ -364,6 +369,7 @@ pub struct Handler {
     storage_gate: Option<Arc<tokio::sync::Semaphore>>,
     health_cache: Arc<Mutex<crate::health_cache::HealthCache>>,
     health_sampler: Arc<Mutex<crate::health_cache::Sampler>>,
+    eligibility: Arc<Mutex<eligibility::Eligibility>>,
     write_engram_catalog: bool,
 }
 
@@ -453,6 +459,7 @@ impl Handler {
             storage_gate: None,
             health_cache: Arc::new(Mutex::new(health_cache)),
             health_sampler: Arc::new(Mutex::new(crate::health_cache::Sampler::default())),
+            eligibility: Arc::default(),
             write_engram_catalog: false,
         }
     }
@@ -680,48 +687,46 @@ impl Handler {
         }
         let motor = self.motor.get().expect("storage initialized").clone();
         let cache = Arc::clone(&self.health_cache);
-        let tokens = self.account_tokens.clone();
-        let config = self.config.clone();
+        let account = eligibility::AccountSampler {
+            motor: motor.clone(),
+            tokens: self.account_tokens.clone(),
+            config: self.config.clone(),
+            health: Arc::clone(&cache),
+            eligibility: Arc::clone(&self.eligibility),
+            managed: self.managed.clone(),
+            module_handle: Arc::clone(&self.module_handle),
+            module_id: self.module_id.clone(),
+        };
         sampler.0 = Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(crate::health_cache::REFRESH_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_account_check = None;
-            loop {
-                interval.tick().await;
-                let jobs = tokio::time::timeout(
-                    crate::health_cache::SAMPLE_TIMEOUT,
-                    motor.machine_jobs_health(),
-                )
-                .await
-                .ok();
-                let now = tokio::time::Instant::now();
-                let account = if last_account_check.is_none_or(|at| {
-                    now.duration_since(at) >= crate::health_cache::ACCOUNT_REFRESH_INTERVAL
-                }) {
-                    last_account_check = Some(now);
-                    Some(
-                        tokio::time::timeout(
-                            crate::health_cache::SAMPLE_TIMEOUT,
-                            crate::hosted::check::check(tokens.as_ref(), &config),
-                        )
-                        .await
-                        .ok()
-                        .map(crate::health_cache::account_health),
+            let jobs = async {
+                let mut interval = tokio::time::interval(crate::health_cache::REFRESH_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    let jobs = tokio::time::timeout(
+                        crate::health_cache::SAMPLE_TIMEOUT,
+                        motor.machine_jobs_health(),
                     )
-                } else {
-                    None
-                };
-                let mut cache = cache.lock().unwrap();
-                cache.update(
-                    account.as_ref().map(Option::is_some),
-                    tokio::time::Instant::now(),
-                );
-                cache.jobs = jobs;
-                if let Some(account) = account {
-                    cache.account = account;
+                    .await
+                    .ok();
+                    let mut cache = cache.lock().unwrap();
+                    cache.update(None, tokio::time::Instant::now());
+                    cache.jobs = jobs;
                 }
-            }
+            };
+            tokio::join!(jobs, account.run());
         }));
+    }
+
+    fn eligibility_reply(&self) -> io::Result<HandlerOutcome> {
+        let identity = self.account_tokens.as_ref().map(|tokens| tokens.identity());
+        let revision = identity.as_ref().map_or(0, |identity| identity.revision);
+        response(
+            self.eligibility
+                .lock()
+                .unwrap()
+                .reply(revision, crate::storage::now_ms()),
+        )
     }
     fn attribution(&self, handle: RouteHandle, preset: Option<String>) -> Option<JobAttribution> {
         let routes = self.routes.lock().unwrap();
@@ -767,6 +772,15 @@ pub(crate) const HOSTED_TEST_UNAVAILABLE: &str = "motor_hosted_test_unavailable"
 /// retired and refused like any other module.
 fn is_prefrontal(module_id: &str) -> bool {
     module_id == "prefrontal"
+}
+
+fn is_desktop_route(request: &RouteBindRequest) -> bool {
+    matches!(request.principal, Some(Principal::Direct))
+        && request
+            .peer
+            .operator_app
+            .as_ref()
+            .is_some_and(|stamp| stamp.app == "alfonso-desktop")
 }
 
 fn direct_job_not_found(module_id: &str) -> HandlerOutcome {
@@ -1235,7 +1249,8 @@ impl ModuleHandler for Handler {
         match request.principal.as_ref() {
             Some(Principal::Reserved { module_id })
                 if module_id == "aft" || is_prefrontal(module_id) => {}
-            Some(Principal::Direct) if self.current_config().admit_direct_exec => {}
+            Some(Principal::Direct)
+                if self.current_config().admit_direct_exec || is_desktop_route(request) => {}
             Some(Principal::Direct) => {
                 return BindDecision::reject(
                     "motor_direct_refused",
@@ -1326,20 +1341,36 @@ impl ModuleHandler for Handler {
         let result = async {
             let envelope: Envelope = serde_json::from_slice(&body).map_err(io::Error::other)?;
             let config = self.current_config();
-            let principal = self
+            let (principal, desktop) = self
                 .routes
                 .lock()
                 .unwrap()
                 .get(&ctx.route_handle())
-                .and_then(|route| route.principal.clone());
+                .map_or((None, false), |route| {
+                    (route.principal.clone(), is_desktop_route(route))
+                });
+            if envelope.op == ELIGIBILITY_OP
+                && match principal.as_ref() {
+                    Some(Principal::Reserved { module_id }) => module_id == "aft",
+                    Some(Principal::Direct) => config.admit_direct_exec || desktop,
+                    _ => false,
+                }
+            {
+                return self.eligibility_reply();
+            }
             let module_id = match principal {
                 Some(Principal::Reserved { module_id }) => module_id,
-                // on_bind admits a direct route only while the switch is on;
-                // the check is repeated so a route bound under another
-                // configuration can't act.
+                // Only an enabled switch admits direct requests beyond the
+                // Desktop eligibility query, even on an already bound route.
                 Some(Principal::Direct) if config.admit_direct_exec => {
                     self.record_pool_fallback(&envelope.op, &body);
                     return self.handle_direct(ctx, envelope, config).await;
+                }
+                Some(Principal::Direct) if desktop => {
+                    return Ok(HandlerOutcome::Error {
+                        code: "motor_direct_refused".into(),
+                        message: format!("{} refuses direct binds", self.module_id),
+                    });
                 }
                 _ => {
                     return Ok(HandlerOutcome::Error {

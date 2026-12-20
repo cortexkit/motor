@@ -1,14 +1,27 @@
 use super::*;
 use crate::hosted::account::tests::{refusal, token, FakeVault};
 
-fn probe_jwt() -> String {
+pub(crate) fn probe_jwt(account: &str) -> String {
     let payload = motor_lease::base64url(
         &serde_json::to_vec(&serde_json::json!({
-            "aud": "cortexkit-runners", "account": "account", "iat": 1, "exp": u64::MAX,
+            "aud": "cortexkit-runners", "account": account, "iat": 1, "exp": u64::MAX,
         }))
         .unwrap(),
     );
     format!("secret-header.{payload}.secret-signature")
+}
+
+pub(crate) fn account_token(account: &str) -> serde_json::Value {
+    let mut reply = token(&probe_jwt(account));
+    reply["result"]["account"] = serde_json::json!(account);
+    reply
+}
+
+fn status_only(status: u16) -> Probe {
+    Probe {
+        status,
+        tenant: None,
+    }
 }
 
 #[tokio::test]
@@ -46,9 +59,12 @@ async fn hosted_check_returns_only_nonsecret_claims_with_switch_off() {
     let result = check_with_probe(
         Some(&vault.client()),
         &crate::Config::default(),
-        async |_| Some(200),
+        true,
+        false,
+        async |_| Some(status_only(200)),
     )
-    .await;
+    .await
+    .check;
     assert_eq!(result.status, "ok");
     let output = serde_json::to_string(&result).unwrap();
     for secret in [
@@ -71,30 +87,37 @@ async fn hosted_check_returns_only_nonsecret_claims_with_switch_off() {
 async fn hosted_check_probes_the_default_broker_used_by_jobs() {
     let config = crate::Config::default();
     assert!(config.broker_url.is_none());
-    let jwt = probe_jwt();
+    let jwt = probe_jwt("account");
     let vault = FakeVault::new(vec![Ok(token(&jwt))]);
     let expected = format!("{}/v1/tenant", motor_lease::ISSUER);
-    let result = check_with_probe(Some(&vault.client()), &config, async |request| {
-        let request = request.build().unwrap();
-        assert_eq!(request.url().as_str(), expected);
-        assert_eq!(request.method(), reqwest::Method::GET);
-        assert_eq!(request.headers()["authorization"], format!("Bearer {jwt}"));
-        assert!(request.body().is_none());
-        Some(200)
-    })
-    .await;
+    let result = check_with_probe(
+        Some(&vault.client()),
+        &config,
+        true,
+        false,
+        async |request| {
+            let request = request.build().unwrap();
+            assert_eq!(request.url().as_str(), expected);
+            assert_eq!(request.method(), reqwest::Method::GET);
+            assert_eq!(request.headers()["authorization"], format!("Bearer {jwt}"));
+            assert!(request.body().is_none());
+            Some(status_only(200))
+        },
+    )
+    .await
+    .check;
     assert_eq!(result.broker_status, Some(200));
 }
 
 #[tokio::test]
-async fn hosted_check_reads_tenant_status_without_parsing_the_body() {
+async fn hosted_check_keeps_tenant_status_when_the_body_is_unreadable() {
     let http = crate::hosted::test_http::Http::with_reply_bytes(|path, body| {
         assert_eq!(path, "/v1/tenant");
         assert!(body.is_null());
         (200, b"private-broker-text".to_vec())
     })
     .await;
-    let jwt = probe_jwt();
+    let jwt = probe_jwt("account");
     let vault = FakeVault::new(vec![Ok(token(&jwt))]);
     let config = crate::Config {
         runner_instance: "test".into(),
@@ -114,16 +137,76 @@ async fn hosted_check_reads_tenant_status_without_parsing_the_body() {
 #[tokio::test]
 async fn hosted_check_reports_broker_unavailability_without_refreshing() {
     for status in [Some(503), None] {
-        let vault = FakeVault::new(vec![Ok(token(&probe_jwt()))]);
+        let vault = FakeVault::new(vec![Ok(account_token("account"))]);
         let result = check_with_probe(
             Some(&vault.client()),
             &crate::Config::default(),
-            async |_| status,
+            true,
+            false,
+            async |_| status.map(status_only),
         )
-        .await;
+        .await
+        .check;
         assert_eq!(result.status, "ok");
         assert_eq!(result.broker_status, status);
         assert!(result.claims.is_some());
         assert_eq!(vault.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn eligibility_uses_only_a_200_boolean_for_the_bearer_tenant() {
+    use crate::hosted::test_http::Http;
+    use serde_json::json;
+
+    for (status, body, expected) in [
+        (
+            200,
+            json!({"tenant_id":"acct:account", "eligible":true, "extra":123}),
+            Some(true),
+        ),
+        (
+            200,
+            json!({"tenant_id":"acct:account", "eligible":false}),
+            Some(false),
+        ),
+        (200, json!({"tenant_id":"acct:account"}), None),
+        (
+            200,
+            json!({"tenant_id":"acct:other", "eligible":true}),
+            None,
+        ),
+        (
+            201,
+            json!({"tenant_id":"acct:account", "eligible":true}),
+            None,
+        ),
+        (
+            401,
+            json!({"tenant_id":"acct:account", "eligible":true}),
+            None,
+        ),
+    ] {
+        let http = Http::new(move |path, _| {
+            assert_eq!(path, "/v1/tenant");
+            (status, body.clone())
+        })
+        .await;
+        let vault = FakeVault::new(vec![
+            Ok(account_token("account")),
+            Ok(account_token("account")),
+        ]);
+        let config = crate::Config {
+            runner_instance: "test".into(),
+            broker_url: Some(http.url.clone()),
+            broker_token_source: crate::BrokerTokenSource::Fake,
+            ..Default::default()
+        };
+        let result = sample(Some(&vault.client()), &config, true).await;
+        assert_eq!(result.eligible, expected, "HTTP {status}");
+        assert_eq!(
+            http.requests.lock().unwrap().len(),
+            if status == 401 { 2 } else { 1 }
+        );
     }
 }

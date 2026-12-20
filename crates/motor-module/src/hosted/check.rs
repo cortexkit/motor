@@ -1,4 +1,7 @@
-use super::{account::AccountTokens, Error};
+use super::{
+    account::{AccountIdentity, AccountTokens},
+    Error,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -44,6 +47,44 @@ impl Check {
     }
 }
 
+pub(crate) struct Sample {
+    pub(crate) check: Check,
+    pub(crate) identity: AccountIdentity,
+    pub(crate) eligible: Option<bool>,
+}
+
+impl Sample {
+    fn refused(identity: AccountIdentity, error: Error) -> Self {
+        Self {
+            check: Check::refusal(error),
+            identity,
+            eligible: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Tenant {
+    tenant_id: String,
+    eligible: Option<bool>,
+}
+
+struct Probe {
+    status: u16,
+    tenant: Option<Tenant>,
+}
+
+async fn probe_tenant(request: reqwest::RequestBuilder) -> Option<Probe> {
+    let response = request.send().await.ok()?;
+    let status = response.status().as_u16();
+    let tenant = if status == 200 {
+        response.json().await.ok()
+    } else {
+        None
+    };
+    Some(Probe { status, tenant })
+}
+
 fn token_claims(token: &str) -> Option<Claims> {
     token
         .split('.')
@@ -61,73 +102,100 @@ fn token_claims(token: &str) -> Option<Claims> {
 // This check deliberately has no access to job storage or the hosted switch.
 // Only the vault mints the bearer; neither it nor broker response text is returned.
 pub(crate) async fn check(tokens: Option<&Arc<AccountTokens>>, config: &crate::Config) -> Check {
-    check_with_probe(tokens, config, async |request| {
-        request
-            .send()
-            .await
-            .ok()
-            .map(|reply| reply.status().as_u16())
-    })
-    .await
+    check_with_probe(tokens, config, true, false, probe_tenant)
+        .await
+        .check
+}
+
+pub(crate) async fn sample(
+    tokens: Option<&Arc<AccountTokens>>,
+    config: &crate::Config,
+    refresh: bool,
+) -> Sample {
+    check_with_probe(tokens, config, refresh, true, probe_tenant).await
 }
 
 async fn check_with_probe(
     tokens: Option<&Arc<AccountTokens>>,
     config: &crate::Config,
-    probe: impl AsyncFn(reqwest::RequestBuilder) -> Option<u16>,
-) -> Check {
+    refresh: bool,
+    discard_stale: bool,
+    probe: impl AsyncFn(reqwest::RequestBuilder) -> Option<Probe>,
+) -> Sample {
     let Some(tokens) = tokens else {
-        return Check::refusal(Error::AccountNotFound);
+        return Sample::refused(AccountIdentity::default(), Error::AccountNotFound);
     };
-    let mut token = match tokens.fresh_bearer().await {
+    let mut changes = tokens.subscribe_identity();
+    let observed = changes.borrow().clone();
+    if !refresh && observed.account.is_none() {
+        return Sample::refused(observed, Error::AccountNotFound);
+    }
+    let (mut identity, bearer) = tokens.fetch(refresh).await;
+    let mut token = match bearer {
         Ok(token) => token,
-        Err(error) => return Check::refusal(error),
+        Err(error) => return Sample::refused(identity, error),
     };
     let Some(mut claims) = token_claims(&token) else {
-        return Check::refusal(Error::AccountInvalid);
+        return Sample::refused(identity, Error::AccountInvalid);
     };
     let url = super::effective_broker_url(config);
-    let broker_status = match super::http_client_builder()
+    let mut reply = None;
+    if let Ok(client) = super::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(super::account::BROKER_TIMEOUT)
         .build()
     {
-        Ok(client) => {
-            let mut status = None;
-            for attempt in 0..2 {
-                status = probe(
-                    client
-                        .get(format!("{}/v1/tenant", url.trim_end_matches('/')))
-                        .bearer_auth(&token),
-                )
-                .await;
-                if status != Some(401) {
-                    break;
+        for attempt in 0..2 {
+            let request = client
+                .get(format!("{}/v1/tenant", url.trim_end_matches('/')))
+                .bearer_auth(&token);
+            reply = tokio::select! {
+                biased;
+                _ = changes.wait_for(|current| current.revision != identity.revision), if discard_stale => {
+                    return Sample::refused(identity, Error::AccountInvalid);
                 }
-                tokens.invalidate(&token).await;
-                if attempt == 1 {
-                    return Check::refusal(Error::AccountInvalid);
-                }
-                token = match tokens.bearer().await {
-                    Ok(token) => token,
-                    Err(error) => return Check::refusal(error),
-                };
-                claims = match token_claims(&token) {
-                    Some(claims) => claims,
-                    None => return Check::refusal(Error::AccountInvalid),
-                };
+                reply = probe(request) => reply,
+            };
+            if reply.as_ref().map(|reply| reply.status) != Some(401) {
+                break;
             }
-            status
+            tokens.invalidate(&token).await;
+            if attempt == 1 {
+                return Sample::refused(identity, Error::AccountInvalid);
+            }
+            let (current, bearer) = tokens.fetch(false).await;
+            identity = current;
+            token = match bearer {
+                Ok(token) => token,
+                Err(error) => return Sample::refused(identity, error),
+            };
+            claims = match token_claims(&token) {
+                Some(claims) => claims,
+                None => return Sample::refused(identity, Error::AccountInvalid),
+            };
         }
-        Err(_) => None,
-    };
-    Check {
-        status: "ok".into(),
-        retry_after_ms: None,
-        claims: Some(claims),
-        broker_status,
+    }
+    let eligible = reply
+        .as_ref()
+        .filter(|reply| reply.status == 200)
+        .and_then(|reply| reply.tenant.as_ref())
+        .filter(|tenant| {
+            identity.account.as_deref().is_some_and(|account| {
+                claims.account == account && tenant.tenant_id.strip_prefix("acct:") == Some(account)
+            })
+        })
+        .and_then(|tenant| tenant.eligible);
+    Sample {
+        check: Check {
+            status: "ok".into(),
+            retry_after_ms: None,
+            claims: Some(claims),
+            broker_status: reply.map(|reply| reply.status),
+        },
+        identity,
+        eligible,
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1245,6 +1245,7 @@ fn manifest_advertises_exact_capability_and_all_operations() {
             "exec-remote-return/v3",
             "exec-remote-submission-key/v1",
             "exec-remote-progress/v1",
+            "operator-app/v1",
             "bind-no-project/v1"
         ])
     );
@@ -1252,6 +1253,11 @@ fn manifest_advertises_exact_capability_and_all_operations() {
     for name in crate::module::OPERATIONS {
         assert!(bytes.contains(name));
     }
+    assert!(value["provides"][0]["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|op| { op["name"] == "remote_builds.eligibility" && op["kind"] == "query" }));
     assert!(!value["provides"]
         .as_array()
         .unwrap()

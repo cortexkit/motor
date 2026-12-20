@@ -28,7 +28,7 @@ components. They do not ship in this repository.
   publishes settings-dependent capabilities in a catalog update and becomes
   ready once it has applied its first settings view and opened storage.
 - Operations: `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`,
-  `workspace.prepare` and `workspace.drop`.
+  `workspace.prepare`, `workspace.drop` and `remote_builds.eligibility`.
 - Requires SubC daemon **0.36.35 or newer**. The module uses subc-client-rs
   0.32.4 with subc-protocol 0.33.0, subc-transport 0.14.0 and subc-os 0.1.19.
   Install through the ck-motor card placed by SubC; replacing the binary does
@@ -307,10 +307,11 @@ operation separately. Binding to the module grants nothing by itself.
 
 | Caller | Allowed operations |
 | --- | --- |
-| AFT, the agent tool (`reserved:aft`) | `exec.run`, `exec.attach`, `exec.cancel`, `exec.status` |
+| AFT, the agent tool (`reserved:aft`) | `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`, `remote_builds.eligibility` |
 | The CortexKit core (`reserved:prefrontal`) | `workspace.prepare`, `workspace.drop` |
-| A direct local caller, when `admit_direct_exec` is on | `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds |
-| Any other reserved principal, including the core's retired id `reserved:prefrontal-core`, and any direct, unverified or absent principal | Nothing; refused by name |
+| A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds |
+| A direct connection the daemon verified as the CortexKit desktop app, when `admit_direct_exec` is off | `remote_builds.eligibility` only |
+| Any other reserved principal, including the core's retired id `reserved:prefrontal-core`, and any other direct, unverified or absent principal | Nothing; refused by name |
 
 Tests (`crates/motor-module/tests/it/placement.rs`): `aft_bind_is_admitted`,
 `direct_bind_is_refused_by_name_even_when_harness_claims_aft`,
@@ -320,6 +321,23 @@ Tests (`crates/motor-module/tests/it/placement.rs`): `aft_bind_is_admitted`,
 `removed_runner_health_is_refused_like_an_unknown_operation`,
 `other_reserved_principals_are_refused_at_bind`,
 `retired_core_id_is_refused_at_bind`.
+
+### Remote Builds eligibility
+
+`remote_builds.eligibility` is a display-only status query with no parameters.
+It reads the last in-memory sample from the five-minute account health probe,
+which also checks promptly when the vault reports a different account. It does
+not start jobs, reserve capacity, change settings, or check fleet capacity.
+The reply contains `eligible` (`true`, `false` or `null`), `checked_at_ms` and
+`valid_until_ms` (Unix milliseconds, 11 minutes apart), and `account_ref` (a
+per-computer pseudonym, never the account ID; `null` when unavailable). A check
+in progress for a new account returns no eligibility or account reference until
+the new sample is ready. `eligible` is `null` without confirmation from a
+successful tenant read for the current account, or after `valid_until_ms`.
+Clients watching the catalog can re-read the query when the module publishes
+an update; the update does not change the module's capabilities.
+
+### Health
 
 The daemon's `health.check` reads an in-memory snapshot; it never connects to a
 runner or broker itself. The background sampler runs bounded job-status and

@@ -277,6 +277,89 @@ async fn direct_bind_is_refused_by_name_even_when_harness_claims_aft() {
     assert!(error["message"].as_str().unwrap().contains("direct"));
     rig.stop().await;
 }
+
+async fn bind_stamped_app(rig: &mut Rig, app: &str) -> Frame {
+    send(
+        &mut rig.daemon,
+        FrameType::Request,
+        0,
+        2,
+        json!({
+            "op":"route.bind", "route_channel":7, "epoch":1,
+            "target":{"kind":"management_surface", "module_id":"ck-motor"},
+            "identity":{"project_root":"/repo", "harness":"aft", "session":"session-42"},
+            "principal":{"kind":"direct"},
+            "operator_app":{"app":app,"pid":42},
+        }),
+    )
+    .await;
+    receive(&mut rig.daemon).await
+}
+
+#[tokio::test]
+async fn stamped_desktop_direct_route_only_reads_eligibility_when_direct_exec_is_off() {
+    let mut rig = Rig::new().await;
+    assert_eq!(
+        bind_stamped_app(&mut rig, "alfonso-desktop")
+            .await
+            .header
+            .ty,
+        FrameType::Response
+    );
+    let response = rig.request("remote_builds.eligibility", json!({})).await;
+    assert_eq!(response.header.ty, FrameType::Response);
+    let reply: Value = serde_json::from_slice(&response.body).unwrap();
+    assert!(reply.get("eligible").unwrap().is_null());
+    assert!(reply.get("account_ref").unwrap().is_null());
+    assert_eq!(
+        reply["valid_until_ms"].as_u64().unwrap() - reply["checked_at_ms"].as_u64().unwrap(),
+        660_000
+    );
+
+    for op in [
+        "exec.run",
+        "exec.status",
+        "hosted.check",
+        "workspace.prepare",
+        "unknown",
+    ] {
+        let response = rig.request(op, json!({})).await;
+        assert_eq!(response.header.ty, FrameType::Error, "{op}");
+        let error: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(error["code"], "motor_direct_refused", "{op}");
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn another_operator_app_stamp_does_not_admit_a_direct_route() {
+    let mut rig = Rig::new().await;
+    let response = bind_stamped_app(&mut rig, "other-app").await;
+    assert_eq!(response.header.ty, FrameType::Error);
+    let error: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(error["code"], "motor_direct_refused");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn reserved_aft_can_read_eligibility_but_reserved_core_cannot() {
+    for (principal, expected) in [(aft(), FrameType::Response), (core(), FrameType::Error)] {
+        let mut rig = Rig::new().await;
+        assert_eq!(
+            rig.bind(principal, Value::Null).await.header.ty,
+            FrameType::Response
+        );
+        assert_eq!(
+            rig.request("remote_builds.eligibility", json!({}))
+                .await
+                .header
+                .ty,
+            expected
+        );
+        rig.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn unverified_and_absent_principals_are_refused() {
     for principal in [json!({"kind":"unverified"}), Value::Null] {
