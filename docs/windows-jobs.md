@@ -339,42 +339,38 @@ fetch/build then runs only inside the offline VM. Tests:
 `windows_backend_rejects_unsupported_manifests_but_accepts_cargo_config`, the
 local-registry cache tests, and the operator-only `-LocalRegistryOnly` proof.
 
-5.2. A workspace without a root Cargo.lock skips local-registry preparation and
-can start a job without Cargo dependencies. When a lockfile is present, crates.io
-registry packages must have a locked checksum. Git dependencies must be present
-in the job's uploaded bundles
-and are rewritten to their local mirror inside the VM. Before the caller command,
-the unprivileged guest job runs locked Cargo fetches for transferred workspaces
-with lockfiles, using only file-protocol Git rewrites and the staged local
-registry. These fetches temporarily disable Cargo's offline switch: Cargo refuses
-even a local Git rewrite until its own `git/db` has the locked commit. The VM
-still has no network adapter. A nested folder counts as its own workspace when
-its manifest declares `[workspace]` or no enclosing manifest does; a package
-inside an enclosing workspace, such as a vendored crate wired in through
-`[patch]`, is skipped even when it carries a lockfile. Nested fetch failures warn
-without suppressing the caller command; any missing required dependency then
-fails that offline command.
-The caller command retains `CARGO_NET_OFFLINE=true`. Test:
-`tagged_git_mirror_reaches_cargo_build_offline_locked`. Path dependencies must
-resolve inside the transferred snapshots. An alternate registry, undeclared Git
-source, or outside path dependency is refused before VM start with its source
-named. A repository's own `.cargo/config.toml` is allowed: Cargo's project config
-has higher precedence than the runner's Cargo-home source replacement, so a repo
-may use its own vendored or replacement source. Caller Cargo commands remain offline, and
-`--locked` keeps Cargo.lock unchanged and verifies package checksums. Test:
-`windows_backend_rejects_unsupported_manifests_but_accepts_cargo_config` and the
-operator-only local-registry qualification. Tests
-`windows_backend_without_lockfile_starts_without_preparing_local_registry` and
-`windows_backend_with_lockfile_prepares_local_registry_before_start` cover the
-optional-lockfile dispatch through job start. When preparing a root lockfile,
-nested Cargo.lock files are eligible only when both the lockfile and its
-Cargo.toml are tracked regular files; malformed nested locks are still skipped.
-The guest accepts absent runner Cargo/Git configuration for non-Cargo snapshots
-without inheriting service Git configuration. Test:
-`non_cargo_workspace_needs_no_local_registry_config`.
+5.2. Preparation checks the main checkout's root workspace and the nested
+workspace containing the job's working directory, if any. This includes their
+members and transitive path dependencies. Path dependencies must have tracked
+manifests inside the transferred snapshots, crates.io registry packages must
+have locked checksums, and locked Git dependencies must be in the job's uploaded
+bundles. A job with no Cargo lockfiles in its prepared workspaces can start
+without a local registry.
+
+On the Windows runner, `.cargo/config` and `.cargo/config.toml` at the working
+directory, at either workspace root, or at their ancestors in the checkout may
+not define sources or registries that override the runner's Cargo-home config.
+Other repository Cargo settings, such as `[build]`, are allowed. The Linux/QEMU
+host fetch runs outside the snapshots and does not load their Cargo configs.
+
+Other nested workspaces in the main checkout with a tracked `Cargo.toml` and
+`Cargo.lock` are prepared when they pass the same checks, including the Cargo
+source config checks that apply at their root on the Windows runner. A failure
+skips that workspace with a warning instead of refusing the job. A sibling crate
+can be a path dependency, but preparation does not fetch a sibling checkout's
+own workspaces or lockfiles.
+
+When Git bundles are present, the unprivileged guest runs locked Cargo fetches
+for the prepared workspaces before running the caller command. These fetches use
+file-only Git rewrites and the staged registry, temporarily disabling Cargo's
+offline switch so it can fill `git/db` from the local mirrors. The VM still has
+no network adapter. The caller command retains `CARGO_NET_OFFLINE=true`; Cargo
+fails there if it needs a dependency that was not prepared. `--locked` keeps
+`Cargo.lock` unchanged and verifies package checksums.
 
 5.3. Only the snapshot (`m/`) and selected Cargo-home members (`config.toml`,
-`local-registry/`, bundled `git-mirrors/` and its rewrite manifest) enter the VM,
+`local-registry/`, bundled `git-mirrors/` and its rewrite manifest, and the
+prepared Cargo manifest list) enter the VM,
 as a tar stream over the agent channel. The guest's Cargo home is the job user's
 profile `.cargo` directory. Tests:
 `windows_backend_tar_contains_only_m_and_selected_cargo_home_members` and the
