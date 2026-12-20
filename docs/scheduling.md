@@ -340,12 +340,15 @@ admission.
 An overlapping pressure pass skips the timer turn. Passes that evict nothing
 stay quiet; otherwise one summary records bytes freed, eviction count and free
 space before and after. Boat retains its separate reserve-file upkeep; macOS
-VM runners retain their fixed thresholds and admission-time cleanup instead
-of the timer. Below 40 GiB free, that cleanup deletes idle canonical checkouts,
-then kept build disks, then the preparation caches, stopping once 40 GiB is
-free. Build folders kept from before build disks go first, then build disks
+VM runners clean up at Run admission and again before reserving a VM slot,
+instead of using the timer. They delete idle canonical checkouts, then kept
+build disks, then the preparation caches until there is room for the remaining
+growth of running jobs' build disks, 128 GiB for each free slot, and 20 GiB to
+spare. Build folders kept from before build disks go first, then build disks
 least recently used first, with the one taking more host disk first among disks
 last used at the same moment. A checkout with a job in progress keeps its disk.
+Missing the eviction target logs a warning; Run admission still refuses if
+actual free space is below 20 GiB after eviction.
 Tests: `periodic_disk_pressure_evicts_idle_workspaces_while_a_job_runs_without_admission`,
 `periodic_disk_pressure_keeps_reclaiming_during_drain`,
 `periodic_disk_pressure_does_nothing_at_or_above_goal`,

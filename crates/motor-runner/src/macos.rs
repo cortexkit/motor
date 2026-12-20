@@ -30,8 +30,8 @@ mod source_seal;
 #[cfg(test)]
 pub(crate) use execution::tests::running_test_session;
 pub(crate) use execution::MacosBackend;
-pub(crate) use lifecycle::evict;
 pub(crate) use lifecycle::warm_disks;
+pub(crate) use lifecycle::{evict, eviction_target, DISK_FLOOR_BYTES};
 pub(crate) use lifecycle::{Runtime, VmConfig};
 #[cfg(test)]
 mod tests;

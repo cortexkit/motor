@@ -194,7 +194,7 @@ fn prepare(
     SetupPhase::new(setup.id, "vm_slot_wait").run(|| {
         // Prep never owns a VM slot. Both capacity observations and taking a slot
         // happen under the admission lock, after publication of the job's inputs.
-        while !runtime.admit(&config.state_root, &entry, vm.job_vms)? {
+        while !runtime.admit_with_disk_budget(config, &entry, &trees.mirrors)? {
             entry.check()?;
             std::thread::park_timeout(Duration::from_millis(10));
         }

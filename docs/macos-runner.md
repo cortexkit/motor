@@ -423,10 +423,11 @@ only held while the volume was mounted at `target/` itself.
   so this can also happen once after a disk was nearly full and later emptied.
   Test: `nearly_full_kept_disk_is_set_aside_at_ninety_percent_allocated`
   (`crates/motor-runner/src/macos/execution_tests.rs`).
-- **Eviction.** Below 40 GiB free on the state volume, admission-time cleanup
-  deletes build disks least recently used first, measured by the host disk they
-  take, not their 128 GiB apparent size; a disk whose checkout has a job in
-  progress is kept. See [scheduling](scheduling.md).
+- **Eviction.** Before taking a VM slot, the runner aims to leave 20 GiB free
+  after allowing for the remaining growth of running jobs' build disks and
+  128 GiB for each free slot. It deletes the least recently used idle build disks
+  first and warns if it cannot make enough room; a checkout with a job in
+  progress keeps its disk (see [scheduling](scheduling.md)).
 - **Migration.** A build folder kept by an older runner (`targets/<key>`) is
   never converted. The checkout's first job on a build disk builds cold, and the
   old folder is deleted when that job's disk is published. Eviction deletes old
@@ -781,7 +782,7 @@ they are not portable tests and are not run by ordinary crate tests:
 ### Audit limits retained deliberately
 
 There are no quotas on the read-write shares, boot-clone growth, quarantine or
-root guest output spools. The 20/40 GiB admission/eviction floors are host-wide
+root guest output spools. The admission floor and eviction target are host-wide
 pressure policy, not per-job byte limits; a hostile job can still consume state
 volume space. Operators must monitor the volume and quarantined inventories.
 

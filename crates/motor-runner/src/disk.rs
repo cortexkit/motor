@@ -2557,7 +2557,7 @@ impl Runner {
 
     pub(super) fn periodic_disk_pressure_enabled(&self) -> bool {
         // Boat retains reserve upkeep; macOS VMs have their own fixed
-        // thresholds and admission-time cleanup in macos::evict.
+        // admission-time disk budget and cleanup in macos::evict.
         !self.core.config.boat_profile
             && !self.core.config.macos_instance()
             && (self.core.config.tenant_vm || self.core.config.free_space_eviction_bytes.is_some())

@@ -1041,8 +1041,8 @@ impl Config {
                     .ok_or_else(|| invalid("--backend macos-vm requires --vm-config <file>"))?,
             )?));
             self.max_weight = vm.job_vms * tenant_admission::VM_VCPUS;
-            self.free_space_floor_bytes = 20 << 30;
-            self.free_space_eviction_bytes = Some(40 << 30);
+            self.free_space_floor_bytes = crate::macos::DISK_FLOOR_BYTES;
+            self.free_space_eviction_bytes = Some(crate::macos::eviction_target(vm.job_vms));
             self.workspace_roots = vec![self.state_root.clone()];
             self.owned_workspace_roots = vec![self.state_root.clone()];
             self.isolate_jobs = false;

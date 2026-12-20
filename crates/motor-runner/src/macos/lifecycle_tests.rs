@@ -430,6 +430,116 @@ fn vm_config_text(setting: &str) -> String {
     text
 }
 
+fn slot_config(root: &Path, job_vms: u32) -> Config {
+    let mut config = Config::new(root.to_path_buf(), "macos");
+    config.macos = Some(Arc::new(
+        toml::from_str(&vm_config_text(&format!("job_vms = {job_vms}"))).unwrap(),
+    ));
+    config.free_space_probe = Arc::new(|_| Ok(u64::MAX));
+    config
+}
+
+impl Runtime {
+    fn admit(&self, root: &Path, entry: &Entry, job_vms: u32) -> io::Result<bool> {
+        self.admit_with_disk_budget(&slot_config(root, job_vms), entry, &root.join("mirrors"))
+    }
+}
+
+fn kept_disk(root: &Path, workspace: &str, seconds: u64) -> PathBuf {
+    let path = root.join("targets").join(image(workspace));
+    write_build_disk(&path, b"");
+    File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+    path
+}
+
+#[test]
+fn disk_eviction_reserves_one_build_disk_per_free_vm_slot() {
+    for (job_vms, evicted) in [(1, 1), (2, 3)] {
+        let scratch = ScratchDir::new("macos-free-slot-budget");
+        let root = scratch.join("state");
+        let mirrors = root.join("mirrors");
+        std::fs::create_dir_all(&mirrors).unwrap();
+        let disks: Vec<_> = (0..4)
+            .map(|i| kept_disk(&root, &format!("/Users/motor/repo{i}"), 1_000 + i))
+            .collect();
+        let mut config = slot_config(&root, job_vms);
+        let candidates = disks.clone();
+        config.free_space_probe = Arc::new(move |_| {
+            let mut free_gib = 140;
+            for (disk, reclaimed_gib) in candidates.iter().zip([8, 64, 64, 64]) {
+                if !disk.exists() {
+                    free_gib += reclaimed_gib;
+                }
+            }
+            Ok(free_gib << 30)
+        });
+        assert!(evict(&config, mirrors).unwrap().is_none());
+        for (i, disk) in disks.iter().enumerate() {
+            assert_eq!(disk.exists(), i >= evicted, "{job_vms} slots, disk {i}");
+        }
+    }
+}
+
+#[test]
+fn vm_slot_admission_reserves_live_disk_growth_without_evicting_its_checkout() {
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = ScratchDir::new("macos-live-disk-budget");
+    let root = scratch.join("state");
+    let mirrors = root.join("mirrors");
+    std::fs::create_dir_all(&mirrors).unwrap();
+    let host = Arc::new(Fake::default());
+    let runtime = new_runtime(host.clone());
+    let mut config = slot_config(&root, 2);
+    let running = begin(&runtime, &root, 0);
+    runtime.workspace(&root, &running).unwrap();
+    assert!(runtime
+        .admit_with_disk_budget(&config, &running, &mirrors)
+        .unwrap());
+    let disk = running
+        .owned
+        .lock()
+        .unwrap()
+        .record
+        .paths
+        .clone
+        .join(BUILD_DISK);
+    write_build_disk(&disk, &vec![1; 1 << 20]);
+    boot(&runtime, &host, &root, &running, 100);
+
+    let kept = kept_disk(&root, "/Users/motor/repo0", 1_000);
+    let oldest_idle = kept_disk(&root, "/Users/motor/idle-old", 2_000);
+    let newest_idle = kept_disk(&root, "/Users/motor/idle-new", 3_000);
+    let allocated = disk.metadata().unwrap().blocks() * 512;
+    assert!(allocated > 0);
+    let at_budget = (276 << 30) - allocated;
+    let reclaimed = oldest_idle.clone();
+    config.free_space_probe = Arc::new(move |_| Ok(at_budget - u64::from(reclaimed.exists())));
+
+    let next = begin(&runtime, &root, 1);
+    assert!(runtime
+        .admit_with_disk_budget(&config, &next, &mirrors)
+        .unwrap());
+    assert!(kept.exists(), "a running checkout's kept disk was evicted");
+    assert!(
+        !oldest_idle.exists(),
+        "the oldest idle disk was not evicted"
+    );
+    assert!(newest_idle.exists(), "the pass evicted beyond its target");
+
+    runtime.finish(&root, &next);
+    std::fs::remove_file(newest_idle).unwrap();
+    config.free_space_probe = Arc::new(|_| Ok(100 << 30));
+    let next = begin(&runtime, &root, 2);
+    assert!(runtime
+        .admit_with_disk_budget(&config, &next, &mirrors)
+        .unwrap());
+    assert!(kept.exists());
+}
+
 #[test]
 fn vm_config_rejects_job_vm_counts_outside_one_or_two() {
     let scratch = ScratchDir::new("macos-vm-config");

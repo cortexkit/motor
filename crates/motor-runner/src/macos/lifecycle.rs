@@ -5,7 +5,7 @@ use crate::{
     engine::Config,
     storage::{atomic_json, invalid},
 };
-use motor_macvm::{JobHelper, ProcessIdentity};
+use motor_macvm::{JobHelper, ProcessIdentity, BUILD_DISK, BUILD_DISK_SIZE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,6 +22,11 @@ use std::{
 use uuid::Uuid;
 
 const MAX_JOB_VMS: u32 = 2;
+pub(crate) const DISK_FLOOR_BYTES: u64 = 20 << 30;
+
+pub(crate) fn eviction_target(free_slots: u32) -> u64 {
+    DISK_FLOOR_BYTES + u64::from(free_slots) * BUILD_DISK_SIZE
+}
 
 fn default_job_vms() -> u32 {
     MAX_JOB_VMS
@@ -531,7 +536,34 @@ impl Runtime {
             record.slot.map(|_| record.id)
         })
     }
-    pub(super) fn admit(&self, root: &Path, entry: &Entry, job_vms: u32) -> io::Result<bool> {
+    // Both callers hold admission.lock, so no new slot can be reserved while
+    // eviction measures the existing disks and reclaims space for free slots.
+    fn evict_for_slots(&self, config: &Config, mirrors: PathBuf, job_vms: u32) -> io::Result<u64> {
+        let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
+        let mut free_slots = job_vms;
+        let mut committed_growth = 0;
+        for entry in jobs {
+            let record = entry.owned.lock().unwrap().record.clone();
+            if record.slot.is_some() {
+                free_slots = free_slots.saturating_sub(1);
+                committed_growth += remaining_build_disk_growth(&record);
+            }
+        }
+        evict_to_target(
+            config,
+            mirrors,
+            eviction_target(free_slots),
+            committed_growth,
+        )
+    }
+    pub(super) fn admit_with_disk_budget(
+        &self,
+        config: &Config,
+        entry: &Entry,
+        mirrors: &Path,
+    ) -> io::Result<bool> {
+        let root = &config.state_root;
+        let job_vms = configured_job_vms(config)?;
         let limit = job_vms as usize;
         let _admission =
             control(entry.cancel.clone()).lock(&root.join("macvm-locks/admission.lock"))?;
@@ -552,6 +584,8 @@ impl Runtime {
         if in_use >= limit {
             return Ok(false);
         }
+        // Staging or other jobs may have used space since the Run request was admitted.
+        self.evict_for_slots(config, mirrors.to_path_buf(), job_vms)?;
         for slot in 0..limit {
             let file = lock_file(&root.join("macvm-locks").join(format!("slot-{slot}.lock")))?;
             match fs2::FileExt::try_lock_exclusive(&file) {
@@ -1049,14 +1083,62 @@ fn lock_file(path: &Path) -> io::Result<File> {
     }
 }
 
+fn configured_job_vms(config: &Config) -> io::Result<u32> {
+    config
+        .macos
+        .as_ref()
+        .map(|vm| vm.job_vms)
+        .ok_or_else(|| invalid("missing macOS VM config"))
+}
+
+fn remaining_build_disk_growth(record: &Record) -> u64 {
+    if record.stop_proven && record.proof_version == RELEASE_PROOF_VERSION {
+        return 0;
+    }
+    // A reserved slot may not have a build disk yet. Budget the whole image
+    // unless the writable job clone (not the kept image) has allocated space.
+    // On APFS, that allocation can include blocks shared with the kept image.
+    // Overwriting those blocks can use more host space than this budget counts.
+    let allocated = Dir::open(&record.paths.clone, false)
+        .and_then(|clone| clone.stat(BUILD_DISK.as_ref()))
+        .ok()
+        .filter(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFREG)
+        .map_or(0, |stat| {
+            u64::try_from(stat.st_blocks)
+                .unwrap_or(0)
+                .saturating_mul(512)
+        });
+    BUILD_DISK_SIZE.saturating_sub(allocated)
+}
+
 pub(crate) fn evict(
     config: &Config,
     mirrors: PathBuf,
 ) -> io::Result<Option<motor_protocol::RunnerDiskFull>> {
+    let job_vms = configured_job_vms(config)?;
+    let _admission = control(Cancellation::default())
+        .lock(&config.state_root.join("macvm-locks/admission.lock"))?;
+    let free = config
+        .macos_runtime
+        .evict_for_slots(config, mirrors, job_vms)?;
+    Ok(
+        (free < DISK_FLOOR_BYTES).then_some(motor_protocol::RunnerDiskFull {
+            free_bytes: free,
+            floor_bytes: DISK_FLOOR_BYTES,
+        }),
+    )
+}
+
+fn evict_to_target(
+    config: &Config,
+    mirrors: PathBuf,
+    target: u64,
+    committed_growth: u64,
+) -> io::Result<u64> {
     let root = &config.state_root;
     let probe = || (config.free_space_probe)(root);
-    let floor = 20 << 30;
-    if probe()? < 40 << 30 {
+    let goal = target + committed_growth;
+    if probe()? < goal {
         let staging = staging(config, mirrors)?;
         let mut candidates = Vec::new();
         fn canonical(
@@ -1085,7 +1167,7 @@ pub(crate) fn evict(
         }
         canonical(&root.join("canonical"), "", &mut candidates)?;
         for (path, logical) in candidates {
-            if probe()? >= 40 << 30 {
+            if probe()? >= goal {
                 break;
             }
             let lock = lock_file(&staging.path_lock(&logical))?;
@@ -1095,7 +1177,7 @@ pub(crate) fn evict(
         }
         if let Ok(targets) = Dir::open(&root.join("targets"), false) {
             for store in eviction_order(build_stores(&targets)?) {
-                if probe()? >= 40 << 30 {
+                if probe()? >= goal {
                     break;
                 }
                 // A running job holds its checkout's lock for its whole life,
@@ -1119,7 +1201,7 @@ pub(crate) fn evict(
                 }
             }
         }
-        if probe()? < 40 << 30 {
+        if probe()? < goal {
             let lock = lock_file(&root.join("prep.lock"))?;
             if let Ok(_lock) = ScopedLock::try_exclusive(lock) {
                 let state = Dir::open(root, false)?;
@@ -1129,10 +1211,15 @@ pub(crate) fn evict(
         }
     }
     let free = probe()?;
-    Ok((free < floor).then_some(motor_protocol::RunnerDiskFull {
-        free_bytes: free,
-        floor_bytes: floor,
-    }))
+    if free < goal {
+        tracing::warn!(
+            free_bytes = free,
+            committed_growth_bytes = committed_growth,
+            target_free_bytes = goal,
+            "macOS eviction could not reserve space for build disks"
+        );
+    }
+    Ok(free)
 }
 pub(super) fn remove(path: &Path) -> io::Result<()> {
     match Dir::open(
