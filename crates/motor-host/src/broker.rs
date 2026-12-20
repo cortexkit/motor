@@ -54,6 +54,9 @@ pub struct Sender {
     endpoint: String,
     in_flight: Option<Request>,
     last_closed_subjects: std::collections::BTreeSet<String>,
+    /// Whether the last accepted heartbeat reported a reservation, so the
+    /// log shows when a reservation starts and ends.
+    reservation_reported: bool,
     /// Consecutive failed attempts, which set how long the next one waits.
     failures: u32,
     /// No request is sent before this time after a failure.
@@ -113,6 +116,7 @@ impl Sender {
                 .build()?,
             in_flight: None,
             last_closed_subjects: Default::default(),
+            reservation_reported: false,
             failures: 0,
             retry_at_ms: 0,
             metrics: None,
@@ -181,6 +185,9 @@ impl Sender {
             }
             return Ok(());
         };
+        // The reservation flag and free capacity actually signed into this
+        // heartbeat, logged once the broker accepts it.
+        let mut reported = None;
         let (headers, body) = {
             let mut host = self.runtime.host.lock().expect("host lock");
             // Erasure describes current state, not the queued heartbeat's age.
@@ -200,6 +207,11 @@ impl Sender {
                     heartbeat.reservation_active = reservation_active;
                     sent.body = serde_json::to_vec(&heartbeat)?;
                 }
+                reported = Some((
+                    heartbeat.reservation_active,
+                    heartbeat.free_vcpus,
+                    heartbeat.free_mem_mib,
+                ));
             }
             // Waiting for the host lock can outlast the broker's timestamp window.
             let headers = sign_request(
@@ -282,6 +294,19 @@ impl Sender {
                     // Timestamp receipt, not send time: an update must wait for
                     // the broker's acknowledgement after the drain was set.
                     host.broker_heartbeat_at_ms = Some(crate::server::unix_ms());
+                }
+                if let Some((active, free_vcpus, free_mem_mib)) = reported {
+                    // Only a macOS host holding a reservation sets the flag, so
+                    // other hosts never log this.
+                    if active || self.reservation_reported {
+                        tracing::info!(
+                            reservation_active = active,
+                            free_vcpus,
+                            free_mem_mib,
+                            "host_reservation_reported"
+                        );
+                    }
+                    self.reservation_reported = active;
                 }
                 self.closed_accounts(&body, now_ms);
             }
