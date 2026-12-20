@@ -966,7 +966,7 @@ async fn grant_after_cancel_before_connect_finishes_cancelled_once() {
 }
 
 #[tokio::test]
-async fn cancel_after_connect_before_run_failure_finishes_lost_once() {
+async fn cancel_delivery_failure_before_run_reports_cancelled_and_finishes_lost_once() {
     let h = Harness::new(Branch::BeforeRun).await;
     let job = Job::start(&h).await;
     let id = job.stream.job_id;
@@ -974,10 +974,10 @@ async fn cancel_after_connect_before_run_failure_finishes_lost_once() {
     h.gates.have.notified().await;
     job.motor.cancel(CancelRequest::new(id)).await.unwrap();
     h.gates.have_reply.notify_one();
-    assert!(
-        job.owner.await.unwrap().is_err(),
-        "the pre-Run cancel connection fails"
-    );
+    job.owner.await.unwrap().unwrap();
+    let terminal = terminal(job.stream).await;
+    assert_eq!(terminal.outcome, Outcome::Cancelled);
+    assert_eq!(terminal.ran, Some(Ran::None));
     job.motor.wait_hosted_cleanup(id).await;
     assert_eq!(h.runner.runs.load(Ordering::SeqCst), 0);
     assert!(!job

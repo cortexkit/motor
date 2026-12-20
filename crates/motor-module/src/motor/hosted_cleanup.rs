@@ -22,16 +22,23 @@ impl Default for Cleanup {
 }
 
 impl Motor {
+    pub(super) fn retain_cancelled_before_run(&self, id: Uuid) -> io::Result<TerminalRecord> {
+        let terminal = TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0)
+            .with_ran(Ran::None)
+            .with_refusal_detail("cancelled before the Run was sent");
+        self.storage
+            .hosted_update(id, |state| state.terminal = Some(terminal.clone()))?;
+        self.storage.local_terminal(terminal.clone())?;
+        Ok(terminal)
+    }
+
     pub(super) async fn cancel_hosted_before_run(
         &self,
         id: Uuid,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
     ) -> io::Result<()> {
         // Only the submission owner calls this, before it can send any Run frame.
-        let terminal = TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None);
-        self.storage
-            .hosted_update(id, |state| state.terminal = Some(terminal.clone()))?;
-        self.storage.local_terminal(terminal.clone())?;
+        let terminal = self.retain_cancelled_before_run(id)?;
         if let Some(state) = self.hosted_state(id).filter(|state| {
             state
                 .placement

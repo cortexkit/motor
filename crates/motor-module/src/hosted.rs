@@ -245,6 +245,13 @@ impl HostedJobState {
         self.run_delivery.is_sent()
     }
 
+    pub(crate) fn run_proven_unsent(&self) -> bool {
+        matches!(
+            self.run_delivery,
+            RunDelivery::Unsent | RunDelivery::RecoveredUnsent
+        )
+    }
+
     pub(crate) fn mark_run_sent(&mut self) {
         self.run_delivery = RunDelivery::Sent;
         self.runner_full_rebook = false;

@@ -268,7 +268,7 @@ impl Job {
             && self
                 .hosted
                 .as_ref()
-                .is_some_and(|hosted| hosted.finish_done && !hosted.run_sent())
+                .is_some_and(|hosted| hosted.finish_done && hosted.run_proven_unsent())
     }
     fn needs_unstarted_hosted_terminal(&self) -> bool {
         let terminals = [
@@ -278,7 +278,7 @@ impl Job {
         ];
         self.resume.is_none()
             && self.build_server_job_id.is_none()
-            && self.hosted.as_ref().is_some_and(|s| !s.run_sent())
+            && self.hosted.as_ref().is_some_and(|s| s.run_proven_unsent())
             && (self.settled_before_run() || terminals.iter().any(Option::is_some))
             && terminals.into_iter().flatten().all(|terminal| {
                 matches!(
@@ -292,7 +292,7 @@ impl Job {
             return;
         }
         // Run is journaled before sending its frame. Once the submission ends,
-        // an unset flag proves nothing ran, even if broker settlement fails.
+        // an explicit false proves nothing ran, even if broker settlement fails.
         let terminal = TerminalRecord::new(
             id,
             Outcome::RefusedBeforeStart {
@@ -781,7 +781,7 @@ impl Storage {
             |s| {
                 s.jobs.get(&id).is_some_and(|job| {
                     job.build_server_job_id.is_none()
-                        && job.hosted.as_ref().is_some_and(|s| !s.run_sent())
+                        && job.hosted.as_ref().is_some_and(|s| s.run_proven_unsent())
                 })
             },
             |s| {
@@ -1580,7 +1580,7 @@ impl Storage {
             let Some(hosted) = job.hosted.as_mut() else {
                 return;
             };
-            if hosted.run_sent() || hosted.terminal.is_some() {
+            if !hosted.run_proven_unsent() || hosted.terminal.is_some() {
                 return;
             }
             // LostToRestart tells a caller that comes back that nothing ran and it
@@ -1601,7 +1601,7 @@ impl Storage {
                 "health_retired: never started: the saved run request is missing"
             });
             // `hosted.run_sent` is persisted before sending Run. With no submission
-            // owner, an unset flag proves nothing ran, even if a lease reply was lost.
+            // owner, an explicit false proves nothing ran, even if a lease reply was lost.
             // Leave attempted bookings for the usual release/never-ran finish.
             if !hosted.booked_or_attempted() {
                 hosted.finish_done = true;

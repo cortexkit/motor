@@ -1588,9 +1588,22 @@ impl Motor {
             // Install the cancellation marker before Run so an empty upload cannot race it.
             let cancel_wins = resume_deadline.is_some() || runner_full_rebook;
             if !cancel_wins && self.pending(id) {
-                self.send_cancel(id)
+                match self
+                    .send_cancel(id)
                     .await
-                    .inspect_err(|error| self.log_hosted_failure(id, "cancel_before_run", error))?;
+                    .inspect_err(|error| self.log_hosted_failure(id, "cancel_before_run", error))
+                {
+                    Ok(()) => {}
+                    Err(_) if self.hosted_state(id).is_some_and(|s| s.run_proven_unsent()) => {
+                        // This submission will not commit Run. Retain the result before
+                        // releasing ownership so attach does not depend on the host reply.
+                        let terminal = self.retain_cancelled_before_run(id)?;
+                        return emit(tx, StreamRecord::Terminal(terminal))
+                            .await
+                            .map(|_| false);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             if self.storage.job(id).is_some_and(|job| {
                 job.local_terminal.is_some()

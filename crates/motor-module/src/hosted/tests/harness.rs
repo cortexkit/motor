@@ -57,6 +57,8 @@ pub enum Behavior {
     ConnectFailure,
     DropHave,
     DropHaveThenRefuse(&'static str),
+    /// Hold Have until `run_gate` opens, and never acknowledge Cancel.
+    HoldHaveAndIgnoreCancel,
     Refuse(&'static str),
     RefuseAttach(&'static str),
     BrokerRefuseAttach,
@@ -578,6 +580,9 @@ impl Harness {
                                     if matches!(behavior, Behavior::DropHave) {
                                         return;
                                     }
+                                    if matches!(behavior, Behavior::HoldHaveAndIgnoreCancel) {
+                                        let _ = run_gate.subscribe().wait_for(|open| *open).await;
+                                    }
                                     motor_protocol::write_frame_async(
                                         &mut tls,
                                         &Frame::HaveReply {
@@ -722,6 +727,9 @@ impl Harness {
                                     }
                                 }
                                 Frame::Cancel(_) => {
+                                    if matches!(behavior, Behavior::HoldHaveAndIgnoreCancel) {
+                                        continue;
+                                    }
                                     motor_protocol::write_frame_async(
                                         &mut tls,
                                         &Frame::CancelReply(CancelReply::new(id)),
