@@ -1176,8 +1176,8 @@ impl Backend for HostBackend {
                             config.cargo_home.as_deref(),
                         )
                     } else {
-                        let returned_paths: Vec<_> = r
-                            .return_paths
+                        let returned_paths: Vec<_> = crate::caller_path::run(r)
+                            .caller_return_paths
                             .iter()
                             .filter_map(|path| crate::return_paths::relative(r, path).ok())
                             .collect();
