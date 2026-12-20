@@ -883,29 +883,32 @@ async fn registry_job(has_lockfile: bool) {
     let original = c.windows_command.take().unwrap();
     let registry_calls = Arc::new(AtomicU64::new(0));
     let captured = registry_calls.clone();
+    let expected_manifest = prep::mapped(&f.key).unwrap().join("Cargo.toml");
     // Intercept windows-prepare and run execute_with_registry directly. Keep
     // the other mocked host commands and the guest's Started exchange shared.
     c.windows_command = Some(Arc::new(move |program, args| {
         if args.iter().any(|arg| arg == "windows-prepare") {
             let prepared = prep::execute_with_registry(
                 Path::new(args.last().unwrap()),
-                |staging, workspace, lockfile, routes| {
+                |staging, strict, optional, routes| {
                     captured.fetch_add(1, Ordering::SeqCst);
-                    assert!(workspace.join("Cargo.lock").is_file());
+                    assert_eq!(strict.len(), 1);
+                    assert!(optional.is_empty());
+                    let manifest = staging.join(&strict[0].manifest);
+                    assert_eq!(manifest, staging.join(&expected_manifest));
+                    let lockfile = manifest.with_file_name("Cargo.lock");
+                    assert!(lockfile.is_file());
                     assert!(routes.is_empty());
-                    let parsed: toml::Value = toml::from_str(lockfile).unwrap();
+                    let parsed: toml::Value =
+                        toml::from_str(&fs::read_to_string(lockfile)?).unwrap();
                     assert_eq!(parsed["package"][0]["name"].as_str(), Some("test"));
-                    assert_eq!(
-                        parsed["package"][1]["name"].as_str(),
-                        Some("registry-dependency")
-                    );
-                    assert_eq!(
-                        parsed["package"][1]["checksum"].as_str(),
-                        Some("a".repeat(64).as_str())
-                    );
+                    assert_eq!(strict[0].packages.len(), 1);
+                    assert_eq!(strict[0].packages[0].name, "registry-dependency");
+                    assert_eq!(strict[0].packages[0].checksum, "a".repeat(64));
                     let registry = staging.join("cargo-home/local-registry");
                     fs::create_dir_all(&registry)?;
-                    fs::write(registry.join("prepared"), b"registry fixture")
+                    fs::write(registry.join("prepared"), b"registry fixture")?;
+                    Ok(Vec::new())
                 },
             );
             return Ok(match prepared {
@@ -2751,6 +2754,7 @@ async fn windows_backend_tar_contains_only_m_and_selected_cargo_home_members() {
         .collect::<BTreeSet<_>>();
     assert!(names.contains(&format!("m{}/Cargo.toml", r.workspace_key)));
     assert!(names.contains(&format!("m{}/Cargo.toml", r.siblings[0].canonical_path)));
+    let prepared_manifests = "cargo-home/motor-cargo-fetch.json";
     for name in [
         "cargo-home/registry/index/cache/index",
         "cargo-home/registry/cache/crates.io/pkg.crate",
@@ -2760,15 +2764,18 @@ async fn windows_backend_tar_contains_only_m_and_selected_cargo_home_members() {
         assert!(names.contains(name));
     }
     assert!(names.iter().all(|name| name == "m"
+        || name == prepared_manifests
         || name.starts_with("m/")
         || name.starts_with("cargo-home/registry/index")
         || name.starts_with("cargo-home/registry/cache")
         || name.starts_with("cargo-home/git/db")
         || name.starts_with("cargo-home/git/checkouts")
         || ["cargo-home/registry", "cargo-home/git", "cargo-home"].contains(&name.as_str())));
+    assert!(names.contains(prepared_manifests));
     assert!(names
         .iter()
-        .all(|name| !name.contains("/.git/") && !name.ends_with(".json")));
+        .all(|name| !name.contains("/.git/")
+            && (!name.ends_with(".json") || name == prepared_manifests)));
 }
 
 #[tokio::test]

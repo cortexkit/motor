@@ -1009,6 +1009,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
 name = "globset"
 version = "0.4.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1613,6 +1619,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fs2",
+ "glob",
  "hmac",
  "httparse",
  "libc",

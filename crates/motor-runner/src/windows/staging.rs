@@ -260,6 +260,7 @@ mod tests {
             }],
             routes: BTreeMap::from([(url.to_owned(), mirror.to_path_buf())]),
             workspace: "/repository".into(),
+            cwd: None,
             tree_hash: git(repository, &["rev-parse", "HEAD^{tree}"]),
             cargo: cargo.clone(),
             rustup: std::env::var_os("RUSTUP_HOME")
@@ -329,6 +330,50 @@ mod tests {
         if checkouts.exists() {
             assert_eq!(symlinks_below(&checkouts), Vec::<PathBuf>::new());
         }
+    }
+
+    #[test]
+    fn failed_optional_fetch_is_not_sent_to_the_guest() {
+        let scratch = ScratchDir::new("windows-nested-fetch-failure");
+        let (dependency, rev, url) = dependency_with_links(scratch.path());
+        let repository = workspace_with_nested_git_dependency(scratch.path(), &url, &rev);
+        let mirror = scratch.path().join("mirror.git");
+        bare_mirror(&dependency, &mirror).unwrap();
+        let staging = scratch.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let plan = test_plan(&staging, &repository, &url, &mirror);
+        let plan_path = staging.join("prepare.json");
+        super::super::atomic_json(&plan_path, &plan).unwrap();
+
+        let mut attempted = Vec::new();
+        prep_module::execute_with_fetch(&plan_path, |command| {
+            let manifest = PathBuf::from(
+                command
+                    .get_args()
+                    .skip_while(|arg| *arg != "--manifest-path")
+                    .nth(1)
+                    .unwrap(),
+            );
+            attempted.push(manifest.strip_prefix(&staging).unwrap().to_path_buf());
+            if manifest.ends_with("playground/Cargo.toml") {
+                Err(std::io::Error::other("fixture fetch failed"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            attempted,
+            [
+                Path::new("m/repository/Cargo.toml"),
+                Path::new("m/repository/playground/Cargo.toml")
+            ]
+        );
+        let list = staging
+            .join("cargo-home")
+            .join(motor_winagent::CARGO_FETCH_MANIFESTS);
+        let selected: Vec<String> = serde_json::from_slice(&fs::read(list).unwrap()).unwrap();
+        assert_eq!(selected, ["m/repository/Cargo.toml"]);
     }
 
     #[test]

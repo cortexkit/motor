@@ -432,9 +432,10 @@ pub(super) fn download_bun(host: &str, path: &str, token: Option<&str>) -> io::R
 pub(super) fn prepare_local_registry(
     config: &Config,
     staging: &Path,
-    lockfile: &str,
+    strict: &[super::prep::cargo_selection::Lock],
+    optional: &[super::prep::cargo_selection::Lock],
     routes: &BTreeMap<String, PathBuf>,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     system::require_system()?;
     let vm = config.windows.as_ref().unwrap();
     let lock = fs::OpenOptions::new()
@@ -446,14 +447,15 @@ pub(super) fn prepare_local_registry(
     lock_exclusive_bounded(&lock, "Windows local-registry cache lock")?;
     let cache = config.state_dir().join(LOCAL_REGISTRY_CACHE_DIRECTORY);
     let cargo_home = staging.join("cargo-home");
-    let stats = local_registry::prepare_for_job(&cache, staging, &cargo_home, lockfile, routes)?;
+    let (stats, accepted) =
+        local_registry::prepare_for_job(&cache, staging, &cargo_home, strict, optional, routes)?;
     tracing::info!(
         index_files = stats.index_files_downloaded.len(),
         crate_archives = stats.archives_downloaded.len(),
         bytes_downloaded = stats.downloaded_bytes,
         "prepared Windows local Cargo registry"
     );
-    Ok(())
+    Ok(accepted)
 }
 
 pub(super) fn offline_cargo_entry(config: Config) -> io::Result<()> {

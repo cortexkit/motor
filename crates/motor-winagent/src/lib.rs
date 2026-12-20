@@ -1086,11 +1086,35 @@ pub fn command_with_git_cache(
     if git_rewrite_environment(cargo_home)?["GIT_CONFIG_COUNT"] == "0" {
         return Ok(command.to_owned());
     }
+    let selection = match open_source_file(&cargo_home.join(CARGO_FETCH_MANIFESTS)) {
+        Ok(file) => Some(
+            serde_json::from_reader::<_, Vec<String>>(file)
+                .map_err(|error| invalid(error.to_string()))?,
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let mut script = String::new();
-    for lock in files.keys().filter(|name| name.ends_with("/Cargo.lock")) {
-        let manifest = format!("{}Cargo.toml", lock.strip_suffix("Cargo.lock").unwrap());
+    let legacy = selection.is_none();
+    let manifests = selection.unwrap_or_else(|| {
+        files
+            .keys()
+            .filter_map(|name| name.strip_suffix("/Cargo.lock"))
+            .map(|dir| format!("{dir}/Cargo.toml"))
+            .collect()
+    });
+    for manifest in manifests {
         if !files.contains_key(&manifest) {
-            continue;
+            if legacy {
+                continue;
+            }
+            return Err(invalid("prepared Cargo manifest is not in the source tree"));
+        }
+        let directory = manifest
+            .strip_suffix("/Cargo.toml")
+            .ok_or_else(|| invalid("invalid prepared Cargo manifest name"))?;
+        if !files.contains_key(&format!("{directory}/Cargo.lock")) {
+            return Err(invalid("prepared Cargo lockfile is not in the source tree"));
         }
         let relative = manifest
             .strip_prefix("m/")
@@ -1098,10 +1122,9 @@ pub fn command_with_git_cache(
         for component in relative.split('/') {
             validate_component(component)?;
         }
-        // Cargo uses the enclosing workspace's lockfile for a nested package,
-        // even if the package ships its own (for example, a vendored patch).
-        // If we cannot classify a manifest, keep the best-effort fetch.
-        if let Some((directory, _)) = relative.rsplit_once('/')
+        // Old runners did not send a selection; retain their workspace detection.
+        if legacy
+            && let Some((directory, _)) = relative.rsplit_once('/')
             && !separate_cargo_workspace(source_root, directory).unwrap_or(true)
         {
             continue;
@@ -1119,6 +1142,9 @@ pub fn command_with_git_cache(
     script.push_str(command);
     Ok(script)
 }
+
+/// A runner-owned Cargo-home file listing the workspace manifests it prepared.
+pub const CARGO_FETCH_MANIFESTS: &str = "motor-cargo-fetch.json";
 
 /// Preflight the complete archive before writing any files. Directory prefixes
 /// participate in collision detection, so `a/x` and `A/y` cannot merge silently.
@@ -2617,6 +2643,54 @@ mod tests {
             f.manifest("project/tools/own", PACKAGE, true);
 
             assert!(f.fetches("project/tools/own"));
+        }
+
+        #[test]
+        fn prepared_list_does_not_fetch_a_sibling_fixture_or_skipped_workspace() {
+            let f = Fixture::new();
+            for directory in [
+                "project",
+                "project/tools/skipped",
+                "sibling/tests/doc-sample",
+            ] {
+                f.manifest(directory, "[workspace]\n", true);
+            }
+            fs::write(
+                f.cargo_home.join(CARGO_FETCH_MANIFESTS),
+                r#"["m/project/Cargo.toml"]"#,
+            )
+            .unwrap();
+
+            assert!(f.fetches("project"));
+            assert!(!f.fetches("sibling/tests/doc-sample"));
+            assert!(!f.fetches("project/tools/skipped"));
+        }
+
+        #[test]
+        fn cargo_home_archive_accepts_preparation_metadata_as_a_regular_file() {
+            let f = Fixture::new();
+            let metadata = b"[]";
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(metadata.len() as u64);
+            tar.append_data(
+                &mut header,
+                format!("cargo-home/{CARGO_FETCH_MANIFESTS}"),
+                &metadata[..],
+            )
+            .unwrap();
+
+            unpack_tree(
+                &mut Cursor::new(tar.into_inner().unwrap()),
+                &f.source,
+                &f.cargo_home,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(f.cargo_home.join(CARGO_FETCH_MANIFESTS)).unwrap(),
+                metadata
+            );
         }
 
         #[test]
