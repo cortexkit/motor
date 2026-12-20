@@ -60,13 +60,18 @@ impl HealthCache {
     /// age or failure count of the last account sample.
     pub(crate) fn update(&mut self, account_completed: Option<bool>, now: Instant) {
         self.last_refresh = Some(now);
-        match account_completed {
-            Some(true) => {
+        if let Some(completed) = account_completed {
+            self.update_account(completed, now);
+        }
+    }
+
+    pub(crate) fn update_account(&mut self, completed: bool, now: Instant) {
+        match completed {
+            true => {
                 self.last_account_success = Some(now);
                 self.failures = 0;
             }
-            Some(false) => self.failures = self.failures.saturating_add(1),
-            None => {}
+            false => self.failures = self.failures.saturating_add(1),
         }
     }
 

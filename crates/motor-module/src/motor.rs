@@ -157,6 +157,9 @@ impl Motor {
         self.storage.hosted_salt.set_resolver(resolver);
         self
     }
+    pub(crate) fn hosted_salt(&self) -> &crate::hosted_salt::HostedSalt {
+        &self.storage.hosted_salt
+    }
     #[cfg(test)]
     pub(crate) fn set_connector(&mut self, connector: Arc<dyn Connector>) {
         self.connector = Some(connector);

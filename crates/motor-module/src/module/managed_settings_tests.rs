@@ -20,6 +20,10 @@ struct Daemon {
 
 impl Daemon {
     async fn start(gate: bool) -> Self {
+        Self::start_with(gate, Handler::new).await
+    }
+
+    async fn start_with(gate: bool, handler: impl FnOnce(Config) -> Handler) -> Self {
         let scratch = cortexkit_test_support::ScratchDir::new("motor-managed-settings");
         let path = scratch.join("connection.json");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -44,7 +48,7 @@ impl Daemon {
             broker_url: Some("http://127.0.0.1:1".into()),
             ..Default::default()
         };
-        let handler = Handler::new(config)
+        let handler = handler(config)
             .with_module_id("motor")
             .with_managed_settings(scratch.join("cortexkit/motor.jsonc"))
             .unwrap();
@@ -203,6 +207,90 @@ async fn send(wire: &mut TcpStream, ty: FrameType, corr: u64, body: Value) {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn eligibility_change_sends_one_catalog_update_with_the_applied_capabilities() {
+    use crate::{
+        health_cache::ACCOUNT_REFRESH_INTERVAL,
+        hosted::{account::tests::FakeVault, check::tests::account_token, test_http::Http},
+        hosted_salt::tests::FakeVault as SaltVault,
+    };
+
+    let reply_ready = Arc::new(tokio::sync::Semaphore::new(0));
+    let http = Http::with_async_reply({
+        let reply_ready = Arc::clone(&reply_ready);
+        move |path, _| {
+            let reply_ready = Arc::clone(&reply_ready);
+            async move {
+                assert_eq!(path, "/v1/tenant");
+                reply_ready.acquire().await.unwrap().forget();
+                (
+                    200,
+                    serde_json::to_vec(&json!({"tenant_id":"acct:account", "eligible":true}))
+                        .unwrap(),
+                )
+            }
+        }
+    })
+    .await;
+    let vault = FakeVault::new(vec![
+        Ok(account_token("account")),
+        Ok(account_token("account")),
+    ]);
+    let mut daemon = Daemon::start_with(true, |mut config| {
+        config.broker_url = Some(http.url.clone());
+        Handler::new(config)
+            .with_account_tokens(vault.client())
+            .with_module_secrets(SaltVault::new(Some(vec![7; 32])))
+    })
+    .await;
+    let (corr, _) = daemon.request("config.declare").await;
+    daemon.reply(corr, json!({"op":"config.declare"})).await;
+    daemon.deliver(json!({"memory_sizes":true}), 0).await;
+    let (corr, settings) = daemon.request("catalog.update").await;
+    daemon.reply(corr, json!({"op":"catalog.update"})).await;
+    let (corr, ready) = daemon.request("catalog.update").await;
+    assert_eq!(ready["ready"], true);
+    daemon.reply(corr, json!({"op":"catalog.update"})).await;
+
+    reply_ready.add_permits(1);
+    let (corr, changed) = daemon.request("catalog.update").await;
+    assert_eq!(changed["capabilities"], settings["capabilities"]);
+    assert_eq!(changed["provides"], settings["provides"]);
+    daemon.reply(corr, json!({"op":"catalog.update"})).await;
+    let checked = || {
+        let HandlerOutcome::Response(bytes) = daemon.handler.eligibility_reply().unwrap() else {
+            panic!("expected a reply");
+        };
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["eligible"], true);
+        reply["checked_at_ms"].as_u64().unwrap()
+    };
+    let first = checked();
+    // Let the wall-clock timestamp advance before expediting the next sample.
+    while crate::storage::now_ms() <= first {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    tokio::time::advance(ACCOUNT_REFRESH_INTERVAL).await;
+    tokio::time::resume();
+    reply_ready.add_permits(1);
+    timeout(DEADLINE, async {
+        while checked() == first {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(http.requests.lock().unwrap().len(), 2);
+    assert!(
+        timeout(Duration::from_millis(100), read_frame(&mut daemon.wire))
+            .await
+            .is_err(),
+        "no duplicate update for a changed value, and no update for a repeated value"
+    );
+    daemon.finish().await;
 }
 
 #[tokio::test]
