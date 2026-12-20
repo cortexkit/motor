@@ -242,12 +242,18 @@ function Invoke-MotorHostSc([string[]]$Arguments, [string]$LogPath) {
     return Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList $Arguments -Operation 'configure MotorHost services' -LogPath $LogPath
 }
 
+function Set-MotorHostServiceRecovery([string]$LogPath) {
+    $null = Invoke-MotorHostSc @('failure','MotorHost','reset=','86400','actions=','restart/5000/restart/15000/restart/60000') $LogPath
+    $null = Invoke-MotorHostSc @('failureflag','MotorHost','1') $LogPath
+}
+
 function Register-MotorHostService([string]$Root, [string]$LogPath) {
     $null = Invoke-MotorHostSc (Get-MotorHostScCreateArguments $Root) $LogPath
     # SCM accepts the virtual account only after create, with no password argument.
     $null = Invoke-MotorHostSc @('config','MotorHost','obj=',$script:MotorHostAccount) $LogPath
     $null = Invoke-MotorHostSc @('sidtype','MotorHost','unrestricted') $LogPath
     Assert-MotorHostService $Root
+    Set-MotorHostServiceRecovery $LogPath
 }
 
 function Set-MotorHostBinaryAccess([string]$Binary, [string]$Sid, [string]$LogPath) {
@@ -288,6 +294,7 @@ function Invoke-MotorHostEnrollment([string]$Root, $Settings, $Installed, [strin
     $config = "$state\config.json"
     if ($Installed) {
         $sid = $Installed.Sid
+        Set-MotorHostServiceRecovery $LogPath
     } else {
         # The virtual account must be registered before Windows can resolve its SID.
         Register-MotorHostService $Root $LogPath

@@ -48,14 +48,19 @@ $installed = [pscustomobject]@{ Sid=$sid; Settings=$settings }
 $firstInstall = Get-MotorHostEnrollmentArguments 'C:\ProgramData\MotorHost\config.json' $endpoint $false
 if (($firstInstall -join '|') -cne "keygen|--config|C:\ProgramData\MotorHost\config.json|--endpoint|$endpoint") { throw 'FAIL first-time MotorHost keygen command' }
 $enrolled = Invoke-MotorHostEnrollment $root $settings $installed 'unused'
-if (($script:nativeCalls[1] -join '|') -cne 'check-config|C:\ProgramData\MotorHost\config.json' -or
-    ($script:nativeCalls[2] -join '|') -cne "show-enrollment|C:\ProgramData\MotorHost\config.json|--endpoint|$endpoint" -or
+$expectedUpdate = @('failure|MotorHost|reset=|86400|actions=|restart/5000/restart/15000/restart/60000',
+    'failureflag|MotorHost|1')
+if ($script:nativeCalls.Count -ne 5 -or
+    ($script:nativeCalls[0] -join '|') -cne $expectedUpdate[0] -or
+    ($script:nativeCalls[1] -join '|') -cne $expectedUpdate[1]) { throw 'FAIL MotorHost update recovery configuration' }
+if (($script:nativeCalls[3] -join '|') -cne 'check-config|C:\ProgramData\MotorHost\config.json' -or
+    ($script:nativeCalls[4] -join '|') -cne "show-enrollment|C:\ProgramData\MotorHost\config.json|--endpoint|$endpoint" -or
     @($script:nativeCalls | Where-Object { $_[0] -eq 'keygen' }).Count) { throw 'FAIL MotorHost re-enrollment attempted to replace keys' }
 $output = @(Write-MotorHostRegistration $enrolled '16384' 6>&1 | ForEach-Object ToString)
 if (($output -join '|') -cne "$script:registration|Per-job ceiling: 4 vCPU / 16384 MiB") {
     throw "FAIL MotorHost registration output: $output"
 }
-Write-Host 'PASS MotorHost update reuses the keys and prints existing registration and ceiling'
+Write-Host 'PASS MotorHost update configures recovery, reuses the keys and prints existing registration and ceiling'
 
 & {
     $script:serviceCalls = [Collections.Generic.List[string]]::new()
@@ -70,13 +75,14 @@ Write-Host 'PASS MotorHost update reuses the keys and prints existing registrati
     $script:serviceDefinition = [pscustomobject]@{ ImagePath=$command; ObjectName='NT SERVICE\MotorHost'; ServiceSidType=1 }
     $script:nativeCalls.Clear()
     Register-MotorHostService $root 'unused'
-    $expected = @("create|MotorHost|binPath=|$command|start=|demand", 'config|MotorHost|obj=|NT SERVICE\MotorHost', 'sidtype|MotorHost|unrestricted')
+    $expected = @("create|MotorHost|binPath=|$command|start=|demand", 'config|MotorHost|obj=|NT SERVICE\MotorHost', 'sidtype|MotorHost|unrestricted',
+        'failure|MotorHost|reset=|86400|actions=|restart/5000/restart/15000/restart/60000', 'failureflag|MotorHost|1')
     if ($script:nativeCalls.Count -ne $expected.Count) { throw 'FAIL wrong number of MotorHost registration calls' }
     for ($i = 0; $i -lt $expected.Count; $i++) {
         $actual = $script:nativeCalls[$i] -join '|'
         if ($actual -cne $expected[$i]) { throw "FAIL MotorHost registration arguments: $actual" }
     }
-    Write-Host 'PASS MotorHost service is created, configured without a password, and given an unrestricted service SID'
+    Write-Host 'PASS MotorHost service is created with the virtual account, unrestricted service SID and recovery actions'
 
     $script:nativeCalls.Clear()
     Uninstall-MotorHostService $root 'unused'
