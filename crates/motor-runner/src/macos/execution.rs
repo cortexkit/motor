@@ -180,6 +180,10 @@ fn prepare(
     entry: Arc<Entry>,
 ) -> io::Result<Prepared> {
     let runtime = &config.macos_runtime;
+    let vm = config
+        .macos
+        .as_ref()
+        .ok_or_else(|| invalid("missing macOS VM config"))?;
     let (staged, staging) = SetupPhase::new(setup.id, "workspace_staging").run(|| {
         runtime.workspace(&config.state_root, &entry)?;
         entry.check()?;
@@ -190,7 +194,7 @@ fn prepare(
     SetupPhase::new(setup.id, "vm_slot_wait").run(|| {
         // Prep never owns a VM slot. Both capacity observations and taking a slot
         // happen under the admission lock, after publication of the job's inputs.
-        while !runtime.admit(&config.state_root, &entry)? {
+        while !runtime.admit(&config.state_root, &entry, vm.job_vms)? {
             entry.check()?;
             std::thread::park_timeout(Duration::from_millis(10));
         }
@@ -246,10 +250,6 @@ fn prepare(
         Ok(mtimes)
     })?;
     let (nonce, job) = SetupPhase::new(setup.id, "disk_preparation").run(|| {
-        let vm = config
-            .macos
-            .as_ref()
-            .ok_or_else(|| invalid("missing macOS VM config"))?;
         let paths = entry.owned.lock().unwrap().record.paths.clone();
         motor_macvm::clone_image(&vm.image, &paths.clone)?;
         build_disk_in(config, &entry)?;
@@ -284,7 +284,6 @@ fn prepare(
     })?;
     let boot = SetupPhase::new(setup.id, "vm_boot_service_report");
     boot.step(|| {
-        let vm = config.macos.as_ref().unwrap();
         let mut owned = entry.owned.lock().unwrap();
         let helper = motor_macvm::spawn_job_helper(
             &vm.helper,

@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 import uuid
 from urllib.parse import urlsplit
 
@@ -40,6 +41,7 @@ SSH_ROOT = Path("/etc/ssh/motor")
 BEGIN = "# BEGIN motor macos runner"
 END = "# END motor macos runner"
 FLOOR = 20 * 1024 ** 3
+DEFAULT_JOB_VMS = 2
 ENTITLEMENT = "com.apple.security.virtualization"
 HOLD_DIRECTORY = Path("/Users/Shared/motor-macos-hold")
 GRANT_DIRECTORY = Path("/Users/Shared/motor-macos-grant")
@@ -172,9 +174,8 @@ def log_directory():
 
 def agent(runner, state_root, instance, vm_config, metrics_endpoint=None, metrics_host_id=None, data_volume=None,
           tenant_host_uid=None):
-    # One 4-vCPU job VM at a time (max weight 4): on a 16 GB host, two 6 GiB guests
-    # made the host swap heavily and stall both jobs. Advertise 128 MiB returns
-    # with a 512 MiB disk budget.
+    # VM concurrency comes from vm.toml. Advertise 128 MiB returns with a
+    # 512 MiB disk budget.
     plist = {
         "Label": LABEL, "LimitLoadToSessionType": "Aqua",
         "ProgramArguments": [str(runner), "serve", "--instance", instance,
@@ -570,10 +571,18 @@ def hold_window_setting(value):
     return value
 
 
-def vm_configuration(image, helper, tools, manifest, hold_window=None):
+def job_vms_setting(value):
+    if type(value) is not int or value not in (1, 2):
+        raise ValueError("job_vms must be 1 or 2")
+    return value
+
+
+def vm_configuration(image, helper, tools, manifest, hold_window=None, *, job_vms: Optional[int] = DEFAULT_JOB_VMS):
     version = manifest["rust_toolchains"][manifest["rust_default"]]["rustc"]
     lines = ["image = " + json.dumps(str(image)), "helper = " + json.dumps(str(helper)),
              "toolchain_version = " + json.dumps(version)]
+    if job_vms is not None:
+        lines.append(f"job_vms = {job_vms_setting(job_vms)}")
     if hold_window_setting(hold_window) is not None:
         lines.append("hold_window = " + json.dumps(hold_window))
     for name, spec in manifest["prep_tools"].items():
@@ -675,9 +684,14 @@ def check_install(state_root, image, instance, manifest, config=CONFIG, plist_pa
         errors.append("LaunchAgent differs from installed configuration")
     if LEGACY_PLIST.exists():
         errors.append("legacy LaunchDaemon plist must be removed; rerun install")
-    if (config / "vm.toml").read_text() != vm_configuration(image, helper, state_root / "tools", manifest,
-                                                        installed.get("hold_window")):
-        errors.append("VM configuration differs from installed pins")
+    try:
+        # Older installs omitted the setting from both files; the runner defaults to two.
+        job_vms = job_vms_setting(installed["job_vms"]) if "job_vms" in installed else None
+        if (config / "vm.toml").read_text() != vm_configuration(image, helper, state_root / "tools", manifest,
+                                                               installed.get("hold_window"), job_vms=job_vms):
+            errors.append("VM configuration differs from installed pins")
+    except ValueError as error:
+        errors.append(str(error))
     socket = state_root / instance / "runner.sock"
     if not socket.exists():
         errors.append("runner socket is missing; wait for the Aqua LaunchAgent after restarting")
@@ -727,6 +741,8 @@ def install(args, manifest):
     require_filevault_off()
     host_config = hosted.preflight(CONFIG, args)
     previous = installation_record()
+    job_vms = job_vms_setting(args.job_vms if args.job_vms is not None
+                              else (previous or {}).get("job_vms", DEFAULT_JOB_VMS))
     args.hold_window = hold_window_setting(getattr(args, "hold_window", None) or
                                           (previous.get("hold_window") if previous is not None else "03:00-05:00"))
     args.data_volume = data_volume_setting(args.data_volume, previous)
@@ -792,11 +808,12 @@ def install(args, manifest):
         os.chown(path, 0, 0)
         path.chmod(0o555 if path.is_dir() or os.access(path, os.X_OK) else 0o444)
     shutil.copyfile(args.manifest, CONFIG / "toolchain.json")
-    (CONFIG / "vm.toml").write_text(vm_configuration(args.image, CONFIG / "motor-macvm", tools, manifest, args.hold_window))
+    (CONFIG / "vm.toml").write_text(vm_configuration(args.image, CONFIG / "motor-macvm", tools, manifest,
+                                                     args.hold_window, job_vms=job_vms))
     installed: dict[str, object] = {"runner": str(CONFIG / "motor-runner"), "helper": str(CONFIG / "motor-macvm"),
                  "manifest_sha256": parity.digest(CONFIG / "toolchain.json"),
                  "operator_account": args.operator_account, "data_volume": args.data_volume,
-                 "automount_managed": bool(args.data_volume)}
+                 "automount_managed": bool(args.data_volume), "job_vms": job_vms}
     installed["hold_window"] = args.hold_window
     if args.signing_team:
         installed["signing_team"] = args.signing_team
@@ -843,6 +860,8 @@ def main():
     parser.add_argument("--signing-team", metavar="TEAM_ID",
                         help="require the runner and helper to be signed by this team and keep that signature (recorded for updates)")
     parser.add_argument("--instance", default="macos")
+    parser.add_argument("--job-vms", type=int, choices=(1, 2),
+                        help="concurrent macOS job VMs; defaults to 2 on first install, updates preserve the installed value")
     parser.add_argument("--hold-window", help="always or UTC HH:MM-HH:MM; first install defaults to 03:00-05:00, updates preserve the installed window")
     parser.add_argument("--runner", type=Path)
     parser.add_argument("--motor-host", type=Path, help="motor-host binary for macOS arm64")
@@ -858,6 +877,8 @@ def main():
     parser.add_argument("--disable-metrics", action="store_true", help="metrics-config: stage metrics removal")
     parser.add_argument("--tool-bundle", type=Path)
     args = parser.parse_args()
+    if args.job_vms is not None and (args.check or args.operation != "install"):
+        parser.error("--job-vms requires install without --check")
     try:
         metrics_flags(args.metrics_endpoint, args.metrics_host_id)
         if args.disable_metrics and (args.operation != "metrics-config" or args.metrics_endpoint):

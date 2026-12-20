@@ -1035,12 +1035,12 @@ impl Config {
         }
         #[cfg(unix)]
         if self.macos_instance() {
-            self.macos = Some(Arc::new(crate::macos::VmConfig::load(
+            let vm = self.macos.insert(Arc::new(crate::macos::VmConfig::load(
                 self.vm_config
                     .as_deref()
                     .ok_or_else(|| invalid("--backend macos-vm requires --vm-config <file>"))?,
             )?));
-            self.max_weight = 8;
+            self.max_weight = vm.job_vms * tenant_admission::VM_VCPUS;
             self.free_space_floor_bytes = 20 << 30;
             self.free_space_eviction_bytes = Some(40 << 30);
             self.workspace_roots = vec![self.state_root.clone()];

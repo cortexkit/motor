@@ -237,6 +237,49 @@ fn pending_hold_refuses_job_ending_less_than_30_minutes_before_expiry() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn vm_tenant_capacity_tracks_running_and_reserved_macos_slots() {
+    for (job_vms, slots) in [(Some(1), 1), (None, 2)] {
+        let f = Fixture::new();
+        let request = macos_request(&f);
+        let (finish, receive) = mpsc::channel();
+        let backend = HoldBackend(Mutex::new(BTreeMap::from([(request.job_id, receive)])));
+        let mut config = config(&f);
+        if let Some(job_vms) = job_vms {
+            let path = config.vm_config.as_ref().unwrap();
+            let text = fs::read_to_string(path).unwrap();
+            fs::write(path, format!("job_vms = {job_vms}\n{text}")).unwrap();
+        }
+        // The VM config, not the command-line permit limit, determines capacity.
+        config.max_weight = 4;
+        config.macos_runtime = crate::macos::Runtime::for_test_slots();
+        config.vm_tenant_test_platform = Some("macos-arm64");
+        config.vm_tenant_channels = Some(f.scratch.join("channels"));
+        config.vm_tenant_host = Some(unsafe { libc::geteuid() }.to_string());
+        let runner = Runner::open_with_backend(config, Box::new(backend)).unwrap();
+        let config = runner.config();
+        let assert_capacity = |free| {
+            let status = runner.tenant_admin_status().unwrap();
+            assert_eq!(status["slots_total"], slots);
+            assert_eq!(status["slots_free"], free);
+        };
+        assert_eq!(config.max_weight, slots * 4);
+        assert_capacity(slots);
+        submit(&f, &runner, &request);
+        wait_for(&runner, || running(&runner, request.job_id));
+        config
+            .macos_runtime
+            .with_test_slot(config, request.job_id, &request.workspace_key, || {
+                assert_capacity(slots - 1);
+                finish.send(()).unwrap();
+                wait_for(&runner, || finished(&runner, request.job_id));
+                assert_capacity(slots - 1);
+            });
+        assert_capacity(slots);
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn vm_tenant_status_and_wire_admission_distinguish_waiting_and_granted_holds() {
     use super::super::tenant::{connect, frame, lease};

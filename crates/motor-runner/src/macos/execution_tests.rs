@@ -191,6 +191,7 @@ fn hello_timeout_refusal_names_its_phase_and_elapsed_time() {
         sha256: String::new(),
     };
     config.macos = Some(Arc::new(lifecycle::VmConfig {
+        job_vms: 2,
         image: "/sealed-image".into(),
         helper: "/unused".into(),
         tools: super::super::Tools {

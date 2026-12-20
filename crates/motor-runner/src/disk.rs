@@ -935,6 +935,21 @@ impl Runner {
                 .filter(|job| job.terminal.is_none())
                 .count()
                 + inner.admission_saves.len();
+            #[cfg(unix)]
+            let occupied = occupied
+                + if config.macos_instance() {
+                    // A VM can still own its slot after the engine job goes terminal.
+                    config
+                        .macos_runtime
+                        .reserved_job_ids()
+                        .filter(|id| {
+                            !inner.jobs.get(id).is_some_and(|job| job.terminal.is_none())
+                                && !inner.admission_saves.contains_key(id)
+                        })
+                        .count()
+                } else {
+                    0
+                };
             let slots_free = if unavailable {
                 0
             } else {

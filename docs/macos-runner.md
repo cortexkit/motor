@@ -568,7 +568,10 @@ for commands and the console-access tradeoff.
 
 Runner resource trees are beneath its state root, separate from its per-instance
 durable output log. Records in `macvm-records` are fsynced before staging;
-two `macvm-locks/slot-N.lock` files and one admission lock enforce capacity.
+`macvm-locks/slot-N.lock` files and one admission lock enforce capacity.
+`job_vms` in `vm.toml` sets the number of concurrent macOS job VMs. It accepts
+`1` or `2` and defaults to `2` when omitted. Use `--job-vms 1` when installing
+or updating a host that should run only one job VM at a time.
 Controller descriptors (state-root, admission, workspace, canonical and prep)
 are close-on-exec and use explicit unlock-on-drop ownership. CLOEXEC alone is
 not a fork boundary: a child parked before exec retains the same flock open-file

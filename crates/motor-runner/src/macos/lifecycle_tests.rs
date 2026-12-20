@@ -83,6 +83,29 @@ fn new_runtime(host: Arc<Fake>) -> Arc<Runtime> {
         stop_timeout: Duration::from_millis(120),
     })
 }
+#[cfg(target_os = "linux")]
+impl Runtime {
+    pub(crate) fn for_test_slots() -> Arc<Self> {
+        new_runtime(Arc::new(Fake::default()))
+    }
+
+    pub(crate) fn with_test_slot(
+        &self,
+        config: &Config,
+        id: Uuid,
+        workspace: &str,
+        check: impl FnOnce(),
+    ) {
+        let root = &config.state_root;
+        let entry = self.begin(root, id, workspace).unwrap();
+        assert!(self
+            .admit(root, &entry, config.macos.as_ref().unwrap().job_vms)
+            .unwrap());
+        check();
+        self.finish(root, &entry);
+        assert!(!self.cleanup_pending(id));
+    }
+}
 fn begin(runtime: &Runtime, root: &Path, index: usize) -> Arc<Entry> {
     runtime
         .begin(root, Uuid::now_v7(), &format!("/Users/motor/repo{index}"))
@@ -396,9 +419,41 @@ fn returned_files_wait_for_stop_and_saved_proof_then_survive_cleanup() {
     }
 }
 
+fn vm_config_text(setting: &str) -> String {
+    let mut text =
+        format!("{setting}\nimage = '/image'\nhelper = '/helper'\ntoolchain_version = 'rustc'\n");
+    for tool in ["cargo", "rustc", "bun", "git"] {
+        text.push_str(&format!(
+            "[tools.{tool}]\npath = '/{tool}'\nsha256 = 'unused'\n"
+        ));
+    }
+    text
+}
+
+#[test]
+fn vm_config_rejects_job_vm_counts_outside_one_or_two() {
+    let scratch = ScratchDir::new("macos-vm-config");
+    let path = scratch.join("vm.toml");
+    for setting in [
+        "job_vms = -1",
+        "job_vms = 0",
+        "job_vms = 3",
+        "job_vms = '1'",
+    ] {
+        std::fs::write(&path, vm_config_text(setting)).unwrap();
+        assert_eq!(
+            VmConfig::load(&path).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
 #[test]
 fn four_jobs_hold_at_most_two_vm_slots() {
     let scratch = ScratchDir::new("macos-two-vms");
+    let path = scratch.join("vm.toml");
+    std::fs::write(&path, vm_config_text("")).unwrap();
+    let limit = VmConfig::load(&path).unwrap().job_vms;
     let root = scratch.join("state");
     let host = Arc::new(Fake::default());
     let runtime = new_runtime(host.clone());
@@ -413,7 +468,7 @@ fn four_jobs_hold_at_most_two_vm_slots() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                runtime.admit(&root, &entry).unwrap()
+                runtime.admit(&root, &entry, limit).unwrap()
             })
         })
         .collect();
@@ -434,7 +489,7 @@ fn four_jobs_hold_at_most_two_vm_slots() {
         .filter(|(i, _)| !admitted[*i])
         .map(|(_, e)| e)
     {
-        assert!(runtime.admit(&root, entry).unwrap());
+        assert!(runtime.admit(&root, entry, limit).unwrap());
     }
     assert_eq!(
         runtime
@@ -447,6 +502,26 @@ fn four_jobs_hold_at_most_two_vm_slots() {
         2
     );
 }
+#[test]
+fn one_vm_slot_blocks_a_second_job_until_the_first_stops() {
+    let scratch = ScratchDir::new("macos-one-vm");
+    let path = scratch.join("vm.toml");
+    std::fs::write(&path, vm_config_text("job_vms = 1")).unwrap();
+    let limit = VmConfig::load(&path).unwrap().job_vms;
+    let root = scratch.join("state");
+    let host = Arc::new(Fake::default());
+    let runtime = new_runtime(host.clone());
+    let first = begin(&runtime, &root, 0);
+    let second = begin(&runtime, &root, 1);
+    assert!(runtime.admit(&root, &first, limit).unwrap());
+    boot(&runtime, &host, &root, &first, 100);
+    assert!(!runtime.admit(&root, &second, limit).unwrap());
+    assert!(!root.join("macvm-locks/slot-1.lock").exists());
+    runtime.finish(&root, &first);
+    assert!(runtime.admit(&root, &second, limit).unwrap());
+    runtime.finish(&root, &second);
+}
+
 #[test]
 fn concurrent_admission_counts_one_foreign_vm_only_once_under_lock() {
     let scratch = ScratchDir::new("macos-foreign-race");
@@ -466,7 +541,7 @@ fn concurrent_admission_counts_one_foreign_vm_only_once_under_lock() {
             let root = root.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                runtime.admit(&root, &entry).unwrap()
+                runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap()
             })
         })
         .collect();
@@ -491,14 +566,14 @@ fn foreign_vm_and_cancel_frees_queued_slot_within_two_seconds() {
     let runtime = new_runtime(host.clone());
     let first = begin(&runtime, &root, 0);
     let queued = begin(&runtime, &root, 1);
-    assert!(runtime.admit(&root, &first).unwrap());
+    assert!(runtime.admit(&root, &first, MAX_JOB_VMS).unwrap());
     boot(&runtime, &host, &root, &first, 100);
-    assert!(!runtime.admit(&root, &queued).unwrap());
+    assert!(!runtime.admit(&root, &queued, MAX_JOB_VMS).unwrap());
     let started = Instant::now();
     runtime.cancel(first.owned.lock().unwrap().record.id);
     runtime.finish(&root, &first);
     // The caller's Entry can outlive cleanup; successful cleanup must release its lock too.
-    assert!(runtime.admit(&root, &queued).unwrap());
+    assert!(runtime.admit(&root, &queued, MAX_JOB_VMS).unwrap());
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 #[test]
@@ -559,7 +634,7 @@ fn stop_failure_retains_record_slot_and_degraded_across_restart() {
         let host = Arc::new(Fake::default());
         let runtime = new_runtime(host.clone());
         let entry = begin(&runtime, &root, 0);
-        assert!(runtime.admit(&root, &entry).unwrap());
+        assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
         make_paths(&entry);
         boot(&runtime, &host, &root, &entry, 100);
         host.stop_failure.store(true, Ordering::Release);
@@ -598,7 +673,7 @@ fn unproven_stop_retries_without_operator_when_motor_owned_unrecorded_service_di
     let host = Arc::new(Fake::default());
     let runtime = new_runtime(host.clone());
     let entry = begin(&runtime, &root, 0);
-    assert!(runtime.admit(&root, &entry).unwrap());
+    assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     make_paths(&entry);
     {
         let mut owned = entry.owned.lock().unwrap();
@@ -833,7 +908,7 @@ fn permanent_delete_failure_quarantines_without_holding_vm_capacity_across_resta
     let runtime = new_runtime(host.clone());
     let entry = begin(&runtime, &root, 0);
     runtime.workspace(&root, &entry).unwrap();
-    assert!(runtime.admit(&root, &entry).unwrap());
+    assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     make_paths(&entry);
     boot(&runtime, &host, &root, &entry, 100);
     host.delete_failure.store(true, Ordering::Release);
@@ -860,7 +935,7 @@ fn permanent_delete_failure_quarantines_without_holding_vm_capacity_across_resta
         io::ErrorKind::AlreadyExists
     );
     let next = begin(&runtime, &root, 1);
-    assert!(runtime.admit(&root, &next).unwrap());
+    assert!(runtime.admit(&root, &next, MAX_JOB_VMS).unwrap());
     host.delete_failure.store(false, Ordering::Release);
     runtime.retry_cleanups(&Config::new(&root, "macos"));
     assert!(runtime.entry(record.id).is_none());
@@ -883,7 +958,7 @@ fn nonroot_cleanup_repairs_guest_modes_without_following_links_across_restart() 
     let host = Arc::new(Fake::default());
     let runtime = new_runtime(host.clone());
     let entry = begin(&runtime, &root, 0);
-    assert!(runtime.admit(&root, &entry).unwrap());
+    assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     make_paths(&entry);
     boot(&runtime, &host, &root, &entry, 100);
     let paths = entry.owned.lock().unwrap().record.paths.clone();
@@ -929,7 +1004,7 @@ fn deep_guest_tree_is_bounded_and_quarantined_without_slot_loss_after_restart() 
     let host = Arc::new(Fake::default());
     let runtime = new_runtime(host.clone());
     let entry = begin(&runtime, &root, 0);
-    assert!(runtime.admit(&root, &entry).unwrap());
+    assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     make_paths(&entry);
     let record = entry.owned.lock().unwrap().record.clone();
     let mut dir = Dir::open(&record.paths.tree, false).unwrap();
@@ -962,7 +1037,7 @@ fn deep_guest_tree_is_bounded_and_quarantined_without_slot_loss_after_restart() 
     assert!(record.slot.is_none());
     assert!(record.paths.quarantine.is_dir());
     let next = begin(&runtime, &root, 1);
-    assert!(runtime.admit(&root, &next).unwrap());
+    assert!(runtime.admit(&root, &next, MAX_JOB_VMS).unwrap());
     drop(next);
     drop(runtime);
     let runtime = new_runtime(host);
@@ -984,7 +1059,7 @@ fn opened_gate_without_service_identity_still_requires_disk_holder_scan() {
     let host = Arc::new(Fake::default());
     let runtime = new_runtime(host.clone());
     let entry = begin(&runtime, &root, 0);
-    assert!(runtime.admit(&root, &entry).unwrap());
+    assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     make_paths(&entry);
     {
         let mut owned = entry.owned.lock().unwrap();
@@ -1020,7 +1095,7 @@ fn helper_orphan_is_stopped_by_disk_association_without_killing_foreign_service(
     let host = Arc::new(Fake::default());
     let runtime = new_runtime(host.clone());
     let entry = begin(&runtime, &root, 0);
-    assert!(runtime.admit(&root, &entry).unwrap());
+    assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     make_paths(&entry);
     {
         let mut owned = entry.owned.lock().unwrap();
@@ -1120,7 +1195,7 @@ fn helper_gets_gate_eof_grace_before_sigkill_escalation() {
         };
         let runtime = &mut value;
         let entry = begin(runtime, &root, 0);
-        assert!(runtime.admit(&root, &entry).unwrap());
+        assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
         make_paths(&entry);
         let script = scratch.join("helper");
         let marker = scratch.join("graceful");
@@ -1209,7 +1284,7 @@ fn controller_and_proven_slot_locks_release_while_child_is_still_before_exec() {
     runtime.recover(&root).unwrap();
     let entry = begin(&runtime, &root, 0);
     runtime.workspace(&root, &entry).unwrap();
-    assert!(runtime.admit(&root, &entry).unwrap());
+    assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     boot(&runtime, &host, &root, &entry, 100);
     let control = control(Cancellation::default());
     let admission_path = root.join("macvm-locks/admission.lock");

@@ -21,6 +21,12 @@ use std::{
 };
 use uuid::Uuid;
 
+const MAX_JOB_VMS: u32 = 2;
+
+fn default_job_vms() -> u32 {
+    MAX_JOB_VMS
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VmConfig {
@@ -28,12 +34,17 @@ pub(crate) struct VmConfig {
     pub helper: PathBuf,
     pub tools: Tools,
     pub toolchain_version: String,
+    #[serde(default = "default_job_vms")]
+    pub job_vms: u32,
     #[serde(default)]
     pub hold_window: Option<crate::hold::Window>,
 }
 impl VmConfig {
     pub fn load(path: &Path) -> io::Result<Self> {
         let value: Self = toml::from_str(&std::fs::read_to_string(path)?).map_err(invalid)?;
+        if !(1..=MAX_JOB_VMS).contains(&value.job_vms) {
+            return Err(invalid("macOS job_vms must be 1 or 2"));
+        }
         for path in [
             &value.image,
             &value.helper,
@@ -513,7 +524,15 @@ impl Runtime {
         entry.owned.lock().unwrap().workspace_lock = Some(file);
         Ok(())
     }
-    pub(super) fn admit(&self, root: &Path, entry: &Entry) -> io::Result<bool> {
+    pub(crate) fn reserved_job_ids(&self) -> impl Iterator<Item = Uuid> {
+        let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
+        jobs.into_iter().filter_map(|entry| {
+            let record = &entry.owned.lock().unwrap().record;
+            record.slot.map(|_| record.id)
+        })
+    }
+    pub(super) fn admit(&self, root: &Path, entry: &Entry, job_vms: u32) -> io::Result<bool> {
+        let limit = job_vms as usize;
         let _admission =
             control(entry.cancel.clone()).lock(&root.join("macvm-locks/admission.lock"))?;
         let jobs: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
@@ -530,10 +549,10 @@ impl Runtime {
             .iter()
             .filter(|s| !recorded.contains(&s.identity))
             .count();
-        if in_use >= 2 {
+        if in_use >= limit {
             return Ok(false);
         }
-        for slot in 0..2 {
+        for slot in 0..limit {
             let file = lock_file(&root.join("macvm-locks").join(format!("slot-{slot}.lock")))?;
             match fs2::FileExt::try_lock_exclusive(&file) {
                 Ok(()) => {
@@ -836,7 +855,9 @@ impl Runtime {
                 tracing::warn!(?name, "ignoring misnamed stray macOS ownership record");
                 continue;
             }
-            if record.paths != Paths::new(root, record.id) || record.slot.is_some_and(|s| s > 1) {
+            if record.paths != Paths::new(root, record.id)
+                || record.slot.is_some_and(|s| s >= MAX_JOB_VMS as usize)
+            {
                 return Err(invalid("invalid macOS ownership record"));
             }
             super::mapped(&record.workspace)?;

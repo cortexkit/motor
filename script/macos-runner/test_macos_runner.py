@@ -603,7 +603,8 @@ class InstallerTests(unittest.TestCase):
                      "operator_account": "operator",
                      "helper": str(self.config / "motor-macvm"), "runner": str(self.config / "motor-runner")}
         (self.config / "install.json").write_text(json.dumps(installed))
-        (self.config / "vm.toml").write_text(install.vm_configuration(self.image, Path(installed["helper"]), self.state / "tools", self.manifest))
+        (self.config / "vm.toml").write_text(install.vm_configuration(self.image, Path(installed["helper"]),
+                                                                      self.state / "tools", self.manifest, job_vms=None))
         self.plist = self.root / "agent.plist"
         self.plist.write_bytes(plistlib.dumps(install.agent(Path(installed["runner"]), self.state, "macos", self.config / "vm.toml")))
         files = {}
@@ -771,6 +772,21 @@ class InstallerTests(unittest.TestCase):
         for invalid in ("Always", "always ", "anytime"):
             with self.subTest(window=invalid), self.assertRaises(ValueError):
                 install.vm_configuration(*args, invalid)
+
+    def test_job_vm_count_is_written_checked_and_preserved_on_update(self):
+        config = self.config / "vm.toml"
+        record = self.config / "install.json"
+        self.install_for_metrics()
+        self.assertIn("job_vms = 2\n", config.read_text())
+        self.assertEqual(json.loads(record.read_text())["job_vms"], 2)
+
+        self.install_for_metrics(job_vms=1)
+        self.install_for_metrics()
+        self.assertIn("job_vms = 1\n", config.read_text())
+        self.assertEqual(json.loads(record.read_text())["job_vms"], 1)
+        self.assertNotIn("VM configuration differs from installed pins", self.check())
+        config.write_text(config.read_text().replace("job_vms = 1\n", "job_vms = 2\n"))
+        self.assertIn("VM configuration differs from installed pins", self.check())
 
     def test_check_accepts_old_record_even_without_ssh_state(self):
         record = self.config / "install.json"
@@ -964,7 +980,7 @@ class InstallerTests(unittest.TestCase):
         args = SimpleNamespace(state_root=self.state, image=self.image, tool_bundle=bundle, manifest=manifest_path,
                                runner=runner, vm_helper=helper, instance="macos",
                                data_volume=None, operator_account=None, signing_team=None,
-                               hold_window="03:00-05:00",
+                               hold_window="03:00-05:00", job_vms=None,
                                metrics_endpoint='https://metrics.example', metrics_host_id='monitor-1',
                                **self.host_arguments())
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
@@ -1029,7 +1045,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(output.getvalue().splitlines().count("Per-job ceiling: 4 vCPU / 6144 MiB"), 2)
 
     def install_for_metrics(self, endpoint=None, host_id=None, data_volume=None, operator_account: Optional[str] = "operator",
-                            signing_team=None):
+                            signing_team=None, job_vms=None):
         manifest_path = self.root / "reviewed.json"
         manifest_path.write_text(json.dumps(self.manifest))
         bundle = self.root / "bundle"
@@ -1040,6 +1056,7 @@ class InstallerTests(unittest.TestCase):
         args = SimpleNamespace(state_root=self.state, image=self.image, tool_bundle=bundle, manifest=manifest_path,
                                runner=runner, vm_helper=helper, instance="macos",
                                data_volume=data_volume, operator_account=operator_account, signing_team=signing_team,
+                               job_vms=job_vms,
                                metrics_endpoint=endpoint, metrics_host_id=host_id, **self.host_arguments())
         account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
         with patch.multiple(install, CONFIG=self.config, PLIST=self.plist, SSHD=self.sshd, SSH_ROOT=self.ssh, HOME=self.root / "home"), \
