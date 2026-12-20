@@ -1231,7 +1231,13 @@ impl Snapshots {
                         checkout.repository, checkout.commit
                     ),
                 })?;
-            for (url, commits) in sources {
+            if let Some(check) = sources.local_source_refusal {
+                return Err(Failure {
+                    tree_hash: hash,
+                    check,
+                });
+            }
+            for (url, commits) in sources.commits_by_url {
                 git_dependencies.entry(url).or_default().extend(commits);
             }
         }
@@ -1239,7 +1245,7 @@ impl Snapshots {
         if let Some(tip) = &main.tip {
             match lockfile_sources(&main.path, tip) {
                 Ok(sources) => {
-                    for (url, commits) in sources {
+                    for (url, commits) in sources.commits_by_url {
                         // Have rejects unsupported URLs before bundle selection;
                         // an optional tip source must not reject the whole job.
                         if url.chars().any(char::is_control)
@@ -1536,9 +1542,16 @@ pub(crate) fn valid_dependency_commit(commit: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(crate) fn parse_lockfile(lock: &str) -> io::Result<BTreeMap<String, Vec<String>>> {
+#[derive(Default)]
+pub(crate) struct LockfileSources {
+    pub(crate) commits_by_url: BTreeMap<String, Vec<String>>,
+    // Report local sources only for required snapshots, not cache-fill tips.
+    local_source_refusal: Option<String>,
+}
+
+pub(crate) fn parse_lockfile(lock: &str) -> io::Result<LockfileSources> {
     let lock: toml::Value = toml::from_str(lock).map_err(io::Error::other)?;
-    let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut sources = LockfileSources::default();
     for package in lock
         .get("package")
         .and_then(toml::Value::as_array)
@@ -1552,6 +1565,23 @@ pub(crate) fn parse_lockfile(lock: &str) -> io::Result<BTreeMap<String, Vec<Stri
         else {
             continue;
         };
+        if source
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+        {
+            sources.local_source_refusal.get_or_insert_with(|| {
+                let name = package
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("<unnamed>");
+                let url = source.split(['?', '#']).next().unwrap();
+                format!(
+                    "git dependency {} uses a local file:// source, which a remote build cannot reach; use an https:// or ssh:// git URL, or a path dependency. Source: {}",
+                    name.escape_debug(),
+                    url.escape_debug(),
+                )
+            });
+        }
         let Some((url, commit)) = source.rsplit_once('#') else {
             tracing::warn!(source, "git dependency has no locked commit");
             continue;
@@ -1561,24 +1591,25 @@ pub(crate) fn parse_lockfile(lock: &str) -> io::Result<BTreeMap<String, Vec<Stri
             continue;
         }
         let url = url.split('?').next().unwrap();
-        sources.entry(url.into()).or_default().push(commit.into());
+        sources
+            .commits_by_url
+            .entry(url.into())
+            .or_default()
+            .push(commit.into());
     }
-    for commits in sources.values_mut() {
+    for commits in sources.commits_by_url.values_mut() {
         commits.sort();
         commits.dedup();
     }
     Ok(sources)
 }
 
-pub(crate) fn lockfile_sources(
-    path: &Path,
-    commit: &str,
-) -> io::Result<BTreeMap<String, Vec<String>>> {
+pub(crate) fn lockfile_sources(path: &Path, commit: &str) -> io::Result<LockfileSources> {
     let object = format!("{commit}:Cargo.lock");
     let mut sources = if git(path, &["cat-file", "-e", &object]).is_ok() {
         parse_lockfile(&git(path, &["show", &object])?)?
     } else {
-        BTreeMap::new()
+        LockfileSources::default()
     };
     let entries = output_bytes(command(path).args(["ls-tree", "-rz", commit]))?;
     let files: BTreeMap<_, _> = entries
@@ -1618,8 +1649,14 @@ pub(crate) fn lockfile_sources(
         let content = git(path, &["cat-file", "blob", object])?;
         match parse_lockfile(&content) {
             Ok(nested) => {
-                for (url, commits) in nested {
-                    sources.entry(url).or_default().extend(commits);
+                sources.local_source_refusal =
+                    sources.local_source_refusal.or(nested.local_source_refusal);
+                for (url, commits) in nested.commits_by_url {
+                    sources
+                        .commits_by_url
+                        .entry(url)
+                        .or_default()
+                        .extend(commits);
                 }
             }
             Err(error) => {
@@ -1627,7 +1664,7 @@ pub(crate) fn lockfile_sources(
             }
         }
     }
-    for commits in sources.values_mut() {
+    for commits in sources.commits_by_url.values_mut() {
         commits.sort();
         commits.dedup();
     }
@@ -2652,7 +2689,7 @@ mod tests {
         fs::write(source.join("source.txt"), "second revision").unwrap();
         let commit = prepare_commit(&source, &parent);
         git(&source, &["update-ref", "refs/heads/fetched", &commit]).unwrap();
-        let url = reqwest::Url::from_file_path(&source).unwrap().to_string();
+        let url = "https://example.invalid/dependency.git";
 
         let (scratch, checkout, spool, _) = repository();
         fs::write(
@@ -2660,10 +2697,11 @@ mod tests {
             format!("version=4\n[[package]]\nname='dependency'\nversion='0.1.0'\nsource='git+{url}#{commit}'\n"),
         ).unwrap();
         let home = scratch.join("empty-cargo-home");
-        let cache = crate::git_dependency_cache::Cache::new(&scratch).with_file_urls();
+        let cache =
+            crate::git_dependency_cache::Cache::new(&scratch).with_fixture_source(url, &source);
         let cache_repo = scratch.join("git-deps").join(format!(
             "{}.git",
-            &format!("{:x}", Sha256::digest(&url))[..16]
+            &format!("{:x}", Sha256::digest(url))[..16]
         ));
         for cold in [true, false] {
             let snapshots = build_snapshots(&checkout, &checkout, &spool);

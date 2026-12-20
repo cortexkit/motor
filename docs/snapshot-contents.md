@@ -342,6 +342,10 @@ before upload. The refusal names the dependency and suggests running `cargo fetc
 in the checkout or running the job with network access. A missing commit needed
 only for the default-branch tip never triggers a fetch or blocks the job. For
 jobs with network access, missing commits are left to the job's Cargo to fetch.
+A `git+file://` source in a captured `Cargo.lock` refuses the job before a lease
+is requested or anything is uploaded, even when the job has network access.
+The refusal names the package and source; use an HTTPS or SSH Git URL, or a
+path dependency.
 When the runner fills its cache for the default-branch tip, it uses the Git
 dependencies locked at that tip. Tests:
 `run_lockfile_source_is_commit_not_worktree`,
@@ -349,4 +353,5 @@ dependencies locked at that tip. Tests:
 `cached_tip_dependency_is_offered_without_changing_snapshot`,
 `missing_tip_only_dependency_does_not_block_job`, and
 `locked_git_fetch_failure_refuses_before_upload` (`git_dependencies.rs`);
+`local_git_dependency_refuses_before_requesting_a_lease` (`snapshot_detail_tests.rs`);
 `offline_locked_git_dependency_is_fetched_and_reused` (`snapshot.rs`).

@@ -18,7 +18,7 @@ const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub(crate) struct Cache {
     root: PathBuf,
     #[cfg(test)]
-    allow_file: bool,
+    fixture_source: Option<(String, reqwest::Url)>,
     #[cfg(test)]
     waiting: Option<std::sync::mpsc::SyncSender<()>>,
 }
@@ -65,15 +65,16 @@ impl Cache {
         Self {
             root: storage_root.join("git-deps"),
             #[cfg(test)]
-            allow_file: false,
+            fixture_source: None,
             #[cfg(test)]
             waiting: None,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_file_urls(mut self) -> Self {
-        self.allow_file = true;
+    /// Fetch fixture history locally while keeping the declared URL and its validation.
+    pub(crate) fn with_fixture_source(mut self, url: &str, path: &Path) -> Self {
+        self.fixture_source = Some((url.into(), reqwest::Url::from_file_path(path).unwrap()));
         self
     }
 
@@ -118,7 +119,7 @@ impl Cache {
             }
             return Ok(None);
         }
-        self.check_transport(url)?;
+        Self::check_transport(url)?;
         fs::create_dir_all(&self.root)?;
         let file = open_lock(&path)?;
         match FileExt::try_lock_exclusive(&file) {
@@ -140,19 +141,23 @@ impl Cache {
         Ok(Some(path))
     }
 
-    fn check_transport(&self, url: &str) -> io::Result<&'static str> {
+    fn check_transport(url: &str) -> io::Result<&'static str> {
         if url.starts_with("https://") || url.starts_with("ssh://") {
             return Ok("https:ssh");
-        }
-        #[cfg(test)]
-        if self.allow_file && url.starts_with("file://") {
-            return Ok("file");
         }
         Err(io::Error::other("only HTTPS and SSH URLs are supported"))
     }
 
     fn fetch(&self, path: &Path, url: &str, commit: &str) -> io::Result<()> {
-        let protocols = self.check_transport(url)?;
+        let protocols = Self::check_transport(url)?;
+        #[cfg(test)]
+        let (fetch_url, protocols) = self
+            .fixture_source
+            .as_ref()
+            .filter(|(fixture_url, _)| fixture_url == url)
+            .map_or((url, protocols), |(_, source)| (source.as_str(), "file"));
+        #[cfg(not(test))]
+        let fetch_url = url;
         let started = Instant::now();
         let result = (|| {
             if !path.join("HEAD").is_file() || !path.join("objects").is_dir() {
@@ -169,7 +174,7 @@ impl Cache {
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "fetching locked git dependency"
             );
-            fetch_history(path, url, commit, protocols)?;
+            fetch_history(path, fetch_url, commit, protocols)?;
             if !has_commit(path, commit) {
                 return Err(io::Error::other("fetched object is not a commit"));
             }
@@ -377,16 +382,16 @@ mod tests {
         )
         .unwrap();
         let commit = git(&source, &["rev-parse", "HEAD"]).unwrap();
-        let url = reqwest::Url::from_file_path(&source).unwrap().to_string();
-        let cache = Cache::new(&scratch).with_file_urls();
-        let path = cache.repository(&url);
+        let url = "https://example.invalid/dependency.git";
+        let cache = Cache::new(&scratch).with_fixture_source(url, &source);
+        let path = cache.repository(url);
         let mut second = cache.clone();
-        let (lock, arrived) = second.hold_fetch_lock(&url);
+        let (lock, arrived) = second.hold_fetch_lock(url);
         thread::scope(|scope| {
-            let waiter = scope.spawn(|| second.find(&url, &commit, true));
+            let waiter = scope.spawn(|| second.find(url, &commit, true));
             arrived.recv_timeout(Duration::from_secs(5)).unwrap();
-            let fetched = cache.fetch(&path, &url, &commit);
-            let reused = cache.find(&url, &commit, false).unwrap();
+            let fetched = cache.fetch(&path, url, &commit);
+            let reused = cache.find(url, &commit, false).unwrap();
             let removed = fs::remove_dir_all(&source);
             drop(lock);
             fetched.unwrap();

@@ -63,7 +63,9 @@ fn lockfile_parses_queries_escapes_duplicates_and_multiple_commits() {
         format!("git+{url}"),
     ]);
     assert_eq!(
-        snapshot::parse_lockfile(&lock(&sources)).unwrap(),
+        snapshot::parse_lockfile(&lock(&sources))
+            .unwrap()
+            .commits_by_url,
         BTreeMap::from([(url.into(), vec![a, b])])
     );
 }
@@ -101,7 +103,9 @@ async fn run_lockfile_source_is_commit_not_worktree() {
     .unwrap_or_else(|_| panic!("snapshot failed"));
     fs::write(f.key.join("Cargo.lock"), lock(&[format!("git+{url}#{b}")])).unwrap();
     assert_eq!(
-        snapshot::lockfile_sources(&s.main.path, &s.main.commit).unwrap(),
+        snapshot::lockfile_sources(&s.main.path, &s.main.commit)
+            .unwrap()
+            .commits_by_url,
         BTreeMap::from([(url.into(), vec![a.clone()])])
     );
     assert_eq!(
@@ -111,6 +115,7 @@ async fn run_lockfile_source_is_commit_not_worktree() {
     assert!(
         snapshot::lockfile_sources(&f.main, &git(&f.main, &["rev-parse", "HEAD"]))
             .unwrap()
+            .commits_by_url
             .is_empty()
     );
 }

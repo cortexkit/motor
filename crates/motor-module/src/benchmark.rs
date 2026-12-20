@@ -17,7 +17,7 @@ use uuid::Uuid;
 pub fn dependencies(mirror: &Path, commits: &[String]) -> io::Result<Vec<GitDependency>> {
     let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for commit in commits {
-        for (url, revisions) in crate::snapshot::lockfile_sources(mirror, commit)? {
+        for (url, revisions) in crate::snapshot::lockfile_sources(mirror, commit)?.commits_by_url {
             grouped.entry(url).or_default().extend(revisions);
         }
     }
