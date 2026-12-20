@@ -43,7 +43,7 @@ fn stale_locked_fetch_runs_exactly_one_online_unlocked_fetch_on_a_copy() {
         let before = fs::read(workspace.join("Cargo.lock")).unwrap();
         let mut calls = 0;
         let mut private = PathBuf::new();
-        assert!(prepare_via(
+        let lockfile = prepare_via(
             &workspace,
             tenant,
             |path, locked| Ok(command(path, locked)),
@@ -76,13 +76,39 @@ fn stale_locked_fetch_runs_exactly_one_online_unlocked_fetch_on_a_copy() {
                     assert!(command.get_args().any(|arg| arg == "--locked"));
                     Err(io::Error::other(LOCK_ERROR))
                 }
-            }
+            },
         )
-        .unwrap());
+        .unwrap();
+        assert_eq!(lockfile.as_deref(), Some(Path::new("Cargo.lock")));
         assert_eq!(calls, if tenant { 3 } else { 2 });
         assert!(!private.exists());
         assert_eq!(fs::read(workspace.join("Cargo.lock")).unwrap(), before);
     }
+}
+
+#[test]
+fn stale_root_fetch_reports_the_effective_nested_workspace_lock() {
+    let root = ScratchDir::new("cargo-private-nested-root");
+    let workspace = workspace(&root);
+    let nested = Path::new("probes/helper");
+    fs::create_dir_all(workspace.join(nested)).unwrap();
+    fs::write(workspace.join(nested).join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.2.0'\nworkspace='probes/helper'\n",
+    )
+    .unwrap();
+    let lockfile = prepare_via(
+        &workspace,
+        false,
+        |path, locked| Ok(command(path, locked)),
+        |_, _, copy| match copy {
+            None => Err(io::Error::other(LOCK_ERROR)),
+            Some(copy) => fs::write(copy.join(nested).join("Cargo.lock"), "new lock"),
+        },
+    )
+    .unwrap();
+    assert_eq!(lockfile, Some(nested.join("Cargo.lock")));
 }
 
 #[test]
@@ -118,7 +144,7 @@ fn other_fetch_failures_and_successful_offline_fallback_never_unlock() {
         );
         assert_eq!(calls, 2);
         if offline_success {
-            assert!(!result.unwrap());
+            assert!(result.unwrap().is_none());
         } else {
             assert!(result.unwrap_err().to_string().contains(failure));
         }
@@ -182,7 +208,7 @@ fn private_copy_preserves_symlinks_and_excludes_build_outputs() {
         fs::Permissions::from_mode(0o500),
     )
     .unwrap();
-    let copy = PrivateCopy::new(&workspace).unwrap();
+    let (copy, _) = PrivateCopy::create(&workspace).unwrap();
     assert_eq!(
         fs::read_link(copy.workspace.join("directory-link")).unwrap(),
         outside
@@ -215,7 +241,7 @@ fn private_copy_preserves_symlinks_and_excludes_build_outputs() {
     .unwrap();
     fs::remove_file(workspace.join("Cargo.lock")).unwrap();
     symlink(outside.join("secret"), workspace.join("Cargo.lock")).unwrap();
-    assert!(PrivateCopy::new(&workspace).is_err());
+    assert!(PrivateCopy::create(&workspace).is_err());
     assert_eq!(
         fs::read_to_string(outside.join("secret")).unwrap(),
         "not copied"
@@ -417,7 +443,7 @@ fn real_cargo_stale_lock_populates_cache_without_changing_job_tree() {
         .unwrap();
         let mut private = PathBuf::new();
         let mut locked_environment = None;
-        let warned = prepare_via(
+        let lockfile = prepare_via(
             &workspace,
             tenant,
             |path, locked| {
@@ -447,7 +473,7 @@ fn real_cargo_stale_lock_populates_cache_without_changing_job_tree() {
             },
         )
         .unwrap();
-        assert!(warned);
+        assert_eq!(lockfile.as_deref(), Some(Path::new("Cargo.lock")));
         assert!(!private.as_os_str().is_empty());
         assert!(!private.exists());
         assert_eq!(
@@ -472,7 +498,7 @@ fn real_cargo_stale_lock_populates_cache_without_changing_job_tree() {
                 .is_file()));
         // Resolving a second, expendable tree offline proves the new cache is
         // usable by cargo update without letting that check rewrite the job.
-        let copy = PrivateCopy::new(&workspace).unwrap();
+        let (copy, _) = PrivateCopy::create(&workspace).unwrap();
         let mut offline = crate::workspace::dependencies::fetch_command_with_lock(
             &state,
             &copy.workspace,

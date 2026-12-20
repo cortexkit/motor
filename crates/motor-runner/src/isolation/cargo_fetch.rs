@@ -142,13 +142,13 @@ pub(super) fn check_online_via(
 /// Only a stale-lock failure retries unlocked, on a private copy. `run` receives
 /// that copy's host path so snapshot helpers can bind it at the caller path;
 /// a missing limit adds no timeout, but snapshot helpers retain their deadline.
-/// A true result tells setup to include the fixed stale-lock advisory.
+/// A successful unlocked retry reports the lockfile relative to the checkout.
 pub(super) fn prepare_via(
     workspace: &Path,
     tenant_vm: bool,
     mut command: impl FnMut(&Path, bool) -> io::Result<Command>,
     mut run: impl FnMut(&mut Command, Option<Duration>, Option<&Path>) -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<Option<PathBuf>> {
     let locked = if tenant_vm {
         prepare_with_limits_via(
             || command(workspace, true),
@@ -161,7 +161,7 @@ pub(super) fn prepare_via(
             .and_then(|mut command| run(command.env("CARGO_NET_OFFLINE", "false"), None, None))
     };
     let Err(locked_error) = locked else {
-        return Ok(false);
+        return Ok(None);
     };
     if crate::sibling_snapshots::helper::UnsettledHelper::is(&locked_error)
         || !lock_needs_update(&locked_error.to_string())
@@ -170,7 +170,7 @@ pub(super) fn prepare_via(
     }
     let unlocked =
         crate::setup_log::phase("fetch cargo dependencies with private lockfile", || {
-            let copy = PrivateCopy::new(workspace)?;
+            let (copy, lockfile) = PrivateCopy::create(workspace)?;
             let result = command(&copy.workspace, false).and_then(|mut command| {
                 run(
                     command.env("CARGO_NET_OFFLINE", "false"),
@@ -179,10 +179,10 @@ pub(super) fn prepare_via(
                 )
             });
             let cleanup = copy.remove();
-            result.and(cleanup)
+            result.and(cleanup).map(|()| lockfile)
         });
     match unlocked {
-        Ok(()) => Ok(true),
+        Ok(lockfile) => Ok(Some(lockfile)),
         Err(error) if crate::sibling_snapshots::helper::UnsettledHelper::is(&error) => Err(error),
         Err(error)
             if error
@@ -242,7 +242,7 @@ impl std::fmt::Display for FallbackSkipped {
 
 impl std::error::Error for FallbackSkipped {}
 
-fn check_private_workspace(copy: &Path) -> io::Result<()> {
+fn private_workspace_lockfile(copy: &Path) -> io::Result<PathBuf> {
     use std::fs;
     let canonical = fs::canonicalize(copy)?;
     let copy = canonical.as_path();
@@ -285,11 +285,9 @@ fn check_private_workspace(copy: &Path) -> io::Result<()> {
         }
         root
     };
-    if !root.starts_with(copy) {
-        return Err(skipped(
-            "effective Cargo workspace root is outside the private copy",
-        ));
-    }
+    let relative_root = root
+        .strip_prefix(copy)
+        .map_err(|_| skipped("effective Cargo workspace root is outside the private copy"))?;
     for name in ["Cargo.toml", "Cargo.lock"] {
         if fs::symlink_metadata(root.join(name))
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
@@ -297,11 +295,11 @@ fn check_private_workspace(copy: &Path) -> io::Result<()> {
             return Err(skipped("workspace Cargo.toml or Cargo.lock is a symlink"));
         }
     }
-    Ok(())
+    Ok(relative_root.join("Cargo.lock"))
 }
 
 impl PrivateCopy {
-    fn new(source: &Path) -> io::Result<Self> {
+    fn create(source: &Path) -> io::Result<(Self, PathBuf)> {
         use std::{fs, os::unix::fs::DirBuilderExt};
         let parent = source
             .parent()
@@ -333,8 +331,8 @@ impl PrivateCopy {
                 )));
             }
         }
-        check_private_workspace(&copy.workspace)?;
-        Ok(copy)
+        let lockfile = private_workspace_lockfile(&copy.workspace)?;
+        Ok((copy, lockfile))
     }
 
     fn remove(self) -> io::Result<()> {

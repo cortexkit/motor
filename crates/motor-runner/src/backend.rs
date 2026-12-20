@@ -1176,6 +1176,11 @@ impl Backend for HostBackend {
                             config.cargo_home.as_deref(),
                         )
                     } else {
+                        let returned_paths: Vec<_> = r
+                            .return_paths
+                            .iter()
+                            .filter_map(|path| crate::return_paths::relative(r, path).ok())
+                            .collect();
                         crate::isolation::Sandbox::prepare_with_dependencies(
                             s.id,
                             &trees.state,
@@ -1197,6 +1202,7 @@ impl Backend for HostBackend {
                             remote.as_ref(),
                             network,
                             config.cargo_home.as_deref(),
+                            &returned_paths,
                         )
                     }
                     // When a job ends, the engine checks whether systemd stopped its

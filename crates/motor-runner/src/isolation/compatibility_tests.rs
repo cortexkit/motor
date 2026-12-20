@@ -231,6 +231,7 @@ fn identity_prepared_bind_list_case(enabled: bool) {
             None,
             false,
             None,
+            &[],
         )
         .unwrap();
         let normalize = |text: &str| {

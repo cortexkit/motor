@@ -1,6 +1,7 @@
 //! Linux jobs are transient system services, not children with the daemon's UID.
 //! The existing administrative sudo grant is used only by the trusted daemon;
 //! no setuid helper, job sudo grant, or new privileged service is installed.
+use crate::caller_path::JobTree;
 use crate::remote_cache::transport::{self, Transport};
 use crate::{platform, workspace};
 use motor_protocol::SiblingSnapshot;
@@ -2784,27 +2785,6 @@ impl SnapshotSiblings<'_> {
     }
 }
 
-#[cfg(test)]
-fn prefetch_cargo_with(
-    workspace: &Path,
-    tree: &str,
-    tenant_vm: bool,
-    nested_limit: Duration,
-    mut command: impl FnMut(&Path) -> io::Result<Command>,
-    skip: impl FnMut(&Path, &str),
-) -> io::Result<()> {
-    prefetch_cargo_in(
-        workspace,
-        tree,
-        tenant_vm,
-        nested_limit,
-        |path, _locked| command(path),
-        skip,
-        |command, fetch, _copy| run_cargo_fetch_on_host(command, fetch),
-    )
-    .map(|_| ())
-}
-
 fn prefetch_cargo_in(
     workspace: &Path,
     tree: &str,
@@ -2813,11 +2793,11 @@ fn prefetch_cargo_in(
     mut command: impl FnMut(&Path, bool) -> io::Result<Command>,
     mut skip: impl FnMut(&Path, &str),
     mut run: impl FnMut(&mut Command, CargoFetch, Option<&Path>) -> io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<Option<PathBuf>> {
     // Each explicitly requested checkout's root graph is an admission requirement.
     // Experimental nested crates may have stale locks or unavailable dependencies
     // without breaking unrelated jobs in the same repository.
-    let advisory = if workspace.join("Cargo.toml").is_file() {
+    let stale_lock = if workspace.join("Cargo.toml").is_file() {
         cargo_fetch::prepare_via(
             workspace,
             tenant_vm,
@@ -2831,7 +2811,7 @@ fn prefetch_cargo_in(
             },
         )?
     } else {
-        false
+        None
     };
     let locks = match cargo_lockfiles(workspace, tree, &mut skip) {
         Ok(locks) => locks,
@@ -2840,7 +2820,7 @@ fn prefetch_cargo_in(
                 Path::new("."),
                 &format!("nested lockfile discovery failed: {error}"),
             );
-            return Ok(advisory);
+            return Ok(stale_lock);
         }
     };
     for lockfile in locks {
@@ -2856,7 +2836,7 @@ fn prefetch_cargo_in(
             skip(&lockfile, &error.to_string());
         }
     }
-    Ok(advisory)
+    Ok(stale_lock)
 }
 
 fn prepare_cargo_checkouts(
@@ -2864,9 +2844,9 @@ fn prepare_cargo_checkouts(
     tree: &str,
     siblings: &[SiblingSnapshot],
     snapshots: Option<&SnapshotSiblings<'_>>,
-    mut prepare: impl FnMut(crate::caller_path::JobTree<'_>, &str) -> io::Result<()>,
+    mut prepare: impl FnMut(crate::caller_path::JobTree<'_>, &str, bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    prepare(workspace, tree)?;
+    prepare(workspace, tree, true)?;
     for sibling in siblings {
         let plan = crate::caller_path::sibling(sibling);
         let caller = Path::new(plan.caller.text());
@@ -2892,6 +2872,7 @@ fn prepare_cargo_checkouts(
         prepare(
             crate::caller_path::JobTree::new(host, caller),
             &sibling.tree_hash,
+            false,
         )
         .map_err(|error| with_fetch_context(error, &format!("sibling {}", caller.display())))?;
     }
@@ -2905,7 +2886,7 @@ fn known_checkout_git_commits(
     snapshots: Option<&SnapshotSiblings<'_>>,
 ) -> io::Result<Vec<String>> {
     let mut commits = std::collections::BTreeSet::new();
-    prepare_cargo_checkouts(workspace, tree, siblings, snapshots, |checkout, tree| {
+    prepare_cargo_checkouts(workspace, tree, siblings, snapshots, |checkout, tree, _| {
         commits.extend(known_git_commits(checkout.host.as_path(), tree)?);
         Ok(())
     })?;
@@ -2942,6 +2923,7 @@ pub(crate) fn prefetch_cargo_dependencies<'a>(
         cargo,
         rustup,
         snapshots,
+        &[],
         &mut advisory,
     )?;
     Ok(advisory)
@@ -2961,6 +2943,7 @@ fn prefetch_cargo_dependencies_with_advisory<'a>(
     cargo: &Path,
     rustup: &Path,
     snapshots: Option<&SnapshotSiblings<'_>>,
+    returned_paths: &[&Path],
     advisory: &mut bool,
 ) -> io::Result<()> {
     let job_tree = job_tree.into();
@@ -2987,8 +2970,8 @@ fn prefetch_cargo_dependencies_with_advisory<'a>(
         })
         .transpose()?;
     crate::setup_log::phase("fetch cargo dependencies", || {
-        prepare_cargo_checkouts(job_tree, tree, siblings, snapshots, |job_tree, tree| {
-            let warned = prefetch_cargo_in(
+        let prepare = |job_tree: JobTree<'_>, tree: &str, is_workspace: bool| {
+            let stale_lock = prefetch_cargo_in(
                 job_tree.host.as_path(),
                 tree,
                 tenant_vm,
@@ -3036,9 +3019,12 @@ fn prefetch_cargo_dependencies_with_advisory<'a>(
                 );
                 with_fetch_context(error, &context)
             })?;
-            *advisory |= warned;
+            *advisory |= stale_lock.is_some_and(|lockfile| {
+                !is_workspace || !returned_paths.contains(&lockfile.as_path())
+            });
             Ok(())
-        })
+        };
+        prepare_cargo_checkouts(job_tree, tree, siblings, snapshots, prepare)
     })
     .map_err(|error| {
         if crate::sibling_snapshots::helper::UnsettledHelper::is(&error) {
@@ -3285,6 +3271,7 @@ impl Sandbox {
             None,
             false,
             None,
+            &[],
         )
     }
 
@@ -3312,6 +3299,7 @@ impl Sandbox {
         remote: Option<&Transport>,
         network: bool,
         cargo_home: Option<&Path>,
+        returned_paths: &[&Path],
     ) -> io::Result<Self> {
         Self::prepare_role(
             id,
@@ -3334,6 +3322,7 @@ impl Sandbox {
             remote,
             network,
             cargo_home,
+            returned_paths,
         )
     }
 
@@ -3381,6 +3370,7 @@ impl Sandbox {
             remote,
             false,
             cargo_home,
+            &[],
         )
         .map(|sandbox| sandbox.with_boat_profile(boat_profile, true, None))
     }
@@ -3407,6 +3397,7 @@ impl Sandbox {
         remote: Option<&Transport>,
         network: bool,
         cargo_home: Option<&Path>,
+        returned_paths: &[&Path],
     ) -> io::Result<Self> {
         // Every filesystem step uses the host checkout; bind destinations,
         // safe.directory entries and the prefetch view use the caller path.
@@ -3450,6 +3441,7 @@ impl Sandbox {
                     &cargo,
                     &rustup,
                     snapshots,
+                    returned_paths,
                     &mut cargo_advisory,
                 ),
                 undeclared_git,

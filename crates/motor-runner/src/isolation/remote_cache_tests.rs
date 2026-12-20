@@ -302,6 +302,7 @@ fn prepare_job_with_shared_cache(
         remote,
         false,
         None,
+        &[],
     )
     .unwrap_or_else(|error| panic!("prepare job sandbox: {error}"))
 }
@@ -409,6 +410,7 @@ fn ccache_outputs_are_preallocated_bound_and_granted_for_jobs_and_no_cargo_fills
                     Some(&remote),
                     false,
                     None,
+                    &[],
                 )
                 .unwrap();
                 let stats = sandbox.runtime.0.join("output/ccache-stats");

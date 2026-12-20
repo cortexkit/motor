@@ -127,6 +127,7 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
             None,
             false,
             None,
+            &[],
         )
         .unwrap();
         let w = |path: &Path| word(path).unwrap();

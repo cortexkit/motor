@@ -37,6 +37,26 @@ fn stale_lockfile_refusal_says_to_update_it_locally() {
     assert_eq!(other, "fetch job dependencies: failed to download serde");
 }
 
+fn prefetch_cargo_with(
+    workspace: &Path,
+    tree: &str,
+    tenant_vm: bool,
+    nested_limit: Duration,
+    mut command: impl FnMut(&Path) -> io::Result<Command>,
+    skip: impl FnMut(&Path, &str),
+) -> io::Result<()> {
+    prefetch_cargo_in(
+        workspace,
+        tree,
+        tenant_vm,
+        nested_limit,
+        |path, _locked| command(path),
+        skip,
+        |command, fetch, _copy| run_cargo_fetch_on_host(command, fetch),
+    )
+    .map(|_| ())
+}
+
 #[test]
 fn unsettled_nested_fetch_is_fatal_instead_of_optional() {
     let f = Fixture::new();
@@ -869,6 +889,7 @@ fn with_prepared_boat_sandbox(writer: bool, inspect: impl FnOnce(&Fixture, Sandb
                     None,
                     false,
                     None,
+                    &[],
                 )
                 .map(|sandbox| sandbox.with_boat_profile(true, true, Some(14 << 30)))
             }
@@ -2827,7 +2848,7 @@ fn sibling_cargo_prefetch_uses_resolved_snapshot_and_its_tree() {
         "main-tree",
         &siblings,
         Some(&snapshots),
-        |checkout, tree| {
+        |checkout, tree, _| {
             prepared.push((
                 checkout.host.as_path().to_path_buf(),
                 checkout.caller.to_path_buf(),
@@ -2861,7 +2882,7 @@ fn sibling_root_cargo_fetch_failure_is_fatal_and_names_checkout() {
             "HEAD",
             &siblings,
             None,
-            |checkout, tree| {
+            |checkout, tree, _| {
                 prefetch_cargo_with(
                     checkout.host.as_path(),
                     tree,
@@ -3005,6 +3026,47 @@ fn stale_root_lock_fetches_privately_before_nested_fetch() {
 }
 
 #[test]
+fn cargo_advisory_is_omitted_only_for_the_returned_workspace_lock() {
+    let f = Fixture::new();
+    cargo_package_fixture(&f.workspace, "root-probe", true);
+    cargo_package_fixture(&f.workspace.join("probes/helper"), "nested-probe", false);
+    commit_cargo_fixture(&f.workspace);
+    let sibling = f.scratch.join("sibling");
+    cargo_package_fixture(&sibling, "sibling-probe", true);
+    commit_cargo_fixture(&sibling);
+    let rustup = PathBuf::from(std::env::var_os("RUSTUP_HOME").unwrap());
+    let prefetch = |returned_paths: &[&Path], siblings: &[SiblingSnapshot]| {
+        let mut advisory = false;
+        prefetch_cargo_dependencies_with_advisory(
+            false,
+            false,
+            &f.state,
+            &f.workspace,
+            "HEAD",
+            siblings,
+            &BTreeMap::new(),
+            &f.scratch.join("cargo"),
+            &rustup,
+            None,
+            returned_paths,
+            &mut advisory,
+        )
+        .unwrap();
+        advisory
+    };
+    let root_lock = Path::new("Cargo.lock");
+    assert!(
+        !prefetch(&[root_lock], &[]),
+        "no advisory when the stale workspace lock is returned"
+    );
+    assert!(prefetch(&[Path::new("probes/helper/Cargo.lock")], &[]));
+    assert!(prefetch(
+        &[root_lock],
+        &[cargo_sibling_fixture(&sibling, "HEAD")],
+    ));
+}
+
+#[test]
 fn cargo_advisory_survives_later_sibling_failure_waived_for_network_job() {
     let f = Fixture::new();
     cargo_package_fixture(&f.workspace, "root-probe", true);
@@ -3026,6 +3088,7 @@ fn cargo_advisory_survives_later_sibling_failure_waived_for_network_job() {
         &f.scratch.join("cargo"),
         &rustup,
         None,
+        &[],
         &mut advisory,
     );
     assert!(result.is_err(), "the sibling failure must reach admission");
@@ -3090,14 +3153,14 @@ fn cargo_stale_lock_fixture(stale_root: bool) {
         |command, fetch, _| run_cargo_fetch_on_host(command, fetch),
     );
     if stale_root {
-        assert!(result.unwrap(), "a private fetch must produce an advisory");
+        assert_eq!(result.unwrap().as_deref(), Some(Path::new("Cargo.lock")));
         assert_eq!(fetched.len(), 3);
         assert_eq!(fetched[0], f.workspace);
         assert!(!fetched[1].exists(), "private checkout was not removed");
         assert_eq!(fetched[2], nested);
         assert!(skipped.is_empty());
     } else {
-        result.unwrap();
+        assert!(result.unwrap().is_none());
         assert_eq!(fetched, [f.workspace.clone(), nested.clone()]);
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].0, Path::new("probes/helper/Cargo.lock"));
@@ -3260,6 +3323,7 @@ fn isolated_tenant_prepare_reads_snapshot_lockfile_before_dissociating_checkout(
         None,
         false,
         None,
+        &[],
     )
     .expect("tenant preparation must read the snapshot before removing mirror alternates");
     assert!(!alternates.exists());
