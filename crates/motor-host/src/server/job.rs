@@ -1823,8 +1823,16 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .map_or((None, None), |(size, accepted)| {
             (Some(size), Some(accepted))
         });
+    // The I/O error kind (reset, broken pipe, timeout) tells a dropped link from
+    // a host-side failure without logging paths or job output.
+    let error_kind = result.as_ref().err().and_then(|error| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind)
+    });
     if matches!(result, Ok(ConnectionEnd::ReplayWriteTimedOut) | Err(_)) {
-        tracing::warn!(jti = claims.jti, reason, attached = progress.attached, replay_cursor = progress.position, last_delivered_seq = ?progress.last_delivered_seq, frame_bytes = ?frame_bytes, accepted_bytes = ?accepted_bytes, "job_stream_ended");
+        tracing::warn!(jti = claims.jti, reason, error_kind = ?error_kind, attached = progress.attached, replay_cursor = progress.position, last_delivered_seq = ?progress.last_delivered_seq, frame_bytes = ?frame_bytes, accepted_bytes = ?accepted_bytes, "job_stream_ended");
     } else {
         tracing::info!(jti = claims.jti, reason, attached = progress.attached, replay_cursor = progress.position, last_delivered_seq = ?progress.last_delivered_seq, "job_stream_ended");
     }
