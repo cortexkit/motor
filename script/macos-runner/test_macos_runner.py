@@ -534,7 +534,7 @@ class InstallerTests(unittest.TestCase):
         args = (Path('/runner'), Path('/state'), 'macos', Path('/vm.toml'))
         plain = install.agent(*args)['ProgramArguments']
         self.assertEqual(plain, ['/runner', 'serve', '--instance', 'macos', '--state-root', '/state',
-                                 '--backend', 'macos-vm', '--vm-config', '/vm.toml', '--max-weight', '8',
+                                 '--backend', 'macos-vm', '--vm-config', '/vm.toml', '--max-weight', '4',
                                  '--return-chunked-max-bytes', '134217728',
                                  '--return-budget-bytes', '536870912'])
         self.assertFalse(any(arg.startswith('--metrics-') for arg in plain))
