@@ -6,8 +6,10 @@ use std::{
     io::Write,
 };
 
+pub(super) mod cargo_selection;
 #[cfg(any(windows, test))]
 pub(super) mod local_registry_retry;
+pub(super) mod registry_lock;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Snapshot {
@@ -21,6 +23,9 @@ pub(super) struct Plan {
     pub(super) snapshots: Vec<Snapshot>,
     pub(super) routes: BTreeMap<String, PathBuf>,
     pub(super) workspace: String,
+    // Both prep paths take this value from the typed caller path in RunPlan.
+    #[serde(default, rename = "cwd")]
+    pub(super) caller_cwd: Option<String>,
     pub(super) tree_hash: String,
     #[cfg(any(unix, test))]
     pub(super) cargo: PathBuf,
@@ -192,6 +197,7 @@ pub(super) fn prepare(
             .caller_workspace_key
             .text()
             .clone(),
+        caller_cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
         tree_hash: request.tree_hash.clone(),
         cargo: "/opt/motor-prep-toolchain/bin/cargo".into(),
         rustup: "/opt/motor-prep-toolchain".into(),
@@ -216,6 +222,7 @@ pub(super) fn prepare(
                 .caller_workspace_key
                 .text()
                 .clone(),
+            caller_cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
             tree_hash: request.tree_hash.clone(),
             #[cfg(test)]
             cargo: toolchain.join("bin/cargo.exe"),
@@ -252,8 +259,8 @@ pub(super) fn prepare(
         super::vm::restore_staging_access(config, staging)?;
     }
     #[cfg(windows)]
-    execute_with_registry(&plan_path, |job_staging, _workspace, lockfile, routes| {
-        super::trusted_prep::prepare_local_registry(config, job_staging, lockfile, routes)
+    execute_with_registry(&plan_path, |job_staging, strict, optional, routes| {
+        super::trusted_prep::prepare_local_registry(config, job_staging, strict, optional, routes)
     })?;
     let checkouts = plan
         .snapshots
@@ -791,38 +798,6 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
     Ok((roots, members, regular_files))
 }
 
-#[cfg(any(unix, windows, test))]
-fn validate_staged_manifests(
-    plan: &Plan,
-    roots: &[PathBuf],
-    regular_files: &BTreeSet<String>,
-    git_routes: Option<&BTreeMap<String, PathBuf>>,
-) -> io::Result<PathBuf> {
-    let workspace = plan.staging.join(mapped(&plan.workspace)?);
-    let root_lockfile = format!("{}/Cargo.lock", mapped(&plan.workspace)?.display());
-    #[cfg(windows)]
-    let root_lockfile = root_lockfile.replace('\\', "/");
-    if workspace.join("Cargo.lock").exists()
-        && (!workspace.join("Cargo.lock").is_file()
-            || (!plan.snapshots.is_empty() && !regular_files.contains(&root_lockfile)))
-    {
-        return Err(invalid("root Cargo.lock is not a tracked regular file"));
-    }
-    for root in roots {
-        let files = regular_files
-            .iter()
-            .map(|name| plan.staging.join(name))
-            .collect();
-        validate_manifests(root, roots, git_routes, &files)?;
-    }
-    for name in ["cargo-home", "home", "fetch-temp"] {
-        let path = plan.staging.join(name);
-        fs::create_dir_all(&path)
-            .map_err(|error| error_at_path("create preparation directory", &path, error))?;
-    }
-    Ok(workspace)
-}
-
 #[cfg(any(unix, test))]
 pub(crate) fn execute_with_fetch(
     plan_path: &Path,
@@ -833,46 +808,32 @@ pub(crate) fn execute_with_fetch(
         super::prep_error::step("extract snapshots", &plan.staging, || {
             stage_snapshots(&plan)
         })?;
-    let workspace = super::prep_error::step("validate manifests", &plan.staging, || {
-        validate_staged_manifests(&plan, &roots, &regular_files, Some(&plan.routes))
-    })?;
-    if workspace.join("Cargo.lock").is_file() {
+    let selection = cargo_selection::select(&plan, &roots, &members, &regular_files, true)?;
+    let mut accepted = Vec::new();
+    for lock in selection.strict {
         super::prep_error::step("fetch dependencies", &plan.staging, || {
-            fetch_manifest(&plan, &workspace.join("Cargo.toml"), &mut fetch)
+            fetch_manifest(&plan, &plan.staging.join(&lock.manifest), &mut fetch)
         })?;
+        accepted.push(lock.manifest);
     }
-    let root_lockfile = format!("{}/Cargo.lock", mapped(&plan.workspace)?.display());
-    #[cfg(windows)]
-    let root_lockfile = root_lockfile.replace('\\', "/");
-    for lockfile_name in members
-        .iter()
-        .filter(|name| name.ends_with("/Cargo.lock") && *name != &root_lockfile)
-    {
-        let manifest_name = format!(
-            "{}Cargo.toml",
-            lockfile_name.strip_suffix("Cargo.lock").unwrap()
-        );
-        let lockfile = plan.staging.join(lockfile_name);
-        let result =
-            if !regular_files.contains(lockfile_name) || !regular_files.contains(&manifest_name) {
-                Err(invalid(
-                    "nested lockfile and manifest must both be tracked regular files",
-                ))
-            } else {
-                fetch_manifest(&plan, &plan.staging.join(manifest_name), &mut fetch)
-            };
-        if result.is_err() {
-            eprintln!(
+    for lock in selection.optional {
+        let manifest = plan.staging.join(&lock.manifest);
+        match fetch_manifest(&plan, &manifest, &mut fetch) {
+            Ok(()) => accepted.push(lock.manifest),
+            // Cargo stderr can include credentials and must not go into the warning.
+            Err(_) => eprintln!(
                 "{}",
                 super::prep_error::nested_warning(
                     &plan.staging,
-                    &lockfile,
+                    &manifest.with_file_name("Cargo.lock"),
+                    "fetch nested lockfile",
                     invalid("nested Cargo fetch failed"),
                 )
-            );
+            ),
         }
     }
     super::prep_error::step("stage dependencies", &plan.staging, || {
+        write_prepared_manifests(&plan.staging, &accepted)?;
         stage_links_as_text(&plan.staging)?;
         super::bun::write_parsed_locks(&plan.staging)?;
         build_tar(&plan.staging)
@@ -906,90 +867,49 @@ fn fetch_manifest(
 }
 
 #[cfg(any(windows, test))]
-fn combined_registry_lockfile(
-    plan: &Plan,
-    members: &BTreeSet<String>,
-    regular_files: &BTreeSet<String>,
-) -> io::Result<String> {
-    let root_lockfile = format!("{}/Cargo.lock", mapped(&plan.workspace)?.display());
-    #[cfg(windows)]
-    let root_lockfile = root_lockfile.replace('\\', "/");
-    if !regular_files.contains(&root_lockfile) {
-        return Err(invalid("root Cargo.lock is not a tracked regular file"));
-    }
-
-    let mut packages = Vec::new();
-    for name in members.iter().filter(|name| name.ends_with("/Cargo.lock")) {
-        if name != &root_lockfile {
-            if !regular_files.contains(name) {
-                continue;
-            }
-            let manifest = format!("{}Cargo.toml", name.strip_suffix("Cargo.lock").unwrap());
-            if !regular_files.contains(&manifest) {
-                continue;
-            }
-        }
-        let contents = fs::read_to_string(plan.staging.join(name))?;
-        let parsed: toml::Value = match toml::from_str(&contents) {
-            Ok(value) => value,
-            Err(error) if name != &root_lockfile => {
-                tracing::warn!(lockfile = %name, %error, "skipping invalid nested Cargo.lock");
-                continue;
-            }
-            Err(error) => return Err(invalid(format!("root Cargo.lock: {error}"))),
-        };
-        let Some(entries) = parsed.get("package").and_then(toml::Value::as_array) else {
-            if name == &root_lockfile {
-                return Err(invalid("root Cargo.lock has no package entries"));
-            }
-            tracing::warn!(lockfile = %name, "skipping nested Cargo.lock without package entries");
-            continue;
-        };
-        packages.extend(entries.iter().cloned());
-    }
-
-    let mut merged = String::from("version = 4\n");
-    for package in packages {
-        merged.push_str("\n[[package]]\n");
-        for key in ["name", "version", "source", "checksum"] {
-            if let Some(value) = package.get(key).and_then(toml::Value::as_str) {
-                merged.push_str(key);
-                merged.push_str(" = ");
-                merged.push_str(&serde_json::to_string(value).map_err(invalid)?);
-                merged.push('\n');
-            }
-        }
-    }
-    Ok(merged)
-}
-
-#[cfg(any(windows, test))]
 pub(crate) fn execute_with_registry(
     plan_path: &Path,
-    prepare_registry: impl FnOnce(&Path, &Path, &str, &BTreeMap<String, PathBuf>) -> io::Result<()>,
+    prepare_registry: impl FnOnce(
+        &Path,
+        &[cargo_selection::Lock],
+        &[cargo_selection::Lock],
+        &BTreeMap<String, PathBuf>,
+    ) -> io::Result<Vec<String>>,
 ) -> io::Result<()> {
     let plan: Plan = read_json(plan_path)?;
     let (roots, members, regular_files) =
         super::prep_error::step("extract snapshots", &plan.staging, || {
             stage_snapshots(&plan)
         })?;
-    let workspace = super::prep_error::step("validate manifests", &plan.staging, || {
-        // Local-registry preparation never runs Cargo on the host. Root lockfile
-        // Git sources already require routes in prepare's validate_lock call;
-        // unused manifest entries need no bundle. The guest has no network and
-        // permits only file Git transports if an unlocked source is later needed.
-        // Keep the manifest allowlist on the separate networked fetch path.
-        let workspace = validate_staged_manifests(&plan, &roots, &regular_files, None)?;
-        validate_repository_cargo_sources(&plan.staging)?;
-        Ok(workspace)
-    })?;
+    // Native prep never runs checkout Cargo on the host. Unused Git manifest
+    // entries in the job workspace need no bundle; locked sources need routes.
+    let selection = cargo_selection::select(&plan, &roots, &members, &regular_files, false)?;
     super::prep_error::step("stage dependencies", &plan.staging, || {
-        if workspace.join("Cargo.lock").is_file() {
-            let lockfile = combined_registry_lockfile(&plan, &members, &regular_files)?;
-            prepare_registry(&plan.staging, &workspace, &lockfile, &plan.routes)?;
+        let mut accepted: Vec<_> = selection
+            .strict
+            .iter()
+            .map(|lock| lock.manifest.clone())
+            .collect();
+        if !selection.strict.is_empty() || !selection.optional.is_empty() {
+            accepted.extend(prepare_registry(
+                &plan.staging,
+                &selection.strict,
+                &selection.optional,
+                &plan.routes,
+            )?);
         }
+        write_prepared_manifests(&plan.staging, &accepted)?;
         build_tar(&plan.staging)
     })
+}
+
+fn write_prepared_manifests(staging: &Path, accepted: &[String]) -> io::Result<()> {
+    atomic_json(
+        &staging
+            .join("cargo-home")
+            .join(motor_winagent::CARGO_FETCH_MANIFESTS),
+        &accepted,
+    )
 }
 
 fn check_case(path: &str, cases: &mut BTreeMap<String, String>) -> io::Result<()> {
@@ -1008,91 +928,13 @@ fn check_case(path: &str, cases: &mut BTreeMap<String, String>) -> io::Result<()
     Ok(())
 }
 
-#[cfg(any(windows, test))]
-fn validate_repository_cargo_sources(staging: &Path) -> io::Result<()> {
-    let mut directories = vec![staging.to_path_buf()];
-    while let Some(directory) = directories.pop() {
-        crate::filesystem::identity(&directory)?;
-        for entry in fs::read_dir(&directory)? {
-            let path = entry?.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if !metadata.is_dir() {
-                continue;
-            }
-            crate::filesystem::identity(&path)?;
-            if path.file_name().is_some_and(|name| name == ".cargo") {
-                for name in ["config", "config.toml"] {
-                    let config_path = path.join(name);
-                    let metadata = match fs::symlink_metadata(&config_path) {
-                        Ok(metadata) => metadata,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error),
-                    };
-                    if !metadata.is_file() {
-                        return Err(invalid(format!(
-                            "Cargo config is not a regular file: {}",
-                            config_path.display()
-                        )));
-                    }
-                    crate::filesystem::identity(&config_path)?;
-                    let bytes = fs::read_to_string(&config_path).map_err(|error| {
-                        invalid(format!(
-                            "cannot read Cargo config {}: {error}",
-                            config_path.display()
-                        ))
-                    })?;
-                    let config: toml::Value = toml::from_str(&bytes).map_err(|error| {
-                        invalid(format!(
-                            "invalid Cargo config {}: {error}",
-                            config_path.display()
-                        ))
-                    })?;
-                    for key in ["source", "registry", "registries"] {
-                        if let Some(value) = config.get(key) {
-                            let names = value
-                                .as_table()
-                                .map(|table| table.keys().cloned().collect::<Vec<_>>().join(", "))
-                                .filter(|names| !names.is_empty())
-                                .unwrap_or_else(|| "invalid table".into());
-                            return Err(invalid(format!(
-                                "unsupported repository Cargo {key} configuration in {}: {names}",
-                                config_path.display()
-                            )));
-                        }
-                    }
-                }
-            }
-            directories.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn validate_manifests(
-    root: &Path,
-    roots: &[PathBuf],
-    git_routes: Option<&BTreeMap<String, PathBuf>>,
-    files: &BTreeSet<PathBuf>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() {
-            validate_manifests(&path, roots, git_routes, files)?;
-        } else if path.file_name().is_some_and(|n| n == "Cargo.toml") {
-            let value: toml::Value =
-                toml::from_str(&fs::read_to_string(&path)?).map_err(invalid)?;
-            validate_dependencies(&value, path.parent().unwrap(), roots, git_routes, files)?;
-        }
-    }
-    Ok(())
-}
 fn validate_dependencies(
     value: &toml::Value,
     manifest: &Path,
     roots: &[PathBuf],
     git_routes: Option<&BTreeMap<String, PathBuf>>,
     files: &BTreeSet<PathBuf>,
+    pending: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
     if let Some(table) = value.as_table() {
         for (key, value) in table {
@@ -1100,9 +942,9 @@ fn validate_dependencies(
                 key.as_str(),
                 "dependencies" | "dev-dependencies" | "build-dependencies" | "patch" | "replace"
             ) {
-                check_sources(value, manifest, roots, git_routes, files)?;
+                pending.extend(check_sources(value, manifest, roots, git_routes, files)?);
             } else {
-                validate_dependencies(value, manifest, roots, git_routes, files)?;
+                validate_dependencies(value, manifest, roots, git_routes, files, pending)?;
             }
         }
     }
@@ -1114,13 +956,15 @@ fn check_sources(
     roots: &[PathBuf],
     git_routes: Option<&BTreeMap<String, PathBuf>>,
     files: &BTreeSet<PathBuf>,
-) -> io::Result<()> {
+) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
     if let Some(table) = value.as_table() {
         if let Some(path) = table.get("path").and_then(toml::Value::as_str) {
             let resolved = super::local_path::resolve(manifest, roots, path)?;
             if !files.contains(&resolved.join("Cargo.toml")) {
                 return Err(invalid("path dependency has no tracked Cargo.toml"));
             }
+            paths.push(resolved);
         }
         if let Some(url) = table.get("git").and_then(toml::Value::as_str) {
             if git_routes.is_some_and(|routes| !routes.contains_key(url)) {
@@ -1135,10 +979,10 @@ fn check_sources(
             }
         }
         for value in table.values() {
-            check_sources(value, manifest, roots, git_routes, files)?;
+            paths.extend(check_sources(value, manifest, roots, git_routes, files)?);
         }
     }
-    Ok(())
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -1281,6 +1125,7 @@ pub(crate) fn build_tar_with_times(
         "config.toml",
         "gitconfig",
         "git-rewrites.json",
+        motor_winagent::CARGO_FETCH_MANIFESTS,
         "local-registry",
         "git-mirrors",
         "registry/index",
@@ -1605,6 +1450,7 @@ mod trusted_cargo_config_tests {
             snapshots: Vec::new(),
             routes: BTreeMap::new(),
             workspace: "m/repository".into(),
+            caller_cwd: None,
             tree_hash: String::new(),
             cargo: cargo.clone(),
             rustup: std::env::var_os("RUSTUP_HOME")
@@ -1704,6 +1550,7 @@ mod git_source_validation_tests {
             }],
             routes: BTreeMap::new(),
             workspace: "/repository".into(),
+            caller_cwd: None,
             tree_hash: git(&["rev-parse", "HEAD^{tree}"]),
             cargo: PathBuf::new(),
             rustup: PathBuf::new(),
@@ -1720,12 +1567,13 @@ mod git_source_validation_tests {
         let scratch = ScratchDir::new("windows-prep-unused-workspace-git");
         let plan_path = workspace_with_unused_git_dependency(scratch.path());
         let mut registry_called = false;
-        execute_with_registry(&plan_path, |_, _, lockfile, routes| {
+        execute_with_registry(&plan_path, |_, strict, optional, routes| {
             assert!(routes.is_empty());
-            assert!(!lockfile.contains("git+"));
-            validate_lock(lockfile, routes)?;
+            assert_eq!(strict.len(), 1);
+            assert!(strict[0].packages.is_empty());
+            assert!(optional.is_empty());
             registry_called = true;
-            Ok(())
+            Ok(Vec::new())
         })
         .unwrap();
         assert!(registry_called);
@@ -1891,6 +1739,7 @@ mod repository_cargo_source_tests {
             snapshots: Vec::new(),
             routes: BTreeMap::new(),
             workspace: "/repository".into(),
+            caller_cwd: None,
             tree_hash: String::new(),
             cargo: PathBuf::new(),
             rustup: PathBuf::new(),
@@ -1902,7 +1751,7 @@ mod repository_cargo_source_tests {
         let registry_called = Cell::new(false);
         let error = execute_with_registry(&plan_path, |_, _, _, _| {
             registry_called.set(true);
-            Ok(())
+            Ok(Vec::new())
         })
         .unwrap_err()
         .to_string();
@@ -1930,7 +1779,8 @@ mod repository_cargo_source_tests {
             "[build]\ntarget-dir = 'target'\n",
         )
         .unwrap();
-        validate_repository_cargo_sources(&staging).unwrap();
+        let root = staging.join("m/repository");
+        cargo_selection::validate_configs(&root, &root).unwrap();
     }
 }
 
@@ -2031,6 +1881,7 @@ mod nested_lockfile_tests {
             snapshots: Vec::new(),
             routes: BTreeMap::new(),
             workspace: "/repository".into(),
+            caller_cwd: None,
             tree_hash: String::new(),
             cargo: PathBuf::new(),
             rustup: PathBuf::new(),
@@ -2038,12 +1889,14 @@ mod nested_lockfile_tests {
             toolchain_source: PathBuf::new(),
         };
 
-        let merged = combined_registry_lockfile(&plan, &members, &regular_files).unwrap();
-        let parsed: toml::Value = toml::from_str(&merged).unwrap();
-        let packages = parsed["package"].as_array().unwrap();
-        let names: BTreeSet<_> = packages
+        let selected =
+            cargo_selection::select(&plan, &[root], &members, &regular_files, false).unwrap();
+        let names: BTreeSet<_> = selected
+            .strict
             .iter()
-            .filter_map(|package| package["name"].as_str())
+            .chain(&selected.optional)
+            .flat_map(|lock| &lock.packages)
+            .map(|package| package.name.as_str())
             .collect();
         assert!(names.contains("root-dependency"));
         assert!(names.contains("nested-dependency"));

@@ -2,6 +2,7 @@ use super::*;
 use crate::windows::prep::local_registry_retry::{
     check_body_length, retry_fetch, winhttp_error, FetchError,
 };
+use crate::windows::prep::{cargo_selection, registry_lock::*};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -101,20 +102,6 @@ fn handle(raw: HInternet) -> io::Result<Internet> {
     } else {
         Ok(Internet(raw))
     }
-}
-
-fn valid_crate_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
-}
-
-fn valid_crate_version(version: &str) -> bool {
-    !version.is_empty()
-        && version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
 }
 
 fn crates_io_index_path(name: &str) -> io::Result<String> {
@@ -385,80 +372,6 @@ fn download_https_once(
 }
 
 const CFG_IF_CHECKSUM: &str = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RegistryPackage {
-    pub name: String,
-    pub version: String,
-    pub checksum: String,
-}
-
-pub(super) fn locked_registry_packages(lockfile: &str) -> io::Result<Vec<RegistryPackage>> {
-    const CRATES_IO_SOURCES: [&str; 2] = [
-        "registry+https://github.com/rust-lang/crates.io-index",
-        "sparse+https://index.crates.io/",
-    ];
-    let value: toml::Value = toml::from_str(lockfile).map_err(invalid)?;
-    let mut packages = BTreeMap::new();
-    for package in value
-        .get("package")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(source) = package.get("source").and_then(toml::Value::as_str) else {
-            continue;
-        };
-        if source.starts_with("git+") {
-            continue;
-        }
-        if !CRATES_IO_SOURCES.contains(&source) {
-            return Err(invalid(format!(
-                "unsupported registry dependency source in Cargo.lock: {source}"
-            )));
-        }
-        let name = package
-            .get("name")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| invalid(format!("registry package has no name: {source}")))?;
-        let version = package
-            .get("version")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| invalid(format!("registry package {name} has no version")))?;
-        let checksum = package
-            .get("checksum")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| invalid(format!("registry package {name} {version} has no checksum")))?
-            .to_ascii_lowercase();
-        if !valid_crate_name(name)
-            || !valid_crate_version(version)
-            || checksum.len() != 64
-            || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(invalid(format!(
-                "invalid crates.io lock entry: {name} {version}"
-            )));
-        }
-        let key = (name.to_owned(), version.to_owned());
-        if packages
-            .insert(key.clone(), checksum.clone())
-            .is_some_and(|previous| previous != checksum)
-        {
-            return Err(invalid(format!(
-                "conflicting lock checksums for crates.io package {} {}",
-                key.0, key.1
-            )));
-        }
-    }
-    Ok(packages
-        .into_iter()
-        .map(|((name, version), checksum)| RegistryPackage {
-            name,
-            version,
-            checksum,
-        })
-        .collect())
-}
 
 fn verify_archive_checksum(bytes: &[u8], expected_checksum: &str) -> io::Result<String> {
     let integrity = motor_winagent::bun::Integrity {
@@ -865,17 +778,26 @@ pub(super) fn prepare_for_job(
     cache_root: &Path,
     staging: &Path,
     cargo_home: &Path,
-    lockfile: &str,
+    strict: &[cargo_selection::Lock],
+    optional: &[cargo_selection::Lock],
     routes: &BTreeMap<String, PathBuf>,
-) -> io::Result<FetchStats> {
-    prepare_for_job_with_progress(
-        cache_root,
-        staging,
-        cargo_home,
-        lockfile,
-        routes,
-        |_| Ok(()),
-    )
+) -> io::Result<(FetchStats, Vec<String>)> {
+    initialize_registry(cache_root, staging, cargo_home)?;
+    let mut stats = FetchStats::default();
+    let (packages, accepted) = prepare_packages(
+        strict,
+        optional,
+        |packages| fill_registry_cache(cache_root, staging, packages, &mut stats, &mut |_| Ok(())),
+        |manifest, error| {
+            cargo_selection::warn_skipped(
+                staging,
+                &staging.join(manifest).with_file_name("Cargo.lock"),
+                error,
+            )
+        },
+    )?;
+    stage_registry(cache_root, cargo_home, &packages, routes, &mut |_| Ok(()))?;
+    Ok((stats, accepted))
 }
 
 fn prepare_for_job_with_progress(
@@ -887,8 +809,24 @@ fn prepare_for_job_with_progress(
     mut phase: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<FetchStats> {
     phase("parse Cargo.lock registry package list")?;
-    let packages = locked_registry_packages(lockfile)?;
+    let lock = cargo_selection::Lock {
+        manifest: String::new(),
+        packages: locked_registry_packages(lockfile)?,
+    };
     phase("validate staging and persistent-cache paths")?;
+    initialize_registry(cache_root, staging, cargo_home)?;
+    let mut stats = FetchStats::default();
+    let (packages, _) = prepare_packages(
+        &[lock],
+        &[],
+        |packages| fill_registry_cache(cache_root, staging, packages, &mut stats, &mut phase),
+        |_, _| unreachable!(),
+    )?;
+    stage_registry(cache_root, cargo_home, &packages, routes, &mut phase)?;
+    Ok(stats)
+}
+
+fn initialize_registry(cache_root: &Path, staging: &Path, cargo_home: &Path) -> io::Result<()> {
     let cache_parent = cache_root
         .parent()
         .ok_or_else(|| invalid("local-registry cache has no parent"))?;
@@ -900,26 +838,27 @@ fn prepare_for_job_with_progress(
     fs::create_dir_all(cache_root.join("index"))?;
     fs::create_dir_all(cargo_home)?;
     reject_reparse_under(cache_parent, cache_root)?;
-    reject_reparse_under(staging, cargo_home)?;
+    reject_reparse_under(staging, cargo_home)
+}
 
-    let mut stats = FetchStats::default();
-    let local_registry = if packages.is_empty() {
-        None
-    } else {
-        Some(cargo_home.join("local-registry"))
-    };
-    if let Some(job_registry) = local_registry.as_deref() {
+fn fill_registry_cache(
+    cache_root: &Path,
+    staging: &Path,
+    packages: &PackagesByName,
+    stats: &mut FetchStats,
+    phase: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    if !packages.is_empty() {
         let config_relative = PathBuf::from("index/config.json");
         let config_path = cache_root.join(&config_relative);
+        reject_reparse_under(cache_root, &config_path)?;
         let cached_config = match fs::read(&config_path) {
-            Ok(bytes) if valid_crates_io_config(&bytes).is_ok() => Some(bytes),
-            Ok(_) => None,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Ok(bytes) => valid_crates_io_config(&bytes).is_ok(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
         };
-        let config_bytes = if let Some(bytes) = cached_config {
+        if cached_config {
             phase("reuse cached crates.io config")?;
-            bytes
         } else {
             phase("download crates.io config https://index.crates.io/config.json")?;
             let bytes = download_allowlisted(
@@ -938,40 +877,24 @@ fn prepare_for_job_with_progress(
                 "bytes": bytes.len(),
                 "sha256": format!("{:x}", Sha256::digest(&bytes))
             }));
-            bytes
-        };
-        reject_reparse_under(cargo_home, job_registry)?;
-        fs::create_dir_all(job_registry.join("index"))?;
-        phase("copy crates.io config into per-job local registry")?;
-        write_new_file(job_registry, Path::new("index/config.json"), &config_bytes)?;
-
-        let mut by_name: BTreeMap<String, Vec<RegistryPackage>> = BTreeMap::new();
-        for package in &packages {
-            by_name
-                .entry(package.name.clone())
-                .or_default()
-                .push(package.clone());
         }
-        for (name, locked) in by_name {
+
+        for (name, locked) in packages {
             let index_relative =
-                PathBuf::from("index").join(crates_io_index_path(&name)?.trim_start_matches('/'));
+                PathBuf::from("index").join(crates_io_index_path(name)?.trim_start_matches('/'));
             let index_path = cache_root.join(&index_relative);
             reject_reparse_under(cache_root, &index_path)?;
             let cached_index = match fs::read(&index_path) {
-                Ok(bytes)
-                    if verify_locked_index_records(&bytes, &name, &locked).unwrap_or(false) =>
-                {
+                Ok(bytes) if verify_locked_index_records(&bytes, name, locked).unwrap_or(false) => {
                     phase(&format!("reuse cached crates.io index entry for {name}"))?;
-                    Some(bytes)
+                    true
                 }
-                Ok(_) => None,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Ok(_) => false,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error),
             };
-            let index_bytes = if let Some(bytes) = cached_index {
-                bytes
-            } else {
-                let path = crates_io_index_path(&name)?;
+            if !cached_index {
+                let path = crates_io_index_path(name)?;
                 phase(&format!(
                     "download crates.io index entry for {name}: https://index.crates.io{path}"
                 ))?;
@@ -981,7 +904,7 @@ fn prepare_for_job_with_progress(
                     MAX_CRATE_INDEX_BYTES,
                     |network_phase| phase(&format!("crates.io index {name}: {network_phase}")),
                 )?;
-                if !verify_locked_index_records(&bytes, &name, &locked)? {
+                if !verify_locked_index_records(&bytes, name, locked)? {
                     return Err(invalid(format!(
                         "crates.io index for {name} lacks a version locked by Cargo.lock"
                     )));
@@ -998,14 +921,7 @@ fn prepare_for_job_with_progress(
                     "bytes": bytes.len(),
                     "sha256": format!("{:x}", Sha256::digest(&bytes))
                 }));
-                bytes
-            };
-            let job_index_relative =
-                PathBuf::from("index").join(crates_io_index_path(&name)?.trim_start_matches('/'));
-            phase(&format!(
-                "copy crates.io index entry for {name} into job registry"
-            ))?;
-            write_new_file(job_registry, &job_index_relative, &index_bytes)?;
+            }
 
             for package in locked {
                 let filename = format!("{}-{}.crate", package.name, package.version);
@@ -1089,13 +1005,38 @@ fn prepare_for_job_with_progress(
                         "checksum_matches_lockfile": true
                     }));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_registry(
+    cache_root: &Path,
+    cargo_home: &Path,
+    packages: &PackagesByName,
+    routes: &BTreeMap<String, PathBuf>,
+    phase: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let local_registry = (!packages.is_empty()).then(|| cargo_home.join("local-registry"));
+    if let Some(job_registry) = local_registry.as_deref() {
+        reject_reparse_under(cargo_home, job_registry)?;
+        fs::create_dir_all(job_registry.join("index"))?;
+        phase("copy crates.io config into per-job local registry")?;
+        let config = Path::new("index/config.json");
+        copy_cache_file(cache_root, config, job_registry, config)?;
+        for (name, locked) in packages {
+            let index =
+                PathBuf::from("index").join(crates_io_index_path(name)?.trim_start_matches('/'));
+            phase(&format!(
+                "copy crates.io index entry for {name} into job registry"
+            ))?;
+            copy_cache_file(cache_root, &index, job_registry, &index)?;
+            for package in locked {
+                let filename = format!("{}-{}.crate", package.name, package.version);
                 phase(&format!("copy locked crate {filename} into job registry"))?;
-                copy_cache_file(
-                    cache_root,
-                    &archive_relative,
-                    job_registry,
-                    &archive_relative,
-                )?;
+                let path = Path::new(&filename);
+                copy_cache_file(cache_root, path, job_registry, path)?;
             }
         }
     }
@@ -1103,8 +1044,7 @@ fn prepare_for_job_with_progress(
     phase("write runner-owned offline Cargo source configuration")?;
     write_job_cargo_config(cargo_home, local_registry.as_deref())?;
     phase("write runner-owned offline Git bundle rewrites")?;
-    write_git_rewrites(cargo_home, routes)?;
-    Ok(stats)
+    write_git_rewrites(cargo_home, routes)
 }
 
 pub(super) fn prove(

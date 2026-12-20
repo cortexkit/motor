@@ -65,6 +65,7 @@ class TrustedPrepDiagnosticTests(unittest.TestCase):
         self.main = (ROOT / "crates/motor-runner/src/main.rs").read_text()
         self.library = (ROOT / "crates/motor-runner/src/lib.rs").read_text()
         self.prepare = (WINDOWS / "prep.rs").read_text()
+        self.cargo_selection = (WINDOWS / "prep/cargo_selection.rs").read_text()
         self.agent = (ROOT / "crates/motor-winagent/src/lib.rs").read_text()
         self.agent_main = (ROOT / "crates/motor-winagent/src/main.rs").read_text()
         self.hyperv = (HERE / "hyperv.ps1").read_text()
@@ -98,18 +99,21 @@ class TrustedPrepDiagnosticTests(unittest.TestCase):
         self.assertNotIn("PrepLaunchMatrix", self.qualify)
 
     def test_production_preparation_downloads_without_starting_host_cargo(self):
-        self.assertCodeIn("execute_with_registry(&plan_path", self.prepare)
-        self.assertCodeIn("prepare_local_registry(config, job_staging, lockfile, routes)", self.prepare)
+        self.assertCodeIn(
+            "execute_with_registry(&plan_path, |job_staging, strict, optional, routes| {"
+            "super::trusted_prep::prepare_local_registry(config, job_staging, strict, optional, routes)"
+            "})?",
+            self.prepare,
+        )
+        self.assertCodeIn(
+            "local_registry::prepare_for_job(&cache, staging, &cargo_home, strict, optional, routes)?",
+            self.prep,
+        )
         prepare_body = self.registry.split("pub(super) fn prepare_for_job(", 1)[1].split("\npub(super) fn prove(", 1)[0]
         self.assertCodeIn('download_allowlisted("index.crates.io"', prepare_body)
         self.assertCodeIn('download_allowlisted("static.crates.io"', prepare_body)
         self.assertNotIn("run_cargo(", prepare_body)
         self.assertNotIn("Command::new(cargo)", prepare_body)
-        execute_body = self.prepare.split("pub(crate) fn execute_with_registry(", 1)[1].split("\n}", 1)[0]
-        self.assertLess(
-            execute_body.index("validate_repository_cargo_sources"),
-            execute_body.index("prepare_registry("),
-        )
         self.assertCodeIn('"unsupported Git bundle source URL: {url}"', self.prepare)
         lock_validation = self.prepare.split("fn validate_lock(", 1)[1].split("fn git(", 1)[0]
         self.assertLess(
@@ -141,9 +145,19 @@ class TrustedPrepDiagnosticTests(unittest.TestCase):
         self.assertIn("Null runner directory DACL refused", self.parent_helper)
 
     def test_unsupported_repository_sources_are_refused_before_registry_fetch(self):
-        self.assertCodeIn("validate_repository_cargo_sources(&plan.staging)", self.prepare)
-        self.assertCodeIn('for key in ["source", "registry", "registries"]', self.prepare)
-        self.assertCodeIn("unsupported repository Cargo {key} configuration", self.prepare)
+        execute_body = self.prepare.split("pub(crate) fn execute_with_registry(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(
+            execute_body.index("cargo_selection::select(&plan, &roots, &members, &regular_files, false)?"),
+            execute_body.index("prepare_registry("),
+        )
+        select_body = self.cargo_selection.split("pub(super) fn select(", 1)[1].split("\n}", 1)[0]
+        self.assertCodeIn("select_with_warning(plan, roots, members, regular, networked_fetch,", select_body)
+        strict_scope = self.cargo_selection.split("let (strict, strict_roots) =", 1)[1].split("let mut optional", 1)[0]
+        self.assertCodeIn("if !networked_fetch { validate_configs(&root, &cwd)?; }", strict_scope)
+        self.assertCodeIn("for dir in &strict_roots { if !networked_fetch { validate_configs(&root, dir)?; }", strict_scope)
+        validate_configs = self.cargo_selection.split("pub(super) fn validate_configs(", 1)[1].split("\n}", 1)[0]
+        self.assertCodeIn('for key in ["source", "registry", "registries"]', validate_configs)
+        self.assertCodeIn('return Err(invalid(format!("unsupported repository Cargo {key} configuration', validate_configs)
         self.assertCodeIn("repository_source_override_is_named_and_rejected_before_registry_fetch", self.prepare)
 
     def test_guest_rewrites_host_registry_path_to_absolute_cargo_home_path(self):
@@ -224,7 +238,8 @@ class TrustedPrepDiagnosticTests(unittest.TestCase):
             "MAX_CRATE_INDEX_BYTES: usize = 16 * 1024 * 1024",
             "MAX_CRATE_ARCHIVE_BYTES: usize = 512 * 1024 * 1024",
             "fn write_verified_archive",
-            "verify_locked_index_records(&bytes, &name, &locked)?",
+            "if !verify_locked_index_records(&bytes, name, locked)? { return Err(invalid(format!(",
+            "Some(checksum) if checksum == &package.checksum => {}",
             'args([operation, "--locked", "--offline", "--manifest-path"])',
             'run_cargo(cargo, rustc, fixture, &second_home, &target, &temp, "build")',
             "lock_unchanged_after_fetch",

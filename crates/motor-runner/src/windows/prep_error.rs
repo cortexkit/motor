@@ -28,42 +28,44 @@ pub(super) fn step<T>(
         // still receives the bounded, staging-relative diagnostic below.
         #[cfg(windows)]
         tracing::error!(step, staging = %staging.display(), %error, "Windows preparation failed");
-        // Only runner-authored errors and OS reasons belong in this record.
-        // Subprocess stderr can contain credentials and is never passed here.
-        let reason = error
-            .to_string()
-            .replace(&format!("{}/", staging.display()), "")
-            .replace(&format!("{}\\", staging.display()), "")
-            .replace(&staging.to_string_lossy().to_string(), "staging");
-        let reason = reason
-            .split_whitespace()
-            .map(|word| {
-                if (word.contains("://") && (word.contains('@') || word.contains('?')))
-                    || word.starts_with('/')
-                    || word.contains(":\\")
-                {
-                    "[redacted path or source]"
-                } else {
-                    word
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        #[cfg(windows)]
-        let reason = reason.replace('\\', "/");
-        let reason = if reason.len() > 4096 {
-            "failure detail exceeds diagnostic limit".into()
-        } else {
-            reason
-        };
         io::Error::new(
             error.kind(),
             Failure {
                 step: step.into(),
-                reason,
+                reason: diagnostic_reason(staging, &error),
             },
         )
     })
+}
+
+// Subprocess stderr can contain credentials and is not included in preparation diagnostics.
+pub(super) fn diagnostic_reason(staging: &Path, error: &io::Error) -> String {
+    let reason = error
+        .to_string()
+        .replace(&format!("{}/", staging.display()), "")
+        .replace(&format!("{}\\", staging.display()), "")
+        .replace(&staging.to_string_lossy().to_string(), "staging");
+    let reason = reason
+        .split_whitespace()
+        .map(|word| {
+            if (word.contains("://") && (word.contains('@') || word.contains('?')))
+                || word.starts_with('/')
+                || word.contains(":\\")
+            {
+                "[redacted path or source]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    #[cfg(windows)]
+    let reason = reason.replace('\\', "/");
+    if reason.len() > 4096 {
+        "failure detail exceeds diagnostic limit".into()
+    } else {
+        reason
+    }
 }
 
 pub(crate) fn error_line(error: &io::Error) -> String {
@@ -82,12 +84,18 @@ pub(super) fn is_reported(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<Failure>())
 }
 
-pub(super) fn nested_warning(staging: &Path, lockfile: &Path, error: io::Error) -> String {
-    let path = lockfile
+#[cfg(any(unix, test))]
+pub(super) fn nested_warning(
+    staging: &Path,
+    path: &Path,
+    action: &str,
+    error: io::Error,
+) -> String {
+    let path = path
         .strip_prefix(staging)
-        .expect("tracked lockfile in staging");
+        .expect("nested workspace path in staging");
     let error = step(
-        &format!("fetch nested lockfile {}", path.display()),
+        &format!("{action} {}", path.display()),
         staging,
         || -> io::Result<()> { Err(error) },
     )
