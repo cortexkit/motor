@@ -210,3 +210,38 @@ async fn eligibility_uses_only_a_200_boolean_for_the_bearer_tenant() {
         );
     }
 }
+
+/// The broker's recorded `GET /v1/tenant` replies for one account before and
+/// after closure (same positive allowance), as published with its contract.
+#[tokio::test]
+async fn eligibility_reads_the_broker_recorded_tenant_replies() {
+    use crate::hosted::test_http::Http;
+    use serde_json::json;
+
+    const ACCOUNT: &str = "01JS0000000000000000000001";
+    let open = json!({"tenant_id": "acct:01JS0000000000000000000001", "eligible": true,
+        "allowance": 25000, "reserved_vcpu_ms": 0, "settled_vcpu_ms": 0, "running_jobs": []});
+    let closed = json!({"tenant_id": "acct:01JS0000000000000000000001", "eligible": false,
+        "allowance": 25000, "reserved_vcpu_ms": 0, "settled_vcpu_ms": 0, "running_jobs": []});
+    for (body, token_account, expected) in [
+        (open.clone(), ACCOUNT, Some(true)),
+        (closed.clone(), ACCOUNT, Some(false)),
+        (open, "01JS0000000000000000000002", None),
+        (closed, "01JS0000000000000000000002", None),
+    ] {
+        let http = Http::new(move |path, _| {
+            assert_eq!(path, "/v1/tenant");
+            (200, body.clone())
+        })
+        .await;
+        let vault = FakeVault::new(vec![Ok(account_token(token_account))]);
+        let config = crate::Config {
+            runner_instance: "test".into(),
+            broker_url: Some(http.url.clone()),
+            broker_token_source: crate::BrokerTokenSource::Fake,
+            ..Default::default()
+        };
+        let result = sample(Some(&vault.client()), &config, true).await;
+        assert_eq!(result.eligible, expected, "token account {token_account}");
+    }
+}
