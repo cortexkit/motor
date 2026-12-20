@@ -32,11 +32,13 @@ async fn local_git_dependency_refuses_before_requesting_a_lease() {
 
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
-    let url = "file:///caller/repos/commons";
+    // Names must not match values from the test process's environment (CI sets
+    // owner and repository variables), which refusal details redact.
+    let url = "file:///caller/repos/shared-crates";
     let commit = "a".repeat(40);
     std::fs::write(
         repo.join("Cargo.lock"),
-        format!("version=4\n[[package]]\nname='cortexkit-trust'\nversion='0.1.0'\nsource='git+{url}?rev={commit}#{commit}'\n"),
+        format!("version=4\n[[package]]\nname='local-trust-kit'\nversion='0.1.0'\nsource='git+{url}?rev={commit}#{commit}'\n"),
     )
     .unwrap();
     let mut config = h.config();
@@ -66,7 +68,7 @@ async fn local_git_dependency_refuses_before_requesting_a_lease() {
         .refusal_detail()
         .expect("dependency refusal detail");
     for expected in [
-        "cortexkit-trust",
+        "local-trust-kit",
         url,
         "https://",
         "ssh://",
