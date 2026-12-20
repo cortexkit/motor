@@ -13,6 +13,7 @@ pub(super) struct Selection {
 
 struct SnapshotFiles<'a> {
     plan: &'a Plan,
+    job_root: &'a Path,
     roots: &'a [PathBuf],
     members: BTreeSet<PathBuf>,
     regular: BTreeSet<PathBuf>,
@@ -52,6 +53,7 @@ fn select_with_warning(
     }
     let files = SnapshotFiles {
         plan,
+        job_root: &root,
         roots,
         members: members.iter().map(|name| plan.staging.join(name)).collect(),
         regular: regular.iter().map(|name| plan.staging.join(name)).collect(),
@@ -131,7 +133,12 @@ pub(in crate::windows) fn warn_skipped(staging: &Path, lockfile: &Path, error: i
     #[cfg(unix)]
     eprintln!(
         "{}",
-        super::super::prep_error::nested_warning(staging, lockfile, error)
+        super::super::prep_error::nested_warning(
+            staging,
+            lockfile.parent().unwrap_or(lockfile),
+            "skip nested Cargo workspace",
+            error,
+        )
     );
     #[cfg(windows)]
     tracing::warn!(workspace = %lockfile.parent().and_then(|path| path.strip_prefix(staging).ok()).unwrap_or(lockfile).display(),
@@ -162,6 +169,9 @@ impl SnapshotFiles<'_> {
         // On Windows a case alias might resolve to a file outside the tracked set.
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() && self.regular.contains(&path) => {}
+            Ok(_) if dir == self.job_root => {
+                return Err(invalid("root Cargo.lock is not a tracked regular file"));
+            }
             Ok(_) => return Err(invalid("Cargo.lock is not a tracked regular file")),
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound && !self.members.contains(&path) =>

@@ -2877,7 +2877,12 @@ async fn windows_backend_fetches_tracked_nested_workspaces_and_tolerates_a_faile
             format!("[workspace]\n[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
         )
         .unwrap();
-        fs::write(f.main.join(name).join("Cargo.lock"), "version = 3\n").unwrap();
+        // A lockfile needs a package entry to reach the nested fetch step.
+        fs::write(
+            f.main.join(name).join("Cargo.lock"),
+            format!("version = 3\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
         fs::write(f.main.join(name).join("src/lib.rs"), "").unwrap();
     }
     fs::create_dir_all(f.main.join("malformed")).unwrap();

@@ -61,11 +61,21 @@ fn windows_prepare_logs_failed_nested_lockfiles_and_requires_the_root_fetch() {
     use std::os::unix::fs::PermissionsExt;
     let scratch = ScratchDir::new("windows-nested-prep-cli");
     let repo = scratch.join("repo");
-    for name in ["", "playground"] {
-        let root = repo.join(name);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::write(root.join("Cargo.lock"), "version = 3\n").unwrap();
+    for (dir, name) in [("", "repo"), ("playground", "playground")] {
+        let root = repo.join(dir);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace]\n[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        // A lockfile needs a package entry to reach the nested fetch step.
+        std::fs::write(
+            root.join("Cargo.lock"),
+            format!("version = 3\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
     }
     let git = |args: &[&str]| {
         let output = Command::new("git")

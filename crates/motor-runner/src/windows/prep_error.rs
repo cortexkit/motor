@@ -84,16 +84,18 @@ pub(super) fn is_reported(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<Failure>())
 }
 
-#[cfg(unix)]
-pub(super) fn nested_warning(staging: &Path, lockfile: &Path, error: io::Error) -> String {
-    let path = lockfile
+#[cfg(any(unix, test))]
+pub(super) fn nested_warning(
+    staging: &Path,
+    path: &Path,
+    action: &str,
+    error: io::Error,
+) -> String {
+    let path = path
         .strip_prefix(staging)
-        .expect("tracked lockfile in staging");
+        .expect("nested workspace path in staging");
     let error = step(
-        &format!(
-            "skip nested Cargo workspace {}",
-            path.parent().unwrap_or(path).display()
-        ),
+        &format!("{action} {}", path.display()),
         staging,
         || -> io::Result<()> { Err(error) },
     )

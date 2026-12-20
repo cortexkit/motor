@@ -821,10 +821,14 @@ pub(crate) fn execute_with_fetch(
         match fetch_manifest(&plan, &manifest, &mut fetch) {
             Ok(()) => accepted.push(lock.manifest),
             // Cargo stderr can include credentials and must not go into the warning.
-            Err(_) => cargo_selection::warn_skipped(
-                &plan.staging,
-                &manifest.with_file_name("Cargo.lock"),
-                invalid("nested Cargo fetch failed"),
+            Err(_) => eprintln!(
+                "{}",
+                super::prep_error::nested_warning(
+                    &plan.staging,
+                    &manifest.with_file_name("Cargo.lock"),
+                    "fetch nested lockfile",
+                    invalid("nested Cargo fetch failed"),
+                )
             ),
         }
     }
