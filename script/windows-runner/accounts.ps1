@@ -79,6 +79,67 @@ function Protect-RunnerPath {
     ) -Operation "set runner path owner $Path" -LogPath $LogPath
 }
 
+function Assert-RunnerEventFile([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected an ordinary runner event file: $Path"
+    }
+}
+
+function ConvertTo-RunnerEventSequence([string]$Value, [string]$Path) {
+    $sequence = [uint64]0
+    if (-not [uint64]::TryParse($Value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$sequence)) {
+        throw "Invalid runner event sequence in $Path"
+    }
+    return $sequence
+}
+
+function Read-DrainedRunnerEventSequence([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Assert-RunnerEventFile $Path
+    try {
+        $events = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        $pending = $events.pending
+    } catch { throw "Cannot read runner lifecycle state at ${Path}: $_" }
+    if ($pending -isnot [array]) { throw "Invalid pending lifecycle events in $Path" }
+    if ($pending.Length) {
+        throw "Refusing to uninstall: $Path contains unsent lifecycle events. Start MotorRunner and MotorHost if stopped, wait for the events to drain, then retry."
+    }
+    return (ConvertTo-RunnerEventSequence $events.next_seq $Path)
+}
+
+function Write-RunnerEventFile([string]$Path, [string]$Content, [switch]$Replace) {
+    # Create the file under its destination directory's private ACL and publish
+    # it only after the write succeeds. Never truncate an existing file in place.
+    $temporary = "$Path.$([Guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllText($temporary, $Content, [Text.UTF8Encoding]::new($false))
+        if ($Replace -and (Test-Path -LiteralPath $Path)) {
+            Assert-RunnerEventFile $Path
+            [IO.File]::Replace($temporary, $Path, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary, $Path)
+        }
+    } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
+}
+
+function Save-RunnerEventSequence([string]$Path, [uint64]$Sequence) {
+    Write-RunnerEventFile $Path ($Sequence.ToString([Globalization.CultureInfo]::InvariantCulture)) -Replace
+}
+
+function Initialize-RunnerEventSequence([string]$Path, [string]$SavedPath, [bool]$RetainedJournal) {
+    if (-not $RetainedJournal -or (Test-Path -LiteralPath $Path)) { return }
+    if (Test-Path -LiteralPath $SavedPath) {
+        Assert-RunnerEventFile $SavedPath
+        $sequence = ConvertTo-RunnerEventSequence (Get-Content -LiteralPath $SavedPath -Raw).Trim() $SavedPath
+    } else {
+        $sequence = 1000000000 + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        Write-Warning "No saved runner event sequence for the retained MotorHost journal; seeding next_seq at $sequence."
+    }
+    $number = $sequence.ToString([Globalization.CultureInfo]::InvariantCulture)
+    Write-RunnerEventFile $Path ('{"next_seq":' + $number + ',"pending":[],"jobs":{},"idle":false}')
+}
+
 function ConvertTo-RunnerNativeArgument {
     param([AllowNull()][string]$Argument)
     if ($null -eq $Argument -or $Argument.Length -eq 0) { return '""' }

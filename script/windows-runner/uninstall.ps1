@@ -15,15 +15,43 @@ foreach ($name in @('motor-prep','motor-ssh')) {
     $account = Get-LocalUser $name -ErrorAction SilentlyContinue
     if ($account -and (-not $expected -or $account.SID.Value -ne $expected.Value)) { throw "Account ownership changed: $name; no removal started" }
 }
-if (Get-Service MotorHost -ErrorAction SilentlyContinue) {
+$hostService = Get-Service MotorHost -ErrorAction SilentlyContinue
+$service = Get-Service MotorRunner -ErrorAction SilentlyContinue
+$eventPath = Join-Path $Root 'state\ally\tenant-events.json'
+if ($hostService -or $service -or (Test-Path -LiteralPath $eventPath)) {
     . "$Root\bin\parent-identity.ps1"
     Assert-RunnerPrivateDirectory $Root
-    . "$Root\bin\hosted.ps1"
-    Uninstall-MotorHostService $Root $nativeLogPath
+    if (Test-Path -LiteralPath "$Root\state\ally") {
+        Assert-RunnerPrivateDirectory "$Root\state"
+        Assert-RunnerPrivateDirectory "$Root\state\ally"
+    }
 }
-$service = Get-Service MotorRunner -ErrorAction SilentlyContinue
+$hostDefinition = $null
+if ($hostService) {
+    . "$Root\bin\hosted.ps1"
+    $hostDefinition = Get-OwnedMotorHostServiceDefinition $Root
+}
+# Let the operator drain any queued events before stopping either service.
+$null = Read-DrainedRunnerEventSequence $eventPath
+if ($hostService) { Stop-OwnedMotorHost }
+if ($service -and $service.Status -ne 'Stopped') {
+    Stop-Service MotorRunner
+    $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(40))
+}
+# Re-read once the runner can no longer allocate events or receive acknowledgements.
+$sequence = Read-DrainedRunnerEventSequence $eventPath
+if ($null -ne $sequence) {
+    if ($hostDefinition -and (Test-MotorHostVirtualServiceDefinition $hostDefinition)) {
+        $installedHost = Get-InstalledMotorHost $Root $null
+        if (-not $installedHost) { throw 'MotorHost registration changed during uninstall; retry after verifying it' }
+        # The host state root already grants access only to Administrators, SYSTEM and MotorHost.
+        Save-RunnerEventSequence (Join-Path $installedHost.Settings.storage 'runner-next-seq') $sequence
+    } else {
+        Write-Host 'Not carrying the runner event sequence because no MotorHost journal is retained.'
+    }
+}
+if ($hostService) { Uninstall-MotorHostService $Root $nativeLogPath }
 if ($service) {
-    if ($service.Status -ne 'Stopped') { Stop-Service MotorRunner; $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(40)) }
     $null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\sc.exe" -ArgumentList @('delete', 'MotorRunner') -Operation 'delete runner service' -LogPath $nativeLogPath
     $service.Dispose()
 }
