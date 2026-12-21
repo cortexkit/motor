@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeMap, io};
 
+use crate::Command;
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -83,6 +85,20 @@ pub fn encode_block(env: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
     Ok(block)
 }
 
+pub fn bash_launch(
+    command: &Command,
+    profile: &str,
+    base: BTreeMap<String, String>,
+    git_bin: &str,
+) -> io::Result<(&'static str, Vec<u16>)> {
+    let mut env = command.environment(profile, base, git_bin)?;
+    env.insert("MOTOR_JOB_COMMAND".into(), command.command.clone());
+    Ok((
+        r#"bash.exe -c 'eval -- "$MOTOR_JOB_COMMAND"'"#,
+        encode_block(&env)?,
+    ))
+}
+
 pub fn git_native_bin(mut is_directory: impl FnMut(&str) -> bool) -> io::Result<&'static str> {
     for path in [
         "C:\\Program Files\\Git\\ucrt64\\bin",
@@ -141,6 +157,50 @@ mod tests {
         }
         raw.push(0);
         raw
+    }
+
+    fn launch(command: &str) -> (&'static str, BTreeMap<String, String>) {
+        let job = Command {
+            command: command.into(),
+            cwd: "/m/work".into(),
+            workspace: "/m/work".into(),
+            source_commit: String::new(),
+            env: BTreeMap::from([("motor_job_command".into(), "caller override".into())]),
+        };
+        let (line, block) = bash_launch(
+            &job,
+            r"C:\Users\motor-job",
+            BTreeMap::from([("Motor_Job_Command".into(), "profile override".into())]),
+            r"C:\Program Files\Git\mingw64\bin",
+        )
+        .unwrap();
+        (line, parse_block(&block).unwrap())
+    }
+
+    #[test]
+    fn bash_launch_keeps_job_text_out_of_argv_and_preserves_it_in_the_environment() {
+        let command = "cat <<'PY'\nprint(\"$HOME — é🦀\", 'T:\\\\')\nPY\nprintf '%s' \\";
+        let (line, env) = launch(command);
+        assert_eq!(env["MOTOR_JOB_COMMAND"], command);
+        assert_eq!(line, r#"bash.exe -c 'eval -- "$MOTOR_JOB_COMMAND"'"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_launch_preserves_a_quoted_heredoc_and_exit_status() {
+        let (line, env) = launch("cat <<'EOF'\nT:\\\\\nEOF\nexit 23");
+        let wrapper = line
+            .strip_prefix("bash.exe -c '")
+            .and_then(|line| line.strip_suffix('\''))
+            .unwrap();
+        let output = std::process::Command::new("bash")
+            .args(["-c", wrapper])
+            .env_clear()
+            .env("MOTOR_JOB_COMMAND", &env["MOTOR_JOB_COMMAND"])
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"T:\\\\\n");
+        assert_eq!(output.status.code(), Some(23));
     }
 
     #[test]

@@ -3019,14 +3019,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_argument_quoting_preserves_quotes_and_trailing_backslashes() {
-        assert_eq!(quote_windows_arg("simple"), "\"simple\"");
-        assert_eq!(quote_windows_arg("a b"), "\"a b\"");
-        assert_eq!(quote_windows_arg("a\"b"), "\"a\\\"b\"");
-        assert_eq!(quote_windows_arg("a\\"), "\"a\\\\\"");
-    }
-
-    #[test]
     fn collection_builder_rejects_oversized_output() {
         let scratch = Scratch::new();
         std::fs::write(scratch.0.join("large"), vec![1; MAX_COLLECT_BYTES]).unwrap();
@@ -3203,30 +3195,6 @@ mod tests {
             vec![std::path::PathBuf::from("m/work/project/a.rs")]
         );
     }
-}
-
-/// Quote one argument for Windows' command-line parser, including trailing
-/// backslashes before the closing quote. Git Bash receives the command as one
-/// `-c` argument rather than letting Windows parse pieces of the shell program.
-pub fn quote_windows_arg(argument: &str) -> String {
-    let mut result = String::from("\"");
-    let mut slashes = 0;
-    for c in argument.chars() {
-        if c == '\\' {
-            slashes += 1;
-            continue;
-        }
-        if c == '"' {
-            result.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-        } else {
-            result.extend(std::iter::repeat_n('\\', slashes));
-        }
-        slashes = 0;
-        result.push(c);
-    }
-    result.extend(std::iter::repeat_n('\\', slashes * 2));
-    result.push('"');
-    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

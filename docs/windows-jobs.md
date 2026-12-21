@@ -193,9 +193,12 @@ guest and nothing else. A request for outbound network is refused with
 (operator-only); source `crates/motor-runner/src/network.rs` (`unsupported`).
 
 3.3. The command runs as the guest's standard, non-administrator `motor-job`
-user, through Git Bash (`bash -c <command>`), inside a Windows Job Object that
+user, through Git Bash (`bash -c`), inside a Windows Job Object that
 is killed as a whole on cancel. The guest agent refuses an elevated token. Test:
 `windows_qualification_cancel_kills_detached_grandchild` (operator-only).
+The command reaches Git Bash unchanged, including backslashes in quoted heredocs.
+`BASH_EXECUTION_STRING` contains the fixed wrapper rather than the submitted
+command, and xtrace enabled at startup also logs the `eval` of the full command.
 
 Because Git Bash runs the command, it converts any argument that looks like a
 POSIX path before starting a native Windows program. A Windows switch such as

@@ -64,7 +64,7 @@ mod guest {
         Stream, cache_has_modify_grant,
         cache_steps::{CacheLimits, CacheReporter, CacheStep, watch_cache},
         collect_changes_to,
-        environment::{encode_block, git_native_bin, read_user_environment},
+        environment::{bash_launch, git_native_bin, read_user_environment},
         inventory, mapped_cwd, read_frame,
         returned::{CacheRoot, CacheTarget, collect_with_cache_target},
         unpack_tree, write_frame,
@@ -1400,13 +1400,10 @@ mod guest {
                 .ok_or_else(|| invalid("job profile is not UTF-8"))?;
             let base = read_user_environment(|| UserEnvironment::create(user.token.0))?;
             let git_bin = git_native_bin(|path| Path::new(path).is_dir())?;
-            let env = command.environment(profile, base, git_bin)?;
-            let environment = encode_block(&env)?;
-            let mut line = wide(&format!(
-                "{} -c {}",
-                motor_winagent::quote_windows_arg(BASH),
-                motor_winagent::quote_windows_arg(&command.command)
-            ));
+            // MSYS can collapse backslashes when it parses the Windows command
+            // line. Pass the job text in the environment instead.
+            let (line, environment) = bash_launch(command, profile, base, git_bin)?;
+            let mut line = wide(line);
             let cwd = wide(&mapped_cwd(&command.cwd)?);
             let mut process: PROCESS_INFORMATION = unsafe { zeroed() };
             // Create suspended, assign to the non-breakaway Job Object, and only
