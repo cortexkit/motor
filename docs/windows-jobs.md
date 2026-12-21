@@ -67,6 +67,8 @@ you need and check `C:\ProgramData\MotorRunner\installation.json` for
 the provisioning root back before retrying. Uninstall deletes an incomplete
 `MotorHost` registration only when its service command matches the installer;
 it disables a complete registration and retains its keys and journal for reinstall.
+A reinstall that retains the MotorHost journal also carries forward the
+runner's lifecycle event counter.
 
 The `MotorHost` service writes logs to `C:\ProgramData\MotorHost\motor-host.log`
 and keeps one rotated file (`motor-host.log.1`), at most 10 MiB each.

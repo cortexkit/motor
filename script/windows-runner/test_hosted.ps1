@@ -1,8 +1,118 @@
 # Exercise the command/config contract without creating services or starting Hyper-V.
+param([switch]$LifecycleOnly, [string]$ScratchRoot = $env:TMPDIR)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. "$PSScriptRoot\accounts.ps1"
 . "$PSScriptRoot\hosted.ps1"
 . "$PSScriptRoot\service-definition.ps1"
+
+& {
+    function Get-LifecycleScriptAst([string]$ScriptName) {
+        $tokens = $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $ScriptName), [ref]$tokens, [ref]$errors)
+        if ($errors.Count) { throw ($errors -join "`n") }
+        return $ast
+    }
+    function Find-LifecycleCommand($Ast, [string]$Name) {
+        return $Ast.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq $Name
+        }, $false)
+    }
+
+    # Run the same disk operations as the entry scripts, without touching services.
+    # Check their placement independently: an automatic service can start as soon as it exists.
+    $install = Get-LifecycleScriptAst 'install.ps1'
+    $seed = @(Find-LifecycleCommand $install 'Initialize-RunnerEventSequence')
+    $create = @(Find-LifecycleCommand $install 'New-Service')
+    if ($seed.Count -ne 1 -or $create.Count -ne 1 -or $seed[0].Extent.EndOffset -ge $create[0].Extent.StartOffset) {
+        throw 'FAIL install must seed tenant-events.json before registering MotorRunner'
+    }
+    $start = @(Find-LifecycleCommand $install 'Start-Service')
+    $registration = @(Find-LifecycleCommand $install 'Write-MotorHostRegistration')
+    $cleanup = @(Find-LifecycleCommand $install 'Remove-Item' | Where-Object { $_.Extent.Text -eq 'Remove-Item -LiteralPath $savedEventSequence' })
+    if ($start.Count -ne 2 -or $registration.Count -ne 1 -or $cleanup.Count -ne 1 -or
+        $start[-1].Extent.EndOffset -ge $cleanup[0].Extent.StartOffset -or $registration[0].Extent.EndOffset -ge $cleanup[0].Extent.StartOffset) {
+        throw 'FAIL install must remove the saved event sequence only after service setup succeeds'
+    }
+    $uninstall = Get-LifecycleScriptAst 'uninstall.ps1'
+    $read = @(Find-LifecycleCommand $uninstall 'Read-DrainedRunnerEventSequence')
+    $save = @(Find-LifecycleCommand $uninstall 'Save-RunnerEventSequence')
+    $stop = @(Find-LifecycleCommand $uninstall 'Stop-Service')
+    $removeHost = @(Find-LifecycleCommand $uninstall 'Uninstall-MotorHostService')
+    if ($read.Count -ne 2 -or $stop.Count -ne 1 -or $save.Count -ne 1 -or $removeHost.Count -ne 1 -or
+        $read[0].Extent.EndOffset -ge $stop[0].Extent.StartOffset -or $stop[0].Extent.EndOffset -ge $read[1].Extent.StartOffset -or
+        $read[1].Extent.EndOffset -ge $save[0].Extent.StartOffset -or $save[0].Extent.EndOffset -ge $removeHost[0].Extent.StartOffset) {
+        throw 'FAIL uninstall must check pending events before shutdown and save the final sequence before removal'
+    }
+
+    if (-not $ScratchRoot) { $ScratchRoot = Join-Path (Get-Location).Path 'target\scratch' }
+    $fixture = Join-Path $ScratchRoot ('motor-event-reinstall-' + [Guid]::NewGuid().ToString('N'))
+    $Root = Join-Path $fixture 'runner'
+    $hostSettings = @{ storage = (Join-Path $fixture 'host') }
+    $installedHost = @{ Settings = $hostSettings }
+    $runnerState = Join-Path $Root 'state\ally'
+    $eventPath = Join-Path $runnerState 'tenant-events.json'
+    $savedEventSequence = Join-Path $hostSettings.storage 'runner-next-seq'
+    $seedState = [scriptblock]::Create($seed[0].Extent.Text)
+    $readSequence = [scriptblock]::Create($read[1].Extent.Text)
+    $saveSequence = [scriptblock]::Create($save[0].Extent.Text)
+    try {
+        $null = New-Item -ItemType Directory -Path $runnerState, $hostSettings.storage -Force
+        Set-Content -LiteralPath $eventPath -Encoding ascii -Value '{"next_seq":4294967321,"pending":[{"event_seq":4294967321,"event":"Started"}],"jobs":{},"idle":false}'
+        $failure = $null
+        try { $null = & $readSequence } catch { $failure = $_.Exception.Message }
+        if ($failure -notlike '*unsent lifecycle events*' -or -not (Test-Path -LiteralPath $eventPath) -or
+            (Test-Path -LiteralPath $savedEventSequence)) { throw "FAIL uninstall pending event refusal: $failure" }
+        Write-Host 'PASS uninstall refuses a log with unsent events'
+
+        Set-Content -LiteralPath $eventPath -Encoding ascii -Value '{"next_seq":4294967321,"pending":[],"jobs":{},"idle":true}'
+        $sequence = & $readSequence
+        & $saveSequence
+        if ((Get-Content -LiteralPath $savedEventSequence -Raw) -cne '4294967321') {
+            throw 'FAIL uninstall did not save the last allocated sequence under retained MotorHost state'
+        }
+        Set-Content -LiteralPath $savedEventSequence -Encoding ascii -Value '1'
+        & $saveSequence
+        if ((Get-Content -LiteralPath $savedEventSequence -Raw) -cne '4294967321') { throw 'FAIL uninstall retry left a stale sequence' }
+        Write-Host 'PASS uninstall saves the drained runner event counter'
+
+        Remove-Item -LiteralPath $eventPath
+        & $seedState
+        $contents = Get-Content -LiteralPath $eventPath -Raw
+        $bytes = [IO.File]::ReadAllBytes($eventPath)
+        $state = $contents | ConvertFrom-Json
+        if ($bytes[0] -ne [byte][char]'{' -or $state.next_seq -is [string] -or $state.next_seq -ne 4294967321 -or
+            $state.pending -isnot [array] -or $state.pending.Length -ne 0 -or $null -eq $state.jobs -or
+            @($state.jobs.PSObject.Properties).Count -or $state.idle -cne $false -or -not (Test-Path -LiteralPath $savedEventSequence)) {
+            throw "FAIL carried tenant-events.json bytes, shape or value: $contents"
+        }
+        $existing = $contents.Replace('4294967321', '4294967400')
+        [IO.File]::WriteAllText($eventPath, $existing)
+        & $seedState
+        if ((Get-Content -LiteralPath $eventPath -Raw) -cne $existing) { throw 'FAIL install replaced existing event state' }
+        Write-Host 'PASS install writes BOM-free lifecycle state before the runner can start, without consuming the saved counter early'
+
+        Remove-Item -LiteralPath $eventPath, $savedEventSequence
+        $before = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $warning = @(& $seedState 3>&1)
+        $after = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $state = Get-Content -LiteralPath $eventPath -Raw | ConvertFrom-Json
+        if ($state.next_seq -lt (1000000000 + $before) -or $state.next_seq -gt (1000000000 + $after) -or
+            ($warning -join ' ') -notlike "*retained MotorHost journal*seeding next_seq at $($state.next_seq)*") {
+            throw 'FAIL install did not log and use the time-based fallback for a retained journal'
+        }
+        Write-Host 'PASS install seeds a high fallback if the MotorHost journal is retained but no counter was saved'
+
+        Remove-Item -LiteralPath $eventPath
+        $installedHost = $null
+        & $seedState
+        if (Test-Path -LiteralPath $eventPath) { throw 'FAIL fresh install wrote event state instead of leaving the runner to begin at zero' }
+        Write-Host 'PASS fresh install leaves the runner event counter at its zero default'
+    } finally { Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue }
+}
+if ($LifecycleOnly) { return }
+
 $subject = 'acct:01ARZ3NDEKTSV4RRFFQ69G5FAV'
 $endpoint = '192.168.10.8:4433'
 $hostId = 'broker-windows'

@@ -158,6 +158,8 @@ if ($holdSetting) { Add-Content "$Root\vm.toml" $holdSetting -Encoding ascii }
 $serviceDefinition = Get-RunnerServiceDefinition $Root $MetricsEndpoint $MetricsHostId
 $enrollment = Invoke-MotorHostEnrollment $Root $hostSettings $installedHost $nativeLogPath
 $serviceDefinition.binary += Get-MotorHostRunnerFlags $enrollment.Sid
+$savedEventSequence = Join-Path $hostSettings.storage 'runner-next-seq'
+Initialize-RunnerEventSequence (Join-Path $Root 'state\ally\tenant-events.json') $savedEventSequence ([bool]$installedHost)
 New-Service -Name MotorRunner -BinaryPathName $serviceDefinition.binary -DisplayName $serviceDefinition.display_name -StartupType Automatic -DependsOn $serviceDefinition.dependencies | Out-Null
 Assert-RunnerServiceCommand $serviceDefinition.binary
 Grant-MotorHostRunnerStatus $enrollment.Sid $nativeLogPath
@@ -170,5 +172,6 @@ if (-not $NoStart) {
 Set-Service -Name MotorHost -StartupType Automatic
 if (-not $NoStart) { Start-Service -Name MotorHost }
 Write-MotorHostRegistration $enrollment $MemoryMiB
+if ($installedHost -and (Test-Path -LiteralPath $savedEventSequence)) { Remove-Item -LiteralPath $savedEventSequence }
 Write-Host "EVIDENCE sealed-parent SHA256=$parentHash path=$parent"
 Write-Host 'Installed with one slot, AC-only admission. Fleet routing remains disabled until qualification evidence is reviewed.'
