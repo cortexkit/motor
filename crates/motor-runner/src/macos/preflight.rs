@@ -13,7 +13,23 @@ use std::{
 fn git_source(source: &str) -> bool {
     crate::workspace::dependencies::valid_url(source)
 }
+
+#[derive(Clone, Copy)]
+enum Presence {
+    Required,
+    AllowMissing,
+}
+
 fn local(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<PathBuf> {
+    local_directory(source, base, roots, Presence::Required)
+}
+
+fn local_directory(
+    source: &str,
+    base: &Path,
+    roots: &[PathBuf],
+    presence: Presence,
+) -> io::Result<PathBuf> {
     if Path::new(source).is_absolute() || source.contains(['\\', '\0']) {
         return Err(invalid(format!(
             "absolute or invalid local dependency: {source}"
@@ -33,7 +49,12 @@ fn local(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<PathBuf> {
     if !roots.iter().any(|root| resolved.starts_with(root)) {
         return Err(invalid(format!("out-of-tree local dependency: {source}")));
     }
-    Dir::open(&resolved, false).map_err(|e| invalid(format!("local dependency {source}: {e}")))?;
+    if let Err(e) = Dir::open(&resolved, false) {
+        // Cargo's workspace exclusions may name directories absent from the snapshot.
+        if !matches!(presence, Presence::AllowMissing) || e.raw_os_error() != Some(libc::ENOENT) {
+            return Err(invalid(format!("local dependency {source}: {e}")));
+        }
+    }
     Ok(resolved)
 }
 fn cargo(value: &toml::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
@@ -49,7 +70,11 @@ fn cargo(value: &toml::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> 
 fn cargo_values(value: &toml::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
     if let Some(table) = value.as_table() {
         if let Some(workspace) = table.get("workspace").and_then(toml::Value::as_table) {
-            for key in ["members", "default-members", "exclude"] {
+            for (key, presence) in [
+                ("members", Presence::Required),
+                ("default-members", Presence::Required),
+                ("exclude", Presence::AllowMissing),
+            ] {
                 if let Some(paths) = workspace.get(key).and_then(toml::Value::as_array) {
                     for path in paths {
                         workspace_path(
@@ -57,6 +82,7 @@ fn cargo_values(value: &toml::Value, base: &Path, roots: &[PathBuf]) -> io::Resu
                                 .ok_or_else(|| invalid("invalid cargo workspace member"))?,
                             base,
                             roots,
+                            presence,
                         )?;
                     }
                 }
@@ -191,6 +217,7 @@ fn package(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Res
                     .ok_or_else(|| invalid("invalid package workspace member"))?,
                 base,
                 roots,
+                Presence::Required,
             )?;
         }
     }
@@ -211,22 +238,27 @@ fn package(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Res
     }
     Ok(())
 }
-fn workspace_path(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
+fn workspace_path(
+    source: &str,
+    base: &Path,
+    roots: &[PathBuf],
+    presence: Presence,
+) -> io::Result<()> {
     let pattern = source.strip_prefix('!').unwrap_or(source);
-    if let Some(index) = pattern.find(['*', '?', '[', '{']) {
+    let path = if let Some(index) = pattern.find(['*', '?', '[', '{']) {
         let (prefix, suffix) = pattern.split_at(index);
         if suffix.split('/').any(|p| p == "..") {
             return Err(invalid(format!("out-of-tree workspace pattern: {source}")));
         }
-        let parent =
-            prefix.rsplit_once('/').map_or(
-                ".",
-                |(parent, _)| if parent.is_empty() { "/" } else { parent },
-            );
-        local(parent, base, roots).map_err(|e| invalid(format!("workspace {source}: {e}")))?;
+        prefix.rsplit_once('/').map_or(
+            ".",
+            |(parent, _)| if parent.is_empty() { "/" } else { parent },
+        )
     } else {
-        local(pattern, base, roots).map_err(|e| invalid(format!("workspace {source}: {e}")))?;
-    }
+        pattern
+    };
+    local_directory(path, base, roots, presence)
+        .map_err(|e| invalid(format!("workspace {source}: {e}")))?;
     Ok(())
 }
 fn npm_values(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
@@ -663,6 +695,53 @@ mod audit_tests {
         cargo(&value, &root, std::slice::from_ref(&root)).unwrap();
         let metadata:toml::Value=toml::from_str("[package]\nname='test'\n[package.metadata]\nworkspace='/not-a-cargo-workspace-pointer'\n").unwrap();
         cargo(&metadata, &root, std::slice::from_ref(&root)).unwrap();
+    }
+
+    #[test]
+    fn nested_cargo_workspace_can_exclude_an_absent_directory() {
+        let scratch = crate::test_helpers::CanonicalScratchDir::new("cargo-workspace-exclude");
+        let root = scratch.join("checkout");
+        let base = root.join("isolated/shared");
+        std::fs::create_dir_all(base.join("dependency")).unwrap();
+        let manifest = toml::from_str(
+            "[package]\nname = 'shared'\nversion = '0.1.0'\n\
+             [dependencies]\ndependency = { path = 'dependency' }\n\
+             [workspace]\nexclude = ['handoff']\n",
+        )
+        .unwrap();
+        cargo(&manifest, &base, std::slice::from_ref(&root)).unwrap();
+    }
+
+    #[test]
+    fn missing_workspace_members_still_fail_preflight() {
+        let scratch = crate::test_helpers::CanonicalScratchDir::new("missing-workspace-member");
+        let roots = &[scratch.to_path_buf()];
+        for key in ["members", "default-members"] {
+            let manifest = toml::from_str(&format!("[workspace]\n{key} = ['missing']\n")).unwrap();
+            let error = cargo(&manifest, scratch.as_ref(), roots).unwrap_err();
+            assert!(error.to_string().contains("workspace missing:"), "{error}");
+        }
+        let manifest = serde_json::json!({"workspaces": ["missing"]});
+        let error = package(&manifest, scratch.as_ref(), roots).unwrap_err();
+        assert!(error.to_string().contains("workspace missing:"), "{error}");
+    }
+
+    #[test]
+    fn cargo_workspace_exclusions_still_refuse_unsafe_paths() {
+        let scratch = crate::test_helpers::CanonicalScratchDir::new("unsafe-workspace-exclude");
+        let roots = &[scratch.to_path_buf()];
+        std::os::unix::fs::symlink("missing", scratch.join("link")).unwrap();
+        for exclusion in ["/outside", "../outside", "link"] {
+            let manifest =
+                toml::from_str(&format!("[workspace]\nexclude = [{exclusion:?}]\n")).unwrap();
+            let error = cargo(&manifest, scratch.as_ref(), roots).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("workspace {exclusion}:")),
+                "{error}"
+            );
+        }
     }
 }
 
