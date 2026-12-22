@@ -223,6 +223,9 @@ class Probe:
     cargo_seed_manifest: 'Path | None'
     cargo_seed_sha256: 'str | None'
     cargo_seed_archive: 'Path | None'
+    git_seed_manifest: 'Path | None'
+    git_seed_sha256: 'str | None'
+    git_seed_bundles: 'Path | None'
 
     def __init__(self, client, data, checkpoint, port=9443, minutes=30, size="large", quota_stop_wait_s=900):
         if size not in SIZES:
@@ -1178,6 +1181,10 @@ def main(report_stream=None):
     parser.add_argument('--cargo-seed-archive', type=Path, help='tenant-1 private seed; required when applying the recipe')
     parser.add_argument('--acknowledge-tenant-one-private-cache', action='store_true',
                         help='required for runner-host: seed/image contain private fleet dependencies, never for customers')
+    parser.add_argument('--git-seed-manifest', type=Path,
+                        help='runner-host only: git-seed.json of the Git seed to install, or that the verified image holds')
+    parser.add_argument('--git-seed-sha256', help='independently recorded SHA-256 of the Git seed manifest')
+    parser.add_argument('--git-seed-bundles', type=Path, help='bundles folder of the Git seed; required when applying the recipe')
     parser.add_argument('--cache-inputs', type=Path,
                         help='runner-host only: directory holding config.json and read-key for the live remote-sccache '
                              'check, which uses the image Cargo seed; omit it to record that check as not run')
@@ -1212,6 +1219,13 @@ def main(report_stream=None):
             parser.error('--runner-host requires --cargo-seed-manifest, --cargo-seed-sha256 and --acknowledge-tenant-one-private-cache')
         if not args.verify_prepared_image and not args.cargo_seed_archive:
             parser.error('recipe application requires --cargo-seed-archive (private tenant-1 fleet only)')
+    if args.git_seed_manifest or args.git_seed_sha256 or args.git_seed_bundles:
+        if not args.runner_host:
+            parser.error('Git seed options require --runner-host')
+        if not (args.git_seed_manifest and args.git_seed_sha256):
+            parser.error('a Git seed requires both --git-seed-manifest and --git-seed-sha256')
+        if bool(args.git_seed_bundles) == bool(args.verify_prepared_image):
+            parser.error('--git-seed-bundles is required to install a Git seed and not used by --verify-prepared-image')
     if args.write_template:
         args.write_template.parent.mkdir(parents=True, exist_ok=True)
         args.write_template.write_text(TEMPLATE)
@@ -1249,6 +1263,9 @@ def main(report_stream=None):
             runner.cargo_seed_manifest = args.cargo_seed_manifest
             runner.cargo_seed_sha256 = args.cargo_seed_sha256
             runner.cargo_seed_archive = args.cargo_seed_archive
+            runner.git_seed_manifest = args.git_seed_manifest
+            runner.git_seed_sha256 = args.git_seed_sha256
+            runner.git_seed_bundles = args.git_seed_bundles
             runner.cache_inputs = args.cache_inputs
             if args.cache_bench:
                 from cache_bench import run

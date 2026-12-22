@@ -552,6 +552,7 @@ class RunnerHostTests(unittest.TestCase):
         self.assertNotEqual(digest, host.prepared_image_digest('rev2', inventory))
         self.assertNotEqual(digest, host.prepared_image_digest('rev1', dict(inventory, packages='pkg\t2\n')))
         self.assertNotEqual(digest, host.prepared_image_digest('rev1', dict(inventory, cargo_seed={'manifest_sha256': 'seed2'})))
+        self.assertNotEqual(digest, host.prepared_image_digest('rev1', dict(inventory, git_seed={'manifest_sha256': 'git1'})))
         ready = host.snapshot_metadata({'name':'image','status':'ready','snapshotId':'artifact-id','sizeBytes':123})
         self.assertEqual((ready['name'],ready['id'],ready['size_bytes']), ('image','artifact-id',123))
         # Boat's December 2026 reply: ready, with an artifact id but no size.
@@ -1003,6 +1004,7 @@ class VerifyPhaseTests(unittest.TestCase):
         # cache section is a separate operator check with its own tests, so no
         # input directory is supplied here.
         probe.cache_inputs = None
+        probe.git_seed_manifest = None
         probe.request.return_value = {'snapshot':{'name':'prepared','status':'ready','snapshotId':'id','sizeBytes':1}}
         sandboxes = iter(['bx_core', 'bx_quota', 'bx_idle'])
         order = []
@@ -1150,6 +1152,63 @@ class VerifyPhaseTests(unittest.TestCase):
         idle = __import__('inspect').getsource(host.RunnerHost.verify_idle)
         self.assertIn('self.idle_reclaim_wait(sid, label, record)', idle)
         self.assertIn("self.check_job(label + '.after_idle', parsed, 0, marker='boat-node-modules')", idle)
+
+
+    def test_the_git_seed_is_checked_last_in_core_and_never_after_the_disk_is_filled(self):
+        runner, probe, order = self.runner()
+        runner.check_git_seed = Mock(side_effect=lambda sid, directory, public, label: order.append((label, sid)))
+        self.verify(runner)
+        self.assertEqual([step for step in order if step[0] == 'core_resumed'], [('core_resumed', 'bx_core')])
+        self.assertEqual(order[order.index(('released', 'bx_core')) - 1], ('core_resumed', 'bx_core'))
+
+
+class GitSeedTests(unittest.TestCase):
+    def runner(self, manifest, root):
+        probe = Mock(data={}, git_seed_manifest=root / 'git-seed.json', git_seed_bundles=root / 'bundles')
+        data = json.dumps(manifest).encode()
+        probe.git_seed_manifest.write_bytes(data)
+        probe.git_seed_sha256 = hashlib.sha256(data).hexdigest()
+        runner = host.RunnerHost(probe)
+        runner.execute = Mock()
+        runner.route = Mock(return_value=['ssh'])
+        return runner, probe
+
+    def test_each_bundle_is_uploaded_once_and_the_recipe_gets_its_options(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(host, 'upload_seed_input') as upload:
+            entries = [{'sha256': 'b' * 64}, {'sha256': 'a' * 64}, {'sha256': 'b' * 64}]
+            runner, probe = self.runner({'entries': entries}, Path(tmp))
+            options = runner.upload_git_seed('bx', ['ssh'])
+            self.assertEqual([call.args[2] for call in upload.call_args_list],
+                             ['git-seed.json', 'git-seed/' + 'a' * 64 + '.bundle', 'git-seed/' + 'b' * 64 + '.bundle'])
+            self.assertEqual(upload.call_args.args[1], Path(tmp) / 'bundles' / ('b' * 64 + '.bundle'))
+            self.assertEqual(options, ' --git-seed-manifest /home/user/git-seed.json --git-seed-bundles /home/user/git-seed'
+                                      ' --git-seed-sha256 ' + probe.git_seed_sha256)
+            runner, probe = self.runner({'entries': [{'sha256': '../key'}]}, Path(tmp))
+            with self.assertRaisesRegex(ValueError, 'invalid bundle'):
+                runner.upload_git_seed('bx', ['ssh'])
+            probe.git_seed_sha256 = '0' * 64
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                runner.git_seed_manifest()
+
+    def test_the_check_reports_what_the_runner_holds_and_removes_the_manifest(self):
+        for code, status in ((0, 'PASS'), (1, 'FAIL')):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp, patch.object(host, 'upload_seed_input'):
+                runner, probe = self.runner({'entries': []}, Path(tmp))
+                probe.execute.return_value = {'exitCode': code, 'stdout': '', 'stderr': ''}
+                runner.check_git_seed('bx', Path(tmp), 'public', 'initial')
+                command = probe.execute.call_args.args[1]
+                self.assertIn('seed-git --state-root /var/lib/motor-boat/state --instance boat', command)
+                self.assertTrue(command.endswith(' --check'))
+                runner.execute.assert_called_once_with('bx', 'rm -f /home/user/git-seed-expected.json')
+                self.assertEqual([(c['name'], c['status']) for c in runner.data['checks']],
+                                 [('initial.git_seed_held', status)])
+
+    def test_without_a_seed_nothing_is_uploaded_or_checked(self):
+        runner = host.RunnerHost(Mock(data={}, git_seed_manifest=None))
+        runner.execute = Mock(side_effect=AssertionError('no guest command'))
+        self.assertEqual(runner.upload_git_seed('bx', ['ssh']), '')
+        runner.check_git_seed('bx', Path('.'), 'public', 'initial')
+        self.assertFalse(runner.data.get('checks'))
 
 
 class CoreStopResumeTests(unittest.TestCase):

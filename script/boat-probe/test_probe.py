@@ -1066,6 +1066,22 @@ class VerifyPhaseVerdictTests(unittest.TestCase):
                     probe.main()
                 self.assertIn(message, errors.getvalue())
 
+    def test_cli_accepts_only_a_complete_git_seed(self):
+        base = ['probe.py', '--runner-host', '--output', 'unused', '--cargo-seed-manifest', 'seed.json',
+                '--cargo-seed-sha256', 'a' * 64, '--acknowledge-tenant-one-private-cache']
+        for argv, message in ((base + ['--cargo-seed-archive', 'seed.tar.gz', '--git-seed-manifest', 'git.json'],
+                               'requires both --git-seed-manifest and --git-seed-sha256'),
+                              (base + ['--cargo-seed-archive', 'seed.tar.gz', '--git-seed-manifest', 'git.json',
+                                       '--git-seed-sha256', 'b' * 64], '--git-seed-bundles is required to install'),
+                              (base + ['--verify-prepared-image', 'motor-boat-prepared-4c7dcddb0148', '--git-seed-manifest',
+                                       'git.json', '--git-seed-sha256', 'b' * 64, '--git-seed-bundles', 'bundles'],
+                               'not used by --verify-prepared-image')):
+            with self.subTest(argv=argv):
+                errors = io.StringIO()
+                with patch('sys.argv', argv), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                    probe.main()
+                self.assertIn(message, errors.getvalue())
+
     def test_cli_passes_the_selected_phase_to_the_runner(self):
         runner_host = load_runner_host()
         for argv, expected in (([], probe.VERIFY_PHASES), (['--verify-phase', 'disk-quota'], ('disk-quota',))):

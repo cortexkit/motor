@@ -105,6 +105,10 @@ failure. Qualify the prepared image on `default`:
   --output .cortexkit/internal-docs/research/boat-default-verify --max-minutes 30
 ```
 
+Add `--git-seed-manifest` and `--git-seed-sha256` when the image holds a
+[Git seed](../boat-image/README.md#optional-git-seed), so that the `core` phase
+checks it; a run that applies the recipe also needs `--git-seed-bundles`.
+
 ### Runner host prerequisites (no installs)
 
 For the full toolchain recipe, real motor-client jobs and named-snapshot timing,

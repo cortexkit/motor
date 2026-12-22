@@ -43,7 +43,7 @@ fn submit_hosted(f: &Fixture, runner: &Runner, request: &Run, bytes: &[Vec<u8>])
 }
 
 /// A thin bundle of the main repository's HEAD with `held` as prerequisite.
-fn thin_bundle(f: &Fixture, held: &str) -> (BundleManifest, Vec<u8>) {
+pub(super) fn thin_bundle(f: &Fixture, held: &str) -> (BundleManifest, Vec<u8>) {
     let id = Uuid::now_v7();
     let reference = format!("refs/ck-motor/{id}/snapshot");
     git(&f.main, &["update-ref", &reference, "HEAD"]);
