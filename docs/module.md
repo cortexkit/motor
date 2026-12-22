@@ -651,6 +651,15 @@ absent. A
 later `exec.attach` re-sends the terminal record and `exec.status` returns it,
 both with the figure as it stands at that moment.
 
+**Output of a Boat job.** The machine holds the only copy, and settling releases
+it. If no caller is attached when the job ends, for example because ck-motor or
+the caller has just restarted, ck-motor keeps the machine for up to a minute so
+the caller can attach again and read the output. A cancelled job is settled at
+once. A later attach that asks for output gets `history_expired`; `exec.status`
+still returns the real result. Tests:
+`boat_finish_keeps_the_output_for_a_caller_that_lost_its_connection`,
+`boat_finish_waits_at_most_a_minute_for_an_absent_caller`.
+
 **Job memory.** With `memory_sizes` on, ck-motor lists `exec-remote-memory/v1`
 and accepts `memory_mib` for Linux, macOS and Windows. With the switch off, an
 explicit size is refused before start. Linux sizes are in whole GiB (multiples

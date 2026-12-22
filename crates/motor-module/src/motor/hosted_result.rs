@@ -318,7 +318,10 @@ impl Motor {
         let age_ms = job
             .terminal_observed_at_ms
             .map_or(0, |observed| now_ms.saturating_sub(observed));
-        owner.begin_boat_drain(Duration::from_millis(60_000_u64.saturating_sub(age_ms)));
+        // The age counts time this module was not running. Callers that lost
+        // their connection to it need a moment to attach again.
+        let remaining_ms = 60_000_u64.saturating_sub(age_ms).max(30_000);
+        owner.begin_boat_drain(Duration::from_millis(remaining_ms));
     }
     #[cfg(test)]
     pub(crate) fn hosted_result_stopped_for_test(&self, id: Uuid) -> watch::Receiver<bool> {
@@ -432,6 +435,8 @@ impl Motor {
             let subscriber = state.next_subscriber;
             state.next_subscriber += 1;
             state.subscribers.insert(subscriber, cursor);
+            // A finished Boat job may be waiting for exactly this caller.
+            owner.changed.send_replace(());
             if state.boat_drain_expired && cursor < state.floor {
                 state.subscriber_errors.insert(subscriber, format!("hosted replay ended at the drain deadline while subscriber cursor {cursor} was pending; query exec.status or exec.attach at u64::MAX"));
             }
@@ -1123,7 +1128,13 @@ impl Owner {
 
     /// Reporting final usage for a Boat booking removes its replay endpoint. Give
     /// callers attached at terminal time a bounded chance to drain or rewind.
-    pub(super) async fn wait_boat_subscribers(&self, cursor: u64) -> bool {
+    ///
+    /// `await_caller` says that the job left a result nobody has asked to drop.
+    /// If no caller is attached, one has usually just lost its connection (this
+    /// module or the caller restarted) and attaches again within seconds. The
+    /// machine holds the only copy of the output, so it is kept for that caller
+    /// under the same bound.
+    pub(super) async fn wait_boat_subscribers(&self, cursor: u64, await_caller: bool) -> bool {
         let mut changed = self.changed.subscribe();
         self.begin_boat_drain(Duration::from_secs(60));
         let (deadline, cohort) = {
@@ -1162,7 +1173,11 @@ impl Owner {
                             .map(|next| (*id, *next))
                     })
                     .collect();
-                if behind.is_empty() {
+                let absent = await_caller
+                    && state.subscribers.is_empty()
+                    && !state.boat_drain_expired
+                    && tokio::time::Instant::now() < deadline;
+                if behind.is_empty() && !absent {
                     return true;
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -1478,7 +1493,7 @@ mod tests {
         owner.state.lock().unwrap().subscribers.insert(0, 7);
         let drain = tokio::spawn({
             let owner = owner.clone();
-            async move { owner.wait_boat_subscribers(10).await }
+            async move { owner.wait_boat_subscribers(10, false).await }
         });
         tokio::task::yield_now().await;
         assert!(owner.state.lock().unwrap().boat_drain.is_some());
@@ -1499,7 +1514,7 @@ mod tests {
         owner.state.lock().unwrap().subscribers.insert(0, 7);
         let drain = tokio::spawn({
             let owner = owner.clone();
-            async move { owner.wait_boat_subscribers(10).await }
+            async move { owner.wait_boat_subscribers(10, false).await }
         });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(59)).await;
@@ -1512,10 +1527,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn boat_finish_keeps_the_output_for_a_caller_that_lost_its_connection() {
+        // The collector alone follows from the end, so it holds no output.
+        let owner = Owner::new(u64::MAX);
+        let drain = tokio::spawn({
+            let owner = owner.clone();
+            async move { owner.wait_boat_subscribers(10, true).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(13)).await;
+        assert!(!drain.is_finished());
+        owner.state.lock().unwrap().subscribers.insert(0, 7);
+        owner.changed.send_replace(());
+        assert!(
+            !drain.await.unwrap(),
+            "the output must be read again for the caller before the machine is released"
+        );
+        assert_eq!(owner.take_rewind(), Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boat_finish_waits_at_most_a_minute_for_an_absent_caller() {
+        let owner = Owner::new(u64::MAX);
+        let start = tokio::time::Instant::now();
+        assert!(owner.wait_boat_subscribers(10, true).await);
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn boat_finish_without_subscribers_never_waits() {
         let owner = Owner::new(0);
         let start = tokio::time::Instant::now();
-        assert!(owner.wait_boat_subscribers(10).await);
+        assert!(owner.wait_boat_subscribers(10, false).await);
         assert_eq!(tokio::time::Instant::now(), start);
     }
 }

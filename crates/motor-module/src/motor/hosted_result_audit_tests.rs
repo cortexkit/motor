@@ -190,7 +190,7 @@ async fn audit_05_max_cursor_drain_honors_pending_subscriber_rewind() {
             state.subscribers.insert(0, 9);
             state.rewind = rewind;
         }
-        assert!(!owner.wait_boat_subscribers(0).await);
+        assert!(!owner.wait_boat_subscribers(0, false).await);
         assert_eq!(owner.state.lock().unwrap().rewind, Some(9));
     }
 }

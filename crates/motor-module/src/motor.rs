@@ -3161,7 +3161,14 @@ impl Motor {
                             .is_some_and(|p| p.host.starts_with("boat:"));
                     if boat {
                         if let Some(owner) = &owner {
-                            if !owner.wait_boat_subscribers(delivery_cursor).await {
+                            let await_caller = !matches!(
+                                terminal.outcome,
+                                Outcome::Cancelled | Outcome::RefusedBeforeStart { .. }
+                            );
+                            if !owner
+                                .wait_boat_subscribers(delivery_cursor, await_caller)
+                                .await
+                            {
                                 drop(channel.take());
                                 continue;
                             }
