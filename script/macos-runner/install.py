@@ -175,14 +175,14 @@ def log_directory():
 def agent(runner, state_root, instance, vm_config, metrics_endpoint=None, metrics_host_id=None, data_volume=None,
           tenant_host_uid=None):
     # VM concurrency comes from vm.toml. Advertise 128 MiB returns with a
-    # 512 MiB disk budget.
+    # 2 GiB disk budget: returned files hold it for an hour after their job.
     plist = {
         "Label": LABEL, "LimitLoadToSessionType": "Aqua",
         "ProgramArguments": [str(runner), "serve", "--instance", instance,
                              "--state-root", str(state_root), "--backend", "macos-vm",
                              "--vm-config", str(vm_config), "--max-weight", "4",
                              "--return-chunked-max-bytes", "134217728",
-                             "--return-budget-bytes", "536870912",
+                             "--return-budget-bytes", "2147483648",
                              *metrics_flags(metrics_endpoint, metrics_host_id)],
         "EnvironmentVariables": {"HOME": "/Users/motor", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
         "RunAtLoad": True, "KeepAlive": True, "Umask": 0o077,

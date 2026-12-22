@@ -312,7 +312,7 @@ class RecipeTests(unittest.TestCase):
         self.assertIn('--reserve-daemon-core false', unit)
         self.assertIn('--free-space-floor-bytes 34426847232', unit)
         self.assertIn('--free-space-eviction-bytes 42949672960', unit)
-        self.assertIn('--return-chunked-max-bytes 134217728 --return-budget-bytes 536870912', unit)
+        self.assertIn('--return-chunked-max-bytes 134217728 --return-budget-bytes 2147483648', unit)
         self.assertIn('RuntimeDirectoryMode=0700', unit)
         self.assertNotIn("[Install]", (HERE / "motor-boat-bridge.service").read_text())
         self.assertEqual(self.pins["probe_port"], 19443)
@@ -1151,7 +1151,7 @@ class RecipeTests(unittest.TestCase):
             raise Stop()
         with patch.object(sys, 'argv', ['start', 'serve', '--boat-profile',
                                       '--return-chunked-max-bytes', '134217728',
-                                      '--return-budget-bytes', '536870912']), patch.object(start, 'check_storage'), \
+                                      '--return-budget-bytes', '2147483648']), patch.object(start, 'check_storage'), \
              patch.object(start.Path, 'read_text', return_value=json.dumps({'mem_available_bytes': 8 << 30})), \
              patch.object(start, 'sandbox_cpus', return_value=4), patch.object(start.subprocess, 'Popen', popen), \
              self.assertRaises(Stop):
@@ -1162,7 +1162,7 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(launched[0][launched[0].index('--max-weight') + 1], '4')
         self.assertEqual(launched[0][launched[0].index('--rustc-slots') + 1], '4')
         self.assertEqual(launched[0][launched[0].index('--return-chunked-max-bytes') + 1], '134217728')
-        self.assertEqual(launched[0][launched[0].index('--return-budget-bytes') + 1], '536870912')
+        self.assertEqual(launched[0][launched[0].index('--return-budget-bytes') + 1], '2147483648')
         self.assertIn('--remote-cache', launched[0])
         self.assertEqual(launched[0][launched[0].index('--remote-cache') + 1], 'true')
 

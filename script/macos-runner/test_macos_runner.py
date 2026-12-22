@@ -536,7 +536,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(plain, ['/runner', 'serve', '--instance', 'macos', '--state-root', '/state',
                                  '--backend', 'macos-vm', '--vm-config', '/vm.toml', '--max-weight', '4',
                                  '--return-chunked-max-bytes', '134217728',
-                                 '--return-budget-bytes', '536870912'])
+                                 '--return-budget-bytes', '2147483648'])
         self.assertFalse(any(arg.startswith('--metrics-') for arg in plain))
         enabled = install.agent(*args, 'https://metrics.example:8443', 'monitor-1')['ProgramArguments']
         self.assertEqual(enabled, plain + ['--metrics-push', '--metrics-endpoint',
