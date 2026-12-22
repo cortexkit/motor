@@ -346,11 +346,13 @@ fn stale_handles_and_failed_durability_are_errors() {
         prior_flags: 0,
     };
     for errno in [libc::ESTALE, libc::EIO] {
-        let error = clear_handles(std::slice::from_ref(&handle), |_| {
-            Err(io::Error::from_raw_os_error(errno))
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("tracked"));
+        let fail = |_: &Handle| Err(io::Error::from_raw_os_error(errno));
+        for error in [
+            clear_then_sync(std::slice::from_ref(&handle), fail, |_| Ok(())),
+            clear_then_sync(std::slice::from_ref(&handle), |_| Ok(()), fail),
+        ] {
+            assert!(error.unwrap_err().to_string().contains("tracked"));
+        }
     }
 }
 
@@ -503,28 +505,54 @@ fn runner_owned_or_writable_records_are_not_trusted() {
 }
 
 #[test]
-fn unseal_requires_successful_sync_and_rejects_prior_immutable_provenance() {
-    let scratch = ScratchDir::new("seal-sync-error");
+fn unseal_syncs_only_after_every_flag_is_cleared() {
+    let handles: Vec<_> = ["first", "second"]
+        .map(|path| Handle {
+            path: path.into(),
+            kind: 1,
+            bytes: vec![],
+            prior_flags: 0,
+        })
+        .into();
+    let steps = std::cell::RefCell::new(Vec::new());
+    clear_then_sync(
+        &handles,
+        |handle| {
+            steps.borrow_mut().push(("clear", handle.path.clone()));
+            Ok(())
+        },
+        |handle| {
+            steps.borrow_mut().push(("sync", handle.path.clone()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        steps.into_inner(),
+        [
+            ("clear", "first".into()),
+            ("clear", "second".into()),
+            ("sync", "first".into()),
+            ("sync", "second".into()),
+        ]
+    );
+}
+
+#[test]
+fn unseal_rejects_prior_immutable_provenance() {
+    let scratch = ScratchDir::new("seal-prior-provenance");
     fs::write(scratch.join("source"), b"source").unwrap();
     let file = File::open(scratch.join("source")).unwrap();
-    let mut entry = Handle {
+    let entry = Handle {
         path: "source".into(),
         kind: 1,
         bytes: vec![],
-        prior_flags: 0,
+        prior_flags: IMMUTABLE,
     };
-    let error = clear_inode(&file, &entry, |_| {
-        Err(io::Error::from_raw_os_error(libc::EIO))
-    })
-    .unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EIO));
-    entry.prior_flags = IMMUTABLE;
-    assert!(clear_inode(&file, &entry, |_| panic!(
-        "must not sync an inode the seal did not change"
-    ))
-    .unwrap_err()
-    .to_string()
-    .contains("already immutable"));
+    assert!(clear_inode(&file, &entry)
+        .unwrap_err()
+        .to_string()
+        .contains("already immutable"));
 }
 
 #[test]

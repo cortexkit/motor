@@ -136,6 +136,8 @@ struct FakeSystem {
     root_free: AtomicU64,
     fail_monitor: AtomicBool,
     release_barrier: Mutex<Option<Arc<Barrier>>>,
+    /// Runs between reading an inode's flags and writing them back.
+    after_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 impl FakeSystem {
     fn new(mount: &Path) -> Self {
@@ -146,6 +148,7 @@ impl FakeSystem {
             root_free: AtomicU64::new(128 << 30),
             fail_monitor: AtomicBool::new(false),
             release_barrier: Mutex::new(None),
+            after_read: Mutex::new(None),
         }
     }
     fn project(&self, path: &Path) -> u32 {
@@ -168,6 +171,7 @@ impl FakeSystem {
             root_free: AtomicU64::new(self.root_free.load(Ordering::Relaxed)),
             fail_monitor: AtomicBool::new(false),
             release_barrier: Mutex::new(None),
+            after_read: Mutex::new(None),
         }
     }
 }
@@ -216,6 +220,9 @@ impl QuotaSystem for FakeSystem {
             .attributes)
     }
     fn set_attributes(&self, file: &File, attr: &FsXattr) -> io::Result<()> {
+        if let Some(hook) = self.after_read.lock().unwrap().as_mut() {
+            hook();
+        }
         let metadata = file.metadata()?;
         self.state.lock().unwrap().nodes.insert(
             (metadata.dev(), metadata.ino()),
@@ -311,6 +318,35 @@ impl Fixture {
             self.minimum_growth.load(Ordering::Relaxed),
         )
     }
+}
+
+/// Ending a job unseals its sources and relabels the same files at once. A
+/// relabel that read a file's flags before the unseal and wrote them after it
+/// would make the file immutable again.
+#[test]
+fn relabelling_excludes_a_concurrent_unseal_of_the_same_file() {
+    let fixture = Fixture::new();
+    let id = Uuid::now_v7();
+    fixture.prepare(id).unwrap();
+    let (cleared, unsealed) = std::sync::mpsc::channel();
+    let mut unseal = Some(cleared);
+    *fixture.system.after_read.lock().unwrap() = Some(Box::new(move || {
+        let Some(cleared) = unseal.take() else { return };
+        let (started, running) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let _flags = crate::source_seal::lock_inode_flags();
+            cleared.send(()).unwrap();
+        });
+        running.recv().unwrap();
+        assert!(
+            unsealed
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "an unseal ran between the relabel's read and write"
+        );
+    }));
+    release_runtime_with(fixture.system.as_ref(), &fixture.runtime(id)).unwrap();
 }
 
 #[test]

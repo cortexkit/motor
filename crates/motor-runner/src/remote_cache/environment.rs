@@ -75,6 +75,10 @@ pub(crate) fn small_values(role: HostRole) -> BTreeMap<String, String> {
         ("SCCACHE_S3_USE_SSL", "false"),
         ("SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE", "false"),
         ("SCCACHE_S3_RW_MODE", READ_ONLY_MODE),
+        // By default the server ends itself after ten minutes without a new
+        // request, even while it still compiles one, and that compile then
+        // starts again from zero. Here it ends with the unit instead.
+        ("SCCACHE_IDLE_TIMEOUT", "0"),
         // The gateway signs every request, so the tool only needs credentials
         // that are present. They are not secrets and never leave the unit.
         ("AWS_ACCESS_KEY_ID", "remote-cache"),

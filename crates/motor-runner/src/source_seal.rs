@@ -839,6 +839,18 @@ fn open_handle(mount: &File, handle: &Handle) -> io::Result<File> {
 }
 
 const IMMUTABLE: libc::c_int = 0x10;
+
+/// Held while a thread reads an inode's flags and writes them back. The kernel
+/// has no call that changes one flag, so two such updates of one inode can
+/// otherwise undo each other. A Boat runner seals and unseals sources in its
+/// own process while another thread relabels the same checkout's quota project.
+pub(crate) fn lock_inode_flags() -> std::sync::MutexGuard<'static, ()> {
+    static FLAGS: Mutex<()> = Mutex::new(());
+    // The guarded state is in the kernel, so a panicked holder leaves nothing
+    // inconsistent here.
+    FLAGS.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 fn file_flags(file: &File) -> io::Result<libc::c_int> {
     let mut flags: libc::c_int = 0;
     if unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } != 0 {
@@ -859,6 +871,7 @@ fn immutable(file: &File, enabled: bool) -> io::Result<()> {
             ));
         }
     }
+    let _flags = lock_inode_flags();
     let mut flags = file_flags(file)?;
     flags = if enabled {
         flags | IMMUTABLE
@@ -1056,17 +1069,21 @@ fn unseal_locked_at(
             "source seal filesystem identity mismatch; retaining record",
         ));
     }
-    clear_handles(&record.handles, |handle| {
-        match open_handle(&mount, handle) {
-            Ok(file) if owners.permits(file.metadata()?.uid()) => {
-                clear_inode(&file, handle, File::sync_all)
-            }
-            Ok(_) => Err(io::Error::other(
+    let open = |handle: &Handle| {
+        let file = open_handle(&mount, handle)?;
+        if owners.permits(file.metadata()?.uid()) {
+            Ok(file)
+        } else {
+            Err(io::Error::other(
                 "source inode owner is not authorized for helper unseal",
-            )),
-            Err(error) => Err(error),
+            ))
         }
-    })?;
+    };
+    clear_then_sync(
+        &record.handles,
+        |handle| clear_inode(&open(handle)?, handle),
+        |handle| open(handle)?.sync_all(),
+    )?;
     directory.unlink(c"seal")?;
     remove_intent(directory)?;
     tracing::info!(job_id = %id, files = record.handles.len(), elapsed_us = started.elapsed().as_micros(), "source unsealed");
@@ -1077,31 +1094,39 @@ fn trusted_record(uid: u32, mode: u32) -> bool {
     uid == 0 && mode & 0o022 == 0
 }
 
-fn clear_inode(
-    file: &File,
-    handle: &Handle,
-    sync: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<()> {
+fn clear_inode(file: &File, handle: &Handle) -> io::Result<()> {
     if handle.prior_flags & IMMUTABLE != 0 {
         return Err(io::Error::other(
             "seal record claims an already immutable inode",
         ));
     }
-    immutable(file, false)?;
-    sync(file)
+    immutable(file, false)
 }
 
-fn clear_handles(
+/// Clear every flag, then make all of them durable, before the caller deletes
+/// the record. Syncing each file right after its own change makes the kernel
+/// commit its log once per file, which took 30 to 45 seconds for a checkout of
+/// 11,000 files on Boat. Once all changes are in the log, the first sync
+/// commits them together and the others find nothing left to write.
+fn clear_then_sync(
     handles: &[Handle],
-    mut clear: impl FnMut(&Handle) -> io::Result<()>,
+    clear: impl FnMut(&Handle) -> io::Result<()>,
+    sync: impl FnMut(&Handle) -> io::Result<()>,
+) -> io::Result<()> {
+    each_handle(handles, "clear FS_IMMUTABLE_FL", clear)?;
+    each_handle(handles, "sync cleared flags", sync)
+}
+
+/// Run `action` on every handle, even after a failure, and return the first
+/// error.
+fn each_handle(
+    handles: &[Handle],
+    operation: &str,
+    mut action: impl FnMut(&Handle) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut failed = None;
     for handle in handles {
-        if let Err(error) = step(
-            &handle.path,
-            "open_by_handle_at/clear FS_IMMUTABLE_FL",
-            clear(handle),
-        ) {
+        if let Err(error) = step(&handle.path, operation, action(handle)) {
             failed.get_or_insert(error);
         }
     }

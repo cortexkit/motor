@@ -297,6 +297,10 @@ fn assign_roots(
     }
     for root in roots {
         walk::visit(root, device, &mut budget, &mut |file, metadata| {
+            // Setting the project ID writes back every flag just read. Without
+            // the lock, an unseal between the two calls is undone, and the file
+            // stays immutable with no seal record left to clear it.
+            let _flags = crate::source_seal::lock_inode_flags();
             let attr = system.attributes(file)?;
             if expected.is_some_and(|owner| !owns_project(attr.project, owner)) {
                 return Ok(false);

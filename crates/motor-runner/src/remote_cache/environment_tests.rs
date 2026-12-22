@@ -100,6 +100,7 @@ fn each_roles_switch_on_job_environment_is_its_baseline_plus_the_delta() {
             ("SCCACHE_S3_USE_SSL", "false"),
             ("SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE", "false"),
             ("SCCACHE_S3_RW_MODE", "READ_ONLY"),
+            ("SCCACHE_IDLE_TIMEOUT", "0"),
             ("AWS_ACCESS_KEY_ID", "remote-cache"),
             ("AWS_SECRET_ACCESS_KEY", "remote-cache"),
             ("AWS_EC2_METADATA_DISABLED", "true"),

@@ -32,6 +32,9 @@ WRITE_ERROR_POLICY = 'all'
 _S3_COMMON = {
     'SCCACHE_S3_USE_SSL': 'false',
     'SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE': 'false',
+    # The server's default ten-minute idle limit also ends it during one long
+    # compile, which then starts again from zero.
+    'SCCACHE_IDLE_TIMEOUT': '0',
     # The runner's gateway signs every request, so the tool uses fixed,
     # non-secret credentials. sccache refuses to combine S3_NO_CREDENTIALS
     # with credentials, and that option does not give read-only behaviour.
