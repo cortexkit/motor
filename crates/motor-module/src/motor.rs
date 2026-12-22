@@ -3496,10 +3496,11 @@ impl Motor {
         let lease_wait = self.hosted_lease_wait_status(id, job.as_ref());
         // A broker-reported checkout wait is more specific than the restart notice.
         if self.restarting(id)
-            && lease_wait
+            && !lease_wait
                 .as_ref()
                 .and_then(|reply| reply.waiting_on.as_deref())
-                != Some(crate::hosted::WORKSPACE_BUSY_LABEL)
+                // Advice on the job's limits can follow the label.
+                .is_some_and(|waiting| waiting.starts_with(crate::hosted::WORKSPACE_BUSY_LABEL))
             && job.as_ref().is_some_and(|job| {
                 job.local_terminal.is_none()
                     && job.hosted_route().is_some_and(|route| {

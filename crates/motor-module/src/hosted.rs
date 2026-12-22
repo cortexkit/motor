@@ -593,8 +593,9 @@ impl RequestField {
 const MIN_PROVISIONING_RETRY_MS: u64 = 1_000;
 const MAX_PROVISIONING_RETRY_MS: u64 = 30_000;
 pub(crate) const BROKER_TRANSPORT_BUDGET: Duration = Duration::from_secs(60);
-// The runners contract's Boat provisioning hold is 360 seconds from claim.
-const BOAT_PROVISIONING_WINDOW: Duration = Duration::from_secs(360);
+// The broker holds a claimed Boat start for up to 12 minutes: six while the
+// start waits its turn, and six more from the moment it is sent.
+const BOAT_PROVISIONING_WINDOW: Duration = Duration::from_secs(720);
 /// How long a repository-routed job waits before asking again after the
 /// granted host refused it as full. The host sends no Retry-After, and its
 /// slots free as soon as a running job ends, so this is shorter than the
