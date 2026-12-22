@@ -54,6 +54,13 @@ print(json.dumps(dict(copies=count, logical_bytes=logical, source_bytes=source.s
 '''
 
 
+def reflink_seed_bytes(capacity, previous_lease):
+    # Files that earlier checks left in the workspace count against the job's cap
+    # too. Without them here, the seed would push the workspace below the runner's
+    # 8 GiB growth minimum, and the runner would rightly evict it before the lane.
+    return max(0, capacity['baseline_bytes'] - previous_lease['initial_blocks'] * 512)
+
+
 def reflink_seed(baseline_bytes):
     if type(baseline_bytes) is not int or baseline_bytes < 64 * 1024**2:
         raise ValueError('insufficient headroom for a meaningful retained-reflink baseline')

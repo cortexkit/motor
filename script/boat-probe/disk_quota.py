@@ -4,7 +4,7 @@ import json
 import math
 import uuid
 from quota_inheritance import SOURCE as INHERITANCE, POSITIVE_CONTROL
-from quota_adversarial import BASELINE_JOB, CAPACITY, DEEP_JOB, reflink_seed
+from quota_adversarial import BASELINE_JOB, CAPACITY, DEEP_JOB, reflink_seed, reflink_seed_bytes
 
 RESERVE_BYTES = 24 * 1024**3  # Provisional until stop/resume headroom is measured.
 LANES = ('tmp', 'home', 'var_tmp', 'output_stdout', 'workspace', 'target', 'reused_target', 'reflink_target')

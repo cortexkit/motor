@@ -2272,6 +2272,8 @@ class RunnerHost:
                         if lane == 'reflink_target':
                             capacity = self.guest_json(sid, 'sudo -n /usr/bin/python3 -c ' + shlex.quote(disk_quota.CAPACITY),
                                                        'disk_quota reflink seed capacity')
+                            previous = record['lanes']['reused_target']['at_limit']['lease']
+                            capacity['baseline_bytes'] = disk_quota.reflink_seed_bytes(capacity, previous)
                             record['reflink_seed_capacity'] = capacity
                             if capacity['baseline_bytes'] < 64 * 1024**2:
                                 self.check('disk_quota.reflink_baseline_headroom', False, capacity, status='INCONCLUSIVE')

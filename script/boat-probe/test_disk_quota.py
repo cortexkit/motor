@@ -62,6 +62,15 @@ class DiskQuotaChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 disk_quota.reflink_seed(invalid)
 
+    def test_reflink_baseline_leaves_the_growth_minimum_beside_files_of_earlier_checks(self):
+        # Sizes recorded on an image build whose earlier checks had left 0.5 GiB.
+        capacity = {'cap_bytes': 80454426624, 'baseline_bytes': 71596056576}
+        used = 1041872 * 512
+        seed = disk_quota.reflink_seed_bytes(capacity, {'initial_blocks': 1041872})
+        self.assertGreaterEqual(capacity['cap_bytes'] - used - seed, 8 * 1024**3)
+        self.assertLess(capacity['cap_bytes'] - used - capacity['baseline_bytes'], 8 * 1024**3)
+        self.assertEqual(disk_quota.reflink_seed_bytes({'baseline_bytes': 1}, {'initial_blocks': 8}), 0)
+
     def test_only_retained_job_deadline_is_rounded_up_and_capped_by_phase_lifetime(self):
         for remaining, expected in ((600, 600), (600.1, 601), (2000, 1800), (0.1, 1)):
             self.assertEqual(disk_quota.job_seconds('retained_target', remaining), expected)
