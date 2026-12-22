@@ -10386,7 +10386,7 @@ impl Runner {
                 tracing::warn!(job_id = %id, %error, "OOM detail could not be appended to job output");
             }
         }
-        self.output_memory_stall(&job, &evidence, ended_ms, oom_stopped);
+        self.output_terminal_advice(&job, &evidence, ended_ms, oom_stopped);
         // The job owned its workspace root and may have locked the runner out
         // of it (see `isolation::restore_runner_root_access`). Give the runner
         // its read access back before the change scan below reads the

@@ -27,6 +27,8 @@ pub(crate) struct ExecutionEvidence {
     result: Option<String>,
     workspace: VolumeEvidence,
     state: VolumeEvidence,
+    #[cfg(target_os = "linux")]
+    disk_pressure: DiskPressure,
 }
 
 #[cfg(target_os = "linux")]
@@ -55,6 +57,10 @@ impl BoatMachineEvidence {
 struct VolumeEvidence {
     bytes: Option<u64>,
     inodes: Option<u64>,
+    #[cfg(target_os = "linux")]
+    total_bytes: u64,
+    #[cfg(target_os = "linux")]
+    total_inodes: u64,
 }
 
 impl VolumeEvidence {
@@ -73,11 +79,93 @@ impl VolumeEvidence {
                         u64::from(stats.f_bavail).saturating_mul(u64::from(stats.f_frsize)),
                     ),
                     inodes: Some(u64::from(stats.f_favail)),
+                    #[cfg(target_os = "linux")]
+                    total_bytes: u64::from(stats.f_blocks)
+                        .saturating_mul(u64::from(stats.f_frsize)),
+                    #[cfg(target_os = "linux")]
+                    total_inodes: u64::from(stats.f_files),
                 };
             }
         }
         let _ = path;
         Self::default()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_build_volume(workspace: &Path, target: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(target_metadata) = target.symlink_metadata() else {
+            return Self::default();
+        };
+        // A separate mount at target has its own counters. Boat checks before
+        // launch that checkout and target share one XFS project quota.
+        if !target_metadata.is_dir()
+            || workspace
+                .metadata()
+                .is_ok_and(|root| root.dev() == target_metadata.dev())
+        {
+            return Self::default();
+        }
+        Self::read(target)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+struct DiskPressure {
+    // Keep the total from the volume that supplied each minimum.
+    bytes: Option<(u64, u64)>,
+    inodes: Option<(u64, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl DiskPressure {
+    fn observe(&mut self, sample: &VolumeEvidence) {
+        fn record_low(low: &mut Option<(u64, u64)>, free: Option<u64>, total: u64) {
+            if let Some(free) = free.filter(|free| low.is_none_or(|(old, _)| *free < old)) {
+                *low = Some((free, total));
+            }
+        }
+        record_low(&mut self.bytes, sample.bytes, sample.total_bytes);
+        record_low(&mut self.inodes, sample.inodes, sample.total_inodes);
+    }
+
+    fn exhausted(&self) -> Option<DiskLimit> {
+        // Allocations can fail with some space still available, and a sample
+        // can miss zero if a failed command cleans up between polls.
+        if let Some((_, total)) = self.bytes.filter(|(free, _)| *free < 64 << 20) {
+            Some(DiskLimit::Bytes(total))
+        } else {
+            self.inodes
+                .filter(|(free, _)| *free < 256)
+                .map(|(_, total)| DiskLimit::Inodes(total))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum DiskLimit {
+    Bytes(u64),
+    Inodes(u64),
+}
+
+#[cfg(target_os = "linux")]
+impl DiskLimit {
+    fn detail(self, quota: Option<(u64, u64)>) -> String {
+        let limit = match self {
+            Self::Bytes(total) => {
+                let bytes = quota.map_or(total, |(bytes, _)| bytes);
+                let gib = format!("{:.2}", bytes as f64 / (1_u64 << 30) as f64);
+                let gib = gib.trim_end_matches('0').trim_end_matches('.');
+                format!("the disk space it may use here ({gib} GiB)")
+            }
+            Self::Inodes(total) => {
+                let inodes = quota.map_or(total, |(_, inodes)| inodes);
+                format!("the number of files it may create here ({inodes})")
+            }
+        };
+        format!("the job used up {limit}; clean target/, or build fewer targets at once")
     }
 }
 
@@ -151,6 +239,16 @@ impl CpuTicks {
 }
 
 impl ExecutionEvidence {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn observe_test_disk_sample(&mut self, free_bytes: u64, free_inodes: u64) {
+        self.disk_pressure.observe(&VolumeEvidence {
+            bytes: Some(free_bytes),
+            inodes: Some(free_inodes),
+            total_bytes: 96 << 30,
+            total_inodes: 65_536,
+        });
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn record_machine_start(&mut self, machine: BoatMachineEvidence) {
         self.boat_machine = Some(machine);
@@ -334,13 +432,23 @@ impl Runner {
         }
         #[cfg(target_os = "linux")]
         evidence.record_machine_ticks(CpuTicks::read(), self.core.config.boat_profile);
-        evidence.workspace =
-            VolumeEvidence::read(&crate::caller_path::evidence_volume(&self.core.config, job));
+        let workspace = crate::caller_path::evidence_volume(&self.core.config, job);
+        evidence.workspace = VolumeEvidence::read(&workspace);
+        #[cfg(target_os = "linux")]
+        if !job.base && job.request.is_some() && !self.core.config.windows_instance() {
+            evidence.disk_pressure.observe(&evidence.workspace);
+            evidence
+                .disk_pressure
+                .observe(&VolumeEvidence::read_build_volume(
+                    &workspace,
+                    &workspace.join("target"),
+                ));
+        }
         evidence.state = VolumeEvidence::read(&self.core.trees.state);
         evidence
     }
 
-    pub(super) fn output_memory_stall(
+    pub(super) fn output_terminal_advice(
         &self,
         job: &Job,
         evidence: &ExecutionEvidence,
@@ -350,11 +458,50 @@ impl Runner {
         if oom_stopped {
             return;
         }
-        let Some(detail) = job.started_ms.and_then(|start| {
+        if let Some(detail) = job.started_ms.and_then(|start| {
             evidence.memory_stall_detail(ended_ms.saturating_sub(start), job.weight)
-        }) else {
+        }) {
+            self.output_terminal_note(job, &detail);
+        }
+        #[cfg(target_os = "linux")]
+        if !job.base && !evidence.output_storage_full {
+            self.output_disk_limit(job, evidence);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn output_disk_limit(&self, job: &Job, evidence: &ExecutionEvidence) {
+        let Some(limit) = evidence.disk_pressure.exhausted() else {
             return;
         };
+        let failed = matches!(job.kill, Some((Killed::Deadline, _)))
+            || evidence.runtime_timed_out()
+            || self
+                .core
+                .inner
+                .lock()
+                .unwrap()
+                .exit_statuses
+                .get(&job.id)
+                .is_some_and(|exit| !exit.success());
+        if !failed {
+            return;
+        }
+        let quota = if self.core.config.boat_profile {
+            // XFS clamps statvfs totals to the filesystem as well as the
+            // project. Name the lease limit even when it is the larger one.
+            let Some(limits) = crate::boat_quota::lease_limits(&self.core.trees.state, job.id)
+            else {
+                return;
+            };
+            Some(limits)
+        } else {
+            None
+        };
+        self.output_terminal_note(job, &limit.detail(quota));
+    }
+
+    fn output_terminal_note(&self, job: &Job, detail: &str) {
         // Job output need not end in a newline. Keep the runner's note on its
         // own line, and never retire command output to make room for it.
         let line = format!("\nrunner: {detail}\n");
@@ -371,7 +518,7 @@ impl Runner {
         // Sequence the note before publishing the terminal, once per finish
         // even if the terminal save has to be retried.
         if let Err(error) = self.output_at_locked(id, stream, line.as_bytes(), None, &log, &write) {
-            tracing::warn!(job_id = %id, %error, "memory stall detail could not be appended to job output");
+            tracing::warn!(job_id = %id, %error, "runner advice could not be appended to job output");
         }
     }
 
@@ -433,6 +580,80 @@ mod tests {
         }
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_pressure_keeps_the_lowest_samples_with_their_own_totals() {
+        let mut pressure = DiskPressure::default();
+        for (bytes, inodes, total_bytes, total_inodes) in [
+            (Some(512 << 20), Some(43), 96 << 30, 65_536),
+            (Some(17 << 20), Some(873), 32 << 30, 20_000),
+            (Some(512 << 20), Some(738), 128 << 30, 131_072),
+        ] {
+            pressure.observe(&VolumeEvidence {
+                bytes,
+                inodes,
+                total_bytes,
+                total_inodes,
+            });
+        }
+        pressure.observe(&VolumeEvidence::default());
+        assert_eq!(pressure.bytes, Some((17 << 20, 32 << 30)));
+        assert_eq!(pressure.inodes, Some((43, 65_536)));
+        assert_eq!(pressure.exhausted(), Some(DiskLimit::Bytes(32 << 30)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_pressure_uses_strict_space_and_inode_thresholds() {
+        for delta in [-1, 0, 1] {
+            let mut evidence = ExecutionEvidence::default();
+            evidence.observe_test_disk_sample(((64 << 20) + delta) as u64, 256);
+            assert_eq!(
+                evidence.disk_pressure.exhausted(),
+                (delta < 0).then_some(DiskLimit::Bytes(96 << 30)),
+            );
+            let mut evidence = ExecutionEvidence::default();
+            evidence.observe_test_disk_sample(64 << 20, (256 + delta) as u64);
+            assert_eq!(
+                evidence.disk_pressure.exhausted(),
+                (delta < 0).then_some(DiskLimit::Inodes(65_536)),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_volume_is_probed_only_when_its_device_differs() {
+        let scratch = cortexkit_test_support::ScratchDir::new("build-volume-evidence");
+        let target = scratch.path().join("target");
+        fs::create_dir(&target).unwrap();
+        assert!(VolumeEvidence::read(&target).bytes.is_some());
+        assert!(VolumeEvidence::read_build_volume(scratch.path(), &target)
+            .bytes
+            .is_none());
+
+        // /proc is a second filesystem on Linux. No mount privileges or
+        // writes outside the scratch directory are needed to test the probe.
+        assert_eq!(
+            VolumeEvidence::read_build_volume(scratch.path(), Path::new("/proc")).bytes,
+            Some(0),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_advice_names_boat_lease_limits_instead_of_clamped_volume_totals() {
+        let lease = Some((81 << 29, 90_000));
+        assert_eq!(
+            DiskLimit::Bytes(20 << 30).detail(lease),
+            "the job used up the disk space it may use here (40.5 GiB); clean target/, or build fewer targets at once",
+        );
+        assert_eq!(
+            DiskLimit::Inodes(50_000).detail(lease),
+            "the job used up the number of files it may create here (90000); clean target/, or build fewer targets at once",
+        );
+    }
 
     #[test]
     fn only_a_systemd_oom_under_the_units_own_limit_is_job_limit() {
