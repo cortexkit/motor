@@ -413,6 +413,15 @@ impl Lease {
     }
 }
 
+pub(crate) fn lease_limits(state: &Path, id: Uuid) -> Option<(u64, u64)> {
+    let path = state.join("boat-quotas").join(format!("{id}.json"));
+    let lease: Lease = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    if !lease.active() {
+        return None;
+    }
+    Some((lease.blocks.checked_mul(512)?, lease.inodes))
+}
+
 fn usage(system: &impl QuotaSystem, project: u32) -> io::Result<Option<DiskQuota>> {
     match system.quota(project, None) {
         Ok(usage) => Ok(Some(usage)),
@@ -753,6 +762,30 @@ mod regression_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_limits_report_the_active_projects_hard_caps() {
+        let scratch = cortexkit_test_support::ScratchDir::new("boat-lease-limits");
+        let directory = scratch.path().join("boat-quotas");
+        fs::create_dir(&directory).unwrap();
+        let id = Uuid::now_v7();
+        let manifest = directory.join(format!("{id}.json"));
+        let mut lease = Lease {
+            project: 42,
+            roots: Vec::new(),
+            blocks: 1 << 20,
+            inodes: 12_345,
+            growth_bytes: 32 << 20,
+            initial_blocks: 1 << 10,
+            phase: Phase::Active,
+        };
+        fs::write(&manifest, serde_json::to_vec(&lease).unwrap()).unwrap();
+        assert_eq!(lease_limits(scratch.path(), id), Some((512 << 20, 12_345)));
+        lease.phase = Phase::Pending;
+        fs::write(&manifest, serde_json::to_vec(&lease).unwrap()).unwrap();
+        assert_eq!(lease_limits(scratch.path(), id), None);
+    }
+
     #[test]
     fn trim_helper_is_bounded_and_propagates_failure() {
         use std::os::unix::process::ExitStatusExt;

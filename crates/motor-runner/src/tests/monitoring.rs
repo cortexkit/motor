@@ -523,6 +523,167 @@ fn memory_stall_note_replays_once_on_stderr_before_the_terminal() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_limit_note_replays_once_on_stderr_before_the_terminal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    #[derive(PartialEq)]
+    enum OtherEvidence {
+        None,
+        Stall,
+        Oom,
+        OutputStorageFull,
+        FullReplay,
+    }
+    const BYTES: &str = "\nrunner: the job used up the disk space it may use here (96 GiB); clean target/, or build fewer targets at once\n";
+    const INODES: &str = "\nrunner: the job used up the number of files it may create here (65536); clean target/, or build fewer targets at once\n";
+    const STALL: &str = "\nrunner: the job waited for memory during 41% of its run; ask for more memory (linux,8c,<N>gb) or run less at once\n";
+    const OOM_PREFIX: &str = "runner: out of memory: the job reached its 14181 MiB limit;";
+    for (ending, raw, killed, free, other, expected) in [
+        (
+            "space",
+            1 << 8,
+            None,
+            (32 << 20, 800),
+            OtherEvidence::None,
+            &[BYTES][..],
+        ),
+        (
+            "files",
+            1 << 8,
+            None,
+            (71 << 30, 255),
+            OtherEvidence::None,
+            &[INODES][..],
+        ),
+        (
+            "both",
+            1 << 8,
+            None,
+            (0, 0),
+            OtherEvidence::None,
+            &[BYTES][..],
+        ),
+        (
+            "deadline",
+            0,
+            Some(Killed::Deadline),
+            (0, 800),
+            OtherEvidence::None,
+            &[BYTES][..],
+        ),
+        (
+            "signal",
+            15,
+            None,
+            (0, 800),
+            OtherEvidence::None,
+            &[BYTES][..],
+        ),
+        ("success", 0, None, (0, 0), OtherEvidence::None, &[][..]),
+        (
+            "memory stall",
+            1 << 8,
+            None,
+            (0, 800),
+            OtherEvidence::Stall,
+            &[STALL, BYTES][..],
+        ),
+        (
+            "OOM",
+            9,
+            None,
+            (0, 800),
+            OtherEvidence::Oom,
+            &[OOM_PREFIX][..],
+        ),
+        (
+            "output storage full",
+            1 << 8,
+            None,
+            (0, 800),
+            OtherEvidence::OutputStorageFull,
+            &[][..],
+        ),
+        (
+            "full replay",
+            1 << 8,
+            None,
+            (0, 800),
+            OtherEvidence::FullReplay,
+            &[][..],
+        ),
+    ] {
+        let f = Fixture::new();
+        let mut config = f.config();
+        config.manual_tick = true;
+        let runner = Runner::open(config).unwrap();
+        let id = running_record(&f, &runner);
+        let mut evidence = crate::engine::terminal_evidence::ExecutionEvidence::default();
+        evidence.observe_test_disk_sample(free.0, free.1);
+        match other {
+            OtherEvidence::Stall => {
+                let group = f.scratch.join("job.service");
+                fs::create_dir(&group).unwrap();
+                fs::write(group.join("memory.pressure"), "some total=123000000\n").unwrap();
+                evidence.unit("ControlGroup=/job.service\n", &f.scratch);
+            }
+            OtherEvidence::Oom => evidence.unit("Result=oom-kill\n", &f.scratch),
+            OtherEvidence::OutputStorageFull => evidence.output_storage_full = true,
+            OtherEvidence::None | OtherEvidence::FullReplay => {}
+        }
+        f.clock.fetch_add(300_000, Ordering::SeqCst);
+        let command = b"command stderr without newline";
+        runner.output(id, OutputStream::Stderr, command).unwrap();
+        {
+            let mut inner = runner.core.inner.lock().unwrap();
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.execution_evidence = Some(evidence);
+            job.weight = 8;
+            job.kill = killed.clone().map(|cause| (cause, runner.now()));
+            if other == OtherEvidence::Oom {
+                job.memory_stated_mib = Some(14181);
+            }
+            if other == OtherEvidence::FullReplay {
+                job.output_bytes = REPLAY_BYTES;
+            }
+        }
+        let status = std::process::ExitStatus::from_raw(raw);
+        runner.finish(id, Ok(status)).unwrap();
+
+        let frames = runner.replay(id, 0).unwrap();
+        let [Frame::Output(first), advice @ .., Frame::Terminal(terminal)] = frames.as_slice()
+        else {
+            panic!("{ending}: missing command output or terminal: {frames:?}");
+        };
+        assert_eq!(
+            (first.seq, &first.stream, first.bytes.0.as_slice()),
+            (0, &OutputStream::Stderr, command.as_slice()),
+            "{ending}"
+        );
+        assert_eq!(
+            terminal.outcome,
+            backend::ExecutionOutcome::Unix(status).wire(),
+            "{ending}"
+        );
+        assert_eq!(terminal.killed, killed, "{ending}");
+        assert_eq!(advice.len(), expected.len(), "{ending}: {advice:?}");
+        for (index, (frame, text)) in advice.iter().zip(expected).enumerate() {
+            let Frame::Output(output) = frame else {
+                panic!("{ending}: expected runner advice, got {frame:?}");
+            };
+            assert_eq!(output.seq, index as u64 + 1, "{ending}");
+            assert_eq!(output.stream, OutputStream::Stderr, "{ending}");
+            if other == OtherEvidence::Oom {
+                assert!(output.bytes.0.starts_with(text.as_bytes()), "{ending}");
+            } else {
+                assert_eq!(output.bytes.0, text.as_bytes(), "{ending}");
+            }
+        }
+    }
+}
+
 fn cancelled_unit(f: &Fixture, runner: &Runner) -> Uuid {
     let id = running_record(f, runner);
     let mut inner = runner.core.inner.lock().unwrap();

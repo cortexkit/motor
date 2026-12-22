@@ -671,6 +671,12 @@ runner retains a terminal evidence detail, `memory[stall_ms=…]` records the
 cgroup's last available memory stall total; `unavailable` means no sample was
 read.
 
+When a Linux job fails after the runner observes fewer than 64 MiB free or fewer
+than 256 free inodes in its checkout or build volume, it can add a `runner:` note
+to stderr naming the disk space or file count limit. The note suggests cleaning
+`target/` or building fewer targets at once, and is omitted when output storage
+is full or the job was stopped by an out-of-memory kill.
+
 **Returned files.** `return_paths` names files relative to the request's `cwd`;
 `return_max_bytes` caps their total size, 262,144 bytes when absent. A larger
 cap is refused as `invalid_params` before any job exists, whether or not paths
