@@ -411,7 +411,7 @@ async fn queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_star
     let (mut caller, caller_tx, _) = motor.stream(id);
     let owner = motor.reserve_hosted_result(id, 0);
     caller.wake = owner.wake.clone();
-    motor.subscribe_hosted_result(id, owner.clone(), 0, true, caller_tx);
+    motor.subscribe_hosted_result(id, owner.clone(), 0, Audience::Submitter, caller_tx);
     let (tx, records) = mpsc::channel(32);
     let producer_motor = motor.clone();
     let wake = owner.wake.subscribe();

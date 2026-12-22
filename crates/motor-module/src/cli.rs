@@ -33,6 +33,7 @@ use tokio::{
 };
 
 mod commands;
+mod files_copied;
 pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
 use commands::{has_help, unknown_option, OptionKey};
 
@@ -1104,6 +1105,7 @@ async fn drive_run_with_secret_directory<C: ExecClient + ?Sized>(
                     .return_max_bytes
                     .unwrap_or(cortexkit_exec_remote_types::RETURN_CHUNKED_MAX_BYTES_CAP),
             ),
+            files_copied: Some(files_copied::notice(request)),
             job_id: None,
             secret: None,
             secret_file: files.0,
@@ -1122,6 +1124,8 @@ async fn drive_run_with_secret_directory<C: ExecClient + ?Sized>(
 struct Session {
     records: Option<records::Capture>,
     returns: returned_files::Returns,
+    /// What to say once the job's files are copied; a run says it only once.
+    files_copied: Option<&'static str>,
     job_id: Option<Uuid>,
     secret: Option<String>,
     secret_file: Option<SecretFile>,
@@ -1305,6 +1309,7 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
                 None,
                 cortexkit_exec_remote_types::RETURN_CHUNKED_MAX_BYTES_CAP,
             ),
+            files_copied: None,
             job_id: Some(args.job_id),
             // A typed-in secret cannot be adopted: the plaintext would then
             // override what the caller proved it knows.
@@ -1887,6 +1892,11 @@ async fn consume<C: ExecClient + ?Sized>(
                 }
             }
             StreamRecord::Progress(progress) if name == "run" => {
+                if progress.inputs_captured_at_ms().is_some() {
+                    if let Some(notice) = session.files_copied.take() {
+                        let _ = writeln!(err, "ck motor run: {notice}");
+                    }
+                }
                 queue_display.progress(&progress, err);
             }
             StreamRecord::ReturnResult(result) => session.returns.legacy(&result),
@@ -1913,8 +1923,8 @@ struct QueueDisplay {
     upload_at: Option<Instant>,
     started: bool,
     offer_gate_spill: bool,
-    /// A status line was printed, so the start is worth a line too. A job that
-    /// never visibly waited keeps the run's stderr unchanged for scripts.
+    /// A line about a wait was printed, so the start is worth a line too. A job
+    /// that never visibly waited doesn't add one to stderr for scripts to skip.
     announced: bool,
 }
 
@@ -4565,6 +4575,7 @@ mod hosted_cli_tests {
                 &UnusedClient,
                 Box::new(records),
                 Session {
+                    files_copied: None,
                     records: None,
                     returns: returned_files::Returns::new(
                         None,
@@ -4625,6 +4636,7 @@ mod hosted_cli_tests {
                 &UnusedClient,
                 Box::new(records),
                 Session {
+                    files_copied: None,
                     records: None,
                     returns: returned_files::Returns::new(
                         None,

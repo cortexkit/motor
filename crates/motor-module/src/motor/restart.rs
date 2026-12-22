@@ -61,12 +61,14 @@ pub(super) struct PlacementBudget {
     pub only_waiting: bool,
 }
 
-fn progress_notice(id: Uuid, notice: &str) -> StreamRecord {
-    StreamRecord::Progress(
-        Progress::new(ProgressPhase::PlacementWait, 0, Some(notice.into()))
-            .expect("resume progress detail is valid")
-            .with_job_id(id),
-    )
+fn progress_notice(id: Uuid, notice: &str, inputs_captured_at_ms: Option<u64>) -> StreamRecord {
+    let record = Progress::new(ProgressPhase::PlacementWait, 0, Some(notice.into()))
+        .expect("resume progress detail is valid")
+        .with_job_id(id);
+    StreamRecord::Progress(match inputs_captured_at_ms {
+        Some(at_ms) => record.with_inputs_captured_at_ms(at_ms),
+        None => record,
+    })
 }
 
 impl Motor {
@@ -350,7 +352,8 @@ impl Motor {
             .unwrap_or_default();
         if request.progress() {
             let notice = self.resume_notice(id).unwrap_or(NOTICE);
-            emit(tx, progress_notice(id, notice)).await?;
+            let captured = job.inputs_captured.map(|captured| captured.at_ms);
+            emit(tx, progress_notice(id, notice, captured)).await?;
         }
         let parent = self.spool_root.clone();
         let config = self.config.clone();
@@ -683,6 +686,39 @@ mod tests {
     #[tokio::test]
     async fn unsent_hosted_job_with_removed_linked_worktree_restarts_from_capture() {
         assert_hosted_restart(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_removed_worktree_can_be_placed_when_no_lease_was_requested_before_the_restart() {
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let linked = repo.with_file_name("linked");
+        let path = linked.to_str().unwrap();
+        snapshot::git(&repo, &["worktree", "add", "--detach", path]).unwrap();
+        let mut request = Harness::request(&repo).with_progress(true);
+        request.workspace_key = path.into();
+        request.cwd = path.into();
+        let before = test_motor(h.config(), &root, ssh.clone()).unwrap();
+        let (id, _) = hosted_job(&before, 120);
+        save_request(&before, id, request, crate::storage::now_ms());
+        let salt = before.storage.hosted_salt.get().await.unwrap();
+        let expected = crate::hosted::keyed_hash(
+            &salt,
+            "ck-ws-v1",
+            std::fs::canonicalize(&linked).unwrap().to_str().unwrap(),
+        );
+        before.close().await;
+        snapshot::git(&repo, &["worktree", "remove", "--force", path]).unwrap();
+
+        let after = test_motor(h.config(), &root, ssh).unwrap();
+        after.resume_finishes().await;
+        let (_, terminal) = records(after.attach(AttachRequest::new(id, 0)).unwrap()).await;
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+        // The broker keeps recognizing the checkout by its path.
+        assert_eq!(lease_bodies(&h)[0]["workspace_key_hash"], expected);
+        after.close().await;
     }
 
     #[tokio::test]

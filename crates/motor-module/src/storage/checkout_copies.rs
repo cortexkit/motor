@@ -15,8 +15,9 @@ const DOMAINS: [&str; 4] = [
 
 pub(crate) type Hashes = [String; DOMAINS.len()];
 
-pub(crate) fn workspace_hashes(salt: &[u8; 32], path: &str) -> io::Result<Hashes> {
-    crate::hosted::keyed_hashes(salt, DOMAINS, path)
+/// `path` must already have its symlinks resolved.
+pub(crate) fn workspace_hashes(salt: &[u8; 32], path: &str) -> Hashes {
+    DOMAINS.map(|domain| crate::hosted::keyed_hash(salt, domain, path))
 }
 
 fn occupied_copy(job: &Job, workspace_key: &str) -> Option<usize> {

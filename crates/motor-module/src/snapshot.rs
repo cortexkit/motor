@@ -294,6 +294,26 @@ pub(crate) struct Snapshots {
     pub git_dependencies: BTreeMap<String, Vec<String>>,
     tip_only_dependencies: BTreeSet<(String, String)>,
     pub workspace_kind: WorkspaceKind,
+    pub paths: Option<CapturedPaths>,
+}
+
+/// The checkout's and its repository's paths with symlinks resolved, read
+/// while both still exist. Placement identifies a checkout by these paths, and
+/// it can start after the caller has removed the checkout.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct CapturedPaths {
+    pub workspace: String,
+    pub repository_root: String,
+}
+
+impl CapturedPaths {
+    pub(crate) fn resolve(key: &str, root: &str) -> Option<Self> {
+        let resolve = |path| fs::canonicalize(path).ok()?.to_str().map(str::to_owned);
+        Some(Self {
+            workspace: resolve(key)?,
+            repository_root: resolve(root)?,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -304,6 +324,8 @@ pub(crate) struct SnapshotCapture {
     tip_only_dependencies: BTreeSet<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_kind: Option<WorkspaceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paths: Option<CapturedPaths>,
 }
 
 impl SnapshotCapture {
@@ -347,6 +369,10 @@ impl SnapshotCapture {
             Some(kind) => kind,
             None => workspace_kind(config, text(&self.main.path)?)?,
         };
+        let paths = match self.paths {
+            Some(paths) => Some(paths),
+            None => CapturedPaths::resolve(text(&self.main.path)?, &self.main.repository),
+        };
         Ok(Snapshots {
             main: self.main,
             siblings: self.siblings,
@@ -354,6 +380,7 @@ impl SnapshotCapture {
             git_dependencies: self.git_dependencies,
             tip_only_dependencies: self.tip_only_dependencies,
             workspace_kind,
+            paths,
         })
     }
 }
@@ -1227,7 +1254,21 @@ impl Snapshots {
             git_dependencies: self.git_dependencies.clone(),
             tip_only_dependencies: self.tip_only_dependencies.clone(),
             workspace_kind: Some(self.workspace_kind),
+            paths: self.paths.clone(),
         }
+    }
+
+    /// Whether the captured Git objects stay readable when the caller removes
+    /// a linked worktree. Its own objects live with the main checkout, but a
+    /// sibling's repository could lie inside the folder being removed. An
+    /// ordinary checkout holds its own objects and is never free to remove.
+    pub(crate) fn outlive_checkout(&self) -> bool {
+        // Without the resolved paths, placement still has to look at the folder.
+        let Some(paths) = &self.paths else {
+            return false;
+        };
+        let inside = |snapshot: &Snapshot| snapshot.git_dir().starts_with(&paths.workspace);
+        inside(&self.main) || !self.siblings.iter().any(inside)
     }
 
     #[cfg(test)]
@@ -1269,6 +1310,7 @@ impl Snapshots {
             tree_hash: None,
             check: format!("cannot resolve workspace {key}"),
         })?;
+        let paths = CapturedPaths::resolve(key, root);
         // A relative origin URL is resolved from the main checkout, and a
         // symbolic prepare base can name a ref specific to the selected worktree.
         let tip = crate::default_tip::tip(Path::new(root), storage, &spool.0);
@@ -1394,6 +1436,7 @@ impl Snapshots {
             git_dependencies,
             tip_only_dependencies,
             workspace_kind,
+            paths,
         })
     }
     pub fn commits(&self) -> BTreeMap<String, String> {
@@ -2282,6 +2325,44 @@ mod tests {
             .reopen(&Config::default(), &spool, Uuid::now_v7())
             .unwrap();
         assert_eq!(serde_json::to_value(restored.capture()).unwrap(), current);
+    }
+
+    #[test]
+    fn a_sibling_repository_inside_a_linked_worktree_keeps_the_worktree_needed() {
+        let (scratch, checkout, _, _) = repository();
+        git(&checkout, &["branch", "-M", "main"]).unwrap();
+        let linked = scratch.path().join("linked");
+        git(
+            &checkout,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        )
+        .unwrap();
+        let nested = linked.join("nested");
+        let beside = scratch.path().join("beside");
+        for clone in [&nested, &beside] {
+            git(&checkout, &["clone", "-q", ".", clone.to_str().unwrap()]).unwrap();
+        }
+        let storage = Storage::open(&scratch.path().join("store")).unwrap();
+        for (key, sibling, free) in [
+            (&linked, &beside, true),
+            (&linked, &nested, false),
+            // An ordinary checkout is only free to edit, which a nested
+            // repository doesn't change.
+            (&checkout, &beside, true),
+        ] {
+            let snapshots = Snapshots::build(
+                &Config::default(),
+                key.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+                &[sibling.to_str().unwrap().into()],
+                scratch.path(),
+                Uuid::now_v7(),
+                None,
+                &storage,
+            )
+            .unwrap();
+            assert_eq!(snapshots.outlive_checkout(), free, "{key:?} {sibling:?}");
+        }
     }
 
     #[test]

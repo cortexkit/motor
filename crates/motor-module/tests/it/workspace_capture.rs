@@ -116,6 +116,66 @@ async fn removed_linked_worktrees_still_deliver_captured_main_and_sibling() {
 }
 
 #[tokio::test]
+async fn the_checkout_is_free_as_soon_as_progress_says_the_files_are_copied() {
+    use super::recovery::{collect, terminal};
+    use motor_protocol::{Outcome, StreamRecord};
+    use std::time::Duration;
+
+    // Holds ck-motor's connection, so the job waits for its server throughout.
+    let f = Fixture::new(Cut::HoldConnect, 28).await;
+    let sibling = f.sibling.with_file_name("linked-commons");
+    snapshot::git(
+        &f.sibling,
+        &["worktree", "add", "--detach", sibling.to_str().unwrap()],
+    )
+    .unwrap();
+    fs::write(f.key.join("source"), "submitted main\n").unwrap();
+    fs::write(sibling.join("source"), "submitted sibling\n").unwrap();
+    let mut request = f
+        .request("cat source ../../source/linked-commons/source")
+        .with_progress(true);
+    request.siblings = vec![sibling.to_str().unwrap().into()];
+    let motor = f.motor();
+    let mut stream = motor.run(request).unwrap();
+    // The record is the only signal used here. Any time spent waiting for
+    // something else would hide a record that comes too early.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !matches!(stream.records.recv().await.unwrap().unwrap(),
+            StreamRecord::Progress(p) if p.inputs_captured_at_ms().is_some())
+        {}
+    })
+    .await
+    .expect("no progress record said that the files are copied");
+    fs::write(sibling.join("source"), "edited sibling\n").unwrap();
+    fs::write(f.key.join("source"), "edited main\n").unwrap();
+    snapshot::git(
+        &f.main,
+        &["worktree", "remove", "--force", f.key.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(!f.key.exists());
+    assert!(
+        f.proxy.frames.lock().unwrap().is_empty(),
+        "the job must still be waiting for its server"
+    );
+    f.proxy.connect_release.notify_one();
+
+    let records = collect(stream).await;
+    let terminal = terminal(&records);
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 0 }, "{terminal:?}");
+    let output: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            StreamRecord::Output(output) => Some(output.bytes.0.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(output, b"submitted main\nsubmitted sibling\n");
+}
+
+#[tokio::test]
 async fn deleted_repository_reports_why_the_snapshot_cannot_be_sent() {
     use crate::hosted::{
         boat_tests::{committed_repo, records},

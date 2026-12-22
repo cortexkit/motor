@@ -387,7 +387,7 @@ impl Motor {
         id: Uuid,
         mut owner: Arc<Owner>,
         mut cursor: u64,
-        original: bool,
+        audience: Audience,
         tx: mpsc::Sender<io::Result<StreamRecord>>,
     ) -> Arc<Owner> {
         // An unknown result already reported by an older client is a summary,
@@ -443,6 +443,8 @@ impl Motor {
             let mut changed = owner.changed.subscribe();
             let mut stopped = owner.stopped.subscribe();
             let mut index = 0;
+            let original = audience == Audience::Submitter;
+            let mut awaits_copy = audience == (Audience::Attached { awaits_copy: true });
             let mut accepted = !original;
             loop {
                 let (records, terminal, error, request) = {
@@ -472,9 +474,21 @@ impl Motor {
                                 }
                                 cursor = seq.saturating_add(1);
                                 records.push(record.clone());
-                            } else if original
-                                || matches!(record, StreamRecord::Progress(p) if p.detail().is_some_and(super::restart::is_notice))
+                                continue;
+                            }
+                            let StreamRecord::Progress(progress) = record else {
+                                if original {
+                                    records.push(record.clone());
+                                }
+                                continue;
+                            };
+                            let ends_copy =
+                                awaits_copy && progress.inputs_captured_at_ms().is_some();
+                            if original
+                                || ends_copy
+                                || progress.detail().is_some_and(super::restart::is_notice)
                             {
+                                awaits_copy &= !ends_copy;
                                 records.push(record.clone());
                             }
                         }

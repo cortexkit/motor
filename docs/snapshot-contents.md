@@ -230,8 +230,41 @@ can still prevent transfer. Tests:
 `removed_linked_worktrees_still_deliver_captured_main_and_sibling`,
 `deleted_repository_reports_why_the_snapshot_cannot_be_sent`
 (`workspace_capture.rs`),
-`unsent_hosted_job_with_removed_linked_worktree_restarts_from_capture`
+`unsent_hosted_job_with_removed_linked_worktree_restarts_from_capture`,
+`a_removed_worktree_can_be_placed_when_no_lease_was_requested_before_the_restart`
 (`crates/motor-module/src/motor/restart.rs`).
+
+5.5. `ck-motor` tells the caller when the capture is complete. From the first
+progress record with `inputs_captured_at_ms` on, the caller may:
+
+- edit, stage, commit, or switch branches in the checkout and its siblings;
+- remove the checkout, if it is a linked Git worktree. If the run names
+  `return_paths`, the caller writes those files back into the checkout at the
+  end, so it should keep the folder until then.
+
+It must keep the repository that holds the Git objects: the main checkout of a
+linked worktree, and each sibling's repository. Objects that no branch needs
+yet, such as the snapshot commit of uncommitted edits, must stay too, so don't
+run `git gc --prune=now` there while the job waits.
+
+The time covers everything read from the folders: the snapshots of the checkout
+and its siblings, named ignored files, the check of `cwd`, `Cargo.lock` (read
+from the captured commit), Git dependencies fetched for it, and the resolved
+paths that placement uses to recognize the checkout. It is saved together with
+the captured commits and only then reported, so a restart of `ck-motor` cannot
+need the folders again. A capture that fails or is refused reports no time.
+Without the field the caller knows nothing: `ck-motor` may still be copying, may
+be an older version, or may still need the checkout because a sibling's Git
+data lies inside it. Tests:
+`the_checkout_is_free_as_soon_as_progress_says_the_files_are_copied`
+(`workspace_capture.rs`),
+`a_failed_copy_never_gets_a_time_and_drops_an_earlier_one`,
+`an_attach_after_a_restart_starts_with_the_stored_time`
+(`crates/motor-module/src/motor/inputs_captured/tests.rs`),
+`a_sibling_repository_inside_a_linked_worktree_keeps_the_worktree_needed`
+(`snapshot.rs`),
+`the_time_is_durable_together_with_the_copy_it_describes`
+(`crates/motor-module/src/storage/inputs_captured/tests.rs`).
 
 ## 6. Where it lands
 

@@ -112,6 +112,8 @@ pub(crate) struct Reporter {
     vcpus: u32,
     memory_mib: Option<u64>,
     job_id: Option<motor_protocol::Uuid>,
+    /// When the job's inputs were copied; every record made afterwards says so.
+    inputs_captured_at_ms: watch::Sender<Option<u64>>,
 }
 
 /// What the heartbeats have said about the queue so far.
@@ -137,6 +139,7 @@ impl Reporter {
             vcpus,
             memory_mib: None,
             job_id: None,
+            inputs_captured_at_ms: watch::Sender::new(None),
         }
     }
 
@@ -166,6 +169,19 @@ impl Reporter {
         self
     }
 
+    /// For a job whose copy was finished earlier. Its caller already had the
+    /// record that announces the copy, so no new one is sent.
+    pub(super) fn with_inputs_captured_at_ms(self, at_ms: Option<u64>) -> Self {
+        self.inputs_captured_at_ms.send_replace(at_ms);
+        self
+    }
+
+    /// Announces the finished copy in a record of its own, without waiting for
+    /// the next timed one: a caller with an idle folder wants to know at once.
+    pub(super) fn inputs_captured(&self, at_ms: u64) {
+        self.inputs_captured_at_ms.send_replace(Some(at_ms));
+    }
+
     pub(super) fn with_platform(mut self, platform: Option<&motor_protocol::Platform>) -> Self {
         self.hosted_lease_wait_target = match platform {
             Some(motor_protocol::Platform::Macos) => crate::hosted::MACOS_LEASE_WAIT_LABEL,
@@ -190,6 +206,13 @@ impl Reporter {
             },
             None,
         )
+    }
+
+    /// A record for the phase the job is in. While its files are copied no
+    /// phase has begun, and the next one is the placement wait.
+    pub(super) fn current(&self) -> StreamRecord {
+        let phase = self.phase.borrow().clone();
+        phase.map_or_else(|| self.initial(), |phase| self.record(&phase, None))
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -321,9 +344,6 @@ impl Reporter {
         let elapsed = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut record = Progress::new(ProgressPhase::QueueWait, elapsed, None)
             .expect("progress without detail is valid");
-        if let Some(id) = self.job_id {
-            record = record.with_job_id(id);
-        }
         if let Some(waiting_on) = wait.waiting_on.clone() {
             record = record.with_waiting_on(waiting_on);
         }
@@ -332,6 +352,17 @@ impl Reporter {
         }
         if let Some(jobs_ahead) = wait.jobs_ahead {
             record = record.with_jobs_ahead(jobs_ahead);
+        }
+        self.about_job(record)
+    }
+
+    /// Adds what every record of this job carries, whichever wait it reports.
+    fn about_job(&self, mut record: Progress) -> StreamRecord {
+        if let Some(id) = self.job_id {
+            record = record.with_job_id(id);
+        }
+        if let Some(at_ms) = *self.inputs_captured_at_ms.borrow() {
+            record = record.with_inputs_captured_at_ms(at_ms);
         }
         StreamRecord::Progress(record)
     }
@@ -367,11 +398,7 @@ impl Reporter {
         });
         let record = Progress::new(phase.kind.clone(), elapsed, detail)
             .unwrap_or_else(|_| Progress::new(phase.kind.clone(), elapsed, None).unwrap());
-        let record = match self.job_id {
-            Some(id) => record.with_job_id(id),
-            None => record,
-        };
-        StreamRecord::Progress(record)
+        self.about_job(record)
     }
 
     pub(crate) async fn forward<F>(
@@ -385,11 +412,16 @@ impl Reporter {
     {
         let mut phases = self.phase.subscribe();
         let mut queue = self.queue.subscribe();
+        let mut captured = self.inputs_captured_at_ms.subscribe();
         // A slow caller can delay ordered output but must not stall the upload.
         // Leave further ordered records in the submission channel and coalesce
         // display updates into a single slot.
         let mut pending_ordered = None;
         let mut pending_display = None;
+        // Kept apart from the display slot, where a later wait would replace
+        // it. It goes out before ordered records, because placement progress
+        // must not follow Accepted.
+        let mut pending_captured = None;
         let mut last_tick = None;
         let mut last_placement_detail = None;
         let mut stopped = false;
@@ -402,6 +434,10 @@ impl Reporter {
         tokio::pin!(future);
         let result = loop {
             let phase = phases.borrow_and_update().clone();
+            if captured.has_changed().unwrap_or(false) {
+                captured.borrow_and_update();
+                pending_captured = Some(self.current());
+            }
             let placement_detail = phase.as_ref().and_then(|phase| phase.detail.as_ref());
             // A rebooking pause can end before the first periodic update.
             if !stopped && placement_detail != last_placement_detail.as_ref() {
@@ -498,9 +534,12 @@ impl Reporter {
                 }
                 _ = queue.changed(), if queue_since.is_some() => {},
                 _ = phases.changed() => {},
+                _ = captured.changed() => captured.mark_changed(),
                 // Reserving can be interrupted without consuming either record.
-                permit = tx.reserve(), if pending_ordered.is_some() || pending_display.is_some() => {
-                    if let Some(record) = pending_ordered.take() {
+                permit = tx.reserve(), if pending_captured.is_some() || pending_ordered.is_some() || pending_display.is_some() => {
+                    if let Some(record) = pending_captured.take().filter(|_| permit.is_ok()) {
+                        permit.unwrap().send(Ok(record));
+                    } else if let Some(record) = pending_ordered.take() {
                         permit.map_err(|_| io::Error::other("caller detached"))?.send(record);
                     } else if let Some(record) = pending_display.take() {
                         match permit {
@@ -532,6 +571,14 @@ impl Reporter {
             }
         };
         drop(pending_display);
+        // A job can end in the same step that finished the copy.
+        if captured.has_changed().unwrap_or(false) {
+            pending_captured = Some(self.current());
+        }
+        if let Some(record) = pending_captured {
+            // Losing display progress must not lose the ordered records.
+            let _ = tx.send(Ok(record)).await;
+        }
         // The submission no longer needs polling, but its final ordered records
         // still need to reach the caller.
         if let Some(record) = pending_ordered {

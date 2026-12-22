@@ -519,6 +519,17 @@ hosted channel and the real tenant runner,
 `a_slow_hosted_client_receives_every_frame_after_the_tenant_runner_closes_its_job_stream`
 (`crates/motor-module/src/hosted/relay_close_tests.rs`).
 
+7.6. Progress records are display-only, have no `seq` and are not replayed. The
+runner sends none: `ck-motor` makes them, some from the queue status in the
+runner's heartbeats. `ck-motor` alone knows when it finished copying the job's
+files, so it adds `inputs_captured_at_ms` to every progress record from then on;
+no frame carries the time and a runner needs no change for it. An older caller
+ignores the field. An attach to an unfinished job starts with one such record.
+Test:
+`the_copy_is_announced_before_timed_progress_and_repeated_on_every_later_record`.
+See [module.md](module.md) for when it is sent and
+[snapshot-contents.md](snapshot-contents.md#5-consistency) for what it allows.
+
 ## 8. Queue wait and withdrawal
 
 8.1. `heartbeat.queue_wait_ms` is present only while the job is queued,
