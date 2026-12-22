@@ -236,7 +236,7 @@ without `reason`. No other route sends `reason`.
 | 409 | `job_conflict`, `job_admitted`, `job_released`, `job_finished`, `job_settled`, `usage_conflict`, `sandbox_lost` |
 | 422 | `no_host_fits` (lease only; never carries `Retry-After`) |
 | 500 | `internal` |
-| 503 | `no_capacity`, `unavailable`, `replace_pending`; all include `Retry-After`: **10 seconds** for `no_capacity` with `reason: "workspace_busy"`, whatever a Boat refusal or the tenant's Boat start limit would name; 15 seconds for `replace_pending`; otherwise 5 seconds unless a Boat refusal or the tenant's Boat start limit names a longer wait |
+| 503 | `no_capacity`, `unavailable`, `replace_pending`; all include `Retry-After`: **10 seconds** for `no_capacity` with `reason: "workspace_busy"`, whatever a Boat refusal or the tenant's Boat start limit would name; 15 seconds for `replace_pending`; otherwise 5 seconds unless a long queue (see "Waiter reservation"), a Boat refusal or the tenant's Boat start limit names a longer wait |
 
 The checkout can become free at any moment, so a longer Boat wait must not delay the next request.
 
@@ -1381,6 +1381,13 @@ requests it had to refuse and reserves a host for the one that has waited longes
   15 minutes after it began, whichever comes first. A waiter whose reservation timed out may
   reserve again at once, but on another eligible host when one exists, so no single host stays
   reserved for one waiter more than 15 minutes in a row while another could take its turn.
+- *Retry wait.* A lease refused 503 `no_capacity` that is a waiter gets a `Retry-After` that
+  grows with its platform's queue: the number of waiters not yet placed divided by 4, rounded up,
+  at least 5 and at most 30 seconds. So a long queue asks about four times a second altogether,
+  and freed room is still found at once. The next waiter in line keeps 5: the one holding the
+  platform's reservation or, while there is none, the oldest one. When the lease was also
+  offered to Boat and refused there, the longer of the two waits is sent, also to the next in
+  line. A client that waits the full time keeps its place, because a waiter lasts 90 seconds.
 - *Binding hints.* A request with a binding `placement_hint` never becomes a waiter. It still
   binds to the hinted host, reserved or not.
 - *Queue key.* A host can refuse a placed job at admission (for example `host_full` when a
@@ -1515,7 +1522,7 @@ without it, or with any other value, is 400 `bad_request` before any job claim o
 `false` requires a registered host: when placement refuses,
 the broker returns that refusal unchanged (including its status, body and Retry-After), never
 claims or creates a Boat sandbox, makes no Boat calls and leaves no spill record for that lease.
-For example, a full registered fleet returns 503 `no_capacity` with Retry-After `5`, and a job
+For example, a full registered fleet returns 503 `no_capacity` with Retry-After `5` or more, and a job
 larger than every registered host's per-job ceiling returns 422 `no_host_fits` whose
 `max_vcpus` and `max_mem_mib` count registered hosts only.
 `true` allows ordinary spill behavior. This is per lease, not per tenant, so
@@ -1591,7 +1598,7 @@ more than half of them were not ready in time, the broker starts no new Boat mac
 leases for 30 minutes. It then admits one such start as a try: if it comes up, spills are normal
 again; if it does not, the pause repeats, for 60 and then 120 minutes. A spilled lease that would
 need a new machine start while this pause holds gets the registered-host answer, 503 `no_capacity`
-with Retry-After `5`, and leaves no Boat claim or spill record. A lease that is booked on a sandbox
+with its Retry-After, and leaves no Boat claim or spill record. A lease that is booked on a sandbox
 that is already up is not affected. A lease with `placement: "boat"` is never refused by this pause.
 No reply shape changes.
 
