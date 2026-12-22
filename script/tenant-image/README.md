@@ -77,6 +77,14 @@ The other inputs are:
   `/usr/local/lib/binaryen/120`; the distro `binaryen` package is purged. The
   agent PATH resolves `/usr/local/bin/wasm-opt` to that release and image
   verification requires major version 120, matching the build server.
+- OpenJDK 21 from the Debian snapshot, and Google's Android SDK packages,
+  pinned by URL and SHA-256 in `toolchain.json` (`tools.android-sdk`) and
+  unpacked by `script/runner/android-sdk.py` into
+  `/usr/local/lib/motor/android-sdk`. The unpacked SDK takes about 2.9 GiB, the
+  JDK 0.3 GiB and the three Android Rust targets 0.4 GiB. Only this image
+  contains them, not Boat's. Image verification runs the tools and links C and
+  Rust libraries for all three ABIs as `motor-job`, in a root that holds only
+  the system paths a job sees.
 - An explicitly supplied Linux `motor-runner` binary. Its SHA-256 is recorded
   in the manifest. Use a binary built from the intended reviewed Motor commit
   and record that commit in the operator's release record. The build executes

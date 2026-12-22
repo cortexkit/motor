@@ -6,12 +6,23 @@ use std::{
 /// Where the job image installs llvm-mingw; absent on images built before it.
 #[cfg(not(test))]
 const ROOT: &str = "/usr/local/lib/motor/llvm-mingw";
+/// Where the image of our own servers installs the Android SDK. The Boat image
+/// has no such folder.
+#[cfg(not(test))]
+const ANDROID_ROOT: &str = "/usr/local/lib/motor/android-sdk";
+/// The NDK's folder in the SDK and the home of Debian's OpenJDK, as
+/// `script/runner/toolchain.json` pins them.
+const ANDROID_NDK: &str = "ndk/29.0.14206865";
+const JAVA_HOME: &str = "/usr/lib/jvm/java-21-openjdk-amd64";
 
 #[cfg(test)]
 thread_local! {
     /// A test's own llvm-mingw root. Unset, test builds see none, so pinned
     /// argv and environment tests don't depend on the job image running them.
     pub(crate) static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    /// The same for the Android SDK root.
+    pub(crate) static TEST_ANDROID_ROOT: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -23,6 +34,32 @@ pub(crate) fn root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/nonexistent/motor-test-llvm-mingw"));
     #[cfg(not(test))]
     PathBuf::from(ROOT)
+}
+
+/// The Android SDK root the job environment and the launch both use.
+pub(crate) fn android_root() -> PathBuf {
+    #[cfg(test)]
+    return TEST_ANDROID_ROOT
+        .with(|root| root.borrow().clone())
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/motor-test-android-sdk"));
+    #[cfg(not(test))]
+    PathBuf::from(ANDROID_ROOT)
+}
+
+/// Names the image's Android SDK, NDK and JDK for Gradle and Cargo builds.
+/// Callers can't send these variables, and a job on an image without the SDK
+/// must not get paths that don't exist there.
+pub(crate) fn android(env: &mut BTreeMap<String, String>, root: &Path) {
+    if !root.is_dir() {
+        return;
+    }
+    for (name, path) in [
+        ("ANDROID_HOME", root.to_path_buf()),
+        ("ANDROID_NDK_HOME", root.join(ANDROID_NDK)),
+        ("JAVA_HOME", PathBuf::from(JAVA_HOME)),
+    ] {
+        env.insert(name.into(), path.to_string_lossy().into_owned());
+    }
 }
 
 pub(crate) fn arm64_windows(env: &mut BTreeMap<String, String>, root: &Path) {
@@ -90,6 +127,50 @@ mod tests {
         env.insert(linker.into(), "caller-linker".into());
         arm64_windows(&mut env, &root);
         assert_eq!(env[linker], "caller-linker");
+    }
+
+    #[test]
+    fn image_android_variables_match_the_toolchain_manifest() {
+        let scratch = cortexkit_test_support::ScratchDir::new("android-variables");
+        let root = scratch.path().join("android-sdk");
+        std::fs::create_dir(&root).unwrap();
+        let mut env = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        android(&mut env, &root);
+        assert_eq!(env.remove("PATH").as_deref(), Some("/usr/bin:/bin"));
+
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../script/runner/toolchain.json"
+        )))
+        .unwrap();
+        let tenant = &manifest["job_environment_by_role"]["tenant"];
+        let image_root = tenant["ANDROID_HOME"].as_str().unwrap();
+        for name in ["ANDROID_HOME", "ANDROID_NDK_HOME", "JAVA_HOME"] {
+            assert!(!crate::allowed_env(name), "caller must not send {name}");
+            let expected = tenant[name].as_str().unwrap();
+            assert_eq!(
+                env.remove(name).unwrap(),
+                expected.replace(image_root, root.to_str().unwrap()),
+                "{name}"
+            );
+            assert!(manifest["job_environment"][name].is_null(), "{name}");
+            assert!(
+                manifest["job_environment_by_role"]["boat"]
+                    .get(name)
+                    .is_none(),
+                "{name}"
+            );
+        }
+        assert!(env.is_empty(), "{env:?}");
+    }
+
+    #[test]
+    fn images_without_the_android_sdk_get_none_of_its_variables() {
+        let scratch = cortexkit_test_support::ScratchDir::new("android-absent");
+        let mut env = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+        let original = env.clone();
+        android(&mut env, &scratch.path().join("not-installed"));
+        assert_eq!(env, original);
     }
 
     #[test]

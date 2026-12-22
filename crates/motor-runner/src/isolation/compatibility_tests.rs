@@ -29,9 +29,9 @@ pub(super) fn with_capture_host<T>(f: impl FnOnce() -> T) -> T {
         ]
         .into_iter()
         .map(|path| (PathBuf::from(path), true))
-        // The captured host had no fontconfig config, so the pinned argv has
-        // no `/etc/fonts` bind.
-        .chain([(PathBuf::from("/etc/fonts"), false)])
+        // The captured host had no fontconfig config and no Debian OpenJDK, so
+        // the pinned argv binds neither folder.
+        .chain(["/etc/fonts", "/etc/java-21-openjdk"].map(|path| (PathBuf::from(path), false)))
         .collect(),
         directories: [
             "/home/ubuntu/.bun/bin",
@@ -60,6 +60,38 @@ pub(super) fn with_capture_host<T>(f: impl FnOnce() -> T) -> T {
             f,
         )
     })
+}
+
+/// Debian's OpenJDK links into `/etc/java-21-openjdk`, so jobs see that folder
+/// read-only on an image that has it, and other hosts' mounts are unchanged.
+#[test]
+fn java_configuration_is_bound_read_only_only_where_the_image_has_it() {
+    let java = PathBuf::from("/etc/java-21-openjdk");
+    for present in [false, true] {
+        let inputs = host_inputs::fixture::Inputs {
+            environment: BTreeMap::from([
+                ("CARGO_HOME", CAPTURE_CARGO_HOME.into()),
+                ("RUSTUP_HOME", CAPTURE_RUSTUP_HOME.into()),
+            ]),
+            existing: SYSTEM_READ_PATHS
+                .into_iter()
+                .map(|path| (PathBuf::from(path), present && Path::new(path) == java))
+                .collect(),
+            directories: BTreeMap::from([(PathBuf::from("/home/ubuntu/.bun/bin"), false)]),
+        };
+        let config = crate::Config::new("/state-root", "main");
+        let plan = host_inputs::fixture::with(inputs, || {
+            RunnerBindPlan::new(&JavascriptTools::for_config(&config), None)
+        });
+        let binds: Vec<_> = plan
+            .read_only
+            .iter()
+            .filter(|(source, _)| source.starts_with("/etc"))
+            .collect();
+        let expected = (java.clone(), java.clone());
+        assert_eq!(binds, if present { vec![&expected] } else { vec![] });
+        assert!(plan.private.values().all(|source| source != &java));
+    }
 }
 
 fn assert_golden(actual: &str, expected: &str) {

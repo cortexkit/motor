@@ -6,3 +6,4 @@ syscall-surface.py
 remote-cache-environment.py
 install-npm-tool.py
 llvm-mingw.py
+android-sdk.py

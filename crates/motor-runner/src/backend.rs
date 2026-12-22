@@ -1721,6 +1721,10 @@ pub(crate) fn job_environment_in(
             &mut env,
             &crate::isolation::cross_compilers::root(),
         );
+        crate::isolation::cross_compilers::android(
+            &mut env,
+            &crate::isolation::cross_compilers::android_root(),
+        );
     }
     Ok(env)
 }

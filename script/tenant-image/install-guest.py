@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -25,7 +26,7 @@ AGENT_VALIDATED_PATHS = (Path("/tenant"), Path("/Users"), Path("/home"), PREFIX 
 # they ship root-owned and readable by every account. The tenant runner then
 # finds them readable and skips its startup ACL grant, which on the VM's RAM
 # overlay would copy the whole toolchain up into memory on every boot.
-TOOL_TREES = (PREFIX / "rustup", PREFIX / "cargo", PREFIX / "bun")
+TOOL_TREES = (PREFIX / "rustup", PREFIX / "cargo", PREFIX / "bun", PREFIX / "android-sdk")
 # The tenant agent binds the tenant's own directories over these before the
 # runner starts, so anything the image put beneath them would vanish at boot.
 TENANT_WORKSPACE_ROOTS = (Path("/home"), Path("/Users"))
@@ -128,6 +129,9 @@ def install_tools(pins):
     shared.parity.validate(manifest)
     run("apt-get", "purge", "-y", "binaryen")
     shared.tools(manifest, role="tenant")
+    # Not part of the shared installer: only this image may contain Google's
+    # packages (accepted_os_differences in toolchain.json).
+    run("/usr/bin/python3", str(BUILD / "script/runner/android-sdk.py"), "--install")
 
     # The shared installer has already put Bun under PREFIX (toolchain.json's
     # tenant path), outside /home.
@@ -393,6 +397,65 @@ def verify_wasm_opt(manifest, unit=BUILD / "guest/motor-tenant-agent.service", w
     return actual
 
 
+def load_android_sdk():
+    spec = importlib.util.spec_from_file_location("android_sdk", BUILD / "script/runner/android-sdk.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load the Android SDK checks")
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
+def job_view_script(root, paths, identity, environment, command):
+    """A shell script that runs `command` as the job account in an empty root
+    holding only `paths`, read-only, plus /proc, /dev and private scratch."""
+    lines = ["set -eu", shlex.join(["mkdir", "-p", f"{root}/proc", f"{root}/dev", f"{root}/tmp",
+                                    f"{root}/motor-home/tmp"])]
+    for path in map(Path, paths):
+        target = f"{root}{path}"
+        if path.is_dir():
+            lines.append(shlex.join(["mkdir", "-p", target]))
+        elif path.exists():
+            lines += [shlex.join(["mkdir", "-p", str(Path(target).parent)]), shlex.join(["touch", target])]
+        else:
+            continue
+        lines += [shlex.join(["mount", "--bind", str(path), target]),
+                  shlex.join(["mount", "-o", "remount,bind,ro", target])]
+    owner = f"{identity['uid']}:{identity['gid']}"
+    lines += [shlex.join(["mount", "--bind", "/proc", f"{root}/proc"]),
+              shlex.join(["mount", "--rbind", "/dev", f"{root}/dev"]),
+              shlex.join(["chmod", "1777", f"{root}/tmp"]),
+              shlex.join(["chown", "-R", owner, f"{root}/motor-home"]),
+              "exec " + shlex.join(["chroot", f"--userspec={owner}", "--groups=", str(root), "/usr/bin/env", "-i",
+                                    *(f"{name}={value}" for name, value in environment.items()), *command])]
+    return "\n".join(lines) + "\n"
+
+
+def verify_android(manifest, scratch=BUILD / "job-view-check", mountinfo=Path("/proc/self/mountinfo")):
+    """Build with the Android tools as the job account, seeing only what a job
+    sees. A package that keeps a file it needs elsewhere, as Debian's OpenJDK
+    does under /etc, then fails the image build rather than every job."""
+    android = load_android_sdk()
+    environment = {**manifest["job_environment"], **manifest["job_environment_by_role"]["tenant"]}
+    environment = {name: value for name, value in environment.items() if value is not None}
+    environment["HOME"] = "/motor-home"
+    scratch.mkdir()
+    script = job_view_script(scratch, android.JOB_SYSTEM_PATHS, manifest["job_identity_by_role"]["tenant"], environment,
+                             ["/usr/bin/python3", str(PREFIX / "parity/android-sdk.py"), "--probe", "--job"])
+    # The mounts live in this command's own mount namespace and end with it.
+    # build-rootfs.sh's namespace is private already, and a chroot's root is no
+    # mount point, so unshare must not try to change its propagation.
+    # A failed probe prints its JSON report, so take the output before raising.
+    result = subprocess.run(["unshare", "--mount", "--propagation", "unchanged", "--", "/bin/sh", "-c", script],
+                            text=True, stdout=subprocess.PIPE)
+    if result.returncode != 0:
+        raise ValueError(f"Android tools fail with a job's view of the image: {result.stdout.strip()}")
+    if any(line.split()[4].startswith(str(scratch)) for line in mountinfo.read_text().splitlines()):
+        raise ValueError(f"job view mounts remain below {scratch}")
+    shutil.rmtree(scratch)
+    return json.loads(result.stdout)
+
+
 def verify(pins):
     systemd = run("/usr/lib/systemd/systemd", "--version", capture=True)
     if int(systemd.split()[1]) < 257:
@@ -408,6 +471,7 @@ def verify(pins):
     manifest = json.loads((BUILD / "script/runner/toolchain.json").read_text())
     inventory["git"] = verify_git(manifest)
     inventory["wasm_opt"] = verify_wasm_opt(manifest)
+    inventory["android"] = verify_android(manifest)
     inventory["empty_workspace_roots"] = verify_workspace_roots_empty()
     inventory["javascript_setup"] = verify_javascript_setup()
     # Both errors occur during parsing, before a listener or runner can be opened.
@@ -446,7 +510,7 @@ def main():
     verify(pins)
     run("apt-get", "clean")
     shutil.rmtree("/var/lib/apt/lists")
-    for cache in ("/root/.npm", "/root/.cache"):
+    for cache in ("/root/.npm", "/root/.cache", "/root/.android", "/tmp/hsperfdata_root"):
         if Path(cache).exists():
             shutil.rmtree(cache)
     # Do not seed every fresh guest from the same saved systemd random-seed file.
