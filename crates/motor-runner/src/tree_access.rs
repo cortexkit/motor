@@ -1,6 +1,5 @@
 use std::{
     cell::Cell,
-    io,
     marker::PhantomData,
     path::{Path, PathBuf},
     sync::{Condvar, Mutex, OnceLock},
@@ -53,7 +52,10 @@ pub(crate) fn lock(path: crate::caller_path::HostPath<'_>) -> TreeAccess {
     crate::setup_log::lock_wait("tree_access", || acquire(path, true).unwrap())
 }
 /// [`lock`], except that stopping the job's preparation ends the wait.
-pub(crate) fn lock_for_setup(path: crate::caller_path::HostPath<'_>) -> io::Result<TreeAccess> {
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_for_setup(
+    path: crate::caller_path::HostPath<'_>,
+) -> std::io::Result<TreeAccess> {
     crate::setup_log::lock_wait("tree_access", || {
         crate::setup_control::wait_for(|| Ok(acquire(path, false)))
     })

@@ -474,6 +474,117 @@ pub(super) fn bounded(command: &mut Command, timeout: Duration) -> io::Result<()
     }
 }
 
+pub(super) fn bounded_cargo_fetch(command: &mut Command, limit: Duration) -> io::Result<()> {
+    // GNU timeout owns a process group so its deadline also stops Cargo's Git
+    // children. Give a TERM-resistant fetch only one additional second to exit.
+    let mut bounded = Command::new("/usr/bin/timeout");
+    bounded
+        .args([
+            "--verbose",
+            "--kill-after=1s",
+            &format!("{}s", limit.as_secs_f64()),
+        ])
+        .arg(command.get_program())
+        .args(command.get_args());
+    if let Some(directory) = command.get_current_dir() {
+        bounded.current_dir(directory);
+    }
+    for (name, value) in command.get_envs() {
+        if let Some(value) = value {
+            bounded.env(name, value);
+        } else {
+            bounded.env_remove(name);
+        }
+    }
+    let output = crate::systemd::output(&mut bounded)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let timeout = if matches!(output.status.code(), Some(124 | 137)) {
+        format!("timed out after {limit:?}: ")
+    } else {
+        String::new()
+    };
+    Err(io::Error::new(
+        if matches!(output.status.code(), Some(124 | 137)) {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::Other
+        },
+        format!(
+            "{timeout}{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    ))
+}
+
+/// Runs `fetch` as the setup phase `name`. If it failed or was stopped, looks
+/// for archives it left incomplete in the shared Cargo home.
+pub(super) fn repairing_archives<T>(
+    cargo: &Path,
+    name: &'static str,
+    fetch: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    // Filesystem times can lag behind the clock a little.
+    let since = std::time::SystemTime::now() - Duration::from_secs(2);
+    let fetched = crate::setup_log::phase(name, fetch);
+    // A skipped optional fetch hides a stop, so ask for the stop as well.
+    if fetched.is_err() || crate::setup_control::check().is_err() {
+        if let Err(error) =
+            crate::setup_control::cleanup(|| repair_interrupted_archives(cargo, since))
+        {
+            tracing::warn!(%error, "cannot check the crate archives of a failed fetch");
+        }
+    }
+    fetched
+}
+
+/// Empties archives in the shared Cargo home that a killed fetch wrote only in
+/// part. Cargo takes any archive that isn't empty as complete, so a part would
+/// fail every later job that needs the crate. An empty archive is downloaded
+/// again. Only archives written since `since` can be affected.
+fn repair_interrupted_archives(cargo: &Path, since: std::time::SystemTime) -> io::Result<()> {
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(cargo.join(".package-cache"))?;
+    // Cargo holds this lock while it downloads. Without it, another job's
+    // archive could be read here while it is being written.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+        if error.kind() != io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+            return Err(error);
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    let registries = match fs::read_dir(cargo.join("registry/cache")) {
+        Ok(registries) => registries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for registry in registries {
+        for archive in fs::read_dir(registry?.path())? {
+            let archive = archive?;
+            let metadata = archive.metadata()?;
+            if !metadata.is_file() || metadata.len() == 0 || metadata.modified()? < since {
+                continue;
+            }
+            let path = archive.path();
+            let whole = crate::setup_control::output(
+                Command::new("gzip").args(["--test", "--"]).arg(&path),
+            )?;
+            if !whole.status.success() {
+                tracing::warn!(archive = %path.display(), "emptying a crate archive that a stopped fetch left incomplete");
+                fs::OpenOptions::new().write(true).open(&path)?.set_len(0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn drain(stderr: &mut impl Read, diagnostic: &mut Vec<u8>) -> io::Result<()> {
     let mut bytes = [0; 4096];
     // Bound each pass even if a child writes continuously, so output cannot
@@ -672,6 +783,32 @@ mod tests {
             );
             std::thread::park_timeout(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn archives_a_killed_fetch_left_incomplete_are_emptied_and_whole_ones_kept() {
+        use std::{fs, time::SystemTime};
+        let cargo = cortexkit_test_support::ScratchDir::new("cargo-archive-repair");
+        let registry = cargo.join("registry/cache/index.example");
+        fs::create_dir_all(&registry).unwrap();
+        let mut whole = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        io::Write::write_all(&mut whole, &[7; 100_000]).unwrap();
+        let whole = whole.finish().unwrap();
+        let part = &whole[..whole.len() / 2];
+        let since = SystemTime::now() - Duration::from_secs(60);
+        for (name, bytes) in [("whole", &whole[..]), ("part", part), ("old", part)] {
+            fs::write(registry.join(name), bytes).unwrap();
+        }
+        fs::File::options()
+            .write(true)
+            .open(registry.join("old"))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(since - Duration::from_secs(1)))
+            .unwrap();
+        repair_interrupted_archives(&cargo, since).unwrap();
+        assert_eq!(fs::read(registry.join("whole")).unwrap(), whole);
+        assert_eq!(fs::read(registry.join("part")).unwrap(), b"");
+        assert_eq!(fs::read(registry.join("old")).unwrap(), part);
     }
 
     #[test]

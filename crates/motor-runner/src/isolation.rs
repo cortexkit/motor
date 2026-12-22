@@ -2684,50 +2684,6 @@ fn cargo_lockfiles(
     Ok(locks)
 }
 
-fn bounded_cargo_fetch(command: &mut Command, limit: Duration) -> io::Result<()> {
-    // GNU timeout owns a process group so its deadline also stops Cargo's Git
-    // children. Give a TERM-resistant fetch only one additional second to exit.
-    let mut bounded = Command::new("/usr/bin/timeout");
-    bounded
-        .args([
-            "--verbose",
-            "--kill-after=1s",
-            &format!("{}s", limit.as_secs_f64()),
-        ])
-        .arg(command.get_program())
-        .args(command.get_args());
-    if let Some(directory) = command.get_current_dir() {
-        bounded.current_dir(directory);
-    }
-    for (name, value) in command.get_envs() {
-        if let Some(value) = value {
-            bounded.env(name, value);
-        } else {
-            bounded.env_remove(name);
-        }
-    }
-    let output = crate::systemd::output(&mut bounded)?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let timeout = if matches!(output.status.code(), Some(124 | 137)) {
-        format!("timed out after {limit:?}: ")
-    } else {
-        String::new()
-    };
-    Err(io::Error::new(
-        if matches!(output.status.code(), Some(124 | 137)) {
-            io::ErrorKind::TimedOut
-        } else {
-            io::ErrorKind::Other
-        },
-        format!(
-            "{timeout}{command:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    ))
-}
-
 /// One trusted Cargo fetch of the prefetch, with the bound it runs under.
 #[derive(Clone, Copy, Debug)]
 enum CargoFetch {
@@ -2744,7 +2700,7 @@ fn run_cargo_fetch_on_host(command: &mut Command, fetch: CargoFetch) -> io::Resu
     cargo_lock::diagnose(command, |command| match fetch {
         CargoFetch::Root => checked(command),
         CargoFetch::TenantAttempt(limit) => cargo_fetch::bounded(command, limit),
-        CargoFetch::Nested(limit) => bounded_cargo_fetch(command, limit),
+        CargoFetch::Nested(limit) => cargo_fetch::bounded_cargo_fetch(command, limit),
     })
 }
 
@@ -2986,7 +2942,7 @@ fn prefetch_cargo_dependencies_with_advisory<'a>(
             })
         })
         .transpose()?;
-    crate::setup_log::phase("fetch cargo dependencies", || {
+    let fetched = cargo_fetch::repairing_archives(cargo, "fetch cargo dependencies", || {
         let prepare = |job_tree: JobTree<'_>, tree: &str, is_workspace: bool| {
             let stale_lock = prefetch_cargo_in(
                 job_tree.host.as_path(),
@@ -3042,8 +2998,8 @@ fn prefetch_cargo_dependencies_with_advisory<'a>(
             Ok(())
         };
         prepare_cargo_checkouts(job_tree, tree, siblings, snapshots, prepare)
-    })
-    .map_err(|error| {
+    });
+    fetched.map_err(|error| {
         if crate::sibling_snapshots::helper::UnsettledHelper::is(&error) {
             error
         } else {

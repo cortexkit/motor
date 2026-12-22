@@ -267,7 +267,7 @@ fn golden_vectors_are_complete_and_canonical() {
             count += 1;
         }
     }
-    assert_eq!(count, 144);
+    assert_eq!(count, 145);
 }
 
 #[test]
