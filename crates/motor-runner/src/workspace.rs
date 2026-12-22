@@ -110,14 +110,29 @@ fn git_command(path: &Path) -> Command {
     command
 }
 
+/// Runs `command` with `input` on its standard input.
+///
+/// The input is written while the output is read. Git can warn about every path
+/// it is given ("CRLF will be replaced by LF"), and once those warnings fill the
+/// pipe, it stops reading paths until somebody reads them.
 fn git_input(mut command: Command, input: &[u8]) -> io::Result<Output> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child.stdin.take().unwrap().write_all(input)?;
-    child.wait_with_output()
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        let written = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output()?;
+        let written = written.join().expect("the Git input writer doesn't panic");
+        // A command that failed early closes its input. Its own message is
+        // then worth more than the broken pipe.
+        if output.status.success() {
+            written?;
+        }
+        Ok(output)
+    })
 }
 
 pub(crate) fn git(path: &Path, args: &[&str]) -> io::Result<String> {
@@ -1955,21 +1970,15 @@ impl Trees {
             }
             // --remove records tracked deletions and omits force-added ignored
             // paths that no longer exist on disk, matching snapshot capture.
-            let mut child = Command::new("git")
-                .arg("--no-optional-locks")
-                .arg("-C")
-                .arg(path)
-                .args(["update-index", "--add", "--remove", "-z", "--stdin"])
-                .env("GIT_INDEX_FILE", &index)
-                .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_KEY_0")
-                .env_remove("GIT_CONFIG_VALUE_0")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            child.stdin.take().unwrap().write_all(&paths)?;
-            let updated = child.wait_with_output()?;
+            let mut update = git_command(path);
+            update.env("GIT_INDEX_FILE", &index).args([
+                "update-index",
+                "--add",
+                "--remove",
+                "-z",
+                "--stdin",
+            ]);
+            let updated = git_input(update, &paths)?;
             if !updated.status.success() {
                 return Err(invalid(String::from_utf8_lossy(&updated.stderr)));
             }

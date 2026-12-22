@@ -32,6 +32,24 @@ fn tree_hash_includes_force_added_ignored_inputs_from_the_real_index() {
     assert_eq!(runner.core.trees.tree_hash(&f.main).unwrap(), expected);
 }
 
+/// Git warns about each of these files. Both the warnings and the names must be
+/// larger than a pipe holds (64 KiB), or nobody has to wait for anybody.
+#[test]
+fn tree_hash_reads_more_git_warnings_than_a_pipe_holds() {
+    let f = Fixture::new();
+    fs::write(f.main.join(".gitattributes"), "* text=auto eol=lf\n").unwrap();
+    commit(&f.main, "first\n");
+    let packages = f.main.join("packages").join("p".repeat(100));
+    fs::create_dir_all(&packages).unwrap();
+    for n in 0..2000 {
+        fs::write(packages.join(format!("{n}.d.ts")), "export {};\r\n").unwrap();
+    }
+    let runner = Runner::open(f.config()).unwrap();
+    let hash = runner.core.trees.tree_hash(&f.main).unwrap();
+    git(&f.main, &["add", "-A"]);
+    assert_eq!(hash, git(&f.main, &["write-tree"]));
+}
+
 #[test]
 fn staged_target_paths_never_enter_the_tree_hash() {
     let f = Fixture::new();
