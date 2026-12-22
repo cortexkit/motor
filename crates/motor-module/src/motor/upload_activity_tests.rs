@@ -120,6 +120,7 @@ async fn upload_with_checkpoints(
                 &Frame::Heartbeat {
                     queue_wait_ms: Some(0),
                     queue_status: Some(status),
+                    setup: None,
                 },
             )
             .await
@@ -132,17 +133,18 @@ async fn upload_with_checkpoints(
         );
         loop {
             tokio::select! {
-                _ = &mut released => break,
-                _ = heartbeat.tick(), if heartbeats => {
-                    let status = serde_json::from_value(serde_json::json!({
-                        "state": "queued", "waiting_on": if sequence % 2 == 0 { "checkout disk" } else { "memory" },
-                    })).unwrap();
-                    write_frame_async(&mut peer, &Frame::Heartbeat {
-                        queue_wait_ms: Some(sequence), queue_status: Some(status),
-                    }).await.unwrap();
-                    sequence += 1;
-                }
-            }
+                           _ = &mut released => break,
+                           _ = heartbeat.tick(), if heartbeats => {
+                               let status = serde_json::from_value(serde_json::json!({
+                                   "state": "queued", "waiting_on": if sequence % 2 == 0 { "checkout disk" } else { "memory" },
+                               })).unwrap();
+                               write_frame_async(&mut peer, &Frame::Heartbeat {
+                                   queue_wait_ms: Some(sequence), queue_status: Some(status),
+            setup: None,
+                               }).await.unwrap();
+                               sequence += 1;
+                           }
+                       }
         }
         while offset < length {
             match read_frame_async(&mut peer).await.unwrap().unwrap() {
@@ -258,7 +260,7 @@ async fn flowing_bundle_reports_growing_upload_bytes_then_queue_wait() {
         channel.next_job().await.unwrap()
     {
         if let Some(status) = queue_status {
-            motor.report_queue_status(id, &status);
+            motor.report_heartbeat(id, Some(&status), None);
         }
     }
     let update = tokio::time::timeout(Duration::from_secs(5), caller.recv())

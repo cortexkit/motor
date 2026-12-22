@@ -438,10 +438,8 @@ fn lock(state: &Path) -> io::Result<(File, PathBuf)> {
         .truncate(false)
         .write(true)
         .open(directory.join("lock"))?;
-    // SAFETY: flock holds this open file until the returned File is dropped.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
+    // The lock is held until the returned File is dropped.
+    crate::setup_control::lock_file(&file)?;
     Ok((file, directory))
 }
 

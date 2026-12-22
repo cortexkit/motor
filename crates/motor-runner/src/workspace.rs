@@ -1,4 +1,5 @@
 use crate::caller_path as paths;
+use crate::setup_control::output;
 #[cfg(test)]
 use crate::storage::atomic_json;
 use crate::storage::{invalid, Catalog, Workspace};
@@ -11,7 +12,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::{Arc, Mutex},
 };
 
@@ -111,32 +112,12 @@ fn git_command(path: &Path) -> Command {
 }
 
 /// Runs `command` with `input` on its standard input.
-///
-/// The input is written while the output is read. Git can warn about every path
-/// it is given ("CRLF will be replaced by LF"), and once those warnings fill the
-/// pipe, it stops reading paths until somebody reads them.
 fn git_input(mut command: Command, input: &[u8]) -> io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().unwrap();
-    std::thread::scope(|scope| {
-        let written = scope.spawn(move || stdin.write_all(input));
-        let output = child.wait_with_output()?;
-        let written = written.join().expect("the Git input writer doesn't panic");
-        // A command that failed early closes its input. Its own message is
-        // then worth more than the broken pipe.
-        if output.status.success() {
-            written?;
-        }
-        Ok(output)
-    })
+    crate::setup_control::output_with_input(&mut command, input)
 }
 
 pub(crate) fn git(path: &Path, args: &[&str]) -> io::Result<String> {
-    let output = git_command(path).args(args).output()?;
+    let output = output(git_command(path).args(args))?;
     if !output.status.success() {
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
@@ -148,7 +129,7 @@ pub(crate) fn git(path: &Path, args: &[&str]) -> io::Result<String> {
 /// `git` with its standard output returned byte for byte, for output that
 /// carries paths: a path need not be valid UTF-8.
 pub(crate) fn git_bytes(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let output = git_command(path).args(args).output()?;
+    let output = output(git_command(path).args(args))?;
     if !output.status.success() {
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
@@ -197,7 +178,7 @@ pub(crate) fn update_refs(path: &Path, references: &[(String, String)]) -> io::R
 }
 
 pub(crate) fn blob(path: &Path, revision: &str) -> io::Result<Vec<u8>> {
-    let output = git_command(path).args(["show", revision]).output()?;
+    let output = output(git_command(path).args(["show", revision]))?;
     if !output.status.success() {
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
@@ -208,18 +189,16 @@ pub(crate) fn blob(path: &Path, revision: &str) -> io::Result<Vec<u8>> {
 /// to the caller's commit. Otherwise verification and jobs see them as untracked
 /// ignored files, even though they were included in the snapshot tree.
 fn stage_snapshot_ignored(path: &Path, tree_hash: &str) -> io::Result<()> {
-    let added = git_command(path)
-        .args([
-            "diff-tree",
-            "--no-renames",
-            "-r",
-            "-z",
-            "--name-only",
-            "--diff-filter=A",
-            "HEAD",
-            tree_hash,
-        ])
-        .output()?;
+    let added = output(git_command(path).args([
+        "diff-tree",
+        "--no-renames",
+        "-r",
+        "-z",
+        "--name-only",
+        "--diff-filter=A",
+        "HEAD",
+        tree_hash,
+    ]))?;
     if !added.status.success() {
         return Err(invalid(String::from_utf8_lossy(&added.stderr)));
     }
@@ -274,7 +253,7 @@ fn change_scan_command(path: &Path) -> Command {
 }
 
 fn change_scan_git(path: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
-    let output = change_scan_command(path).args(args).output()?;
+    let output = output(change_scan_command(path).args(args))?;
     if !output.status.success() {
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
@@ -303,7 +282,7 @@ impl<'a> ChangeScan<'a> {
         change_scan_command(self.path)
     }
     fn git(&self, args: &[&str]) -> io::Result<Vec<u8>> {
-        let output = self.command().args(args).output()?;
+        let output = output(self.command().args(args))?;
         if !output.status.success() {
             return Err(invalid(String::from_utf8_lossy(&output.stderr)));
         }
@@ -400,15 +379,16 @@ pub(crate) fn snapshot_lockfile(mirror: &Path, commit: &str) -> io::Result<Vec<u
         return Err(invalid("invalid snapshot commit id"));
     }
     let read = |args: &[&str]| -> io::Result<Vec<u8>> {
-        let output = change_scan_command(mirror)
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .arg("--git-dir=.")
-            .args(args)
-            .output()?;
+        let output = output(
+            change_scan_command(mirror)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .arg("--git-dir=.")
+                .args(args),
+        )?;
         if !output.status.success() {
             return Err(invalid("snapshot Cargo.lock is not available"));
         }
@@ -1622,17 +1602,13 @@ impl Trees {
         #[cfg(test)]
         crate::test_cleanup::record_checkout_work("sync_workspace", path);
         let mirror = self.mirror(repository);
-        let mirror_str = mirror.to_str().ok_or_else(|| invalid("mirror path"))?;
-        let path_str = path.to_str().ok_or_else(|| invalid("workspace path"))?;
+        self.reset_interrupted(path)?;
 
         if !path.join(".git").exists() {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            git(
-                &mirror,
-                &["clone", "--shared", "--no-checkout", mirror_str, path_str],
-            )?;
+            reset::clone_checkout(&mirror, path)?;
             git(path, &["checkout", "--force", "--detach", snapshot_commit])?;
             if git(path, &["read-tree", tree_hash]).is_ok() {
                 git(path, &["clean", "-ffdx", "-e", "/target"])?;
@@ -1766,19 +1742,29 @@ impl Trees {
             // Catalog entries survive harness teardown and external deletion.
             // A recorded commit is not proof that its checkout still exists or
             // that another process has not moved its HEAD since materialization.
-            let checkout_matches = path.is_dir()
+            let checkout_matches = !self.is_interrupted(path)
+                && path.is_dir()
                 && path.join(".git").exists()
                 && git(path, &["rev-parse", "HEAD"]).ok().as_deref() == Some(&caller_commit)
                 && self.tree_hash(path).ok().as_deref() == Some(s.tree_hash.as_str());
             if recorded.get(paths::sibling(s).caller.text()) != Some(&s.commit) || !checkout_matches
             {
+                // Only a checkout this job had to change can be left half
+                // done. A matching one may be in use by another job.
                 self.sync_workspace(
                     paths::sibling(s).caller.text(),
                     crate::caller_path::host(path),
                     &s.commit,
                     &s.tree_hash,
                     &caller_commit,
-                )?;
+                )
+                .inspect_err(|_| {
+                    if crate::setup_control::check().is_err() {
+                        if let Err(error) = self.mark_interrupted(path) {
+                            tracing::error!(checkout = %path.display(), %error, "cannot mark a sibling checkout whose preparation was stopped");
+                        }
+                    }
+                })?;
                 if self.tree_hash(path)? != s.tree_hash {
                     return Err(invalid("sibling tree hash mismatch"));
                 }
@@ -1882,16 +1868,17 @@ impl Trees {
     pub fn tree_hash(&self, path: &Path) -> io::Result<String> {
         let index = self.state.join(format!("index-{}", Uuid::now_v7()));
         let run = |args: &[&str]| -> io::Result<String> {
-            let out = Command::new("git")
-                .arg("--no-optional-locks")
-                .arg("-C")
-                .arg(path)
-                .args(args)
-                .env("GIT_INDEX_FILE", &index)
-                .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_KEY_0")
-                .env_remove("GIT_CONFIG_VALUE_0")
-                .output()?;
+            let out = output(
+                Command::new("git")
+                    .arg("--no-optional-locks")
+                    .arg("-C")
+                    .arg(path)
+                    .args(args)
+                    .env("GIT_INDEX_FILE", &index)
+                    .env_remove("GIT_CONFIG_COUNT")
+                    .env_remove("GIT_CONFIG_KEY_0")
+                    .env_remove("GIT_CONFIG_VALUE_0"),
+            )?;
             if !out.status.success() {
                 return Err(invalid(String::from_utf8_lossy(&out.stderr)));
             }
@@ -1904,36 +1891,35 @@ impl Trees {
             // git add reports an ignored target as an error even when a
             // negative pathspec excludes it. Enumerate source paths instead;
             // NUL framing also preserves filenames containing newlines.
-            let listed = Command::new("git")
-                .arg("--no-optional-locks")
-                .arg("-C")
-                .arg(path)
-                .args([
-                    "ls-files",
-                    "-z",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                ])
-                .env("GIT_INDEX_FILE", &index)
-                .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_KEY_0")
-                .env_remove("GIT_CONFIG_VALUE_0")
-                .output()?;
+            let listed = output(
+                Command::new("git")
+                    .arg("--no-optional-locks")
+                    .arg("-C")
+                    .arg(path)
+                    .args([
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                    ])
+                    .env("GIT_INDEX_FILE", &index)
+                    .env_remove("GIT_CONFIG_COUNT")
+                    .env_remove("GIT_CONFIG_KEY_0")
+                    .env_remove("GIT_CONFIG_VALUE_0"),
+            )?;
             if !listed.status.success() {
                 return Err(invalid(String::from_utf8_lossy(&listed.stderr)));
             }
             // Read the real index, not the temporary HEAD index, to recover
             // ignored inputs that were force-added but never committed.
-            let ignored = git_command(path)
-                .args([
-                    "ls-files",
-                    "-z",
-                    "--cached",
-                    "--ignored",
-                    "--exclude-standard",
-                ])
-                .output()?;
+            let ignored = output(git_command(path).args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+            ]))?;
             if !ignored.status.success() {
                 return Err(invalid(String::from_utf8_lossy(&ignored.stderr)));
             }
@@ -1989,20 +1975,18 @@ impl Trees {
     }
 
     pub(crate) fn tree_hash_mismatch(path: &Path, expected: &str, computed: &str) -> io::Error {
-        let diff = git_command(path)
-            .args([
-                "diff-tree",
-                "--no-renames",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "-z",
-                "--end-of-options",
-                expected,
-                computed,
-                "--",
-            ])
-            .output();
+        let diff = output(git_command(path).args([
+            "diff-tree",
+            "--no-renames",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            "--end-of-options",
+            expected,
+            computed,
+            "--",
+        ]));
         let paths = match diff {
             Ok(diff) if diff.status.success() => {
                 let names: Vec<_> = diff

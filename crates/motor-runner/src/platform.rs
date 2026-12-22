@@ -492,26 +492,35 @@ pub(crate) fn build_wrapper(
     slots: &Path,
     limit: u32,
 ) -> io::Result<()> {
-    use fs2::FileExt;
     std::fs::create_dir_all(slots)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(slots.join("configure.lock"))?;
-    crate::setup_log::lock_wait("build_wrapper", || lock.lock_exclusive())?;
+    crate::setup_log::lock_wait("build_wrapper", || crate::setup_control::lock_file(&lock))?;
     publish_control_file(&slots.join("limit"), limit.to_string().as_bytes(), false)?;
     if !output.exists() {
-        let status = Command::new("rustc")
-            .arg(source)
-            // This is a standalone rustc invocation, not a Cargo build. Match
-            // prefrontal-build-slot's edition instead of rustc's 2015 default.
-            .args(["--edition=2021", "-O", "-o"])
-            .arg(output)
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other("build-slot compilation failed"));
+        // Every job on this runner uses this binary, and it is never built
+        // again once it exists. Build it under another name, so a compiler
+        // stopped halfway can't leave a broken one behind.
+        let mut temporary = output.as_os_str().to_owned();
+        temporary.push(".new");
+        let compiled = crate::setup_control::output(
+            Command::new("rustc")
+                .arg(source)
+                // This is a standalone rustc invocation, not a Cargo build. Match
+                // prefrontal-build-slot's edition instead of rustc's 2015 default.
+                .args(["--edition=2021", "-O", "-o"])
+                .arg(&temporary),
+        )?;
+        if !compiled.status.success() {
+            return Err(io::Error::other(format!(
+                "build-slot compilation failed: {}",
+                String::from_utf8_lossy(&compiled.stderr)
+            )));
         }
+        std::fs::rename(&temporary, output)?;
     }
     publish_control_file(
         &output.with_extension("root"),
@@ -522,7 +531,7 @@ pub(crate) fn build_wrapper(
     Ok(())
 }
 
-/// An open JavaScript cache lock file; lock it with `lock_exclusive` or
+/// An open JavaScript cache lock file; lock it with `lock_for_setup` or
 /// `try_lock_exclusive`.
 ///
 /// Dropping it releases the lock explicitly before closing the file. A process
@@ -535,9 +544,14 @@ pub(crate) fn build_wrapper(
 pub(crate) struct JavascriptCacheLock(File);
 
 impl JavascriptCacheLock {
-    // Outside tests only the Linux JavaScript install step waits for this
-    // lock; eviction only tries it.
+    /// Waits for another preparation that uses the entry. Only the Linux
+    /// JavaScript install step waits for this lock; eviction only tries it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn lock_for_setup(&self) -> io::Result<()> {
+        crate::setup_control::lock_file(&self.0)
+    }
+
+    #[cfg(test)]
     pub(crate) fn lock_exclusive(&self) -> io::Result<()> {
         fs2::FileExt::lock_exclusive(&self.0)
     }

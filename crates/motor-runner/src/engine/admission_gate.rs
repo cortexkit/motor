@@ -17,6 +17,7 @@ impl Runner {
                 (self.core.hold.is_some() && self.is_draining()).then(|| "runner_draining".into())
             })
             .or_else(|| self.hold_status())
+            .or_else(|| self.setup_overdue())
     }
 
     pub(super) fn qualification_refusal(

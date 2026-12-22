@@ -403,7 +403,7 @@ fn path_is_directory_without_following(path: &Path) -> io::Result<bool> {
 }
 
 fn grant_read_only_tree_as(path: &Path, inherit: bool, user: &str) -> io::Result<()> {
-    let _access = crate::tree_access::lock(crate::caller_path::host(path));
+    let _access = crate::tree_access::lock_for_setup(crate::caller_path::host(path))?;
     if !path_is_directory_without_following(path)? {
         return Err(io::Error::other(format!(
             "shared read-only directory is missing: {}",
@@ -489,18 +489,19 @@ fn optional_regular_file(path: &Path) -> io::Result<bool> {
 use crate::javascript::{discover_javascript_installs, JavascriptInstall};
 
 fn javascript_git(workspace: &Path, args: &[&std::ffi::OsStr]) -> io::Result<Vec<u8>> {
-    let output = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(workspace)
-        .args(args)
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0")
-        .output()?;
+    let output = crate::setup_control::output(
+        Command::new("git")
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_KEY_0")
+            .env_remove("GIT_CONFIG_VALUE_0"),
+    )?;
     if !output.status.success() {
         return Err(io::Error::other(String::from_utf8_lossy(&output.stderr)));
     }
@@ -1061,14 +1062,15 @@ pub(crate) fn javascript_runner_versions(
     tools: &JavascriptTools,
 ) -> (BTreeMap<String, Vec<u8>>, Vec<u8>) {
     let version = |executable: PathBuf| {
-        Command::new(executable)
-            .arg("--version")
-            .env("PATH", tools.search_path())
-            .stdin(Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| output.stdout)
+        crate::setup_control::output(
+            Command::new(executable)
+                .arg("--version")
+                .env("PATH", tools.search_path())
+                .stdin(Stdio::null()),
+        )
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| output.stdout)
     };
     let managers = ["bun", "npm", "pnpm"]
         .into_iter()
@@ -1096,7 +1098,7 @@ fn javascript_version(command: &Command, executable: &std::ffi::OsStr) -> io::Re
             }
         }
     }
-    let output = version.output().map_err(|error| {
+    let output = crate::setup_control::output(&mut version).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             io::Error::other(format!(
                 "{} not installed: {error}",
@@ -1556,7 +1558,7 @@ fn cache_javascript_install_via(
     // cache restore or locked install so neither can reuse those leftover bytes.
     remove_javascript_node_modules(workspace, tracked, install)?;
     let lock = platform::javascript_cache_lock(state, &key)?;
-    lock.lock_exclusive()?;
+    lock.lock_for_setup()?;
     let cache = state.join("js-installs");
     fs::create_dir_all(&cache)?;
     let entry = cache.join(&key);
@@ -1579,7 +1581,7 @@ fn cache_javascript_install_via(
     let manager_key =
         javascript_manager_cache_key(repository, manager, has_local.then_some(key.as_str()));
     let manager_lock = platform::javascript_cache_lock(state, &manager_key)?;
-    manager_lock.lock_exclusive()?;
+    manager_lock.lock_for_setup()?;
     let manager_cache = state.join("js-manager-caches").join(&manager_key);
     fs::create_dir_all(manager_cache.join("home"))?;
     record_javascript_cache_owner(&manager_cache, repository)?;
@@ -2235,7 +2237,7 @@ fn restore_runner_checkout_root_owner_mode(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn reclaim_runtime(path: &Path) -> io::Result<()> {
-    let _access = crate::tree_access::lock(crate::caller_path::host(path));
+    let _access = crate::tree_access::lock_for_setup(crate::caller_path::host(path))?;
     // Boat uses bounded, descriptor-relative private GC even after a crash has
     // removed its lease. Recursive permission helpers cannot handle every legal
     // job-created path and must not strand its private data during recovery.
@@ -2291,7 +2293,7 @@ pub(crate) fn runner_access_eperm(error: &io::Error) -> bool {
 }
 
 pub(crate) fn restore_runner_access(path: &Path) -> io::Result<()> {
-    let _access = crate::tree_access::lock(crate::caller_path::host(path));
+    let _access = crate::tree_access::lock_for_setup(crate::caller_path::host(path))?;
     #[cfg(test)]
     crate::test_cleanup::record_checkout_work("restore_runner_access", path);
     // Rust/Cargo create some cache files with mode 0600 and directories with
@@ -2445,8 +2447,8 @@ fn prepare_writer_trees(paths: &[&Path], account: WriterAccount) -> io::Result<(
     guard_paths.dedup();
     let _access: Vec<_> = guard_paths
         .iter()
-        .map(|path| crate::tree_access::lock(crate::caller_path::host(path)))
-        .collect();
+        .map(|path| crate::tree_access::lock_for_setup(crate::caller_path::host(path)))
+        .collect::<io::Result<_>>()?;
     #[cfg(test)]
     for path in paths {
         crate::test_cleanup::record_checkout_work("prepare_writer_tree", path);
@@ -2564,6 +2566,13 @@ impl Drop for RuntimeDir {
         // Stop serving the unit's cache sockets and remove them before the
         // directory holding them is reclaimed.
         drop(self.2.take());
+        // A stopped preparation gives its private directory back like any
+        // other.
+        crate::setup_control::cleanup(|| self.reclaim());
+    }
+}
+impl RuntimeDir {
+    fn reclaim(&self) {
         let _access = crate::tree_access::lock(crate::caller_path::host(&self.0));
         // A job can create mode-0700 temporary directories. Reclaim its private
         // home/tmp only after the last launch handle (and its cgroup) is gone.
@@ -4722,7 +4731,6 @@ pub(crate) fn prepare_cache_forwarder(state: &Path) -> io::Result<PathBuf> {
 /// Compiles a dependency-free helper from `source`, embedded in the runner,
 /// into the state directory once per source digest.
 fn prepare_embedded_tool(state: &Path, name: &str, source: &str) -> io::Result<PathBuf> {
-    use fs2::FileExt;
     use sha2::{Digest, Sha256};
     let digest = format!("{:x}", Sha256::digest(source));
     let output = state.join(format!("{name}-{digest}"));
@@ -4731,7 +4739,7 @@ fn prepare_embedded_tool(state: &Path, name: &str, source: &str) -> io::Result<P
         .truncate(false)
         .write(true)
         .open(output.with_extension("lock"))?;
-    lock.lock_exclusive()?;
+    crate::setup_control::lock_file(&lock)?;
     if !output.is_file() {
         let source_path = output.with_extension("rs");
         fs::write(&source_path, source)?;

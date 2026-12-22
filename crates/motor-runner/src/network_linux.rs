@@ -1,5 +1,4 @@
 //! Linux-only veth allocation and namespace attachment.
-use fs2::FileExt;
 use motor_protocol::Uuid;
 use serde_json::Value;
 use std::{
@@ -51,7 +50,7 @@ pub(crate) fn admission_probe() -> io::Result<()> {
 }
 
 fn sudo(path: &str, args: &[&str]) -> io::Result<String> {
-    let output = crate::privilege::command(path).args(args).output()?;
+    let output = crate::setup_control::output(crate::privilege::command(path).args(args))?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "network {path} {}: {} ({})",
@@ -184,7 +183,7 @@ pub(crate) fn lock() -> io::Result<File> {
             "network allocation lock has unsafe owner or permissions",
         ));
     }
-    lock.lock_exclusive()?;
+    crate::setup_control::lock_file(&lock)?;
     Ok(lock)
 }
 

@@ -319,11 +319,12 @@ impl PrivateCopy {
             if entry.file_name() == "target" {
                 continue;
             }
-            let status = Command::new("cp")
-                .args(["--reflink=always", "--recursive", "--no-dereference", "--"])
-                .arg(entry.path())
-                .arg(&copy.workspace)
-                .output()?;
+            let status = crate::setup_control::output(
+                Command::new("cp")
+                    .args(["--reflink=always", "--recursive", "--no-dereference", "--"])
+                    .arg(entry.path())
+                    .arg(&copy.workspace),
+            )?;
             if !status.status.success() {
                 return Err(io::Error::other(format!(
                     "private Cargo checkout copy failed: {}",
@@ -427,6 +428,7 @@ pub(super) fn bounded(command: &mut Command, timeout: Duration) -> io::Result<()
         }
         let started = Instant::now();
         loop {
+            crate::setup_control::check()?;
             drain(&mut stderr, &mut diagnostic)?;
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             // Leave an exited leader unreaped until group cleanup is complete so

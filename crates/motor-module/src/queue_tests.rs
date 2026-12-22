@@ -207,22 +207,23 @@ impl Connector for ClockPeer {
                 let mut terminal_sent = false;
                 loop {
                     let frame = tokio::select! {
-                        frame = read_frame_async(&mut peer) => frame.unwrap(),
-                        _ = heartbeat.tick() => {
-                            if finished.load(Ordering::SeqCst) && primary && !terminal_sent {
-                                let terminal = TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0).with_ran(Ran::Remote);
-                                let _ = write_frame_async(&mut peer, &Frame::Terminal(terminal)).await;
-                                terminal_sent = true;
-                                continue;
-                            }
-                            let ms = queue.load(Ordering::SeqCst);
-                            if write_frame_async(&mut peer, &Frame::Heartbeat {
-                                queue_wait_ms: (ms != u64::MAX).then_some(ms),
-                                queue_status: None,
-                            }).await.is_err() { return; }
-                            continue;
-                        }
-                    };
+                                           frame = read_frame_async(&mut peer) => frame.unwrap(),
+                                           _ = heartbeat.tick() => {
+                                               if finished.load(Ordering::SeqCst) && primary && !terminal_sent {
+                                                   let terminal = TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0).with_ran(Ran::Remote);
+                                                   let _ = write_frame_async(&mut peer, &Frame::Terminal(terminal)).await;
+                                                   terminal_sent = true;
+                                                   continue;
+                                               }
+                                               let ms = queue.load(Ordering::SeqCst);
+                                               if write_frame_async(&mut peer, &Frame::Heartbeat {
+                                                   queue_wait_ms: (ms != u64::MAX).then_some(ms),
+                                                   queue_status: None,
+                    setup: None,
+                                               }).await.is_err() { return; }
+                                               continue;
+                                           }
+                                       };
                     match frame {
                         Some(Frame::JobStatus { job_id }) => {
                             let ms = queue.load(Ordering::SeqCst);
@@ -647,6 +648,7 @@ impl Connector for ResubmitPeer {
                             let waiting = Frame::Heartbeat {
                                 queue_wait_ms: Some(0),
                                 queue_status: None,
+                                setup: None,
                             };
                             write_frame_async(&mut peer, &waiting).await.unwrap();
                             if run.queue_wait_limit_s == 0 {
@@ -1122,7 +1124,7 @@ impl Connector for QueuedPeer {
                             if clock_runs {
                                 waited_ms += 1_000;
                             }
-                            let beat = Frame::Heartbeat { queue_wait_ms: Some(waited_ms), queue_status: None };
+                            let beat = Frame::Heartbeat { queue_wait_ms: Some(waited_ms), queue_status: None, setup: None };
                             if write_frame_async(&mut peer, &beat).await.is_err() {
                                 return;
                             }

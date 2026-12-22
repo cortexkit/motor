@@ -1248,6 +1248,8 @@ fn verified_bundles_report_queued_with_workspace_blocker() {
             .queue_progress(request.job_id)
             .status()
             .unwrap()
+            .0
+            .unwrap()
             .state,
         "uploading"
     );
@@ -1260,7 +1262,12 @@ fn verified_bundles_report_queued_with_workspace_blocker() {
     assert_eq!(blocker.job_id, owner_id);
     assert_eq!(blocker.started_ms, Some(now));
     assert_eq!(blocker.timeout_s, Some(7200));
-    let live = runner.queue_progress(request.job_id).status().unwrap();
+    let live = runner
+        .queue_progress(request.job_id)
+        .status()
+        .unwrap()
+        .0
+        .unwrap();
     assert_eq!(live.state, "queued");
     assert_eq!(live.waiting_on, status.waiting_on);
     assert_eq!(live.blocker, Some(blocker));

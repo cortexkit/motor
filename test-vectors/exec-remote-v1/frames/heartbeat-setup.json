@@ -1,0 +1,7 @@
+{
+  "type": "heartbeat",
+  "setup": {
+    "step": "installing packages",
+    "elapsed_ms": 61000
+  }
+}

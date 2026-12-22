@@ -63,6 +63,7 @@ mod host_storage;
 mod migration;
 #[path = "mirror_reports.rs"]
 mod mirror_reports;
+mod pending_start;
 mod pipestatus;
 mod prune_refs;
 mod queue_wait;
@@ -74,6 +75,7 @@ mod scheduling;
 #[cfg(target_os = "linux")]
 #[path = "seed_build_log.rs"]
 mod seed_build_log;
+mod setup_watch;
 #[path = "sibling_eviction.rs"]
 mod sibling_eviction;
 mod tenant_admission;
@@ -81,6 +83,7 @@ mod tenant_admission;
 pub(crate) mod terminal_evidence;
 mod windows_maintenance;
 mod withdraw;
+use pending_start::*;
 
 /// Disk headroom for concurrent build-target growth and scratch files, not a quota.
 pub const DEFAULT_FREE_SPACE_FLOOR_BYTES: u64 = 128 * 1024 * 1024 * 1024;
@@ -313,6 +316,7 @@ pub struct Config {
     /// maintenance: draining also refuses accepted jobs that are still queued.
     #[cfg(test)]
     pub(crate) disable_warm_builds: bool,
+    pub(crate) setup_limits: setup_watch::SetupLimits,
     /// Let fixtures advance the scheduler explicitly when observations must not
     /// be consumed by a concurrent background tick.
     #[cfg(test)]
@@ -719,6 +723,7 @@ impl Config {
             refresh_period: crate::remote_cache::publication::default_refresh_period(),
             publish_retry_interval:
                 crate::remote_cache::publication::default_publish_retry_interval(),
+            setup_limits: Default::default(),
             #[cfg(test)]
             disable_warm_builds: false,
             #[cfg(test)]
@@ -1194,14 +1199,25 @@ pub(crate) struct QueueProgress {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 impl QueueProgress {
-    pub(crate) fn status(&self) -> Option<motor_protocol::QueueStatus> {
+    /// The job's place in the queue and, once it has its machine, what its
+    /// preparation is doing. Both come from the same moment, so a client never
+    /// sees a job return to the queue between two steps.
+    pub(crate) fn status(
+        &self,
+    ) -> Option<(
+        Option<motor_protocol::QueueStatus>,
+        Option<motor_protocol::SetupProgress>,
+    )> {
         let runner = Runner {
             core: self.runner.upgrade()?,
         };
         // Diagnostics must not stall transport liveness behind scheduler work.
         let inner = runner.core.inner.try_lock().ok()?;
         let index = DispatchIndex::build(&inner);
-        runner.queue_status_with_index(&inner, &index, self.id, runner.now())
+        Some((
+            runner.queue_status_with_index(&inner, &index, self.id, runner.now()),
+            runner.setup_progress(&inner, self.id),
+        ))
     }
     pub(crate) fn elapsed_ms(&self) -> Option<u64> {
         let (entry, elapsed) = queue_clock_at(&self.entry, &self.elapsed, (self.clock)());
@@ -1263,6 +1279,8 @@ struct Inner {
     /// Queued jobs whose setup is in flight. They still count toward queue
     /// depth, and toward the weight cap as if they were running.
     starting: BTreeSet<Uuid>,
+    /// The part of `starting` whose preparation thread has not returned.
+    setups: BTreeMap<Uuid, setup_watch::ActiveSetup>,
     transfers: BTreeSet<Uuid>,
     preparing: BTreeMap<Uuid, Prepare>,
     /// Requests between the eligibility check and job insertion. Each call owns
@@ -1652,150 +1670,6 @@ impl QueueClock {
     }
 }
 
-/// What `start` reserved for a job, owned by the job's setup thread until
-/// the start is settled: the job is Running or refused, or its reservation
-/// was released. If the thread unwinds before that and before the job's
-/// unit may have been spawned (`Inner::launching`), dropping this puts the
-/// job back in the queue, so a panic cannot hold a workspace, permits and
-/// CPUs until restart. Once a unit may exist it keeps the reservation
-/// instead, since requeuing could run the job twice.
-struct PendingStart {
-    runner: Runner,
-    id: Uuid,
-    workspace: String,
-    base: bool,
-    /// The job as dispatch found it and the workspace's rotation before
-    /// `start`. `None` once settled.
-    undo: Option<(Job, Option<u64>)>,
-}
-
-impl PendingStart {
-    /// Undo the dispatch: release the reservation and put the job back in
-    /// the queue with its CPUs, setup time and workspace rotation as they
-    /// were and its queue clock running again, giving back the writer slot
-    /// of a warm build.
-    /// `reason` is why the start failed. The job is not dispatched again
-    /// before a delay that doubles with each consecutive failure, up to
-    /// `START_RETRY_MAX_MS` (see `StartRetry`), so a failure that persists (a full disk, say) does not
-    /// redo the whole setup on every scheduler pass.
-    fn requeue(&mut self, inner: &mut Inner, reason: &str) {
-        let Some((job, rotation)) = self.undo.take() else {
-            return;
-        };
-        inner.starting.remove(&self.id);
-        inner.reserved.remove(&self.workspace);
-        match rotation {
-            Some(previous) => inner.rotation.insert(self.workspace.clone(), previous),
-            None => inner.rotation.remove(&self.workspace),
-        };
-        if self.base {
-            if inner.writer == Some(self.id) {
-                inner.writer = None;
-            }
-            #[cfg(target_os = "linux")]
-            inner.cache_fills.remove(&self.id);
-        }
-        // `start` stopped the queue-wait clock, which this job shares with
-        // its copies, keeping the wait accrued until then. It runs again
-        // from now: the failed attempt's setup time is not queue wait.
-        let now = self.runner.now();
-        job.resume_queue_wait(now);
-        inner.jobs.insert(self.id, job);
-        let retry = inner.start_retries.entry(self.id).or_default();
-        let first = retry.delay_ms == 0;
-        retry.delay_ms = if first {
-            START_RETRY_MS
-        } else {
-            retry.delay_ms.saturating_mul(2).min(START_RETRY_MAX_MS)
-        };
-        retry.not_before_ms = now.saturating_add(retry.delay_ms);
-        // One warning when the job starts failing and whenever the reason
-        // changes; repeats of the same failure are logged at debug.
-        if first || retry.reason != reason {
-            tracing::warn!(job_id = %self.id, reason, retry_in_ms = retry.delay_ms, "job start failed; the job stays queued and is retried");
-            retry.reason = reason.to_owned();
-        } else {
-            tracing::debug!(job_id = %self.id, reason, retry_in_ms = retry.delay_ms, "job start failed again");
-        }
-    }
-    /// The start is settled; there is nothing left to undo.
-    fn settled(&mut self) {
-        self.undo = None;
-    }
-}
-
-impl Drop for PendingStart {
-    fn drop(&mut self) {
-        if self.undo.is_none() {
-            return;
-        }
-        let runner = self.runner.clone();
-        let mut inner = runner
-            .core
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inner.starting.contains(&self.id) {
-            return;
-        }
-        // Once its unit may have been spawned (`launching`), requeuing the
-        // job could run it twice, so its reservation is kept instead.
-        if inner.launching.contains(&self.id) {
-            tracing::error!(job_id = %self.id, "job start unwound during launch; its reservation is kept");
-            return;
-        }
-        if inner
-            .jobs
-            .get(&self.id)
-            .is_some_and(|job| job.state == JobState::Queued)
-        {
-            self.requeue(&mut inner, "job start unwound");
-            return;
-        }
-        // Cancelled or withdrawn while being set up (its terminal is saved),
-        // then the setup unwound: there is nothing to requeue, but its
-        // reservation goes, as when a launch finds the job ended.
-        tracing::error!(job_id = %self.id, "job start unwound after the job ended; its reservation is released");
-        inner.starting.remove(&self.id);
-        inner.reserved.remove(&self.workspace);
-        let request = self.undo.take().and_then(|(job, _)| job.request);
-        if let (true, Some(request)) = (self.base, request) {
-            if let Err(error) = runner.finish_base(&mut inner, &request, false, None) {
-                tracing::error!(job_id = %self.id, %error, "warm build bookkeeping failed");
-            }
-        }
-    }
-}
-
-/// The first delay before a job whose start failed is dispatched again; it
-/// doubles with each consecutive failure up to `START_RETRY_MAX_MS`.
-const START_RETRY_MS: u64 = 1000;
-const START_RETRY_MAX_MS: u64 = 60_000;
-
-/// The bounds on the `retry_after_ms` hint a capacity refusal carries, in
-/// milliseconds. The hint reports the median recent queue wait, so a caller
-/// waits as long as jobs are usually waiting instead of guessing.
-///
-/// The floor is one backoff step of a job whose start failed
-/// (`START_RETRY_MS`): a job that arrives while another is still being set up
-/// waits for that setup before it can start, so a hint below it would send the
-/// caller back before anything could free the capacity it is waiting for. The
-/// ceiling is `START_RETRY_MAX_MS`, the longest the runner itself backs off
-/// before retrying a failed start: a median past it says the queue is not
-/// clearing on any schedule the runner observes, and a longer hint would keep a
-/// caller waiting while its own deadline drains instead of letting it decide.
-const CAPACITY_RETRY_MIN_MS: u64 = START_RETRY_MS;
-const CAPACITY_RETRY_MAX_MS: u64 = START_RETRY_MAX_MS;
-
-/// Retry state of a queued job whose last start attempt failed.
-#[derive(Default)]
-struct StartRetry {
-    /// Runner clock time before which dispatch does not start the job.
-    not_before_ms: u64,
-    delay_ms: u64,
-    reason: String,
-}
-
 /// How far catalog writes got, by snapshot generation.
 #[derive(Default)]
 struct CatalogWritten {
@@ -1833,6 +1707,9 @@ struct Core {
     /// Admission/prepare take this before claiming state, never while holding inner.
     reserve_restore: Mutex<()>,
     tenant_events: Option<Arc<crate::tenant::EventLog>>,
+    /// Why no job is accepted while a stopped preparation still runs. It has a
+    /// lock of its own, so admission checks can read it with any lock held.
+    setup_overdue: Mutex<Option<String>>,
     #[cfg(target_os = "linux")]
     guest_disk: Mutex<Option<(std::time::Instant, motor_protocol::GuestDisk)>>,
     /// Set while a tenant VM queues no fills for want of a write key, so the
@@ -3018,6 +2895,7 @@ impl Runner {
                 #[cfg(unix)]
                 publishing: Mutex::new(publishing_state),
                 tenant_events,
+                setup_overdue: Mutex::default(),
                 tenant_fills_off_logged: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 tenant_fills_off_logs: std::sync::atomic::AtomicUsize::new(0),
@@ -3069,6 +2947,7 @@ impl Runner {
                     refreshed_ms: None,
                     reserved: BTreeMap::new(),
                     starting: BTreeSet::new(),
+                    setups: BTreeMap::new(),
                     transfers: BTreeSet::new(),
                     preparing: BTreeMap::new(),
                     admitting: BTreeMap::new(),
@@ -3289,6 +3168,7 @@ impl Runner {
 
     fn start_background_scheduler(&self) {
         self.start_background_maintenance();
+        self.start_setup_watch();
         let weak = Arc::downgrade(&self.core);
         std::thread::spawn(move || loop {
             let Some(core) = weak.upgrade() else {
@@ -4390,6 +4270,9 @@ impl Runner {
                 .eviction_retry_after
                 .remove(&paths::host_path(&self.core.config, key));
         }
+        if let Err(error) = self.core.trees.adopt_interrupted(&source, &destination) {
+            tracing::error!(%donor, %error, "cannot mark an adopted checkout for its reset");
+        }
         tracing::info!(%donor, workspace = %caller, "forked checkout adopted");
         Ok(())
     }
@@ -4907,6 +4790,8 @@ impl Runner {
             Some((RefusalReason::RunnerDraining, detail))
         } else if self.admission_closed(inner) {
             Some((RefusalReason::RunnerDraining, "runner is draining".into()))
+        } else if let Some(detail) = self.setup_overdue() {
+            Some((RefusalReason::RunnerFull, detail))
         } else if (!self.core.config.windows_instance()
             && self.deleting(
                 inner,
@@ -6787,6 +6672,7 @@ impl Runner {
             job.terminal_ended(Outcome::Cancelled, self.now());
             job.state = JobState::Tombstone;
             self.save(job)?;
+            self.stop_setup(&mut inner, id);
             tracing::info!(job_id = %id, elapsed_ms = elapsed_ms(), "cancel recorded before start");
         }
         Ok(())
@@ -8258,7 +8144,8 @@ impl Runner {
     }
 
     fn dispatch(&self, inner: &mut Inner, now: u64) -> io::Result<Option<Uuid>> {
-        if inner.restoring_reserve || self.admission_closed(inner) {
+        if inner.restoring_reserve || self.admission_closed(inner) || self.setup_overdue().is_some()
+        {
             return Ok(None);
         }
         if self.ensure_admission_ownership().is_err() {
@@ -8479,6 +8366,7 @@ impl Runner {
         let cpus = queued_job.cpus.clone();
         inner.jobs.insert(id, queued_job);
         inner.starting.insert(id);
+        self.begin_setup(inner, id, setup_ms);
         inner.reserved.insert(
             paths::request(&r).caller_workspace_key.text().clone(),
             Reservation {
@@ -8557,7 +8445,7 @@ impl Runner {
             if !runner.persist_setup(&setup, &mut pending) {
                 return;
             }
-            let prepared = runner.setup(&mut setup);
+            let prepared = runner.controlled_setup(&mut setup);
             if let Err(error) = runner.launch(setup, prepared, &mut pending) {
                 tracing::error!(job_id = %id, %error, "job launch failed");
             }
@@ -8615,6 +8503,7 @@ impl Runner {
                     inner
                         .reserved
                         .remove(paths::request(&s.request).caller_workspace_key.text());
+                    inner.setups.remove(&s.id);
                     if s.base {
                         if let Err(error) = self.finish_base(&mut inner, &s.request, false, None) {
                             tracing::error!(job_id = %s.id, %error, "warm build bookkeeping failed");
@@ -8857,6 +8746,8 @@ impl Runner {
                         || error.to_string().contains(": windows_slot_busy:")
                     {
                         (RefusalReason::RunnerFull, None)
+                    } else if let Some(detail) = setup_watch::limit_detail(&error) {
+                        (RefusalReason::WorkspaceSetupFailed, Some(detail))
                     } else {
                         (
                             RefusalReason::WorkspaceSetupFailed,

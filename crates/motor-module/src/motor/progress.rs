@@ -1,4 +1,6 @@
-use motor_protocol::{Progress, ProgressPhase, ProgressWaitingOn, QueueStatus, StreamRecord, Uuid};
+use motor_protocol::{
+    Progress, ProgressPhase, ProgressWaitingOn, QueueStatus, SetupProgress, StreamRecord, Uuid,
+};
 use std::{
     future::Future,
     io,
@@ -15,6 +17,15 @@ use tokio::{
 
 pub(crate) const UPDATE_INTERVAL: Duration = Duration::from_secs(10);
 const PLACEMENT_DETAIL_MAX_BYTES: usize = 120;
+/// A long preparation step says that it still runs, but not more often.
+const PREPARE_REPEAT: Duration = Duration::from_secs(60);
+
+/// The phase of a job that has its machine and whose checkout is being
+/// prepared there. The shared types don't name this phase yet, so it travels
+/// under its future name. Its detail is the step alone.
+pub(crate) fn prepare_phase() -> ProgressPhase {
+    ProgressPhase::Unknown("prepare".into())
+}
 
 #[derive(Clone)]
 struct Phase {
@@ -122,6 +133,11 @@ enum QueueState {
     /// No queue status has arrived.
     Unreported,
     Waiting(QueueWait),
+    /// The runner took the job from the queue and prepares its checkout.
+    Preparing {
+        step: String,
+        began: Instant,
+    },
     /// The job started; later heartbeats are not queue waits.
     Started,
 }
@@ -313,6 +329,31 @@ impl Reporter {
         })
     }
 
+    /// Records what one heartbeat says. A job being prepared is still queued in
+    /// the runner's status, so its preparation comes first.
+    pub(crate) fn heartbeat(&self, status: Option<&QueueStatus>, setup: Option<&SetupProgress>) {
+        let Some(setup) = setup else {
+            if let Some(status) = status {
+                self.queue_status(status);
+            }
+            return;
+        };
+        self.queue.send_if_modified(|current| match current {
+            QueueState::Started => false,
+            QueueState::Preparing { step, .. } if *step == setup.step => false,
+            _ => {
+                let now = Instant::now();
+                *current = QueueState::Preparing {
+                    step: setup.step.clone(),
+                    began: now
+                        .checked_sub(Duration::from_millis(setup.elapsed_ms))
+                        .unwrap_or(now),
+                };
+                true
+            }
+        });
+    }
+
     /// Records the queue status from a heartbeat. Only a change in what the
     /// job waits on wakes the forwarder, so repeated heartbeats send nothing.
     pub(crate) fn queue_status(&self, status: &QueueStatus) {
@@ -353,6 +394,13 @@ impl Reporter {
         if let Some(jobs_ahead) = wait.jobs_ahead {
             record = record.with_jobs_ahead(jobs_ahead);
         }
+        self.about_job(record)
+    }
+
+    fn prepare_record(&self, step: &str, began: Instant) -> StreamRecord {
+        let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let record = Progress::new(prepare_phase(), elapsed, Some(step.into()))
+            .unwrap_or_else(|_| Progress::new(prepare_phase(), elapsed, None).unwrap());
         self.about_job(record)
     }
 
@@ -430,6 +478,7 @@ impl Reporter {
         let mut queue_since: Option<Instant> = None;
         let mut queue_done = false;
         let mut last_queue_wait: Option<QueueWait> = None;
+        let mut last_prepare: Option<(String, Instant)> = None;
         let mut upload_sample: Option<(Instant, u64, bool)> = None;
         tokio::pin!(future);
         let result = loop {
@@ -473,7 +522,9 @@ impl Reporter {
                 last_queue_wait = None;
             }
             // Report once per change of what the job waits on, never on a timer:
-            // an unchanged wait repeats nothing unless Upload replaced it.
+            // an unchanged wait repeats nothing unless Upload replaced it. A
+            // preparation step repeats, because it can take many minutes.
+            let mut prepare_due = None;
             if let Some(since) = queue_since {
                 let state = queue.borrow_and_update().clone();
                 match state {
@@ -482,6 +533,19 @@ impl Reporter {
                     {
                         pending_display = Some(self.queue_record(&wait, since));
                         last_queue_wait = Some(wait);
+                        last_prepare = None;
+                    }
+                    QueueState::Preparing { step, began } => {
+                        let due = last_prepare
+                            .as_ref()
+                            .filter(|(last, _)| *last == step)
+                            .map(|(_, at)| *at + PREPARE_REPEAT);
+                        if due.is_none_or(|due| Instant::now() >= due) {
+                            pending_display = Some(self.prepare_record(&step, began));
+                            last_queue_wait = None;
+                            last_prepare = Some((step, Instant::now()));
+                        }
+                        prepare_due = last_prepare.as_ref().map(|(_, at)| *at + PREPARE_REPEAT);
                     }
                     QueueState::Started => {
                         queue_done = true;
@@ -507,6 +571,12 @@ impl Reporter {
             let timer = async {
                 match deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let prepare_timer = async {
+                match prepare_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
                     None => std::future::pending().await,
                 }
             };
@@ -553,6 +623,7 @@ impl Reporter {
                         }
                     }
                 }
+                _ = prepare_timer => {}
                 _ = timer => {
                     last_tick = Some(Instant::now());
                     let phase = phase.as_ref().unwrap();

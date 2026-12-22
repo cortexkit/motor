@@ -13,7 +13,6 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Component, Path, PathBuf},
-    process::Stdio,
     sync::Mutex,
 };
 
@@ -639,20 +638,9 @@ fn privileged(action: &str, state: &Path, id: Uuid, plan: Option<&Plan>) -> io::
         };
     }
     let mut command = crate::permissions::seal_command(action, state, id)?;
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let sent = if let Some(plan) = plan {
-        let bytes = serde_json::to_vec(plan)?;
-        child.stdin.take().unwrap().write_all(&bytes)
-    } else {
-        drop(child.stdin.take());
-        Ok(())
-    };
-    let output = child.wait_with_output()?;
-    sent?;
+    let input = plan.map(serde_json::to_vec).transpose()?;
+    let output =
+        crate::setup_control::output_with_input(&mut command, input.as_deref().unwrap_or(&[]))?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "source {action}: {}",

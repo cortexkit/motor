@@ -43,7 +43,7 @@ pub(super) fn prepare(shared: &Path, private: &Path, commits: &[String]) -> io::
                     if error.kind() == io::ErrorKind::WouldBlock
                         && started.elapsed() < Duration::from_secs(30) =>
                 {
-                    std::thread::sleep(Duration::from_millis(25))
+                    crate::setup_control::pause(Duration::from_millis(25))?
                 }
                 Err(error) => {
                     return Err(io::Error::other(format!(
@@ -160,7 +160,7 @@ fn git_revision(directory: &Directory, bare: bool, revision: &str) -> io::Result
             Ok(())
         });
     }
-    let output = command.output()?;
+    let output = crate::setup_control::output(&mut command)?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -184,6 +184,7 @@ fn clone_tree(source: Directory, destination: &Path) -> io::Result<()> {
         destination: destination.to_path_buf(),
     }];
     while let Some(frame) = stack.last_mut() {
+        crate::setup_control::check()?;
         let Some(entry) = frame.entries.next(&frame.source)? else {
             stack.pop();
             continue;

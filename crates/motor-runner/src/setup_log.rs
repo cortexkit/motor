@@ -49,6 +49,7 @@ pub(crate) fn lock_wait<T>(lock: &'static str, acquire: impl FnOnce() -> T) -> T
 
 /// Keep operation names static so diagnostics never forward uploaded text.
 pub(crate) fn phase<T>(name: &'static str, operation: impl FnOnce() -> T) -> T {
+    let _step = crate::setup_control::enter(name);
     let started = Instant::now();
     let emit = |finished| {
         if let Some(id) = JOB.get() {
@@ -58,6 +59,7 @@ pub(crate) fn phase<T>(name: &'static str, operation: impl FnOnce() -> T) -> T {
                         phase: name.into(),
                         finished,
                         elapsed_ms: started.elapsed().as_millis() as u64,
+                        overdue: None,
                     };
                     if let Err(error) = events.setup(id, phase) {
                         tracing::warn!(%id, kind = ?error.kind(), "cannot persist setup phase");

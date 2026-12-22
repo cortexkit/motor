@@ -1,5 +1,106 @@
 use super::*;
 
+/// Where a checkout is cloned before its `.git` moves into the checkout.
+const CLONE_DIRECTORY: &str = ".motor-clone";
+
+/// Checkouts whose preparation was stopped. A killed step can leave a checkout
+/// in any state: a `.git` without its HEAD, a lock file nobody owns, half of
+/// `node_modules`. The next preparation therefore starts from an empty checkout
+/// and keeps only `target`. The steps that write there recover on their own,
+/// because a runner restart can interrupt them too, and without the build
+/// output the next build of the checkout would start cold.
+///
+/// The marks are files in the runner's state, so they survive a restart.
+impl Trees {
+    fn interrupted_mark(&self, checkout: &Path) -> PathBuf {
+        self.state
+            .join("interrupted-checkouts")
+            .join(name(&checkout.to_string_lossy()))
+    }
+
+    pub(crate) fn mark_interrupted(&self, checkout: &Path) -> io::Result<()> {
+        let mark = self.interrupted_mark(checkout);
+        let directory = mark.parent().expect("marks have a directory");
+        fs::create_dir_all(directory)?;
+        // The path is only there for a person who looks at the file.
+        let mut file = fs::File::create(&mark)?;
+        file.write_all(checkout.to_string_lossy().as_bytes())?;
+        file.sync_all()
+    }
+
+    pub(crate) fn is_interrupted(&self, checkout: &Path) -> bool {
+        self.interrupted_mark(checkout).exists()
+    }
+
+    /// Moves the mark along with a checkout that changed its path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn adopt_interrupted(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.is_interrupted(from) {
+            self.mark_interrupted(to)?;
+            fs::remove_file(self.interrupted_mark(from))?;
+        }
+        Ok(())
+    }
+
+    /// Empties a marked checkout except for `target`.
+    pub(super) fn reset_interrupted(&self, checkout: &Path) -> io::Result<()> {
+        if !self.is_interrupted(checkout) {
+            return Ok(());
+        }
+        tracing::info!(checkout = %checkout.display(), "resetting a checkout whose preparation was stopped");
+        match fs::read_dir(checkout) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let directory = entry.file_type()?.is_dir();
+                    if directory && entry.file_name() == "target" {
+                        continue;
+                    }
+                    crate::setup_control::check()?;
+                    if directory {
+                        fs::remove_dir_all(entry.path())?;
+                    } else {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // A stop from here on marks the checkout again.
+        fs::remove_file(self.interrupted_mark(checkout))
+    }
+}
+
+/// Clones `mirror` to `checkout`, which may hold a `target` directory already.
+/// Git itself clones only to an empty directory.
+pub(super) fn clone_checkout(mirror: &Path, checkout: &Path) -> io::Result<()> {
+    let mirror_text = mirror.to_str().ok_or_else(|| invalid("mirror path"))?;
+    let clone = |destination: &Path| {
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| invalid("workspace path"))?;
+        git(
+            mirror,
+            &[
+                "clone",
+                "--shared",
+                "--no-checkout",
+                mirror_text,
+                destination,
+            ],
+        )
+        .map(drop)
+    };
+    if !checkout.join("target").is_dir() {
+        return clone(checkout);
+    }
+    let temporary = checkout.join(CLONE_DIRECTORY);
+    clone(&temporary)?;
+    fs::rename(temporary.join(".git"), checkout.join(".git"))?;
+    fs::remove_dir(&temporary)
+}
+
 /// Ordinary snapshot directories cannot be repositories: caller-side nested
 /// repositories are excluded or represented by gitlinks. Remove job-created Git
 /// metadata only there, leaving gitlinks and ignored build directories alone.

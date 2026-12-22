@@ -1923,6 +1923,8 @@ struct QueueDisplay {
     upload_at: Option<Instant>,
     started: bool,
     offer_gate_spill: bool,
+    /// The job's stream says what the preparation of its checkout is doing.
+    preparing: bool,
     /// A line about a wait was printed, so the start is worth a line too. A job
     /// that never visibly waited doesn't add one to stderr for scripts to skip.
     announced: bool,
@@ -1956,6 +1958,10 @@ impl QueueDisplay {
         let Some(waiting) = status.waiting_on.as_deref() else {
             return;
         };
+        if self.preparing && waiting == "workspace setup" {
+            // The stream already names the step, which says more.
+            return;
+        }
         let key = (
             waiting.to_owned(),
             status.blocker.as_ref().map(|blocker| blocker.job_id),
@@ -2057,10 +2063,21 @@ impl QueueDisplay {
             }
             ProgressPhase::QueueWait => {
                 self.upload_at = None;
+                self.preparing = false;
                 if let Some(detail) = progress.detail() {
                     self.announced = true;
                     let _ = writeln!(err, "ck motor run: {detail}");
                 }
+            }
+            phase if *phase == crate::motor::progress::prepare_phase() => {
+                self.upload_at = None;
+                self.preparing = true;
+                self.announced = true;
+                let step = progress
+                    .detail()
+                    .map(|step| format!(": {step}"))
+                    .unwrap_or_default();
+                let _ = writeln!(err, "ck motor run: preparing the checkout{step}");
             }
             _ => {}
         }

@@ -92,13 +92,21 @@ impl Motor {
         }
     }
 
-    /// Passes a heartbeat's queue status to the live submission's progress
-    /// reporter, which turns changes into `queue_wait` progress for callers
-    /// that opted in. A job read without a live submission, such as one being
+    /// Passes a heartbeat to the live submission's progress reporter, which
+    /// turns changes into `queue_wait` and `prepare` progress for callers that
+    /// opted in. A job read without a live submission, such as one being
     /// reattached, reports nothing.
-    pub(super) fn report_queue_status(&self, id: Uuid, status: &motor_protocol::QueueStatus) {
+    pub(super) fn report_heartbeat(
+        &self,
+        id: Uuid,
+        status: Option<&motor_protocol::QueueStatus>,
+        setup: Option<&motor_protocol::SetupProgress>,
+    ) {
+        if status.is_none() && setup.is_none() {
+            return;
+        }
         if let Some((_, reporter)) = self.health_progress.lock().unwrap().get(&id) {
-            reporter.queue_status(status);
+            reporter.heartbeat(status, setup);
         }
     }
 

@@ -1997,9 +1997,14 @@ impl Motor {
                             if let Some(id) = job {
                                 match incoming {
                                     Incoming::Frame(Frame::Heartbeat {
-                                        queue_status: Some(status),
+                                        queue_status,
+                                        setup,
                                         ..
-                                    }) => self.report_queue_status(id, status),
+                                    }) => self.report_heartbeat(
+                                        id,
+                                        queue_status.as_ref(),
+                                        setup.as_ref(),
+                                    ),
                                     Incoming::Frame(Frame::Started { .. }) => {
                                         self.report_queue_started(id)
                                     }
@@ -2994,10 +2999,9 @@ impl Motor {
                 Ok(Incoming::Frame(Frame::Heartbeat {
                     queue_wait_ms,
                     queue_status,
+                    setup,
                 })) => {
-                    if let Some(status) = &queue_status {
-                        self.report_queue_status(id, status);
-                    }
+                    self.report_heartbeat(id, queue_status.as_ref(), setup.as_ref());
                     if let Some(owner) = &owner {
                         owner.heartbeat(id, queue_wait_ms, queue_status);
                     }

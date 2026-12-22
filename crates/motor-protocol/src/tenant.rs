@@ -345,6 +345,12 @@ pub struct TenantSetupPhase {
     pub phase: String,
     pub finished: bool,
     pub elapsed_ms: u64,
+    /// Set to true while a preparation that was told to stop is still running.
+    /// The runner then accepts no job and may keep writing to the checkout, so
+    /// the host must not offer it. False says that the preparation returned.
+    /// Absent on reports about single operations, which say nothing about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdue: Option<bool>,
 }
 
 /// The event sequence allocated before a lifecycle connection began. Events at

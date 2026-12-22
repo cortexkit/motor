@@ -528,6 +528,11 @@ define_frames! {
         /// Live lifecycle diagnostics, sent on change and occasionally refreshed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_status: Option<QueueStatus>,
+        /// What the runner is doing to prepare the job, from the moment the
+        /// job got its machine until its command starts. Absence leaves the
+        /// last observation intact.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup: Option<SetupProgress>,
     },
     Withdraw {
         job_id: Uuid,
@@ -722,6 +727,16 @@ pub struct QueueStatus {
     /// Queued jobs the runner will try to start first. Zero means next; absent means unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs_ahead: Option<u32>,
+}
+
+/// The preparation of a job that already has its machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupProgress {
+    /// The current step in words for the caller, such as `installing packages`.
+    /// A client shows it as it is, because later runners may name new steps.
+    pub step: String,
+    /// How long the preparation as a whole has taken so far.
+    pub elapsed_ms: u64,
 }
 
 /// Suppresses unchanged diagnostic payloads without suppressing liveness beats.

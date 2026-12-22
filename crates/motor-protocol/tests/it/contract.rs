@@ -57,6 +57,7 @@ const FRAME_CASES: &[&str] = &[
     "heartbeat-queue-entered",
     "heartbeat-queued",
     "heartbeat-queue-front",
+    "heartbeat-setup",
     "run-queue-state-transcript",
     "withdraw",
     "withdraw-queue-move",
@@ -585,6 +586,7 @@ fn bundle_transcript(prepare: bool, seed: u64) -> (Vec<Frame>, Vec<Vec<u8>>) {
             transcript.push(Frame::Heartbeat {
                 queue_wait_ms: None,
                 queue_status: None,
+                setup: None,
             });
             offset = end;
         }
@@ -654,6 +656,7 @@ fn codec_pins_big_endian_prefix_and_detects_truncation() {
         &Frame::Heartbeat {
             queue_wait_ms: None,
             queue_status: None,
+            setup: None,
         },
     )
     .unwrap();
@@ -663,6 +666,7 @@ fn codec_pins_big_endian_prefix_and_detects_truncation() {
         Some(Frame::Heartbeat {
             queue_wait_ms: None,
             queue_status: None,
+            setup: None,
         })
     );
     assert_eq!(read_frame(&mut &[][..]).unwrap(), None);
@@ -1111,6 +1115,39 @@ fn queue_heartbeat_position_is_additive_in_both_upgrade_orders() {
 }
 
 #[test]
+fn setup_progress_is_additive_in_both_upgrade_orders() {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OldFrame {
+        Heartbeat { queue_wait_ms: Option<u64> },
+    }
+    let new = vector("frames", "heartbeat-setup");
+    let OldFrame::Heartbeat { queue_wait_ms } = serde_json::from_value(new.clone()).unwrap();
+    assert_eq!(queue_wait_ms, None);
+    assert_eq!(
+        serde_json::from_value::<Frame>(new.clone()).unwrap(),
+        Frame::Heartbeat {
+            queue_wait_ms: None,
+            queue_status: None,
+            setup: Some(SetupProgress {
+                step: "installing packages".into(),
+                elapsed_ms: 61_000,
+            }),
+        }
+    );
+    round_trip::<Frame>(&new);
+    assert!(matches!(
+        serde_json::from_value::<Frame>(vector("frames", "heartbeat")).unwrap(),
+        Frame::Heartbeat { setup: None, .. }
+    ));
+
+    let old = serde_json::json!({"phase": "disk admission", "finished": true, "elapsed_ms": 4});
+    let phase: TenantSetupPhase = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(phase.overdue, None);
+    assert_eq!(serde_json::to_value(phase).unwrap(), old);
+}
+
+#[test]
 fn queue_diagnostics_are_optional_and_old_decoders_ignore_them() {
     #[derive(serde::Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
@@ -1130,6 +1167,7 @@ fn queue_diagnostics_are_optional_and_old_decoders_ignore_them() {
             blocker: Some(blocker.clone()),
             jobs_ahead: None,
         }),
+        setup: None,
     };
     let value = serde_json::to_value(&frame).unwrap();
     let OldFrame::Heartbeat { queue_wait_ms } = serde_json::from_value(value.clone()).unwrap();
@@ -1146,6 +1184,7 @@ fn queue_diagnostics_are_optional_and_old_decoders_ignore_them() {
     let plain = serde_json::to_value(Frame::Heartbeat {
         queue_wait_ms: None,
         queue_status: None,
+        setup: None,
     })
     .unwrap();
     assert_eq!(plain, serde_json::json!({"type":"heartbeat"}));
