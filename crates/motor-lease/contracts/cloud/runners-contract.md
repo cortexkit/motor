@@ -1406,10 +1406,10 @@ requests it had to refuse and reserves a host for the one that has waited longes
 - *Retry wait.* A lease refused 503 `no_capacity` that is a waiter gets a `Retry-After` that
   grows with its platform's queue: the number of waiters not yet placed divided by 4, rounded up,
   at least 5 and at most 30 seconds. So a long queue asks about four times a second altogether,
-  and freed room is still found at once. The next waiter in line keeps 5: the one holding the
-  platform's reservation or, while there is none, the oldest one. When the lease was also
-  offered to Boat and refused there, the longer of the two waits is sent, also to the next in
-  line. A client that waits the full time keeps its place, because a waiter lasts 90 seconds.
+  and freed room is still found at once. The waiter holding the platform's reservation and the
+  five oldest waiters keep 5, because the next reservation usually goes to one of them. When the lease was also
+  offered to Boat and refused there, the longer of the two waits is sent, also to those at the
+  front. A client that waits the full time keeps its place, because a waiter lasts 90 seconds.
 - *Binding hints.* A request with a binding `placement_hint` never becomes a waiter. It still
   binds to the hinted host, reserved or not.
 - *Queue key.* A host can refuse a placed job at admission (for example `host_full` when a
