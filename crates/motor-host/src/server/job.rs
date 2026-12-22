@@ -57,7 +57,7 @@ fn tick_step<T, E: Into<anyhow::Error>>(
 /// How often the tick reads every finished job it still keeps, rather than
 /// only the unfinished ones. A server keeps thousands of finished jobs, and
 /// what this pass does for them (dropping returned files an hour after the job
-/// ended, removing closed accounts, repeating a missed release) can wait.
+/// ended, repeating a missed release) can wait.
 const FINISHED_PASS_MS: u64 = 10_000;
 
 /// What this process has already done for finished jobs. Lost on restart,
@@ -357,8 +357,9 @@ impl Runtime {
             {
                 // The guest closes this channel when it shuts down, some time
                 // before the helper reports the VM's exit. Reconnecting then
-                // is expected to fail and has nothing left to deliver: the
-                // job's end is already recorded.
+                // is expected to fail, so it warns nobody and tries less often.
+                // A guest that still answers may have a last report to deliver
+                // before it shuts down, and is asked as often as before.
                 let ending = runtime
                     .host
                     .lock()
@@ -367,12 +368,14 @@ impl Runtime {
                     .leases
                     .get(&job)
                     .is_none_or(|lease| lease.state == LeaseState::Ended);
+                let mut refused = true;
                 let result = (|| -> Result<()> {
                     let mut stream = if ending {
                         runtime.control.ending_job_events(&job)?
                     } else {
                         runtime.control.job_relay(&job, 53)?
                     };
+                    refused = false;
                     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
                     let mut observation = LifecycleStream::default();
                     loop {
@@ -411,7 +414,7 @@ impl Runtime {
                 })();
                 if let Err(error) = result {
                     tracing::debug!(jti = job, %error, "job_lifecycle_detached");
-                    std::thread::sleep(if ending {
+                    std::thread::sleep(if ending && refused {
                         Duration::from_secs(1)
                     } else {
                         Duration::from_millis(100)
@@ -832,13 +835,11 @@ impl Runtime {
         let result = self.host.lock().expect("host lock").retention_tick(now_ms);
         tick_step(&mut failure, "retention", result);
         tick_step(&mut failure, "recoveries", self.tick_recoveries(now_ms));
-        if full_pass {
-            tick_step(
-                &mut failure,
-                "account_removals",
-                self.start_removals(now_ms),
-            );
-        }
+        tick_step(
+            &mut failure,
+            "account_removals",
+            self.start_removals(now_ms),
+        );
         self.tick_balloon(now_ms);
         if let Some(error) = failure {
             return Err(error);

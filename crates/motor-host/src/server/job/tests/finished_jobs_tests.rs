@@ -39,6 +39,18 @@ fn retain(runtime: &Runtime, finished: usize, live: usize, now: u64) {
             .unwrap(),
         );
     }
+    // Its last job ended a minute ago, so its removal has a day to wait.
+    let closed = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let last = job_id(finished + live - 1);
+    next.leases.get_mut(&last).unwrap().claims.sub = closed.into();
+    next.closed.insert(
+        closed.into(),
+        crate::closure::ClosedTenant {
+            sub: closed.into(),
+            since_ms: now,
+            ..Default::default()
+        },
+    );
     host.save(next).unwrap();
 }
 

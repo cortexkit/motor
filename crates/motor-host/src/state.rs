@@ -289,6 +289,9 @@ pub struct Host {
     pub(crate) stopping: std::collections::BTreeSet<String>,
     /// When the next billing-record retention pass is due; see `retention_tick`.
     pub(crate) retention_due_ms: u64,
+    /// For a closed account, one of its jobs whose results are still kept for
+    /// reattaches; see `removals_due`.
+    pub(crate) removal_waits_on: BTreeMap<String, String>,
     storage: advertise::StorageLatch,
     /// The capacity file as last read, `None` while it is missing or invalid.
     capacity: Option<crate::capacity::Capacity>,
@@ -354,6 +357,7 @@ impl Host {
             provider_managed: false,
             stopping: Default::default(),
             retention_due_ms: 0,
+            removal_waits_on: BTreeMap::new(),
             storage: Default::default(),
             capacity: None,
             advert: BTreeMap::new(),

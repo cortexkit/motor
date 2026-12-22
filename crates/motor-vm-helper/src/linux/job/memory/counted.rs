@@ -8,13 +8,17 @@
 //! copies of private file pages, a few MiB in total. Counting only those
 //! few pages and subtracting them gives the figure `smaps` would.
 //!
-//! This holds only for a mapping known to be guest RAM. `smaps` alone shows the
-//! `nr` flag that identifies it, so one full reading per process finds the
-//! mappings, and each later one checks in `maps` that they are still there
-//! unchanged. Whatever cannot be shown to hold yields `None`, and the caller
-//! reads `smaps` again. Where the reads race with the process or the kernel
-//! can't tell whose a page is, the result is too high, never too low: this
-//! figure picks the VM to stop when the host runs out of memory.
+//! This holds only for a mapping known to be guest RAM. Firecracker maps guest
+//! RAM with MAP_NORESERVE and its own memory without it. `smaps` shows that as
+//! the flag `nr`, but no cheaper file does. So one full reading per process
+//! finds the mappings, and each later one checks in `maps` that they are still
+//! there unchanged. Whatever cannot be shown to hold yields `None`, and the
+//! caller reads `smaps` again.
+//!
+//! This figure picks the VM to stop when the host runs out of memory, so an
+//! error must not make it low. A page the kernel can't show to be the VMM's own
+//! counts as guest RAM, and so does memory the VMM takes during the reading.
+//! Only memory it gives back in that instant, a few pages, is missed.
 use super::*;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
