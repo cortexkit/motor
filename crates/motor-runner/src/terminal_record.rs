@@ -68,7 +68,8 @@ pub(crate) fn bound(terminal: &mut TerminalRecord) -> io::Result<()> {
 
     // These reports are optional, not partial reports: dropping them preserves
     // the distinction between unavailable metadata and an empty/unchanged tree.
-    // Refusal details go last because their producer already caps them at 1 KiB.
+    // Refusal details and pipeline exit codes go last because their producers
+    // already cap them, at 1 KiB and at 64 codes.
     // The runner does not produce hosted metadata (placement and billing);
     // neither exit status nor billing may be sacrificed to retain optional
     // diagnostics.
@@ -89,8 +90,8 @@ pub(crate) fn bound(terminal: &mut TerminalRecord) -> io::Result<()> {
     drop_if_needed!(git_state_changed);
     drop_if_needed!(tree_hash);
     drop_if_needed!(oom_kill);
-    drop_if_needed!(pipestatus);
     drop_if_needed!(refusal_detail);
+    drop_if_needed!(pipestatus);
     if bytes > TERMINAL_BYTES {
         return Err(invalid("terminal execution facts exceed frame budget"));
     }
