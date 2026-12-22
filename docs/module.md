@@ -964,10 +964,12 @@ When ck-motor restarts, a job whose command provably never started continues as
 the same job: ck-motor queues it again and uploads the snapshot it captured at
 submission. This covers jobs not yet sent to a server or runner, and Linux jobs
 whose server confirms the upload was cut before the command started. A cancel
-that arrived first still cancels the job. If the job's queue-wait budget has run
-out, or ck-motor can no longer read the saved request or the snapshot's commits,
-the job ends `lost_to_restart` and can be resubmitted safely. A job that may have
-started is never sent again. If `ck motor run` loses its connection because
+that arrived first still cancels the job. If a job that was only waiting for a
+server uses up its queue-wait budget, it ends `queue_wait_exceeded`, including
+when the budget expired before ck-motor returned. If ck-motor cannot requeue
+the job or read the saved request or snapshot, it ends `lost_to_restart` and
+can be resubmitted safely. A job that may have started is never sent again.
+If `ck motor run` loses its connection because
 ck-motor restarted, it waits up to 60 seconds for ck-motor to return and
 reattaches. If that fails, it prints the attach command.
 
