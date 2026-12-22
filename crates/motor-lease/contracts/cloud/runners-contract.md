@@ -1347,11 +1347,12 @@ Capacity snapshots do not lock hosts or VMs.
 large request can keep losing to smaller ones. To bound that, the placement object remembers
 requests it had to refuse and reserves a host for the one that has waited longest.
 
-- *Waiter.* A request without a binding hint that is refused 503 `no_capacity` while some host
-  is *eligible* for it becomes a waiter. Eligible means the host passes every selection check
-  except the effective free vCPU and memory fit: role, status, platform, health, generation,
-  `explicit_only`, draining, the drain bound, and the job ceilings `max_job_vcpus` and
-  `max_job_mem_mib`. The placement object stores
+- *Waiter.* A request without a binding hint that is refused 503 `no_capacity` becomes a waiter
+  while some host *could serve* it: a host that passes the lasting checks, which are role, status,
+  platform, `explicit_only`, the account list, `avoid_host`, `exclude_hosts` and the job ceilings
+  `max_job_vcpus` and `max_job_mem_mib`. Draining, the drain bound, a failed health check, a silent
+  host and an old generation don't matter here, so a waiter keeps its age while every host is in
+  maintenance. The placement object stores
   `{job_id, platform, vcpus, mem_mib, first_refused_ms, last_seen_ms}`. A retry of the same
   `job_id` refreshes `last_seen_ms` and keeps `first_refused_ms`. The record is removed when the
   job is placed, or when 90 seconds pass with no retry. At most 256 waiters are kept; when the
@@ -1362,10 +1363,13 @@ requests it had to refuse and reserves a host for the one that has waited longes
   the same identity (`job_id`, or `(tenant, queue_key)`), it is removed, which ends a
   reservation it holds. When the workspace is free again the request is placed by the normal
   rules, or becomes a new waiter if it is then refused for capacity.
-- *Reservation.* When the oldest waiter of a platform (lowest `first_refused_ms`, then bytewise
-  `job_id`) has waited at least 120,000 ms and that platform has no reservation, it reserves one
-  eligible host. The chosen host has the smallest memory shortfall (`mem_mib` minus effective
-  free memory, floored at 0), then the smallest vCPU shortfall, then the bytewise lowest host id.
+- *Reservation.* A host is *eligible* for a waiter when it could serve it and is also healthy,
+  heard from within 60 seconds, on its current generation, not draining and within its drain
+  bound. When a platform has no reservation, its oldest waiter (lowest `first_refused_ms`, then
+  bytewise `job_id`) that has waited at least 120,000 ms and has an eligible host reserves one.
+  Older waiters with no eligible host are skipped and keep their age. The chosen host has the
+  smallest memory shortfall (`mem_mib` minus effective free memory, floored at 0), then the
+  smallest vCPU shortfall, then the bytewise lowest host id.
   A platform has at most one reservation at a time. The placement object checks this whenever it
   answers a placement, in the same transaction.
 - *Effect.* While a host is reserved, only its waiter may be placed there. Every other request
