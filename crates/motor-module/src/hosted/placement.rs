@@ -274,22 +274,26 @@ mod tests {
             let mut terminal = motor_protocol::TerminalRecord::new(
                 Uuid::now_v7(),
                 motor_protocol::Outcome::Exit { code: 0 },
-                1000,
+                85_000,
                 0,
                 0,
             );
             terminal.refusal_detail = detail.map(str::to_owned);
-            serde_json::to_value(Finish::from_terminal(&terminal, 60)).unwrap()
+            serde_json::to_string(&Finish::from_terminal(&terminal, 100)).unwrap()
         };
         let evidence = |probe: &str| {
             format!("rule=retained_exit; io[stall_ms=1] machine[steal_permille_since_boot=5,steal_permille_during_job=unavailable,probe_us={probe}] ExecMainCode=0")
         };
+        // The broker compares a repeated report byte for byte.
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../motor-lease/contracts/cloud/cpu-probe.json"
+        ))
+        .unwrap();
         assert_eq!(
             body(Some(&evidence("81234/80990"))),
-            json!({"outcome": "exit", "run_ms": 1000,
-                "cpu_probe": {"wall_us": 81234, "cpu_us": 80990}})
+            vectors["finished"]["request"]["body_bytes"]
         );
-        let without = json!({"outcome": "exit", "run_ms": 1000});
+        let without = r#"{"outcome":"exit","run_ms":85000}"#;
         for probe in ["unavailable", "0/80990", "81234/0", "81234", "81234/x"] {
             assert_eq!(body(Some(&evidence(probe))), without, "{probe}");
         }

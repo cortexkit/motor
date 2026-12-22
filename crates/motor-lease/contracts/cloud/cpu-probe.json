@@ -1,0 +1,92 @@
+{
+  "note": "TEST-ONLY bytes from the broker with an in-memory Boat. Client Authorization is omitted; seeds reproduce the keys.",
+  "key_id": "runner_2026_10",
+  "test_only_job_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "test_only_requester_seed_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "test_only_machine_seed_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "test_only_host_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "clock_ms": 1900000000123,
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "missing_member": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases/019e4567-89ab-7cde-8012-3456789abcd1/finish",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "outcome": "exit",
+        "run_ms": 85000,
+        "cpu_probe": {
+          "wall_us": 81234
+        }
+      },
+      "body_bytes": "{\"outcome\":\"exit\",\"run_ms\":85000,\"cpu_probe\":{\"wall_us\":81234}}"
+    },
+    "reply": {
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": "bad_request",
+        "field": "cpu_probe.cpu_us"
+      },
+      "body_bytes": "{\"error\":\"bad_request\",\"field\":\"cpu_probe.cpu_us\"}"
+    }
+  },
+  "finished": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases/019e4567-89ab-7cde-8012-3456789abcd1/finish",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "outcome": "exit",
+        "run_ms": 85000,
+        "cpu_probe": {
+          "wall_us": 81234,
+          "cpu_us": 80990
+        }
+      },
+      "body_bytes": "{\"outcome\":\"exit\",\"run_ms\":85000,\"cpu_probe\":{\"wall_us\":81234,\"cpu_us\":80990}}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd1",
+        "settled_vcpu_ms": 180000,
+        "released_vcpu_ms": 20000
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd1\",\"settled_vcpu_ms\":180000,\"released_vcpu_ms\":20000}"
+    }
+  },
+  "repeated": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases/019e4567-89ab-7cde-8012-3456789abcd1/finish",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "outcome": "exit",
+        "run_ms": 85000,
+        "cpu_probe": {
+          "wall_us": 81234,
+          "cpu_us": 80990
+        }
+      },
+      "body_bytes": "{\"outcome\":\"exit\",\"run_ms\":85000,\"cpu_probe\":{\"wall_us\":81234,\"cpu_us\":80990}}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd1",
+        "settled_vcpu_ms": 180000,
+        "released_vcpu_ms": 20000
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd1\",\"settled_vcpu_ms\":180000,\"released_vcpu_ms\":20000}"
+    }
+  }
+}

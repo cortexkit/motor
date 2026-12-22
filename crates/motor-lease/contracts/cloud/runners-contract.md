@@ -715,20 +715,32 @@ reply listing the job in `ignored` and the refusal of its usage report.
 
 Boat placements only (nothing inside a Boat sandbox signs to the broker, so ck-motor reports the
 end). Authentication and release's D1 claim check run first: an unknown, claim-only or other
-tenant's job is 404 `job_unknown`. The body is exactly `{outcome, run_ms}` with JSON Content-Type;
+tenant's job is 404 `job_unknown`. The body is exactly `{outcome, run_ms}`, or
+`{outcome, run_ms, cpu_probe}`, with JSON Content-Type;
 `outcome` is `exit`, `signal`, `timeout`, `cancelled` or `lost`, and `run_ms` a non-negative safe
-integer of at most `max_s × 1000`. Anything else is 400 `bad_request`. Then, in order:
+integer of at most `max_s × 1000`. `cpu_probe` is exactly `{wall_us, cpu_us}`, two positive safe
+integers. Anything else is 400 `bad_request`. Then, in order:
 
 1. A job not placed on a Boat sandbox: 404 `job_unknown`.
 2. A job settled as `lost`: 409 `sandbox_lost`.
-3. A job settled by an earlier finish: the identical canonical body (`{outcome, run_ms}` in that
-   order) returns the original 200 reply; any other body gives 409 `usage_conflict`. Settled any
+3. A job settled by an earlier finish: the identical canonical body (`{outcome, run_ms}`, then
+   `cpu_probe` if sent, in that order) returns the original 200 reply; any other body gives 409 `usage_conflict`. Settled any
    other way: 409 `job_settled`.
 4. Otherwise settle on the broker clock (see [Boat placements](#boat-placements)) with reason
-   `finished`, record `outcome` and `run_ms` as untrusted facts, and rewrite the key file empty.
+   `finished`, record `outcome`, `run_ms` and `cpu_probe` as untrusted facts, and rewrite the key
+   file empty.
 
-Success is **200** with exactly `{job_id, settled_vcpu_ms, released_vcpu_ms}`. `run_ms` never
-affects the amount.
+Success is **200** with exactly `{job_id, settled_vcpu_ms, released_vcpu_ms}`. Neither `run_ms` nor
+`cpu_probe` affects the amount.
+
+`cpu_probe` says how fast one core of the sandbox was: ck-motor times one fixed calculation once per
+job, right before the command starts. `wall_us` is the elapsed time in microseconds, `cpu_us` the
+processor time the calculation got. A smaller number means a faster core; a `wall_us` well above
+`cpu_us` means that the core was busy with something else. A client leaves it out when it did not
+measure, for example for a job that never started. A missing reading means "not measured", never
+"fast". The reading comes from inside the sandbox, so the broker may use it only to decide whether it
+books that sandbox again. Today the broker only records it.
+`test-vectors/runners/cpu-probe.json` records exact request and reply bytes.
 
 ### GET /v1/tenant
 
@@ -1459,6 +1471,9 @@ requests it had to refuse and reserves a host for the one that has waited longes
     placement. A later request with the same key within those 30 minutes becomes the waiter
     again with the original `first_refused_ms`. After 30 minutes, or once the record is
     dropped as the oldest of 256, the key starts a new waiter.
+  - The same holds when the job gets a Boat sandbox, ready or still starting (202
+    `provisioning`), except that a reservation it holds ends at once. If that sandbox never
+    starts, the job's next request that reaches the queue finds its old place.
   - If the waiter held the platform's reservation when it was placed, the reservation is not
     released at placement. It ends when a heartbeat from the reserved host lists the placed
     job (any state), when 120 seconds pass after the placement with neither such a heartbeat
