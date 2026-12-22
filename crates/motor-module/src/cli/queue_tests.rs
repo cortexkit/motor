@@ -283,7 +283,7 @@ fn queued_gate_hint_preserves_broker_advice() {
         (
             "an earlier job on this checkout; a time limit of 1 hour or less can start sooner",
             true,
-            "ck motor run: queued: waiting for an earlier job on this checkout; a time limit of 1 hour or less can start sooner; --allow-spill can start sooner\n",
+            "ck motor run: queued: waiting for an earlier job on this checkout; a time limit of 1 hour or less with --allow-spill can start sooner\n",
         ),
         (
             "a free Linux server (the broker has no free capacity)",

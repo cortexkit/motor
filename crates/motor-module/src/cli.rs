@@ -2018,13 +2018,18 @@ impl QueueDisplay {
             None => waiting.to_owned(),
         };
         self.announced = true;
-        let advice =
-            if self.offer_gate_spill && status.blocker.is_none() && linux_lease_wait(waiting) {
-                "; --allow-spill can start sooner"
-            } else {
-                ""
-            };
-        let _ = writeln!(err, "ck motor run: queued: waiting for {detail}{advice}");
+        let mut detail = detail;
+        if self.offer_gate_spill && status.blocker.is_none() && linux_lease_wait(waiting) {
+            // A job over the overflow limits needs both the smaller request and
+            // the flag, so they form one piece of advice.
+            match detail.strip_suffix(" can start sooner") {
+                Some(limits) => {
+                    detail = format!("{limits} with --allow-spill can start sooner");
+                }
+                None => detail.push_str("; --allow-spill can start sooner"),
+            }
+        }
+        let _ = writeln!(err, "ck motor run: queued: waiting for {detail}");
     }
 
     fn progress(&mut self, progress: &Progress, err: &mut dyn Write) {
