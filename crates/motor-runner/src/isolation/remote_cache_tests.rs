@@ -139,7 +139,7 @@ fn rendered_argv(
 /// Each of the four rendered fill cases now uses the 24 GiB floor for
 /// `MemoryMax` and `/dev/shm`; every other argument is unchanged.
 const REMOTE_PINNED_SHA256: &str =
-    "658c9e7fbe39a465a639d41c7575117c6e1ddacd3cf82d810d89df4bd0f61056";
+    "bea6573e18e3650030f04054fb26c10c32fd2b653be86d723ab7bc47d82b56e8";
 
 /// Every unit kind, rendered with and without forwarders: only forwarder starts
 /// and active-tool statistics change. Forwarders start right after the gate; with no
