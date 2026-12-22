@@ -155,13 +155,13 @@ Linux gate submissions take host-only leases unless explicitly opted in with
 `ck motor run --allow-spill`. They carry the same `run.gate_job` mark through motor-host. The mark
 does not affect broker placement. Each tenant VM has its own runner and queue,
 so priority can reorder only that tenant's jobs, never another tenant's jobs.
-Explicit repository routes still take precedence. Gates retain their 30-minute
+Explicit repository routes still take precedence. Gates have a 4-hour
 queue budget; `no_host_fits` returns a typed refusal rather than sending the job
 to a direct runner.
 Hosted Linux jobs from one checkout run on up to four server-side copies of the
 checkout and wait for a checkout copy only when all four are busy. Waiting for
 the broker to report that a busy checkout copy is free again does not spend the
-job's queue-wait budget, whether the limit is explicit or the 30-minute default.
+job's queue-wait budget, whether the limit is explicit or the 4-hour default.
 Tests: `fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark`,
 `fleet_gate_allow_spill_keeps_gate_priority_and_respects_network_veto`,
 `linux_exec_refusals_and_followups_never_reach_a_direct_runner`,
@@ -271,10 +271,10 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   `queue_wait_limit_releases_the_memory_hold_without_extending_the_deadline`
   (`crates/motor-host/src/server/job/tests/deadline_tests.rs`).
 - An ordinary job's budget is the request's explicit `queue_wait_limit_s`.
-  Without one, the budget is 30 minutes regardless of the job's execution
+  Without one, the budget is 4 hours regardless of the job's execution
   timeout. See the [module configuration](module.md#configuration)
-  for the rules and tests. Direct `ck motor run` gate jobs keep their fixed
-  30-minute budget. A gate job does not shorten the budget of jobs behind it.
+  for the rules and tests. Direct `ck motor run` gate jobs follow the same
+  rules. A gate job does not shorten the budget of jobs behind it.
   Test: `worker_behind_gate_keeps_its_full_queue_wait_budget`.
 
 ## Fixed-path build bases

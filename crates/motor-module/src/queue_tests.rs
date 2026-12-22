@@ -59,52 +59,52 @@ fn submitted_queue_budget(config: Config, request: RunRequest, gate: bool) -> u6
 }
 
 #[tokio::test]
-async fn queue_budget_16c_defaults_to_thirty_minutes() {
+async fn queue_budget_16c_defaults_to_four_hours() {
     let mut request = queue_budget_request();
     request.weight_hint = Some(16);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        1800
+        14_400
     );
 }
 
 #[tokio::test]
-async fn queue_budget_net_defaults_to_thirty_minutes() {
+async fn queue_budget_net_defaults_to_four_hours() {
     let mut request = queue_budget_request();
     request.network = Some(Network::Outbound);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        1800
+        14_400
     );
 }
 
 #[tokio::test]
-async fn queue_budget_windows_defaults_to_thirty_minutes() {
+async fn queue_budget_windows_defaults_to_four_hours() {
     let mut request = queue_budget_request();
     request.platform = Some(Platform::Windows);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        1800
+        14_400
     );
 }
 
 #[tokio::test]
-async fn ordinary_two_vcpu_linux_job_defaults_to_thirty_minutes() {
+async fn ordinary_two_vcpu_linux_job_defaults_to_four_hours() {
     let mut request = queue_budget_request();
     request.weight_hint = Some(2);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        1800
+        14_400
     );
 }
 
 #[tokio::test]
-async fn queue_budget_invalid_hosted_timeout_defaults_to_thirty_minutes() {
+async fn queue_budget_invalid_hosted_timeout_defaults_to_four_hours() {
     let mut request = queue_budget_request();
     request.timeout = Some(7201);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        1800
+        14_400
     );
 }
 
@@ -131,23 +131,23 @@ async fn queue_budget_non_spill_default_is_independent_of_ten_minute_timeout() {
     request.timeout = Some(600);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        1800
+        14_400
     );
 }
 
 #[tokio::test]
-async fn ordinary_two_vcpu_linux_job_with_short_timeout_keeps_thirty_minute_queue_budget() {
+async fn ordinary_two_vcpu_linux_job_with_short_timeout_keeps_four_hour_queue_budget() {
     let mut request = queue_budget_request().with_timeout(25);
     request.weight_hint = Some(2);
     assert_eq!(
         submitted_queue_budget(queue_budget_config(), request, false),
-        1800
+        14_400
     );
 }
 
 #[tokio::test]
-async fn queue_budget_gate_uses_explicit_limit_else_thirty_minutes() {
-    for (limit, expected) in [(Some(7), 7), (Some(5400), 5400), (None, 1800)] {
+async fn queue_budget_gate_uses_explicit_limit_else_four_hours() {
+    for (limit, expected) in [(Some(7), 7), (Some(5400), 5400), (None, 14_400)] {
         let mut request = queue_budget_request();
         request.queue_wait_limit_s = limit;
         request.timeout = Some(600);

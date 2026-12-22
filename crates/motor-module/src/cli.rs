@@ -2124,8 +2124,14 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
                 .retry_after_ms
                 .map(|ms| format!(" (retry after {ms} ms)"))
                 .unwrap_or_default();
+            // Submitting again puts the job at the end of the line.
+            let longer = if name == "run" && reason == "queue_wait_exceeded" {
+                "; a longer --queue-wait keeps its place in the line"
+            } else {
+                ""
+            };
             Some(format!(
-                "refused before start: {reason}{detail}{retry} (job_id={id})"
+                "refused before start: {reason}{detail}{retry}{longer} (job_id={id})"
             ))
         }
         (Some(Killed::Deadline), _) => {
@@ -3473,7 +3479,7 @@ mod tests {
         let help = Command::Run.help();
         assert!(help.contains("\n  --queue-wait N  "));
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("--queue-wait N seconds the job may wait for a runner before it is refused (default 1800)"));
+        assert!(help.contains("--queue-wait N seconds the job may wait for a runner before it is refused (default 14400)"));
     }
 
     #[tokio::test]
@@ -3872,6 +3878,24 @@ mod tests {
             let mut err = Vec::new();
             assert_eq!(settle(&terminal, &mut err), 137);
             assert_eq!(String::from_utf8(err).unwrap(), line, "{cause}");
+        }
+    }
+
+    #[test]
+    fn an_expired_wait_names_the_longer_wait_only_for_a_run() {
+        let id = Uuid::now_v7();
+        let reason = RefusalReason::from("queue_wait_exceeded".to_owned());
+        let refused = TerminalRecord::new(id, Outcome::RefusedBeforeStart { reason }, 0, 0, 0);
+        for (name, hint) in [
+            ("run", "; a longer --queue-wait keeps its place in the line"),
+            ("attach", ""),
+        ] {
+            let mut err = Vec::new();
+            assert_eq!(settle_named(&refused, name, &mut err), EXIT_REFUSED);
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                format!("ck motor {name}: refused before start: queue_wait_exceeded{hint} (job_id={id})\n")
+            );
         }
     }
 
