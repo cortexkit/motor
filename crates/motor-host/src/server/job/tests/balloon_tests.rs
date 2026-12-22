@@ -281,16 +281,67 @@ fn pressure_clearing_before_deadline_stops_neither_pending_nor_other_vm() {
 }
 
 #[test]
-fn no_positive_overage_never_touches_vms_and_pressure_advertises_zero() {
+fn vms_within_their_limits_are_left_alone_until_memory_is_critical() {
     let (runtime, fake, _) = fixture();
     running(&runtime, &fake, JOB, 100, 110);
     running(&runtime, &fake, JOB2, 200, 1);
     tick(&runtime, 1000, 49);
-    tick(&runtime, 100_000, 0);
+    tick(&runtime, 100_000, 11);
     assert!(balloons(&fake).is_empty());
     assert!(!stopped(&runtime, JOB));
     assert!(!stopped(&runtime, JOB2));
     assert_eq!(runtime.host.lock().unwrap().job_free_mem_mib(100_000), 0);
+}
+
+#[test]
+fn critical_memory_without_overage_stops_one_vm_that_frees_enough() {
+    // Stated 100 MiB plus 10 MiB overhead each; the critical level is 10 MiB.
+    for (residents, expected) in [
+        // The latest start, unless stopping it would free next to nothing.
+        ([110, 60, 40], THIRD),
+        ([110, 60, 9], JOB2),
+        // Nobody holds much: the largest one.
+        ([9, 8, 7], JOB),
+    ] {
+        let (runtime, fake, _) = fixture();
+        for ((job, resident), start) in [JOB, JOB2, THIRD]
+            .into_iter()
+            .zip(residents)
+            .zip([100, 200, 300])
+        {
+            running(&runtime, &fake, job, start, resident);
+        }
+        tick(&runtime, 1000, 10);
+        for job in [JOB, JOB2, THIRD] {
+            assert_eq!(
+                stopped(&runtime, job),
+                job == expected,
+                "{residents:?} {job}"
+            );
+        }
+        let host = runtime.host.lock().unwrap();
+        let evidence = host.snapshot.per_job.executions[expected].evidence.as_ref();
+        assert_eq!(
+            evidence.unwrap().stop.as_ref().unwrap().cause,
+            StopCause::HostPressure
+        );
+        drop(host);
+        // The next one waits for a sample taken after the first stop.
+        runtime.tick_balloon(1001);
+        let ended = [JOB, JOB2, THIRD]
+            .iter()
+            .filter(|job| stopped(&runtime, job))
+            .count();
+        assert_eq!(ended, 1);
+    }
+}
+
+#[test]
+fn a_lone_vm_within_its_limit_is_never_stopped_for_memory() {
+    let (runtime, fake, _) = fixture();
+    running(&runtime, &fake, JOB, 100, 110);
+    tick(&runtime, 1000, 0);
+    assert!(!stopped(&runtime, JOB));
 }
 
 #[test]

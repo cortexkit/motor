@@ -17,6 +17,7 @@ pub(crate) struct Controller {
 
 struct Vm {
     job: String,
+    resident_bytes: u64,
     overage_bytes: u64,
     started_ms: u64,
     maximum_target_mib: u64,
@@ -135,7 +136,7 @@ impl Runtime {
             })
         };
         let stop_victim = if critical {
-            largest_overage()
+            largest_overage().or_else(|| cheapest_within_limits(&vms, &settings))
         } else if let Some((job, deadline)) = &controller.pending {
             if now_ms < *deadline || sample.at_ms < *deadline {
                 return Ok(());
@@ -151,8 +152,8 @@ impl Runtime {
             controller.after_stop_sample_ms = Some(sample.at_ms);
             return self.stop_job_pressure(&victim.job, now_ms);
         }
-        // No positive overage is never a reason to stop an innocent VM. While
-        // either memory floor is breached, admission already returns 0.
+        // Above the critical level a VM within its stated memory is left alone;
+        // admission already returns 0 while either memory floor is breached.
         if critical {
             return Ok(());
         }
@@ -211,6 +212,26 @@ fn log_balloon_request(job: &str, amount_mib: u64, guest_ram_mib: u64) {
     );
 }
 
+/// The VM to stop when memory is critical and no VM is above its stated memory.
+/// Admission overcommits, so all of them can grow into what they stated at once.
+/// The guests then evict the file pages they are running from, and every build
+/// on the server stands still until its connection breaks. One lost build is
+/// better: the latest started one that frees enough to matter, or else the one
+/// that holds the most. A VM that runs alone has nobody to make room for.
+fn cheapest_within_limits<'a>(vms: &'a [Vm], settings: &PerJobSettings) -> Option<&'a Vm> {
+    if vms.len() < 2 {
+        return None;
+    }
+    let worthwhile = settings.critical_free_mib.saturating_mul(MIB);
+    vms.iter()
+        .filter(|v| v.resident_bytes >= worthwhile)
+        .max_by(|a, b| (a.started_ms, &a.job).cmp(&(b.started_ms, &b.job)))
+        .or_else(|| {
+            vms.iter()
+                .max_by(|a, b| (a.resident_bytes, &a.job).cmp(&(b.resident_bytes, &b.job)))
+        })
+}
+
 fn vm(execution: &Execution, limit: u64, resident_bytes: u64, settings: &PerJobSettings) -> Vm {
     let stated = execution.claims.mem_mib;
     // Keep the same guest floor that sizing reserves above the job's limit:
@@ -219,6 +240,7 @@ fn vm(execution: &Execution, limit: u64, resident_bytes: u64, settings: &PerJobS
     let floor = execution.guest_ram_mib.saturating_sub(limit);
     Vm {
         job: execution.claims.jti.clone(),
+        resident_bytes,
         overage_bytes: resident_bytes.saturating_sub(
             stated
                 .saturating_add(settings.per_vm_overhead_mib)
