@@ -1657,14 +1657,20 @@ pub(crate) fn job_environment_in(
         }
     }
     // Match test and compile concurrency to the permits reserved for this job, not to
-    // the host's CPU count or an unrelated daemon's worker budget.
+    // the host's CPU count or an unrelated daemon's worker budget. A Boat job is
+    // alone on a machine that is paid for as a whole, so it gets every core there.
+    let concurrency = if config.boat_profile {
+        config.max_weight
+    } else {
+        weight
+    };
     for key in [
         "RUST_TEST_THREADS",
         "NEXTEST_TEST_THREADS",
         "CARGO_BUILD_JOBS",
     ] {
         env.entry(key.to_string())
-            .or_insert_with(|| weight.to_string());
+            .or_insert_with(|| concurrency.to_string());
     }
     for key in [
         "SUBC_LAUNCH_NONCE",

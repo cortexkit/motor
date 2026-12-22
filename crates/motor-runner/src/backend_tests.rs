@@ -79,6 +79,29 @@ fn job_environment_sets_cargo_defaults_for_network_access() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_boat_job_defaults_to_every_core_of_its_machine() {
+    let scratch = ScratchDir::new("job-environment-concurrency");
+    let mut config = Config::new(scratch.join("state"), "main");
+    config.isolate_jobs = true;
+    config.max_weight = 8;
+    let mut setup = setup(&scratch);
+    setup.request.base_commit = Some("source".into());
+    setup.request.env = BTreeMap::from([("CARGO_BUILD_JOBS".into(), "3".into())]);
+    let trees = trees(&config);
+    let target = scratch.join("target");
+    for (boat, threads) in [(false, "2"), (true, "8")] {
+        config.boat_profile = boat;
+        let inputs =
+            EnvironmentInputs::before_setup(&config, &setup, &scratch, &target, None).unwrap();
+        let env = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
+        assert_eq!(env["RUST_TEST_THREADS"], threads);
+        assert_eq!(env["NEXTEST_TEST_THREADS"], threads);
+        assert_eq!(env["CARGO_BUILD_JOBS"], "3", "the caller's value stays");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn stored_job_grant_selects_write_environment_only_for_its_keyed_account() {
     use crate::remote_cache::{gateway::Tool, transport::Forwarder};
     let scratch = ScratchDir::new("cache-write-environment");

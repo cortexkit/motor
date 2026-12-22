@@ -13,6 +13,12 @@ produce.
   The command's own flags and environment (such as `-j` or `CARGO_BUILD_JOBS`)
   do not change the claim. Test: `claims_are_exact_and_unsized_jobs_always_claim_two`
   (`crates/motor-runner/src/tests/vcpu.rs`).
+- The claim is also the default for `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and
+  `NEXTEST_TEST_THREADS`. A job on a Boat overflow machine is alone there, so it
+  has no CPU quota and these defaults are all of the machine's cores; its claim
+  and its usage record keep the vCPUs it asked for. Test:
+  `a_boat_job_defaults_to_every_core_of_its_machine`
+  (`crates/motor-runner/src/backend_tests.rs`).
 - A claim of 0, or larger than the runner's claim limit, is refused before
   upload with `runner_full` and a detail naming the limit. The claim limit is
   the smaller of `max_weight` and the allocatable CPU count, or just
