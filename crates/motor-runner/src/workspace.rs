@@ -1243,6 +1243,16 @@ pub(crate) fn caller_job_env_allowed(key: &str) -> bool {
     !key.eq_ignore_ascii_case(SOURCE_CLEAN_ENV) && crate::allowed_env(key)
 }
 
+/// Ask a guest agent to report the exit code of each part of `command`'s
+/// pipeline. See [`motor_winagent::pipestatus::REQUEST_ENV`]; callers cannot send
+/// this name, because `allowed_env` drops it.
+pub(crate) fn request_pipestatus(command: &str, env: &mut BTreeMap<String, String>) {
+    use motor_winagent::pipestatus::{wanted, REQUEST_ENV, REQUEST_VALUE};
+    if wanted(command) {
+        env.insert(REQUEST_ENV.into(), REQUEST_VALUE.into());
+    }
+}
+
 pub(crate) struct JobSource {
     pub caller_commit: String,
     pub clean: Option<&'static str>,

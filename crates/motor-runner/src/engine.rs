@@ -1292,6 +1292,9 @@ struct Inner {
     /// A real exit status delivered while the finalization owner is collecting
     /// changes or retrying persistence takes precedence over a monitoring error.
     exit_statuses: BTreeMap<Uuid, backend::ExecutionOutcome>,
+    /// Exit codes of the parts of a finished command's pipeline, until its
+    /// terminal record is saved.
+    pipestatuses: BTreeMap<Uuid, Vec<i32>>,
     /// A monitor or cancellation handler may prove the unit is inactive even
     /// without its exit code. Retain that proof if another thread is already
     /// collecting changes or persisting the terminal for the same job.
@@ -3085,6 +3088,7 @@ impl Runner {
                     kill_retries: BTreeMap::new(),
                     finalizing: BTreeSet::new(),
                     exit_statuses: BTreeMap::new(),
+                    pipestatuses: BTreeMap::new(),
                     ended_executions: BTreeSet::new(),
                     cpu_times: BTreeMap::new(),
                     memory_event_retries: BTreeMap::new(),
@@ -9183,6 +9187,7 @@ impl Runner {
             let a = reader(stdout, OutputStream::Stdout, runner.clone());
             let b = reader(stderr, OutputStream::Stderr, runner.clone());
             let status = execution.wait();
+            runner.report_pipestatus(id, execution.pipestatus());
             let execution_ended = status.is_ok();
             let output_error = [a.join(), b.join()]
                 .into_iter()
@@ -9621,7 +9626,33 @@ impl Runner {
             Some(monitor) => io::Error::other(format!("monitor_output: {monitor}; {error}")),
             None => error,
         });
+        let record = directory.join(motor_winagent::pipestatus::RECORD_FILE);
+        let recorded = crate::filesystem::read_nofollow(&record)
+            .and_then(motor_winagent::pipestatus::read)
+            .unwrap_or_else(|error| {
+                // Jobs started by an older runner have no record.
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(job_id = %id, %error, "pipeline exit codes unavailable");
+                }
+                None
+            });
+        self.report_pipestatus(id, recorded);
         self.finish_execution(id, status.map(backend::ExecutionOutcome::Unix), unit_exited)
+    }
+    /// Keep a pipeline report for the job's terminal record. The job could have
+    /// forged it, so nothing else may read it.
+    fn report_pipestatus(&self, id: Uuid, codes: Option<Vec<i32>>) {
+        let mut inner = self.core.inner.lock().unwrap();
+        // A late observer must not leave an entry that nothing removes.
+        if inner
+            .jobs
+            .get(&id)
+            .is_some_and(|job| job.terminal.is_none())
+        {
+            if let Some(codes) = codes {
+                inner.pipestatuses.insert(id, codes);
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     fn unproven_pid_bootstrap_status(
@@ -9740,6 +9771,7 @@ impl Runner {
                     inner.finalizing.remove(&id);
                     inner.starting.remove(&id);
                     inner.exit_statuses.remove(&id);
+                    inner.pipestatuses.remove(&id);
                     inner.ended_executions.remove(&id);
                     inner.kill_retries.remove(&id);
                     inner.cpu_times.remove(&id);
@@ -10747,6 +10779,21 @@ impl Runner {
                 finished.terminal(outcome, self.now());
             }
             finished.monitoring_error = monitoring_error.clone();
+            // A stopped shell still runs its EXIT trap, and then records an
+            // earlier pipeline; only a command that ended by itself has a report.
+            if finished.kill.is_none()
+                && matches!(
+                    status.as_ref().map(|s| s.wire()),
+                    Ok(Outcome::Exit { .. } | Outcome::WindowsExit { .. })
+                )
+            {
+                if let Some(codes) = inner.pipestatuses.get(&id) {
+                    finished.terminal = finished
+                        .terminal
+                        .take()
+                        .map(|terminal| terminal.with_pipestatus(codes.clone()));
+                }
+            }
             if job.memory_stated_mib.is_some() && evidence.job_limit_oom() {
                 finished.terminal = finished.terminal.take().map(|terminal| {
                     terminal.with_oom_kill(motor_protocol::OomKill::new("job_limit"))
@@ -10863,6 +10910,7 @@ impl Runner {
                         inner.finalizing.remove(&id);
                     }
                     inner.exit_statuses.remove(&id);
+                    inner.pipestatuses.remove(&id);
                     inner.ended_executions.remove(&id);
                     inner.cpu_times.remove(&id);
                     if failing.is_some() {

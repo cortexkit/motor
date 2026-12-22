@@ -363,7 +363,7 @@ fn conversation<T: io::Read + io::Write>(pipe: T, args: &Args) -> io::Result<Pro
                     stdout.extend(bytes);
                 }
             }
-            Frame::Exit { code: 0 } => break,
+            Frame::Exit { code: 0, .. } => break,
             frame => return Err(invalid(format!("command did not succeed: {frame:?}"))),
         }
     }
@@ -692,7 +692,7 @@ mod tests {
                 stream: Stream::Stdout,
                 bytes: output.as_bytes().into(),
             },
-            Frame::Exit { code },
+            Frame::exit(code),
             Frame::CollectEnd { deleted: vec![] },
             Frame::Dismounted { clean: true },
         ] {

@@ -76,7 +76,7 @@ fn transport_for_entry(entry: Arc<Entry>, running: bool) -> (Transport, UnixStre
 }
 #[test]
 fn signal_is_preserved_and_output_precedes_terminal_status() {
-    for terminal in [Frame::Exit { code: 7 }, Frame::Signal { signal: 11 }] {
+    for terminal in [Frame::exit(7), Frame::Signal { signal: 11 }] {
         let scratch = ScratchDir::new("macos-output");
         let (mut transport, mut peer) = transport(&scratch.join("state"), true);
         for (stream, bytes) in [
@@ -296,20 +296,16 @@ fn only_an_explicit_release_report_releases_the_build_disk() {
         bytes: b"job output\n".to_vec(),
     };
     for (frames, terminal, released) in [
-        (
-            vec![job.clone(), release(true, "")],
-            Frame::Exit { code: 3 },
-            true,
-        ),
+        (vec![job.clone(), release(true, "")], Frame::exit(3), true),
         (
             vec![forged.clone(), release(true, "")],
-            Frame::Exit { code: 3 },
+            Frame::exit(3),
             true,
         ),
         (vec![release(true, "")], Frame::Signal { signal: 11 }, true),
         (
             vec![job.clone(), release(false, "volume busy")],
-            Frame::Exit { code: 3 },
+            Frame::exit(3),
             false,
         ),
         (
@@ -317,7 +313,7 @@ fn only_an_explicit_release_report_releases_the_build_disk() {
             Frame::Signal { signal: 11 },
             false,
         ),
-        (vec![job.clone()], Frame::Exit { code: 3 }, false),
+        (vec![job.clone()], Frame::exit(3), false),
         (Vec::new(), Frame::Signal { signal: 11 }, false),
     ] {
         let scratch = ScratchDir::new("macos-release-report");
@@ -328,7 +324,7 @@ fn only_an_explicit_release_report_releases_the_build_disk() {
         let (tx, _rx) = mpsc::sync_channel(8);
         let (outcome, disk_released) = run_output(&mut transport, &tx, &tx).unwrap();
         let expected = match terminal {
-            Frame::Exit { code } => motor_protocol::Outcome::Exit { code: code as i32 },
+            Frame::Exit { code, .. } => motor_protocol::Outcome::Exit { code: code as i32 },
             Frame::Signal { signal } => motor_protocol::Outcome::Signal { signal },
             _ => unreachable!(),
         };
@@ -344,7 +340,7 @@ fn a_failed_release_report_is_logged_with_its_quoted_reason() {
     let (mut transport, mut peer) = transport(&scratch.join("state"), true);
     let job_id = transport.entry.owned.lock().unwrap().record.id;
     motor_winagent::write_frame(&mut peer, &release(false, "busy\nforged log line")).unwrap();
-    motor_winagent::write_frame(&mut peer, &Frame::Exit { code: 0 }).unwrap();
+    motor_winagent::write_frame(&mut peer, &Frame::exit(0)).unwrap();
     let logs = LogBytes::default();
     let (tx, _rx) = mpsc::sync_channel(8);
     tracing::subscriber::with_default(
@@ -380,7 +376,7 @@ fn diagnostic_prefixed_lines_are_bounded_and_logged_as_job_output() {
         },
     )
     .unwrap();
-    motor_winagent::write_frame(&mut peer, &Frame::Exit { code: 0 }).unwrap();
+    motor_winagent::write_frame(&mut peer, &Frame::exit(0)).unwrap();
     let logs = LogBytes::default();
     let (tx, rx) = mpsc::sync_channel(8);
     tracing::subscriber::with_default(

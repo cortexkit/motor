@@ -5,6 +5,7 @@ use crate::caller_path::JobTree;
 use crate::remote_cache::transport::{self, Transport};
 use crate::{platform, workspace};
 use motor_protocol::SiblingSnapshot;
+use motor_winagent::pipestatus;
 use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1931,12 +1932,33 @@ fn with_cache_forwarders<'a>(
 }
 
 /// The same list drives preallocation, bind mounts and writer grants.
-fn cache_output_names(ccache: bool) -> Vec<&'static str> {
+fn output_names(ccache: bool, writer: bool) -> Vec<&'static str> {
     let mut names = vec!["stdout", "stderr", "exit", "cache-stats"];
+    // Nobody reads a pipeline report for a cache fill.
+    if !writer {
+        names.push(pipestatus::RECORD_FILE);
+    }
     if ccache {
         names.push(crate::remote_cache::ccache::STATS_FILE);
     }
     names
+}
+
+/// The unit shell's start of the caller's command.
+const RUN_COMMAND: &str = "/bin/bash -c \"$1\"";
+
+/// Give the recorder to the shell that runs the caller's command, and to no
+/// other: `BASH_ENV` in the unit's environment would also reach the unit shell
+/// around it and every script the job starts.
+fn with_pipestatus(shell: &str) -> String {
+    shell.replacen(
+        RUN_COMMAND,
+        &format!(
+            "BASH_ENV=/motor-tools/{} {RUN_COMMAND}",
+            pipestatus::RECORDER_FILE
+        ),
+        1,
+    )
 }
 
 /// Capture after the command saves its status, so a statistics failure never
@@ -2513,6 +2535,8 @@ pub(crate) struct Sandbox {
     cache_generation: Option<std::sync::Arc<crate::remote_cache::provisioning::ActiveGeneration>>,
     cargo_overlays: Option<cargo_overlay::Plan>,
     locked_git_commits: Vec<String>,
+    /// The unit records the exit code of each part of the command's pipeline.
+    pipestatus: bool,
 }
 
 pub(crate) struct RuntimeDir(
@@ -3536,8 +3560,9 @@ impl Sandbox {
         let mut grant_paths = Vec::new();
         let mut writer_grants = Vec::new();
         let mut remote = remote;
-        let output_names = cache_output_names(
+        let output_names = output_names(
             remote.is_some_and(|r| r.has_tool(crate::remote_cache::gateway::Tool::Ccache)),
+            writer,
         );
         for name in &output_names {
             let file = output.join(name);
@@ -3884,6 +3909,7 @@ impl Sandbox {
             cache_generation: None,
             cargo_overlays: None,
             locked_git_commits,
+            pipestatus: false,
         })
     }
 
@@ -3948,6 +3974,39 @@ impl Sandbox {
         self.read_write
             .push(bind(&self.runtime.0.join("tmp"), destination)?);
         Ok(self)
+    }
+    /// Record the exit code of each part of the command's pipeline. The recorder
+    /// lies in the read-only tool mount, so the job cannot replace it. The report
+    /// is optional: if it cannot be prepared, the job runs without it.
+    pub(crate) fn recording_pipestatus(mut self) -> Self {
+        match self.prepare_pipestatus() {
+            Ok(()) => self.pipestatus = true,
+            Err(error) => {
+                tracing::warn!(job_id = %self.id, %error, "pipeline exit codes will not be recorded")
+            }
+        }
+        self
+    }
+    fn prepare_pipestatus(&mut self) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let recorder = pipestatus::recorder(&format!("/motor-output/{}", pipestatus::RECORD_FILE))
+            .ok_or_else(|| io::Error::other("pipeline record path needs quoting"))?;
+        // As for the exit file: allocate and flush the block before job code
+        // can fill the volume. The recorder overwrites it without truncation.
+        let record = self.runtime.0.join("output").join(pipestatus::RECORD_FILE);
+        fs::write(&record, pipestatus::blank())?;
+        File::open(&record)?.sync_all()?;
+        let tools = self.runtime.0.join("tools");
+        fs::create_dir_all(&tools)?;
+        fs::set_permissions(&tools, fs::Permissions::from_mode(0o755))?;
+        let file = tools.join(pipestatus::RECORDER_FILE);
+        fs::write(&file, recorder)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        let mount = bind(&tools, Path::new("/motor-tools"))?;
+        if !self.read_only.contains(&mount) {
+            self.read_only.push(mount);
+        }
+        Ok(())
     }
     /// The job identity for Boat units that cannot use PrivatePIDs. Only those
     /// units use it; see [`Sandbox::uses_pid_init`].
@@ -4047,6 +4106,7 @@ impl Sandbox {
             cargo_image: None,
             shared_cargo: None,
             locked_git_commits: Vec::new(),
+            pipestatus: false,
             parent_umask: 0o022,
             memory_floor_gib: None,
             slice_budget: std::sync::Mutex::new(None),
@@ -4140,6 +4200,11 @@ impl Sandbox {
             }
         } else {
             shell.to_string()
+        };
+        let shell = if durable && self.pipestatus {
+            with_pipestatus(&shell)
+        } else {
+            shell
         };
         let shell = with_ccache_statistics(
             &shell,

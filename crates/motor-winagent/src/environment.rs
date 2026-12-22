@@ -85,16 +85,30 @@ pub fn encode_block(env: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
     Ok(block)
 }
 
+/// Runs the job text with `eval`, which needs no second shell.
+const LAUNCH: &str = r#"bash.exe -c 'eval -- "$MOTOR_JOB_COMMAND"'"#;
+/// Runs the job text in a shell of its own that records its pipeline. After
+/// `eval`, `PIPESTATUS` holds only the status of `eval` itself, so the recorder
+/// would see one code. The first shell replaces itself (`exec`), passes on its
+/// name for error messages (`$0`), names bash by its full path (`$BASH`) and is
+/// itself started without `BASH_ENV`.
+const RECORDED_LAUNCH: &str = r#"bash.exe -c 'BASH_ENV="C:/ProgramData/MotorPipestatus/pipestatus.sh" exec -a "$0" "$BASH" -c "$MOTOR_JOB_COMMAND"'"#;
+
 pub fn bash_launch(
     command: &Command,
     profile: &str,
     base: BTreeMap<String, String>,
     git_bin: &str,
+    record_pipestatus: bool,
 ) -> io::Result<(&'static str, Vec<u16>)> {
     let mut env = command.environment(profile, base, git_bin)?;
     env.insert("MOTOR_JOB_COMMAND".into(), command.command.clone());
     Ok((
-        r#"bash.exe -c 'eval -- "$MOTOR_JOB_COMMAND"'"#,
+        if record_pipestatus {
+            RECORDED_LAUNCH
+        } else {
+            LAUNCH
+        },
         encode_block(&env)?,
     ))
 }
@@ -160,18 +174,26 @@ mod tests {
     }
 
     fn launch(command: &str) -> (&'static str, BTreeMap<String, String>) {
+        launch_with(command, false)
+    }
+
+    fn launch_with(command: &str, record: bool) -> (&'static str, BTreeMap<String, String>) {
         let job = Command {
             command: command.into(),
             cwd: "/m/work".into(),
             workspace: "/m/work".into(),
             source_commit: String::new(),
-            env: BTreeMap::from([("motor_job_command".into(), "caller override".into())]),
+            env: BTreeMap::from([
+                ("motor_job_command".into(), "caller override".into()),
+                (crate::pipestatus::REQUEST_ENV.into(), "1".into()),
+            ]),
         };
         let (line, block) = bash_launch(
             &job,
             r"C:\Users\motor-job",
             BTreeMap::from([("Motor_Job_Command".into(), "profile override".into())]),
             r"C:\Program Files\Git\mingw64\bin",
+            record,
         )
         .unwrap();
         (line, parse_block(&block).unwrap())
@@ -201,6 +223,111 @@ mod tests {
             .unwrap();
         assert_eq!(output.stdout, b"T:\\\\\n");
         assert_eq!(output.status.code(), Some(23));
+    }
+
+    #[test]
+    fn a_recorded_launch_names_the_recorder_only_on_the_command_line() {
+        for record in [false, true] {
+            let (line, env) = launch_with("false | cat", record);
+            assert_eq!(line.contains("BASH_ENV"), record);
+            assert_eq!(env["MOTOR_JOB_COMMAND"], "false | cat");
+            for name in ["BASH_ENV", crate::pipestatus::REQUEST_ENV] {
+                assert!(!env.contains_key(name), "{name}");
+            }
+        }
+        let recorder = format!(
+            r"{}\{}",
+            crate::pipestatus::WINDOWS_DIRECTORY,
+            crate::pipestatus::RECORDER_FILE
+        );
+        assert!(RECORDED_LAUNCH.contains(&recorder.replace('\\', "/")));
+        // MSYS can collapse backslashes when it parses the command line.
+        assert!(!RECORDED_LAUNCH.contains('\\'));
+    }
+
+    /// The script checks both launch forms in Git Bash on Windows, so it must
+    /// use the text the agent uses.
+    #[test]
+    fn the_git_bash_check_uses_the_agents_own_text() {
+        let script =
+            include_str!("../../../script/windows-vm/test_pipestatus.ps1").replace("\r\n", "\n");
+        for line in [LAUNCH, RECORDED_LAUNCH] {
+            let arguments = line.strip_prefix("bash.exe ").unwrap();
+            assert!(script.contains(&format!("\n{arguments}\n")), "{arguments}");
+        }
+        let recorder = crate::pipestatus::recorder("RECORD_FILE").unwrap();
+        assert!(script.contains(&format!("\n{recorder}")), "{recorder}");
+    }
+
+    /// The same text through both launch forms, in the shell of this machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_launch_behaves_like_an_ordinary_one_and_records_the_pipeline() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/scratch")
+            .join(format!("pipestatus-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let record = scratch.join("record");
+        let recorder = scratch.join("recorder");
+        for (command, expected) in [
+            ("false | cat", Some(vec![1, 0])),
+            ("(exit 4) | (exit 5) | cat", Some(vec![4, 5, 0])),
+            ("set -x; false | cat", Some(vec![1, 0])),
+            ("no-such-tool | cat", Some(vec![127, 0])),
+            (
+                "cat <<'EOF' | cat\nT:\\\\ \"$HOME\" é\nEOF\nexit 23",
+                Some(vec![0, 0]),
+            ),
+            ("false | cat; echo hi", None),
+            ("exec cat /dev/null | cat; exec true", None),
+            ("trap 'echo own' EXIT; false | cat", None),
+            ("echo \"[${BASH_ENV-unset}]\" | cat; true", None),
+        ] {
+            std::fs::write(&record, crate::pipestatus::blank()).unwrap();
+            std::fs::write(
+                &recorder,
+                crate::pipestatus::recorder(record.to_str().unwrap()).unwrap(),
+            )
+            .unwrap();
+            let run = |record| {
+                let (line, env) = launch_with(command, record);
+                let line = line.replace(
+                    "C:/ProgramData/MotorPipestatus/pipestatus.sh",
+                    recorder.to_str().unwrap(),
+                );
+                let wrapper = line
+                    .strip_prefix("bash.exe -c '")
+                    .and_then(|line| line.strip_suffix('\''))
+                    .unwrap();
+                std::process::Command::new("bash")
+                    .args(["-c", wrapper])
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("MOTOR_JOB_COMMAND", &env["MOTOR_JOB_COMMAND"])
+                    .output()
+                    .unwrap()
+            };
+            let ordinary = run(false);
+            assert_eq!(
+                std::fs::read(&record).unwrap(),
+                crate::pipestatus::blank(),
+                "{command}"
+            );
+            let recorded = run(true);
+            // The parts of a pipeline run at once, so `set -x` may print their
+            // lines in either order.
+            let lines = |output: &std::process::Output| {
+                let mut lines: Vec<_> = output.stderr.split(|b| *b == b'\n').collect();
+                lines.sort();
+                lines.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>()
+            };
+            assert_eq!(recorded.status, ordinary.status, "{command}");
+            assert_eq!(recorded.stdout, ordinary.stdout, "{command}");
+            assert_eq!(lines(&recorded), lines(&ordinary), "{command}");
+            let codes = crate::pipestatus::read(std::fs::File::open(&record).unwrap()).unwrap();
+            assert_eq!(codes, expected, "{command}");
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 
     #[test]

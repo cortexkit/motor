@@ -69,9 +69,9 @@ pub(crate) fn bound(terminal: &mut TerminalRecord) -> io::Result<()> {
     // These reports are optional, not partial reports: dropping them preserves
     // the distinction between unavailable metadata and an empty/unchanged tree.
     // Refusal details go last because their producer already caps them at 1 KiB.
-    // The runner does not produce pipestatus (pipeline exit codes) or hosted
-    // metadata (placement and billing); neither exit status nor billing may be
-    // sacrificed to retain optional diagnostics.
+    // The runner does not produce hosted metadata (placement and billing);
+    // neither exit status nor billing may be sacrificed to retain optional
+    // diagnostics.
     let mut bytes = terminal_len(terminal)?;
     macro_rules! drop_if_needed {
         ($field:ident) => {
@@ -89,6 +89,7 @@ pub(crate) fn bound(terminal: &mut TerminalRecord) -> io::Result<()> {
     drop_if_needed!(git_state_changed);
     drop_if_needed!(tree_hash);
     drop_if_needed!(oom_kill);
+    drop_if_needed!(pipestatus);
     drop_if_needed!(refusal_detail);
     if bytes > TERMINAL_BYTES {
         return Err(invalid("terminal execution facts exceed frame budget"));
@@ -136,6 +137,20 @@ mod tests {
         terminal.workspace_changes = Some(vec!["\u{0001}".repeat(WORKSPACE_CHANGES_BYTES / 6)]);
         bound(&mut terminal).unwrap();
         assert!(terminal.workspace_changes.is_none());
+    }
+
+    #[test]
+    fn pipeline_exit_codes_are_dropped_only_when_the_record_is_too_big() {
+        let mut terminal = TerminalRecord::new(Uuid::now_v7(), Outcome::Exit { code: 0 }, 1, 2, 3)
+            .with_execution_ended()
+            .with_pipestatus(vec![101, 0]);
+        bound(&mut terminal).unwrap();
+        assert_eq!(terminal.pipestatus, Some(vec![101, 0]));
+        // Real lists have at most 64 codes; this one exceeds the frame alone.
+        terminal.pipestatus = Some(vec![101; MAX_FRAME_BYTES / 4 + 1]);
+        bound(&mut terminal).unwrap();
+        assert_eq!(terminal.pipestatus, None);
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 0 });
     }
 
     #[test]

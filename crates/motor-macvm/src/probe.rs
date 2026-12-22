@@ -169,7 +169,7 @@ pub fn verdict(marker: &str, first: &Run, second: &Run) -> Result<(), String> {
         {
             return Err(format!("{which} VM: {line}"));
         }
-        if run.terminal != Some(Frame::Exit { code: 0 }) {
+        if run.terminal != Some(Frame::exit(0)) {
             return Err(format!("{which} VM ended with {:?}", run.terminal));
         }
         if run.released != Some(true) {
@@ -409,7 +409,7 @@ fn observe_graphics(
         }
         let name = format!("boot-{index}");
         let run = boot(helper, image, work, &name, Attachment::Graphics, command);
-        let complete = run.failure.is_none() && run.terminal == Some(Frame::Exit { code: 0 });
+        let complete = run.failure.is_none() && run.terminal == Some(Frame::exit(0));
         failed |= !complete;
         let mut summary = graphics::Summary::parse(&run.stdout);
         if stop_on_loss {
@@ -745,7 +745,7 @@ mod tests {
         Run {
             stdout: format!("check start: volume\ncargo: exit 0\n{stdout}check end: volume\n"),
             stderr: stderr.into(),
-            terminal: Some(Frame::Exit { code: 0 }),
+            terminal: Some(Frame::exit(0)),
             released: Some(true),
             failure: None,
             returns: vec!["debug/".into(), RETURNED.into()],
@@ -781,7 +781,7 @@ mod tests {
                 .contains("second VM")
         );
         let failed_first = Run {
-            terminal: Some(Frame::Exit { code: 1 }),
+            terminal: Some(Frame::exit(1)),
             ..exited("wrote: m1\n", "")
         };
         assert!(verdict("m1", &failed_first, &exited("read: m1\n", "")).is_err());

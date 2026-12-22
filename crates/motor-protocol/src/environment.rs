@@ -18,3 +18,18 @@ pub fn allowed_env(name: &str) -> bool {
             .iter()
             .any(|s| name.contains(s))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bash runs the file `BASH_ENV` names before the command, and the runner
+    /// uses it to record pipeline exit codes. `MOTOR_PIPESTATUS` is how the
+    /// runner asks a guest agent to do the same.
+    #[test]
+    fn callers_cannot_send_the_names_that_control_pipeline_recording() {
+        for name in ["BASH_ENV", "bash_env", "ENV", "MOTOR_PIPESTATUS"] {
+            assert!(!allowed_env(name), "{name}");
+        }
+    }
+}

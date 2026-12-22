@@ -401,6 +401,8 @@ struct Control {
     cancel: AtomicU8,
     abandoned: AtomicBool,
     done: AtomicBool,
+    /// The pipeline report from the agent's `Exit` frame.
+    pipestatus: Mutex<Option<Vec<i32>>>,
     worker: Mutex<Option<std::thread::Thread>>,
     #[cfg(test)]
     output_blocked: AtomicBool,
@@ -476,6 +478,9 @@ impl Execution for PreparedVm {
         self.completion
             .recv()
             .unwrap_or_else(|_| Err(io::Error::other("Windows I/O thread stopped")))
+    }
+    fn pipestatus(&self) -> Option<Vec<i32>> {
+        self.control.pipestatus.lock().unwrap().take()
     }
     fn reap(&self) {
         self.control.abandon();
@@ -841,6 +846,7 @@ fn job_command(
     if let Some(clean) = trees.job_source(request).clean {
         env.insert(crate::workspace::SOURCE_CLEAN_ENV.into(), clean.into());
     }
+    crate::workspace::request_pipestatus(&request.command, &mut env);
     motor_winagent::Command {
         command: request.command.clone(),
         cwd: crate::caller_path::run(request).caller_cwd.text().clone(),
@@ -1111,7 +1117,9 @@ fn materialize_attempt(
                             io.forward_output(tx, bytes)?;
                         }
                     }
-                    Frame::Exit { code } => {
+                    Frame::Exit { code, pipestatus } => {
+                        *thread_control.pipestatus.lock().unwrap() =
+                            pipestatus.and_then(motor_winagent::pipestatus::checked);
                         exit_code = Some(code);
                         break code;
                     }

@@ -542,7 +542,7 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
                     return Ok(());
                 }
                 if fault == Fault::RejectStart {
-                    motor_winagent::write_frame(&mut port, &AgentFrame::Exit { code: 9 })?;
+                    motor_winagent::write_frame(&mut port, &AgentFrame::exit(9))?;
                     stall(&a, &s, 4);
                     return Ok(());
                 }
@@ -584,7 +584,7 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
                         },
                     )?;
                 }
-                session.send(&mut port, &AgentFrame::Exit { code })?;
+                session.send(&mut port, &AgentFrame::exit(code))?;
                 let collect = session.receive(&mut port)?.unwrap();
                 if fault == Fault::Collect {
                     stall(&a, &s, 6);

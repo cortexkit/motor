@@ -52,7 +52,7 @@ fn token_user(token: HANDLE) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn sid_text(token: HANDLE) -> io::Result<String> {
+pub(crate) fn sid_text(token: HANDLE) -> io::Result<String> {
     let data = token_user(token)?;
     let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
     let mut text = null_mut();
@@ -106,7 +106,7 @@ fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn open(path: &Path, directory: bool, access: u32) -> io::Result<File> {
+pub(crate) fn open(path: &Path, directory: bool, access: u32) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | access)
         // Retaining ancestors without delete sharing prevents path replacement.
@@ -196,7 +196,7 @@ fn descriptor(sid: &str, directory: bool, surrogate: bool) -> String {
     )
 }
 
-fn set_descriptor(file: &File, sddl: &str, owner: bool) -> io::Result<()> {
+pub(crate) fn set_descriptor(file: &File, sddl: &str, owner: bool) -> io::Result<()> {
     let mut sd = null_mut();
     unsafe {
         checked(ConvertStringSecurityDescriptorToSecurityDescriptorW(

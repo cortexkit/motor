@@ -147,6 +147,8 @@ pub(super) struct Entry {
     /// True once the job's build disk is published. Held from publication's
     /// last cancellation check through its rename, and by every cancel.
     publication: Mutex<bool>,
+    /// The pipeline report from the agent's `Exit` frame.
+    pub pipestatus: Mutex<Option<Vec<i32>>>,
     #[cfg(test)]
     pub output_blocked: AtomicBool,
 }
@@ -165,6 +167,7 @@ impl Entry {
             failed: AtomicBool::new(false),
             cleanup: Mutex::new(()),
             publication: Mutex::new(false),
+            pipestatus: Mutex::new(None),
             #[cfg(test)]
             output_blocked: AtomicBool::new(false),
         }

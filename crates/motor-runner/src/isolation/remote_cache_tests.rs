@@ -451,7 +451,7 @@ fn ccache_outputs_are_preallocated_bound_and_granted_for_jobs_and_no_cargo_fills
             }
         },
     );
-    assert!(!cache_output_names(false).contains(&"ccache-stats"));
+    assert!(!output_names(false, false).contains(&"ccache-stats"));
 }
 
 #[test]

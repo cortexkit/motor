@@ -693,6 +693,9 @@ impl Execution for VmExecution {
             .recv()
             .unwrap_or_else(|_| Err(invalid("macOS I/O worker stopped: output_incomplete")))
     }
+    fn pipestatus(&self) -> Option<Vec<i32>> {
+        self.entry.pipestatus.lock().unwrap().take()
+    }
     fn reap(&self) {
         self.entry.cancel_job(false);
         if let Some(thread) = self.thread.lock().unwrap().take() {
@@ -756,6 +759,7 @@ fn job_command(trees: &Trees, request: &motor_protocol::Run) -> motor_winagent::
     if let Some(clean) = trees.job_source(request).clean {
         env.insert(crate::workspace::SOURCE_CLEAN_ENV.into(), clean.into());
     }
+    crate::workspace::request_pipestatus(&request.command, &mut env);
     motor_winagent::Command {
         command: request.command.clone(),
         cwd: request.cwd.clone(),
@@ -1060,8 +1064,10 @@ fn forward_output(
                     );
                 }
             }
-            Frame::Exit { code } => {
-                return Ok((ExecutionOutcome::Unix(exit_status(code)?), released))
+            Frame::Exit { code, pipestatus } => {
+                *transport.entry.pipestatus.lock().unwrap() =
+                    pipestatus.and_then(motor_winagent::pipestatus::checked);
+                return Ok((ExecutionOutcome::Unix(exit_status(code)?), released));
             }
             Frame::Signal { signal } => return Ok((ExecutionOutcome::Signal { signal }, released)),
             _ => return Err(invalid("unexpected macOS agent frame")),

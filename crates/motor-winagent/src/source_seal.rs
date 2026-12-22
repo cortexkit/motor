@@ -7,7 +7,7 @@ use std::io;
 use sha2::{Digest, Sha256};
 
 #[cfg(windows)]
-mod native;
+pub(crate) mod native;
 #[cfg(windows)]
 pub use native::{apply, refresh};
 
