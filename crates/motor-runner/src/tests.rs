@@ -4196,8 +4196,14 @@ async fn retention_sweep_spares_a_workspace_being_set_up() {
         };
         reached(&hold).await;
         // Only now age the workspace, so the scheduler's own periodic sweep
-        // cannot run before the setup holds its reservation.
-        f.clock.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
+        // cannot run before the setup holds its reservation. Moving the clock
+        // instead would put the setup itself over its time limit.
+        {
+            let now = f.clock.load(Ordering::SeqCst);
+            let mut inner = runner.core.inner.lock().unwrap();
+            let workspace = inner.catalog.workspaces.get_mut(&f.key).unwrap();
+            workspace.used_ms = now.checked_sub(RETENTION_MS + 1).unwrap();
+        }
         runner.maintenance().unwrap();
         assert!(
             Path::new(&f.key).join(".git").exists(),
