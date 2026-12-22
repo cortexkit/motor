@@ -67,8 +67,18 @@ class UnansweredRequestTests(unittest.TestCase):
             self.assertEqual(client.request("GET", "/x"), {"ok": True})
             self.assertEqual(len(client.evidence["api"]), 3)
 
-            client = self.client(timeout, timeout, timeout, answer)
+            client = self.client(*[timeout] * 8, answer)
             with self.assertRaisesRegex(probe.ProbeError, "timed out"):
+                client.request("GET", "/x")
+            self.assertEqual(client.opener.open.call_count, 8)
+
+            def refused(status, **details):
+                body = json.dumps({"error": {"details": details}}).encode()
+                return probe.urllib.error.HTTPError("https://boat", status, "refused", {}, io.BytesIO(body))
+            client = self.client(refused(409, retryable=True), refused(502), answer)
+            self.assertEqual(client.request("GET", "/x"), {"ok": True})
+            client = self.client(refused(409, retryable=False), answer)
+            with self.assertRaisesRegex(probe.ApiError, "HTTP 409"):
                 client.request("GET", "/x")
 
             client = self.client(timeout, answer)
