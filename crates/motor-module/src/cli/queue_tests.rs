@@ -1,5 +1,5 @@
 use super::*;
-use motor_protocol::QueueBlocker;
+use motor_protocol::{Progress, ProgressPhase, QueueBlocker};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn queued(id: Uuid, owner: Uuid) -> JobStatusReply {
@@ -327,7 +327,7 @@ fn queued_gate_hint_preserves_broker_advice() {
     ] {
         status.waiting_on = Some(label.into());
         let mut err = Vec::new();
-        QueueDisplay { offer_gate_spill: gate, ..QueueDisplay::default() }.observe(&status, &mut err);
+        QueueDisplay::new(gate).observe(&status, &mut err);
         assert_eq!(String::from_utf8(err).unwrap(), expected);
     }
 }

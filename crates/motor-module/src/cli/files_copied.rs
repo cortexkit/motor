@@ -16,6 +16,7 @@ pub(super) fn notice(request: &RunRequest) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use motor_protocol::{Progress, ProgressPhase};
 
     /// Sends the records of one run, in which the copy time repeats.
     struct Copied(bool);
