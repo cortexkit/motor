@@ -776,6 +776,7 @@ fn lifecycle(storage: &Storage, id: Uuid) {
             s.pending_finish = Some(crate::hosted::placement::Finish {
                 outcome: "lost".into(),
                 run_ms: 0,
+                cpu_probe: None,
             });
         })
         .unwrap();
@@ -860,6 +861,7 @@ fn rollback_fixture(root: &Path) -> (Storage, Uuid, Value) {
             hosted.pending_finish = Some(crate::hosted::placement::Finish {
                 outcome: "lost".into(),
                 run_ms: 0,
+                cpu_probe: None,
             });
             hosted.workspace_slot = Some(3);
             // The rollback reader rejects wire members introduced after its

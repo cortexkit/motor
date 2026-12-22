@@ -198,6 +198,7 @@ impl Client {
                 state.pending_finish = Some(Finish {
                     outcome: "lost".into(),
                     run_ms: 0,
+                    cpu_probe: None,
                 });
             }
         })?;

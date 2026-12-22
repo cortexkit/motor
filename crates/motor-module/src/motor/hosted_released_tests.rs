@@ -585,6 +585,7 @@ async fn unknown_cleanup_is_never_started(stored: Option<Outcome>, boat: bool) {
                 state.pending_finish = Some(crate::hosted::placement::Finish {
                     outcome: "lost".into(),
                     run_ms: 0,
+                    cpu_probe: None,
                 });
             }
             state.terminal = stored.clone().map(|outcome| {

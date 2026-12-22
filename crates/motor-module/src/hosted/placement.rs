@@ -200,7 +200,39 @@ pub(crate) fn fills_cache(placement: &motor_lease::Placement) -> bool {
 pub(crate) struct Finish {
     pub outcome: String,
     pub run_ms: u64,
+    /// Absent means not measured. Stored with the body, because the broker
+    /// refuses a repeated report whose reading differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_probe: Option<CpuProbe>,
 }
+
+/// How long one fixed calculation took on the job's Boat machine right before
+/// the command started. The broker uses it to give up slow machines, never for
+/// billing: it comes from inside the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CpuProbe {
+    pub wall_us: u64,
+    pub cpu_us: u64,
+}
+impl CpuProbe {
+    /// The runner reports the reading only in the text of its evidence, as
+    /// `machine[...,probe_us=<wall>/<cpu>]`. Anything else is no reading: the
+    /// broker refuses the whole report over a malformed one.
+    fn from_evidence(detail: &str) -> Option<Self> {
+        let (_, machine) = detail.split_once(" machine[")?;
+        let (machine, _) = machine.split_once(']')?;
+        let (wall, cpu) = machine
+            .split(',')
+            .find_map(|field| field.strip_prefix("probe_us="))?
+            .split_once('/')?;
+        let micros = |text: &str| text.parse().ok().filter(|us| *us > 0);
+        Some(Self {
+            wall_us: micros(wall)?,
+            cpu_us: micros(cpu)?,
+        })
+    }
+}
+
 impl Finish {
     pub(crate) fn from_terminal(terminal: &motor_protocol::TerminalRecord, max_s: u64) -> Self {
         use motor_protocol::{Killed, Outcome};
@@ -214,6 +246,10 @@ impl Finish {
         Self {
             outcome: outcome.into(),
             run_ms: terminal.wall_ms.min(max_s.saturating_mul(1000)),
+            cpu_probe: terminal
+                .refusal_detail
+                .as_deref()
+                .and_then(CpuProbe::from_evidence),
         }
     }
 }
@@ -231,6 +267,38 @@ mod tests {
     use motor_protocol::Accepted;
     use serde_json::{json, Value};
     use uuid::Uuid;
+
+    #[test]
+    fn a_finish_carries_the_processor_reading_only_when_it_is_whole() {
+        let body = |detail: Option<&str>| {
+            let mut terminal = motor_protocol::TerminalRecord::new(
+                Uuid::now_v7(),
+                motor_protocol::Outcome::Exit { code: 0 },
+                1000,
+                0,
+                0,
+            );
+            terminal.refusal_detail = detail.map(str::to_owned);
+            serde_json::to_value(Finish::from_terminal(&terminal, 60)).unwrap()
+        };
+        let evidence = |probe: &str| {
+            format!("rule=retained_exit; io[stall_ms=1] machine[steal_permille_since_boot=5,steal_permille_during_job=unavailable,probe_us={probe}] ExecMainCode=0")
+        };
+        assert_eq!(
+            body(Some(&evidence("81234/80990"))),
+            json!({"outcome": "exit", "run_ms": 1000,
+                "cpu_probe": {"wall_us": 81234, "cpu_us": 80990}})
+        );
+        let without = json!({"outcome": "exit", "run_ms": 1000});
+        for probe in ["unavailable", "0/80990", "81234/0", "81234", "81234/x"] {
+            assert_eq!(body(Some(&evidence(probe))), without, "{probe}");
+        }
+        assert_eq!(
+            body(Some("io[stall_ms=1] machine[steal_permille_since_boot=5]")),
+            without
+        );
+        assert_eq!(body(None), without);
+    }
 
     fn first_party_grant(provider: Option<&str>) -> Lease {
         let mut grant = json!({

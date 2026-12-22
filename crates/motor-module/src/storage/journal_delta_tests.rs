@@ -169,6 +169,7 @@ fn typed_delta_matches_whole_state_reference() {
     hosted.pending_finish = Some(crate::hosted::placement::Finish {
         outcome: "lost".into(),
         run_ms: 123,
+        cpu_probe: None,
     });
     assert_equivalent("hosted terminal update", &before, &after);
 
