@@ -151,6 +151,11 @@ enum GatePolicy {
     AllowSpill,
 }
 
+/// How long a job waits for a machine when its request sets no limit. The line
+/// goes by age, so a job that gives up and is submitted again starts at its end;
+/// a short default would send jobs around in circles on a busy day.
+const DEFAULT_QUEUE_WAIT_S: u64 = 4 * 60 * 60;
+
 impl Motor {
     /// Keep a request's settings through queueing and execution while sharing
     /// the original store, connectors and job coordination state.
@@ -539,9 +544,9 @@ impl Motor {
         request.env.retain(|name, _| allowed_env(name));
         let id = Uuid::now_v7();
         // An explicit limit wins for every job, direct runs (`--queue-wait`)
-        // included. The 30-minute default ignores the command's timeout,
-        // because VM boot and checkout upload can outlast a short command.
-        let wait = request.queue_wait_limit_s.unwrap_or(30 * 60);
+        // included. The default ignores the command's timeout, because even a
+        // short command can stand in a long line.
+        let wait = request.queue_wait_limit_s.unwrap_or(DEFAULT_QUEUE_WAIT_S);
         #[cfg(not(any(test, feature = "operator-direct-probe")))]
         let instance = None;
         #[cfg(any(test, feature = "operator-direct-probe"))]

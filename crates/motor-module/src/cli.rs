@@ -2124,8 +2124,14 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
                 .retry_after_ms
                 .map(|ms| format!(" (retry after {ms} ms)"))
                 .unwrap_or_default();
+            // Submitting again puts the job at the end of the line.
+            let longer = if name == "run" && reason == "queue_wait_exceeded" {
+                "; a longer --queue-wait keeps its place in the line"
+            } else {
+                ""
+            };
             Some(format!(
-                "refused before start: {reason}{detail}{retry} (job_id={id})"
+                "refused before start: {reason}{detail}{retry}{longer} (job_id={id})"
             ))
         }
         (Some(Killed::Deadline), _) => {
@@ -2135,6 +2141,11 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
             Some(format!("job_id={id} was cancelled"))
         }
         (_, Outcome::Exit { .. } | Outcome::WindowsExit { .. } | Outcome::Signal { .. }) => None,
+        (_, Outcome::OutcomeUnknown) if terminal.execution_ended() => Some(format!(
+            "outcome unknown for job_id={id}: the server lost its result. Nothing of the job \
+             is still running, but its command may have run in part or to the end; start it \
+             again if repeating it does no harm"
+        )),
         (_, outcome) => Some(format!("outcome unknown ({outcome:?}) for job_id={id}")),
     };
     if let Some(message) = message {
@@ -3473,7 +3484,7 @@ mod tests {
         let help = Command::Run.help();
         assert!(help.contains("\n  --queue-wait N  "));
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("--queue-wait N seconds the job may wait for a runner before it is refused (default 1800)"));
+        assert!(help.contains("--queue-wait N seconds the job may wait for a runner before it is refused (default 14400)"));
     }
 
     #[tokio::test]
@@ -3850,6 +3861,24 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_result_says_when_nothing_is_running_any_more() {
+        let id = Uuid::now_v7();
+        let lost = TerminalRecord::new(id, Outcome::OutcomeUnknown, 0, 0, 0);
+        for (terminal, ended) in [(lost.clone(), false), (lost.with_execution_ended(), true)] {
+            let mut err = Vec::new();
+            assert_eq!(settle(&terminal, &mut err), EXIT_UNKNOWN);
+            let text = String::from_utf8(err).unwrap();
+            assert!(text.contains("outcome unknown"), "{text}");
+            assert!(text.contains(&id.to_string()), "{text}");
+            assert_eq!(
+                text.contains("Nothing of the job is still running"),
+                ended,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn a_server_memory_stop_is_reported_but_a_job_limit_stop_is_left_to_the_runner() {
         let id = Uuid::now_v7();
         let killed = TerminalRecord::new(id, Outcome::Signal { signal: 9 }, 0, 0, 0)
@@ -3872,6 +3901,24 @@ mod tests {
             let mut err = Vec::new();
             assert_eq!(settle(&terminal, &mut err), 137);
             assert_eq!(String::from_utf8(err).unwrap(), line, "{cause}");
+        }
+    }
+
+    #[test]
+    fn an_expired_wait_names_the_longer_wait_only_for_a_run() {
+        let id = Uuid::now_v7();
+        let reason = RefusalReason::from("queue_wait_exceeded".to_owned());
+        let refused = TerminalRecord::new(id, Outcome::RefusedBeforeStart { reason }, 0, 0, 0);
+        for (name, hint) in [
+            ("run", "; a longer --queue-wait keeps its place in the line"),
+            ("attach", ""),
+        ] {
+            let mut err = Vec::new();
+            assert_eq!(settle_named(&refused, name, &mut err), EXIT_REFUSED);
+            assert_eq!(
+                String::from_utf8(err).unwrap(),
+                format!("ck motor {name}: refused before start: queue_wait_exceeded{hint} (job_id={id})\n")
+            );
         }
     }
 
