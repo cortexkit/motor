@@ -1042,6 +1042,8 @@ async fn delayed_exit_after_delivered_channel_failure_commits_terminal_for_live_
     assert_eq!(terminal["outcome"]["type"], "outcome_unknown");
     assert_eq!(terminal["ran"], "remote");
     assert_eq!(terminal["last_seq"], 2);
+    // The VM's exit proves that nothing of the job is still running.
+    assert_eq!(terminal["execution_ended"], true);
     task.await.unwrap().unwrap();
     let attached = replayed(&runtime).await;
     assert_eq!(

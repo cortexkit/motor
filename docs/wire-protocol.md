@@ -318,7 +318,9 @@ or retry decisions. Test:
 `execution_ended`, when present and `true`, proves that no process of the job
 remains. The runner sets it after reading a real exit status, confirming the
 unit is inactive, or proving the job never started (including before-start
-cancellation and refusal). It does not imply success or a known exit code:
+cancellation and refusal). On a server that gives each job its own VM, the host
+sets it on an `outcome_unknown` terminal once that VM is gone; test:
+`delayed_exit_after_delivered_channel_failure_commits_terminal_for_live_and_attach`. It does not imply success or a known exit code:
 an `outcome_unknown` terminal can carry it. Absent or `false` means execution
 has not been proven ended and the job may still be running. Restart loss,
 uncertain monitoring or VM state, and execution-gate release failures do not

@@ -895,9 +895,16 @@ fn publish_to_store(runtime: &Runtime, job: &str, store: &mut Store) -> Result<(
         }
         return Ok(());
     }
-    let frames = {
+    let (frames, vm_gone) = {
         let mut host = runtime.host.lock().expect("host lock");
-        if let Some(frames) =
+        let vm_gone = host
+            .snapshot
+            .per_job
+            .executions
+            .get(job)
+            .and_then(|e| e.evidence.as_ref())
+            .is_some_and(|e| e.exit.is_some() || e.gone_at_ms.is_some());
+        let frames = if let Some(frames) =
             host.host_settled_frames(job, store.last_seq().unwrap_or(0).saturating_add(1))
         {
             // These frames already encode proven queued-job withdrawals or
@@ -953,13 +960,19 @@ fn publish_to_store(runtime: &Runtime, job: &str, store: &mut Store) -> Result<(
             next.billing.entry(job.into()).or_default().terminal = Some(terminal.clone());
             host.save(next)?;
             vec![terminal]
-        }
+        };
+        (frames, vm_gone)
     };
     for frame in frames {
         if frame["type"] == "hosted_terminal" {
             continue;
         }
-        let frame = host_terminal_delivery(frame, store.last_seq());
+        let mut frame = host_terminal_delivery(frame, store.last_seq());
+        // The whole job ran inside its VM. Once that is gone, a caller whose
+        // result was lost may start the job again without a second one running.
+        if vm_gone && frame["outcome"]["type"] == "outcome_unknown" {
+            frame["execution_ended"] = true.into();
+        }
         let data = serde_json::to_vec(&frame)?;
         let bytes = [(data.len() as u32).to_be_bytes().as_slice(), &data].concat();
         store.append(&bytes)?;
