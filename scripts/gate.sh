@@ -150,7 +150,7 @@ command_for() {
       trap '\''rm -rf "$scratch"'\'' EXIT
       printf reflink >"$scratch/source"
       cp --reflink=always "$scratch/source" "$scratch/copy"
-      cargo nextest run --workspace --locked --no-tests fail
+      cargo nextest run --workspace --locked --no-tests fail --no-fail-fast
       # The Windows guest agent is its own Cargo project, outside the workspace,
       # so the workspace run above never tests it.
       cargo nextest run --manifest-path crates/motor-winagent/Cargo.toml --locked --no-tests fail' ;;
