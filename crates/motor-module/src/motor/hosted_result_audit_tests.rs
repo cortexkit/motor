@@ -209,7 +209,13 @@ async fn audit_07_subscribing_to_stopped_owner_never_strands_caller() {
     owner.state.lock().unwrap().finished = true;
     owner.stopped.send_replace(true);
     let (tx, mut records) = mpsc::channel(32);
-    motor.subscribe_hosted_result(id, owner.clone(), u64::MAX, false, tx);
+    motor.subscribe_hosted_result(
+        id,
+        owner.clone(),
+        u64::MAX,
+        Audience::Attached { awaits_copy: false },
+        tx,
+    );
     let record = tokio::time::timeout(Duration::from_secs(1), records.recv())
         .await
         .expect("a stopped owner must not strand a new subscriber")
@@ -217,7 +223,7 @@ async fn audit_07_subscribing_to_stopped_owner_never_strands_caller() {
         .unwrap();
     assert!(matches!(record, StreamRecord::Terminal(t) if t.outcome == Outcome::Exit { code: 41 }));
     let (tx, mut records) = mpsc::channel(32);
-    motor.subscribe_hosted_result(id, owner, 0, false, tx);
+    motor.subscribe_hosted_result(id, owner, 0, Audience::Attached { awaits_copy: false }, tx);
     let record = tokio::time::timeout(Duration::from_secs(1), records.recv())
         .await
         .expect("a stopped owner must answer a replay even when the host is gone")
@@ -238,7 +244,13 @@ async fn audit_14d_drain_error_does_not_rearm_rewind() {
         .subscriber_errors
         .insert(0, "subscriber cursor 0 exceeded the drain deadline".into());
     let (tx, mut records) = mpsc::channel(32);
-    motor.subscribe_hosted_result(id, owner.clone(), 0, false, tx);
+    motor.subscribe_hosted_result(
+        id,
+        owner.clone(),
+        0,
+        Audience::Attached { awaits_copy: false },
+        tx,
+    );
     let error = tokio::time::timeout(Duration::from_secs(1), records.recv())
         .await
         .unwrap()
@@ -250,11 +262,46 @@ async fn audit_14d_drain_error_does_not_rearm_rewind() {
 }
 
 #[tokio::test]
+async fn an_attach_during_the_copy_receives_only_the_record_that_ends_it() {
+    let (_root, motor, id) = fixture();
+    let wait = |elapsed| Progress::new(ProgressPhase::PlacementWait, elapsed, None).unwrap();
+    for awaits_copy in [true, false] {
+        let owner = Owner::new(0);
+        let (tx, mut records) = mpsc::channel(32);
+        motor.subscribe_hosted_result(id, owner.clone(), 0, Audience::Attached { awaits_copy }, tx);
+        for record in [
+            wait(1),
+            wait(2).with_inputs_captured_at_ms(7),
+            wait(3).with_inputs_captured_at_ms(7),
+        ] {
+            owner.publish(Ok(StreamRecord::Progress(record)));
+        }
+        owner.publish(Ok(output(0, 8)));
+        if awaits_copy {
+            let record = records.recv().await.unwrap().unwrap();
+            assert!(
+                matches!(&record, StreamRecord::Progress(p) if p.phase_elapsed_ms() == 2),
+                "{record:?}"
+            );
+        }
+        let record = records.recv().await.unwrap().unwrap();
+        assert!(matches!(record, StreamRecord::Output(_)), "{record:?}");
+    }
+    motor.close().await;
+}
+
+#[tokio::test]
 async fn audit_14e_oversized_newest_record_is_retained_and_delivered() {
     let (_root, motor, id) = fixture();
     let owner = Owner::new(0);
     let (tx, mut records) = mpsc::channel(32);
-    motor.subscribe_hosted_result(id, owner.clone(), 0, false, tx);
+    motor.subscribe_hosted_result(
+        id,
+        owner.clone(),
+        0,
+        Audience::Attached { awaits_copy: false },
+        tx,
+    );
     owner.publish(Ok(output(0, 8)));
     assert!(
         matches!(records.recv().await.unwrap().unwrap(), StreamRecord::Output(o) if o.seq == 0)
@@ -337,7 +384,13 @@ async fn audit_03_ready_replay_batch_cannot_evict_before_subscriber_is_scheduled
     let (_root, motor, id) = fixture();
     let owner = motor.reserve_hosted_result(id, 0);
     let (mut caller, caller_tx, _) = motor.stream(id);
-    motor.subscribe_hosted_result(id, owner.clone(), 0, false, caller_tx);
+    motor.subscribe_hosted_result(
+        id,
+        owner.clone(),
+        0,
+        Audience::Attached { awaits_copy: false },
+        caller_tx,
+    );
     let (source, records) = mpsc::channel(32);
     for seq in 0..32 {
         emit_follow_record(Some(&owner), &source, output(seq, 32 * 1024))
@@ -946,7 +999,13 @@ async fn first_party_result_is_published_while_same_owner_collects_late_usage() 
         .unwrap();
     let owner = motor.reserve_hosted_result(id, 0);
     let (mut caller, caller_tx, _) = motor.stream(id);
-    motor.subscribe_hosted_result(id, owner.clone(), 0, false, caller_tx);
+    motor.subscribe_hosted_result(
+        id,
+        owner.clone(),
+        0,
+        Audience::Attached { awaits_copy: false },
+        caller_tx,
+    );
     let (tx, records) = mpsc::channel(32);
     let producer = {
         let motor = motor.clone();

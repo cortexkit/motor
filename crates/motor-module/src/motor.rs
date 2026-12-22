@@ -140,9 +140,11 @@ mod hosted_cleanup;
 #[cfg(test)]
 mod hosted_released_tests;
 mod hosted_result;
+mod inputs_captured;
 mod refusal;
 mod restart;
 mod run_capture;
+use inputs_captured::Audience;
 use run_capture::snapshot_refusal_detail;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GatePolicy {
@@ -608,7 +610,7 @@ impl Motor {
         let (tx, rx, records) = if let Some(owner) = &owner {
             let (tx, records) = mpsc::channel(32);
             stream.wake = owner.wake.clone();
-            self.subscribe_hosted_result(id, owner.clone(), 0, true, caller_tx);
+            self.subscribe_hosted_result(id, owner.clone(), 0, Audience::Submitter, caller_tx);
             (tx, owner.wake.subscribe(), Some(records))
         } else {
             (caller_tx, caller_wake, None)
@@ -703,6 +705,15 @@ impl Motor {
         Ok(stream)
     }
     pub fn attach(&self, request: AttachRequest) -> io::Result<JobStream> {
+        self.attach_with_progress(request, None)
+    }
+    /// `opted_in` says whether this caller asked for progress, when its request
+    /// can say so.
+    fn attach_with_progress(
+        &self,
+        request: AttachRequest,
+        opted_in: Option<bool>,
+    ) -> io::Result<JobStream> {
         let id = request.job_id;
         let job = self.storage.job(id);
         Self::check_followup_route(job.as_ref())?;
@@ -717,6 +728,7 @@ impl Motor {
             self.connector_for_job(id)?;
         }
         let (mut stream, tx, rx) = self.stream(id);
+        let mut awaits_copy = self.announce_inputs_captured(id, opted_in, &tx);
         if self.hosted_state(id).is_some_and(|state| {
             state.run_sent() || self.hosted_results.lock().unwrap().contains_key(&id)
         }) {
@@ -741,7 +753,8 @@ impl Motor {
                 });
             } else {
                 let owner = self.ensure_hosted_result_at(id, request.from_seq);
-                let owner = self.subscribe_hosted_result(id, owner, request.from_seq, false, tx);
+                let audience = Audience::Attached { awaits_copy };
+                let owner = self.subscribe_hosted_result(id, owner, request.from_seq, audience, tx);
                 stream.wake = owner.wake.clone();
             }
             return Ok(stream);
@@ -751,10 +764,19 @@ impl Motor {
             if !motor.wait_for_submission(id, &tx).await {
                 return;
             }
+            if awaits_copy {
+                awaits_copy = motor.announce_inputs_captured(id, opted_in, &tx);
+            }
             if motor.hosted_state(id).is_some_and(|state| state.run_sent()) {
                 let owner = motor.ensure_hosted_result(id, None);
-                let owner =
-                    motor.subscribe_hosted_result(id, owner, request.from_seq, false, tx.clone());
+                let audience = Audience::Attached { awaits_copy };
+                let owner = motor.subscribe_hosted_result(
+                    id,
+                    owner,
+                    request.from_seq,
+                    audience,
+                    tx.clone(),
+                );
                 owner.forward_wake(rx, &tx).await;
                 return;
             }
@@ -1023,7 +1045,8 @@ impl Motor {
         )
         .with_memory_mib(submission.0.memory_mib)
         .with_platform(submission.0.platform.as_ref())
-        .with_job_id(id);
+        .with_job_id(id)
+        .with_inputs_captured_at_ms(self.storage.inputs_captured(id).map(|c| c.at_ms));
         let _health = self.observe_health_submission(
             id,
             submission.0.platform.clone().unwrap_or(Platform::Linux),
@@ -1126,7 +1149,7 @@ impl Motor {
         }
         let snapshots = match restored {
             Some(saved) => saved.snapshots,
-            None => match self.capture_for_run(id, &request, tx).await? {
+            None => match self.capture_for_run(id, &request, tx, progress).await? {
                 Some(snapshots) => snapshots,
                 None => return Ok(()),
             },
@@ -1228,6 +1251,7 @@ impl Motor {
             let client = state.map(|state| {
                 self.hosted_client(state)
                     .with_progress(progress.clone())
+                    .with_captured_paths(snapshots.paths.clone())
                     .with_cancellation(id, self.storage.clone(), wake.clone())
             });
             let mut registered_host = false;

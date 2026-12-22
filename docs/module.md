@@ -125,6 +125,25 @@ the current phase has lasted two seconds and are at least ten seconds apart.
 They keep carrying the job ID. Callers that do not opt in receive no progress,
 and attach does not replay progress records.
 
+As soon as ck-motor needs nothing more from the caller's folders, an opted-in
+caller receives one more progress record outside that timing. It carries
+`inputs_captured_at_ms`, the Unix time in milliseconds at which the copy was
+finished, and so does every later progress record of the job. From then on the
+caller may edit the checkout and its siblings, and may remove the checkout if it
+is a linked Git worktree; [snapshot contents](snapshot-contents.md#5-consistency)
+gives the full rule. ck-motor stores the time with the job, so it survives a
+restart. `exec.attach` to an unfinished job that has the time starts with a
+progress record carrying it, if the job was submitted with `progress: true`. A
+keyed resubmission that sets `progress: true` receives it right after its
+`Accepted`. When no wait is known for the attached job, for example because it
+already runs, that record says `placement_wait` with no elapsed time or detail.
+A record without the field means that the time is unknown. The field is
+display-only and never an input to retry, cancellation or routing. Tests
+(`crates/motor-module/src/motor/inputs_captured/tests.rs`):
+`the_copy_is_announced_before_timed_progress_and_repeated_on_every_later_record`,
+`an_attach_after_a_restart_starts_with_the_stored_time`,
+`a_keyed_resubmission_learns_of_the_copy_right_after_its_acceptance`.
+
 While ck-motor sends Git history to the runner, progress shows how much it has
 sent out of the total. If the upload stalls because the job is waiting in the
 runner's queue, or once it finishes, progress shows the queue status again.
@@ -779,6 +798,13 @@ its output, and exits with its status. It works only when `admit_direct_exec`
 is `true` in the configuration file ([Configuration](#configuration)). Linux
 is the default; `--platform macos` and `--platform windows` select the
 corresponding broker platform.
+
+When ck-motor has copied the files, `ck motor run` prints one line on stderr:
+`files copied; you can edit or remove this folder` in a linked worktree, and
+`files copied; you can edit this folder` in a main checkout. With
+`--return-path` it says only that you can edit the folder, because the returned
+files are written into it at the end.
+
 While a hosted Linux job waits for a lease, `ck motor run` reports `queued: waiting
 for a free Linux server` on stderr, with the broker's reason when available.
 Hosted Linux jobs from one checkout run on up to four server-side copies of the

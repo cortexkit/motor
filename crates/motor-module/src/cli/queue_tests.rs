@@ -161,6 +161,7 @@ async fn run_polls_live_status_until_started_without_heartbeat_spam() {
         &client,
         Box::new(QueuedStream(rx)),
         Session {
+            files_copied: None,
             records: None,
             returns: returned_files::Returns::new(
                 None,
@@ -236,6 +237,7 @@ async fn run_reports_hosted_lease_wait_before_acceptance_once_per_change() {
         &client,
         Box::new(QueuedStream(rx)),
         Session {
+            files_copied: None,
             records: None,
             returns: returned_files::Returns::new(
                 None,
@@ -349,6 +351,7 @@ async fn run_renders_stream_upload_before_polled_queue_status() {
         &client,
         Box::new(QueuedStream(rx)),
         Session {
+            files_copied: None,
             records: None,
             returns: returned_files::Returns::new(
                 None,
@@ -408,6 +411,7 @@ async fn a_job_that_finishes_promptly_reads_no_status_and_prints_nothing_new() {
         &client,
         Box::new(QueuedStream(rx)),
         Session {
+            files_copied: None,
             records: None,
             returns: returned_files::Returns::new(
                 None,

@@ -23,7 +23,6 @@ use placement::Lease;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
-    io,
     path::{Component, Path},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -988,20 +987,10 @@ fn allowed_path(path: &Path) -> bool {
     (path.starts_with("/Users") || path.starts_with("/home"))
         && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
-pub(crate) fn keyed_hash(salt: &[u8; 32], domain: &str, path: &str) -> io::Result<String> {
-    let [hash] = keyed_hashes(salt, [domain], path)?;
-    Ok(hash)
-}
-pub(crate) fn keyed_hashes<const N: usize>(
-    salt: &[u8; 32],
-    domains: [&str; N],
-    path: &str,
-) -> io::Result<[String; N]> {
-    let canonical = std::fs::canonicalize(path)?;
-    let canonical = canonical
-        .to_str()
-        .ok_or_else(|| io::Error::other("path is not UTF-8"))?;
-    Ok(domains.map(|domain| keyed_hash_input(salt, &format!("{domain}\n{canonical}"))))
+/// `path` must already have its symlinks resolved, so that every spelling of a
+/// checkout hashes alike.
+pub(crate) fn keyed_hash(salt: &[u8; 32], domain: &str, path: &str) -> String {
+    keyed_hash_input(salt, &format!("{domain}\n{path}"))
 }
 fn keyed_hash_input(salt: &[u8; 32], input: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(salt).expect("HMAC accepts a 32-byte key");
@@ -1401,6 +1390,7 @@ pub(crate) struct Client {
     release_recovery: Option<Arc<dyn Fn(Uuid) + Send + Sync>>,
     cancellation: Option<(Uuid, Arc<Storage>, tokio::sync::watch::Receiver<bool>)>,
     progress: crate::motor::progress::Reporter,
+    captured_paths: Option<crate::snapshot::CapturedPaths>,
     #[cfg(test)]
     connector: Option<Arc<dyn crate::transport::Connector>>,
 }
@@ -1423,9 +1413,20 @@ impl Client {
             release_recovery: None,
             cancellation: None,
             progress: crate::motor::progress::Reporter::new(false, 2),
+            captured_paths: None,
             #[cfg(test)]
             connector: None,
         }
+    }
+    /// The paths to identify the checkout by, instead of resolving them again:
+    /// the caller may have removed the checkout since its files were copied.
+    /// Captures saved by older versions have none.
+    pub(crate) fn with_captured_paths(
+        mut self,
+        paths: Option<crate::snapshot::CapturedPaths>,
+    ) -> Self {
+        self.captured_paths = paths;
+        self
     }
     pub(crate) fn with_cancellation(
         mut self,
@@ -2011,18 +2012,22 @@ impl Client {
                 // Only configured hints may opt into an explicit-only host.
                 // Workspace affinity belongs to the broker's current warm inventory,
                 // matched by workspace_key_hash, not a previous job's placement.
-                let hashes = crate::storage::checkout_copies::workspace_hashes(
-                    &salt,
-                    &request.workspace_key,
-                )
-                .map_err(|_| Error::Path)?;
+                let paths = match &self.captured_paths {
+                    Some(paths) => paths.clone(),
+                    None => crate::snapshot::CapturedPaths::resolve(
+                        &request.workspace_key,
+                        &request.repository_root,
+                    )
+                    .ok_or(Error::Path)?,
+                };
+                let hashes =
+                    crate::storage::checkout_copies::workspace_hashes(&salt, &paths.workspace);
                 let mut body = lease_body(
                     id,
                     request,
                     (
                         hashes[0].clone(),
-                        keyed_hash(&salt, "ck-repo-v1", &request.repository_root)
-                            .map_err(|_| Error::Path)?,
+                        keyed_hash(&salt, "ck-repo-v1", &paths.repository_root),
                     ),
                     repository_hint,
                     avoid_host,

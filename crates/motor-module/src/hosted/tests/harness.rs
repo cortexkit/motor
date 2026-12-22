@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     future::Future,
+    io,
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},

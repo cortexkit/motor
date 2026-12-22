@@ -163,7 +163,8 @@ impl Motor {
         principal: &str,
     ) -> io::Result<JobStream> {
         let from = cursor.map_or(0, |seq| seq.saturating_add(1));
-        let mut source = self.attach(AttachRequest::new(id, from))?;
+        let mut source =
+            self.attach_with_progress(AttachRequest::new(id, from), Some(request.progress()))?;
         let mut progress = Vec::new();
         let first = if accepted.is_none() {
             let first = loop {

@@ -8,7 +8,11 @@ impl Motor {
         id: Uuid,
         request: &RunRequest,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
+        progress: &progress::Reporter,
     ) -> io::Result<Option<Snapshots>> {
+        // The folder is about to be read again, so an earlier copy no longer
+        // says anything about it.
+        self.storage.clear_inputs_captured(id)?;
         let config = self.config.clone();
         let r = request.clone();
         let valid = tokio::task::spawn_blocking(move || {
@@ -121,8 +125,25 @@ impl Motor {
                 return Ok(None);
             }
         };
+        // Placement, upload and a later restart work from the saved capture and
+        // from Git objects outside the checkout, so from here on the caller may
+        // change the folder.
+        let captured =
+            snapshots
+                .outlive_checkout()
+                .then(|| crate::storage::inputs_captured::InputsCaptured {
+                    at_ms: crate::storage::now_ms(),
+                    progress: request.progress(),
+                });
         self.storage
-            .save_snapshot(id, serde_json::to_value(snapshots.capture())?)?;
+            .save_snapshot(id, serde_json::to_value(snapshots.capture())?, captured)?;
+        // Announce only what is durable: after a crash before this write the
+        // saved copy would be missing.
+        match captured {
+            Some(captured) => progress.inputs_captured(captured.at_ms),
+            None => tracing::info!(job_id = %id,
+                "the job still needs the checkout after the copy, so its caller is not told that it is free"),
+        }
         Ok(Some(snapshots))
     }
 }

@@ -65,7 +65,8 @@ async fn hosted_wait(opt_in: bool) -> Vec<StreamRecord> {
     .await;
     tokio::time::advance(Duration::from_millis(1999)).await;
     tokio::task::yield_now().await;
-    assert_eq!(seen.lock().unwrap().len(), usize::from(opt_in));
+    // The job ID and the finished copy are reported at once, outside the timing.
+    assert_eq!(seen.lock().unwrap().len(), if opt_in { 2 } else { 0 });
     for (advance, elapsed) in [(1, 2000), (9999, 2000), (1, 12000), (10000, 22000)] {
         tokio::time::advance(Duration::from_millis(advance)).await;
         tokio::task::yield_now().await;
@@ -143,7 +144,16 @@ async fn hosted_no_capacity_progress_cadence_and_no_replay() {
             .iter()
             .map(|p| p.phase_elapsed_ms())
             .collect::<Vec<_>>(),
-        [0, 2000, 12000, 22000]
+        [0, 0, 2000, 12000, 22000]
+    );
+    let copied = progress[1].inputs_captured_at_ms();
+    assert!(copied.is_some());
+    assert_eq!(
+        progress
+            .iter()
+            .map(|p| p.inputs_captured_at_ms())
+            .collect::<Vec<_>>(),
+        [None, copied, copied, copied, copied]
     );
     for record in progress {
         let id = records

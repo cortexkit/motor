@@ -1,6 +1,7 @@
 pub(crate) mod checkout_copies;
 mod compaction;
 pub(crate) mod history;
+pub(crate) mod inputs_captured;
 mod journal;
 pub(crate) use journal::{verify_store, StoreIssue, FORMAT_VERSION};
 #[cfg(test)]
@@ -128,6 +129,8 @@ pub(crate) struct Job {
     /// caller sees the largest size each route serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_direct_hosted_max_vcpus: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inputs_captured: Option<inputs_captured::InputsCaptured>,
 }
 // Journal equality follows the serialized record. The migration marker is only
 // in-memory bookkeeping and must not turn an unchanged record into an upsert.
@@ -159,6 +162,7 @@ impl PartialEq for Job {
             build_server_job_id,
             routed_direct_reason,
             routed_direct_hosted_max_vcpus,
+            inputs_captured,
         } = self;
         resume == &other.resume
             && submission == &other.submission
@@ -184,6 +188,7 @@ impl PartialEq for Job {
             && build_server_job_id == &other.build_server_job_id
             && routed_direct_reason == &other.routed_direct_reason
             && routed_direct_hosted_max_vcpus == &other.routed_direct_hosted_max_vcpus
+            && inputs_captured == &other.inputs_captured
     }
 }
 impl Job {
@@ -390,6 +395,7 @@ impl Job {
             && self.build_server_job_id.is_none()
             && self.routed_direct_reason.is_none()
             && self.routed_direct_hosted_max_vcpus.is_none()
+            && self.inputs_captured.is_none()
     }
 
     fn legacy_expired(&self, id: Uuid, now: u64) -> bool {
@@ -1127,15 +1133,6 @@ impl Storage {
         self.update(|state| {
             Arc::make_mut(state.jobs.get_mut(&id).expect("submitted job exists")).resume = resume;
         })
-    }
-    pub(crate) fn save_snapshot(&self, id: Uuid, capture: serde_json::Value) -> io::Result<()> {
-        self.update_when(
-            |state| state.jobs.get(&id).is_some_and(|job| job.resume.is_some()),
-            |state| {
-                let job = Arc::make_mut(state.jobs.get_mut(&id).unwrap());
-                job.resume.as_mut().unwrap()["capture"] = capture;
-            },
-        )
     }
     /// Saves the proof that this job's upload was cut before the command
     /// started, so a crash before the new booking still recovers the job.

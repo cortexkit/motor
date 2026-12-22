@@ -361,7 +361,10 @@ mod settled_reattach;
 use harness::*;
 use motor_lease::Placement;
 use motor_protocol::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 fn stored(scratch: &Scratch, id: Uuid, route: HostedJobState) -> Arc<Storage> {
     let storage = Arc::new(test_storage(&scratch.0.join("state")).unwrap());
@@ -405,9 +408,8 @@ async fn hosted_wrong_spki_sends_no_token_and_does_not_replace() {
                 vcpus: 2,
                 platform: "linux-x64".into(),
                 net: false,
-                workspace_key_hash: keyed_hash(&salt, "ck-ws-v1", scratch.0.to_str().unwrap())
-                    .unwrap(),
-                repo_hash: keyed_hash(&salt, "ck-repo-v1", scratch.0.to_str().unwrap()).unwrap(),
+                workspace_key_hash: keyed_hash(&salt, "ck-ws-v1", scratch.0.to_str().unwrap()),
+                repo_hash: keyed_hash(&salt, "ck-repo-v1", scratch.0.to_str().unwrap()),
                 placement_hint: None,
                 avoid_host: None,
                 timeout_s: 30,
@@ -536,14 +538,18 @@ async fn hosted_salt_keeps_domain_separated_hashes_without_a_file() {
     let scratch = Scratch::new();
     let storage = test_storage(&scratch.0.join("state")).unwrap();
     let salt = storage.hosted_salt.get().await.unwrap();
-    let ws = keyed_hash(&salt, "ck-ws-v1", scratch.0.to_str().unwrap()).unwrap();
-    let repo = keyed_hash(&salt, "ck-repo-v1", scratch.0.to_str().unwrap()).unwrap();
+    let ws = keyed_hash(&salt, "ck-ws-v1", scratch.0.to_str().unwrap());
+    let repo = keyed_hash(&salt, "ck-repo-v1", scratch.0.to_str().unwrap());
     assert_eq!(ws.len(), 43);
     assert_ne!(ws, repo);
     assert!(!scratch.0.join("state/hosted-salt").exists());
+    // Placement hashes the resolved path, so every spelling is one checkout.
+    let spelled = format!("{}/.", scratch.0.display());
+    let paths = crate::snapshot::CapturedPaths::resolve(&spelled, &spelled).unwrap();
+    assert_eq!(keyed_hash(&salt, "ck-ws-v1", &paths.workspace), ws);
     assert_eq!(
-        keyed_hash(&salt, "ck-ws-v1", &format!("{}/.", scratch.0.display())).unwrap(),
-        ws
+        keyed_hash(&salt, "ck-repo-v1", &paths.repository_root),
+        repo
     );
 }
 
@@ -552,8 +558,8 @@ fn checkout_copy_hashes_preserve_copy_one_and_separate_stable_copies() {
     let scratch = Scratch::new();
     let salt = [13; 32];
     let path = scratch.0.to_str().unwrap();
-    let hashes = crate::storage::checkout_copies::workspace_hashes(&salt, path).unwrap();
-    assert_eq!(hashes[0], keyed_hash(&salt, "ck-ws-v1", path).unwrap());
+    let hashes = crate::storage::checkout_copies::workspace_hashes(&salt, path);
+    assert_eq!(hashes[0], keyed_hash(&salt, "ck-ws-v1", path));
     assert_eq!(
         hashes
             .iter()
@@ -561,11 +567,9 @@ fn checkout_copy_hashes_preserve_copy_one_and_separate_stable_copies() {
             .len(),
         4
     );
-    let again = crate::storage::checkout_copies::workspace_hashes(
-        &salt,
-        &format!("{}/.", scratch.0.display()),
-    )
-    .unwrap();
+    let spelled = format!("{}/.", scratch.0.display());
+    let paths = crate::snapshot::CapturedPaths::resolve(&spelled, &spelled).unwrap();
+    let again = crate::storage::checkout_copies::workspace_hashes(&salt, &paths.workspace);
     assert_eq!(again, hashes);
 }
 
@@ -2301,8 +2305,8 @@ async fn closed_account_rerequest_of_a_placed_job_still_runs_but_a_new_job_is_re
         id,
         &request,
         (
-            keyed_hash(&salt, "ck-ws-v1", path).unwrap(),
-            keyed_hash(&salt, "ck-repo-v1", path).unwrap(),
+            keyed_hash(&salt, "ck-ws-v1", path),
+            keyed_hash(&salt, "ck-repo-v1", path),
         ),
         None,
         None,

@@ -30,7 +30,7 @@ fn assign(storage: &Storage, checkout: &str, expected: Option<u8>) -> Uuid {
     storage
         .hosted_route(id, crate::HostedJobState::new(&crate::Config::default()))
         .unwrap();
-    let hashes = workspace_hashes(&[4; 32], checkout).unwrap();
+    let hashes = workspace_hashes(&[4; 32], checkout);
     let mut body = lease_body(id);
     storage
         .assign_checkout_copy(id, checkout, hashes.clone(), &mut body)
