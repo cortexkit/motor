@@ -16,6 +16,7 @@ import tempfile
 import tarfile
 from types import SimpleNamespace
 import unittest
+from xml.etree import ElementTree
 import zipfile
 from unittest.mock import patch
 
@@ -497,7 +498,8 @@ class ParityTests(unittest.TestCase):
                                             if spec['path'].startswith('/usr/local/bin/')),
                 'mountinfo': '1 0 0:0 / ' + manifest['rustup_home'] + ' ro - ext4 /dev/example rw',
                 'cargo_registry': self.registry(),
-                'llvm_mingw': {'passed': True} if 'llvm-mingw' in tools else None}
+                'llvm_mingw': {'passed': True} if 'llvm-mingw' in tools else None,
+                'android_sdk': {'passed': True} if 'android-sdk' in tools else None}
 
     def observed_host(self, role):
         actual = self.observed(role)
@@ -890,6 +892,59 @@ class ParityTests(unittest.TestCase):
             report = self.report(actual, role=role, job=True)
             self.assertFalse(report['passed'])
             self.assertTrue(any('llvm-mingw path:' in error for error in report['errors']))
+
+    def test_android_tools_are_tenant_only_and_a_failed_probe_fails_parity(self):
+        name = self.manifest['rust_default']
+        for role in ('build-server', 'boat', 'tenant'):
+            actual = self.observed(role, job=True)
+            report = self.report(actual, role=role, job=True)
+            self.assertTrue(report['passed'], report['errors'])
+            tenant = role == 'tenant'
+            self.assertEqual('android-sdk' in actual['tools'], tenant)
+            for target in parity.android_sdk.TARGETS:
+                self.assertEqual(target in actual['rust_toolchains'][name]['targets'], tenant)
+                self.assertEqual('rust-std-' + target in actual['rust_toolchains'][name]['components'], tenant)
+            for variable, value in parity.android_sdk.ENVIRONMENT.items():
+                self.assertEqual(actual['job_environment'][variable], value if tenant else None)
+                broken = copy.deepcopy(actual)
+                broken['job_environment'][variable] = None if tenant else value
+                report = self.report(broken, role=role, job=True)
+                self.assertTrue(any('job ' + variable in error for error in report['errors']), report['errors'])
+        for value in (None, {'passed': False, 'error': 'no jvm.cfg'}):
+            broken = copy.deepcopy(actual)
+            broken['android_sdk'] = value
+            report = self.report(broken, role='tenant', job=True)
+            self.assertEqual(report['errors'], ['Android SDK build probe: ' + repr(value)])
+
+    def test_android_pins_must_stay_exact_and_tenant_only(self):
+        def tools(manifest):
+            return manifest['tools']['android-sdk']
+        ndk = 'ndk;29.0.14206865'
+        changes = {
+            'url': lambda m: tools(m)['packages'][ndk].update(url='https://dl.google.com/android/repository/latest.zip'),
+            'host': lambda m: tools(m)['packages'][ndk].update(url='https://example.com/android-ndk-r29-linux.zip'),
+            'sha256': lambda m: tools(m)['packages'][ndk].update(sha256='latest'),
+            'package': lambda m: tools(m)['packages'].pop('platform-tools'),
+            'roles': lambda m: tools(m).update(roles=['boat', 'tenant']),
+            'jdk': lambda m: m['apt_packages']['by_role']['boat'].append('openjdk-21-jdk-headless'),
+            'boat environment': lambda m: m['job_environment_by_role']['boat'].update(ANDROID_HOME='/opt/android'),
+            'tenant environment': lambda m: m['job_environment_by_role']['tenant'].pop('JAVA_HOME'),
+            'boat targets': lambda m: m['rust_targets_by_role'].update(boat=m['rust_targets_by_role']['tenant']),
+            'targets': lambda m: m['rust_targets_by_role']['tenant'][m['rust_default']].pop(),
+        }
+        parity.validate(self.manifest)
+        for name, change in changes.items():
+            with self.subTest(name=name):
+                manifest = copy.deepcopy(self.manifest)
+                change(manifest)
+                with self.assertRaisesRegex(ValueError, 'Android|JAVA_HOME|ANDROID_HOME|openjdk'):
+                    parity.validate(manifest)
+
+    def test_server_refresh_preserves_the_tenant_android_pins(self):
+        refreshed = parity.refresh(self.manifest, self.observed())
+        for key in ('rust_targets_by_role', 'rust_toolchains'):
+            self.assertEqual(refreshed[key], self.manifest[key])
+        self.assertEqual(refreshed['tools']['android-sdk'], self.manifest['tools']['android-sdk'])
 
     def test_arm64_windows_pins_targets_and_environment_cannot_be_omitted(self):
         for field in ('sha256', 'url', 'digest_source'):
@@ -1649,6 +1704,88 @@ class ParityTests(unittest.TestCase):
                 manifest['tools']['git'].update(change)
                 with self.assertRaisesRegex(ValueError, 'git'):
                     parity.validate(manifest)
+
+
+class AndroidSdkTests(unittest.TestCase):
+    android = parity.android_sdk
+
+    def test_job_system_paths_match_the_runners_sandbox(self):
+        source = (parity.HERE.parents[1] / 'crates/motor-runner/src/isolation.rs').read_text()
+        body = source.split('const SYSTEM_READ_PATHS', 1)[1].split('= [', 1)[1].split('];', 1)[0]
+        paths = [line.strip().strip('",') for line in body.splitlines() if line.strip().startswith('"')]
+        self.assertEqual(tuple(paths), self.android.JOB_SYSTEM_PATHS)
+
+    def install(self, root, manifest, archives):
+        def fetch(url, timeout):
+            return io.BytesIO(archives[url])
+        with patch.object(self.android.urllib.request, 'urlopen', side_effect=fetch), \
+             patch.dict(os.environ, {'TMPDIR': str(root)}), contextlib.redirect_stdout(io.StringIO()):
+            return self.android.install(manifest, str(root / 'image'))
+
+    def test_install_lays_out_every_package_and_refuses_other_bytes(self):
+        manifest = json.loads(parity.MANIFEST.read_text())
+        packages = manifest['tools']['android-sdk']['packages']
+        archives = {}
+        for name, package in packages.items():
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, 'w') as bundle:
+                prefix = package['archive_root'] + '/' if package['archive_root'] else ''
+                entry = zipfile.ZipInfo(prefix + 'bin/tool')
+                entry.create_system, entry.external_attr = 3, 0o100755 << 16
+                bundle.writestr(entry, name)
+            archives[package['url']] = stream.getvalue()
+            package.update(size=len(stream.getvalue()), sha256=hashlib.sha256(stream.getvalue()).hexdigest())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sizes = self.install(root, manifest, archives)
+            self.assertEqual(set(sizes), set(self.android.PACKAGES))
+            sdk = root / 'image' / self.android.ROOT.lstrip('/')
+            for name, package in packages.items():
+                folder = sdk.joinpath(*name.split(';'))
+                self.assertEqual((folder / 'bin/tool').read_text(), name)
+                self.assertTrue(os.access(folder / 'bin/tool', os.X_OK))
+                local = ElementTree.parse(folder / 'package.xml').getroot().find('localPackage')
+                self.assertEqual(local.get('path'), name)
+                self.assertEqual('.'.join(part.text for part in local.find('revision')), package['revision'])
+            self.assertEqual((sdk / 'licenses/android-sdk-license').read_text(),
+                             '\n24333f8a63b6825ea9c5514f83c2829b004d1fee')
+            # Only the SDK is left: no archive and no half-unpacked package.
+            self.assertEqual([path.name for path in sdk.parent.iterdir()], ['android-sdk'])
+            self.assertEqual([path.name for path in root.iterdir()], ['image'])
+            shutil.rmtree(root / 'image')
+            packages['platform-tools']['sha256'] = '0' * 64
+            with self.assertRaisesRegex(ValueError, 'SHA-256 or size mismatch: .*platform-tools'):
+                self.install(root, manifest, archives)
+            self.assertFalse(sdk.exists())
+
+    def test_links_leaving_a_jobs_view_are_named(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = os.path.realpath(temporary)
+            root = Path(image, 'usr/lib/jvm')
+            root.mkdir(parents=True)
+            (root / 'inside').symlink_to('../jvm')
+            (root / 'jvm.cfg').symlink_to('/etc/other/jvm.cfg')
+            (root / 'escape').symlink_to('../../../srv/file')
+            hidden = self.android.hidden_links(root, install_root=image)
+            self.assertEqual([line.rsplit('/jvm/', 1)[1] for line in hidden],
+                             ['escape -> ../../../srv/file', 'jvm.cfg -> /etc/other/jvm.cfg'])
+
+    def test_installed_package_table_ignores_progress_and_headers(self):
+        listing = ('[====] 25% Loading local repository...\rInstalled packages:\n'
+                   '  Path               | Version | Description | Location\n'
+                   '  -------            | ------- | -------     | -------\n'
+                   '  build-tools;37.0.0 | 37.0.0  | Build-Tools | build-tools/37.0.0\n')
+        self.assertEqual(self.android.installed_packages(listing), {'build-tools;37.0.0': '37.0.0'})
+
+    def test_probe_refuses_missing_job_variables_and_folders(self):
+        manifest = json.loads(parity.MANIFEST.read_text())
+        with tempfile.TemporaryDirectory() as root:
+            with patch.dict(os.environ, {'ANDROID_HOME': ''}):
+                result = self.android.probe(manifest, job=True, install_root=root)
+            self.assertEqual(result, {'passed': False,
+                                      'error': 'missing or incorrect Android job variable: ANDROID_HOME'})
+            result = self.android.probe(manifest, install_root=root)
+            self.assertEqual(result, {'passed': False, 'error': 'ANDROID_HOME names no folder: ' + self.android.ROOT})
 
 
 class LlvmMingwTests(unittest.TestCase):

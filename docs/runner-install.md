@@ -280,6 +280,25 @@ rebuild: Boat and the per-job tenant image use the shared manifest and installer
 Older images and the build server do not acquire these defaults or tools through
 a job request.
 
+### Android builds in Linux job images
+
+The image for registered servers contains OpenJDK 21 (`java` and `javac` are on
+PATH), the Android SDK under `/usr/local/lib/motor/android-sdk` with
+command-line tools 22.0, platform-tools, platform 37.2, build-tools 37.0.0, NDK
+29.0.14206865 and CMake 4.1.2, and the `aarch64-linux-android`,
+`armv7-linux-androideabi` and `x86_64-linux-android` targets for the default Rust
+toolchain. The overflow image (Boat) has none of these. The SDK is read-only and
+contains no Gradle, emulator or system image.
+
+| Variable | Value |
+| --- | --- |
+| `ANDROID_HOME` | `/usr/local/lib/motor/android-sdk` |
+| `ANDROID_NDK_HOME` | `/usr/local/lib/motor/android-sdk/ndk/29.0.14206865` |
+| `JAVA_HOME` | `/usr/lib/jvm/java-21-openjdk-amd64` |
+
+Put `GRADLE_USER_HOME` and build folders below the checkout's `target/`:
+everything else that Git doesn't track is cleaned between jobs.
+
 ## 4. Install the runner binary
 
 Build on the server, or on another x86_64 Linux host with the same Rust version:

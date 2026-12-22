@@ -86,7 +86,7 @@ paths below bound in. `ProtectSystem=strict`, `ProtectHome=tmpfs`,
 | `/tmp` (`TMPDIR`, `TMP`, `TEMP` point at `/motor-home/tmp`) | Read-write | Per-job directory |
 | `/dev/shm` | Read-write, private tmpfs with mode `1777`, `nosuid,nodev`, and a size cap equal to `MemoryMax` (executable, matching the host mount) | Per-job `TemporaryFileSystem=` mount |
 | `/usr`, `/bin`, `/lib`, `/lib64`, the shared Cargo `bin`, the rustup home, Bun's `bin` if present | Read-only | Host toolchains |
-| `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ld.so.cache`, `/etc/alternatives`, `/etc/ssl/certs`, `/etc/ssl/openssl.cnf`, `/etc/fonts` (each if present) | Read-only | Host files. Fontconfig's cache goes under `HOME` |
+| `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ld.so.cache`, `/etc/alternatives`, `/etc/ssl/certs`, `/etc/ssl/openssl.cnf`, `/etc/fonts`, `/etc/java-21-openjdk` (each if present) | Read-only | Host files. Fontconfig's cache goes under `HOME` |
 | `/etc/hosts` | Read-only | Generated; see 3.5 |
 | `/motor-cache` | Read-only, optional | The shared compile cache |
 | `/motor-tools` | Read-only | Compiler wrapper, build-slot supervisor and, for a command with a `\|`, the pipeline recorder (4.5.1) |
@@ -820,6 +820,16 @@ Cache fills use the same repository-aware default as jobs. Changing the default
 costs one rebuild of every warm workspace and one round of cache refills because
 Cargo's environment is part of the cache key. Test:
 `isolated_fill_and_job_have_identical_hashed_cargo_inputs`.
+
+Linux jobs on registered servers also find OpenJDK 21 and the Android SDK,
+NDK and CMake, read-only, with `ANDROID_HOME`, `ANDROID_NDK_HOME` and
+`JAVA_HOME` set by the runner; the overflow image (Boat) has neither the tools
+nor the variables. Android builds should put `GRADLE_USER_HOME` and their build
+folders below the checkout's `target/`, because everything else that Git
+doesn't track is cleaned between jobs. See
+[runner-install.md](runner-install.md#android-builds-in-linux-job-images).
+Tests: `image_android_variables_match_the_toolchain_manifest`,
+`images_without_the_android_sdk_get_none_of_its_variables`.
 
 5.2. Explicit `ck motor run --env NAME=VALUE` flags are refused before submission
 or upload if the name would not be forwarded; set the variable inside the

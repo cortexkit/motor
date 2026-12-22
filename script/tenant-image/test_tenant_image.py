@@ -245,8 +245,13 @@ class ImageTests(unittest.TestCase):
         self.assertIn("1.96.0", pins["rust_toolchains"])
         self.assertIn("1.99.0", pins["rust_toolchains"])
         manifest = json.loads((image.REPO / "script/runner/toolchain.json").read_text())
-        self.assertEqual(pins["rust_toolchains"]["1.100.0"],
-                         manifest["rust_toolchains"]["1.100.0-x86_64-unknown-linux-gnu"]["targets"])
+        spec = importlib.util.spec_from_file_location("parity", image.REPO / "script/runner/toolchain-parity.py")
+        parity = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(parity)
+        # The tenant role adds the Android targets to the shared toolchain.
+        targets = parity.role_manifest(manifest, "tenant")["rust_toolchains"]["1.100.0-x86_64-unknown-linux-gnu"]["targets"]
+        self.assertIn("aarch64-linux-android", targets)
+        self.assertEqual(pins["rust_toolchains"]["1.100.0"], targets)
         self.assertEqual(pins["rust_toolchains"]["1.99.1"],
                          manifest["image_only_rust_toolchains"]["1.99.1-x86_64-unknown-linux-gnu"]["targets"])
 
@@ -810,6 +815,65 @@ class ImageTests(unittest.TestCase):
                 guest.verify_javascript_setup(scratch)
         import inspect
         self.assertIn("verify_javascript_setup()", inspect.getsource(guest.verify))
+
+    def android_run(self, returncode, stdout, mounted=""):
+        """verify_android() with a stubbed unshare; returns its result and the
+        command it ran."""
+        manifest = json.loads((image.REPO / "script/runner/toolchain.json").read_text())
+        table = self.root / "mountinfo"
+        table.write_text(f"1 0 0:0 / {mounted or '/'} rw - ext4 /dev/example rw\n")
+        completed = subprocess.CompletedProcess([], returncode, stdout=stdout)
+        with mock.patch.object(guest, "BUILD", image.REPO), \
+             mock.patch.object(guest.subprocess, "run", return_value=completed) as run:
+            try:
+                return guest.verify_android(manifest, self.root / "job-view", table), run.call_args.args[0]
+            except ValueError as error:
+                return error, run.call_args.args[0]
+
+    def test_android_tools_run_as_the_job_account_with_a_jobs_view(self):
+        report, command = self.android_run(0, '{"passed": true}')
+        self.assertEqual(report, {"passed": True})
+        self.assertFalse((self.root / "job-view").exists())
+        self.assertEqual(command[:4], ["unshare", "--mount", "--propagation", "unchanged"])
+        launch = command[-1].splitlines()[-1]
+        self.assertTrue(launch.startswith("exec chroot --userspec=999:986 --groups= "), launch)
+        for part in ("ANDROID_HOME=/usr/local/lib/motor/android-sdk ", "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ",
+                     "HOME=/motor-home ", "TMPDIR=/motor-home/tmp "):
+            self.assertIn(part, launch)
+        self.assertNotIn("None", launch)
+        self.assertTrue(launch.endswith("/usr/local/lib/motor/parity/android-sdk.py --probe --job"), launch)
+
+    def test_android_check_reports_a_failed_probe_and_never_deletes_through_a_mount(self):
+        error, _ = self.android_run(1, '{"error": "no jvm.cfg", "passed": false}')
+        self.assertRegex(str(error), "no jvm.cfg")
+        self.root.joinpath("job-view").rmdir()
+        view = self.root / "job-view"
+        error, _ = self.android_run(0, '{"passed": true}', mounted=f"{view}/usr")
+        self.assertRegex(str(error), "mounts remain")
+        self.assertTrue(view.exists())
+
+    def test_job_view_binds_only_the_named_paths_read_only(self):
+        folder, file = self.root / "folder", self.root / "etc/file"
+        folder.mkdir()
+        file.parent.mkdir()
+        file.write_text("")
+        view = self.root / "view"
+        script = guest.job_view_script(view, [folder, file, self.root / "absent"], {"uid": 1, "gid": 2},
+                                       {"NAME": "two words"}, ["tool"])
+        binds = [line.split()[2:] for line in script.splitlines() if line.startswith("mount --bind")]
+        self.assertEqual(binds, [[str(path), f"{view}{path}"] for path in (folder, file)] + [["/proc", f"{view}/proc"]])
+        for path in (folder, file):
+            self.assertIn(f"mount -o remount,bind,ro {view}{path}\n", script)
+        self.assertIn("'NAME=two words' tool", script)
+        self.assertEqual(subprocess.run(["sh", "-n"], input=script, text=True).returncode, 0)
+
+    def test_android_sdk_is_installed_published_and_verified_by_this_image_only(self):
+        import inspect
+        self.assertIn("script/runner/android-sdk.py", image.RUNNER_INPUTS)
+        self.assertIn('"--install"', inspect.getsource(guest.install_tools))
+        self.assertIn("verify_android(manifest)", inspect.getsource(guest.verify))
+        self.assertIn(Path("/usr/local/lib/motor/android-sdk"), guest.TOOL_TREES)
+        self.assertNotIn("android-sdk", (image.REPO / "script/boat-image/install.py").read_text())
 
     def test_nothing_the_image_installs_stays_under_the_bound_workspace_roots(self):
         home = self.root / "home/ubuntu"

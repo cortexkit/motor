@@ -259,6 +259,13 @@ fn pre_setup_fingerprint_matches_launched_setenv_in_build_server_and_tenant_vm()
                     }
                     crate::isolation::cross_compilers::TEST_ROOT
                         .with(|root| *root.borrow_mut() = mingw.then(|| mingw_root.clone()));
+                    // The same cases have an Android SDK root and its variables.
+                    let android_root = scratch.join("android-sdk");
+                    if mingw {
+                        fs::create_dir_all(&android_root).unwrap();
+                    }
+                    crate::isolation::cross_compilers::TEST_ANDROID_ROOT
+                        .with(|root| *root.borrow_mut() = mingw.then(|| android_root.clone()));
                     if supervisor {
                         let source = scratch.join("crates/prefrontal-build-slot/src");
                         fs::create_dir_all(&source).unwrap();
@@ -296,6 +303,9 @@ fn pre_setup_fingerprint_matches_launched_setenv_in_build_server_and_tenant_vm()
                     assert_eq!(before["CARGO_CUSTOM"], "é=value");
                     assert_eq!(before["RUSTDOCFLAGS"], "");
                     assert_eq!(before.contains_key("CC_aarch64_pc_windows_gnullvm"), mingw);
+                    for name in ["ANDROID_HOME", "ANDROID_NDK_HOME", "JAVA_HOME"] {
+                        assert_eq!(before.contains_key(name), mingw, "{name}");
+                    }
                     let wrapper = inputs.wrapper.map(Path::to_path_buf);
                     let arguments = Arc::new(Mutex::new(Vec::new()));
                     let prepared = Prepared {

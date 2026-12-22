@@ -46,6 +46,14 @@ if 'llvm_mingw' not in globals():
         raise ImportError('cannot load ARM64 Windows toolchain probe')
     llvm_mingw = importlib.util.module_from_spec(llvm_mingw_spec)
     llvm_mingw_spec.loader.exec_module(llvm_mingw)
+if 'android_sdk' not in globals():
+    android_sdk_spec = importlib.util.spec_from_file_location('android_sdk', HERE / 'android-sdk.py')
+    if android_sdk_spec is None or android_sdk_spec.loader is None:
+        raise ImportError('cannot load Android SDK probe')
+    android_sdk = importlib.util.module_from_spec(android_sdk_spec)
+    android_sdk_spec.loader.exec_module(android_sdk)
+# Tools installed outside PATH; jobs reach them by their manifest path.
+PRIVATE_TOOLS = ('llvm-mingw', 'android-sdk')
 
 
 def output(*args, env=None):
@@ -126,6 +134,12 @@ def role_manifest(manifest, role, job=False):
     elif role in ('boat', 'tenant'):
         selected['rust_toolchains'] = {**manifest['rust_toolchains'],
                                        **manifest.get('image_only_rust_toolchains', {})}
+    # Targets that only one role's image adds to a toolchain all roles share.
+    for name, targets in manifest.get('rust_targets_by_role', {}).get(role, {}).items():
+        spec = selected['rust_toolchains'][name]
+        selected['rust_toolchains'] = {**selected['rust_toolchains'], name: {
+            **spec, 'targets': sorted([*spec['targets'], *targets]),
+            'components': sorted([*spec['components'], *('rust-std-' + target for target in targets)])}}
     return selected
 
 
@@ -291,7 +305,7 @@ def capture(manifest=None, job=False, role="build-server", remote_cache_on=False
     specs = paths.get("tools", {})
     for name in sorted(names, key=lambda name: (bool(specs.get(name, {}).get("version_from")), name)):
         path = shutil.which(name, path=env["PATH"])
-        if name == 'llvm-mingw':
+        if name in PRIVATE_TOOLS and name in specs:
             candidate = tool_path(specs[name], role, job)
             path = candidate if os.access(candidate, os.X_OK) else None
         if path is None and name in paths.get("gnu_coreutils", {}):
@@ -363,6 +377,7 @@ def capture(manifest=None, job=False, role="build-server", remote_cache_on=False
         "job_identity": job_identity(job, role),
         "cargo_registry": seed.capture(os.environ.get('CARGO_HOME', cargo_home) if job else cargo_home, strict=False),
         "llvm_mingw": llvm_mingw.probe(paths, job) if 'llvm-mingw' in specs else None,
+        "android_sdk": android_sdk.probe(paths, job) if 'android-sdk' in specs else None,
     }
 
 
@@ -393,6 +408,7 @@ def validate(manifest, role="build-server"):
     if manifest["schema"] != 1 or manifest["rust_default"] not in manifest["rust_toolchains"]:
         raise ValueError("invalid parity schema or default toolchain")
     llvm_mingw.validate(manifest)
+    android_sdk.validate(manifest)
     host_files = manifest.get("host_files")
     if not isinstance(host_files, dict) or not host_files:
         raise ValueError("missing host file contract")
@@ -710,6 +726,8 @@ def differences(manifest, actual, role="build-server", job=False, gnu_test_sha25
             errors.append(name + ": wrong resolved executable path")
     if 'llvm-mingw' in manifest['tools'] and (actual.get('llvm_mingw') or {}).get('passed') is not True:
         errors.append('llvm-mingw C compile/archive/link probe: ' + repr(actual.get('llvm_mingw')))
+    if 'android-sdk' in manifest['tools'] and (actual.get('android_sdk') or {}).get('passed') is not True:
+        errors.append('Android SDK build probe: ' + repr(actual.get('android_sdk')))
     # The remote cache's job variables are exactly the ones its switch state
     # adds, on every host type. A role that keeps one in the other state is not
     # in the state it claims, and the failure names the variable.

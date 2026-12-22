@@ -1,5 +1,6 @@
 {
   "accepted_os_differences": [
+    "The Android SDK, NDK, OpenJDK 21 and the Android Rust targets are tenant-only: the tenant and per-job images on our own x86-64 servers install them, because the permission to install Google's packages covers only those servers. The Boat image and the build server have none of them, and their jobs get no ANDROID_HOME, ANDROID_NDK_HOME or JAVA_HOME. Google publishes no arm64 Linux SDK.",
     "ARM64 Windows GNU/LLVM cross-lint support is image-only: Boat and tenant install the pinned private llvm-mingw toolchain and the aarch64-pc-windows-gnullvm Rust target on 1.100.0 and 1.99.0. The build server is no longer a job runner; its captured toolchains and environment remain unchanged and do not require these image-only additions.",
     "Boat and tenant also install the Rust releases in image_only_rust_toolchains for jobs that pin those exact versions. Build-server captures and the macOS image continue to use the shared rust_toolchains set.",
     "The measured build server is Ubuntu 26.04; Boat remains Ubuntu 24.04 and tenant uses Debian trixie. Kernels, glibc, systemd, Python, native compilers/linkers, SQLite/OpenSSL and distro package versions are not byte-for-byte equivalent. Required package presence and compiler thread model are checked; observed versions are recorded, not pinned across distributions. Git is not among these differences: both images build the server's git release from the pinned kernel.org source into /usr/local/lib/git, ahead of the distro git on PATH, and git --version is checked exactly.",
@@ -28,6 +29,7 @@
       "tenant": [
         "coreutils",
         "musl-tools",
+        "openjdk-21-jdk-headless",
         "python3-venv"
       ]
     },
@@ -593,11 +595,14 @@
     }
   },
   "job_environment": {
+    "ANDROID_HOME": null,
+    "ANDROID_NDK_HOME": null,
     "AR_aarch64_pc_windows_gnullvm": "/usr/local/lib/motor/llvm-mingw/bin/llvm-ar",
     "CARGO_HOME": "/motor-home/cargo",
     "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER": "/usr/local/lib/motor/llvm-mingw/bin/aarch64-w64-mingw32-clang",
     "CC_aarch64_pc_windows_gnullvm": "/usr/local/lib/motor/llvm-mingw/bin/aarch64-w64-mingw32-clang",
     "ESBUILD_BIN": null,
+    "JAVA_HOME": null,
     "RUSTUP_HOME": "/home/ubuntu/.rustup",
     "TEMP": "/motor-home/tmp",
     "TMP": "/motor-home/tmp",
@@ -620,6 +625,9 @@
       "SCCACHE_DIR": "/motor-cache"
     },
     "tenant": {
+      "ANDROID_HOME": "/usr/local/lib/motor/android-sdk",
+      "ANDROID_NDK_HOME": "/usr/local/lib/motor/android-sdk/ndk/29.0.14206865",
+      "JAVA_HOME": "/usr/lib/jvm/java-21-openjdk-amd64",
       "PATH": "/home/ubuntu/.bun/bin:/tenant/cargo-home/bin:/usr/local/bin:/usr/bin:/bin",
       "RUSTC_WRAPPER": null,
       "RUSTUP_HOME": "/usr/local/lib/motor/rustup",
@@ -663,6 +671,15 @@
   },
   "rust_default": "1.100.0-x86_64-unknown-linux-gnu",
   "rust_profile": "minimal",
+  "rust_targets_by_role": {
+    "tenant": {
+      "1.100.0-x86_64-unknown-linux-gnu": [
+        "aarch64-linux-android",
+        "armv7-linux-androideabi",
+        "x86_64-linux-android"
+      ]
+    }
+  },
   "rust_toolchains": {
     "1.100.0-x86_64-unknown-linux-gnu": {
       "components": [
@@ -833,6 +850,74 @@
   "schema": 1,
   "source": "Read-only build-server capture with a separately measured sccache binary pin. Refresh capture_sha256 after installing the pinned sccache with toolchain-parity.py --capture and --from-capture.",
   "tools": {
+    "android-sdk": {
+      "digest_source": "https://dl.google.com/android/repository/repository2-3.xml",
+      "license_sha1": "24333f8a63b6825ea9c5514f83c2829b004d1fee",
+      "packages": {
+        "build-tools;37.0.0": {
+          "archive_root": "android-37.0",
+          "display_name": "Android SDK Build-Tools 37",
+          "revision": "37.0.0",
+          "sha1": "70954e99f4c3d9d46ee70fa32624672fe7cd6ebe",
+          "sha256": "01af179347cbcd9c208b7f8171f7b21f6dd1d2f85bcd15e88caa51d5d7b86060",
+          "size": 66135704,
+          "url": "https://dl.google.com/android/repository/build-tools_r37_linux.zip"
+        },
+        "cmake;4.1.2": {
+          "archive_root": "",
+          "display_name": "CMake 4.1.2",
+          "revision": "4.1.2",
+          "sha1": "c8c4f1c19b75c56f28b9dcf1af928d25cf1a1471",
+          "sha256": "46bda18f0f3c28a55f88da4ba05fec21abe3d9bca0a78a8b18d444987b3dc817",
+          "size": 31275750,
+          "url": "https://dl.google.com/android/repository/cmake-4.1.2-linux.zip"
+        },
+        "cmdline-tools;22.0": {
+          "archive_root": "cmdline-tools",
+          "display_name": "Android SDK Command-line Tools",
+          "revision": "22.0",
+          "sha1": "040d3996a65543d22ec4bf73e4c37aa37a8d4af4",
+          "sha256": "4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583",
+          "size": 181833628,
+          "url": "https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip"
+        },
+        "ndk;29.0.14206865": {
+          "archive_root": "android-ndk-r29",
+          "display_name": "NDK (Side by side) 29.0.14206865",
+          "revision": "29.0.14206865",
+          "sha1": "87e2bb7e9be5d6a1c6cdf5ec40dd4e0c6d07c30b",
+          "sha256": "4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf",
+          "size": 783549481,
+          "url": "https://dl.google.com/android/repository/android-ndk-r29-linux.zip"
+        },
+        "platform-tools": {
+          "archive_root": "platform-tools",
+          "display_name": "Android SDK Platform-Tools 37.0.3",
+          "revision": "37.0.3",
+          "sha1": "e1579b288a7ae4e9bc28dedec6a154d78b3c04ed",
+          "sha256": "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1",
+          "size": 9571024,
+          "url": "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip"
+        },
+        "platforms;android-37.2": {
+          "archive_root": "android-37.2",
+          "display_name": "Android SDK Platform 37.2",
+          "platform": {
+            "api_level": "37.2",
+            "extension_level": 24,
+            "layoutlib_api": 15
+          },
+          "revision": "2",
+          "sha1": "d52b3062af96f7c4dfdca5a479cd1db33ae83762",
+          "sha256": "17af98ec1427a1fed9ea278184aba71e53b87eca103655602f9fc64ef11ea4d3",
+          "size": 68094624,
+          "url": "https://dl.google.com/android/repository/platform-37.2_r02.zip"
+        }
+      },
+      "path": "/usr/local/lib/motor/android-sdk/cmdline-tools/22.0/bin/sdkmanager",
+      "roles": ["tenant"],
+      "version": "22.0"
+    },
     "llvm-mingw": {
       "archive": {
         "digest_source": "https://api.github.com/repos/mstorsjo/llvm-mingw/releases/assets/710266760",

@@ -4349,6 +4349,7 @@ impl Sandbox {
         }
         cargo_offline_environment(&mut env, self.network);
         cross_compilers::arm64_windows(&mut env, &cross_compilers::root());
+        cross_compilers::android(&mut env, &cross_compilers::android_root());
         if pid_init.is_some() {
             pid_init::refuse_loader_environment(env.keys().map(String::as_str))?;
         }
@@ -4712,7 +4713,7 @@ fn prepare_embedded_tool(state: &Path, name: &str, source: &str) -> io::Result<P
     }
     Ok(output)
 }
-const SYSTEM_READ_PATHS: [&str; 12] = [
+const SYSTEM_READ_PATHS: [&str; 13] = [
     "/usr",
     "/bin",
     "/lib",
@@ -4729,6 +4730,9 @@ const SYSTEM_READ_PATHS: [&str; 12] = [
     // generic families such as "serif" to the image's fonts and have no cache
     // folder, so they print errors and fall back to a built-in face.
     "/etc/fonts",
+    // Debian's OpenJDK keeps its configuration here and links to it from
+    // /usr/lib/jvm. `java` doesn't start without the linked lib/jvm.cfg.
+    "/etc/java-21-openjdk",
 ];
 
 /// Runner-owned mounts, independent of workspace, target-folder and sibling
