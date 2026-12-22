@@ -116,7 +116,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "528f748d5edf7657a46a887840a74d1ccfa11945d9842e0c48a3ff19c4506f25",
+            "fb0663618e36506532426ae60aa4a5dd9d9b3c760a2f12ca2657a6f0fa3cbbd9",
         ),
         (
             "overflow-blocked.json",

@@ -1583,8 +1583,8 @@ before real spill is turned on.
   `allow_spill: false`.
 
 **Eligibility.** The lease's platform equals `BOAT_PLATFORM` (`linux-x64`), its `timeout_s` is at
-most `BOAT_MAX_TIMEOUT_S` (default 7200; the deploy preflight requires 10 to 7200, because Boat's
-own auto-stop is capped at three hours and must outlast the run and its deadline grace), and
+most `BOAT_MAX_TIMEOUT_S` (default 7200; the deploy preflight requires 10 to 7200, because the
+sandbox stops itself six hours after its create and must outlast the run and its deadline grace), and
 `BOAT_SIZES`
 (the usable `{type, vcpus, mem_mib}` measured inside each Boat size) has a size with
 `vcpus ≥ job.vcpus` and usable `mem_mib ≥ max(stated, B(job.vcpus))`, where `stated` is 0
