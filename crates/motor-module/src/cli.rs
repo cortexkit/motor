@@ -2141,6 +2141,11 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
             Some(format!("job_id={id} was cancelled"))
         }
         (_, Outcome::Exit { .. } | Outcome::WindowsExit { .. } | Outcome::Signal { .. }) => None,
+        (_, Outcome::OutcomeUnknown) if terminal.execution_ended() => Some(format!(
+            "outcome unknown for job_id={id}: the server lost its result. Nothing of the job \
+             is still running, but its command may have run in part or to the end; start it \
+             again if repeating it does no harm"
+        )),
         (_, outcome) => Some(format!("outcome unknown ({outcome:?}) for job_id={id}")),
     };
     if let Some(message) = message {
@@ -3853,6 +3858,24 @@ mod tests {
         );
         assert_eq!(settle(&terminal, &mut err), EXIT_TIMEOUT);
         assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    }
+
+    #[test]
+    fn a_lost_result_says_when_nothing_is_running_any_more() {
+        let id = Uuid::now_v7();
+        let lost = TerminalRecord::new(id, Outcome::OutcomeUnknown, 0, 0, 0);
+        for (terminal, ended) in [(lost.clone(), false), (lost.with_execution_ended(), true)] {
+            let mut err = Vec::new();
+            assert_eq!(settle(&terminal, &mut err), EXIT_UNKNOWN);
+            let text = String::from_utf8(err).unwrap();
+            assert!(text.contains("outcome unknown"), "{text}");
+            assert!(text.contains(&id.to_string()), "{text}");
+            assert_eq!(
+                text.contains("Nothing of the job is still running"),
+                ended,
+                "{text}"
+            );
+        }
     }
 
     #[test]
