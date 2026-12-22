@@ -84,10 +84,10 @@ paths below bound in. `ProtectSystem=strict`, `ProtectHome=tmpfs`,
 | `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ld.so.cache`, `/etc/alternatives`, `/etc/ssl/certs`, `/etc/ssl/openssl.cnf`, `/etc/fonts` (each if present) | Read-only | Host files. Fontconfig's cache goes under `HOME` |
 | `/etc/hosts` | Read-only | Generated; see 3.5 |
 | `/motor-cache` | Read-only, optional | The shared compile cache |
-| `/motor-tools` | Read-only | Compiler wrapper and build-slot supervisor |
+| `/motor-tools` | Read-only | Compiler wrapper, build-slot supervisor and, for a command with a `\|`, the pipeline recorder (4.5.1) |
 | `/motor-slots`, with its existing lock files writable | Read-only directory | Shared build-slot locks, when the build-slot supervisor is in use |
 | `/etc/resolv.conf` | Read-only, outbound jobs only | Generated; see 6.3 |
-| `/motor-output/{stdout,stderr,exit,cache-stats}` | Write to existing files only | The job's durable output |
+| `/motor-output/{stdout,stderr,exit,cache-stats,pipestatus}` | Write to existing files only | The job's durable output. Cache fills have no `pipestatus` |
 
 Sibling snapshot paths may be in a different allowed workspace root. The
 runner authorizes their resolved destinations just as it does the workspace;
@@ -730,6 +730,39 @@ access, the runner also sets `CARGO_NET_OFFLINE=true`. Network jobs get no
 Tests: `systemd_job_command_preserves_shell_source_and_forces_private_tmp`
 and `systemd_job_command_sets_cargo_defaults_for_network_access`.
 
+4.5.1. **Exit codes of a pipeline.** Bash reports only the last part of
+`test | tail`. When the command's text contains a `|`, the shell that runs it
+therefore starts with a small file owned by the runner (`BASH_ENV`), which sets
+an EXIT trap that writes the shell's `PIPESTATUS` to `/motor-output/pipestatus`.
+The runner reports the codes as `pipestatus` in the terminal record; see
+[wire-protocol.md](wire-protocol.md#4-outcomes) for when the field is absent.
+
+- Only that shell gets `BASH_ENV`, and the file unsets it before the command
+  runs. The unit shell around it, scripts the job starts and the job's
+  environment don't have it, and callers can't send it (5.1).
+- A command without a `|` starts exactly as described above. With an EXIT trap
+  bash no longer replaces itself with a single command, so a crash by signal
+  would be reported differently.
+- The recorder is read-only for the job. The record is one of the fixed output
+  files, allocated before the job starts, so it can be written on a full disk
+  but not replaced. The runner reads it after the unit has ended, without
+  following links, at most 513 bytes, and accepts only one line of 2 to 64
+  numbers from 0 to 255. Everything else counts as no report. A job recovered
+  after a runner restart is read the same way.
+- The job can write any numbers there, just as it can print any output. The
+  outcome, exit code, warnings, retries and billing never depend on the record.
+
+Windows and macOS jobs use the same recorder through their guest agents; see
+[windows-jobs.md](windows-jobs.md#3-what-a-windows-job-sees) (3.3) and
+[macos-runner.md](macos-runner.md). Tests:
+`recorded_pipelines_keep_output_and_exit_code_and_only_the_command_sees_the_recorder`,
+`the_recorder_reaches_a_unit_through_its_shell_and_read_only_tools_alone`
+(`crates/motor-runner/src/isolation/pipeline_tests.rs`),
+`callers_cannot_send_the_names_that_control_pipeline_recording`
+(`crates/motor-protocol/src/environment.rs`) and the operator-only
+`isolated_pipeline_exit_codes_reach_the_terminal_record`
+(`crates/motor-runner/src/tests/pipestatus.rs`).
+
 ## 5. Environment from the caller
 
 5.1. Only build variables cross from the caller: names starting with `RUST_`,
@@ -743,7 +776,9 @@ one with `cargo +<version>` instead. No other `RUSTUP_*` name is admitted, inclu
 `CARGO_TARGET_DIR` and `CARGO_BUILD_*` other than `CARGO_BUILD_JOBS` are
 dropped, as is any name containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or
 `CREDENTIAL`. The client and the runner apply the same predicate
-(`motor_protocol::allowed_env`). Tests:
+(`motor_protocol::allowed_env`). Names the runner reserves for itself, such as
+`BASH_ENV`, `CK_REMOTE_SOURCE_CLEAN` and `MOTOR_PIPESTATUS`, are dropped too. Tests:
+`callers_cannot_send_the_names_that_control_pipeline_recording`,
 `client_and_runner_share_one_environment_predicate`,
 `transport_spy_filters_names_and_values_before_serialization`
 (`crates/motor-module/tests/it/safety.rs`).

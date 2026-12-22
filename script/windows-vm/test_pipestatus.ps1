@@ -40,8 +40,10 @@ function Invoke-Job([string]$Arguments, [string]$Command) {
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
     $process.WaitForExit()
-    # `set -x` may print the parts of a pipeline in either order.
-    $errors = ($stderr.Result -split "`n" | Sort-Object -CaseSensitive) -join "`n"
+    # `set -x` may print the parts of a pipeline in either order, and starts its
+    # lines with one more `+` inside `eval`.
+    $lines = $stderr.Result -split "`n" | ForEach-Object { $_.TrimStart('+') }
+    $errors = ($lines | Sort-Object -CaseSensitive) -join "`n"
     [pscustomobject]@{
         Result = "exit=$($process.ExitCode)`nstdout=$($stdout.Result)`nstderr=$errors"
         Record = [IO.File]::ReadAllText($record, $utf8).TrimEnd(' ')

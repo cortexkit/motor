@@ -119,6 +119,8 @@ mod migration;
 mod monitoring;
 #[path = "tests/nested_workspaces.rs"]
 mod nested_workspaces;
+#[path = "tests/pipestatus.rs"]
+mod pipestatus;
 #[path = "tests/platform.rs"]
 mod platform_refusal;
 #[path = "tests/publication.rs"]

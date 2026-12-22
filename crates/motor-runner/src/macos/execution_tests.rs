@@ -114,6 +114,28 @@ fn signal_is_preserved_and_output_precedes_terminal_status() {
     }
 }
 #[test]
+fn an_exit_frames_pipeline_report_is_kept_only_when_plausible() {
+    for (sent, kept) in [
+        (Some(vec![1, 0]), Some(vec![1, 0])),
+        (None, None),
+        (Some(vec![1]), None),
+        (Some(vec![1, 999]), None),
+        (Some(vec![0; 65]), None),
+    ] {
+        let scratch = ScratchDir::new("macos-pipestatus");
+        let (mut transport, mut peer) = transport(&scratch.join("state"), true);
+        let exit = Frame::Exit {
+            code: 0,
+            pipestatus: sent,
+        };
+        motor_winagent::write_frame(&mut peer, &exit).unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let outcome = run_output(&mut transport, &tx, &tx).unwrap().0.wire();
+        assert_eq!(outcome, motor_protocol::Outcome::Exit { code: 0 });
+        assert_eq!(*transport.entry.pipestatus.lock().unwrap(), kept);
+    }
+}
+#[test]
 fn missing_exit_or_signal_names_output_incomplete() {
     let scratch = ScratchDir::new("macos-incomplete");
     let (mut transport, peer) = transport(&scratch.join("state"), true);

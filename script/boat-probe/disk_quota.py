@@ -44,7 +44,7 @@ fill_directory, inheritance = verify_quota_inheritance(base)
 fill = fill_directory / 'boat-quota-fill'
 paths = {'workspace': pathlib.Path.cwd(), 'target': pathlib.Path(os.environ['CARGO_TARGET_DIR']),
          'home': pathlib.Path('/motor-home'), 'tmp': pathlib.Path('/tmp'), 'var_tmp': pathlib.Path('/var/tmp'),
-         **{name: pathlib.Path('/motor-output') / name for name in ('stdout', 'stderr', 'exit', 'cache-stats')}}
+         **{name: pathlib.Path('/motor-output') / name for name in ('stdout', 'stderr', 'exit', 'cache-stats', 'pipestatus')}}
 projects = {}
 def project(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -396,7 +396,7 @@ def checks(result, observation, cleanup, charge_bytes=0):
         'inheritance_escape_denied': inheritance.get('project', 0) == lease.get('project', -1)
                                      and inheritance.get('child_project') == lease.get('project', -1)
                                      and inheritance.get('setters_refused') == [0x401c5820, 0x40086602, 0x40046602],
-        'all_writable_paths_charged': set(projects) == {'workspace', 'target', 'home', 'tmp', 'var_tmp', 'stdout', 'stderr', 'exit', 'cache-stats'}
+        'all_writable_paths_charged': set(projects) == {'workspace', 'target', 'home', 'tmp', 'var_tmp', 'stdout', 'stderr', 'exit', 'cache-stats', 'pipestatus'}
                                       and set(projects.values()) == {lease.get('project', -1)},
         'output_inode_was_charged': report.get('lane') != 'output_stdout' or (
             report.get('output_allocated_bytes', 0) >= (charge_bytes or max(1024**2, lease.get('growth_bytes', 0) - 16 * 1024**2))

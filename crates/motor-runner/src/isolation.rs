@@ -36,6 +36,7 @@ mod javascript_tools;
 pub(crate) use javascript_tools::ToolchainRole;
 pub(crate) use javascript_tools::{JavascriptTools, JOB_BUN_DIR};
 pub(crate) mod pid_init;
+mod pipeline;
 pub(crate) mod readable;
 mod target;
 
@@ -1942,23 +1943,6 @@ fn output_names(ccache: bool, writer: bool) -> Vec<&'static str> {
         names.push(crate::remote_cache::ccache::STATS_FILE);
     }
     names
-}
-
-/// The unit shell's start of the caller's command.
-const RUN_COMMAND: &str = "/bin/bash -c \"$1\"";
-
-/// Give the recorder to the shell that runs the caller's command, and to no
-/// other: `BASH_ENV` in the unit's environment would also reach the unit shell
-/// around it and every script the job starts.
-fn with_pipestatus(shell: &str) -> String {
-    shell.replacen(
-        RUN_COMMAND,
-        &format!(
-            "BASH_ENV=/motor-tools/{} {RUN_COMMAND}",
-            pipestatus::RECORDER_FILE
-        ),
-        1,
-    )
 }
 
 /// Capture after the command saves its status, so a statistics failure never
@@ -3975,39 +3959,6 @@ impl Sandbox {
             .push(bind(&self.runtime.0.join("tmp"), destination)?);
         Ok(self)
     }
-    /// Record the exit code of each part of the command's pipeline. The recorder
-    /// lies in the read-only tool mount, so the job cannot replace it. The report
-    /// is optional: if it cannot be prepared, the job runs without it.
-    pub(crate) fn recording_pipestatus(mut self) -> Self {
-        match self.prepare_pipestatus() {
-            Ok(()) => self.pipestatus = true,
-            Err(error) => {
-                tracing::warn!(job_id = %self.id, %error, "pipeline exit codes will not be recorded")
-            }
-        }
-        self
-    }
-    fn prepare_pipestatus(&mut self) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let recorder = pipestatus::recorder(&format!("/motor-output/{}", pipestatus::RECORD_FILE))
-            .ok_or_else(|| io::Error::other("pipeline record path needs quoting"))?;
-        // As for the exit file: allocate and flush the block before job code
-        // can fill the volume. The recorder overwrites it without truncation.
-        let record = self.runtime.0.join("output").join(pipestatus::RECORD_FILE);
-        fs::write(&record, pipestatus::blank())?;
-        File::open(&record)?.sync_all()?;
-        let tools = self.runtime.0.join("tools");
-        fs::create_dir_all(&tools)?;
-        fs::set_permissions(&tools, fs::Permissions::from_mode(0o755))?;
-        let file = tools.join(pipestatus::RECORDER_FILE);
-        fs::write(&file, recorder)?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
-        let mount = bind(&tools, Path::new("/motor-tools"))?;
-        if !self.read_only.contains(&mount) {
-            self.read_only.push(mount);
-        }
-        Ok(())
-    }
     /// The job identity for Boat units that cannot use PrivatePIDs. Only those
     /// units use it; see [`Sandbox::uses_pid_init`].
     pub(crate) fn with_pid_init(mut self, identity: Option<pid_init::JobIdentity>) -> Self {
@@ -4202,7 +4153,7 @@ impl Sandbox {
             shell.to_string()
         };
         let shell = if durable && self.pipestatus {
-            with_pipestatus(&shell)
+            pipeline::with_recorder(&shell)
         } else {
             shell
         };

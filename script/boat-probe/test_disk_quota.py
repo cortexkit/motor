@@ -182,7 +182,7 @@ class DiskQuotaChecks(unittest.TestCase):
 
     def evidence(self):
         result = dict(code=73, stdout=json.dumps(dict(lane='tmp', errno=errno.EDQUOT,
-                      projects={name: 1 for name in ('workspace', 'target', 'home', 'tmp', 'var_tmp', 'stdout', 'stderr', 'exit', 'cache-stats')},
+                      projects={name: 1 for name in ('workspace', 'target', 'home', 'tmp', 'var_tmp', 'stdout', 'stderr', 'exit', 'cache-stats', 'pipestatus')},
                       inheritance=dict(project=1, child_project=1,
                       setters_refused=[0x401c5820, 0x40086602, 0x40046602], file_setattr_errno=errno.ENOSYS))))
         at_limit = dict(errno=errno.EDQUOT, bytes_written=2**30, lease=dict(blocks=2**21, project=1, growth_bytes=2**30),
@@ -219,7 +219,7 @@ class DiskQuotaChecks(unittest.TestCase):
         self.assertFalse(checks['cleanup_ready'])
 
     def test_rejects_an_uncharged_output_inode_or_home(self):
-        for name in ('home', 'stdout', 'stderr', 'exit', 'cache-stats', 'var_tmp'):
+        for name in ('home', 'stdout', 'stderr', 'exit', 'cache-stats', 'pipestatus', 'var_tmp'):
             result, at_limit, cleanup = self.evidence()
             report = json.loads(result['stdout'])
             report['projects'][name] = 0
@@ -375,7 +375,7 @@ class DiskQuotaChecks(unittest.TestCase):
             'phase': 'at-limit', 'lane': 'tmp', 'errno': None, 'bytes_written': 268435456, 'fill_target_bytes': 268435456,
             'inheritance': {'project': 2, 'child_project': 2, 'setters_refused': [1075599392, 1074292226, 1074030082],
                             'file_setattr_errno': 38},
-            'projects': {name: 2 for name in ('workspace', 'target', 'home', 'tmp', 'var_tmp', 'stdout', 'stderr', 'exit', 'cache-stats')},
+            'projects': {name: 2 for name in ('workspace', 'target', 'home', 'tmp', 'var_tmp', 'stdout', 'stderr', 'exit', 'cache-stats', 'pipestatus')},
             'baseline_bytes': 0, 'baseline_project_ids': [], 'released_logical_bytes': 0}))
 
     def test_file_setattr_is_judged_without_the_fill_outcome(self):

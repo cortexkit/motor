@@ -91,7 +91,8 @@ const LAUNCH: &str = r#"bash.exe -c 'eval -- "$MOTOR_JOB_COMMAND"'"#;
 /// `eval`, `PIPESTATUS` holds only the status of `eval` itself, so the recorder
 /// would see one code. The first shell replaces itself (`exec`), passes on its
 /// name for error messages (`$0`), names bash by its full path (`$BASH`) and is
-/// itself started without `BASH_ENV`.
+/// itself started without `BASH_ENV`. The one visible difference: `set -x` lines
+/// start with `+` instead of the `++` bash prints inside `eval`.
 const RECORDED_LAUNCH: &str = r#"bash.exe -c 'BASH_ENV="C:/ProgramData/MotorPipestatus/pipestatus.sh" exec -a "$0" "$BASH" -c "$MOTOR_JOB_COMMAND"'"#;
 
 pub fn bash_launch(
@@ -315,11 +316,16 @@ mod tests {
             );
             let recorded = run(true);
             // The parts of a pipeline run at once, so `set -x` may print their
-            // lines in either order.
+            // lines in either order. Bash starts them with one more `+` inside
+            // `eval`.
             let lines = |output: &std::process::Output| {
-                let mut lines: Vec<_> = output.stderr.split(|b| *b == b'\n').collect();
+                let mut lines: Vec<_> = std::str::from_utf8(&output.stderr)
+                    .unwrap()
+                    .lines()
+                    .map(|line| line.trim_start_matches('+').to_owned())
+                    .collect();
                 lines.sort();
-                lines.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>()
+                lines
             };
             assert_eq!(recorded.status, ordinary.status, "{command}");
             assert_eq!(recorded.stdout, ordinary.stdout, "{command}");

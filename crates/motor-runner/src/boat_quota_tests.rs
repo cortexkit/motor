@@ -292,7 +292,7 @@ impl Fixture {
         ] {
             fs::create_dir_all(directory).unwrap();
         }
-        for file in ["stdout", "stderr", "exit", "cache-stats"] {
+        for file in ["stdout", "stderr", "exit", "cache-stats", "pipestatus"] {
             fs::write(runtime.join("output").join(file), [b' '; 32]).unwrap();
         }
         job_roots(

@@ -13,6 +13,8 @@ mod command_golden;
 mod compatibility;
 #[path = "mapped_tests.rs"]
 mod mapped;
+#[path = "pipeline_tests.rs"]
+mod pipeline_record;
 
 #[path = "remote_cache_tests.rs"]
 mod remote_cache;

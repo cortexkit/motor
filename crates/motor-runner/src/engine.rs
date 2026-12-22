@@ -63,6 +63,7 @@ mod host_storage;
 mod migration;
 #[path = "mirror_reports.rs"]
 mod mirror_reports;
+mod pipestatus;
 mod prune_refs;
 mod queue_wait;
 #[path = "remote_cache_engine.rs"]
@@ -1292,8 +1293,7 @@ struct Inner {
     /// A real exit status delivered while the finalization owner is collecting
     /// changes or retrying persistence takes precedence over a monitoring error.
     exit_statuses: BTreeMap<Uuid, backend::ExecutionOutcome>,
-    /// Exit codes of the parts of a finished command's pipeline, until its
-    /// terminal record is saved.
+    /// See `engine/pipestatus.rs`.
     pipestatuses: BTreeMap<Uuid, Vec<i32>>,
     /// A monitor or cancellation handler may prove the unit is inactive even
     /// without its exit code. Retain that proof if another thread is already
@@ -9626,33 +9626,8 @@ impl Runner {
             Some(monitor) => io::Error::other(format!("monitor_output: {monitor}; {error}")),
             None => error,
         });
-        let record = directory.join(motor_winagent::pipestatus::RECORD_FILE);
-        let recorded = crate::filesystem::read_nofollow(&record)
-            .and_then(motor_winagent::pipestatus::read)
-            .unwrap_or_else(|error| {
-                // Jobs started by an older runner have no record.
-                if error.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!(job_id = %id, %error, "pipeline exit codes unavailable");
-                }
-                None
-            });
-        self.report_pipestatus(id, recorded);
+        self.report_unit_pipestatus(id, directory);
         self.finish_execution(id, status.map(backend::ExecutionOutcome::Unix), unit_exited)
-    }
-    /// Keep a pipeline report for the job's terminal record. The job could have
-    /// forged it, so nothing else may read it.
-    fn report_pipestatus(&self, id: Uuid, codes: Option<Vec<i32>>) {
-        let mut inner = self.core.inner.lock().unwrap();
-        // A late observer must not leave an entry that nothing removes.
-        if inner
-            .jobs
-            .get(&id)
-            .is_some_and(|job| job.terminal.is_none())
-        {
-            if let Some(codes) = codes {
-                inner.pipestatuses.insert(id, codes);
-            }
-        }
     }
     #[cfg(target_os = "linux")]
     fn unproven_pid_bootstrap_status(
@@ -10779,21 +10754,7 @@ impl Runner {
                 finished.terminal(outcome, self.now());
             }
             finished.monitoring_error = monitoring_error.clone();
-            // A stopped shell still runs its EXIT trap, and then records an
-            // earlier pipeline; only a command that ended by itself has a report.
-            if finished.kill.is_none()
-                && matches!(
-                    status.as_ref().map(|s| s.wire()),
-                    Ok(Outcome::Exit { .. } | Outcome::WindowsExit { .. })
-                )
-            {
-                if let Some(codes) = inner.pipestatuses.get(&id) {
-                    finished.terminal = finished
-                        .terminal
-                        .take()
-                        .map(|terminal| terminal.with_pipestatus(codes.clone()));
-                }
-            }
+            pipestatus::attach(&mut finished, inner.pipestatuses.get(&id));
             if job.memory_stated_mib.is_some() && evidence.job_limit_oom() {
                 finished.terminal = finished.terminal.take().map(|terminal| {
                     terminal.with_oom_kill(motor_protocol::OomKill::new("job_limit"))

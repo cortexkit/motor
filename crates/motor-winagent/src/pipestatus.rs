@@ -167,6 +167,31 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_without_a_report_is_the_message_older_peers_know() {
+        let encode = |frame: &crate::Frame| {
+            let mut bytes = Vec::new();
+            crate::write_frame(&mut bytes, frame).unwrap();
+            bytes[4..].to_vec()
+        };
+        let old = br#"{"kind":"exit","code":7}"#;
+        assert_eq!(encode(&crate::Frame::exit(7)), old);
+        let mut framed = (old.len() as u32).to_be_bytes().to_vec();
+        framed.extend(old);
+        assert_eq!(
+            crate::read_frame(&mut &framed[..]).unwrap(),
+            Some(crate::Frame::exit(7))
+        );
+        let reported = crate::Frame::Exit {
+            code: 0,
+            pipestatus: Some(vec![1, 0]),
+        };
+        assert_eq!(
+            encode(&reported),
+            br#"{"kind":"exit","code":0,"pipestatus":[1,0]}"#
+        );
+    }
+
+    #[test]
     fn guest_reported_codes_are_checked_like_a_record() {
         assert_eq!(checked(vec![1, 0]), Some(vec![1, 0]));
         for bad in [vec![], vec![0], vec![0, 256], vec![-1, 0], vec![0; 65]] {
