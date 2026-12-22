@@ -50,6 +50,33 @@ def deleting(status="completed"):
     return {"ok": True, "type": "deletion.operation", "operation": {"id": "bdop_test", "status": status}}
 
 
+class UnansweredRequestTests(unittest.TestCase):
+    def client(self, *replies):
+        client = probe.Client("key", evidence(), lambda: None)
+        client.opener = MagicMock()
+        client.opener.open.side_effect = replies
+        return client
+
+    def test_a_read_without_an_answer_is_repeated_and_a_write_is_not(self):
+        answer = MagicMock()
+        answer.__enter__.return_value.status = 200
+        answer.__enter__.return_value.read.return_value = b'{"ok":true}'
+        timeout = TimeoutError("The read operation timed out")
+        with patch.object(probe.time, "sleep"):
+            client = self.client(timeout, timeout, answer)
+            self.assertEqual(client.request("GET", "/x"), {"ok": True})
+            self.assertEqual(len(client.evidence["api"]), 3)
+
+            client = self.client(timeout, timeout, timeout, answer)
+            with self.assertRaisesRegex(probe.ProbeError, "timed out"):
+                client.request("GET", "/x")
+
+            client = self.client(timeout, answer)
+            with self.assertRaisesRegex(probe.ProbeError, "timed out"):
+                client.request("POST", "/x", {})
+            self.assertEqual(client.opener.open.call_count, 1)
+
+
 class ParsingTests(unittest.TestCase):
     def test_envelopes_and_sandbox_id(self):
         body = probe.parse_response('{"ok":true,"type":"sandbox.info","sandbox":{"id":"bx_23456789"}}')

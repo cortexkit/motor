@@ -170,12 +170,28 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ProbeError("refusing to forward Boat credentials through an HTTP redirect")
 
 
+class NoAnswer(ProbeError):
+    """Boat did not answer: a timeout or a broken connection."""
+
+
 class Client:
     def __init__(self, key, evidence, checkpoint):
         self.key, self.evidence, self.checkpoint = key, evidence, checkpoint
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def request(self, method, path, body=None, idempotency=None, confirm=None):
+        # A long build polls Boat for more than half an hour. One read that gets
+        # no answer must not throw that away; a write is never repeated here.
+        for attempt in range(3 if method == "GET" else 1):
+            if attempt:
+                time.sleep(5 * attempt)
+            try:
+                return self._request(method, path, body, idempotency, confirm)
+            except NoAnswer as error:
+                last = error
+        raise last
+
+    def _request(self, method, path, body, idempotency, confirm):
         headers = {"Authorization": "Bearer " + self.key, "Content-Type": "application/json"}
         if idempotency:
             headers["Idempotency-Key"] = idempotency
@@ -199,7 +215,10 @@ class Client:
             result = parse_response(raw)
             event["response"] = scrub(result, self.key)
             return result
-        except (OSError, ValueError) as error:
+        except OSError as error:
+            event["error"] = scrub(str(error), self.key)
+            raise NoAnswer(event["error"]) from None
+        except ValueError as error:
             event["error"] = scrub(str(error), self.key)
             raise ProbeError(event["error"]) from None
         finally:
