@@ -62,7 +62,7 @@ it.
 | `bundle_chunk` | client → runner | Bundle bytes by bundle index and offset. |
 | `started` | runner → client | The job took capacity and began; carries `seq`, counted queue wait (8.1), start time, optional `path_mapping`. |
 | `output` | runner → client | Sequenced stdout or stderr bytes. |
-| `heartbeat` | runner → client | Keeps the stream alive; optional `queue_wait_ms` while waiting for capacity. |
+| `heartbeat` | runner → client | Keeps the stream alive; optional `queue_wait_ms` while waiting for capacity, optional `setup` while the checkout is prepared (8.1). |
 | `terminal` | runner → client | The job's final record. Ends the job's stream. |
 | `refusal` | runner → client | Refuses a `run` (with `job_id`) or `prepare` (with `transfer_id`) before start: `reason`, optional `detail`, `retry_after_ms`, `disk_full`. |
 | `withdraw` / `withdraw_reply` | client → runner / reply | Ask to withdraw a queued job; answer `withdrawn` or `started`. |
@@ -577,6 +577,19 @@ position intact; the runner can omit unchanged queue status for up to 60 seconds
 Tests: `queue_move_heartbeats_report_dispatch_order`,
 `heartbeats_omit_queue_order_without_queue_move_capability`, and
 `queue_heartbeat_position_is_additive_in_both_upgrade_orders`.
+
+`heartbeat.setup` is present while the runner prepares the job's checkout, from
+the moment the job got its machine until the runner launches its command. It
+holds `step`, the current step in words for a person, and `elapsed_ms`, the time
+the whole preparation has taken so far. The steps are `copying files`,
+`restoring access`, `snapshotting sibling checkouts`, `installing packages` and
+`fetching crates`; a later runner may name others, so clients show the text as
+it is. The queue status still says `queued` with `workspace setup` meanwhile. A
+heartbeat without `setup` leaves the last reported step intact, and `started`
+ends it. Older runners omit the field and older clients ignore it. Tests:
+`setup_progress_is_additive_in_both_upgrade_orders`,
+`hosted_setup_heartbeats_reach_the_caller_as_prepare_progress`, and
+`runner_queue_heartbeat_reaches_caller_before_records_without_entering_replay`.
 
 8.2. `withdraw {job_id}` with no reason asks to withdraw a job past its
 queue-wait limit; `reason: "transfer_stalled"` withdraws a job whose upload

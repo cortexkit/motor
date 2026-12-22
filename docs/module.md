@@ -162,6 +162,20 @@ is a change that sends a new record. A job that reports no queue status sends
 no `queue_wait` record. These fields are never an input to retry, cancellation
 or routing.
 
+Once the job has its machine, the runner prepares the checkout there before the
+command starts. An opted-in caller then receives display-only progress with the
+phase `prepare` whenever the step changes, and at most once a minute while it
+stays the same. `detail` is the step alone, for example `installing packages`,
+and the elapsed time covers the whole preparation so far. The record always
+follows `Accepted` and never `Started`. `ck motor run` prints it as
+`preparing the checkout: installing packages`. An older runner doesn't report
+the step, and the caller sees the queue status as before. Tests:
+`prepare_names_each_step_after_accepted_and_repeats_it_once_a_minute`,
+`hosted_setup_heartbeats_reach_the_caller_as_prepare_progress`
+(`crates/motor-module/src/motor/progress_tests.rs`), and
+`preparation_prints_its_step_and_silences_the_polled_wait`
+(`crates/motor-module/src/cli/queue_tests.rs`).
+
 For broker-leased jobs, `Accepted` includes display-only `placement` with a
 `provider` and, when available, a `host`. macOS and Windows jobs name only the
 provider, never the host. Registered hosts use provider `first_party` (the

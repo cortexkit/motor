@@ -277,6 +277,44 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   rules. A gate job does not shorten the budget of jobs behind it.
   Test: `worker_behind_gate_keeps_its_full_queue_wait_budget`.
 
+## Preparing the checkout
+
+A job that got its permits is prepared before its command starts: the runner
+checks out the files, restores its access to them, snapshots sibling checkouts
+and installs or fetches dependencies. The preparation keeps the permits and the
+checkout until its thread returns.
+
+- **Limit.** The whole preparation may take 15 minutes from its dispatch. The
+  upload is over by then and has a stall limit of its own. At the limit the job
+  ends `refused_before_start` / `workspace_setup_failed` with the detail
+  `preparing the checkout stopped after 15 minutes in the step "<step>"`. Test:
+  `a_preparation_at_its_limit_is_refused_and_frees_its_permits_and_checkout`.
+- **Cancel.** A cancelled job is recorded at once as `cancelled` and never
+  started, and its preparation is told to stop. Every other way a queued job can
+  end stops it too. Test:
+  `cancel_ends_a_preparation_and_frees_its_permits_and_checkout`.
+- **Stopping.** Each subprocess of a preparation leads a process group. A stop
+  sends SIGTERM to the group, SIGKILL half a second later, and waits until the
+  processes are gone. A helper unit is stopped through systemd. Waits for a lock
+  that another preparation holds end too. A runner that is not root cannot
+  signal the tools it starts through `sudo`; it waits for them, and one that
+  doesn't end makes the preparation overdue. Tests:
+  `a_stop_kills_a_command_that_ignores_sigterm_and_its_child`,
+  `a_stop_ends_the_wait_for_a_lock_another_preparation_holds`.
+- **Reset.** A stopped step can leave the checkout half done. The runner marks it
+  and empties it before its next use, except for `target`, so the next build
+  stays warm.
+- **Overdue.** A preparation that has not returned one minute after its stop may
+  still write to the checkout. Its permits and its checkout stay taken, the job
+  gets its refusal, and the runner refuses new and queued jobs with
+  `runner_full` until the preparation returns. It also reports the fact to
+  `motor-host`, which withholds the readiness marker of a Boat sandbox and stops
+  the VM of a job that has its own. Tests:
+  `a_preparation_that_does_not_end_closes_the_runner_until_it_returns`,
+  `an_overdue_preparation_withdraws_boat_readiness_and_tells_the_host`,
+  `sandbox_ready_marker_is_withheld_while_a_setup_is_overdue`,
+  `an_overdue_setup_stops_the_job_vm_after_its_terminal_or_a_short_wait`.
+
 ## Fixed-path build bases
 
 Linux repositories can opt into `fixed_path_repositories` (repeated runner
