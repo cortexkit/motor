@@ -9,6 +9,12 @@ pub(crate) struct ExecutionEvidence {
     max_events: Option<u64>,
     oom: Option<u64>,
     oom_kill: Option<u64>,
+    cpu_usage_usec: Option<u64>,
+    cpu_nr_throttled: Option<u64>,
+    cpu_throttled_usec: Option<u64>,
+    cpu_stall_usec: Option<u64>,
+    io_stall_usec: Option<u64>,
+    steal_permille_since_boot: Option<u64>,
     main_code: Option<i32>,
     main_status: Option<i32>,
     result: Option<String>,
@@ -50,6 +56,36 @@ fn value<T: std::fmt::Display>(value: Option<T>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "unavailable".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pressure_some_total(text: &str) -> Option<u64> {
+    // "some" counts time when at least one task was stalled, even if others ran.
+    let mut fields = text.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        (fields.next()? == "some").then_some(fields)
+    })?;
+    fields
+        .find_map(|field| field.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn steal_permille_since_boot(stat: &str) -> Option<u64> {
+    let mut columns = stat
+        .lines()
+        .next()?
+        .strip_prefix("cpu ")?
+        .split_ascii_whitespace();
+    let mut ticks = || columns.next()?.parse::<u64>().ok().map(u128::from);
+    // The guest columns after steal are already counted in user and nice.
+    let mut total = 0;
+    for _ in 0..7 {
+        total += ticks()?;
+    }
+    let steal = ticks()?;
+    u64::try_from((1000 * steal).checked_div(total + steal)?).ok()
 }
 
 impl ExecutionEvidence {
@@ -98,6 +134,21 @@ impl ExecutionEvidence {
                 self.oom = count("oom ").or(self.oom);
                 self.oom_kill = count("oom_kill ").or(self.oom_kill);
             }
+            if let Ok(stat) = fs::read_to_string(group.join("cpu.stat")) {
+                let count = |key| {
+                    stat.lines()
+                        .find_map(|line| line.strip_prefix(key))?
+                        .trim()
+                        .parse()
+                        .ok()
+                };
+                self.cpu_usage_usec = count("usage_usec ").or(self.cpu_usage_usec);
+                self.cpu_nr_throttled = count("nr_throttled ").or(self.cpu_nr_throttled);
+                self.cpu_throttled_usec = count("throttled_usec ").or(self.cpu_throttled_usec);
+            }
+            let pressure = |name| pressure_some_total(&fs::read_to_string(group.join(name)).ok()?);
+            self.cpu_stall_usec = pressure("cpu.pressure").or(self.cpu_stall_usec);
+            self.io_stall_usec = pressure("io.pressure").or(self.io_stall_usec);
         }
     }
 
@@ -134,8 +185,11 @@ impl ExecutionEvidence {
         } else {
             self.max_events.map(|_| false)
         };
-        format!("memory.peak={} memory.max={} memory.max_hit={} memory.events[last_available,max={},oom={},oom_kill={}] ExecMainCode={} ExecMainStatus={} workspace[free_bytes={},free_inodes={}] runner_state[free_bytes={},free_inodes={}]",
+        let millis = |usec: Option<u64>| value(usec.map(|n| n / 1000));
+        format!("memory.peak={} memory.max={} memory.max_hit={} memory.events[last_available,max={},oom={},oom_kill={}] cpu[usage_ms={},throttled={},throttled_ms={},stall_ms={}] io[stall_ms={}] machine[steal_permille_since_boot={}] ExecMainCode={} ExecMainStatus={} workspace[free_bytes={},free_inodes={}] runner_state[free_bytes={},free_inodes={}]",
             value(self.peak), value(self.limit), value(hit), value(self.max_events), value(self.oom), value(self.oom_kill),
+            millis(self.cpu_usage_usec), value(self.cpu_nr_throttled), millis(self.cpu_throttled_usec),
+            millis(self.cpu_stall_usec), millis(self.io_stall_usec), value(self.steal_permille_since_boot),
             value(self.main_code), value(self.main_status), value(self.workspace.bytes), value(self.workspace.inodes), value(self.state.bytes), value(self.state.inodes))
     }
 }
@@ -158,6 +212,16 @@ impl Runner {
                     }
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::{BufRead, BufReader};
+            evidence.steal_permille_since_boot = fs::File::open("/proc/stat")
+                .ok()
+                .and_then(|file| BufReader::new(file).lines().next()?.ok())
+                .as_deref()
+                .and_then(steal_permille_since_boot)
+                .or(evidence.steal_permille_since_boot);
         }
         evidence.workspace =
             VolumeEvidence::read(&crate::caller_path::evidence_volume(&self.core.config, job));
@@ -278,6 +342,18 @@ mod tests {
                 "memory.events",
                 "low 0\nhigh 0\nmax 53\noom 2\noom_kill 1\noom_group_kill 0\n",
             ),
+            (
+                "cpu.stat",
+                "usage_usec 1250123\nuser_usec 900000\nnr_periods 75\nnr_throttled 23\nthrottled_usec 175987\n",
+            ),
+            (
+                "cpu.pressure",
+                "some avg10=1.00 avg60=2.00 avg300=3.00 total=42123\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=9000\n",
+            ),
+            (
+                "io.pressure",
+                "some avg10=1.00 avg60=2.00 avg300=3.00 total=575678\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=5000\n",
+            ),
         ] {
             fs::write(group.join(name), contents).unwrap();
         }
@@ -287,18 +363,84 @@ mod tests {
             scratch.path(),
         );
         fs::remove_dir_all(&group).unwrap();
-        evidence.unit(
-            "ControlGroup=\nMemoryPeak=0\nExecMainCode=2\nExecMainStatus=9\nResult=oom-kill\n",
-            scratch.path(),
+        for control_group in ["/motor-job.service", ""] {
+            evidence.unit(
+                &format!("ControlGroup={control_group}\nMemoryPeak=0\nExecMainCode=2\nExecMainStatus=9\nResult=oom-kill\n"),
+                scratch.path(),
+            );
+            assert!(evidence.oom_killed());
+            let detail = evidence.detail();
+            assert!(detail.contains("memory.peak=12500000000"), "{detail}");
+            assert!(detail.contains("memory.max_hit=true"), "{detail}");
+            assert!(
+                detail.contains(concat!(
+                    "max=53,oom=2,oom_kill=1] ",
+                    "cpu[usage_ms=1250,throttled=23,throttled_ms=175,stall_ms=42] ",
+                    "io[stall_ms=575] machine[steal_permille_since_boot=unavailable] ",
+                    "ExecMainCode=2 ExecMainStatus=9",
+                )),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_evidence_marks_missing_or_malformed_counters_unavailable() {
+        let scratch = cortexkit_test_support::ScratchDir::new("missing-terminal-evidence");
+        let group = scratch.path().join("motor-job.service");
+        fs::create_dir(&group).unwrap();
+        let expected = concat!(
+            "cpu[usage_ms=unavailable,throttled=unavailable,throttled_ms=unavailable,stall_ms=unavailable] ",
+            "io[stall_ms=unavailable] machine[steal_permille_since_boot=unavailable]",
         );
-        assert!(evidence.oom_killed());
+        let sample = || {
+            let mut evidence = ExecutionEvidence::default();
+            evidence.unit("ControlGroup=/motor-job.service\n", scratch.path());
+            evidence.detail()
+        };
+        let detail = sample();
+        assert!(detail.contains(expected), "{detail}");
+
+        fs::write(
+            group.join("cpu.stat"),
+            "usage_usec 5 malformed\nnr_throttled -1\n",
+        )
+        .unwrap();
+        fs::write(
+            group.join("cpu.pressure"),
+            "some total=malformed\nfull total=5000\n",
+        )
+        .unwrap();
+        fs::write(
+            group.join("io.pressure"),
+            "some avg10=1.00\nfull total=5000\n",
+        )
+        .unwrap();
+        let detail = sample();
+        assert!(detail.contains(expected), "{detail}");
+    }
+
+    #[test]
+    fn machine_steal_uses_only_the_first_eight_aggregate_cpu_columns() {
+        let stat = "cpu  100 20 200 500 30 40 60 50 95 19\ncpu0 100 20 200 500 30 40 60 0 95 19\n";
+        let evidence = ExecutionEvidence {
+            steal_permille_since_boot: steal_permille_since_boot(stat),
+            ..Default::default()
+        };
         let detail = evidence.detail();
-        assert!(detail.contains("memory.peak=12500000000"), "{detail}");
-        assert!(detail.contains("memory.max_hit=true"), "{detail}");
-        assert!(detail.contains("max=53,oom=2,oom_kill=1"), "{detail}");
         assert!(
-            detail.contains("ExecMainCode=2 ExecMainStatus=9"),
+            detail.contains("machine[steal_permille_since_boot=50]"),
             "{detail}"
         );
+        assert_eq!(steal_permille_since_boot("cpu 1 0 0 0 0 0 0 0"), Some(0));
+        for stat in [
+            "",
+            "cpu0 100 20 200 500 30 40 60 50",
+            "cpu 100 20 200 500 30 40 60",
+            "cpu 100 20 200 unknown 30 40 60 50",
+            "cpu 0 0 0 0 0 0 0 0",
+        ] {
+            assert_eq!(steal_permille_since_boot(stat), None, "{stat:?}");
+        }
     }
 }
