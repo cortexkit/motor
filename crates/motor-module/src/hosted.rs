@@ -1259,6 +1259,7 @@ fn reattach_body(key: &SigningKey) -> ReattachRequest {
 enum ExpiryDetail {
     Append,
     KeepBoatDetail,
+    RecoveryProbe,
 }
 
 /// Observations from one queue wait, not lease identity. A replacement fence
@@ -1317,15 +1318,16 @@ impl WaitAnswers {
     fn reason(&self, error: Error) -> RefusalReason {
         // Callers use queue_wait_exceeded for a wait that ran out, whether
         // it was at the broker or in a machine's own queue.
-        if self.expired.is_some()
-            && matches!(
-                error,
-                Error::HostFull
-                    | Error::BoatHostFull
-                    | Error::Capacity
-                    | Error::NoCapacity(_)
-                    | Error::WorkspaceBusy(_)
-            )
+        if self.expired == Some(ExpiryDetail::RecoveryProbe)
+            || (self.expired.is_some()
+                && matches!(
+                    error,
+                    Error::HostFull
+                        | Error::BoatHostFull
+                        | Error::Capacity
+                        | Error::NoCapacity(_)
+                        | Error::WorkspaceBusy(_)
+                ))
         {
             RefusalReason::QueueWaitExceeded
         } else {
@@ -1334,7 +1336,10 @@ impl WaitAnswers {
     }
 
     fn detail(&self, error: Error, mut detail: String) -> String {
-        if self.expired == Some(ExpiryDetail::Append) {
+        if matches!(
+            self.expired,
+            Some(ExpiryDetail::Append | ExpiryDetail::RecoveryProbe)
+        ) {
             detail.push_str(&format!(
                 "; queue wait expired; final_cause={}",
                 error.code()
@@ -2147,7 +2152,21 @@ impl Client {
                         );
                     }
                     match error {
-                        error if recovery_probe => return Err(error),
+                        error if recovery_probe => {
+                            let mut answers = self.wait_answers.lock().unwrap();
+                            // The probe spends no queue budget. A capacity refusal
+                            // or an expired provisioning claim confirms placement
+                            // could not use the already exhausted budget.
+                            if matches!(
+                                error,
+                                Error::NoCapacity(_) | Error::Capacity | Error::HostFull
+                            ) || (matches!(error, Error::Provisioning(_))
+                                && answers.expired.is_some())
+                            {
+                                answers.expired = Some(ExpiryDetail::RecoveryProbe);
+                            }
+                            return Err(error);
+                        }
                         Error::NoCapacity(_) | Error::Provisioning(_) if boat_host_full => {
                             return Err(Error::BoatHostFull);
                         }

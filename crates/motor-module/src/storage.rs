@@ -1190,7 +1190,7 @@ impl Storage {
         }
         Ok(terminal)
     }
-    fn settle_never_started(
+    pub(crate) fn settle_never_started(
         &self,
         id: Uuid,
         refusal: TerminalRecord,

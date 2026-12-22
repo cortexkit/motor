@@ -1270,9 +1270,11 @@ impl Motor {
                         {
                             return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
                         }
-                        if resume_deadline
-                            .and(hosted_deadline)
-                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                        // Keep the upload recovery refusal, but let a resumed
+                        // lease wait report the same broker answer as a fresh wait.
+                        if resume_placement.is_some_and(|saved| !saved.only_waiting)
+                            && hosted_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
                         {
                             return self
                                 .restart_refusal(id, "the original queue-wait budget expired", tx)
