@@ -582,6 +582,7 @@ fn writer_fixture_command_uses_sandbox_identity_and_mounts() {
         cargo_image: None,
         shared_cargo: None,
         locked_git_commits: Vec::new(),
+        pipestatus: false,
         parent_umask: 0o022,
         memory_floor_gib: None,
         slice_budget: std::sync::Mutex::new(None),

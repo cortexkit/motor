@@ -5,6 +5,7 @@ use crate::caller_path::JobTree;
 use crate::remote_cache::transport::{self, Transport};
 use crate::{platform, workspace};
 use motor_protocol::SiblingSnapshot;
+use motor_winagent::pipestatus;
 use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,6 +36,7 @@ mod javascript_tools;
 pub(crate) use javascript_tools::ToolchainRole;
 pub(crate) use javascript_tools::{JavascriptTools, JOB_BUN_DIR};
 pub(crate) mod pid_init;
+mod pipeline;
 pub(crate) mod readable;
 mod target;
 
@@ -1931,8 +1933,12 @@ fn with_cache_forwarders<'a>(
 }
 
 /// The same list drives preallocation, bind mounts and writer grants.
-fn cache_output_names(ccache: bool) -> Vec<&'static str> {
+fn output_names(ccache: bool, writer: bool) -> Vec<&'static str> {
     let mut names = vec!["stdout", "stderr", "exit", "cache-stats"];
+    // Nobody reads a pipeline report for a cache fill.
+    if !writer {
+        names.push(pipestatus::RECORD_FILE);
+    }
     if ccache {
         names.push(crate::remote_cache::ccache::STATS_FILE);
     }
@@ -2513,6 +2519,8 @@ pub(crate) struct Sandbox {
     cache_generation: Option<std::sync::Arc<crate::remote_cache::provisioning::ActiveGeneration>>,
     cargo_overlays: Option<cargo_overlay::Plan>,
     locked_git_commits: Vec<String>,
+    /// The unit records the exit code of each part of the command's pipeline.
+    pipestatus: bool,
 }
 
 pub(crate) struct RuntimeDir(
@@ -3536,8 +3544,9 @@ impl Sandbox {
         let mut grant_paths = Vec::new();
         let mut writer_grants = Vec::new();
         let mut remote = remote;
-        let output_names = cache_output_names(
+        let output_names = output_names(
             remote.is_some_and(|r| r.has_tool(crate::remote_cache::gateway::Tool::Ccache)),
+            writer,
         );
         for name in &output_names {
             let file = output.join(name);
@@ -3884,6 +3893,7 @@ impl Sandbox {
             cache_generation: None,
             cargo_overlays: None,
             locked_git_commits,
+            pipestatus: false,
         })
     }
 
@@ -4047,6 +4057,7 @@ impl Sandbox {
             cargo_image: None,
             shared_cargo: None,
             locked_git_commits: Vec::new(),
+            pipestatus: false,
             parent_umask: 0o022,
             memory_floor_gib: None,
             slice_budget: std::sync::Mutex::new(None),
@@ -4140,6 +4151,11 @@ impl Sandbox {
             }
         } else {
             shell.to_string()
+        };
+        let shell = if durable && self.pipestatus {
+            pipeline::with_recorder(&shell)
+        } else {
+            shell
         };
         let shell = with_ccache_statistics(
             &shell,

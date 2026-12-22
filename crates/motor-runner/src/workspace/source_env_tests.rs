@@ -49,6 +49,7 @@ pub(crate) fn assert_job_source_env(assemble: impl Fn(&Trees, &Run) -> motor_win
             ("CK_REMOTE_SOURCE_CLEAN".into(), "spoofed".into()),
             ("ck_remote_source_clean".into(), "spoofed".into()),
             ("RUST_BACKTRACE".into(), "1".into()),
+            ("MOTOR_PIPESTATUS".into(), "spoofed".into()),
         ]),
         weight_hint: None,
         timeout: None,
@@ -70,8 +71,15 @@ pub(crate) fn assert_job_source_env(assemble: impl Fn(&Trees, &Run) -> motor_win
         assert!(!command.env.contains_key("ck_remote_source_clean"));
         assert_eq!(command.env["RUST_BACKTRACE"], "1");
         assert_eq!(command.source_commit, request.snapshot_commit);
+        let piped = request.command.contains('|');
+        assert_eq!(
+            command.env.get("MOTOR_PIPESTATUS").map(String::as_str),
+            piped.then_some("1")
+        );
     };
 
+    check(&request, Some("1"));
+    request.command = "true | cat".into();
     check(&request, Some("1"));
     request.snapshot_commit = snapshot;
     request.tree_hash = dirty_tree;

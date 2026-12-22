@@ -170,8 +170,27 @@ The record also carries:
   guest; the runner converts the guest's `C:\m` paths to this form. Test:
   `windows_backend_reports_workspace_changes_relative_to_checkout_root`
   (`crates/motor-runner/src/tests/windows_backend.rs`).
-- Optional `pipestatus`, `refusal_detail` (at most 1024 bytes, for display,
-  never for parsing), and `retry_after_ms`.
+- Optional `pipestatus`: the exit code of each part of the command's last
+  pipeline, in order, as 2 to 64 integers from 0 to 255. `outcome` holds only
+  what bash reports, the code of the last part, so `false | cat` is
+  `exit` with `code` 0 and `pipestatus` `[1, 0]`. The runner reports it only when
+  the command's text contains a `|` and a pipeline was the last thing its shell
+  ran. It is omitted when another command follows the pipeline, when the command
+  calls `exec` or sets its own EXIT trap, when the runner stopped the job or a
+  signal killed the command, when the record would be too big for its frame, and
+  by runners and guest images that don't record it. An absent field therefore
+  never means that every part passed. The job's own shell writes the codes, so a
+  job can forge them just like its output: show them to people, and never let
+  them decide an outcome, a retry or a charge. How each platform records them is
+  in [job-isolation.md](job-isolation.md#4-processes) (4.5.1). Tests:
+  `a_recorded_pipeline_is_reported_and_changes_nothing_else`,
+  `a_missing_or_hostile_record_reports_nothing`,
+  `a_command_the_runner_stopped_or_that_died_by_signal_has_no_report`
+  (`crates/motor-runner/src/tests/pipestatus.rs`),
+  `pipeline_exit_codes_are_dropped_only_when_the_record_is_too_big`
+  (`crates/motor-runner/src/terminal_record.rs`).
+- Optional `refusal_detail` (at most 1024 bytes, for display, never for parsing)
+  and `retry_after_ms`.
 
 Git bundle-fetch failures retain bounded stderr context from both ends (up to
 8 KiB each), including bytes still queued when Git exits. The runner redacts

@@ -49,7 +49,7 @@ fn protocol() -> Protocol {
 /// A macOS protocol after the first `count` frames of an Exit transcript.
 fn advanced(count: usize) -> Protocol {
     let mut protocol = protocol();
-    for (sender, frame) in transcript(Frame::Exit { code: 0 }).into_iter().take(count) {
+    for (sender, frame) in transcript(Frame::exit(0)).into_iter().take(count) {
         protocol.accept(sender, &frame).unwrap();
     }
     protocol
@@ -102,7 +102,7 @@ fn profiles_are_versioned_independently() {
 #[test]
 fn exit_conversation_completes_and_then_eof_is_clean() {
     let (mut host, mut agent) = sessions();
-    converse(&mut host, &mut agent, transcript(Frame::Exit { code: 7 }));
+    converse(&mut host, &mut agent, transcript(Frame::exit(7)));
     assert_eq!(host.state(), State::Complete);
     assert_eq!(host.receive(&mut &[][..]).unwrap(), None);
     assert_eq!(agent.receive(&mut &[][..]).unwrap(), None);
@@ -133,7 +133,7 @@ fn command_may_end_without_output() {
 
 #[test]
 fn eof_before_exit_or_signal_is_an_error_in_every_phase() {
-    let frames = transcript(Frame::Exit { code: 0 });
+    let frames = transcript(Frame::exit(0));
     for step in 0..TRANSCRIPT_LEN {
         let (mut host, mut agent) = sessions();
         converse(&mut host, &mut agent, frames[..step].to_vec());
@@ -181,7 +181,7 @@ fn hello_with_a_different_nonce_is_rejected() {
 
 #[test]
 fn order_and_direction_are_enforced_at_every_phase() {
-    let frames = transcript(Frame::Exit { code: 0 });
+    let frames = transcript(Frame::exit(0));
     for (step, (sender, frame)) in frames.iter().enumerate() {
         let mut protocol = advanced(step);
         assert!(
@@ -195,13 +195,13 @@ fn order_and_direction_are_enforced_at_every_phase() {
         (1, Peer::Host, Frame::Start {}),
         (1, Peer::Agent, hello()),
         (2, Peer::Host, Frame::TreeEnd { command: command() }),
-        (2, Peer::Agent, Frame::Exit { code: 0 }),
+        (2, Peer::Agent, Frame::exit(0)),
         (2, Peer::Agent, Frame::Signal { signal: 9 }),
         (2, Peer::Agent, output(Stream::Stdout)),
         (3, Peer::Host, Frame::Start {}),
         (3, Peer::Agent, Frame::Started {}),
         (TRANSCRIPT_LEN, Peer::Agent, output(Stream::Stdout)),
-        (TRANSCRIPT_LEN, Peer::Agent, Frame::Exit { code: 0 }),
+        (TRANSCRIPT_LEN, Peer::Agent, Frame::exit(0)),
         (TRANSCRIPT_LEN, Peer::Agent, Frame::Signal { signal: 9 }),
         (TRANSCRIPT_LEN, Peer::Host, Frame::Start {}),
         (TRANSCRIPT_LEN, Peer::Agent, hello()),
@@ -431,7 +431,7 @@ fn windows_rejects_signal_in_every_phase() {
         (Peer::Host, Frame::Start {}),
         (Peer::Agent, Frame::Started {}),
         (Peer::Agent, output(Stream::Stdout)),
-        (Peer::Agent, Frame::Exit { code: 0 }),
+        (Peer::Agent, Frame::exit(0)),
         (Peer::Host, Frame::Collect {}),
         (Peer::Agent, Frame::CollectEnd { deleted: vec![] }),
         (Peer::Host, Frame::Dismount {}),
@@ -536,7 +536,7 @@ fn release(released: bool) -> Frame {
 /// output and before its Exit or Signal; a Cancel may still arrive.
 #[test]
 fn build_release_comes_once_between_output_and_termination() {
-    for last in [Frame::Exit { code: 7 }, Frame::Signal { signal: 11 }] {
+    for last in [Frame::exit(7), Frame::Signal { signal: 11 }] {
         for released in [true, false] {
             let mut protocol = advanced(TRANSCRIPT_LEN - 1);
             protocol.accept(Peer::Agent, &release(released)).unwrap();
@@ -549,9 +549,7 @@ fn build_release_comes_once_between_output_and_termination() {
     // A terminal status without it is still accepted; the host then treats
     // the disk as not released.
     let mut protocol = advanced(TRANSCRIPT_LEN - 1);
-    protocol
-        .accept(Peer::Agent, &Frame::Exit { code: 0 })
-        .unwrap();
+    protocol.accept(Peer::Agent, &Frame::exit(0)).unwrap();
     assert_eq!(protocol.state(), State::Complete);
 }
 

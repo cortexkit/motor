@@ -63,6 +63,7 @@ mod host_storage;
 mod migration;
 #[path = "mirror_reports.rs"]
 mod mirror_reports;
+mod pipestatus;
 mod prune_refs;
 mod queue_wait;
 #[path = "remote_cache_engine.rs"]
@@ -1292,6 +1293,8 @@ struct Inner {
     /// A real exit status delivered while the finalization owner is collecting
     /// changes or retrying persistence takes precedence over a monitoring error.
     exit_statuses: BTreeMap<Uuid, backend::ExecutionOutcome>,
+    /// See `engine/pipestatus.rs`.
+    pipestatuses: BTreeMap<Uuid, Vec<i32>>,
     /// A monitor or cancellation handler may prove the unit is inactive even
     /// without its exit code. Retain that proof if another thread is already
     /// collecting changes or persisting the terminal for the same job.
@@ -3085,6 +3088,7 @@ impl Runner {
                     kill_retries: BTreeMap::new(),
                     finalizing: BTreeSet::new(),
                     exit_statuses: BTreeMap::new(),
+                    pipestatuses: BTreeMap::new(),
                     ended_executions: BTreeSet::new(),
                     cpu_times: BTreeMap::new(),
                     memory_event_retries: BTreeMap::new(),
@@ -9183,6 +9187,7 @@ impl Runner {
             let a = reader(stdout, OutputStream::Stdout, runner.clone());
             let b = reader(stderr, OutputStream::Stderr, runner.clone());
             let status = execution.wait();
+            runner.report_pipestatus(id, execution.pipestatus());
             let execution_ended = status.is_ok();
             let output_error = [a.join(), b.join()]
                 .into_iter()
@@ -9621,6 +9626,7 @@ impl Runner {
             Some(monitor) => io::Error::other(format!("monitor_output: {monitor}; {error}")),
             None => error,
         });
+        self.report_unit_pipestatus(id, directory);
         self.finish_execution(id, status.map(backend::ExecutionOutcome::Unix), unit_exited)
     }
     #[cfg(target_os = "linux")]
@@ -9740,6 +9746,7 @@ impl Runner {
                     inner.finalizing.remove(&id);
                     inner.starting.remove(&id);
                     inner.exit_statuses.remove(&id);
+                    inner.pipestatuses.remove(&id);
                     inner.ended_executions.remove(&id);
                     inner.kill_retries.remove(&id);
                     inner.cpu_times.remove(&id);
@@ -10747,6 +10754,7 @@ impl Runner {
                 finished.terminal(outcome, self.now());
             }
             finished.monitoring_error = monitoring_error.clone();
+            pipestatus::attach(&mut finished, inner.pipestatuses.get(&id));
             if job.memory_stated_mib.is_some() && evidence.job_limit_oom() {
                 finished.terminal = finished.terminal.take().map(|terminal| {
                     terminal.with_oom_kill(motor_protocol::OomKill::new("job_limit"))
@@ -10863,6 +10871,7 @@ impl Runner {
                         inner.finalizing.remove(&id);
                     }
                     inner.exit_statuses.remove(&id);
+                    inner.pipestatuses.remove(&id);
                     inner.ended_executions.remove(&id);
                     inner.cpu_times.remove(&id);
                     if failing.is_some() {

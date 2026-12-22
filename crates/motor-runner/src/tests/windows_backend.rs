@@ -542,7 +542,7 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
                     return Ok(());
                 }
                 if fault == Fault::RejectStart {
-                    motor_winagent::write_frame(&mut port, &AgentFrame::Exit { code: 9 })?;
+                    motor_winagent::write_frame(&mut port, &AgentFrame::exit(9))?;
                     stall(&a, &s, 4);
                     return Ok(());
                 }
@@ -584,7 +584,10 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
                         },
                     )?;
                 }
-                session.send(&mut port, &AgentFrame::Exit { code })?;
+                // As the real agent: the report is sent only if asked for.
+                let pipestatus =
+                    motor_winagent::pipestatus::requested(&command).then(|| vec![1, 0]);
+                session.send(&mut port, &AgentFrame::Exit { code, pipestatus })?;
                 let collect = session.receive(&mut port)?.unwrap();
                 if fault == Fault::Collect {
                     stall(&a, &s, 6);
@@ -972,6 +975,23 @@ async fn windows_backend_sends_configured_runner_instance_in_job_environment() {
             Some(instance)
         );
         assert_eq!(env.get("RUST_BACKTRACE").map(String::as_str), Some("1"));
+        cleaned(runner.config(), r.job_id, &a);
+    }
+}
+
+#[tokio::test]
+async fn windows_backend_reports_the_exit_codes_of_a_pipeline_it_asked_for() {
+    for (command, expected) in [("false | cat", Some(vec![1, 0])), ("true", None)] {
+        let f = Fixture::new();
+        source(&f);
+        let (c, a) = configure(&f, Fault::None, 0);
+        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let (mut r, bytes) = request(&f);
+        r.command = command.into();
+        f.submit(&runner, &r, &bytes);
+        let terminal = terminal(&runner, r.job_id).await;
+        assert_eq!(terminal.outcome, Outcome::WindowsExit { code: 0 });
+        assert_eq!(terminal.pipestatus, expected, "{command}");
         cleaned(runner.config(), r.job_id, &a);
     }
 }

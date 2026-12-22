@@ -255,6 +255,24 @@ when supplied. Older images set neither. See
 [snapshot contents §6.3.1](snapshot-contents.md#6-where-it-lands) for what the
 values mean and when to stamp a build with the commit.
 
+For a command with a `|`, the runner adds `MOTOR_PIPESTATUS=1` to the variables it
+sends. It is a request to the agent and never reaches the job: the agent then
+starts the command's shell with `BASH_ENV` set to a recorder and adds the exit code
+of each part of the pipeline to its `Exit` message as `pipestatus`
+([job-isolation.md](job-isolation.md#4-processes), 4.5.1). Both files lie in a
+root-owned folder under `/var/tmp`, removed after the job: the job account can read
+the recorder and overwrite the record's contents, but can replace neither. The
+agent reads the record after all job processes are killed. An older runner refuses
+an `Exit` with a field it does not know and would lose the job's result, but it also
+never sends the request; an older agent ignores the request. The agent protocol
+version is therefore unchanged. Tests:
+`a_requested_pipeline_report_rides_in_the_exit_frame`,
+`recording_changes_neither_output_nor_environment_nor_a_crash`,
+`only_the_record_is_writable_and_a_replaced_record_is_not_followed`
+(`crates/motor-macagent/src/lib.rs`) and
+`an_exit_frames_pipeline_report_is_kept_only_when_plausible`
+(`crates/motor-runner/src/macos/execution_tests.rs`).
+
 ### Background services in job VMs
 
 The image recipe disables unused system services to leave more memory for builds

@@ -202,6 +202,21 @@ The command reaches Git Bash unchanged, including backslashes in quoted heredocs
 `BASH_EXECUTION_STRING` contains the fixed wrapper rather than the submitted
 command, and xtrace enabled at startup also logs the `eval` of the full command.
 
+When the runner asks for the exit codes of a pipeline
+([job-isolation.md](job-isolation.md#4-processes), 4.5.1), the agent starts the
+command in a Bash of its own instead of `eval`, because `eval` replaces
+`PIPESTATUS` with its own status. The wrapper replaces itself with that shell, so
+output, exit status and the shell's name in error messages stay the same;
+`BASH_EXECUTION_STRING` then holds the submitted command, and `set -x` lines start
+with `+` rather than `++`. The recorder and the record lie in
+`C:\ProgramData\MotorPipestatus`. The job account can read the recorder and
+overwrite the record's contents but can replace neither. The agent reads the
+record after the Job Object is empty. Tests:
+`a_recorded_launch_behaves_like_an_ordinary_one_and_records_the_pipeline`,
+`a_recorded_launch_names_the_recorder_only_on_the_command_line`
+(`crates/motor-winagent/src/environment.rs`); on a Windows machine with Git,
+`script/windows-vm/test_pipestatus.ps1` checks the same launches in Git Bash.
+
 Because Git Bash runs the command, it converts any argument that looks like a
 POSIX path before starting a native Windows program. A Windows switch such as
 `/c` is such an argument: `cmd /c "echo hi"` reaches `cmd.exe` as `C:/` and
@@ -236,6 +251,19 @@ snapshot to the sender's `HEAD`. The agent passes that value through without
 changing it; the runner drops caller overrides case-insensitively. See
 [snapshot contents §6.3.1](snapshot-contents.md#6-where-it-lands) for when to
 use `CK_REMOTE_SOURCE_COMMIT` in a build stamp.
+
+`MOTOR_PIPESTATUS=1` among the variables the runner sends is a request to the
+agent, not a variable for the job: it asks for `pipestatus` in the agent's exit
+message, and is sent only when the command contains a `|`. The agent acts only on
+that exact value and never passes the name on. The request exists because runners
+and guest images are updated separately. An older runner refuses an exit message
+with a field it does not know and would lose the job's result; it also never sends
+the request, so it never gets the field. An older agent passes the variable to the
+job and reports nothing. The agent protocol version is unchanged. Tests:
+`only_the_exact_request_for_a_piped_command_asks_for_a_record`
+(`crates/motor-winagent/src/pipestatus.rs`),
+`windows_backend_reports_the_exit_codes_of_a_pipeline_it_asked_for`
+(`crates/motor-runner/src/tests/windows_backend.rs`).
 
 The initial native `PATH` puts Rust's `cargo\bin`, Git's `cmd`, the installed
 Git `ucrt64\bin` (or `mingw64\bin`), Git's `usr\bin`, and PowerShell 7 before

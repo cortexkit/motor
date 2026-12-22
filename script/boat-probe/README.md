@@ -435,7 +435,7 @@ with file size zero. It verifies `st_blocks` as well as project ID, so a refused
 no-op is not a pass. Keeping the file size at zero avoids streaming data into the
 operator client; the lane punches its unwritten extents before reporting. Every
 lane checks project IDs for workspace, target, HOME, `/tmp`, `/var/tmp`, stdout,
-stderr, exit and cache-stats. Ordinary quota jobs request a 900-second client
+stderr, exit, cache-stats and pipestatus. Ordinary quota jobs request a 900-second client
 deadline. The retained-target job instead uses the remaining phase budget,
 capped at 1800 seconds, for its client deadline and marker hold, so it cannot
 silently finish its old 90-second hold during a long stop wait. The operator

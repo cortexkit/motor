@@ -332,6 +332,12 @@ pub(crate) trait Execution: Send {
         Ok(())
     }
     fn wait(&mut self) -> io::Result<ExecutionOutcome>;
+    /// The exit code of each part of the command's pipeline, once `wait` has
+    /// returned. `None` when nothing was recorded, and for executions whose
+    /// record the engine reads from the job's output directory.
+    fn pipestatus(&self) -> Option<Vec<i32>> {
+        None
+    }
     fn reap(&self);
 }
 
@@ -1235,6 +1241,13 @@ impl Backend for HostBackend {
                             sandbox.with_network()
                         } else {
                             Ok(sandbox)
+                        }
+                    })
+                    .map(|sandbox| {
+                        if !s.base && motor_winagent::pipestatus::wanted(&r.command) {
+                            sandbox.recording_pipestatus()
+                        } else {
+                            sandbox
                         }
                     })
                     .map_err(|e| {

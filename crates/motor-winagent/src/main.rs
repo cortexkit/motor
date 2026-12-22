@@ -65,7 +65,7 @@ mod guest {
         cache_steps::{CacheLimits, CacheReporter, CacheStep, watch_cache},
         collect_changes_to,
         environment::{bash_launch, git_native_bin, read_user_environment},
-        inventory, mapped_cwd, read_frame,
+        inventory, mapped_cwd, pipestatus, read_frame,
         returned::{CacheRoot, CacheTarget, collect_with_cache_target},
         unpack_tree, write_frame,
     };
@@ -1352,6 +1352,7 @@ mod guest {
         fn start(
             user: &User,
             command: &Command,
+            record_pipestatus: bool,
             tx: mpsc::SyncSender<Event>,
             stop: Arc<Handle>,
         ) -> io::Result<Self> {
@@ -1402,7 +1403,8 @@ mod guest {
             let git_bin = git_native_bin(|path| Path::new(path).is_dir())?;
             // MSYS can collapse backslashes when it parses the Windows command
             // line. Pass the job text in the environment instead.
-            let (line, environment) = bash_launch(command, profile, base, git_bin)?;
+            let (line, environment) =
+                bash_launch(command, profile, base, git_bin, record_pipestatus)?;
             let mut line = wide(line);
             let cwd = wide(&mapped_cwd(&command.cwd)?);
             let mut process: PROCESS_INFORMATION = unsafe { zeroed() };
@@ -1681,7 +1683,7 @@ mod guest {
                 let prep_stop = Arc::new(
                     Handle::event().map_err(|_| fail(&project.path).at(Check::ProcessStart))?,
                 );
-                let job = Job::start(user, &prep, tx, prep_stop)
+                let job = Job::start(user, &prep, false, tx, prep_stop)
                     .map_err(|_| fail(&project.path).at(Check::ProcessStart))?;
                 started = true;
                 let result = bun::wait_install(
@@ -1959,7 +1961,15 @@ mod guest {
         if gate != (Frame::Start {}) {
             return Err(invalid("expected the execution gate"));
         }
-        let mut job = Job::start(user, command, tx, port.stop.clone())?;
+        // The report is optional: without the files the job runs unrecorded.
+        let recording = pipestatus::requested(command)
+            .then(|| pipestatus::Recording::create(user.token.0))
+            .transpose()
+            .unwrap_or_else(|_error| {
+                diagnostic!("pipeline exit codes will not be recorded: {_error}");
+                None
+            });
+        let mut job = Job::start(user, command, recording.is_some(), tx, port.stop.clone())?;
         send(protocol, port, &Frame::Started {})?;
         for warning in warnings {
             send(
@@ -2016,7 +2026,13 @@ mod guest {
             let _ = thread.join();
         }
         let code = code.unwrap();
-        send(protocol, port, &Frame::Exit { code })?;
+        let pipestatus = recording.and_then(|recording| {
+            recording.finish().unwrap_or_else(|_error| {
+                diagnostic!("pipeline exit codes unavailable: {_error}");
+                None
+            })
+        });
+        send(protocol, port, &Frame::Exit { code, pipestatus })?;
         milestone!("Exit sent code={code}");
         job.stop_on_drop = false;
         Ok(returns)

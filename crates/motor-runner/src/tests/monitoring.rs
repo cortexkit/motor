@@ -26,7 +26,7 @@ fn restart_discards_unpublished_records_but_quarantines_missing_published_record
         .contains_key(&request.job_id));
 }
 
-fn running_record(f: &Fixture, runner: &Runner) -> Uuid {
+pub(super) fn running_record(f: &Fixture, runner: &Runner) -> Uuid {
     let (request, _) = f.run("true");
     runner.accept(request.clone()).unwrap();
     let mut inner = runner.core.inner.lock().unwrap();

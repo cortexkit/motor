@@ -13,6 +13,8 @@ mod command_golden;
 mod compatibility;
 #[path = "mapped_tests.rs"]
 mod mapped;
+#[path = "pipeline_tests.rs"]
+mod pipeline_record;
 
 #[path = "remote_cache_tests.rs"]
 mod remote_cache;
@@ -1194,6 +1196,7 @@ impl Fixture {
             cargo_image: None,
             shared_cargo: None,
             locked_git_commits: Vec::new(),
+            pipestatus: false,
             parent_umask: 0o022,
             memory_floor_gib: None,
             slice_budget: std::sync::Mutex::new(None),
@@ -1380,6 +1383,7 @@ fn systemd_job_command_preserves_shell_source_and_forces_private_tmp() {
         cargo_image: None,
         shared_cargo: None,
         locked_git_commits: Vec::new(),
+        pipestatus: false,
         parent_umask: 0o022,
         memory_floor_gib: None,
         slice_budget: std::sync::Mutex::new(None),
@@ -2024,6 +2028,7 @@ fn measure_isolated_launch_and_warm_cargo_check() {
                 cargo_image: None,
                 shared_cargo: None,
                 locked_git_commits: Vec::new(),
+                pipestatus: false,
                 parent_umask: 0o022,
                 memory_floor_gib: None,
                 slice_budget: std::sync::Mutex::new(None),
@@ -2086,6 +2091,7 @@ fn measure_isolated_launch_and_warm_cargo_check() {
                 cargo_image: None,
                 shared_cargo: None,
                 locked_git_commits: Vec::new(),
+                pipestatus: false,
                 parent_umask: 0o022,
                 memory_floor_gib: None,
                 slice_budget: std::sync::Mutex::new(None),
@@ -2554,6 +2560,7 @@ fn durable_cache_drivers_preserve_raw_shell_comments_heredocs_and_exit_codes() {
         cargo_image: None,
         shared_cargo: None,
         locked_git_commits: Vec::new(),
+        pipestatus: false,
         parent_umask: 0o022,
         memory_floor_gib: None,
         slice_budget: std::sync::Mutex::new(None),

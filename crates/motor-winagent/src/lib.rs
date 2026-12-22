@@ -20,6 +20,7 @@ pub mod cache_format;
 pub mod cache_steps;
 pub mod clock;
 pub mod environment;
+pub mod pipestatus;
 pub mod returned;
 pub mod source_seal;
 pub mod transport;
@@ -143,6 +144,11 @@ pub enum Frame {
     },
     Exit {
         code: u32,
+        /// The exit code of each part of the command's pipeline, as recorded by
+        /// the job's own shell. An agent sends it only when the runner asked for
+        /// it; see [`pipestatus::REQUEST_ENV`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipestatus: Option<Vec<i32>>,
     },
     /// The command was terminated by this signal number. Only the macOS profile
     /// accepts it; Windows reports every termination through `Exit`.
@@ -178,6 +184,16 @@ pub enum Frame {
     Dismounted {
         clean: bool,
     },
+}
+
+impl Frame {
+    /// An `Exit` without a pipeline report.
+    pub fn exit(code: u32) -> Self {
+        Self::Exit {
+            code,
+            pipestatus: None,
+        }
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -826,6 +842,10 @@ impl Command {
         ];
         let mut request = BTreeMap::new();
         for (key, value) in &self.env {
+            // A message to the agent, not part of the job's environment.
+            if key.eq_ignore_ascii_case(pipestatus::REQUEST_ENV) {
+                continue;
+            }
             if key.to_ascii_uppercase().starts_with("GIT_CONFIG_")
                 || key.eq_ignore_ascii_case("GIT_CONFIG")
                 || !forced
@@ -1844,7 +1864,7 @@ mod tests {
         for (peer, frame) in [
             (Peer::Host, Frame::Start {}),
             (Peer::Agent, Frame::Started {}),
-            (Peer::Agent, Frame::Exit { code: 0 }),
+            (Peer::Agent, Frame::exit(0)),
             (Peer::Host, Frame::CollectReturns {}),
             (Peer::Agent, Frame::ReturnChunk { bytes: vec![1, 2] }),
         ] {
@@ -1872,9 +1892,7 @@ mod tests {
         seal(&mut protocol);
         protocol.accept(Peer::Host, &Frame::Start {}).unwrap();
         protocol.accept(Peer::Agent, &Frame::Started {}).unwrap();
-        protocol
-            .accept(Peer::Agent, &Frame::Exit { code: 0 })
-            .unwrap();
+        protocol.accept(Peer::Agent, &Frame::exit(0)).unwrap();
         assert!(
             protocol
                 .accept(Peer::Host, &Frame::CollectReturns {})
@@ -1903,7 +1921,7 @@ mod tests {
             seal_frames()[1].clone(),
             (Peer::Host, Frame::Start {}),
             (Peer::Agent, Frame::Started {}),
-            (Peer::Agent, Frame::Exit { code: 0 }),
+            (Peer::Agent, Frame::exit(0)),
             (Peer::Host, Frame::CollectReturns {}),
             (Peer::Agent, Frame::ReturnChunk { bytes: vec![1, 2] }),
             (
@@ -1962,7 +1980,7 @@ mod tests {
                     bytes: vec![10],
                 },
             ),
-            (Peer::Agent, Frame::Exit { code: 0xc0000005 }),
+            (Peer::Agent, Frame::exit(0xc0000005)),
             (Peer::Host, Frame::Collect {}),
             (Peer::Agent, Frame::Collected { bytes: vec![1, 2] }),
             (
@@ -1991,7 +2009,7 @@ mod tests {
             assert_eq!(read_frame(&mut Cursor::new(bytes)).unwrap(), Some(frame));
         }
         for code in [0, 256, u32::MAX, 0xc0000005] {
-            let frame = Frame::Exit { code };
+            let frame = Frame::exit(code);
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &frame).unwrap();
             assert_eq!(read_frame(&mut &bytes[..]).unwrap(), Some(frame));
@@ -2137,9 +2155,7 @@ mod tests {
         protocol.accept(Peer::Host, &Frame::Cancel {}).unwrap();
         protocol.accept(Peer::Agent, &Frame::Started {}).unwrap();
         protocol.accept(Peer::Host, &Frame::Cancel {}).unwrap();
-        protocol
-            .accept(Peer::Agent, &Frame::Exit { code: 1 })
-            .unwrap();
+        protocol.accept(Peer::Agent, &Frame::exit(1)).unwrap();
     }
 
     #[test]
@@ -2186,7 +2202,7 @@ mod tests {
         for (count, sender, frame) in [
             (0, Peer::Host, Frame::Start {}),
             (2, Peer::Host, Frame::Start {}),
-            (9, Peer::Agent, Frame::Exit { code: 0 }),
+            (9, Peer::Agent, Frame::exit(0)),
             (
                 13,
                 Peer::Agent,

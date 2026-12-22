@@ -470,6 +470,56 @@ mod execution {
         }
     }
 
+    /// The files that record the exit code of each part of a pipeline, removed
+    /// when dropped. The folder belongs to root in a sticky directory, so the job
+    /// account can read the recorder and overwrite the record's contents, but
+    /// can replace neither.
+    struct Recording {
+        directory: tempfile::TempDir,
+    }
+    impl Recording {
+        fn new(root: &Path, owner: Option<User>) -> io::Result<Self> {
+            use motor_winagent::pipestatus::{RECORD_FILE, RECORDER_FILE, blank, recorder};
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .prefix("motor-pipestatus-")
+                .tempdir_in(root)?;
+            let record = directory.path().join(RECORD_FILE);
+            let text = record
+                .to_str()
+                .and_then(recorder)
+                .ok_or_else(|| io::Error::other("pipeline record path needs quoting"))?;
+            std::fs::write(&record, blank())?;
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600))?;
+            if let Some(owner) = owner {
+                std::os::unix::fs::chown(&record, Some(owner.uid), Some(owner.gid))?;
+            }
+            let recorder = directory.path().join(RECORDER_FILE);
+            std::fs::write(&recorder, text)?;
+            std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o444))?;
+            // Last: until now nobody but the agent could enter the folder.
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755))?;
+            Ok(Self { directory })
+        }
+        fn recorder(&self) -> PathBuf {
+            self.directory
+                .path()
+                .join(motor_winagent::pipestatus::RECORDER_FILE)
+        }
+        fn read(&self) -> io::Result<Option<Vec<i32>>> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let record = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(
+                    self.directory
+                        .path()
+                        .join(motor_winagent::pipestatus::RECORD_FILE),
+                )?;
+            motor_winagent::pipestatus::read(record)
+        }
+    }
+
     struct Cleanup(Arc<KillScope>);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -785,7 +835,7 @@ mod execution {
         if let Some(signal) = status.signal() {
             Ok(Frame::Signal { signal })
         } else if let Some(code) = status.code() {
-            Ok(Frame::Exit { code: code as u32 })
+            Ok(Frame::exit(code as u32))
         } else {
             Err(io::Error::other("unrecognized command status"))
         }
@@ -933,6 +983,24 @@ mod execution {
                 process.as_std_mut().process_group(0);
             }
         }
+        // The report is optional: without the files the job runs unrecorded.
+        let recording = if motor_winagent::pipestatus::requested(&command) {
+            let owner = match &*settings.scope {
+                KillScope::User(user) => Some(*user),
+                #[cfg(test)]
+                KillScope::ProcessGroup { .. } => None,
+            };
+            Recording::new(&settings.temporary_root, owner)
+                .inspect_err(|error| {
+                    eprintln!("motor-macagent: pipeline exit codes will not be recorded: {error}");
+                })
+                .ok()
+        } else {
+            None
+        };
+        if let Some(recording) = &recording {
+            process.env("BASH_ENV", recording.recorder());
+        }
         // Raise only the child's soft limit so file-heavy builds do not inherit
         // launchd's 256 default. pre_exec runs after std drops credentials;
         // staying within the inherited hard limit needs no privilege.
@@ -1020,7 +1088,7 @@ mod execution {
         // Once the command and its pipes are done, no late control message
         // should interrupt delivery of the release report or status.
         drop(input);
-        let (status, sweep_failed) = match result {
+        let (mut status, sweep_failed) = match result {
             Ok(outcome) => outcome,
             Err(error) => {
                 pipes.abort_all();
@@ -1033,6 +1101,12 @@ mod execution {
                 return Err(error);
             }
         };
+        if let (Frame::Exit { pipestatus, .. }, Some(recording)) = (&mut status, &recording) {
+            *pipestatus = recording.read().unwrap_or_else(|error| {
+                eprintln!("motor-macagent: pipeline exit codes unavailable: {error}");
+                None
+            });
+        }
         // Launchd can respawn per-user services for the job account. Retry a
         // failed sweep before allowing detach to copy files or unmount.
         let cleanup = if sweep_failed || settings.build.is_none() {
@@ -1242,6 +1316,21 @@ mod execution {
             motor_winagent::read_frame(&mut &bytes[..])
         }
 
+        /// As `start`, but the runner sends `request` as the reserved
+        /// environment entry that asks for the pipeline's exit codes.
+        async fn start_recorded(command: &str, request: &str) -> Fixture {
+            let request = BTreeMap::from([(
+                motor_winagent::pipestatus::REQUEST_ENV.to_owned(),
+                request.to_owned(),
+            )]);
+            let mut fixture = launch_with(command, false, false, request, |_| None).await;
+            assert_eq!(
+                host_receive(&mut fixture.host).await.unwrap(),
+                Some(Frame::Started {})
+            );
+            fixture
+        }
+
         async fn start(command: &str, suppress_kill: bool) -> Fixture {
             let mut fixture = launch(command, suppress_kill, |_| None).await;
             assert_eq!(
@@ -1266,6 +1355,16 @@ mod execution {
             command: &str,
             suppress_kill: bool,
             fail_notes: bool,
+            build: impl FnOnce(&Path) -> Option<Box<dyn crate::build_volume::BuildVolume>>,
+        ) -> Fixture {
+            launch_with(command, suppress_kill, fail_notes, BTreeMap::new(), build).await
+        }
+
+        async fn launch_with(
+            command: &str,
+            suppress_kill: bool,
+            fail_notes: bool,
+            env: BTreeMap<String, String>,
             build: impl FnOnce(&Path) -> Option<Box<dyn crate::build_volume::BuildVolume>>,
         ) -> Fixture {
             let root = cortexkit_test_support::scratch_root();
@@ -1310,7 +1409,7 @@ mod execution {
                             .unwrap()
                             .to_string_lossy()
                             .into_owned(),
-                        env: BTreeMap::new(),
+                        env,
                         source_commit: String::new(),
                     },
                 },
@@ -1428,7 +1527,82 @@ mod execution {
         #[tokio::test]
         async fn exit_7_is_exit_not_signal() {
             let mut fixture = start("exit 7", false).await;
-            assert_eq!(collect(&mut fixture).await.2, Frame::Exit { code: 7 });
+            assert_eq!(collect(&mut fixture).await.2, Frame::exit(7));
+        }
+
+        #[tokio::test]
+        async fn a_requested_pipeline_report_rides_in_the_exit_frame() {
+            for (command, request, pipestatus) in [
+                ("false | cat", "1", Some(vec![1, 0])),
+                ("(exit 4) | (exit 5) | cat", "1", Some(vec![4, 5, 0])),
+                ("false | cat; echo hi", "1", None),
+                ("trap 'true' EXIT; false | cat", "1", None),
+                ("false | cat; exec true", "1", None),
+                // Only the exact value asks; an older runner sends none at all.
+                ("false | cat", "yes", None),
+            ] {
+                let mut fixture = start_recorded(command, request).await;
+                assert_eq!(
+                    collect(&mut fixture).await.2,
+                    Frame::Exit {
+                        code: 0,
+                        pipestatus
+                    },
+                    "{command}"
+                );
+                // The files are gone with the session.
+                assert_eq!(
+                    std::fs::read_dir(fixture._directory.path())
+                        .unwrap()
+                        .count(),
+                    0
+                );
+            }
+            let mut fixture = start("false | cat", false).await;
+            assert_eq!(collect(&mut fixture).await.2, Frame::exit(0));
+        }
+
+        #[tokio::test]
+        async fn recording_changes_neither_output_nor_environment_nor_a_crash() {
+            let probe = "echo \"[${BASH_ENV-unset}] [${MOTOR_PIPESTATUS-unset}]\" | cat; \
+                         env | grep -c -e BASH_ENV -e MOTOR_PIPESTATUS";
+            let mut fixture = start_recorded(probe, "1").await;
+            let (stdout, stderr, terminal) = collect(&mut fixture).await;
+            assert_eq!(String::from_utf8(stdout).unwrap(), "[unset] [unset]\n0\n");
+            assert_eq!(stderr, b"");
+            // grep's own status; it selected no line.
+            assert_eq!(
+                terminal,
+                Frame::Exit {
+                    code: 1,
+                    pipestatus: Some(vec![0, 1])
+                }
+            );
+            // Without a pipe the shell gets no trap, so it still replaces itself.
+            let mut fixture = start_recorded("sh -c 'ulimit -c 0; kill -SEGV $$'", "1").await;
+            assert_eq!(collect(&mut fixture).await.2, Frame::Signal { signal: 11 });
+        }
+
+        #[test]
+        fn only_the_record_is_writable_and_a_replaced_record_is_not_followed() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = cortexkit_test_support::scratch_root();
+            std::fs::create_dir_all(&root).unwrap();
+            let root = tempfile::tempdir_in(root).unwrap();
+            let recording = Recording::new(root.path(), None).unwrap();
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            let directory = recording.directory.path();
+            let record = directory.join(motor_winagent::pipestatus::RECORD_FILE);
+            assert_eq!(mode(directory), 0o755);
+            assert_eq!(mode(&recording.recorder()), 0o444);
+            assert_eq!(mode(&record), 0o600);
+            assert_eq!(recording.read().unwrap(), None);
+            std::fs::write(&record, "1 0\n").unwrap();
+            assert_eq!(recording.read().unwrap(), Some(vec![1, 0]));
+            let elsewhere = root.path().join("elsewhere");
+            std::fs::rename(&record, &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &record).unwrap();
+            assert!(recording.read().is_err());
         }
 
         #[tokio::test]
@@ -1443,7 +1617,7 @@ mod execution {
             let result = tokio::time::timeout(Duration::from_secs(2), collect(&mut fixture))
                 .await
                 .unwrap();
-            assert_eq!(result.2, Frame::Exit { code: 0 });
+            assert_eq!(result.2, Frame::exit(0));
         }
 
         #[tokio::test]
@@ -1467,7 +1641,7 @@ mod execution {
             expected_err.extend(b"tail-err\xff\x80");
             assert_eq!(stdout, expected_out);
             assert_eq!(stderr, expected_err);
-            assert_eq!(terminal, Frame::Exit { code: 0 });
+            assert_eq!(terminal, Frame::exit(0));
         }
 
         #[tokio::test]
@@ -1547,7 +1721,7 @@ mod execution {
         async fn bash_uses_caller_cwd_and_fresh_tmpdir() {
             let mut first = start("printf '%s\\n' \"$PWD\" \"$HOME\" \"$TMPDIR\"; test -d \"$TMPDIR\" && test -w \"$TMPDIR\"", false).await;
             let (stdout, _, status) = collect(&mut first).await;
-            assert_eq!(status, Frame::Exit { code: 0 });
+            assert_eq!(status, Frame::exit(0));
             let text = String::from_utf8(stdout).unwrap();
             let lines: Vec<_> = text.lines().collect();
             assert_eq!(
@@ -1785,7 +1959,7 @@ mod execution {
             assert_eq!(Some(release), released());
             assert_eq!(
                 host_receive(&mut fixture.host).await.unwrap(),
-                Some(Frame::Exit { code: 0 })
+                Some(Frame::exit(0))
             );
             assert_eq!(stdout, b"ran\n");
             assert_eq!(stderr, b"motor: cold\n");
@@ -1823,7 +1997,7 @@ mod execution {
                 launch_with_volume("echo ran; printf job-err >&2; exit 3", None, false, true).await;
             let session = collect_session(&mut fixture).await;
             assert_eq!(session.release, not_released("volume busy"));
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 3 }));
+            assert_eq!(session.terminal, Some(Frame::exit(3)));
             assert!((&mut fixture.agent.0).await.unwrap().is_err());
             assert_eq!(
                 *events.lock().unwrap(),
@@ -1857,7 +2031,7 @@ mod execution {
             )
             .await;
             let session = collect_session(&mut fixture).await;
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 4 }));
+            assert_eq!(session.terminal, Some(Frame::exit(4)));
             assert_eq!(
                 String::from_utf8(session.stderr).unwrap(),
                 "job-err\nmotor: the build disk could not be released: volume busy\n"
@@ -1871,7 +2045,7 @@ mod execution {
         #[tokio::test]
         async fn real_outcome_and_release_survive_failed_stderr_appends() {
             for (command, terminal) in [
-                ("exit 7", Frame::Exit { code: 7 }),
+                ("exit 7", Frame::exit(7)),
                 ("ulimit -c 0; kill -SEGV $$", Frame::Signal { signal: 11 }),
             ] {
                 for fail_detach in [false, true] {
@@ -1919,7 +2093,7 @@ mod execution {
                 session.release,
                 not_released("job processes were running after the job ended")
             );
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 7 }));
+            assert_eq!(session.terminal, Some(Frame::exit(7)));
             assert_eq!(
                 *events.lock().unwrap(),
                 ["attach", "command-started", "watch-report"]
@@ -1935,7 +2109,7 @@ mod execution {
             .await;
             let session = collect_session(&mut fixture).await;
             assert!(session.release.is_none());
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 7 }));
+            assert_eq!(session.terminal, Some(Frame::exit(7)));
             assert_eq!(
                 session.stderr,
                 b"job-err\nmotor: job processes were running after the job ended\n"
@@ -1956,7 +2130,7 @@ mod execution {
             .await;
             let session = collect_session(&mut fixture).await;
             assert_eq!(session.release, released());
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 0 }));
+            assert_eq!(session.terminal, Some(Frame::exit(0)));
             assert_eq!(
                 *events.lock().unwrap(),
                 ["attach", "command-started", "watch-report", "detach"]
@@ -1990,7 +2164,7 @@ mod execution {
                     format!("job-err\n{}", refusals.concat()).as_bytes()
                 );
                 assert_eq!(session.release, released());
-                assert_eq!(session.terminal, Some(Frame::Exit { code: 0 }));
+                assert_eq!(session.terminal, Some(Frame::exit(0)));
             }
         }
 
@@ -2046,7 +2220,7 @@ mod execution {
             );
             let session = collect_session(&mut fixture).await;
             assert_eq!(session.release, not_released("missing mount"));
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 5 }));
+            assert_eq!(session.terminal, Some(Frame::exit(5)));
             assert!(session.stderr.is_empty());
         }
 
@@ -2055,7 +2229,7 @@ mod execution {
             let (mut fixture, _) = launch_with_volume(":", None, false, false).await;
             let session = collect_session(&mut fixture).await;
             assert_eq!(session.release, released());
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 0 }));
+            assert_eq!(session.terminal, Some(Frame::exit(0)));
             assert!(session.stderr.is_empty());
         }
 
@@ -2072,7 +2246,7 @@ mod execution {
             .await;
             let session = collect_session(&mut fixture).await;
             assert_eq!(session.release, not_released("missing mount"));
-            assert_eq!(session.terminal, Some(Frame::Exit { code: 5 }));
+            assert_eq!(session.terminal, Some(Frame::exit(5)));
             assert!((&mut fixture.agent.0).await.unwrap().is_err());
             assert_eq!(
                 String::from_utf8(session.stderr).unwrap(),

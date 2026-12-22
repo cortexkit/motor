@@ -217,7 +217,7 @@ mod host {
         }
         for (_, observation, result) in cases {
             result?;
-            if observation.guest.terminal != Some(Frame::Exit { code: 0 }) {
+            if observation.guest.terminal != Some(Frame::exit(0)) {
                 return Err(invalid("the Metal command did not complete successfully"));
             }
         }
@@ -233,7 +233,7 @@ mod host {
 
     impl Observation {
         fn outcome(&self) -> String {
-            if self.guest.terminal != Some(Frame::Exit { code: 0 }) {
+            if self.guest.terminal != Some(Frame::exit(0)) {
                 return format!("command ended with {:?}", self.guest.terminal);
             }
             self.guest
