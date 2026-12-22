@@ -40,6 +40,39 @@ async fn cloud_workspace_busy_reply_and_boat_offer_parse() {
 }
 
 #[test]
+fn cloud_project_first_refusals_carry_the_order_of_the_project() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/project-first.json"
+    ))
+    .unwrap();
+    let refusal = |name: &str| -> serde_json::Value {
+        serde_json::from_str(vectors[name]["reply"]["body_bytes"].as_str().unwrap()).unwrap()
+    };
+    assert!(ProjectOrder::from_refusal(&refusal("lease_can_go_first")).can_go_first);
+    let label = |body: &serde_json::Value| {
+        let order = ProjectOrder::from_refusal(body);
+        assert!(order.can_go_first);
+        let hint = WaitHint {
+            order,
+            ..WaitHint::default()
+        };
+        Error::NoCapacity(5_000).lease_wait_label(LEASE_WAIT_LABEL, hint)
+    };
+    // The broker names the build by its queue key, which ck-motor sets to the
+    // job ID. A key from another client leaves an ordinary wait for capacity.
+    let mut body = refusal("lease_project_first");
+    assert_eq!(
+        label(&body).as_deref(),
+        Some("a free Linux server (the broker has no free capacity)")
+    );
+    body["first_job_id"] = "01a29e4b-4fa9-73cd-b7af-bcd639456e67".into();
+    assert_eq!(
+        label(&body).as_deref(),
+        Some("another build of this project goes first: 01a29e4b-4fa9")
+    );
+}
+
+#[test]
 fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/overflow-blocked.json"

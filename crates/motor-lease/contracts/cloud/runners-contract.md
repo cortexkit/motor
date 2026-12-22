@@ -218,13 +218,20 @@ accept a 400 `bad_request` without `field`. `test-vectors/runners/bad-request.js
 request and reply bytes.
 
 **The `no_capacity` reason.** A 503 `no_capacity` reply to `POST /v1/leases` may carry the
-optional string member `reason`, after `error`. Its only value is `workspace_busy`:
-`{"error":"no_capacity","reason":"workspace_busy"}`. It means: at least one server has room
-for this job now, and every server that has room is busy with this job's own tenant and
-workspace. The job waits for its own earlier job, not for capacity. A client must treat a
-`reason` value it does not know as if the member were absent, and must accept `no_capacity`
-without `reason`. No other route sends `reason`.
-`test-vectors/runners/workspace-busy.json` records exact request and reply bytes.
+optional string member `reason`, after `error`. It has two values:
+
+- `workspace_busy`: `{"error":"no_capacity","reason":"workspace_busy"}`. At least one server has room
+  for this job now, and every server that has room is busy with this job's own tenant and
+  workspace. The job waits for its own earlier job, not for capacity.
+  `test-vectors/runners/workspace-busy.json` records exact request and reply bytes.
+- `project_first`: `{"error":"no_capacity","reason":"project_first","first_job_id":"<queue_key>"}`. A
+  server has room for this job now, but that room is kept for another waiting job of the same project,
+  which the account put first with [`POST /v1/leases/first`](#post-v1leasesfirst). `first_job_id`,
+  directly after `reason`, is that job's `queue_key`. It is present only with this reason.
+  `test-vectors/runners/project-first.json` records exact request and reply bytes.
+
+A client must treat a `reason` value it does not know as if the member were absent, and must accept
+`no_capacity` without `reason`. No other route sends `reason`.
 
 **The `no_capacity` overflow member.** A 503 `no_capacity` reply to `POST /v1/leases` may carry the
 optional object member `overflow`, after `error` and `reason`:
@@ -241,20 +248,28 @@ reason, in the same order:
 
 The broker reports what it would refuse whatever `allow_spill` says, so a client that sent `false`
 still learns the limits; its own reason for sending `false` isn't listed. The member is absent when
-Boat could take the job (it was offered, or `allow_spill` is `false`), when Boat spill is off or has
-no current image, for other platforms, and for a binding placement hint. An absent member never
+Boat could take the job (it was offered, or `allow_spill` is `false`), when Boat spill is off, has
+no current image or refuses starts because it isn't paid, for other platforms, and for a binding
+placement hint. An absent member never
 means that changing the job would help. A present one doesn't promise a faster start: Boat can be
 full or briefly paused. A client must accept `no_capacity` with or without it, and must ignore a
 `blocked_by` value or a member of `overflow` it does not know. No other route sends it.
 `test-vectors/runners/overflow-blocked.json` records exact request and reply bytes.
+
+**The `no_capacity` member `can_go_first`.** A 503 `no_capacity` reply to `POST /v1/leases` may end with
+`"can_go_first":true`, after `error`, `reason`, `first_job_id` and `overflow`. It means that
+[`POST /v1/leases/first`](#post-v1leasesfirst) would work for this job now and would put it ahead of at
+least one other: the account has the right, the job sent a `queue_key` and is a waiter, it is not first
+already, and its project has another waiter that is first or has waited longer. Otherwise the member is
+absent; it is never `false`. No other route sends it.
 
 | Status | Code |
 | --- | --- |
 | 400 | `bad_request`, `platform_unsupported` |
 | 401 | `unauthorized` (client routes), `host_auth_failed` (host routes) |
 | 402 | `budget_exhausted` |
-| 403 | `account_closed`, `boat_only_not_allowed` (lease only; never carry `Retry-After`) |
-| 404 | `not_found`, `job_unknown` |
+| 403 | `account_closed`, `boat_only_not_allowed` (lease only), `queue_first_not_allowed` (`POST /v1/leases/first` only); none carries `Retry-After` |
+| 404 | `not_found`, `job_unknown`, `not_waiting` (`POST /v1/leases/first` only) |
 | 409 | `job_conflict`, `job_admitted`, `job_released`, `job_finished`, `job_settled`, `usage_conflict`, `sandbox_lost` |
 | 422 | `no_host_fits` (lease only; never carries `Retry-After`) |
 | 500 | `internal` |
@@ -520,6 +535,23 @@ zero-duration usage report, or it remains until the host-lost alarm settles prov
 
 Gate priority is not a lease member: it travels only in the Run frame between ck-motor and the
 tenant's runner, so the broker never sees it and placement ignores it.
+
+### POST /v1/leases/first
+
+Puts one of the account's waiting jobs first among the waiting jobs of its project. The body is
+exactly `{"job_id": "<queue_key>"}`: the `queue_key` of the waiting job, with the same grammar. The
+token is the one for `POST /v1/leases`. A *project* is all jobs with the same account, `repo_hash`
+and platform. What being first does is in "First of its project" under
+[Placement](#placement-deadlines-and-metering). The checks run in this order:
+
+1. A closed account gets 403 `account_closed`.
+2. An account without the right gets 403 `queue_first_not_allowed`. An operator grants it per account,
+   and it is off by default.
+3. When the account has no waiting job under that key, the reply is 404 `not_waiting`. The job may be
+   placed, silent for 90 seconds, never refused for capacity, or belong to another account; the reply
+   does not say which.
+4. Otherwise the reply is 200 `{"result":"first","ahead_of":N}`. `N` counts the project's other waiting
+   jobs. Any other job of the project that was first no longer is. Repeating the call is harmless.
 
 ### POST /v1/leases/{job_id}/reattach
 
@@ -1441,6 +1473,33 @@ requests it had to refuse and reserves a host for the one that has waited longes
     `avoid_host` or exclusions. A request with a binding hint still never becomes a waiter.
     On Boat-only leases (`placement: "boat"`) the key is accepted and hashed and has no effect.
   - Without a key, nothing in this section changes.
+- *First of its project.* [`POST /v1/leases/first`](#post-v1leasesfirst) marks one waiter of a project,
+  which must have a `queue_key`. A waiter stores the `repo_hash` and `workspace_key_hash` of its latest
+  request for this. The mark changes only the order inside the project:
+  - *Its room.* When another job of the project is about to be placed on a host by the normal rules, and
+    the first job could be placed on that same host at that moment but no longer afterwards, the host's
+    room is kept for the first job instead. The other job is refused 503 `no_capacity` with
+    `reason: "project_first"` and is a waiter like any other. "Could be placed" means the host passes all
+    checks for the first job, its workspace is not in use there, and its size fits the effective free
+    figures. The first job must also have asked in the last 35 seconds. If the first job does not fit
+    there, or there is room for both and they don't share a workspace, the other job is placed as usual,
+    so no host stands idle for a job it cannot take.
+  - *How long.* The room is kept for 35 seconds, longer than the longest `Retry-After` a waiter gets from
+    the queue. During that time the first job's size counts as used on that host for every other request.
+    A first job has at most one kept room. The room is freed when the job is placed anywhere, when it
+    asks and still cannot be placed, or when the time ends.
+  - *Its reservation.* When another waiter of the project is due to reserve a host, the first job reserves
+    in its place if it has an eligible host, and the two exchange their `first_refused_ms`. The project
+    therefore gets no more turns than before. Marking a job ends a reservation that another waiter of its
+    project holds and has not been placed on; the next placement request elects again.
+  - *Retry wait.* The first job keeps a `Retry-After` of 5 seconds wherever it stands in the queue.
+  - *End.* The mark ends when another job of the project is marked, when the waiter record is removed, when
+    the job comes back with another platform or `repo_hash`, or when a kept room passes without the job
+    asking even once. A placement does not end it: a job that a host refused at admission returns
+    under the same key and is still first. A job refused `workspace_busy` loses its waiter record and with
+    it the mark; the client may mark it again once it waits for capacity.
+  - Boat is not affected. A job refused `project_first` is offered to Boat exactly like a job refused for
+    capacity.
 - *Counting.* Each request that skips a reserved host counts once in
   `host_placement_refusals_by_size` under reason `reserved` for that host.
 
@@ -1518,7 +1577,9 @@ never resumes, restarts or recovers a stopped sandbox; stopped entries left by a
 are deleted by cleanup or reconciliation. Delete intents are persisted in D1 before Boat DELETE.
 A direct deletion of a running sandbox holds capacity until deletion completes.
 A `lost` finish retires the sandbox: the client cannot prove its job stopped, so the sandbox is
-deleted rather than booked again. Other finish outcomes retain ordinary ready reuse.
+deleted rather than booked again. A `cancelled` or `timeout` finish with `run_ms` 0 retires it too when
+it comes 2 minutes or more after the booking, because a job that never started in that time was stuck
+in the runner's preparation. Other finish outcomes retain ordinary ready reuse.
 
 A start still unready after `START_TIMEOUT_MS` (5 minutes) gets the bounded timeout diagnostic,
 then is stopped and deleted normally. Only while `BOAT_KEEP_TIMED_OUT` is on (off by default) is it

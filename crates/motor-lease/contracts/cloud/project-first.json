@@ -1,0 +1,154 @@
+{
+  "note": "TEST-ONLY bytes from the broker. A server is full, an older and a younger job wait, the younger one is put first, and 5 seconds later the server has room for one of them. Client Authorization is omitted; seeds reproduce the keys.",
+  "key_id": "runner_2026_10",
+  "test_only_job_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "test_only_requester_seed_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "test_only_machine_seed_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "test_only_host_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "clock_ms": 1900000000123,
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "not_allowed": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases/first",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "build-younger"
+      },
+      "body_bytes": "{\"job_id\":\"build-younger\"}"
+    },
+    "reply": {
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "queue_first_not_allowed"
+      },
+      "body_bytes": "{\"error\":\"queue_first_not_allowed\"}"
+    }
+  },
+  "not_waiting": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases/first",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "build-younger"
+      },
+      "body_bytes": "{\"job_id\":\"build-younger\"}"
+    },
+    "reply": {
+      "status": 404,
+      "headers": {},
+      "body": {
+        "error": "not_waiting"
+      },
+      "body_bytes": "{\"error\":\"not_waiting\"}"
+    }
+  },
+  "lease_can_go_first": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd2",
+        "vcpus": 4,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY",
+        "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 100,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": false,
+        "queue_key": "build-younger"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd2\",\"vcpus\":4,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY\",\"repo_hash\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":100,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"queue_key\":\"build-younger\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "5"
+      },
+      "body": {
+        "error": "no_capacity",
+        "can_go_first": true
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"can_go_first\":true}"
+    }
+  },
+  "first": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases/first",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "build-younger"
+      },
+      "body_bytes": "{\"job_id\":\"build-younger\"}"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "result": "first",
+        "ahead_of": 1
+      },
+      "body_bytes": "{\"result\":\"first\",\"ahead_of\":1}"
+    }
+  },
+  "lease_project_first": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd1",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 100,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": false,
+        "queue_key": "build-older"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd1\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\",\"repo_hash\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":100,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"queue_key\":\"build-older\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "5"
+      },
+      "body": {
+        "error": "no_capacity",
+        "reason": "project_first",
+        "first_job_id": "build-younger",
+        "can_go_first": true
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"reason\":\"project_first\",\"first_job_id\":\"build-younger\",\"can_go_first\":true}"
+    }
+  }
+}
