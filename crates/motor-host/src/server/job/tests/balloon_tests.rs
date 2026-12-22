@@ -337,6 +337,17 @@ fn critical_memory_without_overage_stops_one_vm_that_frees_enough() {
 }
 
 #[test]
+fn an_unreadable_vm_does_not_keep_critical_memory_from_being_relieved() {
+    let (runtime, fake, _) = fixture();
+    running(&runtime, &fake, JOB, 100, 190);
+    running(&runtime, &fake, JOB2, 200, 150);
+    fake.resident.lock().unwrap().remove(JOB);
+    tick(&runtime, 1000, 10);
+    assert!(!stopped(&runtime, JOB));
+    assert!(stopped(&runtime, JOB2));
+}
+
+#[test]
 fn a_lone_vm_within_its_limit_is_never_stopped_for_memory() {
     let (runtime, fake, _) = fixture();
     running(&runtime, &fake, JOB, 100, 110);

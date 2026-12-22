@@ -13,7 +13,7 @@ pub mod jobs;
 pub mod settlement;
 pub mod table;
 pub use advertise::{MemoryCase, MEMORY_FRESH_MS, MEMORY_PROBE_MS, START_RETRY_MS};
-pub use table::Table;
+pub use table::{Record, Table};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,12 +61,23 @@ pub struct Lease {
     pub refusal: Option<Refusal>,
 }
 
+impl Record for Lease {
+    const TRACKS_OPEN: bool = true;
+    /// Until it ends, a lease holds capacity, has deadlines and is listed in
+    /// heartbeats.
+    fn is_open(&self) -> bool {
+        self.state != LeaseState::Ended
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Vm {
     pub initialized_generation: Option<u64>,
     pub stop_pending: bool,
     pub event_seq: u64,
 }
+impl Record for Vm {}
+impl Record for Usage {}
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Snapshot {
@@ -152,6 +163,7 @@ pub struct Revocation {
     /// Repeat safe acknowledgements while the broker still lists the job.
     pub listed: bool,
 }
+impl Record for Revocation {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -277,6 +289,9 @@ pub struct Host {
     pub(crate) stopping: std::collections::BTreeSet<String>,
     /// When the next billing-record retention pass is due; see `retention_tick`.
     pub(crate) retention_due_ms: u64,
+    /// For a closed account, one of its jobs whose results are still kept for
+    /// reattaches; see `removals_due`.
+    pub(crate) removal_waits_on: BTreeMap<String, String>,
     storage: advertise::StorageLatch,
     /// The capacity file as last read, `None` while it is missing or invalid.
     capacity: Option<crate::capacity::Capacity>,
@@ -304,10 +319,11 @@ pub struct Host {
     #[cfg(unix)]
     operator_storage_reservations: BTreeMap<String, jobs::storage::OperatorReservation>,
     fork_holds: BTreeMap<String, jobs::forks::Hold>,
-    /// The jobs whose lease has not ended, kept in step with `snapshot` by
-    /// [`Host::save`], so a save checks drain completion and overlapping
-    /// leases without reading every finished job's lease.
-    unended: std::collections::BTreeSet<String>,
+    /// The jobs whose lease has no billing record yet, kept in step with
+    /// `snapshot` by [`Host::save`]. The billing tick gives each one a record,
+    /// so this is normally empty, and the tick need not read every finished
+    /// job's lease to find the few that lack one.
+    pub(crate) unbilled: std::collections::BTreeSet<String>,
 }
 impl Host {
     pub fn set_remote_cache_write_block(&mut self, blocked: bool) -> Result<(), Error> {
@@ -341,6 +357,7 @@ impl Host {
             provider_managed: false,
             stopping: Default::default(),
             retention_due_ms: 0,
+            removal_waits_on: BTreeMap::new(),
             storage: Default::default(),
             capacity: None,
             advert: BTreeMap::new(),
@@ -361,12 +378,12 @@ impl Host {
             #[cfg(unix)]
             operator_storage_reservations: BTreeMap::new(),
             fork_holds: BTreeMap::new(),
-            unended: std::collections::BTreeSet::new(),
+            unbilled: std::collections::BTreeSet::new(),
         }
-        .with_unended_index()
+        .with_unbilled_index()
     }
-    fn with_unended_index(mut self) -> Self {
-        self.unended = unended_leases(&self.snapshot.leases);
+    fn with_unbilled_index(mut self) -> Self {
+        self.unbilled = unbilled_leases(&self.snapshot);
         self
     }
     /// Replaces the journal, so tests can make writes fail the way a full
@@ -401,34 +418,28 @@ impl Host {
     /// cost of a save follows the number of changed records, not the number
     /// of records the host holds.
     pub(crate) fn save(&mut self, mut next: Snapshot) -> Result<(), Error> {
-        let unended = if next.leases.version() == self.snapshot.leases.version() {
-            // Every key changed since the current base is a changed key of
-            // `next`, including direct edits of `self.snapshot`.
-            let mut unended = self.unended.clone();
-            for job in next.leases.changed_keys() {
-                if next
-                    .leases
-                    .get(job)
-                    .is_some_and(|lease| lease.state != LeaseState::Ended)
-                {
-                    unended.insert(job.clone());
-                } else {
-                    unended.remove(job);
-                }
-            }
-            unended
-        } else {
-            unended_leases(&next.leases)
-        };
-        if next.accept_until_ms.is_some() && (next.draining || unended.is_empty()) {
+        if next.accept_until_ms.is_some() && (next.draining || next.leases.open().next().is_none())
+        {
             // Publish the last lease's end and the full drain in one durable write.
             // Clearing the bound restores the existing full-drain canary admission.
             next.accept_until_ms = None;
             next.draining = true;
         }
         if !self.provider_managed {
-            crate::billing::mark_overlap(&mut next, &unended);
+            crate::billing::mark_overlap(&mut next);
         }
+        let unbilled = if next.leases.version() == self.snapshot.leases.version() {
+            // Every key changed since the current base is a changed key of
+            // `next`, including direct edits of `self.snapshot`.
+            self.unbilled
+                .iter()
+                .chain(next.leases.changed_keys())
+                .filter(|job| is_unbilled(&next, job))
+                .cloned()
+                .collect()
+        } else {
+            unbilled_leases(&next)
+        };
         self.journal.store(&next)?;
         self.update_job_warm_state(&next);
         self.job_memory_reservations.retain(|job| {
@@ -455,7 +466,7 @@ impl Host {
         // this snapshot alone and the changes fold in place.
         self.snapshot.commit();
         self.journal.committed(&self.snapshot);
-        self.unended = unended;
+        self.unbilled = unbilled;
         self.publish_connections();
         Ok(())
     }
@@ -639,17 +650,16 @@ impl Host {
     /// The local runner counts a job only after it arrives. Count the host's
     /// leases so a pending job's slot is not offered or admitted twice.
     pub(crate) fn live_run_leases(&self, except_job: Option<&str>) -> u64 {
-        self.unended
-            .iter()
-            .filter(|job| Some(job.as_str()) != except_job)
-            .filter(|job| {
-                self.snapshot.leases.get(job).is_some_and(|lease| {
-                    lease.claims.purpose == Purpose::Run
-                        && matches!(
-                            lease.state,
-                            LeaseState::Reserved | LeaseState::Admitted | LeaseState::Started
-                        )
-                })
+        self.snapshot
+            .leases
+            .open()
+            .filter(|(job, _)| Some(job.as_str()) != except_job)
+            .filter(|(_, lease)| {
+                lease.claims.purpose == Purpose::Run
+                    && matches!(
+                        lease.state,
+                        LeaseState::Reserved | LeaseState::Admitted | LeaseState::Started
+                    )
             })
             .count() as u64
     }
@@ -1552,11 +1562,15 @@ impl Host {
         );
     }
 }
-fn unended_leases(leases: &Table<Lease>) -> std::collections::BTreeSet<String> {
-    leases
-        .iter()
-        .filter(|(_, lease)| lease.state != LeaseState::Ended)
-        .map(|(job, _)| job.clone())
+fn is_unbilled(snapshot: &Snapshot, job: &str) -> bool {
+    snapshot.leases.contains_key(job) && !snapshot.billing.contains_key(job)
+}
+fn unbilled_leases(snapshot: &Snapshot) -> std::collections::BTreeSet<String> {
+    snapshot
+        .leases
+        .keys()
+        .filter(|job| is_unbilled(snapshot, job))
+        .cloned()
         .collect()
 }
 

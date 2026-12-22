@@ -55,7 +55,8 @@ impl Runtime {
                 .snapshot
                 .per_job
                 .executions
-                .values()
+                .open()
+                .map(|(_, e)| e)
                 .filter(|e| {
                     e.boot_started
                         && e.runner_hello
@@ -118,11 +119,30 @@ impl Runtime {
         }
         // Compare the same headroom as the pressure check, before subtracting the reserve.
         let critical = sample.free_mem_mib(0) <= settings.critical_free_mib;
+        // Until the reclaim deadline there is nothing to decide, so don't ask
+        // the helper to measure every VM on each tick in between.
+        if !critical
+            && controller
+                .pending
+                .as_ref()
+                .is_some_and(|(_, deadline)| now_ms < *deadline || sample.at_ms < *deadline)
+        {
+            return Ok(());
+        }
         let mut vms = Vec::new();
         for (execution, limit) in bounded {
             let job = &execution.claims.jti;
             if critical || balloon_retry_ready(job, controller) {
-                let resident = self.control.job_memory(job)?;
+                let resident = match self.control.job_memory(job) {
+                    Ok(resident) => resident,
+                    // A VM that just ended has no memory to read. That must not
+                    // keep the others from being relieved when it matters most.
+                    Err(error) if critical && !error.is::<crate::helper::BalloonUnavailable>() => {
+                        tracing::warn!(jti = job, %error, "job_memory_unreadable_under_pressure");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 vms.push(vm(&execution, limit, resident, &settings));
             }
         }
@@ -137,10 +157,7 @@ impl Runtime {
         };
         let stop_victim = if critical {
             largest_overage().or_else(|| cheapest_within_limits(&vms, &settings))
-        } else if let Some((job, deadline)) = &controller.pending {
-            if now_ms < *deadline || sample.at_ms < *deadline {
-                return Ok(());
-            }
+        } else if let Some((job, _)) = &controller.pending {
             vms.iter().find(|v| &v.job == job && v.overage_bytes > 0)
         } else {
             None

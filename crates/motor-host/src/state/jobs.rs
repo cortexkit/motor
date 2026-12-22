@@ -93,6 +93,18 @@ pub struct WorkspaceDisk {
     pub have: Vec<motor_protocol::MirrorRef>,
 }
 
+impl super::Record for WorkspaceDisk {
+    const TRACKS_OPEN: bool = true;
+    /// While a job or a recovery uses the disk or waits for it. An idle warm
+    /// disk is not open, nor is the record a deleted one leaves behind.
+    fn is_open(&self) -> bool {
+        self.attached_job.is_some()
+            || !self.queue.is_empty()
+            || self.quarantined
+            || self.recovery.is_some()
+    }
+}
+
 impl WorkspaceDisk {
     fn holds_job_disk_slot(&self) -> bool {
         !self.deleted && (self.attached_job.is_some() || !self.queue.is_empty())
@@ -128,6 +140,23 @@ pub struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<super::settlement::Evidence>,
 }
+
+impl super::Record for Execution {
+    const TRACKS_OPEN: bool = true;
+    /// Until the job has ended, its replay is closed, and the helper's exit
+    /// receipt, if one arrived, needs no more work. A receipt that came after
+    /// the wait for it had expired can still need the VM released, so such an
+    /// execution stays open.
+    fn is_open(&self) -> bool {
+        !self.ended
+            || self.replay_completion.is_none()
+            || self
+                .evidence
+                .as_ref()
+                .is_some_and(|e| e.exit.is_some() && (!e.acknowledged || e.evidence_expired))
+    }
+}
+impl super::Record for images::Generation {}
 
 /// Trusted host measurements. The permit budget includes CPU overcommit; the
 /// ceiling bounds one job's vCPUs. Guest reports must never populate this sample.
@@ -228,6 +257,8 @@ impl Host {
     }
 
     pub(super) fn job_warm_workspaces(&self) -> Vec<motor_lease::WarmVm> {
+        // Warm disks can far outnumber the entries sent, so only those are
+        // copied out of the table.
         let mut entries: Vec<_> = self
             .snapshot
             .per_job
@@ -252,30 +283,25 @@ impl Host {
                 } else {
                     0
                 };
-                let busy = priority > 0;
                 // Disk recency survives retention of the jobs that used it.
                 let used = disk.storage.as_ref().map_or(0, |s| s.last_used_ms);
-                (
-                    priority,
-                    used,
-                    motor_lease::WarmVm {
-                        tenant: disk.sub.clone(),
-                        workspace_key_hash: disk.workspace_key_hash.clone(),
-                        vm: id.clone(),
-                        busy,
-                    },
-                )
+                (priority, used, id, disk)
             })
             .collect();
         entries.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.vm.cmp(&b.2.vm))
+                .then_with(|| a.2.cmp(b.2))
         });
         entries
             .into_iter()
             .take(WARM_WORKSPACE_LIMIT)
-            .map(|(_, _, entry)| entry)
+            .map(|(priority, _, id, disk)| motor_lease::WarmVm {
+                tenant: disk.sub.clone(),
+                workspace_key_hash: disk.workspace_key_hash.clone(),
+                vm: id.clone(),
+                busy: priority > 0,
+            })
             .collect()
     }
 
@@ -310,7 +336,8 @@ impl Host {
             .snapshot
             .per_job
             .executions
-            .values()
+            .open()
+            .map(|(_, job)| job)
             .filter(|job| {
                 !job.ended
                     && !job.runner_hello
@@ -326,8 +353,8 @@ impl Host {
             .snapshot
             .per_job
             .disks
-            .values()
-            .filter_map(|d| d.recovery.as_ref())
+            .open()
+            .filter_map(|(_, d)| d.recovery.as_ref())
             .filter(|r| r.holds_vm_capacity())
             .fold(free, |free, r| free.saturating_sub(r.memory_debit_mib));
         free.saturating_sub(self.job_memory_hold(now_ms).held_back_mib)
@@ -362,7 +389,8 @@ impl Host {
             .snapshot
             .per_job
             .executions
-            .values()
+            .open()
+            .map(|(_, e)| e)
             .filter(|e| !e.ended)
         {
             if !job.boot_started {
@@ -387,8 +415,8 @@ impl Host {
             .snapshot
             .per_job
             .disks
-            .values()
-            .filter_map(|disk| disk.recovery.as_ref())
+            .open()
+            .filter_map(|(_, disk)| disk.recovery.as_ref())
             .filter(|recovery| recovery.holds_vm_capacity())
             .fold(0u64, |sum, recovery| {
                 sum.saturating_add(recovery.memory_debit_mib)
@@ -512,8 +540,8 @@ impl Host {
             if !existing.is_some_and(|(_, disk)| disk.holds_job_disk_slot())
                 && ledger
                     .disks
-                    .values()
-                    .filter(|disk| disk.holds_job_disk_slot())
+                    .open()
+                    .filter(|(_, disk)| disk.holds_job_disk_slot())
                     .count()
                     >= WARM_WORKSPACE_LIMIT
             {
@@ -524,7 +552,8 @@ impl Host {
                 .ok_or(RefusalCause::Memory)?;
             let used = ledger
                 .executions
-                .values()
+                .open()
+                .map(|(_, job)| job)
                 .filter(|job| !job.ended)
                 .try_fold(self.recovery_permits(), |used, job| {
                     used.checked_add(job.claims.vcpus)

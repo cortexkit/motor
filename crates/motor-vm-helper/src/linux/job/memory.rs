@@ -1,8 +1,12 @@
 use super::*;
 use std::io::{BufReader, Read, Write};
+use std::ops::Range;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
+
+mod counted;
+pub(super) use counted::Layout;
 
 struct Process {
     pidfd: OwnedFd,
@@ -44,10 +48,14 @@ impl Process {
     }
 
     fn smaps(&self) -> Result<String> {
+        self.read("smaps")
+    }
+
+    fn read(&self, name: &str) -> Result<String> {
         // The proc directory and pidfd stay pinned together: a reused numeric
         // PID must never redirect a read to the replacement process's mappings.
         self.alive()?;
-        let mut file = fs::beneath(self.directory.as_raw_fd(), "smaps", libc::O_RDONLY, 0)?;
+        let mut file = fs::beneath(self.directory.as_raw_fd(), name, libc::O_RDONLY, 0)?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         self.alive()?;
@@ -56,7 +64,7 @@ impl Process {
 }
 
 impl LinuxJobs {
-    fn memory_process(&self, record: &Record) -> Result<Process> {
+    fn memory_process(&self, record: &Record) -> Result<(u32, Process)> {
         let pid = self
             .pid(record)?
             .ok_or_else(|| Error("job VM is not running".into()))?;
@@ -67,7 +75,7 @@ impl LinuxJobs {
             return Err(Error("job VMM changed during memory operation".into()));
         }
         process.alive()?;
-        Ok(process)
+        Ok((pid, process))
     }
 
     pub(super) fn memory(&self, id: &str) -> Result<Response> {
@@ -75,12 +83,52 @@ impl LinuxJobs {
         // The published snapshot needs no writer lock during procfs I/O.
         // The pinned process's alive checks reject an exit during the read.
         let record = &view.record;
-        let process = self.memory_process(record)?;
+        let (pid, process) = self.memory_process(record)?;
         #[cfg(test)]
         self.exit_checkpoint(ExitStep::MemoryRead)?;
-        let resident_bytes = guest_resident_bytes(&process.smaps()?, record.start.memory_mib)?;
+        let started = process.started()?;
+        let known = self
+            .guest_ram
+            .lock()
+            .unwrap()
+            .get(id)
+            .filter(|layout| (layout.pid, layout.started) == (pid, started))
+            .cloned();
+        // A failed cheap reading is no reason to report nothing: the full
+        // one decides, and fails by itself if the VMM is gone.
+        let counted =
+            known.and_then(|layout| process.counted_guest_ram(&layout.ranges).ok().flatten());
+        let resident_bytes = match counted {
+            Some(bytes) => bytes,
+            None => {
+                let ram = guest_ram(&process.smaps()?, record.start.memory_mib)?;
+                self.remember_guest_ram(
+                    id,
+                    Layout {
+                        pid,
+                        started,
+                        ranges: ram.ranges,
+                    },
+                );
+                ram.resident_bytes
+            }
+        };
         process.alive()?;
         Ok(Response::new(Reply::JobMemory { resident_bytes }))
+    }
+
+    fn remember_guest_ram(&self, id: &str, layout: Layout) {
+        // A finished job is never measured again. Dropping it here, when a new
+        // job is first measured, keeps the map as small as the running jobs.
+        let running: BTreeSet<String> = self
+            .snapshot()
+            .into_iter()
+            .filter(|(_, _, view)| view.state == State::Running)
+            .map(|(id, _, _)| id)
+            .collect();
+        let mut known = self.guest_ram.lock().unwrap();
+        known.retain(|id, _| running.contains(id));
+        known.insert(id.to_owned(), layout);
     }
 
     pub(super) fn balloon(&self, id: &str, amount_mib: u64) -> Result<Response> {
@@ -91,7 +139,7 @@ impl LinuxJobs {
         if amount_mib > record.start.memory_mib {
             return Err(Error("balloon target exceeds guest RAM".into()));
         }
-        let process = self.memory_process(record)?;
+        let (_, process) = self.memory_process(record)?;
         // One absolute deadline covers connect, request and response, so no
         // API peer state can hold this request thread without a bound.
         let deadline = std::time::Instant::now() + API_DEADLINE;
@@ -227,7 +275,7 @@ fn read_balloon_fault(
 
 #[derive(Default)]
 struct Mapping {
-    length: u64,
+    range: Range<u64>,
     anonymous_private_rw: bool,
     size: Option<u64>,
     rss: Option<u64>,
@@ -247,7 +295,40 @@ fn kib_field(text: &str) -> Result<u64> {
     Ok(value)
 }
 
+/// The address range that starts a line of `maps` or a mapping in `smaps`, or
+/// `None` for any other `smaps` line.
+fn mapping_range(field: &str) -> Result<Option<Range<u64>>> {
+    let Some((start, end)) = field.split_once('-') else {
+        return Ok(None);
+    };
+    let address =
+        |text| u64::from_str_radix(text, 16).map_err(|_| Error("invalid smaps address".into()));
+    let range = address(start)?..address(end)?;
+    if range.is_empty() {
+        return Err(Error("invalid smaps range".into()));
+    }
+    Ok(Some(range))
+}
+
+fn anonymous_private_rw(fields: &[&str]) -> bool {
+    fields.len() == 5
+        && fields[1] == "rw-p"
+        && fields[2].bytes().all(|v| v == b'0')
+        && fields[3] == "00:00"
+        && fields[4] == "0"
+}
+
+struct GuestRam {
+    resident_bytes: u64,
+    ranges: Vec<Range<u64>>,
+}
+
+#[cfg(test)]
 fn guest_resident_bytes(text: &str, guest_mib: u64) -> Result<u64> {
+    guest_ram(text, guest_mib).map(|ram| ram.resident_bytes)
+}
+
+fn guest_ram(text: &str, guest_mib: u64) -> Result<GuestRam> {
     // Cold-boot RAM uses private anonymous read/write MAP_NORESERVE mappings:
     // Firecracker v1.17.0 src/vmm/src/vstate/memory.rs:884-960,261-296.
     // https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/src/vmm/src/vstate/memory.rs
@@ -258,6 +339,7 @@ fn guest_resident_bytes(text: &str, guest_mib: u64) -> Result<u64> {
     // fail closed rather than falling back to process RSS or a largest VMA.
     let mut current: Option<Mapping> = None;
     let (mut size, mut rss) = (0u64, 0u64);
+    let mut ranges = Vec::new();
     let mut collect = |mapping: Mapping| -> Result<()> {
         if !mapping.anonymous_private_rw {
             return Ok(());
@@ -274,7 +356,7 @@ fn guest_resident_bytes(text: &str, guest_mib: u64) -> Result<u64> {
         let resident = mapping
             .rss
             .ok_or_else(|| Error("smaps missing Rss".into()))?;
-        if mapped_size != mapping.length || resident > mapped_size {
+        if mapped_size != mapping.range.end - mapping.range.start || resident > mapped_size {
             return Err(Error("inconsistent guest RAM mapping".into()));
         }
         size = size
@@ -283,32 +365,22 @@ fn guest_resident_bytes(text: &str, guest_mib: u64) -> Result<u64> {
         rss = rss
             .checked_add(resident)
             .ok_or_else(|| Error("smaps RSS overflow".into()))?;
+        ranges.push(mapping.range);
         Ok(())
     };
     for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if let Some((start, end)) = fields.first().and_then(|v| v.split_once('-')) {
+        let range = fields.first().map(|field| mapping_range(field));
+        if let Some(range) = range.transpose()?.flatten() {
             if let Some(mapping) = current.take() {
                 collect(mapping)?;
             }
-            let start = u64::from_str_radix(start, 16)
-                .map_err(|_| Error("invalid smaps address".into()))?;
-            let end =
-                u64::from_str_radix(end, 16).map_err(|_| Error("invalid smaps address".into()))?;
-            let length = end
-                .checked_sub(start)
-                .filter(|v| *v > 0)
-                .ok_or_else(|| Error("invalid smaps range".into()))?;
             if fields.len() < 5 {
                 return Err(Error("invalid smaps header".into()));
             }
             current = Some(Mapping {
-                length,
-                anonymous_private_rw: fields.len() == 5
-                    && fields[1] == "rw-p"
-                    && fields[2].bytes().all(|v| v == b'0')
-                    && fields[3] == "00:00"
-                    && fields[4] == "0",
+                range,
+                anonymous_private_rw: anonymous_private_rw(&fields),
                 ..Default::default()
             });
         } else if let Some(mapping) = current.as_mut().filter(|m| m.anonymous_private_rw) {
@@ -339,7 +411,10 @@ fn guest_resident_bytes(text: &str, guest_mib: u64) -> Result<u64> {
             "cannot identify exact configured guest RAM mappings".into(),
         ));
     }
-    Ok(rss)
+    Ok(GuestRam {
+        resident_bytes: rss,
+        ranges,
+    })
 }
 
 #[cfg(test)]

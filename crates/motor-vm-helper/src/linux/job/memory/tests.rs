@@ -70,6 +70,240 @@ fn pidfd_and_proc_directory_remain_pinned_after_process_exit() {
     assert!(pin.smaps().is_err());
 }
 
+/// The lines `/proc/<pid>/maps` would hold for the captured process.
+fn captured_maps() -> String {
+    CAPTURED
+        .lines()
+        .filter(|line| {
+            let first = line.split_whitespace().next().unwrap();
+            mapping_range(first).unwrap().is_some()
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+#[test]
+fn captured_guest_ram_is_all_anonymous_memory_outside_the_vmm_mappings() {
+    let ram = guest_ram(CAPTURED, 3072).unwrap();
+    let others = counted::vmm_mappings(&captured_maps(), &ram.ranges).unwrap();
+    // The counters add up anonymous pages over the whole process, so the
+    // figure is right only if every anonymous page outside guest RAM lies in
+    // a mapping that the cheap reading goes through.
+    let mut current = 0..0;
+    let (mut total, mut vmm) = (0, 0);
+    for line in CAPTURED.lines() {
+        if let Some(range) = mapping_range(line.split_whitespace().next().unwrap()).unwrap() {
+            current = range;
+        } else if let Some(value) = line.strip_prefix("Anonymous:") {
+            let bytes = kib_field(value).unwrap();
+            total += bytes;
+            if others.contains(&current) {
+                vmm += bytes;
+            }
+        }
+    }
+    assert!(vmm > 0);
+    assert_eq!(total - vmm, ram.resident_bytes);
+    assert_eq!(ram.resident_bytes, 782_636 * 1024);
+}
+
+#[test]
+fn changed_guest_ram_mappings_need_a_full_reading_again() {
+    let maps = captured_maps();
+    let guest = guest_ram(CAPTURED, 3072).unwrap().ranges;
+    assert!(counted::vmm_mappings(&maps, &guest).is_some());
+    let header = "71a765000000-71a825000000 rw-p 00000000 00:00 0 ";
+    assert_eq!(maps.matches(header).count(), 1);
+    for replacement in [
+        // Gone, protected, shared, backed by a file, named, or split.
+        "",
+        "71a765000000-71a825000000 ---p 00000000 00:00 0 ",
+        "71a765000000-71a825000000 rw-s 00000000 00:00 0 ",
+        "71a765000000-71a825000000 rw-p 00000000 09:05 7 /ram",
+        "71a765000000-71a825000000 rw-p 00000000 00:00 0 [heap]",
+        "71a765000000-71a765001000 rw-p 00000000 00:00 0 \n71a765001000-71a825000000 rw-p 00000000 00:00 0 ",
+    ] {
+        let changed = maps.replace(header, replacement);
+        assert!(
+            counted::vmm_mappings(&changed.replace("\n\n", "\n"), &guest).is_none(),
+            "{replacement:?}"
+        );
+    }
+    // A VMM with far more private memory of its own than Firecracker has.
+    let large = format!("{maps}100000000-140000000 rw-p 00000000 00:00 0 \n");
+    assert!(counted::vmm_mappings(&large, &guest).is_none());
+    assert!(counted::vmm_mappings(&maps, &[]).is_none());
+    assert!(counted::vmm_mappings("garbage", &guest).is_none());
+}
+
+#[test]
+fn only_kernels_with_exact_counters_are_trusted() {
+    for (release, exact) in [
+        ("6.18.58", true),
+        ("6.17.0-14-generic", true),
+        ("7.0-rc2", true),
+        ("6.16.9", false),
+        ("5.19.0", false),
+        ("6", false),
+        ("", false),
+    ] {
+        assert_eq!(counted::kernel_counts_exactly(release), exact, "{release}");
+    }
+}
+
+const HOLDER_MIB: usize = 64;
+
+/// Not a test by itself: the process `counted_guest_ram_equals_smaps` runs and
+/// measures. It lays out memory like a VMM does and touches more guest RAM
+/// each time it is sent a line.
+#[test]
+fn guest_ram_holder() {
+    if std::env::var_os("MOTOR_GUEST_RAM_HOLDER").is_none() {
+        return;
+    }
+    let page = 4096;
+    let map = |length: usize, flags: i32, fd: i32| -> &'static mut [u8] {
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | flags,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(at, libc::MAP_FAILED);
+        unsafe { std::slice::from_raw_parts_mut(at.cast(), length) }
+    };
+    let ram = map(
+        HOLDER_MIB << 20,
+        libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+        -1,
+    );
+    // Memory that is not guest RAM: written and only-read anonymous pages, and
+    // both kinds of page of a privately mapped file.
+    let heap = map(4 << 20, libc::MAP_ANONYMOUS, -1);
+    heap[..1 << 20].fill(1);
+    let exe = File::open("/proc/self/exe").unwrap();
+    let file = map(1 << 20, 0, exe.as_raw_fd());
+    file[..page * 8].fill(1);
+    let mut read = 0u64;
+    for bytes in [&heap[2 << 20..], &file[page * 8..], &ram[60 << 20..]] {
+        for byte in bytes.iter().step_by(page) {
+            read += u64::from(unsafe { std::ptr::read_volatile(byte) });
+        }
+    }
+    let mut touched = 0;
+    for step in [300, 5000, 10] {
+        for byte in ram[touched * page..(touched + step) * page]
+            .iter_mut()
+            .step_by(page)
+        {
+            *byte = 1;
+        }
+        touched += step;
+        eprintln!("holding {touched} ({read})");
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap() == 0 {
+            return;
+        }
+    }
+}
+
+#[test]
+fn counted_guest_ram_equals_smaps() {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "linux::job::memory::tests::guest_ram_holder"])
+        .arg("--nocapture")
+        .env("MOTOR_GUEST_RAM_HOLDER", "1")
+        // Further glibc arenas are reserved the way guest RAM is.
+        .env("MALLOC_ARENA_MAX", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stderr.take().unwrap()).lines();
+    let process = Process::pin(child.id()).unwrap();
+    let mut layout = None;
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let exact = counted::kernel_counts_exactly(&release);
+    for touched in [300u64, 5300, 5310] {
+        loop {
+            let line = output.next().expect("holder exited early").unwrap();
+            if line.starts_with(&format!("holding {touched} ")) {
+                break;
+            }
+        }
+        let ram = guest_ram(&process.smaps().unwrap(), HOLDER_MIB as u64).unwrap();
+        // Huge pages can make more resident than was touched.
+        assert!(ram.resident_bytes >= touched * 4096);
+        // Later readings use the mappings the first one found, as the helper does.
+        let ranges = layout.get_or_insert(ram.ranges);
+        assert_eq!(
+            process.counted_guest_ram(ranges).unwrap(),
+            exact.then_some(ram.resident_bytes),
+            "kernel {release}"
+        );
+        let half = ranges[0].start..ranges[0].start + (32 << 20);
+        assert_eq!(
+            process
+                .counted_guest_ram(std::slice::from_ref(&half))
+                .unwrap(),
+            None
+        );
+        input.write_all(b"more\n").unwrap();
+    }
+    assert!(process.started().unwrap() > 0);
+    child.wait().unwrap();
+    assert!(process.counted_guest_ram(&layout.unwrap()).is_err());
+}
+
+/// Run with `--run-ignored only --no-capture` to compare both readings on a
+/// process with `MOTOR_GUEST_GIB` (default 8) GiB resident in 4 KiB pages.
+#[test]
+#[ignore = "measurement"]
+fn guest_ram_reading_cost() {
+    let gib: usize = std::env::var("MOTOR_GUEST_GIB")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8);
+    let length = gib << 30;
+    let ram = unsafe {
+        let at = libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        assert_ne!(at, libc::MAP_FAILED);
+        libc::madvise(at, length, libc::MADV_NOHUGEPAGE);
+        std::slice::from_raw_parts_mut(at.cast::<u8>(), length)
+    };
+    ram.iter_mut().step_by(4096).for_each(|byte| *byte = 1);
+    let start = ram.as_ptr() as u64;
+    let guest = start..start + length as u64;
+    let process = Process::pin(std::process::id()).unwrap();
+    for _ in 0..3 {
+        let began = std::time::Instant::now();
+        let text = process.smaps().unwrap();
+        let full = began.elapsed();
+        let began = std::time::Instant::now();
+        let counted = process
+            .counted_guest_ram(std::slice::from_ref(&guest))
+            .unwrap();
+        let cheap = began.elapsed();
+        println!(
+            "{gib} GiB resident: smaps ({} bytes of text) {full:?}, counters {cheap:?}, result {counted:?}",
+            text.len()
+        );
+    }
+}
+
 #[test]
 fn api_socket_refuses_symlinks_and_wrong_owner_and_patches_only_the_pinned_socket() {
     let scratch = cortexkit_test_support::ScratchDir::new("balloon-api-socket");

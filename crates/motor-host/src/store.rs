@@ -321,7 +321,7 @@ impl SqliteJournal {
     /// pending writes) are read. Otherwise, as for a snapshot built from
     /// scratch or an outdated copy, the table is compared in full with its
     /// rows read back from the database.
-    fn plan_table<V: Serialize + DeserializeOwned + PartialEq>(
+    fn plan_table<V: Serialize + DeserializeOwned + PartialEq + crate::state::Record>(
         &self,
         plan: &mut Plan,
         rows: Rows,
@@ -736,7 +736,7 @@ fn execute(tx: &Transaction<'_>, writes: &[Write]) -> rusqlite::Result<()> {
 }
 
 /// The rows of one `kind`, as stored.
-fn load_rows<V: DeserializeOwned>(
+fn load_rows<V: DeserializeOwned + crate::state::Record>(
     conn: &Connection,
     rows: Rows,
     kind: &str,

@@ -233,12 +233,8 @@ pub struct Runtime {
     /// which costs one more (idempotent) helper stop.
     #[cfg(unix)]
     helper_stopped_jobs: Mutex<std::collections::BTreeSet<String>>,
-    /// Finished jobs whose resources this process has released, so the tick
-    /// retries only failed releases instead of releasing every finished job
-    /// it still keeps records of. Lost on restart, which costs one more
-    /// (idempotent) release of each.
     #[cfg(unix)]
-    released_jobs: Mutex<std::collections::BTreeSet<String>>,
+    finished_jobs: Mutex<job::FinishedJobs>,
     #[cfg(unix)]
     job_exits: Mutex<Option<u64>>,
     #[cfg(unix)]
@@ -543,7 +539,7 @@ impl Runtime {
             #[cfg(unix)]
             helper_stopped_jobs: Mutex::new(Default::default()),
             #[cfg(unix)]
-            released_jobs: Mutex::new(Default::default()),
+            finished_jobs: Mutex::new(Default::default()),
             #[cfg(unix)]
             job_exits: Mutex::new(None),
             #[cfg(unix)]

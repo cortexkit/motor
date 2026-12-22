@@ -137,6 +137,13 @@ pub struct JobBilling {
     pub egress_start: Option<u64>,
     pub egress_end: u64,
 }
+impl crate::state::Record for JobBilling {
+    const TRACKS_OPEN: bool = true;
+    /// Until its usage is computed and queued for the broker.
+    fn is_open(&self) -> bool {
+        self.usage.is_none() || !self.enqueued
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Request {
@@ -155,16 +162,25 @@ pub struct Metrics {
 /// No live end and no live start means the guest ran wholly outside observation.
 /// Guest-supplied clocks and durations are deliberately not inputs to settlement.
 pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
-    // A billing record with usage is final. Pick the rest by reading, so
-    // finished jobs' records are not copied out of the snapshot's tables.
-    let jobs: Vec<String> = next
-        .leases
-        .iter()
-        .filter(|(job, lease)| {
-            lease.state == LeaseState::Ended
-                && next.billing.get(job).is_none_or(|b| b.usage.is_none())
+    // A billing record with usage is final. A lease can also end before it
+    // has a billing record; this snapshot's lease changes show those, and the
+    // next billing tick gives a record to any lease saved without one.
+    let jobs: std::collections::BTreeSet<String> = next
+        .billing
+        .open()
+        .filter(|(_, b)| b.usage.is_none())
+        .map(|(job, _)| job)
+        .chain(
+            next.leases
+                .changed_keys()
+                .filter(|job| !next.billing.contains_key(job)),
+        )
+        .filter(|job| {
+            next.leases
+                .get(job)
+                .is_some_and(|lease| lease.state == LeaseState::Ended)
         })
-        .map(|(job, _)| job.clone())
+        .cloned()
         .collect();
     for job in &jobs {
         let lease = &next.leases[job];
@@ -282,12 +298,9 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
 
 /// Marks every started lease that shares its tenant with another reserved,
 /// admitted or started lease. Only unended leases can be either, so this
-/// reads the `unended` jobs alone, never the finished history.
-pub(crate) fn mark_overlap(next: &mut Snapshot, unended: &std::collections::BTreeSet<String>) {
-    let active: Vec<(&String, &crate::state::Lease)> = unended
-        .iter()
-        .filter_map(|job| Some((job, next.leases.get(job)?)))
-        .collect();
+/// never reads the finished history.
+pub(crate) fn mark_overlap(next: &mut Snapshot) {
+    let active: Vec<(&String, &crate::state::Lease)> = next.leases.open().collect();
     let overlapping: Vec<String> = active
         .iter()
         .filter(|(job, lease)| {
@@ -416,14 +429,19 @@ impl Host {
         let mut lost = Vec::new();
         let mut new_checks = Vec::new();
         // Only a started lease changes here. Any other lease at most gains
-        // an empty billing record, so finished jobs are read, not copied.
-        let jobs: Vec<String> = next
+        // an empty billing record.
+        let jobs: std::collections::BTreeSet<String> = next
             .leases
-            .iter()
-            .filter(|(job, lease)| {
-                lease.state == LeaseState::Started || !next.billing.contains_key(job)
-            })
-            .map(|(job, _)| job.clone())
+            .open()
+            .filter(|(_, lease)| lease.state == LeaseState::Started)
+            .map(|(job, _)| job)
+            .chain(
+                self.unbilled
+                    .iter()
+                    .chain(next.leases.changed_keys())
+                    .filter(|job| next.leases.contains_key(job) && !next.billing.contains_key(job)),
+            )
+            .cloned()
             .collect();
         for job in &jobs {
             let lease = next.leases.get_mut(job).expect("listed lease");
@@ -784,15 +802,14 @@ impl Host {
             queued: self
                 .snapshot
                 .leases
-                .values()
-                .filter(|l| l.state == LeaseState::Reserved && !l.delivered)
+                .open()
+                .filter(|(_, l)| l.state == LeaseState::Reserved && !l.delivered)
                 .count() as u64,
             warm: self.warm_workspaces(now_ms),
             running: self
                 .snapshot
                 .leases
-                .iter()
-                .filter(|(_, l)| l.state != LeaseState::Ended)
+                .open()
                 .map(|(job, l)| RunningJob {
                     job_id: job.clone(),
                     state: match l.state {
@@ -1301,7 +1318,7 @@ pub(crate) fn settle_lost(
 fn enqueue_usage(next: &mut Snapshot, now_ms: u64) {
     let due: Vec<String> = next
         .billing
-        .iter()
+        .open()
         .filter(|(_, b)| {
             b.usage.is_some()
                 && !b.enqueued

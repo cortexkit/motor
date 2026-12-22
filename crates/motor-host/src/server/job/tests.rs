@@ -11,6 +11,7 @@ mod cache_write_tests;
 mod close_tests;
 mod closure_tests;
 mod deadline_tests;
+mod finished_jobs_tests;
 mod fork_tests;
 mod heartbeat_tests;
 mod reattach_tests;
@@ -132,6 +133,8 @@ struct Fake {
     /// host stops the VM, as a runner that refused mid-upload does.
     stall_after_refusal: AtomicBool,
     stopped: Arc<AtomicBool>,
+    lifecycle_relays: std::sync::atomic::AtomicU64,
+    ending_events: std::sync::atomic::AtomicU64,
 }
 impl Fake {
     fn wait(&self, stage: &str) {
@@ -461,8 +464,17 @@ impl Control for Fake {
         }
         Ok(())
     }
+    fn ending_job_events(&self, _: &str) -> Result<UnixStream> {
+        self.ending_events.fetch_add(1, Ordering::SeqCst);
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no lifecycle fixture"))
+    }
     fn job_relay(&self, _: &str, port: u32) -> Result<UnixStream> {
         if port == 53 {
+            self.lifecycle_relays.fetch_add(1, Ordering::SeqCst);
             return self
                 .lifecycle
                 .lock()

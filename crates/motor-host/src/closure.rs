@@ -15,7 +15,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How long after a closed tenant's last job ended the host waits before
 /// removing it: the runner keeps a finished job's record and output this long
@@ -49,6 +49,13 @@ pub struct ClosedTenant {
     pub quarantine: Option<String>,
     /// Whether the once-only overdue error has been logged.
     pub overdue_logged: bool,
+}
+impl crate::state::Record for ClosedTenant {
+    const TRACKS_OPEN: bool = true;
+    /// While its removal is pending.
+    fn is_open(&self) -> bool {
+        self.removed_ms.is_none()
+    }
 }
 
 /// The well-formed subjects in a heartbeat reply's `closed_subjects`. Any
@@ -286,15 +293,29 @@ impl Host {
     pub fn removals_due(&mut self, now_ms: u64) -> Result<Vec<String>, Error> {
         let mut overdue = Vec::new();
         let mut due = Vec::new();
+        let mut waits_on = BTreeMap::new();
         let per_job = matches!(self.settings, HostSettings::PerJob(_));
-        for (tenant, closed) in &self.snapshot.closed {
-            if closed.removed_ms.is_some() || per_job != account_closure_key(tenant) {
+        for (tenant, closed) in self.snapshot.closed.open() {
+            if per_job != account_closure_key(tenant) {
                 continue;
             }
             if now_ms.saturating_sub(closed.since_ms) >= REMOVAL_OVERDUE_MS
                 && !closed.overdue_logged
             {
                 overdue.push(tenant.clone());
+            }
+            // An account waits a day after its last job. As long as the job
+            // found before still holds it back, look at no other lease: this
+            // runs on every tick, and the host keeps thousands of them.
+            if per_job {
+                let waiting = self
+                    .removal_waits_on
+                    .get(tenant)
+                    .filter(|job| self.results_kept(job, tenant, now_ms));
+                if let Some(job) = waiting {
+                    waits_on.insert(tenant.clone(), job.clone());
+                    continue;
+                }
             }
             if now_ms >= closed.retry_at_ms
                 && if per_job {
@@ -304,8 +325,18 @@ impl Host {
                 }
             {
                 due.push(tenant.clone());
+            } else if per_job {
+                if let Some(job) = self
+                    .snapshot
+                    .leases
+                    .keys()
+                    .find(|job| self.results_kept(job, tenant, now_ms))
+                {
+                    waits_on.insert(tenant.clone(), job.clone());
+                }
             }
         }
+        self.removal_waits_on = waits_on;
         if !overdue.is_empty() {
             let mut next = self.snapshot.clone();
             for tenant in &overdue {
@@ -329,6 +360,17 @@ impl Host {
         Ok(due)
     }
 
+    /// Whether this job of `subject` ended so recently that its results must
+    /// stay attachable, which alone rules out removing the account.
+    fn results_kept(&self, job: &str, subject: &str, now_ms: u64) -> bool {
+        self.snapshot.leases.get(job).is_some_and(|lease| {
+            lease.claims.sub == subject
+                && lease
+                    .ended_at_ms
+                    .is_some_and(|end| now_ms.saturating_sub(end) < RUNNER_RETENTION_MS)
+        })
+    }
+
     pub(crate) fn account_removal_ready(&self, subject: &str, now_ms: u64) -> bool {
         if self
             .snapshot
@@ -339,8 +381,8 @@ impl Host {
                 .snapshot
                 .per_job
                 .executions
-                .values()
-                .any(|e| e.claims.sub == subject && !e.ended)
+                .open()
+                .any(|(_, e)| e.claims.sub == subject && !e.ended)
         {
             return false;
         }
