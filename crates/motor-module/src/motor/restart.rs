@@ -197,11 +197,12 @@ impl Motor {
             emit(tx, notice(id)).await?;
         }
         let parent = self.spool_root.clone();
+        let config = self.config.clone();
         let cache = self.git_dependency_cache.clone();
         let network = request.network == Some(Network::Outbound);
         let snapshots = tokio::task::spawn_blocking(move || {
             capture
-                .reopen(&parent, id)?
+                .reopen(&config, &parent, id)?
                 .with_fetched_git_dependencies(&cache, network)
                 .map_err(|error| io::Error::other(error.check))
         })
@@ -296,7 +297,7 @@ mod tests {
             &motor.config,
             &request.workspace_key,
             &request.repository_root,
-            &[],
+            &request.siblings,
             &motor.spool_root,
             id,
             None,
@@ -333,7 +334,7 @@ mod tests {
         (id, route)
     }
 
-    async fn assert_hosted_restart(sent: bool) {
+    async fn assert_hosted_restart(sent: bool, remove_worktree: bool) {
         let h = Harness::new(if sent {
             Behavior::InterruptedAttach
         } else {
@@ -345,11 +346,31 @@ mod tests {
         let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
         let before = test_motor(h.config(), &root, ssh.clone()).unwrap();
         let (id, route) = hosted_job(&before, 120);
-        std::fs::write(repo.join("submitted.txt"), "contents when submitted").unwrap();
-        let snapshot = save_capture(&before, id, &repo, crate::storage::now_ms());
+        let mut request = Harness::request(&repo).with_progress(true);
+        let sibling = repo.with_file_name("linked-sibling");
+        let checkout = if remove_worktree {
+            let linked = repo.with_file_name("linked");
+            let path = linked.to_str().unwrap();
+            snapshot::git(&repo, &["worktree", "add", "--detach", path]).unwrap();
+            let sibling_path = sibling.to_str().unwrap();
+            snapshot::git(&repo, &["worktree", "add", "--detach", sibling_path]).unwrap();
+            std::fs::write(
+                sibling.join("sibling.txt"),
+                "sibling contents when submitted",
+            )
+            .unwrap();
+            request.siblings.push(sibling_path.into());
+            request.workspace_key = path.into();
+            request.cwd = path.into();
+            linked
+        } else {
+            repo.clone()
+        };
+        std::fs::write(checkout.join("submitted.txt"), "contents when submitted").unwrap();
+        let snapshot = save_request(&before, id, request.clone(), crate::storage::now_ms());
         let (connection, old) = before
             .hosted_client(route)
-            .run(id, &Harness::request(&repo), &before.storage)
+            .run(id, &request, &before.storage)
             .await
             .unwrap();
         drop(connection);
@@ -358,11 +379,22 @@ mod tests {
         }
         before.storage.shutdown().unwrap();
         drop(before);
-        std::fs::write(
-            repo.join("submitted.txt"),
-            "unrelated edits after the restart",
-        )
-        .unwrap();
+        if remove_worktree {
+            for path in [&checkout, &sibling] {
+                snapshot::git(
+                    &repo,
+                    &["worktree", "remove", "--force", path.to_str().unwrap()],
+                )
+                .unwrap();
+                assert!(!path.exists());
+            }
+        } else {
+            std::fs::write(
+                checkout.join("submitted.txt"),
+                "unrelated edits after the restart",
+            )
+            .unwrap();
+        }
 
         let after = test_motor(h.config(), &root, ssh).unwrap();
         after.resume_finishes().await;
@@ -396,12 +428,10 @@ mod tests {
         assert_eq!(bodies[0]["queue_key"], id.to_string());
         assert_eq!(bodies[1]["queue_key"], bodies[0]["queue_key"]);
         assert_ne!(bodies[1]["job_id"], old.job_id);
-        assert!(h
-            .frames
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|frame| { matches!(frame, Frame::Run(run) if run.snapshot_commit == snapshot) }));
+        assert!(h.frames.lock().unwrap().iter().any(|frame| {
+            matches!(frame, Frame::Run(run) if run.snapshot_commit == snapshot
+                && run.siblings.iter().map(|s| &s.canonical_path).eq(&request.siblings))
+        }));
         super::super::pinned_routing_tests::until("release old restart booking", || {
             h.requests
                 .lock()
@@ -414,7 +444,12 @@ mod tests {
 
     #[tokio::test]
     async fn unsent_hosted_job_rejoins_the_same_queue_after_restart() {
-        assert_hosted_restart(false).await;
+        assert_hosted_restart(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn unsent_hosted_job_with_removed_linked_worktree_restarts_from_capture() {
+        assert_hosted_restart(false, true).await;
     }
 
     #[tokio::test]
@@ -443,7 +478,7 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_hosted_upload_rebooks_after_restart() {
-        assert_hosted_restart(true).await;
+        assert_hosted_restart(true, false).await;
     }
 
     #[tokio::test]

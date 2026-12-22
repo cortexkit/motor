@@ -31,6 +31,7 @@ fn text(path: &Path) -> String {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Cut {
     None,
+    HoldConnect,
     BeforeSeen,
     AfterAccepted,
     MidSecond,
@@ -57,6 +58,7 @@ pub(super) struct Proxy {
     pub accepted_network: Mutex<Option<Option<Network>>>,
     pub frames: Arc<Mutex<Vec<Frame>>>,
     pub cut_seen: Arc<Notify>,
+    pub connect_release: Notify,
 }
 impl Proxy {
     fn rewrite(&self, value: &mut serde_json::Value, reverse: bool) {
@@ -91,6 +93,10 @@ impl Connector for Arc<Proxy> {
         _id: Uuid,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn Duplex>>> + Send + '_>> {
         Box::pin(async move {
+            if self.cut == Cut::HoldConnect && !self.used.swap(true, Ordering::SeqCst) {
+                self.cut_seen.notify_one();
+                self.connect_release.notified().await;
+            }
             if self.unavailable.load(Ordering::SeqCst) {
                 return Err(io::Error::other("offline"));
             }
@@ -420,6 +426,7 @@ impl Fixture {
             accepted_network: Mutex::new(None),
             frames: Arc::new(Mutex::new(Vec::new())),
             cut_seen: Arc::new(Notify::new()),
+            connect_release: Notify::new(),
         });
         let config = Config {
             runner_instance: "e2e".into(),

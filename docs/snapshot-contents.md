@@ -216,6 +216,16 @@ says that comparison is unavailable. Details retain the usual redaction and
 `mismatch_refusal_names_computed_tree_and_bounded_differing_paths`
 (`crates/motor-runner/src/tests/workspace_snapshots.rs`).
 
+5.4. After capture, edits to the checkout do not reach the job, and removing
+a linked worktree does not affect it. This applies to the submitted checkout
+and its siblings. Deleting the repository that holds the captured Git objects
+can still prevent transfer. Tests:
+`removed_linked_worktrees_still_deliver_captured_main_and_sibling`,
+`deleted_repository_reports_why_the_snapshot_cannot_be_sent`
+(`workspace_capture.rs`),
+`unsent_hosted_job_with_removed_linked_worktree_restarts_from_capture`
+(`crates/motor-module/src/motor/restart.rs`).
+
 ## 6. Where it lands
 
 6.1. On Linux the runner checks the snapshot out at the same absolute path as

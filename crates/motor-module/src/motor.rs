@@ -1485,7 +1485,10 @@ impl Motor {
                     self.log_hosted_failure(id, "transfer_bundles", &error);
                     let detail = error
                         .get_ref()
-                        .and_then(|e| e.downcast_ref::<crate::git_dependency_cache::FetchFailure>())
+                        .filter(|e| {
+                            e.is::<crate::git_dependency_cache::FetchFailure>()
+                                || e.is::<snapshot::RepositoryMissing>()
+                        })
                         .map(|failure| {
                             snapshot_refusal_detail(
                                 failure.to_string(),
@@ -1500,15 +1503,6 @@ impl Motor {
                         .map(|_| false);
                 }
             };
-            let workspace_kind =
-                match snapshot::workspace_kind(&self.config, &request.workspace_key) {
-                    Ok(kind) => kind,
-                    Err(error) => {
-                        self.log_hosted_failure(id, "workspace_kind", &error);
-                        drop(channel);
-                        return Err(error);
-                    }
-                };
             let wire_wait = if let Some(deadline) = resume_deadline.and(hosted_deadline) {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() && !expired_probe {
@@ -1554,7 +1548,7 @@ impl Motor {
                 },
                 job_id: self.build_server_id(id),
                 workspace_key: request.workspace_key.clone(),
-                workspace_kind: Some(workspace_kind),
+                workspace_kind: Some(snapshots.workspace_kind),
                 repository_root: request.repository_root.clone(),
                 cwd: request.cwd.clone(),
                 command: request.command.clone(),
