@@ -132,7 +132,7 @@ fn snapshot_contains_cwd(main: &snapshot::Snapshot, cwd: &Path) -> Result<bool, 
         return Ok(true);
     }
     let entry = snapshot::output_bytes(
-        snapshot::command(&main.path)
+        snapshot::command(main.git_dir())
             .args(["--literal-pathspecs", "ls-tree", "-z", &main.commit, "--"])
             .arg(cwd),
     )

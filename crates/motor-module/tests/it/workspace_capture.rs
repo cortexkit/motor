@@ -58,6 +58,113 @@ async fn head_run_sends_head_kind_without_remapping_paths() {
     assert!(frames.iter().any(|frame| matches!(frame, Frame::Run(r) if r.workspace_kind == Some(WorkspaceKind::Head) && r.workspace_key == request.workspace_key && r.cwd == request.cwd)));
 }
 
+async fn wait_for_snapshot_before_transfer(f: &Fixture) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        f.proxy.cut_seen.notified(),
+    )
+    .await
+    .expect("the job must capture its tree before connecting to the runner");
+    assert!(f.proxy.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn removed_linked_worktrees_still_deliver_captured_main_and_sibling() {
+    use super::recovery::{collect, terminal};
+    use motor_protocol::{Outcome, StreamRecord, WorkspaceKind};
+
+    let f = Fixture::new(Cut::HoldConnect, 28).await;
+    let sibling = f.sibling.with_file_name("linked-commons");
+    snapshot::git(
+        &f.sibling,
+        &["worktree", "add", "--detach", sibling.to_str().unwrap()],
+    )
+    .unwrap();
+    fs::write(f.key.join("source"), "captured main edit\n").unwrap();
+    fs::write(sibling.join("source"), "captured sibling edit\n").unwrap();
+    let mut request = f.request("cat source ../../source/linked-commons/source");
+    request.siblings = vec![sibling.to_str().unwrap().into()];
+    let motor = f.motor();
+    let stream = motor.run(request).unwrap();
+    wait_for_snapshot_before_transfer(&f).await;
+
+    fs::write(f.key.join("source"), "edit after capture\n").unwrap();
+    for (repo, checkout) in [(&f.main, &f.key), (&f.sibling, &sibling)] {
+        snapshot::git(
+            repo,
+            &["worktree", "remove", "--force", checkout.to_str().unwrap()],
+        )
+        .unwrap();
+        assert!(!checkout.exists());
+    }
+    f.proxy.connect_release.notify_one();
+
+    let records = collect(stream).await;
+    let terminal = terminal(&records);
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 0 }, "{terminal:?}");
+    let output: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            StreamRecord::Output(output) => Some(output.bytes.0.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(output, b"captured main edit\ncaptured sibling edit\n");
+    assert_eq!(f.recorded_run().workspace_kind, Some(WorkspaceKind::Task));
+}
+
+#[tokio::test]
+async fn deleted_repository_reports_why_the_snapshot_cannot_be_sent() {
+    use crate::hosted::{
+        boat_tests::{committed_repo, records},
+        tests::harness::{Behavior, Harness, NoSsh},
+    };
+    use crate::hosted_salt::tests::motor as test_motor;
+    use motor_protocol::{Outcome, RefusalReason};
+    use std::{
+        sync::{atomic::AtomicUsize, Arc},
+        time::Duration,
+    };
+
+    let h = Harness::new(Behavior::Normal).await;
+    h.lease_reply_gate.send_replace(false);
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let stream = motor.run(Harness::request(&repo)).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !h.timeline.snapshot().contains("lease reply ready") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the job must request a lease after capturing the checkout");
+    fs::remove_dir_all(&repo).unwrap();
+    h.lease_reply_gate.send_replace(true);
+
+    let (_, terminal) = records(stream).await;
+    assert_eq!(
+        terminal.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::SnapshotFailed
+        }
+    );
+    let detail = terminal.refusal_detail.unwrap();
+    assert!(
+        detail.starts_with("hosted_request_rejected: the repository for checkout "),
+        "{detail}"
+    );
+    assert!(detail.contains("/repo no longer exists at "), "{detail}");
+    assert!(!detail.contains("fatal:"), "{detail}");
+    motor.close().await;
+}
+
 #[tokio::test]
 async fn cwd_in_nested_checkouts_is_refused_before_snapshot() {
     use super::recovery::{collect, terminal};

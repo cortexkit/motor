@@ -217,13 +217,82 @@ pub(crate) struct Snapshot {
     pub commit: String,
     pub tree_hash: String,
     pub tip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    common_git_dir: Option<PathBuf>,
 }
+
+impl Snapshot {
+    pub(crate) fn git_dir(&self) -> &Path {
+        self.common_git_dir
+            .as_deref()
+            .expect("a built or reopened snapshot has a Git common directory")
+    }
+
+    fn check_repository(&self) -> io::Result<()> {
+        let dir = self.git_dir();
+        if !dir.is_absolute() {
+            return Err(io::Error::other(
+                "saved Git common directory is not absolute",
+            ));
+        }
+        match fs::metadata(dir.join("objects")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::other(RepositoryMissing {
+                    checkout: self.path.clone(),
+                    git_dir: dir.to_owned(),
+                }));
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        // Let normal Git discovery enforce ownership; --git-dir would bypass it
+        // on some Git versions. Do not accept discovery of a parent repository.
+        if !common_git_dir(dir).is_ok_and(|found| found == dir) {
+            return Err(io::Error::other(format!(
+                "cannot open the repository for checkout {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn common_git_dir(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("repository path is not absolute"));
+    }
+    let common = git(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    fs::canonicalize(common)
+}
+
+#[derive(Debug)]
+pub(crate) struct RepositoryMissing {
+    checkout: PathBuf,
+    git_dir: PathBuf,
+}
+
+impl std::fmt::Display for RepositoryMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the repository for checkout {} no longer exists at {}",
+            self.checkout.display(),
+            self.git_dir.display(),
+        )
+    }
+}
+impl std::error::Error for RepositoryMissing {}
+
 pub(crate) struct Snapshots {
     pub main: Snapshot,
     pub siblings: Vec<Snapshot>,
     pub spool: Spool,
     pub git_dependencies: BTreeMap<String, Vec<String>>,
     tip_only_dependencies: BTreeSet<(String, String)>,
+    pub workspace_kind: WorkspaceKind,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -232,17 +301,38 @@ pub(crate) struct SnapshotCapture {
     siblings: Vec<Snapshot>,
     git_dependencies: BTreeMap<String, Vec<String>>,
     tip_only_dependencies: BTreeSet<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_kind: Option<WorkspaceKind>,
 }
 
 impl SnapshotCapture {
-    pub(crate) fn reopen(self, parent: &Path, id: Uuid) -> io::Result<Snapshots> {
-        for snapshot in std::iter::once(&self.main).chain(&self.siblings) {
+    pub(crate) fn reopen(
+        mut self,
+        config: &Config,
+        parent: &Path,
+        id: Uuid,
+    ) -> io::Result<Snapshots> {
+        for snapshot in std::iter::once(&mut self.main).chain(&mut self.siblings) {
+            if snapshot.common_git_dir.is_none() {
+                snapshot.common_git_dir = Some(common_git_dir(&snapshot.path).map_err(|_| {
+                    io::Error::other(format!(
+                        "cannot find the repository for checkout {}",
+                        snapshot.path.display()
+                    ))
+                })?);
+            }
+            snapshot.check_repository().map_err(|error| {
+                io::Error::other(format!(
+                    "saved snapshot commit {} is unavailable: {error}",
+                    snapshot.commit
+                ))
+            })?;
             for commit in [&snapshot.head, &snapshot.commit]
                 .into_iter()
                 .chain(&snapshot.tip)
             {
                 if !valid_dependency_commit(commit)
-                    || !git(&snapshot.path, &["cat-file", "-t", commit])
+                    || !git(snapshot.git_dir(), &["cat-file", "-t", commit])
                         .is_ok_and(|kind| kind == "commit")
                 {
                     return Err(io::Error::other(format!(
@@ -252,12 +342,17 @@ impl SnapshotCapture {
                 }
             }
         }
+        let workspace_kind = match self.workspace_kind {
+            Some(kind) => kind,
+            None => workspace_kind(config, text(&self.main.path)?)?,
+        };
         Ok(Snapshots {
             main: self.main,
             siblings: self.siblings,
             spool: Spool::new(parent, id)?,
             git_dependencies: self.git_dependencies,
             tip_only_dependencies: self.tip_only_dependencies,
+            workspace_kind,
         })
     }
 }
@@ -925,6 +1020,7 @@ fn snapshot_with_hook_and_timeout(
     let deadline = Instant::now() + lock_wait_timeout;
     let result = (|| -> io::Result<Snapshot> {
         prune(path)?;
+        let common_git_dir = common_git_dir(path)?;
         // Git keeps this lock in the per-worktree Git directory while it updates
         // the index and moves HEAD; rev-parse resolves the correct linked-worktree path.
         let lock = index_lock_path(path)?;
@@ -1099,6 +1195,7 @@ fn snapshot_with_hook_and_timeout(
                 commit,
                 tree_hash: tree,
                 tip: None,
+                common_git_dir: Some(common_git_dir),
             });
         }
         Err(io::Error::other(CHECKOUT_CHANGED))
@@ -1127,6 +1224,7 @@ impl Snapshots {
             siblings: self.siblings.clone(),
             git_dependencies: self.git_dependencies.clone(),
             tip_only_dependencies: self.tip_only_dependencies.clone(),
+            workspace_kind: Some(self.workspace_kind),
         }
     }
 
@@ -1165,6 +1263,19 @@ impl Snapshots {
             std::iter::once(Path::new(key)).chain(siblings.iter().map(Path::new)),
             &spool.0,
         )?;
+        let workspace_kind = workspace_kind(config, key).map_err(|_| Failure {
+            tree_hash: None,
+            check: format!("cannot resolve workspace {key}"),
+        })?;
+        // A relative origin URL is resolved from the main checkout, and a
+        // symbolic prepare base can name a ref specific to the selected worktree.
+        let tip = crate::default_tip::tip(Path::new(root), storage, &spool.0);
+        let base_commit = base.map(|base| {
+            git(
+                Path::new(key),
+                &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+            )
+        });
         let mut main = snapshot_with_hook_and_timeout(
             Path::new(key),
             root.into(),
@@ -1176,19 +1287,15 @@ impl Snapshots {
             |_| {},
         )?;
         let hash = Some(main.tree_hash.clone());
-        main.tip = crate::default_tip::tip(Path::new(root), storage, &spool.0);
-        if let Some(base) = base {
+        main.tip = tip;
+        if let Some((base, base_commit)) = base.zip(base_commit) {
             // prepare warms the caller's base, not uncommitted main-tree edits.
-            main.commit = git(
-                Path::new(key),
-                &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-            )
-            .map_err(|_| Failure {
+            main.commit = base_commit.map_err(|_| Failure {
                 tree_hash: hash.clone(),
                 check: format!("prepare base {base} is not a commit in {key}"),
             })?;
             main.tree_hash = git(
-                Path::new(key),
+                main.git_dir(),
                 &["rev-parse", &format!("{}^{{tree}}", main.commit)],
             )
             .map_err(|_| Failure {
@@ -1224,12 +1331,14 @@ impl Snapshots {
         let mut git_dependencies: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for checkout in std::iter::once(&main).chain(&snapshots) {
             let sources =
-                lockfile_sources(&checkout.path, &checkout.commit).map_err(|error| Failure {
-                    tree_hash: hash.clone(),
-                    check: format!(
-                        "cannot read git dependencies from Cargo.lock in {} at {}: {error}",
-                        checkout.repository, checkout.commit
-                    ),
+                lockfile_sources(checkout.git_dir(), &checkout.commit).map_err(|error| {
+                    Failure {
+                        tree_hash: hash.clone(),
+                        check: format!(
+                            "cannot read git dependencies from Cargo.lock in {} at {}: {error}",
+                            checkout.repository, checkout.commit
+                        ),
+                    }
                 })?;
             if let Some(check) = sources.local_source_refusal {
                 return Err(Failure {
@@ -1243,7 +1352,7 @@ impl Snapshots {
         }
         let mut tip_only_dependencies = BTreeSet::new();
         if let Some(tip) = &main.tip {
-            match lockfile_sources(&main.path, tip) {
+            match lockfile_sources(main.git_dir(), tip) {
                 Ok(sources) => {
                     for (url, commits) in sources.commits_by_url {
                         // Have rejects unsupported URLs before bundle selection;
@@ -1282,6 +1391,7 @@ impl Snapshots {
             spool,
             git_dependencies,
             tip_only_dependencies,
+            workspace_kind,
         })
     }
     pub fn commits(&self) -> BTreeMap<String, String> {
@@ -1337,7 +1447,7 @@ impl Snapshots {
                 if let Some(tip) = &s.tip {
                     revisions.push(tip);
                 }
-                if let Ok(ancestors) = git(&s.path, &revisions) {
+                if let Ok(ancestors) = git(s.git_dir(), &revisions) {
                     commits.extend(sampled_ancestry(ancestors.lines()));
                 }
                 let mut seen = std::collections::BTreeSet::new();
@@ -1366,6 +1476,7 @@ impl Snapshots {
             if !needed {
                 continue;
             }
+            snapshot.check_repository()?;
             // Exclude what the runner reports holding: the candidates we
             // offered, and the commits its own refs point at (its earlier
             // integration tips and snapshots), as far as we have them locally.
@@ -1374,7 +1485,7 @@ impl Snapshots {
             let mut excluded = Vec::new();
             for commit in held {
                 if git(
-                    &snapshot.path,
+                    snapshot.git_dir(),
                     &["cat-file", "-e", &format!("{commit}^{{tree}}")],
                 )
                 .is_ok()
@@ -1394,7 +1505,7 @@ impl Snapshots {
             missing.extend(snapshot.tip.iter().filter(|t| !held.contains(t)).cloned());
             missing.extend(excluded.iter().map(|commit| format!("^{commit}")));
             let missing: Vec<&str> = missing.iter().map(String::as_str).collect();
-            if git(&snapshot.path, &missing)?.is_empty() {
+            if git(snapshot.git_dir(), &missing)?.is_empty() {
                 continue;
             }
             let index = manifests.len() as u32;
@@ -1409,7 +1520,7 @@ impl Snapshots {
             let mut parents = vec![snapshot.commit.clone()];
             for commit in &excluded {
                 if git(
-                    &snapshot.path,
+                    snapshot.git_dir(),
                     &["merge-base", "--is-ancestor", commit, &snapshot.commit],
                 )
                 .is_err()
@@ -1424,7 +1535,7 @@ impl Snapshots {
                 // makes held commits traversal boundaries without changing the
                 // snapshot sent in run/prepare or its single HEAD parent.
                 let tree = git(
-                    &snapshot.path,
+                    snapshot.git_dir(),
                     &["rev-parse", &format!("{}^{{tree}}", snapshot.commit)],
                 )?;
                 let mut anchor = refs.command();
@@ -1893,10 +2004,7 @@ impl Refs {
                 .args(["init", "--bare", "-q", "--template=", object_format]),
         )?;
 
-        let common = PathBuf::from(git(
-            &snapshot.path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?);
+        let common = snapshot.git_dir();
         let objects = common.join("objects");
         let objects = text(&objects)?;
         if objects.contains('\n') {
@@ -2135,6 +2243,58 @@ mod tests {
             &storage,
         )
         .unwrap_or_else(|failure| panic!("{}", failure.check))
+    }
+
+    #[test]
+    fn saved_capture_and_rollback_reader_accept_each_others_records() {
+        // The saved capture schema before it recorded Git directories and workspace kind.
+        #[derive(Serialize, Deserialize)]
+        struct LegacySnapshot {
+            path: PathBuf,
+            repository: String,
+            head: String,
+            commit: String,
+            tree_hash: String,
+            tip: Option<String>,
+        }
+        #[derive(Serialize, Deserialize)]
+        struct LegacyCapture {
+            main: LegacySnapshot,
+            siblings: Vec<LegacySnapshot>,
+            git_dependencies: BTreeMap<String, Vec<String>>,
+            tip_only_dependencies: BTreeSet<(String, String)>,
+        }
+
+        let (_scratch, checkout, spool, _) = repository();
+        let mut snapshots = build_snapshots(&checkout, &checkout, &spool);
+        snapshots.siblings.push(snapshots.main.clone());
+        let current = serde_json::to_value(snapshots.capture()).unwrap();
+        let legacy: LegacyCapture = serde_json::from_value(current.clone()).unwrap();
+        assert_eq!(legacy.main.commit, snapshots.main.commit);
+        assert_eq!(legacy.siblings[0].commit, snapshots.siblings[0].commit);
+
+        let legacy_json = serde_json::to_value(legacy).unwrap();
+        let capture: SnapshotCapture = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&capture).unwrap(), legacy_json);
+        let restored = capture
+            .reopen(&Config::default(), &spool, Uuid::now_v7())
+            .unwrap();
+        assert_eq!(serde_json::to_value(restored.capture()).unwrap(), current);
+    }
+
+    #[test]
+    fn saved_common_git_directory_must_be_absolute_and_not_a_subdirectory() {
+        let (_scratch, checkout, spool, _) = repository();
+        let snapshots = build_snapshots(&checkout, &checkout, &spool);
+        let subdirectory = snapshots.main.git_dir().join("not-the-common-dir");
+        fs::create_dir_all(subdirectory.join("objects")).unwrap();
+        for path in [Path::new(".git"), &subdirectory] {
+            let mut capture = snapshots.capture();
+            capture.main.common_git_dir = Some(path.to_owned());
+            assert!(capture
+                .reopen(&Config::default(), &spool, Uuid::now_v7())
+                .is_err());
+        }
     }
 
     fn origin(checkout: &Path, remote: &Path) {
