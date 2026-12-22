@@ -4270,7 +4270,9 @@ impl Runner {
                 .eviction_retry_after
                 .remove(&paths::host_path(&self.core.config, key));
         }
-        if let Err(error) = self.core.trees.adopt_interrupted(&source, &destination) {
+        // The mark goes by the checkout's path as its jobs' preparations use it.
+        let [from, to] = [&donor, caller].map(|key| paths::host_path(&self.core.config, key));
+        if let Err(error) = self.core.trees.adopt_interrupted(&from, &to) {
             tracing::error!(%donor, %error, "cannot mark an adopted checkout for its reset");
         }
         tracing::info!(%donor, workspace = %caller, "forked checkout adopted");
