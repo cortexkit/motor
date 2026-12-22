@@ -804,6 +804,39 @@ async fn sandbox_ready_marker_waits_for_a_successful_tick() {
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), ID);
 }
 
+/// The runner refuses every job while a stopped preparation still runs, and
+/// says so in its lifecycle events. The storage watcher knows nothing of it.
+#[tokio::test]
+async fn sandbox_ready_marker_is_withheld_while_a_setup_is_overdue() {
+    let f = Fixture::new();
+    let marker = f.dir.path().join("endpoint-ready");
+    let admission = admissible(&f);
+    let report = |overdue: bool| {
+        serde_json::from_value::<motor_protocol::TenantEvent>(serde_json::json!({
+            "event_seq": 1, "event": "setup_phase",
+            "jti": "00000000-0000-7000-8000-000000000001",
+            "setup": {"phase": "copying files", "finished": !overdue, "elapsed_ms": 1,
+                "overdue": overdue},
+        }))
+        .unwrap()
+    };
+    let publish = || {
+        publish_readiness(&f.runtime, &marker, None, &admission).unwrap();
+        marker.exists()
+    };
+    assert!(publish());
+    f.runtime
+        .observe_overdue_setup("sandbox", &report(true), unix_ms());
+    assert!(!publish());
+    f.runtime
+        .observe_overdue_setup("sandbox", &report(false), unix_ms());
+    assert!(publish());
+    // A runner that was restarted never says that its preparation returned.
+    f.runtime
+        .observe_overdue_setup("sandbox", &report(true), unix_ms() - 150_000);
+    assert!(publish());
+}
+
 /// The endpoint restarted with a full disk: startup recovery could not record
 /// the tenant ready, so the tenant stays pending, and admission would fail at
 /// the journal. The marker an earlier process left is withdrawn and not

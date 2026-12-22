@@ -406,6 +406,7 @@ impl Runtime {
                             unix_ms(),
                             observation.is_live(event.event_seq),
                         )?;
+                        runtime.observe_overdue_setup(&job, &event, unix_ms());
                         write_json(
                             &mut stream,
                             &json!({"type":"ack","event_seq":event.event_seq}),
@@ -704,6 +705,11 @@ impl Runtime {
             })();
             tick_step(&mut failure, "stop_expired", stop);
         }
+        tick_step(
+            &mut failure,
+            "stop_overdue_setups",
+            self.stop_overdue_setups(now_ms),
+        );
         let active: Vec<_> = self
             .host
             .lock()

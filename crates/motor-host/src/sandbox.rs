@@ -224,7 +224,8 @@ struct TickHealth {
 
 /// The endpoint's own conditions for publishing readiness: the marker means
 /// "this sandbox can admit a job", so it is withheld while the tenant's
-/// recovery is pending, while host ticks fail or stop, and while free space
+/// recovery is pending, while the runner waits for a preparation that doesn't
+/// stop, while host ticks fail or stop, and while free space
 /// is under the runner's admission floor. The broker books any sandbox whose
 /// marker exists, so a marker over a sandbox that cannot admit turns every
 /// booking into a failed connection.
@@ -275,6 +276,9 @@ impl AdmissionGate {
     fn withholding(&self, runtime: &Runtime) -> Option<String> {
         if let Some(tenant) = runtime.recovery_pending().first() {
             return Some(format!("tenant_recovery_pending tenant={tenant}"));
+        }
+        if runtime.has_overdue_setup(unix_ms()) {
+            return Some("setup_overdue".into());
         }
         {
             let tick = self.tick.lock().expect("tick health lock");

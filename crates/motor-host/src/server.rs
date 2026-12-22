@@ -240,6 +240,8 @@ pub struct Runtime {
     #[cfg(unix)]
     job_adoptions: Mutex<BTreeMap<String, job::Adoption>>,
     #[cfg(unix)]
+    overdue_setups: overdue_setup::OverdueSetups,
+    #[cfg(unix)]
     job_launches: Mutex<BTreeMap<String, Arc<job::Launch>>>,
     #[cfg(unix)]
     job_recoveries: Mutex<BTreeMap<String, job::recovery::Worker>>,
@@ -544,6 +546,8 @@ impl Runtime {
             job_exits: Mutex::new(None),
             #[cfg(unix)]
             job_adoptions: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
+            overdue_setups: Default::default(),
             #[cfg(unix)]
             job_launches: Mutex::new(BTreeMap::new()),
             #[cfg(unix)]
@@ -1257,6 +1261,8 @@ impl Runtime {
                                 finished = phase.finished, elapsed_ms = phase.elapsed_ms,
                                 replay = !observation.is_live(event.event_seq), "tenant_setup_phase");
                         }
+                        #[cfg(unix)]
+                        runtime.observe_overdue_setup(&tenant, &event, unix_ms());
                         let metrics = (!local)
                             .then(|| runtime.control.metrics(&tenant).ok())
                             .flatten();
@@ -2346,6 +2352,8 @@ impl Runtime {
 
 #[cfg(unix)]
 mod job;
+#[cfg(unix)]
+mod overdue_setup;
 #[cfg(unix)]
 mod rollback;
 mod write_block;
