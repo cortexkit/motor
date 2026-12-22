@@ -358,7 +358,9 @@ class Probe:
 
     def create(self, snapshot_name=None, source_size=SNAPSHOT_SOURCE_SIZE):
         """`source_size` is the size of the sandbox `snapshot_name` was saved from."""
-        body = {"type": self.size, "ttlSeconds": 1800, "noEnv": True}
+        # Boat stops the sandbox at this age even if the run still works in it,
+        # so a longer run needs a longer life. Half an hour is the least.
+        body = {"type": self.size, "ttlSeconds": max(1800, self.minutes * 60), "noEnv": True}
         if snapshot_name:
             body["from"] = snapshot_name
         token = "boat-probe-" + uuid.uuid4().hex
@@ -661,8 +663,8 @@ def required_checks_passed(checks):
 
 
 # --verify-prepared-image phases, in the order a run without --verify-phase
-# runs them. Each restores the image into its own sandbox, because Boat stops a
-# sandbox 30 minutes after it starts and the whole verify takes longer.
+# runs them. Each restores the image into its own sandbox, because a sandbox
+# lives 30 minutes by default and the whole verify takes longer.
 VERIFY_PHASES = ('core', 'disk-quota', 'idle')
 
 
@@ -1147,17 +1149,18 @@ def main(report_stream=None):
     parser.add_argument("--render", type=Path, help="render existing JSON without contacting Boat")
     parser.add_argument("--write-template", type=Path, help="export the Markdown findings template, offline")
     parser.add_argument("--findings", type=Path, help="Markdown destination (default: beside JSON)")
-    parser.add_argument("--max-minutes", type=int, default=30, choices=range(5, 61), metavar="5..60")
+    parser.add_argument("--max-minutes", type=int, default=30, choices=range(5, 91), metavar="5..90",
+                        help="time to work on each sandbox; above 30 its lifetime grows with it (default: 30)")
     parser.add_argument('--quota-stop-wait-s', type=int,
                         help='runner-host full-quota stop wait cap in seconds (default: 900); '
-                             'still limited by the remaining 30-minute phase budget')
+                             'still limited by what is left of --max-minutes')
     parser.add_argument("--size", choices=tuple(SIZES), default="large",
                         help="Boat sandbox size for every sandbox this run creates, including "
                              "--verify-prepared-image clones (default: large)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ssh-reach", action="store_true", help="one fresh sandbox of --size; pinned SSH, loopback TLS forwarding and key restrictions")
     mode.add_argument("--runner-prerequisites", action="store_true", help="one fresh sandbox of --size; inspect OS, PrivatePIDs, SSH configuration and KVM without installing tools")
-    mode.add_argument("--runner-host", action="store_true", help="install Boat recipe, real motor jobs, snapshot timing; at most 30 minutes")
+    mode.add_argument("--runner-host", action="store_true", help="install Boat recipe, real motor jobs, snapshot timing")
     mode.add_argument('--cache-bench', action='store_true', help='operator-only remote sccache measurements in a prepared-image clone')
     parser.add_argument('--cache-image', help='borrow this prepared named snapshot unchanged')
     parser.add_argument('--cache-bundle', type=Path, help='offline source and CARGO_HOME bundle produced on A')

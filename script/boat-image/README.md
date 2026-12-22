@@ -960,8 +960,7 @@ checks readiness and disk identity/order, runs real jobs, and repeats after
 stop/resume. Only the probe-only bridge is explicitly started to transport real
 jobs. The source snapshot is borrowed and never deleted by cleanup.
 
-Boat stops a sandbox 30 minutes after it starts, and the whole qualification
-takes longer, so it is split into phases. Each phase restores the same image
+A sandbox lives 30 minutes by default, and the whole qualification takes longer, so it is split into phases. Each phase restores the same image
 into its own fresh sandbox. The probe asks Boat to delete that sandbox before the
 next phase starts, and the run's final cleanup retries any deletion that did not finish:
 
@@ -981,7 +980,8 @@ the sequence. With `--verify-phase`, only the named phase runs and the others ar
 reported `not_run`, never passed. That run's verdict covers the named phase alone and
 `verdict.image_qualified` stays false; separate runs are not combined, so the operator
 qualifies the image from one passing run of each phase. `--max-minutes` applies to
-each phase's sandbox separately.
+each phase's sandbox separately. An image build can take longer than 30 minutes on a
+slow machine, so give it `--max-minutes 90`.
 
 ### Live remote compile-cache check
 
@@ -1018,8 +1018,8 @@ build server's own fills provide.
 Core's required plain control is recorded under `runner_host.core_stop_resume`,
 including accepted-response-to-completed timing and pre-stop disk allocation.
 For the separate full-quota diagnostic, `--quota-stop-wait-s` changes its local
-stop-wait cap (default 900 seconds), still bounded by the remaining 30-minute
-phase budget. Lifecycle and retained-job/allocation samples are checkpointed
+stop-wait cap (default 900 seconds), still bounded by what is left
+of `--max-minutes`. Lifecycle and retained-job/allocation samples are checkpointed
 about every 30 seconds. See the [probe's wait-budget and sampling details](../boat-probe/README.md#disk-quota-qualification)
 before choosing a longer wait; the flag extends neither the provider TTL nor
 the phase budget, and timeout still fails qualification.
@@ -1057,7 +1057,7 @@ completed deletion or the provider's stopped `waiting_for_uploads` stage creates
 the clone, also with noEnv. It measures create request → first real terminal
 received, including hydration, SSH and service readiness; then tests stop/resume
 and effective SSH policy again. Never two live sandboxes. Measurement time is
-capped at 30 minutes; deletion/purge latency is separate.
+capped by `--max-minutes`; deletion/purge latency is separate.
 
 The endpoint start-up path is replayed in the broker's order, with the
 broker's exact identity install (see the image contract) and its exact marker

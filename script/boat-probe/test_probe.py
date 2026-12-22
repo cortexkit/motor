@@ -134,6 +134,14 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(checkpoints[1]["resources"][0]["id"], "bx_23456789")
         self.assertFalse(data["pending_creates"])
 
+    def test_a_longer_run_gives_its_sandbox_a_longer_life(self):
+        item = {"id": "bx_23456789", "state": "ready"}
+        for minutes, seconds in ((5, 1800), (30, 1800), (90, 5400)):
+            client = FakeClient({("POST", "/sandboxes"): {"sandbox": item},
+                                 ("GET", "/sandboxes/bx_23456789"): {"sandbox": item}})
+            probe.Probe(client, evidence(), lambda: None, minutes=minutes).create()
+            self.assertEqual(client.calls[0][2]["ttlSeconds"], seconds)
+
     def test_secret_is_redacted_from_nested_evidence_and_files(self):
         key = "boat_TEST_SECRET_NOT_REAL"
         data = {"api": [{"response": {"stdout": "echo " + key, "desktopUrl": "https://secret"}}], key: key}

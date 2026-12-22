@@ -241,8 +241,8 @@ Allow roughly **15–30 large-sandbox minutes**, plus a few minutes of cleanup;
 installation and snapshot speed are unmeasured until the operator runs it. The
 original stops before the clone starts, rather than billing both in parallel.
 `--max-minutes` limits the measurement wall-clock budget, not provider billing or
-cleanup duration. API calls have 40-second timeouts. An 1800-second auto-stop TTL
-is a backstop, not deletion (Boat may extend TTL while work is active). Actual
+cleanup duration. API calls have 40-second timeouts. The auto-stop TTL, 1800 seconds or
+`--max-minutes` if that is longer, is a backstop, not deletion (Boat may extend TTL while work is active). Actual
 charges come from Boat's returned usage; named-snapshot storage can be separately
 charged if the account is above its free allowance.
 
@@ -369,7 +369,7 @@ stderr, never the input bytes. Both the installed and
 staged copies are removed in a `finally` block, before any stop, snapshot or
 save, and the report keeps only non-secret config members and job evidence.
 Nested section timings separate provisioning, the real job, and cleanup; the
-core phase's existing 30-minute sandbox budget is unchanged.
+core phase's sandbox budget, `--max-minutes`, is unchanged.
 Before compiling, cheap real jobs wait up to 15 seconds for the running runner's
 asynchronous provisioning watcher to admit the pair. Missing cache environment
 or mounts remain a failing check after that deadline; no service is restarted.
@@ -509,22 +509,20 @@ released.
 
 For a longer diagnostic wait, add `--quota-stop-wait-s 1500` to the disk-quota
 invocation below. This raises only the stop-wait cap, not the phase's budget or
-the requested `ttlSeconds: 1800`. Evidence records `requested_wait_seconds`,
+the requested `ttlSeconds`, 1800 by default. Evidence records `requested_wait_seconds`,
 `remaining_budget_seconds`, `effective_wait_seconds` and `budget_limited`.
 The effective cap is `min(requested wait, phase deadline - current time)`;
 create/hydration, prior quota lanes and pre-stop measurements have already spent
-some of the 30 minutes. For example, 600 seconds of setup leaves at most 1200
+some of that time. For example, with the default 30 minutes, 600 seconds of setup leaves at most 1200
 seconds for the stop alone. Resume and its checks also need
 time afterward; a stop completing at the budget boundary is not a complete
 stop/resume qualification.
 
-`--max-minutes 60` does **not** extend runner-host's 30-minute cap. At a budget
-timeout the run fails and disposable-sandbox cleanup still runs; do not expect
-that sandbox to continue saving after the probe exits. A stop observation longer
-than the remaining phase budget requires a separately approved diagnostic with
-a provider-supported longer lifetime and a correspondingly longer local budget,
-or a shorter setup that reaches the full target earlier. Neither is enabled by
-this flag, and Boat's possible TTL extensions are not a guarantee to rely on.
+`--max-minutes` sets both the time budget and the sandbox's lifetime, up to 90
+minutes. At a budget timeout the run fails and disposable-sandbox cleanup still
+runs; do not expect that sandbox to continue saving after the probe exits. For a
+stop observation longer than the remaining budget, raise `--max-minutes` or use a
+shorter setup that reaches the full target earlier.
 
 Before the jobs, an unfiltered root control on the same XFS mount sets and clears
 project inheritance with FSSETXATTR and verifies the actual flag transition. The

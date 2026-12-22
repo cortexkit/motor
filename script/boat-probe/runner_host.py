@@ -1739,8 +1739,8 @@ class RunnerHost:
     def verify_prepared(self, name, directory, public, client, phases=VERIFY_PHASES):
         """Qualify an existing prepared image unchanged, one phase per fresh sandbox.
 
-        Boat stops a sandbox 30 minutes after it starts, and the whole verify
-        takes longer, so each requested phase restores the same image into its
+        A sandbox lives 30 minutes by default, and the whole verify takes
+        longer, so each requested phase restores the same image into its
         own sandbox: core (clone readiness, host, parity and job checks), disk-quota
         (quota lanes, stop at the limit, resume, readiness recovery, backing-file
         shrink) and idle (Boat's idle reclaim, then a real job). A phase that fails
@@ -2377,8 +2377,8 @@ class RunnerHost:
         if build.get("exit_code") != 0:
             raise ValueError("local operator client build failed")
         client = ROOT / "target/debug/examples/boat_probe"
-        # The 30-minute provider budget starts after the local client is available.
-        self.budget_seconds = min(1800, self.probe.minutes * 60)
+        # The time budget starts after the local client is available.
+        self.budget_seconds = self.probe.minutes * 60
         self.data['sandbox_budget_seconds'] = self.budget_seconds
         self.data['quota_stop_wait_s'] = self.probe.quota_stop_wait_s
         self.probe.deadline = time.monotonic() + self.budget_seconds
