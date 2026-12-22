@@ -102,7 +102,9 @@ fn broker_refusal(id: Uuid, error: FirstError) -> Refusal {
     match error {
         FirstError::NotWaiting => refusal(
             "motor_job_not_waiting",
-            format!("{id} is no longer waiting for a server"),
+            // The broker also answers this while a Boat machine starts for the
+            // job. That start can fail, and then the job waits again.
+            format!("{id} isn't in the line right now: a server may just be starting for it; if it still waits in a few minutes, try again"),
         ),
         FirstError::NotAllowed => refusal(
             "motor_first_not_allowed",

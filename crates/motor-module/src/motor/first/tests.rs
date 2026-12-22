@@ -97,7 +97,7 @@ async fn every_broker_refusal_is_one_plain_sentence() {
         (
             404,
             json!({"error":"not_waiting"}),
-            format!("{ID} is no longer waiting for a server"),
+            format!("{ID} isn't in the line right now: a server may just be starting for it; if it still waits in a few minutes, try again"),
         ),
         (
             403,
@@ -157,7 +157,7 @@ async fn a_job_behind_its_own_checkout_is_not_called_gone() {
     rig.answer(404, json!({"error":"not_waiting"}));
     assert_eq!(
         rig.refused().await,
-        format!("{ID} is no longer waiting for a server")
+        format!("{ID} isn't in the line right now: a server may just be starting for it; if it still waits in a few minutes, try again")
     );
 }
 
