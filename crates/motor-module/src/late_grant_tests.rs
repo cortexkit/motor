@@ -264,6 +264,7 @@ impl Connector for Runner {
                                 &Frame::Heartbeat {
                                     queue_wait_ms: None,
                                     queue_status: None,
+                                    setup: None,
                                 },
                             )
                             .await

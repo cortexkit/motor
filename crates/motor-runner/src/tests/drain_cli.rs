@@ -69,6 +69,7 @@ async fn drain_transport_times_out_even_if_the_socket_stays_open() {
         &Frame::Heartbeat {
             queue_wait_ms: None,
             queue_status: None,
+            setup: None,
         },
     )
     .await

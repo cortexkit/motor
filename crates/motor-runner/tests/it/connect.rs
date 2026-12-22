@@ -190,6 +190,7 @@ fn connect_exits_quietly_when_stdout_pipe_closes() {
         &Frame::Heartbeat {
             queue_wait_ms: None,
             queue_status: None,
+            setup: None,
         },
     )
     .unwrap();

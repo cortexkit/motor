@@ -1138,9 +1138,11 @@ impl Backend for HostBackend {
             let _guards: Vec<_> = locks
                 .iter()
                 .map(|lock| {
-                    crate::setup_log::lock_wait("dependency_mirror", || lock.lock().unwrap())
+                    crate::setup_log::lock_wait("dependency_mirror", || {
+                        crate::setup_control::lock(lock)
+                    })
                 })
-                .collect();
+                .collect::<io::Result<_>>()?;
             if let Err(error) = trees.refresh_dependency_aliases_for_lockfiles(&lockfiles, &routes)
             {
                 if !s.base && r.network == Some(Network::Outbound) {

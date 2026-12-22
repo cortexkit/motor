@@ -14,6 +14,7 @@ mod deadline_tests;
 mod finished_jobs_tests;
 mod fork_tests;
 mod heartbeat_tests;
+mod overdue_setup_tests;
 mod reattach_tests;
 mod recovery_tests;
 mod residency_tests;

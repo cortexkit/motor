@@ -1379,7 +1379,9 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                 if let Some(bytes) = bytes {
                     // Repeated keepalives must not replay a change notification.
                     let mut sample: Value = serde_json::from_slice(&bytes[4..])?;
-                    let removed = sample.as_object_mut().context("runner heartbeat object")?.remove("queue_status").is_some();
+                    let sample_fields = sample.as_object_mut().context("runner heartbeat object")?;
+                    let queued = sample_fields.remove("queue_status").is_some();
+                    let removed = sample_fields.remove("setup").is_some() || queued;
                     last_runner_heartbeat = Some(if removed {
                         let payload = serde_json::to_vec(&sample)?;
                         let mut clean = Vec::with_capacity(payload.len() + 4);

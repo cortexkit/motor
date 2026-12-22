@@ -80,6 +80,9 @@ fn adoption_rekeys_whole_entry_persists_and_preserves_snapshot_pins() {
             .pin(&f.root, &request.snapshot_commit, "", &[])
             .unwrap();
         let expected = entry(&request);
+        // A stopped preparation's reset is still due at the new path.
+        let trees = &runner.core.trees;
+        trees.mark_interrupted(Path::new(source)).unwrap();
         {
             let mut inner = runner.core.inner.lock().unwrap();
             inner
@@ -107,6 +110,8 @@ fn adoption_rekeys_whole_entry_persists_and_preserves_snapshot_pins() {
             assert!(!inner.build_guard_pending.contains(source));
             assert!(!inner.build_retry_after.contains_key(source));
         }
+        assert!(!trees.is_interrupted(Path::new(source)));
+        assert!(trees.is_interrupted(Path::new(destination)));
         let saved = paths::catalog::Split::read(&runner.core.trees.state)
             .unwrap()
             .loaded();

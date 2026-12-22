@@ -424,7 +424,7 @@ fn workspace(runner: &Runner, path: &Path, used_ms: u64) {
 
 /// The Boat image's cold-cap thresholds with a free
 /// space probe the test controls.
-fn boat_config(
+pub(super) fn boat_config(
     f: &Fixture,
     probe: impl Fn(&Path) -> io::Result<u64> + Send + Sync + 'static,
 ) -> Config {

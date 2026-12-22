@@ -302,6 +302,8 @@ impl SnapshotStore {
                                 },
                             )?,
                             Err(error) => {
+                                // A stopped check says nothing about the files.
+                                crate::setup_control::check()?;
                                 tracing::warn!(snapshot = %directory.display(), %error, "sibling snapshot from before the host restarted is damaged; recreating it");
                                 discard(&directory)?;
                                 self.create(
@@ -442,7 +444,13 @@ impl SnapshotStore {
     }
 
     /// Runs `work` while holding the mutex of the snapshot at `directory`.
-    pub(crate) fn with_key_lock<T>(&self, directory: &Path, work: impl FnOnce() -> T) -> T {
+    /// Another preparation can hold it for as long as it takes to create the
+    /// snapshot. Stopping this preparation ends the wait with an error.
+    pub(crate) fn with_key_lock<T>(
+        &self,
+        directory: &Path,
+        work: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
         // Generations share their key's lock with resolve and deletion.
         let key = directory
             .file_name()
@@ -457,10 +465,7 @@ impl SnapshotStore {
             .entry(key.clone())
             .or_default()
             .clone();
-        let result = {
-            let _held = lock(&mutex);
-            work()
-        };
+        let result = { crate::setup_control::lock(&mutex).and_then(|_held| work()) };
         let mut locks = lock(&self.key_locks);
         // Only the map and this call hold the mutex: nobody else holds or
         // waits for it, and nobody can obtain it without the map's lock.
@@ -947,6 +952,7 @@ pub(crate) fn remove_group_and_other_write(root: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
+        crate::setup_control::check()?;
         let found = fs::symlink_metadata(&path)?;
         if found.file_type().is_symlink() {
             continue;

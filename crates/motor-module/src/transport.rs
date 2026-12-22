@@ -557,7 +557,7 @@ impl Channel {
             loop {
                 let (frame, ack) = tokio::select! {
                     request = writes.recv() => match request { Some((f, a)) => (f, Some(a)), None => break },
-                    _ = heartbeat.tick(), if *heartbeat_state.borrow() => (Frame::Heartbeat { queue_wait_ms: None, queue_status: None }, None),
+                    _ = heartbeat.tick(), if *heartbeat_state.borrow() => (Frame::Heartbeat { queue_wait_ms: None, queue_status: None, setup: None }, None),
                     changed = heartbeat_state.changed() => {
                         if changed.is_err() {
                             break;
@@ -1106,6 +1106,7 @@ mod transfer_io_tests {
             &Frame::Heartbeat {
                 queue_wait_ms: None,
                 queue_status: None,
+                setup: None,
             },
             Some(&peer),
         )
@@ -1127,6 +1128,7 @@ mod transfer_io_tests {
         let frame = Frame::Heartbeat {
             queue_wait_ms: None,
             queue_status: None,
+            setup: None,
         };
         write_active_with_peer(&mut write, &frame, Some(&peer))
             .await
@@ -1154,6 +1156,7 @@ mod transfer_io_tests {
             &Frame::Heartbeat {
                 queue_wait_ms: None,
                 queue_status: None,
+                setup: None,
             },
             Some(&peer),
         )
@@ -1189,6 +1192,7 @@ mod transfer_io_tests {
             &Frame::Heartbeat {
                 queue_wait_ms: None,
                 queue_status: None,
+                setup: None,
             },
         )
         .unwrap();
@@ -1206,6 +1210,7 @@ mod transfer_io_tests {
             &Frame::Heartbeat {
                 queue_wait_ms: None,
                 queue_status: None,
+                setup: None,
             },
         )
         .await

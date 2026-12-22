@@ -370,6 +370,11 @@ async fn runner_queue_heartbeat_reaches_caller_before_records_without_entering_r
     let beat = bytes(br#"{ "type":"heartbeat", "queue_wait_ms":12345, "extension":"raw" }"#);
     guest.write_all(&beat).await.unwrap();
     assert_eq!(runner_heartbeat(&mut client, 12345).await.bytes, beat);
+    let beat = bytes(
+        br#"{ "type":"heartbeat", "queue_wait_ms":12346, "setup":{"step":"copying files","elapsed_ms":7} }"#,
+    );
+    guest.write_all(&beat).await.unwrap();
+    assert_eq!(runner_heartbeat(&mut client, 12346).await.bytes, beat);
     let stream = runtime.job_stream(JOB).unwrap();
     assert_eq!(stream.with_store(|s| Ok(s.len())).unwrap(), 0);
     assert_eq!(stream.with_store(|s| Ok(s.last_seq())).unwrap(), None);

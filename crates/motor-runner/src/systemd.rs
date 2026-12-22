@@ -58,7 +58,7 @@ pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
     if let Some(result) = PROCESS_HOOK.with(|hook| hook.borrow().as_ref().map(|run| run(command))) {
         return result;
     }
-    command.output()
+    crate::setup_control::output(command)
 }
 
 #[cfg(test)]

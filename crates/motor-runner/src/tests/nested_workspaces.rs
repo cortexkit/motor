@@ -223,16 +223,15 @@ async fn cancelled_setup_still_fences_overlapping_run_and_prepare() {
             .contains(&nested.job_id)
     })
     .await;
-    // Successful materialization transfers ownership from setup to the catalog,
-    // even though cancellation prevented the command from starting.
-    assert!(runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .catalog
-        .workspaces
-        .contains_key(&nested.workspace_key));
+    // The cancelled preparation ended before it created its checkout, so
+    // nothing of it fences the enclosing workspace any more.
+    {
+        let inner = runner.core.inner.lock().unwrap();
+        assert!(!inner.reserved.contains_key(&nested.workspace_key));
+        assert!(!inner.catalog.workspaces.contains_key(&nested.workspace_key));
+    }
+    assert!(!Path::new(&nested.workspace_key).exists());
+    drop(runner.admit_prepare(&prepare).unwrap().unwrap());
 }
 
 #[tokio::test]

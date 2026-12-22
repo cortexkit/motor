@@ -463,9 +463,8 @@ impl Compilers {
     pub(crate) fn probe(programs: &[&str]) -> Self {
         let mut versions = BTreeMap::new();
         for program in programs {
-            let Ok(output) = std::process::Command::new(program)
-                .arg("--version")
-                .output()
+            let Ok(output) =
+                crate::setup_control::output(std::process::Command::new(program).arg("--version"))
             else {
                 continue;
             };

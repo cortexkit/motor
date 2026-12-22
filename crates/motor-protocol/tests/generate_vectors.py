@@ -193,6 +193,7 @@ def main():
         "heartbeat": HEARTBEAT,
         "heartbeat-queued": {**HEARTBEAT, "queue_wait_ms": 250},
         "heartbeat-queue-entered": {**HEARTBEAT, "queue_wait_ms": 0},
+        "heartbeat-setup": {**HEARTBEAT, "setup": {"step": "installing packages", "elapsed_ms": 61000}},
         "heartbeat-queue-front": {**HEARTBEAT, "queue_wait_ms": 250,
                                   "queue_status": {"state": "queued", "jobs_ahead": 0}},
         "withdraw": {"type": "withdraw", "job_id": JOB},

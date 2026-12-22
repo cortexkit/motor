@@ -477,6 +477,11 @@ until a fresh runner sample arrives, preserving the paused capacity-queue budget
 used during workspace-disk ownership waits and VM setup. After command start,
 the host can send a bare keepalive.
 
+A guest can't power off while the preparation of its job still runs. When the
+runner reports that a stopped preparation didn't return, the host stops the VM
+once the job's terminal is stored, or after 15 seconds without one. Test:
+`an_overdue_setup_stops_the_job_vm_after_its_terminal_or_a_short_wait`.
+
 Once the checkout disk is ready, the host also enforces the caller's queue-wait
 budget plus a cancellation grace period. If that bound expires before VM boot
 and Run delivery, the stored terminal is `refused_before_start` /

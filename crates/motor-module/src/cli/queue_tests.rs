@@ -44,6 +44,33 @@ fn queue_lines_are_once_per_blocker_change_and_started_is_once() {
 }
 
 #[test]
+fn preparation_prints_its_step_and_silences_the_polled_wait() {
+    let mut display = QueueDisplay::default();
+    let mut err = Vec::new();
+    let step = |step: &str| {
+        Progress::new(
+            crate::motor::progress::prepare_phase(),
+            1_000,
+            Some(step.into()),
+        )
+        .unwrap()
+    };
+    display.progress(&step("copying files"), &mut err);
+    let mut reply = queued(Uuid::now_v7(), Uuid::now_v7());
+    reply.blocker = None;
+    reply.waiting_on = Some("workspace setup".into());
+    display.observe(&reply, &mut err);
+    display.progress(&step("installing packages"), &mut err);
+    display.started(&mut err);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "ck motor run: preparing the checkout: copying files\n\
+         ck motor run: preparing the checkout: installing packages\n\
+         ck motor run: started\n"
+    );
+}
+
+#[test]
 fn capacity_and_old_runner_statuses_do_not_print_queue_lines() {
     let mut display = QueueDisplay::default();
     let mut err = Vec::new();

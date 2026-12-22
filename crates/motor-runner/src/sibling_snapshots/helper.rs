@@ -540,8 +540,10 @@ fn run_via(
             })
         });
     // Whatever happened above, the unit must be inactive before setup
-    // continues and releases anything the helper was using.
-    let settled = settle(config, &unit);
+    // continues and releases anything the helper was using. Stopping the
+    // preparation ends the wait above but not the helper, whose processes
+    // belong to systemd, so this must run after a stop too.
+    let settled = crate::setup_control::cleanup(|| settle(config, &unit));
     let output = files.output();
     files.remove();
     let settled = settled.map_err(|error| {
@@ -1008,47 +1010,22 @@ fn start(config: &Config, arguments: &[String]) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         crate::systemd::read_job_memory_budget()?;
-        use std::{io::Read, process::Stdio};
-        let mut child = crate::privilege::command("/usr/bin/systemd-run")
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut captured = Vec::new();
-            let _ = stderr
-                .by_ref()
-                .take(DIAGNOSTIC_BYTES as u64)
-                .read_to_end(&mut captured);
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-            let _ = sender.send(captured);
-        });
-        let deadline = Instant::now() + START_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("systemd-run did not start the unit within {START_TIMEOUT:?}"),
-                ));
-            }
-            std::thread::park_timeout(Duration::from_millis(10));
-        };
-        let stderr = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_default();
-        started(Output {
-            status,
-            stdout: Vec::new(),
-            stderr,
-        })
+        started(
+            crate::setup_control::output_within(
+                crate::privilege::command("/usr/bin/systemd-run").args(arguments),
+                START_TIMEOUT,
+            )
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::TimedOut {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("systemd-run did not start the unit within {START_TIMEOUT:?}"),
+                    )
+                } else {
+                    error
+                }
+            })?,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1142,7 +1119,7 @@ fn observe(config: &Config, unit: &str, deadline: Duration) -> io::Result<Observ
         if Instant::now() >= deadline {
             return Ok(Observed::Overran);
         }
-        std::thread::sleep(delay);
+        crate::setup_control::pause(delay)?;
         delay = (delay * 2).min(Duration::from_millis(250));
     }
 }

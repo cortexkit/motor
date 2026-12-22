@@ -139,6 +139,9 @@ mod repository_retirement;
 #[path = "tests/return_paths.rs"]
 mod return_paths;
 #[cfg(unix)]
+#[path = "tests/setup_stop.rs"]
+mod setup_stop;
+#[cfg(unix)]
 #[path = "tests/sibling_eviction.rs"]
 mod sibling_eviction;
 #[path = "tests/sibling_snapshots.rs"]
@@ -2077,6 +2080,7 @@ async fn chunks(stream: &mut UnixStream, bytes: &[Vec<u8>]) {
                 &Frame::Heartbeat {
                     queue_wait_ms: None,
                     queue_status: None,
+                    setup: None,
                 },
             )
             .await

@@ -160,7 +160,7 @@ fn sweep(
     if crates.changed.is_empty() {
         return Ok(());
     }
-    let _tree = crate::tree_access::lock(crate::caller_path::host(checkout));
+    let _tree = crate::tree_access::lock_for_setup(crate::caller_path::host(checkout))?;
     config.source_seals.check_host(checkout)?;
     let target = checkout.join("target");
     let metadata = match fs::symlink_metadata(&target) {

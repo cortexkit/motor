@@ -223,7 +223,9 @@ impl Trees {
             }
             let mirror = self.dependency_mirror(&url);
             let lock = self.dependency_lock(&mirror);
-            let _guard = crate::setup_log::lock_wait("dependency_mirror", || lock.lock().unwrap());
+            let _guard = crate::setup_log::lock_wait("dependency_mirror", || {
+                crate::setup_control::lock(&lock)
+            })?;
             let listed = git(
                 &mirror,
                 &[
@@ -345,7 +347,9 @@ impl Trees {
         for d in dependencies {
             let mirror = self.dependency_mirror(&d.url);
             let lock = self.dependency_lock(&mirror);
-            let _guard = crate::setup_log::lock_wait("dependency_mirror", || lock.lock().unwrap());
+            let _guard = crate::setup_log::lock_wait("dependency_mirror", || {
+                crate::setup_control::lock(&lock)
+            })?;
             if d.bundle.is_some() && !mirror.exists() {
                 fs::create_dir_all(&mirror)?;
                 git(
@@ -431,7 +435,9 @@ impl Trees {
                     }
                 })?
             } else {
-                crate::setup_log::lock_wait("dependency_mirror", || lock.lock().unwrap())
+                crate::setup_log::lock_wait("dependency_mirror", || {
+                    crate::setup_control::lock(&lock)
+                })?
             };
             let absent: Vec<_> = commits
                 .iter()

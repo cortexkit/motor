@@ -878,6 +878,7 @@ async fn hosted_heartbeats_reach_the_caller_as_queue_wait() {
     let heartbeat = |status: QueueStatus| Frame::Heartbeat {
         queue_wait_ms: Some(0),
         queue_status: Some(status),
+        setup: None,
     };
     *h.after_accepted.lock().unwrap() = vec![
         heartbeat(queued("checkout disk", Some(holder))),
@@ -949,4 +950,161 @@ async fn hosted_heartbeats_reach_the_caller_as_queue_wait() {
     assert_eq!(wait.waiting_on(), Some(&ProgressWaitingOn::CheckoutDisk));
     assert_eq!(wait.blocker_job_id(), Some(holder));
     motor.close().await;
+}
+
+fn setup(step: &str, elapsed_ms: u64) -> motor_protocol::SetupProgress {
+    motor_protocol::SetupProgress {
+        step: step.into(),
+        elapsed_ms,
+    }
+}
+
+fn prepare(record: StreamRecord) -> (String, u64) {
+    match decoded(record) {
+        StreamRecord::Progress(progress)
+            if progress.phase() == &ProgressPhase::Unknown("prepare".into()) =>
+        {
+            (
+                progress.detail().unwrap().to_owned(),
+                progress.phase_elapsed_ms(),
+            )
+        }
+        other => panic!("expected prepare progress: {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepare_names_each_step_after_accepted_and_repeats_it_once_a_minute() {
+    let _clock = HeldClock::new();
+    let id = Uuid::now_v7();
+    let reporter = progress::Reporter::new(true, 4).with_job_id(id);
+    let (events, receive) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(8);
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let task_reporter = reporter.clone();
+    let task = tokio::spawn(async move {
+        task_reporter
+            .forward(
+                async {
+                    done.await.unwrap();
+                    Ok(())
+                },
+                receive,
+                &tx,
+            )
+            .await
+            .unwrap();
+    });
+    tokio::time::advance(Duration::from_secs(5)).await;
+    // The runner still calls the job queued; its preparation says more.
+    let status = queued("workspace setup", None);
+    reporter.heartbeat(Some(&status), Some(&setup("copying files", 2_000)));
+    settle().await;
+    assert!(
+        rx.try_recv().is_err(),
+        "no prepare progress before Accepted"
+    );
+    events
+        .send(Ok(StreamRecord::Accepted(Accepted::new(id, 0))))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await.unwrap().unwrap(),
+        StreamRecord::Accepted(_)
+    ));
+    assert_eq!(
+        prepare(rx.recv().await.unwrap().unwrap()),
+        ("copying files".into(), 2_000)
+    );
+    reporter.heartbeat(None, Some(&setup("installing packages", 2_000)));
+    assert_eq!(
+        prepare(rx.recv().await.unwrap().unwrap()),
+        ("installing packages".into(), 2_000)
+    );
+    for second in 1..=59 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        reporter.heartbeat(
+            None,
+            Some(&setup("installing packages", 2_000 + second * 1_000)),
+        );
+        settle().await;
+        assert!(rx.try_recv().is_err(), "repeated after {second} s");
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        prepare(rx.recv().await.unwrap().unwrap()),
+        ("installing packages".into(), 62_000)
+    );
+    events
+        .send(Ok(StreamRecord::Started(Started::new(0, 2_000, 1))))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await.unwrap().unwrap(),
+        StreamRecord::Started(_)
+    ));
+    reporter.heartbeat(None, Some(&setup("copying files", 70_000)));
+    tokio::time::advance(Duration::from_secs(120)).await;
+    settle().await;
+    assert!(rx.try_recv().is_err(), "nothing follows Started");
+    finish.send(()).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_setup_heartbeats_reach_the_caller_as_prepare_progress() {
+    let _clock = HeldClock::new();
+    // An older runner sends the same heartbeats without the setup.
+    for with_setup in [true, false] {
+        let h = Harness::new(Behavior::CompleteRun).await;
+        *h.after_accepted.lock().unwrap() = vec![Frame::Heartbeat {
+            queue_wait_ms: None,
+            queue_status: Some(queued("workspace setup", None)),
+            setup: with_setup.then(|| setup("installing packages", 9_000)),
+        }];
+        h.run_gate.send_replace(false);
+        *h.after_run_gate.lock().unwrap() = vec![Frame::Started {
+            job_id: Uuid::nil(),
+            seq: 0,
+            queue_wait_ms: 5,
+            started_at_ms: 1_730_000_000_005,
+            path_mapping: None,
+        }];
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn(collect(
+            motor.run(request(&repo).with_progress(true)).unwrap(),
+            seen.clone(),
+        ));
+        let reported = |seen: &[StreamRecord]| {
+            let accepted = seen
+                .iter()
+                .position(|r| matches!(r, StreamRecord::Accepted(_)))?;
+            seen[accepted + 1..].iter().find_map(|r| match r {
+                StreamRecord::Progress(p) => Some(p.clone()),
+                _ => None,
+            })
+        };
+        until("progress after Accepted", || {
+            reported(&seen.lock().unwrap()).is_some()
+        })
+        .await;
+        h.run_gate.send_replace(true);
+        until("hosted completion", || task.is_finished()).await;
+        task.await.unwrap();
+        let progress = reported(&seen.lock().unwrap()).unwrap();
+        if with_setup {
+            assert_eq!(progress.phase(), &ProgressPhase::Unknown("prepare".into()));
+            assert_eq!(progress.detail(), Some("installing packages"));
+        } else {
+            assert_eq!(progress.phase(), &ProgressPhase::QueueWait);
+        }
+        motor.close().await;
+    }
 }

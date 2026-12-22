@@ -63,6 +63,7 @@ mod job_memory_budget;
 #[cfg_attr(any(not(test), not(target_os = "linux")), allow(dead_code))]
 mod remote_cache;
 mod server;
+mod setup_control;
 mod setup_log;
 // Nothing in a production build uses sibling snapshots yet: production builds
 // keep sibling snapshot mode off, so only tests reach this module.

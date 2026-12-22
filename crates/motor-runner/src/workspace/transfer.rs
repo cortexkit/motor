@@ -148,6 +148,9 @@ fn run(mut command: Command) -> io::Result<()> {
     let mut progress = Progress::new(Instant::now());
     let mut diagnostic = Diagnostic::default();
     let result = loop {
+        if let Err(stopped) = crate::setup_control::check() {
+            break Err(stopped);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Err(error) => break Err(error),

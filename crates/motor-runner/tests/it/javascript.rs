@@ -121,6 +121,7 @@ async fn javascript_frame_reader_skips_heartbeats_without_swallowing_other_frame
             &Frame::Heartbeat {
                 queue_wait_ms: None,
                 queue_status: None,
+                setup: None,
             },
         )
         .await
@@ -130,6 +131,7 @@ async fn javascript_frame_reader_skips_heartbeats_without_swallowing_other_frame
             &Frame::Heartbeat {
                 queue_wait_ms: None,
                 queue_status: None,
+                setup: None,
             },
         )
         .await
@@ -141,6 +143,7 @@ async fn javascript_frame_reader_skips_heartbeats_without_swallowing_other_frame
         &Frame::Heartbeat {
             queue_wait_ms: None,
             queue_status: None,
+            setup: None,
         },
     )
     .await
