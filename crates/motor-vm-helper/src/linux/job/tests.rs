@@ -566,7 +566,7 @@ fn fixed_path_validation_worst_case_bounds_real_job_boot_lines() {
     let nonce = "0".repeat(REMOTE_CACHE_DRIVE_NONCE_BYTES * 2);
     for ceiling in [Some(4 << 30), Some(1024 << 30), Some(u64::MAX - 511), None] {
         let mut settings = fixed_path_settings(json!({
-            account: ["/Users/ufukaltinok/Work/Projects/CortexKit/motor"]
+            account: ["/Users/example-usr/Work/Projects/CortexKit/motor"]
         }));
         settings.workspace_disk_max_bytes = ceiling;
         let roots = &settings.fixed_path_repositories[account];

@@ -237,9 +237,9 @@ fn fixed_path_boot_config(roots: &[&str]) -> config::Config {
 #[test]
 fn fixed_path_boot_validation_refuses_three_long_roots_and_names_account() {
     let config = fixed_path_boot_config(&[
-        "/Users/ufukaltinok/Work/Projects/CortexKit/motor",
-        "/Users/ufukaltinok/Work/Projects/CortexKit/aft",
-        "/Users/ufukaltinok/Work/Projects/CortexKit/broca",
+        "/Users/example-usr/Work/Projects/CortexKit/motor",
+        "/Users/example-usr/Work/Projects/CortexKit/aft",
+        "/Users/example-usr/Work/Projects/CortexKit/broca",
     ]);
     for error in [
         config.validate_resources().unwrap_err(),
@@ -267,8 +267,8 @@ fn fixed_path_boot_validation_measures_lists_larger_than_the_runner_argument_lim
 #[test]
 fn fixed_path_boot_validation_accepts_two_long_roots() {
     fixed_path_boot_config(&[
-        "/Users/ufukaltinok/Work/Projects/CortexKit/motor",
-        "/Users/ufukaltinok/Work/Projects/CortexKit/aft",
+        "/Users/example-usr/Work/Projects/CortexKit/motor",
+        "/Users/example-usr/Work/Projects/CortexKit/aft",
     ])
     .validate()
     .unwrap();
