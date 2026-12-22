@@ -55,12 +55,12 @@ ROOT_PATHS_SCRIPT = ROOT / 'script/tenant-image/guest/root_paths.py'
 # job's own sccache statistics; the store is never the judge of itself.
 
 
-def upload_seed_input(argv, source, name):
+def upload_seed_input(argv, source, name, timeout=300):
     with Path(source).open('rb') as stream:
         sent = subprocess.run(argv + ['umask 077; cat > /home/user/' + name],
-                              stdin=stream, capture_output=True, timeout=300)
+                              stdin=stream, capture_output=True, timeout=timeout)
     if sent.returncode:
-        raise ValueError('Cargo seed upload over pinned SSH failed: ' + sent.stderr.decode(errors='replace'))
+        raise ValueError('seed upload over pinned SSH failed: ' + sent.stderr.decode(errors='replace'))
 
 
 ENV_NAMES = "import os,json; print(json.dumps({k: True for k in os.environ if k == 'ASCII_TOKEN' or k.startswith('BOAT_')}))"
@@ -916,6 +916,8 @@ def provider_access_denied(access):
 def prepared_image_digest(revision, inventory):
     inputs = {'revision':revision, 'packages':inventory['packages'], 'apt_release_files':inventory['apt_release_files'],
               'cargo_seed_sha256': inventory['cargo_seed']['manifest_sha256']}
+    if 'git_seed' in inventory:
+        inputs['git_seed_sha256'] = inventory['git_seed']['manifest_sha256']
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(',',':')).encode()).hexdigest()
 
 
@@ -1313,6 +1315,48 @@ class RunnerHost:
         pin_host(directory / "known_hosts", sid, response)
         self.data.setdefault("ssh_metadata", []).append(response)
         return ssh_argv(endpoint(response), directory / "key", directory / "known_hosts", sid)
+
+    def git_seed_manifest(self):
+        """The operator's Git seed manifest, its digest checked, or None without a seed."""
+        path = getattr(self.probe, 'git_seed_manifest', None)
+        if not isinstance(path, Path):
+            return None
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != self.probe.git_seed_sha256:
+            raise ValueError('operator Git seed manifest SHA-256 mismatch')
+        return json.loads(data)
+
+    def upload_git_seed(self, sid, argv):
+        """Upload the optional Git seed and return install.py's options for it."""
+        manifest = self.git_seed_manifest()
+        if manifest is None:
+            return ''
+        self.execute(sid, 'install -d -m 0700 /home/user/git-seed')
+        upload_seed_input(argv, self.probe.git_seed_manifest, 'git-seed.json')
+        for digest in sorted({entry['sha256'] for entry in manifest['entries']}):
+            if not re.fullmatch('[0-9a-f]{64}', digest):
+                raise ValueError('Git seed manifest names an invalid bundle')
+            upload_seed_input(argv, self.probe.git_seed_bundles / (digest + '.bundle'), 'git-seed/' + digest + '.bundle',
+                              timeout=900)
+        return (' --git-seed-manifest /home/user/git-seed.json --git-seed-bundles /home/user/git-seed'
+                ' --git-seed-sha256 ' + shlex.quote(self.probe.git_seed_sha256))
+
+    def check_git_seed(self, sid, directory, public, label):
+        """Ask the image's runner whether it still holds every seeded commit.
+
+        Called after a phase's last job and restart, because startup and each
+        job's cleanup prune refs. Without a seed there is nothing to check."""
+        if self.git_seed_manifest() is None:
+            return
+        with self.section('git_seed'):
+            upload_seed_input(self.route(sid, directory, public), self.probe.git_seed_manifest, 'git-seed-expected.json')
+            result = self.probe.execute(
+                sid, 'sudo -n /usr/local/bin/motor-runner seed-git --state-root /var/lib/motor-boat/state'
+                     ' --instance boat --manifest /home/user/git-seed-expected.json --manifest-sha256 '
+                     + shlex.quote(self.probe.git_seed_sha256) + ' --check', poll_seconds=120)
+            # It names the operator's checkouts, and a snapshot can follow.
+            self.execute(sid, 'rm -f /home/user/git-seed-expected.json')
+            self.check(label + '.git_seed_held', result.get('exitCode') == 0, result)
 
     def quiesce_image(self, sid, public, label):
         audit = json.loads(self.execute(sid, 'sudo -n -E python3 -c ' + shlex.quote(SOURCE + '\nimport json; print(json.dumps(credential_audit()))'))['stdout'])
@@ -1743,6 +1787,7 @@ class RunnerHost:
                                first_started=started, idle=False)
                     self.verify_cache_live(sid, directory, public, repository, client)
                     self.verify_core_resume(sid, directory, public, repository, client)
+                    self.check_git_seed(sid, directory, public, 'core_resumed')
                 elif phase == 'idle':
                     self.verify_idle(sid, directory, public, repository, client)
                 else:
@@ -2322,6 +2367,7 @@ class RunnerHost:
         from probe import READY, cleanup, required_checks_passed
         if hashlib.sha256(self.probe.cargo_seed_manifest.read_bytes()).hexdigest() != self.probe.cargo_seed_sha256:
             raise ValueError('operator Cargo seed manifest SHA-256 mismatch')
+        self.git_seed_manifest()
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=True, stdout=sys.stderr)
         build = process(["env", "-u", "GIT_CONFIG_COUNT", "-u", "GIT_CONFIG_KEY_0", "-u", "GIT_CONFIG_VALUE_0",
@@ -2384,9 +2430,11 @@ class RunnerHost:
             seed_args = (' --cargo-seed-manifest /home/user/cargo-seed.json'
                          ' --cargo-seed-archive /home/user/cargo-seed.tar.gz'
                          ' --cargo-seed-sha256 ' + shlex.quote(self.probe.cargo_seed_sha256)
-                         + ' --acknowledge-tenant-one-private-cache')
+                         + ' --acknowledge-tenant-one-private-cache'
+                         + self.upload_git_seed(sid, argv))
             self.data["install"] = self.execute(sid, f"sudo -n /usr/bin/python3 /srv/build/source/script/boat-image/install.py --revision {revision}" + seed_args, timeout=max(1, int(self.probe.deadline-time.monotonic())-120))
-            self.execute(sid, 'rm -f /home/user/cargo-seed.tar.gz /home/user/cargo-seed.json')
+            self.execute(sid, 'rm -rf /home/user/cargo-seed.tar.gz /home/user/cargo-seed.json '
+                              '/home/user/git-seed.json /home/user/git-seed')
             self.data["install_seconds"] = time.monotonic() - started
             if getattr(self.probe, 'retain_prepared_image', False):
                 inventory = json.loads(self.execute(sid, 'sudo -n cat /var/lib/motor-boat/inventory.json')['stdout'])
@@ -2395,6 +2443,7 @@ class RunnerHost:
                 repository = Path(repo)
                 job_repository(repository, self.probe.cargo_seed_manifest)
                 self.phase(sid, "initial", directory, public, repository, client)
+                self.check_git_seed(sid, directory, public, 'initial')
                 hygiene = self.quiesce_image(sid, public, 'snapshot')
                 name = "motor-runner-" + self.probe.data["run_id"]
                 self.data['snapshot'] = dict(self.save_snapshot(sid, name), hygiene=hygiene, state_unmounted=True)
@@ -2415,6 +2464,9 @@ class RunnerHost:
                 self.data['create_from_snapshot']['seconds_to_hydrated'] = hydrated_at - start
                 self.phase(sid, "snapshot_clone", directory, public, repository, client, first_started=start,
                            pre_swap_install=pre_swap, hydrated_at=hydrated_at)
+                # Before the quota lanes: they fill the disk, and the runner
+                # then rightly evicts dependency mirrors no job has used.
+                self.check_git_seed(sid, directory, public, 'snapshot_clone')
                 self.disk_quota(sid, directory, public, repository, client)
                 if not self.data['disk_quota'].get('stopped_with_retained_target'):
                     raise ValueError('quota probe did not archive the retained target')

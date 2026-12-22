@@ -1338,8 +1338,9 @@ class AptInstallTests(unittest.TestCase):
         self.assertNotIn('--allow-change-held-packages', source)
         self.assertNotIn('unhold', source)
 
-    def test_image_inventory_records_held_packages(self):
-        manifest = json.loads(install.PARITY_PATH.read_text())
+    def install_image(self, **options):
+        """Run the recipe's main() with every host change replaced by a record,
+        and return the inventory it wrote, its commands and the build commits."""
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
             for directory in ('etc/apt', 'srv/build', 'var/lib/motor-boat'):
@@ -1348,7 +1349,8 @@ class AptInstallTests(unittest.TestCase):
             (root / 'srv/build/boat-provider-audit.json').write_text('{}')
             args = Mock(revision='abc', apt_preflight_only=False, cargo_seed_manifest=Path('seed.json'),
                         cargo_seed_archive=Path('seed.tar'), cargo_seed_sha256='a' * 64,
-                        acknowledge_tenant_one_private_cache=True)
+                        acknowledge_tenant_one_private_cache=True,
+                        **{'git_seed_manifest': None, 'git_seed_sha256': None, 'git_seed_bundles': None, **options})
             stack.enter_context(patch.object(install.argparse.ArgumentParser, 'parse_args', return_value=args))
             stack.enter_context(patch.object(install.os, 'geteuid', return_value=0))
             stack.enter_context(patch.object(install.os, 'chdir'))
@@ -1381,11 +1383,43 @@ class AptInstallTests(unittest.TestCase):
                     return 'openssh-server'
                 if command == ('dpkg-query', '-W', '-f=${db:Status-Status}\t${Version}', 'openssh-server'):
                     return 'installed\t1:9.6p1-3ubuntu13.8'
+                if 'seed-git' in command:
+                    return json.dumps({'entries': 3, 'repositories': 1, 'dependencies': 2, 'bytes': 9, 'seconds': 0.5})
                 return ''
             run = stack.enter_context(patch.object(install, 'run', side_effect=execute))
             with contextlib.redirect_stdout(io.StringIO()):
                 install.main()
             inventory = json.loads((root / 'var/lib/motor-boat/inventory.json').read_text())
+        return inventory, run, build_commits
+
+    def test_a_git_seed_is_installed_after_the_preflight_and_recorded_without_paths(self):
+        inventory, run, _ = self.install_image()
+        self.assertNotIn('git_seed', inventory)
+        self.assertFalse([call for call in run.call_args_list if 'seed-git' in call.args])
+        seed = {'git_seed_manifest': Path('/in/git-seed.json'), 'git_seed_sha256': 'a' * 64,
+                'git_seed_bundles': Path('/in/git-seed')}
+        inventory, run, _ = self.install_image(**seed)
+        self.assertEqual(inventory['git_seed'], {'manifest_sha256': 'a' * 64, 'entries': 3, 'repositories': 1,
+                                                 'dependencies': 2, 'bytes': 9, 'seconds': 0.5})
+        command = next(call.args for call in run.call_args_list if 'seed-git' in call.args)
+        self.assertEqual(command[:4], ('env', 'HOME=/home/ubuntu', '/usr/local/bin/motor-runner', 'seed-git'))
+        # The same state root and instance as the runner this image starts.
+        unit = (HERE / 'motor-boat.service').read_text()
+        self.assertIn('--instance boat --state-root /var/lib/motor-boat/state ', unit)
+        self.assertEqual(command[command.index('--instance') + 1], 'boat')
+        self.assertTrue(command[command.index('--state-root') + 1].endswith('/var/lib/motor-boat/state'))
+        with self.assertRaisesRegex(ValueError, 'Git seed manifest SHA-256 mismatch'):
+            self.install_image(**dict(seed, git_seed_sha256='b' * 64))
+        with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            self.install_image(**dict(seed, git_seed_bundles=None))
+        self.assertIn('a Git seed requires', errors.getvalue())
+        main = (HERE / 'install.py').read_text().split('def main():', 1)[1]
+        self.assertLess(main.index('service_preflight()'), main.index('install_git_seed('))
+        self.assertLess(main.index('install_git_seed('), main.index('root_paths.require('))
+
+    def test_image_inventory_records_held_packages(self):
+        manifest = json.loads(install.PARITY_PATH.read_text())
+        inventory, run, build_commits = self.install_image()
         self.assertEqual(inventory['apt_held_packages'], {'openssh-server': '1:9.6p1-3ubuntu13.8'})
         self.assertEqual(build_commits, ['abc'])
         command = next(call.args for call in run.call_args_list if call.args[:2] == ('apt-get', 'install'))

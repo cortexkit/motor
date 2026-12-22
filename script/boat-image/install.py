@@ -649,6 +649,22 @@ def service_preflight():
         subprocess.run(['/usr/bin/systemctl', 'stop', 'motor-boat.service'], check=False)
 
 
+def install_git_seed(manifest, sha256, bundles):
+    """Give the runner's mirrors the history the operator exported, and return
+    the inventory record, which holds counts and no path. The runner must have
+    created its state directory and be stopped, as after service_preflight()."""
+    # The daemon runs with this HOME and systemd's default umask; the mirrors
+    # must come out as if it had created them.
+    previous = os.umask(0o022)
+    try:
+        report = run("env", "HOME=" + str(TOOL_HOME), "/usr/local/bin/motor-runner", "seed-git",
+                     "--state-root", str(STATE / "state"), "--instance", "boat", "--manifest", str(manifest),
+                     "--manifest-sha256", sha256, "--bundles", str(bundles), capture=True)
+    finally:
+        os.umask(previous)
+    return {"manifest_sha256": sha256, **json.loads(report)}
+
+
 UNITS = ("motor-boat-restored.service", "motor-boat-storage.service", "motor-boat-storage-watch.service", "motor-boat.service", "motor-boat-bridge.service",
          "motor-boat-host.service", "motor-boat-identity.service")
 # Units earlier recipes installed; a recipe reapplied on such an image removes them.
@@ -778,6 +794,10 @@ def main():
     parser.add_argument('--cargo-seed-sha256')
     parser.add_argument('--acknowledge-tenant-one-private-cache', action='store_true',
                         help='seed can contain private fleet Git dependencies; never use for customer images')
+    parser.add_argument('--git-seed-manifest', type=Path,
+                        help='optional git-seed.py export: published history of public repositories')
+    parser.add_argument('--git-seed-bundles', type=Path, help="the export's bundles folder")
+    parser.add_argument('--git-seed-sha256', help='independently recorded SHA-256 of the Git seed manifest')
     parser.add_argument("--apt-preflight-only", action="store_true", help="record official archive index reachability without changing the guest")
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -793,6 +813,13 @@ def main():
     if not (args.cargo_seed_manifest and args.cargo_seed_archive and args.cargo_seed_sha256
             and args.acknowledge_tenant_one_private_cache):
         parser.error('fleet image installation requires an operator-supplied Cargo seed, its manifest SHA-256, and --acknowledge-tenant-one-private-cache')
+    git_seed = (args.git_seed_manifest, args.git_seed_sha256, args.git_seed_bundles)
+    if any(git_seed):
+        if not all(git_seed):
+            parser.error('a Git seed requires --git-seed-manifest, --git-seed-sha256 and --git-seed-bundles')
+        # seed-git checks this again; a wrong file must not cost a whole build first.
+        if digest(args.git_seed_manifest) != args.git_seed_sha256:
+            raise ValueError('Git seed manifest SHA-256 mismatch')
     seed_manifest = parity.seed.verified_manifest(args.cargo_seed_manifest, args.cargo_seed_sha256)
     revision = run("git", "-C", str(ROOT), "rev-parse", "HEAD", capture=True)
     if revision != args.revision:
@@ -855,6 +882,8 @@ def main():
     configure(pins, args.revision)
     # Starting motor-boat.service checks its configured flags and socket readiness without a job.
     service_preflight()
+    # Only now does the runner's state directory exist with the runner stopped.
+    git_seed_inventory = {"git_seed": install_git_seed(*git_seed)} if any(git_seed) else {}
     # Last, after every installer and the service preflight could have added files.
     owned = root_paths.require(root_paths.BOAT_ROOTS)
     inventory: dict[str, object] = {name: run(*command, capture=True) for name, command in {
@@ -870,7 +899,7 @@ def main():
     run("zip", "-v", capture=True)
     run("gnome-keyring-daemon", "--version", capture=True)
     inventory.update(revision=args.revision, runner_sha256=digest("/usr/local/bin/motor-runner"),
-                      cargo_seed=seed_inventory, tool_home=home, boat_base_layout=base_layout,
+                      cargo_seed=seed_inventory, **git_seed_inventory, tool_home=home, boat_base_layout=base_layout,
                       root_owned_paths=owned,
                        packages=run("dpkg-query", "-W", capture=True), apt_release_files=releases,
                        apt_held_packages=held_packages,

@@ -29,6 +29,7 @@ TEST_FILES = [
     "script/boat-probe/test_resources.py",
     "script/boat-probe/test_disk_quota.py",
     "script/boat-image/test_boat_image.py",
+    "script/boat-image/test_git_seed.py",
     "script/cache-bench/test_bench.py",
     "script/cache-bench/test_schedule.py",
     "script/hosted-host/test_hosted_host.py",

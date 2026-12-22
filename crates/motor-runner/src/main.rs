@@ -95,6 +95,11 @@ async fn run(args: Vec<String>) -> io::Result<()> {
         return motor_runner::serve_agent().await;
     }
     #[cfg(unix)]
+    if args.first().is_some_and(|arg| arg == "seed-git") {
+        println!("{}", motor_runner::seed_git(&args[1..])?);
+        return Ok(());
+    }
+    #[cfg(unix)]
     if args.first().is_some_and(|arg| arg == "windows-prepare") {
         if args.len() != 2 {
             return Err(io::Error::other("windows-prepare requires a plan file"));

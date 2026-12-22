@@ -23,6 +23,8 @@ mod engine;
 mod filesystem;
 #[cfg(target_os = "linux")]
 mod fork_adoption;
+#[cfg(unix)]
+mod git_seed;
 mod hold;
 #[cfg(target_os = "linux")]
 mod isolation;
@@ -130,6 +132,9 @@ pub use backend::BackendKind;
 pub use caller_path::forget::forget_caller_root;
 pub use caller_path::CallerRoot;
 pub use engine::{Config, Runner, BOAT_DISK_RESERVE_BYTES, DEFAULT_FREE_SPACE_FLOOR_BYTES};
+#[cfg(unix)]
+#[doc(hidden)]
+pub use git_seed::command as seed_git;
 #[cfg(target_os = "linux")]
 pub use privilege::run_helpers_directly_as_root;
 pub use server::{runner_hello, serve};

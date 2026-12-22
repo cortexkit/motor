@@ -125,6 +125,86 @@ They also require `--acknowledge-tenant-one-private-cache`.
 Recipe application also requires `--cargo-seed-archive /secure-input/cargo-seed.tar.gz`;
 `--verify-prepared-image` needs only the manifest and independent digest. Probe
 uploads are over pinned SSH; private archives are removed before snapshotting.
+The optional Git seed below is separate and holds public repositories only.
+
+### Optional Git seed
+
+A machine starts from the image without any Git history, so a job uploads its
+whole repository and its pinned Git dependencies. An optional Git seed puts that
+history into the image, and a job then uploads only what changed since.
+
+The seed holds **public repositories only**. It contains, for each listed
+repository, the commit its default branch had at the last fetch
+(`refs/remotes/origin/HEAD`) with that commit's whole history, and, for each
+`https://github.com/` dependency pinned in any of that commit's `Cargo.lock`
+files, the pinned commit with its whole history. It never contains local
+branches, uncommitted work, tags, configuration, hooks or credentials.
+
+On the operator's machine, with Python 3.11 or newer and a signed-in `gh`, list
+the main checkouts one absolute path per line (`#` starts a comment line), fetch
+them, and export into a new folder:
+
+```sh
+python3 script/boat-image/git-seed.py export \
+  --repositories /secure-input/git-seed-repositories \
+  --output /secure-output/git-seed --acknowledge-public-repositories-only
+```
+
+Keep the list out of this repository. The export asks GitHub for the visibility
+of every repository. It refuses a listed one that isn't `PUBLIC`, and skips such
+a dependency with a printed line. It also skips a dependency commit that isn't
+in the local Cargo Git databases (`$CARGO_HOME/git/db`); run `cargo fetch` in the
+checkout to get it. The list must use the paths jobs are sent from, because the
+runner finds a repository's history by that exact path. Symlinks, linked
+worktrees and shallow clones are refused, and so is a seed over 3 GiB. The output
+is `git-seed.json` and one file per bundle under `bundles/`, mode 0600; nothing
+is overwritten. Two pinned commits of one dependency are two complete bundles.
+
+Record the printed `manifest_sha256` independently, then give the recipe all
+three options, or the probe the same three:
+
+```sh
+--git-seed-manifest /secure-output/git-seed/git-seed.json \
+--git-seed-bundles /secure-output/git-seed/bundles --git-seed-sha256 "$GIT_SEED_SHA256"
+```
+
+Without them the image is built as before. `install.py` imports the seed with
+`motor-runner seed-git` once the runner has created its state directory and is
+stopped. The runner checks the manifest digest, every bundle's size and digest
+and the commit each one carries, then uses the same code as a job's upload to
+create the mirrors. A mismatch fails the build and leaves none of the new mirrors
+behind. `inventory.json.git_seed` records the manifest digest, capture time,
+entry counts, bytes and seconds, without names. The probe removes the uploaded
+files before it saves an image.
+
+`motor-runner seed-git --check` confirms that the runner would report every
+manifest entry as held. It changes nothing and works while the runner serves
+jobs. The probe runs it as `<phase>.git_seed_held` after the last job of a
+recipe run's `initial` and `snapshot_clone` phases, and at the very end of the
+`core` verify phase, after its stop and resume; pass `--git-seed-manifest` and
+`--git-seed-sha256` with `--verify-prepared-image`. A retained prepared image is
+saved right after installation, before any phase runs, so no phase can remove its
+seed. The `disk-quota` phase isn't checked: it fills the disk of its own
+throwaway sandbox, and the runner may then evict dependency mirrors. To measure
+the effect, run one job from a seeded repository on a clone and compare its
+upload with the repository's full history.
+
+What happens to the seed on a restored machine:
+
+- Startup's mirror repair only removes unusable refs, so it keeps the seed.
+- Ref pruning keeps it. A seeded commit has its own ref,
+  `refs/seeds/<commit>`, because no job record mentions it and a snapshot or tip
+  ref would be deleted at the first start. Dependency refs are never pruned.
+- A repository mirror that no job uses is deleted after 30 days, counted from
+  the first runner start that sees it. For a fresh build that is the restored
+  machine's first start, so an old image still works. An image rebuilt from an
+  earlier seeded image has counted since that rebuild.
+- Under disk pressure (less than 40 GiB free) dependency mirrors are evicted
+  like other caches, longest unused first. The job then uploads them again.
+
+The seed ages without breaking: a job uploads what changed since the export, and
+a newly pinned dependency commit is uploaded in full. Export again for each image
+build. A newer seed imported over an older one replaces its `refs/seeds` ref.
 
 ### Toolchain inventory
 

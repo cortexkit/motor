@@ -1,0 +1,58 @@
+{
+  "purpose": "A Cargo.lock and the dependency URL and commit of each of its Git sources. git-seed.py, ck-motor and motor-runner must all derive the same pairs: a runner looks a dependency mirror up by the exact URL text.",
+  "lockfile": [
+    "version = 4",
+    "",
+    "[[package]]",
+    "name = \"crate-0\"",
+    "version = \"0.1.0\"",
+    "source = \"git+https://github.com/example/Plain#a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"",
+    "",
+    "[[package]]",
+    "name = \"crate-1\"",
+    "version = \"0.1.0\"",
+    "source = \"git+https://github.com/example/plain.git?branch=feature%2Fseed#b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\"",
+    "",
+    "[[package]]",
+    "name = \"crate-2\"",
+    "version = \"0.1.0\"",
+    "source = \"git+https://github.com/example/plain.git?rev=c3c3c3c3#c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"",
+    "",
+    "[[package]]",
+    "name = \"crate-3\"",
+    "version = \"0.1.0\"",
+    "source = \"git+https://github.com/Example/slash/?tag=v1.0.0#a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"",
+    "",
+    "[[package]]",
+    "name = \"crate-4\"",
+    "version = \"0.1.0\"",
+    "source = \"git+https://github.com/example/Plain#a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\"",
+    "",
+    "[[package]]",
+    "name = \"crate-5\"",
+    "version = \"0.1.0\"",
+    "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
+    "",
+    "[[package]]",
+    "name = \"local\"",
+    "version = \"0.1.0\""
+  ],
+  "sources": [
+    {
+      "url": "https://github.com/Example/slash/",
+      "commit": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    },
+    {
+      "url": "https://github.com/example/Plain",
+      "commit": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    },
+    {
+      "url": "https://github.com/example/plain.git",
+      "commit": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+    },
+    {
+      "url": "https://github.com/example/plain.git",
+      "commit": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+    }
+  ]
+}

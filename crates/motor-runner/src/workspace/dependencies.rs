@@ -1,7 +1,7 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 
-fn valid_commit(commit: &str) -> bool {
+pub(crate) fn valid_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64)
         && commit
             .bytes()

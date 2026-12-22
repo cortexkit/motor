@@ -80,6 +80,8 @@ mod fork_adoption;
 mod gate_priority;
 #[path = "tests/git_dependencies.rs"]
 mod git_dependencies;
+#[path = "tests/git_seed.rs"]
+mod git_seed;
 #[path = "tests/health.rs"]
 mod health;
 #[path = "tests/held_prerequisites.rs"]

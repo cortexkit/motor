@@ -2859,6 +2859,33 @@ mod tests {
         assert!(skip.contains(&format!("commit={commit}")), "{skip}");
     }
 
+    /// The Boat image's Git seed export and the runner must derive the same
+    /// dependency URLs from a lockfile, or a seeded dependency is never found.
+    #[test]
+    fn lockfile_vectors_match_the_git_seed_export() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../script/boat-image/git-seed-vectors.json"
+        ))
+        .unwrap();
+        let lines: Vec<&str> = vectors["lockfile"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        let found: Vec<_> = parse_lockfile(&lines.join("\n"))
+            .unwrap()
+            .commits_by_url
+            .into_iter()
+            .flat_map(|(url, commits)| {
+                commits
+                    .into_iter()
+                    .map(move |commit| serde_json::json!({"url": url, "commit": commit}))
+            })
+            .collect();
+        assert_eq!(serde_json::Value::from(found), vectors["sources"]);
+    }
+
     #[test]
     fn lockfile_discovery_preserves_non_utf8_tree_paths() {
         use std::ffi::OsStr;

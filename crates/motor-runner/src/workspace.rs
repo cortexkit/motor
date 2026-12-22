@@ -891,6 +891,15 @@ const HELD_REPORT_LIMIT: usize = 32;
 /// The runner prunes them once the offer's lifetime has passed.
 pub(crate) const HELD_REFS: &str = "refs/held/";
 
+/// Namespace of the ref an image build's Git seed leaves in a mirror, named
+/// `refs/seeds/<commit>`. No job, workspace or catalog record mentions a seeded
+/// repository, so a snapshot or tip ref would be pruned at the first startup;
+/// ref pruning does not look at this namespace. Only `Trees::have` reads it. It
+/// is not a default-branch tip and never causes a warm build, and it goes away
+/// when the unused mirror itself is retired.
+#[cfg(unix)]
+pub(crate) const SEED_REFS: &str = "refs/seeds/";
+
 /// Prerequisite commits a bundle file declares: the `-<oid>` lines of its
 /// header, which ends at the first empty line, before the pack data.
 pub(crate) fn bundle_prerequisites(path: &Path) -> io::Result<Vec<String>> {
@@ -1434,6 +1443,21 @@ impl Trees {
         }
         Ok(())
     }
+    /// Point the mirror's one seed ref at `commit`, replacing the ref an
+    /// earlier seed left there.
+    #[cfg(unix)]
+    pub(crate) fn pin_seed(&self, repository: &str, commit: &str) -> io::Result<()> {
+        let mirror = self.mirror(repository);
+        let reference = format!("{SEED_REFS}{commit}");
+        update_refs(&mirror, &[(reference.clone(), commit.to_owned())])?;
+        let listed = git(&mirror, &["for-each-ref", "--format=%(refname)", SEED_REFS])?;
+        let older: Vec<_> = listed
+            .lines()
+            .filter(|name| *name != reference)
+            .map(str::to_owned)
+            .collect();
+        delete_refs(&mirror, &older)
+    }
     /// Report the newest offered commits reachable from pinned history, then
     /// up to 32 pinned ref targets as hints for older clients. Offered ancestry
     /// is not capped: a common older branch must remain a bundle prerequisite
@@ -1455,6 +1479,7 @@ impl Trees {
                         "--format=%(objectname)",
                         "refs/tips",
                         "refs/snapshots",
+                        "refs/seeds",
                     ],
                 )
                 .unwrap_or_default();
@@ -1478,6 +1503,7 @@ impl Trees {
                         "--parents",
                         "--glob=refs/tips/*",
                         "--glob=refs/snapshots/*",
+                        "--glob=refs/seeds/*",
                     ],
                 )
                 .unwrap_or_default();
