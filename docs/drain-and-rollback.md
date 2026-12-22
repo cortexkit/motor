@@ -60,7 +60,9 @@ survives a restart.
   Tests: `concurrent_drains_answer_at_the_earliest_requested_deadline`,
   `shorter_first_drain_still_answers_later_longer_request`.
 - When the deadline passes first, the reply has `timed_out: true`. That does not
-  mean jobs finished.
+  mean jobs finished. If the daemon then stays up, admission stays closed, and
+  the next drain request waits again with its own deadline. Test:
+  `a_drain_after_one_that_ran_out_of_time_waits_for_the_jobs_again`.
 
 The default deadline is 1800 seconds, capped at 86400. Three ways to start a
 drain:

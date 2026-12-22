@@ -3525,6 +3525,19 @@ impl Runner {
         #[cfg(not(unix))]
         let persisted = Ok(());
         let mut drain_control = self.core.drain_control.lock().unwrap();
+        // A drain that ran out of time without exiting leaves the runner
+        // closed and running. A later request must wait for the jobs again
+        // instead of being handed that old timeout at once.
+        if drain_control.as_ref().is_some_and(|waiter| {
+            let state = waiter.0.lock().unwrap();
+            let timed_out = match state.result {
+                Some(result) => result == DrainResult::TimedOut,
+                None => std::time::Instant::now() >= state.deadline,
+            };
+            timed_out && !state.exit_after
+        }) {
+            *drain_control = None;
+        }
         let waiter = if let Some(waiter) = drain_control.as_ref() {
             let mut state = waiter.0.lock().unwrap();
             if state.result.is_none() && requested_deadline < state.deadline {

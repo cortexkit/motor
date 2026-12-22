@@ -1253,6 +1253,25 @@ fn drain_deadline_bounds_an_incomplete_upload_and_hold_keeps_admission_closed() 
 }
 
 #[test]
+fn a_drain_after_one_that_ran_out_of_time_waits_for_the_jobs_again() {
+    let f = Fixture::new();
+    let runner = manual_tick_runner(&f, 4);
+    let (request, _) = f.run("true");
+    let id = request.job_id;
+    runner.accept(request).unwrap();
+    let first = runner.begin_drain_request(Duration::ZERO, false);
+    assert_eq!(runner.drain_reply_for(&first), Some((true, 0)));
+
+    let second = runner.begin_drain_request(Duration::from_secs(60), false);
+    assert_eq!(runner.drain_reply_for(&second), None);
+    assert!(runner.is_draining());
+    runner.cancel(id).unwrap();
+    assert_eq!(runner.drain_reply_for(&second), Some((false, 0)));
+    // The first request keeps the answer it was given.
+    assert_eq!(runner.drain_reply_for(&first), Some((true, 0)));
+}
+
+#[test]
 fn drain_if_idle_refuses_accepted_work_and_transient_markers_without_closing_admission() {
     let f = Fixture::new();
     let runner = manual_tick_runner(&f, 4);
