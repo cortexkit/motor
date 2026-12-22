@@ -165,6 +165,19 @@ def retryable_start(error):
         return False
 
 
+def worth_repeating(error):
+    """Whether the same read may succeed a little later."""
+    if isinstance(error, NoAnswer):
+        return True
+    if not isinstance(error, ApiError):
+        return False
+    try:
+        details = json.loads(error.body)["error"]["details"]
+        return error.status >= 500 or details.get("retryable") is True
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return error.status >= 500
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise ProbeError("refusing to forward Boat credentials through an HTTP redirect")
@@ -180,16 +193,17 @@ class Client:
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def request(self, method, path, body=None, idempotency=None, confirm=None):
-        # A long build polls Boat for more than half an hour. One read that gets
-        # no answer must not throw that away; a write is never repeated here.
-        for attempt in range(3 if method == "GET" else 1):
-            if attempt:
-                time.sleep(5 * attempt)
+        # A long build polls Boat for more than half an hour. Boat losing touch
+        # with the sandbox for a minute must not throw that away; a write is
+        # never repeated here.
+        waits = [5, 10, 20, 30, 60, 60, 60] if method == "GET" else []
+        while True:
             try:
                 return self._request(method, path, body, idempotency, confirm)
-            except NoAnswer as error:
-                last = error
-        raise last
+            except ProbeError as error:
+                if not waits or not worth_repeating(error):
+                    raise
+            time.sleep(waits.pop(0))
 
     def _request(self, method, path, body, idempotency, confirm):
         headers = {"Authorization": "Bearer " + self.key, "Content-Type": "application/json"}

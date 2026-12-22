@@ -74,7 +74,14 @@ current state:
 
 2.1. Every tracked file, with its working-tree content, including uncommitted
 and unstaged changes and deletions. The caller's staged index is not used as
-the base; it only contributes rule 2.3.
+the base; it only contributes rules 2.3 and 2.1.1.
+
+2.1.1. A staged rename that changes only upper and lower case reaches the job
+under its new name, and new files in a folder renamed that way land in the new
+folder. A rename that isn't staged keeps the old name where the caller's disk
+ignores case, as a commit would. Test:
+`a_folder_renamed_only_in_case_keeps_its_new_name_and_new_files`
+(`snapshot/letter_case.rs`).
 
 2.2. Every untracked file that no ignore rule excludes, as Git's standard
 exclude rules decide (`.gitignore` files, `.git/info/exclude` and the user's

@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod letter_case;
 pub(crate) mod named_ignored;
 
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -1039,6 +1040,7 @@ fn snapshot_with_hook_and_timeout(
             };
             let head = before.head.clone();
             let head_gitlinks = head_gitlinks(path, &head)?;
+            letter_case::adopt_staged_renames(path, &head, &index)?;
             // If an untracked repository has no commit checked out, git add -A
             // would fail with "fatal: adding files failed" trying to resolve its
             // HEAD as a gitlink. Exclude untracked repositories that have no
@@ -2050,7 +2052,7 @@ mod tests {
     use super::*;
     use cortexkit_test_support::ScratchDir;
 
-    fn repository() -> (ScratchDir, PathBuf, PathBuf, String) {
+    pub(super) fn repository() -> (ScratchDir, PathBuf, PathBuf, String) {
         let scratch = ScratchDir::new("motor-snapshot-index-lock");
         let checkout = scratch.join("checkout");
         fs::create_dir_all(&checkout).unwrap();
