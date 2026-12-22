@@ -15,7 +15,8 @@ pub struct Recording(());
 
 fn restrict(path: &Path, directory: bool, sid: &str, rights: &str) -> io::Result<()> {
     let inherited = if directory { "OICI" } else { "" };
-    // A protected DACL: no permission inherited from ProgramData applies.
+    // `D:P` protects the access list: permissions that ProgramData would pass on
+    // to new files, such as other accounts' right to create them, do not apply.
     let policy = format!(
         "D:P(A;{inherited};FA;;;SY)(A;{inherited};FA;;;BA)(A;{inherited};{rights};;;{sid})"
     );

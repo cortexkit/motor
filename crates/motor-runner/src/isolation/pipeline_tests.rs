@@ -142,7 +142,8 @@ fn recorded_pipelines_keep_output_and_exit_code_and_only_the_command_sees_the_re
 #[test]
 fn the_recorder_reaches_a_unit_through_its_shell_and_read_only_tools_alone() {
     use std::os::unix::fs::PermissionsExt;
-    // Every shape of a durable job shell runs the command exactly once.
+    // With and without compile-cache statistics, and with and without a setup
+    // warning already in stderr, the shell runs the command exactly once.
     let mut unit = Unit::new();
     for cached in [true, false] {
         for warnings in ["", "a setup warning\n"] {

@@ -62,7 +62,12 @@ creates, and `node_modules` directories prepared by the runner stay writable. A 
 stays writable so it can be regenerated and returned. Tracked symlinks are not
 sealed. Renaming a parent folder is still possible: a command can move it aside
 and create replacement files under the old path; `workspace_changes` reports
-those changes. Windows and macOS do not yet provide this protection.
+those changes. Windows and macOS jobs get the same protection by other means. On
+macOS the host marks the workspace's files immutable before the VM starts, and
+siblings are read-only shares. On Windows the guest agent denies the job account
+writes and deletion through file permissions, in the workspace and in siblings.
+On both, snapshot files below a `node_modules` folder stay writable; on macOS so
+do those below a `target` folder.
 Compile-cache fill builds are not sealed: they build trusted default-branch
 commits rather than uploaded job snapshots.
 

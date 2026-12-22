@@ -30,6 +30,7 @@
 <RUNTIME>/output/stderr:/motor-output/stderr
 <RUNTIME>/output/exit:/motor-output/exit
 <RUNTIME>/output/cache-stats:/motor-output/cache-stats
+<RUNTIME>/output/pipestatus:/motor-output/pipestatus
 == gitconfig
 [safe]
 	directory = <SCRATCH>/workspace

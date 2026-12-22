@@ -46,7 +46,9 @@ env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
   pair. In particular the original Cargo root equals the private job Cargo
   root, so both ends of its two binds carry the same placeholder. No mount
   entries are added, filtered or sorted after planning. The committed bytes
-  remain those captured from the original production revision.
+  remain those captured from the original production revision, except for one
+  added line: `/motor-output/pipestatus`, the output file for a pipeline's exit
+  codes, which has nothing to do with path mapping.
 - `hello.json` and `hello-snapshot.json`: server Hello payloads from real Unix
   socket sessions, with all client capabilities offered, in legacy and sibling
   snapshot modes. The existing portable snapshot configuration avoids needing
