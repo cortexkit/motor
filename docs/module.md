@@ -962,6 +962,34 @@ started is never sent again. If `ck motor run` loses its connection because
 ck-motor restarted, it waits up to 60 seconds for ck-motor to return and
 reattaches. If that fails, it prints the attach command.
 
+A hosted job on any platform also goes back to the queue when its upload is cut
+while ck-motor keeps running. The runner must prove that nothing started: its
+terminal is `transfer_interrupted` with `ran: none`. A lost connection alone
+proves nothing, and ck-motor then only reattaches. The job keeps its ID, its
+place in the queue, its captured snapshot and its original queue-wait budget,
+and the previous booking is finished or released first or alongside. The stream
+carries no second `Accepted`. Progress returns to `placement_wait` with
+`upload was cut; asking for a server again`, and `exec.status` reports the job
+as `queued`, waiting on the same text. This happens at most twice for one job,
+and ck-motor restarts keep the count. After that, or if the queue-wait budget
+has run out or the snapshot cannot be read, the caller receives the runner's
+refusal unchanged. A cancelled job is never queued again. Tests
+(`crates/motor-module/src/motor/cut_upload_tests.rs`):
+`cut_upload_is_rebooked_in_place_and_accepted_once`,
+`cut_boat_upload_finishes_the_old_booking_before_the_new_lease`,
+`third_cut_upload_delivers_the_runners_refusal`,
+`cut_upload_count_survives_a_restart`,
+`cut_upload_delivers_the_refusal_when_the_queue_budget_runs_out`,
+`cut_upload_without_proof_is_not_resubmitted`,
+`cancel_during_a_cut_upload_never_books_again` and
+`cancel_while_waiting_to_book_again_ends_cancelled`.
+
+When the SSH tunnel to an overflow sandbox ends and ck-motor did not close it,
+ck-motor logs one `SSH tunnel ended` warning with the job ID, ssh's exit status
+and its last error line, without addresses, users or file paths. Tests:
+`lost_tunnel_logs_its_exit_and_last_error_without_blocking_on_stderr`,
+`closing_the_tunnel_stops_ssh_without_a_log_line`.
+
 The route that submitted the job can still attach, check and cancel without a secret. A new
 direct route sends `direct_secret` beside `op` and `params` in ck-motor's JSON
 envelope. The first live direct submission record alone carries a `direct_job`

@@ -34,6 +34,9 @@ pub(crate) struct Boat {
     pub attach_gate: tokio::sync::watch::Sender<bool>,
     pub attach_outcome: Arc<Mutex<Outcome>>,
     pub disconnect_replay: Arc<AtomicBool>,
+    /// Accept this many more Runs, then drop each connection after the first
+    /// chunk of its upload. An attach learns that nothing started.
+    pub cut_uploads: Arc<AtomicUsize>,
     _http: Http,
     _host: JoinHandle<()>,
 }
@@ -76,6 +79,9 @@ impl Boat {
         let replay_outcome = attach_outcome.clone();
         let disconnect_replay = Arc::new(AtomicBool::new(false));
         let close_replay = disconnect_replay.clone();
+        let cut_uploads = Arc::new(AtomicUsize::new(0));
+        let cuts = cut_uploads.clone();
+        let cut_jobs = Arc::new(Mutex::new(std::collections::HashSet::<Uuid>::new()));
         let task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = host.accept().await {
                 let runs = run_count.clone();
@@ -89,6 +95,8 @@ impl Boat {
                 let mut replay_gate = replay_gate.clone();
                 let replay_outcome = replay_outcome.clone();
                 let close_replay = close_replay.clone();
+                let cuts = cuts.clone();
+                let cut_jobs = cut_jobs.clone();
                 tokio::spawn(async move {
                     let Ok(motor_lease::Prelude::LeaseHello {
                         token,
@@ -165,8 +173,15 @@ impl Boat {
                     while let Ok(Some(frame)) = read_frame_async(&mut socket).await {
                         match frame {
                             Frame::Heartbeat { .. } => {}
-                            Frame::Have { repositories, .. } => {
+                            Frame::Have {
+                                mut repositories, ..
+                            } => {
                                 // Claim all candidate commits so no bundle upload is needed.
+                                if cuts.load(Ordering::SeqCst) > 0 {
+                                    for repository in &mut repositories {
+                                        repository.commits.clear();
+                                    }
+                                }
                                 write_frame_async(
                                     &mut socket,
                                     &Frame::HaveReply {
@@ -182,6 +197,27 @@ impl Boat {
                                 runs.fetch_add(1, Ordering::SeqCst);
                                 ran.lock().unwrap().insert(id);
                                 if drop_run {
+                                    return;
+                                }
+                                if cuts
+                                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                        n.checked_sub(1)
+                                    })
+                                    .is_ok()
+                                {
+                                    cut_jobs.lock().unwrap().insert(id);
+                                    write_frame_async(
+                                        &mut socket,
+                                        &Frame::Accepted(Accepted::new(id, 0)),
+                                    )
+                                    .await
+                                    .unwrap();
+                                    while let Ok(Some(frame)) = read_frame_async(&mut socket).await
+                                    {
+                                        if matches!(frame, Frame::BundleChunk { .. }) {
+                                            break;
+                                        }
+                                    }
                                     return;
                                 }
                                 if hold_run.load(Ordering::SeqCst) {
@@ -235,6 +271,22 @@ impl Boat {
                                 assert_eq!(claims.purpose, Purpose::Attach);
                                 frames.lock().unwrap().push(Frame::Attach(request.clone()));
                                 attaches.fetch_add(1, Ordering::SeqCst);
+                                if cut_jobs.lock().unwrap().contains(&id) {
+                                    let terminal = TerminalRecord::new(
+                                        id,
+                                        Outcome::RefusedBeforeStart {
+                                            reason: RefusalReason::TransferInterrupted,
+                                        },
+                                        0,
+                                        0,
+                                        0,
+                                    )
+                                    .with_ran(Ran::None);
+                                    write_frame_async(&mut socket, &Frame::Terminal(terminal))
+                                        .await
+                                        .unwrap();
+                                    return;
+                                }
                                 if close_replay.load(Ordering::SeqCst) {
                                     return;
                                 }
@@ -374,6 +426,7 @@ impl Boat {
             attach_gate,
             attach_outcome,
             disconnect_replay,
+            cut_uploads,
             _http: http,
             _host: task,
         }

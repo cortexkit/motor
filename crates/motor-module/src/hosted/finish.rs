@@ -192,7 +192,7 @@ impl Client {
         storage: &Storage,
         retire_unstarted: bool,
     ) -> std::io::Result<()> {
-        tracing::info!(job_id = %id, step = "finish", cause = "no Run frame sent", "Boat never-ran cleanup requested");
+        tracing::info!(job_id = %id, step = "finish", cause = "the command never started", "Boat never-ran cleanup requested");
         storage.hosted_update(id, |state| {
             if !state.finish_done && state.pending_finish.is_none() {
                 state.pending_finish = Some(Finish {

@@ -1942,7 +1942,12 @@ impl QueueDisplay {
             return;
         }
         self.last = Some(key);
-        if waiting == crate::hosted::RECONNECTING_LABEL {
+        if [
+            crate::hosted::RECONNECTING_LABEL,
+            crate::hosted::CUT_UPLOAD_LABEL,
+        ]
+        .contains(&waiting)
+        {
             // Not a queue position: ck-motor lost the server connection while
             // the job waited there, and the job keeps its place meanwhile.
             self.announced = true;

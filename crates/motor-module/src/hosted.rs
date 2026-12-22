@@ -137,6 +137,11 @@ pub struct HostedJobState {
     /// booking is unsent; this field preserves why it is waiting after restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) runner_full_rebook: bool,
+    /// How often this job went back to the queue because its upload was cut
+    /// while ck-motor kept running. Older clients ignore the field and can drop
+    /// it on rollback, which only allows the job more attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload_rebooks: Option<u8>,
     #[serde(default)]
     pub(crate) finish_done: bool,
     #[serde(default)]
@@ -258,9 +263,15 @@ impl HostedJobState {
     }
 
     pub(crate) fn can_recover_sent_upload(&self) -> bool {
-        self.run_delivery == RunDelivery::RecoveredSent
-            && self.started_at_ms.is_none()
-            && (self.terminal.is_none() || self.awaiting_cancel_terminal())
+        self.started_at_ms.is_none()
+            && match self.run_delivery {
+                // An acknowledged cancel owns the outcome of a job this process sent.
+                RunDelivery::Sent => self.terminal.is_none(),
+                RunDelivery::RecoveredSent => {
+                    self.terminal.is_none() || self.awaiting_cancel_terminal()
+                }
+                _ => false,
+            }
     }
 
     pub(crate) fn interrupted_upload(&self, terminal: &TerminalRecord) -> bool {
@@ -605,6 +616,9 @@ pub(crate) const WORKSPACE_BUSY_LABEL: &str = "an earlier job on this checkout";
 /// Status `waiting_on` while ck-motor has lost its host connection for a
 /// placed job and keeps reopening it.
 pub(crate) const RECONNECTING_LABEL: &str = "reconnecting to the server";
+/// Status `waiting_on` and progress detail while a job waits for a server
+/// again because its upload was cut before the command started.
+pub(crate) const CUT_UPLOAD_LABEL: &str = "upload was cut; asking for a server again";
 fn bounded_provisioning_retry_ms(ms: u64) -> u64 {
     ms.clamp(MIN_PROVISIONING_RETRY_MS, MAX_PROVISIONING_RETRY_MS)
 }
@@ -1332,6 +1346,8 @@ enum LeaseDeadline<'a> {
 
 enum RebookCause<'a> {
     Restart,
+    /// The runner proved that an upload was cut before the command started.
+    CutUpload,
     ConnectCapacity(&'a str),
     RunnerFull(&'a str),
 }
@@ -1861,7 +1877,7 @@ impl Client {
         storage
             .hosted_update(id, |state| state.lease(&lease))
             .map_err(|_| Error::Broker)?;
-        self.connect(runner_id, &lease, &key, motor_lease::Purpose::Attach)
+        self.connect(id, runner_id, &lease, &key, motor_lease::Purpose::Attach)
             .await
             .map_err(|failure| {
                 tracing::info!(job_id = %id, code = failure.error.code(), step = failure.step,
@@ -2150,7 +2166,7 @@ impl Client {
                 "hosted connect started");
             self.progress.hosted_connect(state.workspace_slot);
             let connected = self
-                .while_placing(self.connect(runner_id, &lease, &key, motor_lease::Purpose::Run))
+                .while_placing(self.connect(id, runner_id, &lease, &key, motor_lease::Purpose::Run))
                 .await?;
             match &connected {
                 Ok(_) => tracing::info!(job_id = %id, attempt, "hosted connect succeeded"),
@@ -2284,7 +2300,9 @@ impl Client {
         self.rebook(id, &mut body, storage, false, RebookCause::RunnerFull(host))
     }
 
-    pub(crate) async fn rebook_after_restart(
+    /// Settles the previous booking of a job that provably never started and
+    /// gives the job a fresh one under the same queue key.
+    pub(crate) async fn rebook_never_started(
         &self,
         id: Uuid,
         storage: &Storage,
@@ -2357,7 +2375,12 @@ impl Client {
             .lease_queue_key
             .clone()
             .or_else(|| Some(id.to_string()));
-        self.rebook(id, &mut body, storage, settled, RebookCause::Restart)
+        let cause = if self.route.run_delivery == RunDelivery::Sent {
+            RebookCause::CutUpload
+        } else {
+            RebookCause::Restart
+        };
+        self.rebook(id, &mut body, storage, settled, cause)
     }
 
     fn rebook(
@@ -2388,8 +2411,13 @@ impl Client {
                 }
                 s.lease_request = Some(body.clone());
                 s.lease_queue_key.clone_from(&body.queue_key);
-                if matches!(cause, RebookCause::Restart) {
+                if matches!(cause, RebookCause::Restart | RebookCause::CutUpload) {
                     s.placement_attempts = 0;
+                }
+                if matches!(cause, RebookCause::CutUpload) {
+                    // Settling the old booking may have found its sandbox gone.
+                    // That code must not describe the next booking.
+                    s.hosted_code = None;
                 }
                 // A fresh booking did not lose its connection in the restart.
                 s.run_delivery = RunDelivery::Unsent;
@@ -2415,7 +2443,8 @@ impl Client {
                 host, "hosted capacity refusal; re-booking");
         } else {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
-                "re-booking hosted job after restart");
+                cause = if matches!(cause, RebookCause::CutUpload) { "cut upload" } else { "restart" },
+                "re-booking hosted job that never started");
         }
         Ok(())
     }
@@ -2639,8 +2668,10 @@ impl Client {
             }
         }
     }
+    /// `job` is the caller's job ID, for logs; `id` is the current booking's.
     async fn connect(
         &self,
+        job: Uuid,
         id: Uuid,
         lease: &Lease,
         key: &SigningKey,
@@ -2660,7 +2691,7 @@ impl Client {
             let claims = tls::claims(id, lease, key, purpose)
                 .map_err(|e| tls::ConnectFailure::at("claims", e))?;
             tokio::time::timeout(Duration::from_secs(60), async {
-                let pipe = ssh::connect(lease, key)
+                let pipe = ssh::connect(job, lease, key)
                     .await
                     .map_err(|e| tls::ConnectFailure::at("ssh", e))?;
                 tls::authenticate(pipe, lease, key, &claims).await

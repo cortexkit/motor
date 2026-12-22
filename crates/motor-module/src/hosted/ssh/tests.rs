@@ -158,7 +158,9 @@ async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
     });
     let runtime = Runtime::new(&key).unwrap();
     let root = runtime.root.clone();
-    let mut pipe = connect_runtime(&lease, runtime).await.unwrap();
+    let mut pipe = connect_runtime(Uuid::nil(), &lease, runtime, Command::new("ssh"))
+        .await
+        .unwrap();
     pipe.write_all(b"echo").await.unwrap();
     let mut bytes = [0; 4];
     pipe.read_exact(&mut bytes).await.unwrap();
@@ -172,7 +174,9 @@ async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
     let runtime = Runtime::new(&key).unwrap();
     let root = runtime.root.clone();
     assert_eq!(
-        connect_runtime(&lease, runtime).await.err(),
+        connect_runtime(Uuid::nil(), &lease, runtime, Command::new("ssh"))
+            .await
+            .err(),
         Some(Error::SshKey)
     );
     assert!(!root.exists());
@@ -201,4 +205,126 @@ fn cloud_boat_requester_openssh_public_key_matches_client_identity() {
         identity.public_key().to_openssh().unwrap(),
         vector["requester"]["openssh"].as_str().unwrap()
     );
+}
+
+/// Opens a tunnel through a fake ssh that runs `script`, with `$DIR` set to
+/// the tunnel's private folder. The test holds the far end of the forward.
+async fn fake_tunnel(job: Uuid, script: &str) -> (Pipe, UnixStream, PathBuf) {
+    let runtime = Runtime::new(&SigningKey::from_bytes(&[6; 32])).unwrap();
+    let root = runtime.root.clone();
+    let listener = tokio::net::UnixListener::bind(root.join("forward")).unwrap();
+    let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+    let lease = serde_json::from_value(serde_json::json!({
+        "provider":"boat", "ssh":{"endpoint":"192.0.2.7:2222","host_key":key,"user":"boatuser"}, "runner_port":7000,
+        "lease_id":"fixture", "job_id":job, "placement":{"host":"boat:test", "vm":"test"},
+        "job_token":"unused", "token_expires_at_ms":u64::MAX, "max_s":30,"reserved_vcpu_ms":60000
+    }))
+    .unwrap();
+    let mut ssh = Command::new("/bin/sh");
+    ssh.env("DIR", &root).args(["-c", script, "ssh"]);
+    let pipe = connect_runtime(job, &lease, runtime, ssh).await.unwrap();
+    let (far, _) = listener.accept().await.unwrap();
+    (pipe, far, root)
+}
+
+async fn logged(logs: &crate::logging::Captured, expected: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(line) = logs.text().lines().find(|line| line.contains(expected)) {
+                return line.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {expected:?} in {}", logs.text()))
+}
+
+#[tokio::test]
+async fn lost_tunnel_logs_its_exit_and_last_error_without_blocking_on_stderr() {
+    let logs = crate::logging::Captured::default();
+    let _guard = crate::logging::scoped(logs.clone());
+    // The caller may see the broken connection before ssh has exited.
+    for drop_pipe_first in [false, true] {
+        let job = Uuid::now_v7();
+        // Far more error output than a pipe holds. An unread pipe would keep
+        // this ssh from ever reaching its exit, which it does once "written"
+        // or the whole folder is gone.
+        let (mut pipe, far, root) = fake_tunnel(
+            job,
+            r#"yes "debug noise" | head -c 1000000 >&2
+            touch "$DIR/written"
+            while [ -e "$DIR/written" ]; do sleep 0.02; done
+            echo "Load key $DIR/identity: boatuser@192.0.2.7 port 2222:" \
+                "Timeout, server 192.0.2.7 not responding." >&2
+            exit 255"#,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !root.join("written").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ssh must not block on its error output");
+        assert!(!logs.text().contains(&job.to_string()));
+        fs::remove_file(root.join("written")).unwrap();
+        drop(far);
+        assert_eq!(pipe.read(&mut [0; 1]).await.unwrap(), 0);
+        let held = (!drop_pipe_first).then_some(pipe);
+        let line = logged(&logs, &job.to_string()).await;
+        assert!(line.contains("WARN") && line.contains("SSH tunnel ended"));
+        assert!(line.contains("exit status: 255"), "{line}");
+        assert!(
+            line.contains("Timeout, server *** not responding."),
+            "{line}"
+        );
+        for secret in ["192.0.2.7", "2222", "boatuser", "motor-boat-", "identity"] {
+            assert!(!line.contains(secret), "{secret}: {line}");
+        }
+        assert_eq!(logs.text().matches(&job.to_string()).count(), 1);
+        drop(held);
+    }
+}
+
+#[tokio::test]
+async fn closing_the_tunnel_stops_ssh_without_a_log_line() {
+    let logs = crate::logging::Captured::default();
+    let _guard = crate::logging::scoped(logs.clone());
+    let (pipe, _far, root) = fake_tunnel(
+        Uuid::now_v7(),
+        r#"echo $$ > "$DIR/pid.tmp"; mv "$DIR/pid.tmp" "$DIR/pid"; exec sleep 600"#,
+    )
+    .await;
+    let pid = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(pid) = fs::read_to_string(root.join("pid")) {
+                return pid.trim().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(pipe);
+    assert!(!root.exists());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // Signal 0 only checks that the process still exists.
+        while std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closing the tunnel must stop ssh");
+    assert!(!logs.text().contains("SSH tunnel ended"), "{}", logs.text());
 }

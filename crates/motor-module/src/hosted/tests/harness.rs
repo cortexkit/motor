@@ -81,6 +81,10 @@ pub enum Behavior {
     /// the live connection after `UNKNOWN_WALL_MS`, with no detail, as
     /// motor-runner does.
     UnknownTerminal,
+    /// Accept this many Runs, wait for `run_gate`, then drop each connection
+    /// after the first chunk of its upload. Later Runs find the bundles on the
+    /// host and exit 0. The proof decides what an Attach learns about a cut Run.
+    CutUploads(usize, CutProof),
     /// Attach stays quiet until `run_gate` opens, then sends output and terminal.
     QuietAttach,
     /// Retains a multi-megabyte stream for inclusive cursor rewind tests.
@@ -90,6 +94,42 @@ pub enum Behavior {
     StatusTerminal,
     StatusTerminalRetry,
     StatusTerminalRefused,
+}
+
+/// What the host reports about a Run whose upload it cut.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CutProof {
+    /// Nothing started, or `cancelled` if a Cancel arrived first.
+    NotStarted,
+    /// Nothing started, even when a Cancel arrived first.
+    NotStartedDespiteCancel,
+    /// The upload was cut, without saying whether anything started.
+    Unstated,
+    /// Every attach connection drops without an answer.
+    Silent,
+}
+
+pub const CUT_DETAIL: &str = "bundle upload stream ended before completion";
+
+fn cut_terminal(id: Uuid, proof: CutProof, cancelled: bool) -> TerminalRecord {
+    if cancelled && proof == CutProof::NotStarted {
+        return TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None);
+    }
+    let terminal = TerminalRecord::new(
+        id,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::TransferInterrupted,
+        },
+        0,
+        0,
+        0,
+    )
+    .with_refusal_detail(CUT_DETAIL);
+    if proof == CutProof::Unstated {
+        terminal
+    } else {
+        terminal.with_ran(Ran::None)
+    }
 }
 
 impl Behavior {
@@ -595,7 +635,10 @@ impl Harness {
                                                             | Behavior::RefuseFirstRun(_)
                                                             | Behavior::InterruptedAttach
                                                             | Behavior::UnknownTerminal
-                                                    ) {
+                                                            | Behavior::CutUploads(..)
+                                                    ) || matches!(behavior, Behavior::CutUploads(cuts, _)
+                                                        if runs.load(Ordering::SeqCst) < cuts)
+                                                    {
                                                         r.commits.clear();
                                                     }
                                                     r
@@ -641,6 +684,28 @@ impl Harness {
                                         .unwrap();
                                         return;
                                     }
+                                    if matches!(behavior, Behavior::CutUploads(cuts, _) if attempt < cuts)
+                                    {
+                                        let mut accepted = Accepted::new(id, 0);
+                                        accepted.network = run.network;
+                                        accepted.platform = vm_platform(&claims.platform);
+                                        motor_protocol::write_frame_async(
+                                            &mut tls,
+                                            &Frame::Accepted(accepted),
+                                        )
+                                        .await
+                                        .unwrap();
+                                        let mut gate = run_gate.subscribe();
+                                        let _ = gate.wait_for(|open| *open).await;
+                                        while let Ok(Some(frame)) =
+                                            motor_protocol::read_frame_async(&mut tls).await
+                                        {
+                                            if matches!(frame, Frame::BundleChunk { .. }) {
+                                                break;
+                                            }
+                                        }
+                                        return;
+                                    }
                                     if matches!(behavior, Behavior::SettleThenDrop) {
                                         settle_then_drop(&mut tls, &broker, &claims, run.network)
                                             .await;
@@ -658,6 +723,7 @@ impl Harness {
                                             | Behavior::RefuseFirstRun(_)
                                             | Behavior::InterruptedAttach
                                             | Behavior::UnknownTerminal
+                                            | Behavior::CutUploads(..)
                                     ) {
                                         let mut accepted = Accepted::new(id, 0);
                                         accepted.network = run.network;
@@ -672,9 +738,13 @@ impl Harness {
                                                     0,
                                                 )
                                             } else {
+                                                let code = match behavior {
+                                                    Behavior::CutUploads(..) => 0,
+                                                    _ => 23,
+                                                };
                                                 TerminalRecord::new(
                                                     id,
-                                                    Outcome::Exit { code: 23 },
+                                                    Outcome::Exit { code },
                                                     0,
                                                     0,
                                                     0,
@@ -710,6 +780,7 @@ impl Harness {
                                             Behavior::CompleteRun
                                                 | Behavior::RefuseFirstRun(_)
                                                 | Behavior::InterruptedAttach
+                                                | Behavior::CutUploads(..)
                                         ) {
                                             // The job has ended, so free its capacity before
                                             // waiting for the client to consume its final frames.
@@ -736,11 +807,41 @@ impl Harness {
                                     )
                                     .await
                                     .unwrap();
+                                    if matches!(behavior, Behavior::CutUploads(..)) {
+                                        // The client asks for the result on
+                                        // the connection that carried Cancel.
+                                        continue;
+                                    }
                                     return;
                                 }
                                 Frame::Attach(attach) => {
                                     timeline
                                         .mark(format!("host Attach from_seq={}", attach.from_seq));
+                                    if let Behavior::CutUploads(_, proof) = behavior {
+                                        if proof == CutProof::Silent {
+                                            return;
+                                        }
+                                        let cancelled = frames.lock().unwrap().iter().any(
+                                            |frame| matches!(frame, Frame::Cancel(c) if c.job_id == id),
+                                        );
+                                        let settled = Frame::HostedTerminal(HostedTerminal {
+                                            job_id: id,
+                                            placement: format!("first_party/{host_id}"),
+                                            billed_vcpu_ms: 0,
+                                            max_runtime_s: claims.max_s,
+                                        });
+                                        for frame in [
+                                            Frame::Terminal(cut_terminal(id, proof, cancelled)),
+                                            settled,
+                                        ] {
+                                            // A client that books again closes
+                                            // the connection at the terminal.
+                                            let _ =
+                                                motor_protocol::write_frame_async(&mut tls, &frame)
+                                                    .await;
+                                        }
+                                        continue;
+                                    }
                                     if matches!(behavior, Behavior::InterruptedAttach)
                                         && runs.load(Ordering::SeqCst) == 0
                                     {

@@ -26,6 +26,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// How often one job may return to the queue after its upload was cut while
+/// ck-motor kept running.
+const MAX_UPLOAD_REBOOKS: u8 = 2;
 // Keep routing and local refusal history for at least the runner's replay horizon,
 // starting at successful terminal delivery or the caller's latest access.
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
@@ -192,6 +195,31 @@ impl Job {
                 .as_ref()
                 .and_then(|r| r["interrupted_upload"].as_bool())
                 == Some(true)
+    }
+    /// Whether the runner's `terminal` sends this job back to the queue instead
+    /// of ending it. The terminal must prove that nothing started. A restart of
+    /// ck-motor cut the upload itself, so it always recovers. An upload cut
+    /// while ck-motor kept running recovers a limited number of times, within
+    /// the queue-wait budget, and never against the caller's cancel.
+    pub(crate) fn rebooks_cut_upload(&self, terminal: &TerminalRecord, now: u64) -> bool {
+        let Some(route) = self
+            .hosted_route_ref()
+            .filter(|route| route.interrupted_upload(terminal))
+        else {
+            return false;
+        };
+        if route.run_delivery == crate::hosted::RunDelivery::RecoveredSent {
+            return true;
+        }
+        let Some(resume) = &self.resume else {
+            return false;
+        };
+        !self.pending_cancel
+            && route.upload_rebooks.unwrap_or(0) < MAX_UPLOAD_REBOOKS
+            && !resume["capture"].is_null()
+            && resume["submitted_at_ms"].as_u64().is_some_and(|submitted| {
+                now.saturating_sub(submitted) < self.queue_wait_limit_s.saturating_mul(1000)
+            })
     }
     pub(crate) fn hosted_complete(&self) -> bool {
         self.hosted_route().is_some() && self.hosted_booking_complete()
@@ -1109,9 +1137,21 @@ impl Storage {
             },
         )
     }
+    /// Saves the proof that this job's upload was cut before the command
+    /// started, so a crash before the new booking still recovers the job.
     pub(crate) fn save_interrupted_upload(&self, id: Uuid) -> io::Result<()> {
         self.update(|state| {
             let job = Arc::make_mut(state.jobs.get_mut(&id).expect("recovered job exists"));
+            if !job.interrupted_upload() {
+                if let Some(route) = job
+                    .hosted
+                    .as_mut()
+                    .filter(|route| route.run_delivery == crate::hosted::RunDelivery::Sent)
+                {
+                    let count = route.upload_rebooks.unwrap_or(0);
+                    route.upload_rebooks = Some(count.saturating_add(1));
+                }
+            }
             if let Some(resume) = job
                 .resume
                 .as_mut()
@@ -1123,24 +1163,47 @@ impl Storage {
     }
 
     pub(crate) fn settle_restart(&self, id: Uuid, cause: &str) -> io::Result<TerminalRecord> {
+        let refusal = TerminalRecord::new(
+            id,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::LostToRestart,
+            },
+            0,
+            0,
+            0,
+        )
+        .with_refusal_detail(crate::motor::bounded_detail(cause.to_owned()));
+        self.settle_never_started(id, refusal)
+    }
+    /// Ends a job that could not go back to the queue with the refusal its
+    /// runner sent when the upload was cut.
+    pub(crate) fn settle_cut_upload(
+        &self,
+        id: Uuid,
+        refusal: TerminalRecord,
+    ) -> io::Result<TerminalRecord> {
+        let terminal = self.settle_never_started(id, refusal)?;
+        if let Outcome::RefusedBeforeStart { reason } = &terminal.outcome {
+            let code =
+                crate::hosted::runner_refusal_code(reason, terminal.refusal_detail.as_deref());
+            self.hosted_update(id, |route| route.hosted_code = Some(code))?;
+        }
+        Ok(terminal)
+    }
+    fn settle_never_started(
+        &self,
+        id: Uuid,
+        refusal: TerminalRecord,
+    ) -> io::Result<TerminalRecord> {
         let mut result = None;
         self.update(|state| {
             let job = Arc::make_mut(state.jobs.get_mut(&id).expect("recovered job exists"));
-            let mut terminal = if job.pending_cancel {
+            let terminal = if job.pending_cancel {
                 TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0)
             } else {
-                TerminalRecord::new(
-                    id,
-                    Outcome::RefusedBeforeStart {
-                        reason: RefusalReason::LostToRestart,
-                    },
-                    0,
-                    0,
-                    0,
-                )
-                .with_refusal_detail(crate::motor::bounded_detail(cause.to_owned()))
-            };
-            terminal = terminal.with_ran(Ran::None);
+                refusal
+            }
+            .with_ran(Ran::None);
             if let Some(route) = job.hosted.as_mut() {
                 route.terminal = Some(terminal.clone());
                 route.hosted_no_fallback = true;
