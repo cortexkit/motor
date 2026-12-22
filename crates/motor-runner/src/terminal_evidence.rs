@@ -9,6 +9,7 @@ pub(crate) struct ExecutionEvidence {
     max_events: Option<u64>,
     oom: Option<u64>,
     oom_kill: Option<u64>,
+    memory_stall_usec: Option<u64>,
     cpu_usage_usec: Option<u64>,
     cpu_nr_throttled: Option<u64>,
     cpu_throttled_usec: Option<u64>,
@@ -147,6 +148,7 @@ impl ExecutionEvidence {
                 self.cpu_throttled_usec = count("throttled_usec ").or(self.cpu_throttled_usec);
             }
             let pressure = |name| pressure_some_total(&fs::read_to_string(group.join(name)).ok()?);
+            self.memory_stall_usec = pressure("memory.pressure").or(self.memory_stall_usec);
             self.cpu_stall_usec = pressure("cpu.pressure").or(self.cpu_stall_usec);
             self.io_stall_usec = pressure("io.pressure").or(self.io_stall_usec);
         }
@@ -174,6 +176,29 @@ impl ExecutionEvidence {
                 .any(|v| v.bytes == Some(0) || v.inodes == Some(0))
     }
 
+    fn memory_stall_detail(&self, run_ms: u64, vcpus: u32) -> Option<String> {
+        let stall_usec = self.memory_stall_usec?;
+        if stall_usec < 60_000_000 {
+            return None;
+        }
+        let percent = (100 * u128::from(stall_usec))
+            .checked_div(1000 * u128::from(run_ms))?
+            .min(100);
+        if percent < 20 {
+            return None;
+        }
+        let mib = |bytes: u64| bytes / (1 << 20);
+        let figures = match (self.peak.map(mib), self.limit.map(mib)) {
+            (Some(peak), Some(limit)) => format!(" (peak {peak} MiB, limit {limit} MiB)"),
+            (Some(peak), None) => format!(" (peak {peak} MiB)"),
+            (None, Some(limit)) => format!(" (limit {limit} MiB)"),
+            (None, None) => String::new(),
+        };
+        // The broker chooses a server and knows its per-job maximum; the runner
+        // should not guess a size.
+        Some(format!("the job waited for memory during {percent}% of its run{figures}; ask for more memory (linux,{vcpus}c,<N>gb) or run less at once"))
+    }
+
     fn detail(&self) -> String {
         let hit = if self.max_events.is_some_and(|n| n > 0)
             || self
@@ -186,9 +211,9 @@ impl ExecutionEvidence {
             self.max_events.map(|_| false)
         };
         let millis = |usec: Option<u64>| value(usec.map(|n| n / 1000));
-        format!("memory.peak={} memory.max={} memory.max_hit={} memory.events[last_available,max={},oom={},oom_kill={}] cpu[usage_ms={},throttled={},throttled_ms={},stall_ms={}] io[stall_ms={}] machine[steal_permille_since_boot={}] ExecMainCode={} ExecMainStatus={} workspace[free_bytes={},free_inodes={}] runner_state[free_bytes={},free_inodes={}]",
+        format!("memory.peak={} memory.max={} memory.max_hit={} memory.events[last_available,max={},oom={},oom_kill={}] memory[stall_ms={}] cpu[usage_ms={},throttled={},throttled_ms={},stall_ms={}] io[stall_ms={}] machine[steal_permille_since_boot={}] ExecMainCode={} ExecMainStatus={} workspace[free_bytes={},free_inodes={}] runner_state[free_bytes={},free_inodes={}]",
             value(self.peak), value(self.limit), value(hit), value(self.max_events), value(self.oom), value(self.oom_kill),
-            millis(self.cpu_usage_usec), value(self.cpu_nr_throttled), millis(self.cpu_throttled_usec),
+            millis(self.memory_stall_usec), millis(self.cpu_usage_usec), value(self.cpu_nr_throttled), millis(self.cpu_throttled_usec),
             millis(self.cpu_stall_usec), millis(self.io_stall_usec), value(self.steal_permille_since_boot),
             value(self.main_code), value(self.main_status), value(self.workspace.bytes), value(self.workspace.inodes), value(self.state.bytes), value(self.state.inodes))
     }
@@ -196,6 +221,8 @@ impl ExecutionEvidence {
 
 impl Runner {
     pub(crate) fn execution_evidence(&self, job: &Job) -> ExecutionEvidence {
+        // The live unit monitor caps its polling delay at one second. Keep its
+        // last counters if a stop removes the cgroup before this read.
         let mut evidence = job.execution_evidence.clone().unwrap_or_default();
         #[cfg(any(target_os = "linux", test))]
         if !self.core.config.windows_instance()
@@ -227,6 +254,41 @@ impl Runner {
             VolumeEvidence::read(&crate::caller_path::evidence_volume(&self.core.config, job));
         evidence.state = VolumeEvidence::read(&self.core.trees.state);
         evidence
+    }
+
+    pub(super) fn output_memory_stall(
+        &self,
+        job: &Job,
+        evidence: &ExecutionEvidence,
+        ended_ms: u64,
+        oom_stopped: bool,
+    ) {
+        if oom_stopped {
+            return;
+        }
+        let Some(detail) = job.started_ms.and_then(|start| {
+            evidence.memory_stall_detail(ended_ms.saturating_sub(start), job.weight)
+        }) else {
+            return;
+        };
+        // Job output need not end in a newline. Keep the runner's note on its
+        // own line, and never retire command output to make room for it.
+        let line = format!("\nrunner: {detail}\n");
+        let id = job.id;
+        let log = self.job_log(id);
+        let write = log.write_for_output();
+        let stream = OutputStream::Stderr;
+        let used = self.core.inner.lock().unwrap().jobs[&id].output_bytes;
+        let pending =
+            log.output_streams.lock().unwrap()[Self::output_stream_index(&stream)].pending_len();
+        if pending != 0 || used.saturating_add(line.len() as u64) > REPLAY_BYTES {
+            return;
+        }
+        // Sequence the note before publishing the terminal, once per finish
+        // even if the terminal save has to be retried.
+        if let Err(error) = self.output_at_locked(id, stream, line.as_bytes(), None, &log, &write) {
+            tracing::warn!(job_id = %id, %error, "memory stall detail could not be appended to job output");
+        }
     }
 
     pub(crate) fn explained_terminal(
@@ -338,6 +400,7 @@ mod tests {
         for (name, contents) in [
             ("memory.peak", "12500000000"),
             ("memory.max", "12500000000"),
+            ("memory.pressure", "some avg10=1.00 total=9000\n"),
             (
                 "memory.events",
                 "low 0\nhigh 0\nmax 53\noom 2\noom_kill 1\noom_group_kill 0\n",
@@ -362,6 +425,13 @@ mod tests {
             "ControlGroup=/motor-job.service\nExecMainCode=0\nExecMainStatus=0\n",
             scratch.path(),
         );
+        assert!(evidence.detail().contains("memory[stall_ms=9]"));
+        fs::write(
+            group.join("memory.pressure"),
+            "full avg10=0.00 total=8000\nsome avg10=41.00 total=123456789\n",
+        )
+        .unwrap();
+        evidence.unit("ControlGroup=/motor-job.service\n", scratch.path());
         fs::remove_dir_all(&group).unwrap();
         for control_group in ["/motor-job.service", ""] {
             evidence.unit(
@@ -374,7 +444,7 @@ mod tests {
             assert!(detail.contains("memory.max_hit=true"), "{detail}");
             assert!(
                 detail.contains(concat!(
-                    "max=53,oom=2,oom_kill=1] ",
+                    "max=53,oom=2,oom_kill=1] memory[stall_ms=123456] ",
                     "cpu[usage_ms=1250,throttled=23,throttled_ms=175,stall_ms=42] ",
                     "io[stall_ms=575] machine[steal_permille_since_boot=unavailable] ",
                     "ExecMainCode=2 ExecMainStatus=9",
@@ -390,17 +460,24 @@ mod tests {
         let group = scratch.path().join("motor-job.service");
         fs::create_dir(&group).unwrap();
         let expected = concat!(
+            "memory[stall_ms=unavailable] ",
             "cpu[usage_ms=unavailable,throttled=unavailable,throttled_ms=unavailable,stall_ms=unavailable] ",
             "io[stall_ms=unavailable] machine[steal_permille_since_boot=unavailable]",
         );
         let sample = || {
             let mut evidence = ExecutionEvidence::default();
             evidence.unit("ControlGroup=/motor-job.service\n", scratch.path());
+            assert_eq!(evidence.memory_stall_detail(100_000, 8), None);
             evidence.detail()
         };
         let detail = sample();
         assert!(detail.contains(expected), "{detail}");
 
+        fs::write(
+            group.join("memory.pressure"),
+            "some total=malformed\nfull total=60000000\n",
+        )
+        .unwrap();
         fs::write(
             group.join("cpu.stat"),
             "usage_usec 5 malformed\nnr_throttled -1\n",
@@ -418,6 +495,28 @@ mod tests {
         .unwrap();
         let detail = sample();
         assert!(detail.contains(expected), "{detail}");
+    }
+
+    #[test]
+    fn memory_stall_advice_requires_both_sixty_seconds_and_twenty_percent() {
+        for (stall_usec, run_ms, percent) in [
+            (60_000_000, 300_001, None),
+            (60_000_000, 300_000, Some(20)),
+            (60_000_001, 300_000, Some(20)),
+            (123_000_000, 300_000, Some(41)),
+            (59_999_999, 100_000, None),
+            (59_000_000, 59_000, None),
+            (60_000_000, 0, None),
+        ] {
+            let evidence = ExecutionEvidence {
+                memory_stall_usec: Some(stall_usec),
+                ..Default::default()
+            };
+            let expected = percent.map(|p| {
+                format!("the job waited for memory during {p}% of its run; ask for more memory (linux,8c,<N>gb) or run less at once")
+            });
+            assert_eq!(evidence.memory_stall_detail(run_ms, 8), expected);
+        }
     }
 
     #[test]

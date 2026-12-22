@@ -9479,8 +9479,7 @@ impl Runner {
         #[cfg(target_os = "linux")]
         let mut polling = crate::systemd::PollBackoff::monitoring();
         loop {
-            // Output is tailed frequently, but spawning systemctl for
-            // every tail read would turn quiet jobs into a busy polling load.
+            // Poll systemctl less often than we tail output to keep quiet jobs cheap.
             if std::time::Instant::now() >= inspect_at {
                 let job = self.core.inner.lock().unwrap().jobs[&id].clone();
                 let evidence = self.execution_evidence(&job);
@@ -10397,6 +10396,7 @@ impl Runner {
                 tracing::warn!(job_id = %id, %error, "OOM detail could not be appended to job output");
             }
         }
+        self.output_memory_stall(&job, &evidence, ended_ms, oom_stopped);
         // The job owned its workspace root and may have locked the runner out
         // of it (see `isolation::restore_runner_root_access`). Give the runner
         // its read access back before the change scan below reads the

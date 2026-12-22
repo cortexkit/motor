@@ -403,6 +403,126 @@ fn oom_result_records_detail_and_preserves_the_exit_code() {
     }
 }
 
+#[test]
+fn memory_stall_note_replays_once_on_stderr_before_the_terminal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    enum Diagnostic {
+        Stall,
+        Oom,
+        MissingPressure,
+        FullReplay,
+    }
+    use Diagnostic::*;
+
+    let note = b"\nrunner: the job waited for memory during 41% of its run (peak 13553 MiB, limit 14181 MiB); ask for more memory (linux,8c,<N>gb) or run less at once\n";
+    for (ending, killed, signal, diagnostic) in [
+        ("success", None, None, Stall),
+        ("deadline", Some(Killed::Deadline), Some(9), Stall),
+        ("cancel", Some(Killed::Cancel), Some(15), Stall),
+        ("external unit stop", None, Some(15), Stall),
+        ("OOM", None, Some(9), Oom),
+        ("missing pressure", None, None, MissingPressure),
+        ("full replay", None, None, FullReplay),
+    ] {
+        let f = Fixture::new();
+        let mut config = f.config();
+        config.manual_tick = true;
+        let runner = Runner::open(config).unwrap();
+        let id = running_record(&f, &runner);
+        let group = f.scratch.join("job.service");
+        fs::create_dir(&group).unwrap();
+        if !matches!(diagnostic, MissingPressure) {
+            fs::write(group.join("memory.pressure"), "some total=123000000\n").unwrap();
+        }
+        let mut evidence = crate::engine::terminal_evidence::ExecutionEvidence::default();
+        let result = if matches!(diagnostic, Oom) {
+            "oom-kill"
+        } else {
+            "success"
+        };
+        evidence.unit(
+            &format!(
+                "ControlGroup=/job.service\nMemoryPeak={}\nMemoryMax={}\nResult={result}\n",
+                13553u64 << 20,
+                14181u64 << 20
+            ),
+            &f.scratch,
+        );
+        fs::remove_dir_all(&group).unwrap();
+        f.clock.fetch_add(300_000, Ordering::SeqCst);
+        let stdout = [b'x'; 256];
+        let stderr = b"command stderr";
+        runner.output(id, OutputStream::Stdout, &stdout).unwrap();
+        runner.output(id, OutputStream::Stderr, stderr).unwrap();
+        {
+            let mut inner = runner.core.inner.lock().unwrap();
+            let job = inner.jobs.get_mut(&id).unwrap();
+            job.execution_evidence = Some(evidence);
+            job.kill = killed.clone().map(|cause| (cause, runner.now()));
+            job.memory_stated_mib = Some(14181);
+            job.weight = 8;
+            if matches!(diagnostic, FullReplay) {
+                // Charge a full replay without writing 64 MiB. The real first
+                // chunk above lets the assertion detect any eviction.
+                job.output_bytes = REPLAY_BYTES;
+            }
+        }
+        runner
+            .finish(
+                id,
+                Ok(std::process::ExitStatus::from_raw(signal.unwrap_or(0))),
+            )
+            .unwrap();
+
+        let frames = runner.replay(id, 0).unwrap();
+        let [Frame::Output(first), Frame::Output(second), extra @ .., Frame::Terminal(terminal)] =
+            frames.as_slice()
+        else {
+            panic!("{ending}: missing command output or terminal: {frames:?}");
+        };
+        assert_eq!(
+            (first.seq, &first.stream, first.bytes.0.as_slice()),
+            (0, &OutputStream::Stdout, stdout.as_slice()),
+            "{ending}"
+        );
+        assert_eq!(
+            (second.seq, &second.stream, second.bytes.0.as_slice()),
+            (1, &OutputStream::Stderr, stderr.as_slice()),
+            "{ending}"
+        );
+        assert_eq!(terminal.killed, killed, "{ending}");
+        assert_eq!(
+            terminal.outcome,
+            signal.map_or(Outcome::Exit { code: 0 }, |signal| Outcome::Signal {
+                signal
+            }),
+            "{ending}"
+        );
+        if matches!(diagnostic, Stall | Oom) {
+            let [Frame::Output(output)] = extra else {
+                panic!("{ending}: expected exactly one runner stderr record, got {extra:?}");
+            };
+            assert_eq!(output.seq, 2, "{ending}");
+            assert_eq!(output.stream, OutputStream::Stderr, "{ending}");
+            if matches!(diagnostic, Oom) {
+                assert!(output
+                    .bytes
+                    .0
+                    .starts_with(b"runner: out of memory: the job reached its 14181 MiB limit;"));
+                assert!(!String::from_utf8_lossy(&output.bytes.0).contains("waited for memory"));
+            } else {
+                assert_eq!(output.bytes.0, note.as_slice(), "{ending}");
+            }
+        } else {
+            assert!(
+                extra.is_empty(),
+                "{ending}: unexpected diagnostic: {extra:?}"
+            );
+        }
+    }
+}
+
 fn cancelled_unit(f: &Fixture, runner: &Runner) -> Uuid {
     let id = running_record(f, runner);
     let mut inner = runner.core.inner.lock().unwrap();

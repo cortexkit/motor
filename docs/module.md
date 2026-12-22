@@ -662,6 +662,15 @@ Memory fields are preserved on delivery, status and attach; unknown values are
 omitted. See [job-isolation.md](job-isolation.md#7-limits) for the limits on other
 runners and the fallback when host memory metadata is absent.
 
+When a Linux runner sees a job spend at least 60 seconds and at least 20% of its
+runtime waiting for memory, it adds a `runner:` note to stderr before the
+terminal result, even if the command succeeds. The note recommends asking for
+more memory or running less work at once, without guessing a size. It does not
+change the job outcome and is not added to out-of-memory advice. When the
+runner retains a terminal evidence detail, `memory[stall_ms=…]` records the
+cgroup's last available memory stall total; `unavailable` means no sample was
+read.
+
 **Returned files.** `return_paths` names files relative to the request's `cwd`;
 `return_max_bytes` caps their total size, 262,144 bytes when absent. A larger
 cap is refused as `invalid_params` before any job exists, whether or not paths
