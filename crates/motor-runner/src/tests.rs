@@ -4231,8 +4231,8 @@ async fn retention_sweep_spares_a_workspace_being_set_up() {
     }
 }
 
-/// Drop waits for a setup in flight on its workspace, cancels the job, and
-/// only then deletes the workspace; the cancelled job never runs.
+/// Drop cancels the job whose setup is in flight on its workspace and answers
+/// only after that setup returned; the cancelled job never runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_waits_for_a_setup_in_flight() {
     let f = Fixture::new();
@@ -4254,7 +4254,9 @@ async fn drop_waits_for_a_setup_in_flight() {
     );
     hold.release();
     let reply = dropping.await.unwrap();
-    assert!(reply.dropped);
+    // The cancelled setup ended before it created the checkout, so there was
+    // nothing to delete.
+    assert!(!reply.dropped);
     assert!(reply.cancelled_jobs.contains(&job.job_id));
     assert_eq!(
         terminal(&runner, job.job_id).await.outcome,
