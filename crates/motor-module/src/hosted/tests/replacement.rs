@@ -581,7 +581,7 @@ async fn binding_repository_hint_never_attempts_replace() {
 }
 
 #[tokio::test]
-async fn long_hosted_leases_disable_boat_and_queue_on_no_capacity() {
+async fn long_hosted_leases_let_the_broker_decide_spill_and_queue_on_no_capacity() {
     let logs = crate::logging::Captured::default();
     let _logs = crate::logging::scoped(logs.clone());
     let h = Harness::new(Behavior::CompleteRun).await;
@@ -614,7 +614,7 @@ async fn long_hosted_leases_disable_boat_and_queue_on_no_capacity() {
     assert_eq!(bodies.len(), 4);
     for bytes in bodies.iter() {
         let body: LeaseRequest = serde_json::from_slice(bytes).unwrap();
-        assert_eq!(body.allow_spill, Some(false));
+        assert_eq!(body.allow_spill, Some(true));
         assert!([7201, 21600].contains(&body.timeout_s));
     }
     assert_eq!(h.runs.load(Ordering::SeqCst), 2);

@@ -145,8 +145,8 @@ waited less than 10 minutes. An ordinary job that has waited 10 minutes takes
 its turn by arrival among the gate jobs, so gate traffic can't hold it back
 until its queue wait runs out.
 
-Linux gate submissions take host-only leases with
-`allow_spill: false` and carry the same `run.gate_job` mark through motor-host. The mark
+Linux gate submissions take host-only leases unless explicitly opted in with
+`ck motor run --allow-spill`. They carry the same `run.gate_job` mark through motor-host. The mark
 does not affect broker placement. Each tenant VM has its own runner and queue,
 so priority can reorder only that tenant's jobs, never another tenant's jobs.
 Explicit repository routes still take precedence. Gates retain their 30-minute
@@ -157,6 +157,7 @@ checkout and wait for a checkout copy only when all four are busy. Waiting for
 the broker to report that a busy checkout copy is free again does not spend the
 job's queue-wait budget, whether the limit is explicit or the 30-minute default.
 Tests: `fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark`,
+`fleet_gate_allow_spill_keeps_gate_priority_and_respects_network_veto`,
 `linux_exec_refusals_and_followups_never_reach_a_direct_runner`,
 `relay_preserves_gate_capability_and_run_mark_for_the_tenant`,
 `tenant_gated_run_gets_permits_before_an_older_queued_worker`.

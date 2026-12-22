@@ -63,6 +63,7 @@ fn cloud_final_files_match_their_manifest_digests() {
         serde_json::from_slice(&std::fs::read(root.join("digest-manifest.json")).unwrap()).unwrap();
     for path in [
         "cloud/runners-contract.md",
+        "cloud/overflow-blocked.json",
         "cloud/workspace-busy.json",
         "cloud/host-reservation.json",
         "cloud/account-deletion/runners.json",
@@ -115,7 +116,11 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "bdcd562b67f71b45a42869d7e3ab161b132241c8f57d0159bbb58a83cdda9531",
+            "54d7e2b5824b476b798ff960c46b2d35feba5cf4b8bd4a628cff1e7fb86c8e46",
+        ),
+        (
+            "overflow-blocked.json",
+            "525d0909dd187c407c51a3909e0e0f15a09d36257e95a9d055dfa60a5c9e5c20",
         ),
         (
             "host-reservation.json",

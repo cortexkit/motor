@@ -270,6 +270,39 @@ async fn run_reports_hosted_lease_wait_before_acceptance_once_per_change() {
     );
 }
 
+#[test]
+fn queued_gate_hint_preserves_broker_advice() {
+    let mut status = queued(Uuid::now_v7(), Uuid::now_v7());
+    status.blocker = None;
+    for (label, gate, expected) in [
+        (
+            "a free Linux server (the broker has no free capacity)",
+            true,
+            "ck motor run: queued: waiting for a free Linux server (the broker has no free capacity); --allow-spill can start sooner\n",
+        ),
+        (
+            "an earlier job on this checkout; a time limit of 1 hour or less can start sooner",
+            true,
+            "ck motor run: queued: waiting for an earlier job on this checkout; a time limit of 1 hour or less can start sooner; --allow-spill can start sooner\n",
+        ),
+        (
+            "a free Linux server (the broker has no free capacity)",
+            false,
+            "ck motor run: queued: waiting for a free Linux server (the broker has no free capacity)\n",
+        ),
+        (
+            "a free Windows server (the broker has no free capacity)",
+            true,
+            "ck motor run: queued: waiting for a free Windows server (the broker has no free capacity)\n",
+        ),
+    ] {
+        status.waiting_on = Some(label.into());
+        let mut err = Vec::new();
+        QueueDisplay { offer_gate_spill: gate, ..QueueDisplay::default() }.observe(&status, &mut err);
+        assert_eq!(String::from_utf8(err).unwrap(), expected);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_renders_stream_upload_before_polled_queue_status() {
     let client = PollingClient {

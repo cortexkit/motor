@@ -14,6 +14,7 @@ use tokio::{
 };
 
 pub(crate) const UPDATE_INTERVAL: Duration = Duration::from_secs(10);
+const PLACEMENT_DETAIL_MAX_BYTES: usize = 120;
 
 #[derive(Clone)]
 struct Phase {
@@ -207,12 +208,30 @@ impl Reporter {
         self.set_phase(ProgressPhase::Connect, checkout_copy, None);
     }
 
-    pub(crate) fn hosted_rebook_wait(&self, label: Option<String>) {
-        self.report_hosted_lease_wait(label.clone());
+    pub(crate) fn hosted_rebook_wait(&self, label: Option<String>, hint: crate::hosted::WaitHint) {
+        self.report_hosted_lease_wait(label.clone().map(|mut label| {
+            hint.append(&mut label, usize::MAX);
+            label
+        }));
         self.set_phase(
             ProgressPhase::PlacementWait,
             None,
-            label.map(|label| format!("waiting for {label}")),
+            label.map(|label| {
+                let mut detail = format!("waiting for {label}");
+                hint.append(&mut detail, PLACEMENT_DETAIL_MAX_BYTES);
+                detail
+            }),
+        );
+    }
+
+    pub(crate) fn report_placement_hint(&self, hint: crate::hosted::WaitHint) {
+        let mut detail = self.placement_detail();
+        let base_len = detail.len();
+        hint.append(&mut detail, PLACEMENT_DETAIL_MAX_BYTES);
+        self.set_phase(
+            ProgressPhase::PlacementWait,
+            None,
+            (detail.len() != base_len).then_some(detail),
         );
     }
 

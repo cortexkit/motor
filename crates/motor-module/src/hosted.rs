@@ -9,6 +9,7 @@ mod ssh;
 #[cfg(test)]
 pub(crate) mod test_http;
 mod tls;
+mod wait_hint;
 
 use crate::{config::BrokerTokenSource, storage::Storage, transport::Channel, Config};
 use ed25519_dalek::SigningKey;
@@ -16,6 +17,7 @@ use hmac::{Hmac, Mac};
 use motor_lease::{LeaseRequest, Placement, ReattachRequest, ReleaseRequest, RequesterJwk};
 use motor_protocol::{
     HostedTerminal, Outcome, Ran, RefusalReason, RunRequest, TerminalRecord, Uuid,
+    REFUSAL_DETAIL_MAX_BYTES,
 };
 use placement::Lease;
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,8 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use wait_hint::OverflowLimits;
+pub(crate) use wait_hint::WaitHint;
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     // Reqwest has no built-in TLS provider with these Cargo features and
@@ -764,9 +768,13 @@ impl Error {
         }
     }
 
-    fn lease_wait_label(self, target: &str) -> Option<String> {
+    fn lease_wait_label(self, target: &str, hint: WaitHint) -> Option<String> {
         let reason: String = match self {
-            Self::WorkspaceBusy(_) => return Some(WORKSPACE_BUSY_LABEL.into()),
+            Self::WorkspaceBusy(_) => {
+                let mut label = WORKSPACE_BUSY_LABEL.to_owned();
+                hint.append(&mut label, usize::MAX);
+                return Some(label);
+            }
             Self::NoHostFits(vcpus, memory_mib, _) => no_host_fits_limits(vcpus, memory_mib)
                 .unwrap_or_else(|| "no server can fit this job".into()),
             Self::Capacity | Self::NoCapacity(_) => "the broker has no free capacity".into(),
@@ -774,7 +782,9 @@ impl Error {
             Self::StorageFull => "the server's disk is full".into(),
             _ => return None,
         };
-        Some(format!("{target} ({reason})"))
+        let mut label = format!("{target} ({reason})");
+        hint.append(&mut label, usize::MAX);
+        Some(label)
     }
     fn request_field(&self) -> Option<&str> {
         match self {
@@ -1245,6 +1255,7 @@ struct WaitAnswers {
     last_response: Option<Error>,
     mixed: bool,
     expired: Option<ExpiryDetail>,
+    hint: Option<WaitHint>,
 }
 impl WaitAnswers {
     fn observe(&mut self, error: Error) {
@@ -1319,6 +1330,11 @@ impl WaitAnswers {
             if self.mixed {
                 detail.push_str("; mixed_answers=true; using last definite answer");
             }
+        }
+        if self.reason(error) == RefusalReason::QueueWaitExceeded {
+            self.hint
+                .unwrap_or_default()
+                .append(&mut detail, REFUSAL_DETAIL_MAX_BYTES);
         }
         detail
     }
@@ -1643,6 +1659,7 @@ impl Client {
     ) -> Result<R, Error> {
         let reply = self.post_with_refresh(path, body, bearer).await?;
         if reply.status().as_u16() == 202 && path == "/v1/leases" {
+            self.report_overflow_limits(OverflowLimits::default());
             let provisioning: ProvisioningReply = reply.json().await.map_err(broker_body_error)?;
             return if provisioning.status == "provisioning" {
                 Err(Error::Provisioning(provisioning.retry_after_ms))
@@ -1689,6 +1706,11 @@ impl Client {
                 Some(format!("HTTP {status}, broker_code={broker_code:?}"));
             if transport_error {
                 return Err(Error::BrokerTransport);
+            }
+            if let Some(reply) = code.as_ref().filter(|_| {
+                status == 503 && path == "/v1/leases" && broker_code == Some("no_capacity")
+            }) {
+                self.report_overflow_limits(OverflowLimits::from_refusal(reply));
             }
             // Account policy refusals apply only to lease creation; other
             // routes must keep treating a 403 as an authentication failure.
@@ -1804,11 +1826,19 @@ impl Client {
                 },
             );
         }
+        if path == "/v1/leases" {
+            self.report_overflow_limits(OverflowLimits::default());
+        }
         reply.json().await.map_err(|error| {
             *self.broker_failure.lock().unwrap() =
                 Some(format!("invalid broker response: {error}"));
             broker_body_error(error)
         })
+    }
+    fn report_overflow_limits(&self, overflow: OverflowLimits) {
+        if let Some(hint) = &mut self.wait_answers.lock().unwrap().hint {
+            hint.overflow = overflow;
+        }
     }
     pub(crate) async fn release(&self, id: Uuid) -> Result<(), Error> {
         if self
@@ -1893,7 +1923,14 @@ impl Client {
         job_deadline: &mut Option<tokio::time::Instant>,
         mut recovery_probe: bool,
     ) -> Result<(Channel, Lease), Error> {
-        *self.wait_answers.lock().unwrap() = WaitAnswers::default();
+        let fixed_vm = fixed_vm(request.platform.as_ref());
+        *self.wait_answers.lock().unwrap() = WaitAnswers {
+            hint: (!fixed_vm).then_some(WaitHint {
+                network: request.network.is_some(),
+                ..WaitHint::default()
+            }),
+            ..WaitAnswers::default()
+        };
         self.progress
             .phase(motor_protocol::ProgressPhase::PlacementWait);
         let job = storage.job(id).ok_or(Error::Broker)?;
@@ -1914,12 +1951,11 @@ impl Client {
             .hosted
             .as_ref()
             .and_then(|state| state.avoid_host.clone());
-        let fixed_vm = fixed_vm(request.platform.as_ref());
         if fixed_vm && self.route.boat_only {
             return Err(Error::Rejected);
         }
         let allow_spill = !fixed_vm
-            && request.timeout.is_some_and(|s| s <= BOAT_MAX_TIMEOUT_S)
+            && request.network.is_none()
             && !job
                 .hosted
                 .as_ref()
@@ -1946,9 +1982,8 @@ impl Client {
             })
         });
         let (mut body, first_hashes) = match stored_request {
-            // The broker hashes placement_hint. Replay legacy requests unchanged
-            // (apart from requester_jwk below), even if they contain a cached hint:
-            // clearing it could turn an in-flight lease into job_conflict.
+            // The broker hashes fields including allow_spill and placement_hint.
+            // Replay them unchanged even if the current policy would differ.
             Some(request) => (request, None),
             None => {
                 // Only configured hints may opt into an explicit-only host.
@@ -2424,8 +2459,12 @@ impl Client {
         deadline: tokio::time::Instant,
         refusal: Error,
     ) -> Result<(), Error> {
-        self.progress
-            .hosted_rebook_wait(refusal.lease_wait_label(self.progress.hosted_lease_wait_target()));
+        let label = refusal.lease_wait_label(
+            self.progress.hosted_lease_wait_target(),
+            WaitHint::default(),
+        );
+        let hint = self.wait_answers.lock().unwrap().hint.unwrap_or_default();
+        self.progress.hosted_rebook_wait(label, hint);
         let retry_at = tokio::time::Instant::now() + Duration::from_millis(HOST_FULL_RETRY_MS);
         self.while_placing(tokio::time::sleep_until(retry_at.min(deadline)))
             .await?;
@@ -2519,10 +2558,15 @@ impl Client {
                 }
             }
             if let Some(Err(error)) = &reply {
-                self.wait_answers.lock().unwrap().observe(*error);
-                let label = error.lease_wait_label(self.progress.hosted_lease_wait_target());
+                let hint = {
+                    let mut answers = self.wait_answers.lock().unwrap();
+                    answers.observe(*error);
+                    answers.hint.unwrap_or_default()
+                };
+                let label = error.lease_wait_label(self.progress.hosted_lease_wait_target(), hint);
                 if label.is_some() || (was_busy && busy_since.is_none()) {
                     self.progress.report_hosted_lease_wait(label);
+                    self.progress.report_placement_hint(hint);
                 }
             } else if was_busy && busy_since.is_none() {
                 self.progress.report_hosted_lease_wait(None);
