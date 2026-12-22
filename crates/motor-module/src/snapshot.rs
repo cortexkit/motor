@@ -3129,6 +3129,8 @@ mod tests {
         assert_eq!(serde_json::Value::from(found), vectors["sources"]);
     }
 
+    // APFS refuses file names that are not UTF-8.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn lockfile_discovery_preserves_non_utf8_tree_paths() {
         use std::ffi::OsStr;
