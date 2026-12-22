@@ -778,6 +778,15 @@ checkout. When all four are busy, `ck motor run` says
 and `ck motor attach --status` shows the same wait in `waiting_on`. A Windows
 or macOS runner serializes jobs using the same checkout.
 
+For Linux lease waits, placement progress, status and a queue-expiry refusal can
+suggest a shorter time limit, fewer vCPUs, less memory, or no outbound network.
+These changes can help a job start sooner, but do not guarantee it. The broker
+decides the time limit for overflow; a repeated lease keeps the spill setting it
+first sent. A gate job can opt in with `ck motor run --allow-spill` without giving
+up gate priority. Tests: `fleet_overflow_limits_reach_status_progress_and_queue_expiry`,
+`stored_allow_spill_presence_and_value_survive_lease_re_requests`,
+`queued_gate_hint_preserves_broker_advice`.
+
 `--return-path PATH` writes a file returned by the job back to the local
 checkout. Returned files from Linux and macOS keep their executable bit.
 When the runner reports the bit, `ck motor run` creates executable files with

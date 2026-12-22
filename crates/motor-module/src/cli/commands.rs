@@ -157,7 +157,7 @@ const COMMANDS: &[Spec] = &[
             value(O::ReturnMaxBytes, "--return-max-bytes", "N", "cap total returned raw bytes (default 10485760, at most 134217728 with large returns, or 262144 on legacy runners)"),
             value(O::SecretFile, "--secret-file", "PATH", "save the reattach secret in this new 0600 file"),
             value(O::RecordFile, "--record-file", "PATH", "save stream records as JSONL in this new 0600 file (output may be sensitive)"),
-            flag(O::AllowSpill, "--allow-spill", "allow this gate job to spill to hosted capacity when configured"),
+            flag(O::AllowSpill, "--allow-spill", "allow this gate job to use overflow capacity without giving up gate priority"),
             flag(O::Hosted, "--hosted", "run only on a hosted runner; requires a configured broker"),
             flag(O::BoatOnly, "--boat-only", "send one spill-eligible Linux job to Boat; requires an account allowed Boat-only leases"),
             value(O::Placement, "--placement", "HOST/VM", "pin a Linux job to this hosted placement"),

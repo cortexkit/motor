@@ -970,6 +970,10 @@ pub trait ExecClient: Send + Sync {
     fn local_workspace(&self) -> Option<&Path> {
         None
     }
+    /// Whether this submission is a gate job that did not opt in to overflow.
+    fn offer_gate_spill(&self) -> bool {
+        false
+    }
     /// Start `exec.run`. Records arrive as the serialized `StreamRecord`
     /// bodies ck-motor emits.
     async fn run(&self, request: &RunRequest) -> Result<Box<dyn RecordStream>, SubmitError>;
@@ -1502,7 +1506,10 @@ async fn consume<C: ExecClient + ?Sized>(
     let mut recovery_announced = false;
     let mut cancel_wanted = false;
     let mut cancel_sent = false;
-    let mut queue_display = QueueDisplay::default();
+    let mut queue_display = QueueDisplay {
+        offer_gate_spill: name == "run" && client.offer_gate_spill(),
+        ..QueueDisplay::default()
+    };
     // Most jobs start within seconds, so status is first read after 5 s and
     // then every 2 s; a job that starts promptly costs no status reads.
     let mut status_tick = tokio::time::interval_at(
@@ -1522,10 +1529,9 @@ async fn consume<C: ExecClient + ?Sized>(
                 if let Ok(Ok(status)) = status {
                     // Before Accepted, only show a wait reported by ck-motor itself.
                     if admitted || status.waiting_on.as_deref().is_some_and(|waiting| {
-                        waiting.starts_with(crate::hosted::LEASE_WAIT_LABEL)
+                        linux_lease_wait(waiting)
                             || waiting.starts_with(crate::hosted::MACOS_LEASE_WAIT_LABEL)
                             || waiting.starts_with(crate::hosted::WINDOWS_LEASE_WAIT_LABEL)
-                            || waiting == crate::hosted::WORKSPACE_BUSY_LABEL
                     }) {
                         queue_display.observe(&status, err);
                     }
@@ -1896,11 +1902,17 @@ async fn consume<C: ExecClient + ?Sized>(
     }
 }
 
+fn linux_lease_wait(label: &str) -> bool {
+    label.starts_with(crate::hosted::LEASE_WAIT_LABEL)
+        || label.split("; ").next() == Some(crate::hosted::WORKSPACE_BUSY_LABEL)
+}
+
 #[derive(Default)]
 struct QueueDisplay {
     last: Option<(String, Option<Uuid>)>,
     upload_at: Option<Instant>,
     started: bool,
+    offer_gate_spill: bool,
     /// A status line was printed, so the start is worth a line too. A job that
     /// never visibly waited keeps the run's stderr unchanged for scripts.
     announced: bool,
@@ -2001,7 +2013,13 @@ impl QueueDisplay {
             None => waiting.to_owned(),
         };
         self.announced = true;
-        let _ = writeln!(err, "ck motor run: queued: waiting for {detail}");
+        let advice =
+            if self.offer_gate_spill && status.blocker.is_none() && linux_lease_wait(waiting) {
+                "; --allow-spill can start sooner"
+            } else {
+                ""
+            };
+        let _ = writeln!(err, "ck motor run: queued: waiting for {detail}{advice}");
     }
 
     fn progress(&mut self, progress: &Progress, err: &mut dyn Write) {
@@ -2180,6 +2198,7 @@ pub struct SubcClient {
     hosted: bool,
     boat_only: bool,
     placement: Option<motor_lease::Placement>,
+    offer_gate_spill: bool,
 }
 
 struct ClientRoute {
@@ -2216,6 +2235,7 @@ impl SubcClient {
             hosted: false,
             boat_only: false,
             placement: None,
+            offer_gate_spill: false,
         })
     }
 
@@ -2353,6 +2373,9 @@ fn route_open_refusal_is_transient(cause: Option<subc_client_rs::NotSentCause>) 
 impl ExecClient for SubcClient {
     fn local_workspace(&self) -> Option<&Path> {
         self.return_workspace.as_deref()
+    }
+    fn offer_gate_spill(&self) -> bool {
+        self.offer_gate_spill
     }
     async fn run(&self, request: &RunRequest) -> Result<Box<dyn RecordStream>, SubmitError> {
         let params = run_params(
@@ -2526,6 +2549,13 @@ async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
     client.hosted = args.hosted;
     client.boat_only = args.boat_only;
     client.placement = args.placement;
+    client.offer_gate_spill = matches!(
+        request.platform,
+        None | Some(motor_protocol::Platform::Linux)
+    ) && !client.allow_spill
+        && !client.hosted
+        && !client.boat_only
+        && client.placement.is_none();
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     drive_run_recorded(

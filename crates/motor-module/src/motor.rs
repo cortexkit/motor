@@ -144,6 +144,13 @@ mod refusal;
 mod restart;
 mod run_capture;
 use run_capture::snapshot_refusal_detail;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatePolicy {
+    Ordinary,
+    HostOnly,
+    AllowSpill,
+}
+
 impl Motor {
     /// Keep a request's settings through queueing and execution while sharing
     /// the original store, connectors and job coordination state.
@@ -321,14 +328,22 @@ impl Motor {
         attribution: Option<JobAttribution>,
         returns: crate::ReturnOptions,
         hosted: bool,
+        allow_spill: bool,
         secret_hash: [u8; 32],
     ) -> io::Result<JobStream> {
-        self.run_classified(
+        self.run_classified_keyed(
             request,
             (attribution, Some(secret_hash)),
-            true,
+            if allow_spill {
+                GatePolicy::AllowSpill
+            } else {
+                GatePolicy::HostOnly
+            },
             hosted,
+            false,
+            None,
             returns,
+            (None, "direct".into()),
         )
     }
     fn effective_network(&self, request: &RunRequest) -> Option<Network> {
@@ -378,7 +393,7 @@ impl Motor {
         self.run_classified_keyed(
             request,
             (attribution, secret_hash),
-            true,
+            GatePolicy::HostOnly,
             false,
             false,
             Some(placement),
@@ -402,7 +417,7 @@ impl Motor {
         self.run_classified_keyed(
             request,
             (attribution, Some(secret_hash)),
-            false,
+            GatePolicy::Ordinary,
             true,
             true,
             None,
@@ -454,7 +469,11 @@ impl Motor {
         self.run_classified_keyed(
             request,
             identity,
-            gate_job,
+            if gate_job {
+                GatePolicy::HostOnly
+            } else {
+                GatePolicy::Ordinary
+            },
             hosted_test,
             false,
             None,
@@ -467,7 +486,7 @@ impl Motor {
         &self,
         mut request: RunRequest,
         identity: (Option<JobAttribution>, Option<[u8; 32]>),
-        gate_job: bool,
+        gate: GatePolicy,
         hosted_test: bool,
         boat_only: bool,
         placement: Option<motor_lease::Placement>,
@@ -475,6 +494,7 @@ impl Motor {
         (key, caller): (Option<submission_key::KeyRecord>, String),
     ) -> io::Result<JobStream> {
         let submitted_at_ms = crate::storage::now_ms();
+        let gate_job = gate != GatePolicy::Ordinary;
         let (attribution, secret_hash) = identity;
         // Resolve once before placement and save the same network for Run and resume.
         request.network = self.effective_network(&request);
@@ -554,8 +574,9 @@ impl Motor {
         } else if fleet {
             let mut route = crate::HostedJobState::new(&self.config);
             route.fleet_routed = true;
-            // Gate priority belongs to the tenant's queue, not to shared Boat capacity.
-            route.fleet_no_spill = fixed_vm || gate_job || request.network.is_some();
+            // Opting in to overflow does not remove a job's priority in the tenant's queue.
+            route.fleet_no_spill =
+                fixed_vm || gate == GatePolicy::HostOnly || request.network.is_some();
             route.hosted_no_fallback = true;
             self.storage.hosted_route(id, route)?;
         }

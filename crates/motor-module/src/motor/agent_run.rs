@@ -35,7 +35,7 @@ impl Motor {
             return self.run_classified_keyed(
                 request,
                 (attribution, None),
-                false,
+                super::GatePolicy::Ordinary,
                 false,
                 false,
                 None,
@@ -46,7 +46,7 @@ impl Motor {
         let stream = self.run_classified_keyed(
             request,
             (attribution, None),
-            false,
+            super::GatePolicy::Ordinary,
             false,
             false,
             None,

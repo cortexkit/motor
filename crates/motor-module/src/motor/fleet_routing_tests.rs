@@ -183,6 +183,7 @@ async fn home_and_users_requests_select_hosted_routes_without_direct_contact() {
                         None,
                         Default::default(),
                         false,
+                        false,
                         [7; 32],
                     ),
                     _ => motor.run_direct_hosted(request, None, Default::default()),
@@ -253,7 +254,7 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
     // A direct run's explicit `--queue-wait` is its budget, as for any job.
     request.queue_wait_limit_s = Some(5400);
     let stream = motor
-        .run_direct_authorized(request, None, Default::default(), false, [7; 32])
+        .run_direct_authorized(request, None, Default::default(), false, false, [7; 32])
         .unwrap();
     let id = stream.job_id;
     let (_, terminal) = records(stream).await;
@@ -273,6 +274,37 @@ async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
         .unwrap()
         .iter()
         .any(|frame| { matches!(frame, Frame::Run(run) if run.job_id == id && run.gate_job && run.queue_wait_limit_s == 5400) }));
+    assert_eq!(peer.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn fleet_gate_allow_spill_keeps_gate_priority_and_respects_network_veto() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let peer = Arc::new(DirectPeer(AtomicUsize::new(0)));
+    let motor = test_motor(config(&h), &scratch.0.join("state"), peer.clone()).unwrap();
+    for (allow_spill, network) in [(false, false), (true, false), (true, true)] {
+        let mut req = request(&repo).with_timeout(7201);
+        if network {
+            req = req.with_network(Network::Outbound);
+        }
+        let stream = motor
+            .run_direct_authorized(req, None, Default::default(), false, allow_spill, [7; 32])
+            .unwrap();
+        let id = stream.job_id;
+        let (_, terminal) = records(stream).await;
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
+        assert_eq!(
+            lease_bodies(&h).last().unwrap()["allow_spill"],
+            allow_spill && !network
+        );
+        assert!(h
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| { matches!(frame, Frame::Run(run) if run.job_id == id && run.gate_job) }));
+    }
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);
 }
 
@@ -542,7 +574,14 @@ async fn linux_online_default_reaches_the_lease_and_run_on_both_routes() {
             assert_eq!(request.network, None);
             assert_eq!(motor.boat_only_refusal(&request).is_some(), routing);
             let stream = if direct {
-                motor.run_direct_authorized(request, None, Default::default(), false, [7; 32])
+                motor.run_direct_authorized(
+                    request,
+                    None,
+                    Default::default(),
+                    false,
+                    false,
+                    [7; 32],
+                )
             } else {
                 motor.run_agent(request, None, None)
             }
@@ -613,7 +652,14 @@ async fn linux_exec_refusals_and_followups_never_reach_a_direct_runner() {
             let mut request = request(&repo);
             request.platform = Some(Platform::Linux);
             let stream = if gate {
-                motor.run_direct_authorized(request, None, Default::default(), false, [7; 32])
+                motor.run_direct_authorized(
+                    request,
+                    None,
+                    Default::default(),
+                    false,
+                    false,
+                    [7; 32],
+                )
             } else {
                 motor.run(request)
             }

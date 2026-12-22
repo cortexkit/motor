@@ -1,0 +1,153 @@
+{
+  "note": "TEST-ONLY bytes from the broker with Boat available. Client Authorization is omitted; seeds reproduce the keys.",
+  "key_id": "runner_2026_10",
+  "test_only_job_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "test_only_requester_seed_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "test_only_machine_seed_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+  "test_only_host_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "clock_ms": 1900000000123,
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "boat_sizes": [
+    {
+      "type": "large",
+      "vcpus": 8,
+      "mem_mib": 14336
+    }
+  ],
+  "boat_max_timeout_s": 3600,
+  "time_limit": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd1",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+        "placement_hint": null,
+        "avoid_host": "sample-host",
+        "timeout_s": 5400,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": true
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd1\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\",\"repo_hash\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\",\"placement_hint\":null,\"avoid_host\":\"sample-host\",\"timeout_s\":5400,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":true}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "5"
+      },
+      "body": {
+        "error": "no_capacity",
+        "overflow": {
+          "blocked_by": [
+            "time_limit"
+          ],
+          "max_timeout_s": 3600
+        }
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"overflow\":{\"blocked_by\":[\"time_limit\"],\"max_timeout_s\":3600}}"
+    }
+  },
+  "everything": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd2",
+        "vcpus": 16,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+        "placement_hint": null,
+        "avoid_host": "sample-host",
+        "timeout_s": 5400,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": true,
+        "mem_mib": 32768
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd2\",\"vcpus\":16,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\",\"repo_hash\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\",\"placement_hint\":null,\"avoid_host\":\"sample-host\",\"timeout_s\":5400,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":true,\"mem_mib\":32768}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "5"
+      },
+      "body": {
+        "error": "no_capacity",
+        "overflow": {
+          "blocked_by": [
+            "time_limit",
+            "vcpus",
+            "memory"
+          ],
+          "max_timeout_s": 3600,
+          "max_vcpus": 7,
+          "max_mem_mib": 14336
+        }
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"overflow\":{\"blocked_by\":[\"time_limit\",\"vcpus\",\"memory\"],\"max_timeout_s\":3600,\"max_vcpus\":7,\"max_mem_mib\":14336}}"
+    }
+  },
+  "workspace_busy": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcd3",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW",
+        "repo_hash": "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 5400,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": true
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcd3\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\",\"repo_hash\":\"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":5400,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":true}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "10"
+      },
+      "body": {
+        "error": "no_capacity",
+        "reason": "workspace_busy",
+        "overflow": {
+          "blocked_by": [
+            "time_limit"
+          ],
+          "max_timeout_s": 3600
+        }
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"reason\":\"workspace_busy\",\"overflow\":{\"blocked_by\":[\"time_limit\"],\"max_timeout_s\":3600}}"
+    }
+  }
+}

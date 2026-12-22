@@ -189,7 +189,7 @@ request bytes, not canonical JSON.
 Every error body is exactly `{"error":"<code>"}`, with no other member, except `no_host_fits`,
 which is exactly `{"error":"no_host_fits","max_vcpus":<integer>,"max_mem_mib":<integer>}` in that member order,
 `bad_request`, which may also carry `field` as described below, and `no_capacity`,
-which may also carry `reason` as described below.
+which may also carry `reason` and `overflow` as described below.
 
 **The `bad_request` field.** A 400 `bad_request` raised while validating a request body carries an
 optional string member `field`, after `error`, naming what failed:
@@ -225,6 +225,28 @@ workspace. The job waits for its own earlier job, not for capacity. A client mus
 `reason` value it does not know as if the member were absent, and must accept `no_capacity`
 without `reason`. No other route sends `reason`.
 `test-vectors/runners/workspace-busy.json` records exact request and reply bytes.
+
+**The `no_capacity` overflow member.** A 503 `no_capacity` reply to `POST /v1/leases` may carry the
+optional object member `overflow`, after `error` and `reason`:
+`{"error":"no_capacity","overflow":{"blocked_by":["time_limit"],"max_timeout_s":3600}}`. It means:
+Boat takes jobs like this one now, but not this one, because of what the lease asks for.
+`blocked_by` lists everything that applies, in this order, and each limit is present only with its
+reason, in the same order:
+
+| `blocked_by` | Limit member | Meaning |
+| --- | --- | --- |
+| `time_limit` | `max_timeout_s` | `timeout_s` is above `BOAT_MAX_TIMEOUT_S` |
+| `vcpus` | `max_vcpus` | no Boat size has this many vCPUs with their default memory |
+| `memory` | `max_mem_mib` | the stated `mem_mib` is above the largest Boat size for the job's vCPUs, or for `max_vcpus` when `vcpus` applies too. The limit may not be a multiple of 1024, which a stated `mem_mib` must be |
+
+The broker reports what it would refuse whatever `allow_spill` says, so a client that sent `false`
+still learns the limits; its own reason for sending `false` isn't listed. The member is absent when
+Boat could take the job (it was offered, or `allow_spill` is `false`), when Boat spill is off or has
+no current image, for other platforms, and for a binding placement hint. An absent member never
+means that changing the job would help. A present one doesn't promise a faster start: Boat can be
+full or briefly paused. A client must accept `no_capacity` with or without it, and must ignore a
+`blocked_by` value or a member of `overflow` it does not know. No other route sends it.
+`test-vectors/runners/overflow-blocked.json` records exact request and reply bytes.
 
 | Status | Code |
 | --- | --- |
@@ -1520,7 +1542,8 @@ requires stop confirmation. Ordinary confirmed-stopped deletions do not count to
 **Per-lease spill policy.** The required `allow_spill` member is strictly a JSON boolean; a body
 without it, or with any other value, is 400 `bad_request` before any job claim or Boat call.
 `false` requires a registered host: when placement refuses,
-the broker returns that refusal unchanged (including its status, body and Retry-After), never
+the broker returns that refusal unchanged (including its status, body and Retry-After; a
+`no_capacity` body may name Boat's limits in [`overflow`](#error-catalog)), never
 claims or creates a Boat sandbox, makes no Boat calls and leaves no spill record for that lease.
 For example, a full registered fleet returns 503 `no_capacity` with Retry-After `5` or more, and a job
 larger than every registered host's per-job ceiling returns 422 `no_host_fits` whose
@@ -1574,9 +1597,9 @@ keeps that size's configured usable memory, not the registered-host allocation, 
 job owns the sandbox. No
 fitting size is 503 `no_capacity`, or 422 `no_host_fits` when no registered host could ever fit
 the lease either (see step 3 of the lease order). A lease above `BOAT_MAX_TIMEOUT_S` never goes to
-Boat: it gets the registered-host answer unchanged, 503 `no_capacity` when no host
+Boat: it gets the registered-host answer, 503 `no_capacity` when no host
 has room now, or 422 `no_host_fits` with both ceilings counting registered hosts only when no host's
-ceiling could ever fit it.
+ceiling could ever fit it. Either 503 names the limit in [`overflow`](#error-catalog).
 
 **Order.** The budget candidate is computed first, exactly as for hosts; below 10 seconds the
 lease is 402 `budget_exhausted` and no Boat call is made. After Boat refuses a create with 402

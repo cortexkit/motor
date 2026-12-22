@@ -40,6 +40,54 @@ async fn cloud_workspace_busy_reply_and_boat_offer_parse() {
 }
 
 #[test]
+fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/overflow-blocked.json"
+    ))
+    .unwrap();
+    let busy: serde_json::Value = serde_json::from_str(
+        vectors["workspace_busy"]["reply"]["body_bytes"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let hint = |body: &serde_json::Value| WaitHint {
+        overflow: OverflowLimits::from_refusal(body),
+        network: false,
+    };
+    assert_eq!(
+        Error::WorkspaceBusy(10_000)
+            .lease_wait_label(LEASE_WAIT_LABEL, hint(&busy))
+            .as_deref(),
+        Some("an earlier job on this checkout; a time limit of 1 hour or less can start sooner"),
+    );
+    for (overflow, expected) in [
+        (
+            serde_json::json!({"blocked_by": ["future_reason", "time_limit", "vcpus", "memory"], "max_timeout_s": "3600", "max_mem_mib": 12800}),
+            "; at most 12 GiB can start sooner",
+        ),
+        (
+            serde_json::json!({"blocked_by": ["memory", "vcpus"], "max_mem_mib": -1, "max_vcpus": 1.5}),
+            "",
+        ),
+        (
+            serde_json::json!({"blocked_by": ["future_reason"], "max_vcpus": 8}),
+            "",
+        ),
+        (
+            serde_json::json!({"blocked_by": "vcpus", "max_vcpus": 8}),
+            "",
+        ),
+        (serde_json::json!([]), ""),
+    ] {
+        let body = serde_json::json!({"error": "no_capacity", "overflow": overflow});
+        let mut label = "waiting".to_owned();
+        hint(&body).append(&mut label, 120);
+        assert_eq!(label, format!("waiting{expected}"), "{body}");
+    }
+}
+
+#[test]
 fn hosted_config_defaults_omit_all_keys_and_fake_is_forbidden_on_main() {
     let config = Config::default();
     let json = serde_json::to_value(&config).unwrap();
@@ -964,10 +1012,7 @@ async fn hosted_home_and_mixed_siblings_preserve_lease_body_and_spill_policy() {
                 assert_eq!(channel.platforms, vec!["linux"]);
                 let mut body: serde_json::Value =
                     serde_json::from_slice(h.lease_bodies.lock().unwrap().last().unwrap()).unwrap();
-                assert_eq!(
-                    body["allow_spill"],
-                    timeout == 7200 && matches!(policy, "fleet" | "hosted")
-                );
+                assert_eq!(body["allow_spill"], matches!(policy, "fleet" | "hosted"));
                 let fields = body.as_object_mut().unwrap();
                 fields.remove("job_id");
                 fields.remove("requester_jwk");
@@ -2023,7 +2068,7 @@ async fn stored_allow_spill_presence_and_value_survive_lease_re_requests() {
         let h = Harness::new(Behavior::Normal).await;
         let scratch = Scratch::new();
         let id = Uuid::now_v7();
-        let request = Harness::request(&scratch.0);
+        let request = Harness::request(&scratch.0).with_timeout(7201);
         let body = lease_body(
             id,
             &request,
@@ -2044,6 +2089,9 @@ async fn stored_allow_spill_presence_and_value_survive_lease_re_requests() {
         route.repository_routed = allow_spill != Some(false);
         route.lease_request = Some(body);
         let storage = stored(&scratch, id, route.clone());
+        drop(storage);
+        let storage = Arc::new(test_storage(&scratch.0.join("state")).unwrap());
+        let route = storage.job(id).unwrap().hosted.unwrap();
         for _ in 0..2 {
             let result = Client::new(route.clone()).run(id, &request, &storage).await;
             if allow_spill.is_some() {

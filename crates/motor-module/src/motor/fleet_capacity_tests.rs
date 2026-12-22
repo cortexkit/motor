@@ -76,6 +76,115 @@ fn busy_reply() -> (u16, serde_json::Value, &'static str) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fleet_overflow_limits_reach_status_progress_and_queue_expiry() {
+    let _clock = HeldClock::new();
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/overflow-blocked.json"
+    ))
+    .unwrap();
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        Config {
+            network_routing: true,
+            memory_sizes: true,
+            ..h.config()
+        },
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    for (sample, network, suffix, progress_suffix) in [
+        (
+            "time_limit",
+            false,
+            "; a time limit of 1 hour or less can start sooner",
+            "; a time limit of 1 hour or less can start sooner",
+        ),
+        (
+            "everything",
+            false,
+            "; at most 1 hour, 7 vCPUs and 14 GiB can start sooner",
+            "; at most 1 hour, 7 vCPUs and 14 GiB can start sooner",
+        ),
+        (
+            "legacy",
+            true,
+            "; jobs without network access can start sooner",
+            "; jobs without network access can start sooner",
+        ),
+        (
+            "everything",
+            true,
+            "; jobs with at most 1 hour, 7 vCPUs, 14 GiB and no network can start sooner",
+            "; up to 1h, 7 vCPUs, 14 GiB and no network can start sooner",
+        ),
+        ("legacy", false, "", ""),
+    ] {
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        let reply = vectors[sample]["reply"]["body_bytes"]
+            .as_str()
+            .unwrap_or(r#"{"error":"no_capacity"}"#);
+        h.lease_replies
+            .lock()
+            .unwrap()
+            .push_back((503, serde_json::from_str(reply).unwrap(), "5"));
+        let mut req = request(&repo)
+            .with_timeout(5400)
+            .with_progress(true)
+            .with_memory_mib(32768);
+        req.weight_hint = Some(16);
+        req.queue_wait_limit_s = Some(1);
+        if network {
+            req = req.with_network(Network::Outbound);
+        }
+        let mut stream = motor.run(req).unwrap();
+        let id = stream.job_id;
+        until_retry_wait(&waits, 1).await;
+        assert_eq!(
+            motor.job_status(id).await.unwrap().waiting_on.as_deref(),
+            Some(format!("a free Linux server (the broker has no free capacity){suffix}").as_str()),
+            "{sample}, network={network}",
+        );
+        let expected =
+            format!("waiting for a host with room for 16 vCPUs and 32 GiB{progress_suffix}");
+        until("the placement progress detail", || {
+            let mut observed = false;
+            while let Ok(record) = stream.records.try_recv() {
+                if let StreamRecord::Progress(progress) = record.unwrap() {
+                    observed |= progress.detail() == Some(expected.as_str());
+                }
+            }
+            observed
+        })
+        .await;
+        assert!(expected.len() <= 120);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let terminal = terminal_without_more_time(tokio::spawn(records(stream))).await;
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::QueueWaitExceeded
+            }
+        );
+        assert_eq!(terminal.retry_after_ms, Some(5000));
+        let detail = terminal.refusal_detail.unwrap();
+        assert!(
+            detail.contains("queue wait expired; final_cause="),
+            "{detail}"
+        );
+        if suffix.is_empty() {
+            assert!(!detail.contains("can start sooner"), "{detail}");
+        } else {
+            assert!(detail.ends_with(suffix), "{detail}");
+        }
+    }
+    assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+    motor.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn fleet_workspace_busy_outlasts_queue_limit_and_still_places() {
     let _clock = HeldClock::new();
     let waits = crate::logging::Captured::default();
@@ -774,7 +883,7 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
             .run_classified_keyed(
                 canary,
                 (None, None),
-                false,
+                GatePolicy::Ordinary,
                 false,
                 false,
                 Some(control_placement()),
