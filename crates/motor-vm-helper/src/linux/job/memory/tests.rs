@@ -227,6 +227,8 @@ fn counted_guest_ram_equals_smaps() {
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stderr.take().unwrap()).lines();
     let process = Process::pin(child.id()).unwrap();
+    // The holder exits by itself after the last reading below.
+    assert!(process.started().unwrap() > 0);
     let mut layout = None;
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
     let exact = counted::kernel_counts_exactly(&release);
@@ -256,7 +258,6 @@ fn counted_guest_ram_equals_smaps() {
         );
         input.write_all(b"more\n").unwrap();
     }
-    assert!(process.started().unwrap() > 0);
     child.wait().unwrap();
     assert!(process.counted_guest_ram(&layout.unwrap()).is_err());
 }
