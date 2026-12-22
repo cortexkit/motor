@@ -4,6 +4,7 @@ pub(crate) mod account;
 pub(crate) mod check;
 pub(crate) mod fence_probe;
 mod finish;
+pub(crate) mod first;
 pub(crate) mod placement;
 mod ssh;
 #[cfg(test)]
@@ -27,8 +28,8 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use wait_hint::OverflowLimits;
-pub(crate) use wait_hint::WaitHint;
+pub(crate) use wait_hint::{split_first_offer, WaitHint, PROJECT_FIRST_LABEL};
+use wait_hint::{OverflowLimits, ProjectOrder};
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     // Reqwest has no built-in TLS provider with these Cargo features and
@@ -791,7 +792,13 @@ impl Error {
             }
             Self::NoHostFits(vcpus, memory_mib, _) => no_host_fits_limits(vcpus, memory_mib)
                 .unwrap_or_else(|| "no server can fit this job".into()),
-            Self::Capacity | Self::NoCapacity(_) => "the broker has no free capacity".into(),
+            Self::Capacity | Self::NoCapacity(_) => {
+                if let Some(mut label) = hint.project_first() {
+                    hint.append(&mut label, usize::MAX);
+                    return Some(label);
+                }
+                "the broker has no free capacity".into()
+            }
             Self::HostFull => "the server is full".into(),
             Self::StorageFull => "the server's disk is full".into(),
             _ => return None,
@@ -1261,6 +1268,7 @@ struct WaitAnswers {
     mixed: bool,
     expired: Option<ExpiryDetail>,
     hint: Option<WaitHint>,
+    since: Option<tokio::time::Instant>,
 }
 impl WaitAnswers {
     fn observe(&mut self, error: Error) {
@@ -1683,6 +1691,7 @@ impl Client {
         let reply = self.post_with_refresh(path, body, bearer).await?;
         if reply.status().as_u16() == 202 && path == "/v1/leases" {
             self.report_overflow_limits(OverflowLimits::default());
+            self.report_project_order(ProjectOrder::default());
             let provisioning: ProvisioningReply = reply.json().await.map_err(broker_body_error)?;
             return if provisioning.status == "provisioning" {
                 Err(Error::Provisioning(provisioning.retry_after_ms))
@@ -1730,11 +1739,19 @@ impl Client {
             if transport_error {
                 return Err(Error::BrokerTransport);
             }
-            if let Some(reply) = code.as_ref().filter(|_| {
+            let no_capacity = code.as_ref().filter(|_| {
                 status == 503 && path == "/v1/leases" && broker_code == Some("no_capacity")
-            }) {
+            });
+            if let Some(reply) = no_capacity {
                 self.report_overflow_limits(OverflowLimits::from_refusal(reply));
             }
+            // Unlike the job's own limits, the order can change with every
+            // answer, so any other refusal withdraws it.
+            self.report_project_order(
+                no_capacity
+                    .map(ProjectOrder::from_refusal)
+                    .unwrap_or_default(),
+            );
             // Account policy refusals apply only to lease creation; other
             // routes must keep treating a 403 as an authentication failure.
             if status == 403 && path == "/v1/leases" && broker_code == Some("boat_only_not_allowed")
@@ -1851,6 +1868,7 @@ impl Client {
         }
         if path == "/v1/leases" {
             self.report_overflow_limits(OverflowLimits::default());
+            self.report_project_order(ProjectOrder::default());
         }
         reply.json().await.map_err(|error| {
             *self.broker_failure.lock().unwrap() =
@@ -1862,6 +1880,21 @@ impl Client {
         if let Some(hint) = &mut self.wait_answers.lock().unwrap().hint {
             hint.overflow = overflow;
         }
+    }
+    fn report_project_order(&self, order: ProjectOrder) {
+        if let Some(hint) = &mut self.wait_answers.lock().unwrap().hint {
+            hint.order = order;
+        }
+    }
+    /// The job to name in the advice to run `ck motor first`, once it has
+    /// waited long enough and the broker's latest answer says the command
+    /// would help.
+    fn first_offer(&self) -> Option<Uuid> {
+        let answers = self.wait_answers.lock().unwrap();
+        let waited = answers.since?.elapsed();
+        (answers.hint?.order.can_go_first && waited >= wait_hint::FIRST_OFFER_AFTER)
+            .then(|| self.job_id())
+            .flatten()
     }
     pub(crate) async fn release(&self, id: Uuid) -> Result<(), Error> {
         if self
@@ -1952,6 +1985,7 @@ impl Client {
                 network: request.network.is_some(),
                 ..WaitHint::default()
             }),
+            since: Some(tokio::time::Instant::now()),
             ..WaitAnswers::default()
         };
         self.progress
@@ -2617,10 +2651,18 @@ impl Client {
                     answers.observe(*error);
                     answers.hint.unwrap_or_default()
                 };
-                let label = error.lease_wait_label(self.progress.hosted_lease_wait_target(), hint);
+                let mut label =
+                    error.lease_wait_label(self.progress.hosted_lease_wait_target(), hint);
+                let offer = self.first_offer().filter(|_| label.is_some());
+                if let (Some(label), Some(id)) = (&mut label, offer) {
+                    wait_hint::append_first_offer(label, id);
+                }
                 if label.is_some() || (was_busy && busy_since.is_none()) {
                     self.progress.report_hosted_lease_wait(label);
                     self.progress.report_placement_hint(hint);
+                }
+                if let Some(id) = offer {
+                    self.progress.offer_first(&wait_hint::first_offer(id));
                 }
             } else if was_busy && busy_since.is_none() {
                 self.progress.report_hosted_lease_wait(None);

@@ -89,6 +89,7 @@ fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::
         Command::Run
         | Command::Attach
         | Command::Cancel
+        | Command::First
         | Command::HostedCheck
         | Command::HostedFenceProbe => Ok(execute_motor_command(command, args)),
     }
@@ -103,6 +104,7 @@ async fn execute_motor_command(command: Command, args: &[String]) -> u8 {
         Command::HostedFenceProbe => cli::hosted_fence_probe_main(args).await,
         Command::Attach => cli::attach_main(args).await,
         Command::Cancel => cli::cancel_main(args).await,
+        Command::First => cli::first::main(args).await,
         _ => unreachable!("not a motor command"),
     }
 }

@@ -202,6 +202,10 @@ pub struct Harness {
     /// Hosts chosen for successive fresh lease IDs; replays keep their host.
     pub lease_hosts: ReplacementHosts,
     pub release_replies: LeaseReplies,
+    /// Answers to `POST /v1/leases/first`, and the bodies it received. With no
+    /// answer queued the broker doesn't know the route, like an older one.
+    pub first_replies: LeaseReplies,
+    pub first_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     pub replace_replies: LeaseReplies,
     /// Replacement job, response status and answer time, including default replies.
     pub replace_answers: ReplaceAnswers,
@@ -1004,6 +1008,8 @@ impl Harness {
         let replacement_hosts = ReplacementHosts::default();
         let lease_hosts = ReplacementHosts::default();
         let release_replies = LeaseReplies::default();
+        let first_replies = LeaseReplies::default();
+        let first_bodies = Arc::<Mutex<Vec<serde_json::Value>>>::default();
         let replace_replies = LeaseReplies::default();
         let replace_answers = ReplaceAnswers::default();
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1023,6 +1029,8 @@ impl Harness {
             let replacement_hosts = replacement_hosts.clone();
             let lease_hosts = lease_hosts.clone();
             let release_replies = release_replies.clone();
+            let first_replies = first_replies.clone();
+            let first_bodies = first_bodies.clone();
             let replace_replies = replace_replies.clone();
             let replace_answers = replace_answers.clone();
             let finished = finished.clone();
@@ -1138,6 +1146,12 @@ impl Harness {
                         }
                     } else if path.ends_with("/release") {
                         release_replies.lock().unwrap().pop_front()
+                    } else if path == "/v1/leases/first" {
+                        first_bodies
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_slice(&body).unwrap());
+                        first_replies.lock().unwrap().pop_front()
                     } else {
                         None
                     };
@@ -1298,6 +1312,8 @@ impl Harness {
             replacement_hosts,
             lease_hosts,
             release_replies,
+            first_replies,
+            first_bodies,
             replace_replies,
             replace_answers,
             tokens,

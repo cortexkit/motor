@@ -305,6 +305,37 @@ fn queued_gate_hint_preserves_broker_advice() {
     }
 }
 
+#[test]
+fn project_first_waits_read_as_a_sentence_and_the_advice_prints_once() {
+    const FREE: &str = "a free Linux server (the broker has no free capacity)";
+    const FIRST: &str = "another build of this project goes first: 01a29e4b-4fa9";
+    const OFFER: &str =
+        "; ck motor first 01a29e4c-0000 puts it before this project's other waiting builds";
+    let mut status = queued(Uuid::now_v7(), Uuid::now_v7());
+    status.blocker = None;
+    let mut display = QueueDisplay::default();
+    let mut err = Vec::new();
+    for label in [
+        FREE.to_owned(),
+        format!("{FREE}{OFFER}"),
+        format!("{FREE}{OFFER}"),
+        FREE.to_owned(),
+        format!("{FIRST}{OFFER}"),
+    ] {
+        status.waiting_on = Some(label);
+        display.observe(&status, &mut err);
+    }
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!(
+            "ck motor run: queued: waiting for {FREE}\n\
+             ck motor run: queued: waiting for {FREE}{OFFER}\n\
+             ck motor run: queued: {FIRST}\n"
+        )
+    );
+    assert!(linux_lease_wait(FIRST));
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_renders_stream_upload_before_polled_queue_status() {
     let client = PollingClient {

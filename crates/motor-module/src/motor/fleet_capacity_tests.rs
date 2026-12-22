@@ -184,6 +184,164 @@ async fn fleet_overflow_limits_reach_status_progress_and_queue_expiry() {
     motor.close().await;
 }
 
+/// Every placement detail the stream has sent so far.
+fn placement_details(stream: &mut crate::JobStream) -> Vec<String> {
+    let mut details = Vec::new();
+    while let Ok(record) = stream.records.try_recv() {
+        if let StreamRecord::Progress(progress) = record.unwrap() {
+            details.extend(progress.detail().map(str::to_owned));
+        }
+    }
+    details
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_waits_behind_the_project_first_one_says_so_within_its_queue_budget() {
+    let _clock = HeldClock::new();
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        config(&h),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let first = "01a29e4b-4fa9-7000-8000-000000000001";
+    for (reason, first_job, expected) in [
+        (
+            "project_first",
+            first,
+            Some("another build of this project goes first: 01a29e4b-4fa9"),
+        ),
+        ("project_first", "not a job", None),
+        ("some_later_reason", first, None),
+    ] {
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        h.lease_replies.lock().unwrap().push_back((
+            503,
+            serde_json::json!({
+                "error":"no_capacity", "reason":reason, "first_job_id":first_job,
+            }),
+            "5",
+        ));
+        let mut req = request(&repo).with_progress(true);
+        req.queue_wait_limit_s = Some(1);
+        let mut stream = motor.run(req).unwrap();
+        let id = stream.job_id;
+        until_retry_wait(&waits, 1).await;
+        assert_eq!(
+            motor.job_status(id).await.unwrap().waiting_on.as_deref(),
+            Some(expected.unwrap_or("a free Linux server (the broker has no free capacity)")),
+            "{reason} {first_job}"
+        );
+        if let Some(expected) = expected {
+            until("the placement progress detail", || {
+                placement_details(&mut stream)
+                    .iter()
+                    .any(|detail| detail == expected)
+            })
+            .await;
+        }
+        // An ordinary capacity wait spends the job's one-second queue budget;
+        // a wait for its busy checkout would not.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let terminal = terminal_without_more_time(tokio::spawn(records(stream))).await;
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::QueueWaitExceeded
+            }
+        );
+        assert_eq!(terminal.retry_after_ms, Some(5000));
+    }
+    assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+    motor.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn going_first_is_offered_once_after_two_minutes_while_the_broker_allows_it() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let overflow = serde_json::json!({"blocked_by":["time_limit"], "max_timeout_s":3600});
+    let reply = |can_go_first: serde_json::Value| {
+        (
+            503,
+            serde_json::json!({
+                "error":"no_capacity", "overflow":overflow, "can_go_first":can_go_first,
+            }),
+            "30",
+        )
+    };
+    // Asked at 0, 30, 60, 90, 120, 150, 180 and 210 seconds.
+    let allowed = [true, true, true, true, true, true];
+    h.lease_replies.lock().unwrap().extend(
+        allowed
+            .map(|allowed| reply(allowed.into()))
+            .into_iter()
+            .chain([reply(serde_json::Value::Null), reply("true".into())]),
+    );
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        config(&h),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut stream = motor.run(request(&repo).with_progress(true)).unwrap();
+    let id = stream.job_id;
+    let advice = format!(
+        "ck motor first {} puts it before this project's other waiting builds",
+        &id.to_string()[..13]
+    );
+    let plain = "a free Linux server (the broker has no free capacity); a time limit of 1 hour or less can start sooner";
+    let line = format!("waiting for a server; {advice}");
+    let mut details = Vec::new();
+    for replies in 1..=8 {
+        until_retry_wait(&waits, replies).await;
+        let offered = matches!(replies, 5 | 6);
+        assert_eq!(
+            motor.job_status(id).await.unwrap().waiting_on.unwrap(),
+            if offered {
+                format!("{plain}; {advice}")
+            } else {
+                plain.to_owned()
+            },
+            "reply {replies}"
+        );
+        if replies >= 5 {
+            until("the advice", || {
+                details.extend(placement_details(&mut stream));
+                details.contains(&line)
+            })
+            .await;
+        }
+        details.extend(placement_details(&mut stream));
+        assert_eq!(details.contains(&line), replies >= 5, "{details:?}");
+        no_request_until(&h, 30_000).await;
+    }
+    assert_eq!(
+        terminal_without_more_time(tokio::spawn(records(stream)))
+            .await
+            .outcome,
+        Outcome::Exit { code: 23 }
+    );
+    assert_eq!(details.iter().filter(|detail| **detail == line).count(), 1);
+    assert!(details.iter().all(|detail| detail.len() <= 120));
+    // Once the broker has answered, every other update keeps the overflow advice.
+    let limits = "; a time limit of 1 hour or less can start sooner";
+    let mut others = details
+        .iter()
+        .filter(|detail| **detail != line)
+        .skip_while(|detail| !detail.ends_with(limits))
+        .peekable();
+    assert!(others.peek().is_some());
+    assert!(others.all(|detail| detail.ends_with(limits)));
+    motor.close().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn fleet_workspace_busy_outlasts_queue_limit_and_still_places() {
     let _clock = HeldClock::new();

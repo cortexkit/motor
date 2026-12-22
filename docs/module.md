@@ -329,7 +329,7 @@ operation separately. Binding to the module grants nothing by itself.
 | --- | --- |
 | AFT, the agent tool (`reserved:aft`) | `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`, `remote_builds.eligibility` |
 | The CortexKit core (`reserved:prefrontal`) | `workspace.prepare`, `workspace.drop` |
-| A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds |
+| A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds; the operator checks `hosted.check` and `hosted.fence_probe`; `hosted.first` for any waiting Linux job in the store |
 | A direct connection the daemon verified as the CortexKit desktop app, when `admit_direct_exec` is off | `remote_builds.eligibility` only |
 | Any other reserved principal, including the core's retired id `reserved:prefrontal-core`, and any other direct, unverified or absent principal | Nothing; refused by name |
 
@@ -829,6 +829,15 @@ checkout. When all four are busy, `ck motor run` says
 and `ck motor attach --status` shows the same wait in `waiting_on`. A Windows
 or macOS runner serializes jobs using the same checkout.
 
+While the broker keeps room for a build named with `ck motor first`, the
+project's other builds wait as for any lack of capacity, and the wait reads
+`another build of this project goes first: ` with the start of that job's ID.
+After two minutes, a build that the broker says could go first itself
+(`can_go_first` in its `no_capacity` answer) gets the matching command in
+status and in one placement progress record. Tests:
+`a_build_that_waits_behind_the_project_first_one_says_so_within_its_queue_budget`,
+`going_first_is_offered_once_after_two_minutes_while_the_broker_allows_it`.
+
 For Linux lease waits, placement progress, status and a queue-expiry refusal can
 suggest a shorter time limit, fewer vCPUs, less memory, or no outbound network.
 These changes can help a job start sooner, but do not guarantee it. The broker
@@ -1001,6 +1010,16 @@ get the same refusal), 201 when the cancel may not have reached ck-motor, and
 204 for bad arguments or when the checkout cannot be matched. The command does
 not wait for the job to end; `attach JOB_ID` then shows its final output. A saved
 default secret file is kept, so `attach` can still read it.
+
+`first JOB_ID` puts one waiting Linux build before the other waiting builds of
+its project; other projects' builds keep their places. It accepts a full job ID
+or at least its first 13 characters, and refuses a prefix that fits several
+waiting builds. It sends `hosted.first`, a direct-only operation that needs no
+job secret because it changes only the order. ck-motor finds the job in its
+store and passes the job's lease queue key to the broker's
+`POST /v1/leases/first`; the broker keeps the order and decides which accounts
+may use it. Exit status 0 means the build goes first, 200 that it can't, with
+the reason on stderr. Source: `crates/motor-module/src/motor/first.rs`.
 
 `attach` replays output from the start in order, then follows a still-running
 job to its terminal outcome. It has the same exit-code contract as `run`.

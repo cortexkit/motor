@@ -320,6 +320,7 @@ async fn stamped_desktop_direct_route_only_reads_eligibility_when_direct_exec_is
         "exec.run",
         "exec.status",
         "hosted.check",
+        "hosted.first",
         "workspace.prepare",
         "unknown",
     ] {

@@ -81,6 +81,27 @@ async fn hosted_fence_probe_is_direct_only_and_uses_the_account_bearer() {
 }
 
 #[tokio::test]
+async fn putting_a_build_first_is_direct_only_and_needs_no_secret() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let daemon = Daemon::start(&f, direct_config(&f)).await;
+    daemon.bind(DIRECT_CHANNEL, direct()).await;
+    daemon.bind(AFT_CHANNEL, aft()).await;
+    let params = json!({"job_id": "01a29e4b-4fa9"});
+    let denied = error(
+        &daemon
+            .request(AFT_CHANNEL, "hosted.first", params.clone())
+            .await,
+    );
+    assert_eq!(denied["code"], "motor_op_not_permitted_for_principal");
+    let unknown = error(&daemon.request(DIRECT_CHANNEL, "hosted.first", params).await);
+    assert_eq!(unknown["code"], "motor_job_not_found");
+    assert_eq!(
+        unknown["message"],
+        "no build here has a job ID that starts with 01a29e4b-4fa9"
+    );
+}
+
+#[tokio::test]
 async fn direct_submission_key_requires_an_attested_caller() {
     let f = Fixture::new(Cut::None, 28).await;
     let daemon = Daemon::start(&f, direct_config(&f)).await;

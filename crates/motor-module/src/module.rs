@@ -818,7 +818,8 @@ impl Handler {
     /// Requests on a route the daemon attested as `Principal::Direct`. Enabling
     /// `admit_direct_exec` permits these local non-agent callers to start jobs and
     /// attach to, cancel or check jobs their route started or whose secret they
-    /// hold, plus the store-free hosted operator checks.
+    /// hold, plus the store-free hosted operator checks and putting one waiting
+    /// build before its project's others.
     async fn handle_direct(
         &self,
         ctx: RequestCtx,
@@ -835,6 +836,7 @@ impl Handler {
                 | "exec.status"
                 | "hosted.check"
                 | "hosted.fence_probe"
+                | crate::motor::first::OPERATION
         ) {
             return Ok(HandlerOutcome::Error {
                 code: "motor_op_not_permitted_for_principal".into(),
@@ -862,6 +864,18 @@ impl Handler {
                 )
                 .await?,
             ),
+            // No job secret: the operation reveals no output and changes only
+            // the order among the project's own waiting builds.
+            crate::motor::first::OPERATION => {
+                let request: crate::motor::first::Request = parse(envelope.params)?;
+                match self.initialized()?.put_first(&request.job_id).await {
+                    Ok(reply) => response(reply),
+                    Err(refusal) => Ok(HandlerOutcome::Error {
+                        code: refusal.code.into(),
+                        message: refusal.message,
+                    }),
+                }
+            }
             "exec.run" => {
                 #[derive(Deserialize, Default)]
                 struct SpillOptions {

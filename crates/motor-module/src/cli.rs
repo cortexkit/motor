@@ -34,6 +34,7 @@ use tokio::{
 
 mod commands;
 mod files_copied;
+pub mod first;
 pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
 use commands::{has_help, unknown_option, OptionKey};
 
@@ -1914,6 +1915,7 @@ async fn consume<C: ExecClient + ?Sized>(
 
 fn linux_lease_wait(label: &str) -> bool {
     label.starts_with(crate::hosted::LEASE_WAIT_LABEL)
+        || label.starts_with(crate::hosted::PROJECT_FIRST_LABEL)
         || label.split("; ").next() == Some(crate::hosted::WORKSPACE_BUSY_LABEL)
 }
 
@@ -1923,6 +1925,7 @@ struct QueueDisplay {
     upload_at: Option<Instant>,
     started: bool,
     offer_gate_spill: bool,
+    offered_first: bool,
     /// A line about a wait was printed, so the start is worth a line too. A job
     /// that never visibly waited doesn't add one to stderr for scripts to skip.
     announced: bool,
@@ -1956,11 +1959,14 @@ impl QueueDisplay {
         let Some(waiting) = status.waiting_on.as_deref() else {
             return;
         };
+        // Status repeats the `ck motor first` advice; the terminal shows it once.
+        let (waiting, offer) = crate::hosted::split_first_offer(waiting);
+        let offer = offer.filter(|_| !self.offered_first);
         let key = (
             waiting.to_owned(),
             status.blocker.as_ref().map(|blocker| blocker.job_id),
         );
-        if self.last.as_ref() == Some(&key) {
+        if self.last.as_ref() == Some(&key) && offer.is_none() {
             return;
         }
         self.last = Some(key);
@@ -2039,7 +2045,14 @@ impl QueueDisplay {
                 None => detail.push_str("; --allow-spill can start sooner"),
             }
         }
-        let _ = writeln!(err, "ck motor run: queued: waiting for {detail}");
+        if let Some(offer) = offer {
+            detail.push_str(offer);
+            self.offered_first = true;
+        }
+        if !waiting.starts_with(crate::hosted::PROJECT_FIRST_LABEL) {
+            detail.insert_str(0, "waiting for ");
+        }
+        let _ = writeln!(err, "ck motor run: queued: {detail}");
     }
 
     fn progress(&mut self, progress: &Progress, err: &mut dyn Write) {

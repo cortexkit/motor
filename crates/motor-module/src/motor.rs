@@ -85,6 +85,7 @@ pub struct Motor {
 }
 mod agent_run;
 mod direct_placement;
+pub(crate) mod first;
 mod health;
 #[cfg(test)]
 mod placement_cancel_tests;
@@ -3532,13 +3533,17 @@ impl Motor {
         let job = self.storage.job(id);
         Self::check_followup_route(job.as_ref())?;
         let lease_wait = self.hosted_lease_wait_status(id, job.as_ref());
-        // A broker-reported checkout wait is more specific than the restart notice.
+        // A broker-reported wait for the checkout or for another build of the
+        // project is more specific than the restart notice.
         if self.resume_notice(id).is_some()
             && !lease_wait
                 .as_ref()
                 .and_then(|reply| reply.waiting_on.as_deref())
                 // Advice on the job's limits can follow the label.
-                .is_some_and(|waiting| waiting.starts_with(crate::hosted::WORKSPACE_BUSY_LABEL))
+                .is_some_and(|waiting| {
+                    waiting.starts_with(crate::hosted::WORKSPACE_BUSY_LABEL)
+                        || waiting.starts_with(crate::hosted::PROJECT_FIRST_LABEL)
+                })
             && job.as_ref().is_some_and(|job| {
                 job.local_terminal.is_none()
                     && job.hosted_route().is_some_and(|route| {

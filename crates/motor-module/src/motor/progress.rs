@@ -108,6 +108,8 @@ pub(crate) struct Reporter {
     queue: watch::Sender<QueueState>,
     hosted_lease_wait: watch::Sender<Option<String>>,
     hosted_lease_wait_target: &'static str,
+    /// The advice to run `ck motor first`, set at most once per job.
+    first_offer: watch::Sender<Option<String>>,
     enabled: bool,
     vcpus: u32,
     memory_mib: Option<u64>,
@@ -135,6 +137,7 @@ impl Reporter {
             queue,
             hosted_lease_wait: watch::Sender::new(None),
             hosted_lease_wait_target: crate::hosted::LEASE_WAIT_LABEL,
+            first_offer: watch::Sender::new(None),
             enabled,
             vcpus,
             memory_mib: None,
@@ -248,14 +251,39 @@ impl Reporter {
     }
 
     pub(crate) fn report_placement_hint(&self, hint: crate::hosted::WaitHint) {
-        let mut detail = self.placement_detail();
-        let base_len = detail.len();
+        let plain = self.placement_detail();
+        let mut detail = hint.project_first().unwrap_or_else(|| plain.clone());
         hint.append(&mut detail, PLACEMENT_DETAIL_MAX_BYTES);
         self.set_phase(
             ProgressPhase::PlacementWait,
             None,
-            (detail.len() != base_len).then_some(detail),
+            (detail != plain).then_some(detail),
         );
+    }
+
+    /// Sends the advice to run `ck motor first` in one record of its own. It
+    /// doesn't fit behind the usual placement detail within the wire limit,
+    /// and repeating it on every update would bury the wait itself.
+    pub(crate) fn offer_first(&self, advice: &str) {
+        self.first_offer.send_if_modified(|current| {
+            let first = current.is_none();
+            if first {
+                *current = Some(format!("waiting for a server; {advice}"));
+            }
+            first
+        });
+    }
+
+    fn first_offer_record(&self, offer: Option<String>) -> Option<StreamRecord> {
+        let phase = self.phase.borrow().clone();
+        let phase = phase.filter(|phase| phase.kind == ProgressPhase::PlacementWait)?;
+        Some(self.record(
+            &Phase {
+                detail: Some(offer?),
+                ..phase
+            },
+            None,
+        ))
     }
 
     pub(crate) fn report_hosted_lease_wait(&self, label: Option<String>) {
@@ -413,6 +441,7 @@ impl Reporter {
         let mut phases = self.phase.subscribe();
         let mut queue = self.queue.subscribe();
         let mut captured = self.inputs_captured_at_ms.subscribe();
+        let mut offers = self.first_offer.subscribe();
         // A slow caller can delay ordered output but must not stall the upload.
         // Leave further ordered records in the submission channel and coalesce
         // display updates into a single slot.
@@ -422,6 +451,8 @@ impl Reporter {
         // it. It goes out before ordered records, because placement progress
         // must not follow Accepted.
         let mut pending_captured = None;
+        // Sent only once, so a later display update must not replace it either.
+        let mut pending_offer = None;
         let mut last_tick = None;
         let mut last_placement_detail = None;
         let mut stopped = false;
@@ -437,6 +468,10 @@ impl Reporter {
             if captured.has_changed().unwrap_or(false) {
                 captured.borrow_and_update();
                 pending_captured = Some(self.current());
+            }
+            if !stopped && offers.has_changed().unwrap_or(false) {
+                let offer = offers.borrow_and_update().clone();
+                pending_offer = self.first_offer_record(offer);
             }
             let placement_detail = phase.as_ref().and_then(|phase| phase.detail.as_ref());
             // A rebooking pause can end before the first periodic update.
@@ -519,6 +554,7 @@ impl Reporter {
                     if !stopped && matches!(&record, Ok(StreamRecord::Accepted(_) | StreamRecord::Terminal(_))) {
                         stopped = true;
                         pending_display = None;
+                        pending_offer = None;
                     }
                     if matches!(&record, Ok(StreamRecord::Accepted(_))) && !queue_done {
                         // Only deliver a queue wait after the Accepted record.
@@ -535,13 +571,14 @@ impl Reporter {
                 _ = queue.changed(), if queue_since.is_some() => {},
                 _ = phases.changed() => {},
                 _ = captured.changed() => captured.mark_changed(),
+                _ = offers.changed(), if !stopped => offers.mark_changed(),
                 // Reserving can be interrupted without consuming either record.
-                permit = tx.reserve(), if pending_captured.is_some() || pending_ordered.is_some() || pending_display.is_some() => {
+                permit = tx.reserve(), if pending_captured.is_some() || pending_ordered.is_some() || pending_offer.is_some() || pending_display.is_some() => {
                     if let Some(record) = pending_captured.take().filter(|_| permit.is_ok()) {
                         permit.unwrap().send(Ok(record));
                     } else if let Some(record) = pending_ordered.take() {
                         permit.map_err(|_| io::Error::other("caller detached"))?.send(record);
-                    } else if let Some(record) = pending_display.take() {
+                    } else if let Some(record) = pending_offer.take().or_else(|| pending_display.take()) {
                         match permit {
                             Ok(permit) => permit.send(Ok(record)),
                             Err(_) => {

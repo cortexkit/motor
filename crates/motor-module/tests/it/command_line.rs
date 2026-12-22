@@ -90,6 +90,7 @@ async fn help_walks_every_command_path_without_contacting_the_daemon() {
             "ck motor cancel",
             &["--secret-file", "--force"],
         ),
+        (&["first"], "ck motor first", &[]),
         (&[], "ck motor [", &[]),
         (
             &["store-checkpoint"],
@@ -187,6 +188,13 @@ async fn bad_arguments_name_the_option_or_command_and_point_to_its_help() {
         ),
         (&["attach", JOB, "--bogus"], "ck motor attach", "--bogus"),
         (&["cancel", "--bogus"], "ck motor cancel", "--bogus"),
+        (&["first", JOB, "--bogus"], "ck motor first", "--bogus"),
+        (&["first"], "ck motor first", "exactly one JOB_ID"),
+        (
+            &["first", "01a29e4b"],
+            "ck motor first",
+            "at least its first 13 characters",
+        ),
         (
             &["store-checkpoint", "--bogus"],
             "ck-motor store-checkpoint",
@@ -215,12 +223,34 @@ async fn bad_arguments_name_the_option_or_command_and_point_to_its_help() {
 }
 
 #[tokio::test]
+async fn a_worker_shell_is_told_who_may_put_a_build_first() {
+    let cli = Cli::new().await;
+    for id in [JOB, "01A29E4B-4FA9"] {
+        let output = tokio::select! {
+            biased;
+            _ = cli.listener.accept() => panic!("a refused command contacted the daemon"),
+            output = cli
+                .command(&["first", id])
+                .env("AFT_GH_SHIM_WORKER", "1")
+                .output() => output.unwrap(),
+        };
+        assert_eq!(output.status.code(), Some(204));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!("ck motor first: ask the Fonso you work for to put this build first (ck motor first {id})\n")
+        );
+    }
+}
+
+#[tokio::test]
 async fn unsupported_json_is_refused_by_name_in_both_positions() {
     let cli = Cli::new().await;
     for (command, tail, help) in [
         ("run", &["--", "true"][..], "ck motor run"),
         ("attach", &[JOB], "ck motor attach"),
         ("cancel", &[JOB], "ck motor cancel"),
+        ("first", &[JOB], "ck motor first"),
         (
             "store-checkpoint",
             &["--root", "missing"],

@@ -8,6 +8,7 @@ pub enum Command {
     Run,
     Attach,
     Cancel,
+    First,
     HostedCheck,
     HostedFenceProbe,
     StoreCheckpoint,
@@ -177,6 +178,11 @@ const COMMANDS: &[Spec] = &[
         options: &[SECRET_FILE, flag(O::Force, "--force", "skip the submitting-checkout check")],
         details: CANCEL_DETAILS,
         ..Spec::new(Command::Cancel, "cancel", "JOB_ID [--force] [--secret-file PATH]", "Ask the module to stop a job.")
+    },
+    Spec {
+        motor: true,
+        details: super::first::DETAILS,
+        ..Spec::new(Command::First, "first", "JOB_ID", "Put a waiting build before its project's other waiting builds.")
     },
     Spec {
         motor: true,
