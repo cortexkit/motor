@@ -25,7 +25,8 @@ impl Host {
         self.snapshot
             .per_job
             .executions
-            .values()
+            .open()
+            .map(|(_, job)| job)
             .filter(|job| job.boot_started && job.runner_hello && !job.ended)
             .map(|job| (job.claims.jti.as_str(), job.claims.mem_mib))
     }

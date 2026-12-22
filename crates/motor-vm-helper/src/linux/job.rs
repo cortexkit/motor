@@ -182,6 +182,9 @@ pub struct LinuxJobs {
     // I/O or acquire another lock while its memory-only guard is held.
     registry: Mutex<BTreeMap<String, Entry>>,
     next_prune: std::sync::Mutex<Option<SystemTime>>,
+    // Where each measured VM's guest RAM is mapped. Held only to read or
+    // change this map, never during I/O or while taking another lock.
+    guest_ram: std::sync::Mutex<BTreeMap<String, memory::Layout>>,
     network: Box<dyn network::Access>,
     #[cfg(test)]
     hooks: std::sync::Mutex<TestHooks>,
@@ -273,6 +276,7 @@ impl LinuxJobs {
             admission: Mutex::new(Lock::A, ()),
             registry: Mutex::new(Lock::R, BTreeMap::new()),
             next_prune: std::sync::Mutex::new(None),
+            guest_ram: Default::default(),
             network: Box::new(network::System(config.clone())),
             #[cfg(test)]
             hooks: std::sync::Mutex::new(TestHooks::default()),

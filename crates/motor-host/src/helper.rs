@@ -99,6 +99,11 @@ pub trait Control<S: ControlStream = RelayStream>: Send + Sync {
     fn job_relay(&self, _job: &str, _port: u32) -> Result<S> {
         anyhow::bail!("job VM relay unavailable")
     }
+    /// Reconnects to the lifecycle events (port 53) of a job that has already
+    /// ended. Its VM is shutting down, so a refusal is not worth a warning.
+    fn ending_job_events(&self, job: &str) -> Result<S> {
+        self.job_relay(job, 53)
+    }
     fn job_admin(&self, job: &str, request: &Value) -> Result<Value> {
         self.job_relay(job, 54)?
             .exchange_control(job, request, control_read_deadline(request))
@@ -272,10 +277,14 @@ impl Helper {
         self.request_logged(request, false)
     }
 
-    fn request_logged(&self, request: Value, boot_retry: bool) -> Result<(Value, Vec<OwnedFd>)> {
+    fn request_logged(
+        &self,
+        request: Value,
+        expected_failure: bool,
+    ) -> Result<(Value, Vec<OwnedFd>)> {
         let started = std::time::Instant::now();
         let deadline = helper_reply_deadline(&request);
-        let routine = boot_retry
+        let routine = expected_failure
             || matches!(
                 request["op"].as_str(),
                 Some(
@@ -312,8 +321,8 @@ impl Helper {
             Ok((reply, _)) => {
                 tracing::info!(op = %request["op"], tenant = %request["tenant"], result = %reply["result"], running = %reply["running"], restored = %reply["restored"], generation = %reply["generation"], elapsed_ms = started.elapsed().as_millis() as u64, "helper_reply")
             }
-            Err(error) if boot_retry => {
-                tracing::debug!(op = %request["op"], tenant = %request["tenant"], detail = %format!("{error:#}"), "helper_boot_relay_retry")
+            Err(error) if expected_failure => {
+                tracing::debug!(op = %request["op"], tenant = %request["tenant"], detail = %format!("{error:#}"), "helper_request_expected_failure")
             }
             Err(error) => {
                 tracing::warn!(op = %request["op"], tenant = %request["tenant"], detail = %format!("{error:#}"), "helper_request_failed")
@@ -322,10 +331,10 @@ impl Helper {
         result
     }
 
-    fn open_job_relay(&self, job: &str, port: u32, boot_retry: bool) -> Result<UnixStream> {
+    fn open_job_relay(&self, job: &str, port: u32, expected_failure: bool) -> Result<UnixStream> {
         let (reply, mut fds) = self.request_logged(
             json!({"op":"open_job_relay", "job_id":job, "port":port}),
-            boot_retry,
+            expected_failure,
         )?;
         ensure!(
             reply["result"] == "relay" && fds.len() == 1,
@@ -577,6 +586,9 @@ impl Control for Helper {
     }
     fn job_relay(&self, job: &str, port: u32) -> Result<UnixStream> {
         self.open_job_relay(job, port, false)
+    }
+    fn ending_job_events(&self, job: &str) -> Result<UnixStream> {
+        self.open_job_relay(job, 53, true)
     }
     fn job_admin_after_start(&self, job: &str, request: &Value, wait: Duration) -> Result<Value> {
         let stream =
@@ -1180,18 +1192,20 @@ mod helper_deadline_tests {
                 stream.write_all(REPLY).unwrap();
             }
         });
-        for (op, boot_retry, level) in operations {
+        for (op, expected_failure, level) in operations {
             let logs = crate::test_logs::capture(|| {
-                helper.request_logged(json!({"op":op}), boot_retry).unwrap();
+                helper
+                    .request_logged(json!({"op":op}), expected_failure)
+                    .unwrap();
             });
             assert_eq!(logs.len(), 2, "{logs:?}");
             assert!(logs.iter().all(|line| line.starts_with(level)), "{logs:?}");
         }
         worker.join().unwrap();
-        for (boot_retry, level) in [(false, "WARN"), (true, "DEBUG")] {
+        for (expected_failure, level) in [(false, "WARN"), (true, "DEBUG")] {
             let logs = crate::test_logs::capture(|| {
                 assert!(helper
-                    .request_logged(json!({"op":"open_job_relay"}), boot_retry)
+                    .request_logged(json!({"op":"open_job_relay"}), expected_failure)
                     .is_err());
             });
             assert_eq!(logs.len(), 2, "{logs:?}");

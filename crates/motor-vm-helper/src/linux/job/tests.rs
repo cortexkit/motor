@@ -309,6 +309,7 @@ pub(super) fn machine_with_config(base: &Path, config: &Config) -> LinuxJobs {
         admission: Mutex::new(Lock::A, ()),
         registry: Mutex::new(Lock::R, BTreeMap::new()),
         next_prune: std::sync::Mutex::new(None),
+        guest_ram: Default::default(),
         network: Box::<network_tests::Fake>::default(),
         hooks: std::sync::Mutex::new(TestHooks::default()),
         remove_test_group: Some(|path| std::fs::remove_dir_all(path)),

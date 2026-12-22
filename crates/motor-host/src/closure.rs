@@ -50,6 +50,13 @@ pub struct ClosedTenant {
     /// Whether the once-only overdue error has been logged.
     pub overdue_logged: bool,
 }
+impl crate::state::Record for ClosedTenant {
+    const TRACKS_OPEN: bool = true;
+    /// While its removal is pending.
+    fn is_open(&self) -> bool {
+        self.removed_ms.is_none()
+    }
+}
 
 /// The well-formed subjects in a heartbeat reply's `closed_subjects`. Any
 /// other shape (a missing or non-array field, non-string or malformed entries,
@@ -287,8 +294,8 @@ impl Host {
         let mut overdue = Vec::new();
         let mut due = Vec::new();
         let per_job = matches!(self.settings, HostSettings::PerJob(_));
-        for (tenant, closed) in &self.snapshot.closed {
-            if closed.removed_ms.is_some() || per_job != account_closure_key(tenant) {
+        for (tenant, closed) in self.snapshot.closed.open() {
+            if per_job != account_closure_key(tenant) {
                 continue;
             }
             if now_ms.saturating_sub(closed.since_ms) >= REMOVAL_OVERDUE_MS
@@ -339,8 +346,8 @@ impl Host {
                 .snapshot
                 .per_job
                 .executions
-                .values()
-                .any(|e| e.claims.sub == subject && !e.ended)
+                .open()
+                .any(|(_, e)| e.claims.sub == subject && !e.ended)
         {
             return false;
         }

@@ -54,7 +54,8 @@ impl Runtime {
                 .snapshot
                 .per_job
                 .executions
-                .values()
+                .open()
+                .map(|(_, e)| e)
                 .filter(|e| {
                     e.boot_started
                         && e.runner_hello
@@ -117,6 +118,16 @@ impl Runtime {
         }
         // Compare the same headroom as the pressure check, before subtracting the reserve.
         let critical = sample.free_mem_mib(0) <= settings.critical_free_mib;
+        // Until the reclaim deadline there is nothing to decide, so don't ask
+        // the helper to measure every VM on each tick in between.
+        if !critical
+            && controller
+                .pending
+                .as_ref()
+                .is_some_and(|(_, deadline)| now_ms < *deadline || sample.at_ms < *deadline)
+        {
+            return Ok(());
+        }
         let mut vms = Vec::new();
         for (execution, limit) in bounded {
             let job = &execution.claims.jti;
@@ -136,10 +147,7 @@ impl Runtime {
         };
         let stop_victim = if critical {
             largest_overage()
-        } else if let Some((job, deadline)) = &controller.pending {
-            if now_ms < *deadline || sample.at_ms < *deadline {
-                return Ok(());
-            }
+        } else if let Some((job, _)) = &controller.pending {
             vms.iter().find(|v| &v.job == job && v.overage_bytes > 0)
         } else {
             None

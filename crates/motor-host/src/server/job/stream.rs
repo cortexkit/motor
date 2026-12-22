@@ -119,9 +119,13 @@ impl Stream {
         let sender = self.input.lock().unwrap().as_ref().unwrap().clone();
         sender.send(Input { bytes, reply: None }).await.unwrap();
     }
-    pub(super) fn expire_chunks(&self, now_ms: u64) -> Result<()> {
+    /// Returns whether this replay needs no further expiry in this process.
+    pub(super) fn expire_chunks(&self, now_ms: u64) -> Result<bool> {
         let due = {
             let store = self.store.lock().expect("replay store");
+            if store.is_err() {
+                return Ok(true);
+            }
             // A quarantined replay keeps its files as evidence and has no
             // open store to expire. Reporting that as an error would fail
             // every host tick for as long as the stream stays loaded.
@@ -143,7 +147,7 @@ impl Stream {
         if due {
             self.with_store(Store::expire_chunks)?;
         }
-        Ok(())
+        Ok(due)
     }
     pub(super) fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut store = self.store.lock().expect("replay store");

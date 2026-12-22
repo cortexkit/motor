@@ -38,8 +38,8 @@ impl Host {
         self.snapshot
             .per_job
             .disks
-            .values()
-            .filter_map(|d| d.recovery.as_ref())
+            .open()
+            .filter_map(|(_, d)| d.recovery.as_ref())
             .filter(|r| r.holds_vm_capacity())
             .count() as u32
     }
@@ -52,7 +52,8 @@ impl Host {
             .snapshot
             .per_job
             .executions
-            .values()
+            .open()
+            .map(|(_, e)| e)
             .filter(|e| !e.ended)
             .fold(self.recovery_permits(), |n, e| {
                 n.saturating_add(e.claims.vcpus)

@@ -3,7 +3,7 @@
 //! then replays it once both the runner Hello and a validated Run are present.
 use super::*;
 use crate::jobs::{Assignment, SPOOL_LIMIT};
-use crate::state::jobs::Execution;
+use crate::state::jobs::{storage::ReplayCompletion, Execution};
 use tokio::io::AsyncSeekExt;
 
 mod runner_diagnostics;
@@ -52,6 +52,27 @@ fn tick_step<T, E: Into<anyhow::Error>>(
         tracing::warn!(step, %error, "job_tick_step_failed");
         failure.get_or_insert(error);
     }
+}
+
+/// How often the tick reads every finished job it still keeps, rather than
+/// only the unfinished ones. A server keeps thousands of finished jobs, and
+/// what this pass does for them (dropping returned files an hour after the job
+/// ended, removing closed accounts, repeating a missed release) can wait.
+const FINISHED_PASS_MS: u64 = 10_000;
+
+/// What this process has already done for finished jobs. Lost on restart,
+/// which costs one more (idempotent) release and expiry of each.
+#[derive(Default)]
+pub(super) struct FinishedJobs {
+    /// When the last pass over every finished job ran.
+    pass_at_ms: Option<u64>,
+    /// Jobs whose resources may still have to be released: every job an
+    /// earlier tick saw unfinished, so the tick after its end releases it
+    /// without waiting for the next pass.
+    unreleased: BTreeSet<String>,
+    released: BTreeSet<String>,
+    /// Jobs whose returned files have expired.
+    expired: BTreeSet<String>,
 }
 
 struct ExpiredDeadline {
@@ -334,8 +355,24 @@ impl Runtime {
                 .get(&job)
                 .is_some_and(|e| !e.ended)
             {
+                // The guest closes this channel when it shuts down, some time
+                // before the helper reports the VM's exit. Reconnecting then
+                // is expected to fail and has nothing left to deliver: the
+                // job's end is already recorded.
+                let ending = runtime
+                    .host
+                    .lock()
+                    .expect("host lock")
+                    .snapshot
+                    .leases
+                    .get(&job)
+                    .is_none_or(|lease| lease.state == LeaseState::Ended);
                 let result = (|| -> Result<()> {
-                    let mut stream = runtime.control.job_relay(&job, 53)?;
+                    let mut stream = if ending {
+                        runtime.control.ending_job_events(&job)?
+                    } else {
+                        runtime.control.job_relay(&job, 53)?
+                    };
                     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
                     let mut observation = LifecycleStream::default();
                     loop {
@@ -374,7 +411,11 @@ impl Runtime {
                 })();
                 if let Err(error) = result {
                     tracing::debug!(jti = job, %error, "job_lifecycle_detached");
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(if ending {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_millis(100)
+                    });
                 }
             }
             runtime
@@ -594,9 +635,9 @@ impl Runtime {
             host.snapshot
                 .per_job
                 .executions
-                .values()
-                .filter(|e| self.expired_job_deadline(&host, e, now_ms).is_some())
-                .map(|e| (e.claims.jti.clone(), e.runner_hello))
+                .open()
+                .filter(|(_, e)| self.expired_job_deadline(&host, e, now_ms).is_some())
+                .map(|(_, e)| (e.claims.jti.clone(), e.runner_hello))
                 .collect()
         };
         for (job, hello) in due {
@@ -667,7 +708,8 @@ impl Runtime {
             .snapshot
             .per_job
             .executions
-            .values()
+            .open()
+            .map(|(_, e)| e)
             .filter(|e| {
                 e.boot_started && !e.ended && e.evidence.as_ref().is_none_or(|e| e.exit.is_none())
             })
@@ -778,41 +820,95 @@ impl Runtime {
                 }
             }
         }
-        let ended: Vec<_> = self
-            .host
-            .lock()
-            .expect("host lock")
-            .snapshot
-            .per_job
-            .executions
-            .iter()
-            .filter(|(_, e)| e.ended)
-            .map(|(job, _)| job.clone())
-            .collect();
-        // Retry a manager failure after the VM's stopped record was committed.
-        // Release is durable and idempotent, including across host restarts,
-        // so a job released once by this process is not released again on
-        // every tick for as long as its finished record is kept.
-        self.released_jobs
-            .lock()
-            .expect("released jobs")
-            .retain(|job| ended.binary_search(job).is_ok());
-        let known: BTreeSet<_> = self
-            .host
-            .lock()
-            .expect("host lock")
-            .snapshot
-            .per_job
-            .executions
-            .keys()
-            .cloned()
-            .collect();
-        self.helper_stopped_jobs
-            .lock()
-            .expect("helper stopped jobs")
-            .retain(|job| known.contains(job));
-        for job in ended {
-            if self
+        let full_pass = self.settle_finished_jobs(now_ms, &mut failure);
+        tick_step(
+            &mut failure,
+            "billing",
+            self.host.lock().expect("host lock").billing_tick(now_ms),
+        );
+        if full_pass {
+            self.expire_open_streams(now_ms, &mut failure);
+        }
+        let result = self.host.lock().expect("host lock").retention_tick(now_ms);
+        tick_step(&mut failure, "retention", result);
+        tick_step(&mut failure, "recoveries", self.tick_recoveries(now_ms));
+        if full_pass {
+            tick_step(
+                &mut failure,
+                "account_removals",
+                self.start_removals(now_ms),
+            );
+        }
+        self.tick_balloon(now_ms);
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Finishes jobs whose VM is gone: closes their replay, releases their
+    /// resources and drops expired returned files. A tick handles the jobs that
+    /// can need it now; every `FINISHED_PASS_MS` it goes over all finished
+    /// jobs instead, and returns true.
+    fn settle_finished_jobs(&self, now_ms: u64, failure: &mut Option<anyhow::Error>) -> bool {
+        let full_pass;
+        let mut due = Vec::new();
+        let mut expiring = Vec::new();
+        {
+            // One lock for all of them: taking the host lock reads the clock
+            // twice, which for thousands of jobs costs more than the work.
+            let host = self.host.lock().expect("host lock");
+            let executions = &host.snapshot.per_job.executions;
+            let mut finished = self.finished_jobs.lock().expect("finished jobs");
+            let finished = &mut *finished;
+            full_pass = finished
+                .pass_at_ms
+                .is_none_or(|at| now_ms < at || now_ms - at >= FINISHED_PASS_MS);
+            for (job, execution) in executions.open() {
+                if !finished.released.contains(job) {
+                    finished.unreleased.insert(job.clone());
+                } else if execution.ended && execution.replay_completion.is_none() {
+                    due.push(job.clone());
+                }
+            }
+            if full_pass {
+                finished.pass_at_ms = Some(now_ms);
+                for jobs in [
+                    &mut finished.unreleased,
+                    &mut finished.released,
+                    &mut finished.expired,
+                ] {
+                    jobs.retain(|job| executions.contains_key(job));
+                }
+                // This lock is held across a helper stop. Never wait for it
+                // while holding the host lock; a later pass can do this.
+                if let Ok(mut stopped) = self.helper_stopped_jobs.try_lock() {
+                    stopped.retain(|job| executions.contains_key(job));
+                }
+                for (job, execution) in executions.iter().filter(|(_, e)| e.ended) {
+                    if !finished.released.contains(job) {
+                        finished.unreleased.insert(job.clone());
+                    }
+                    // A quarantined replay keeps its files as evidence.
+                    if execution.replay_completion != Some(ReplayCompletion::Quarantined)
+                        && !finished.expired.contains(job)
+                        && crate::billing::chunk_retention_over(&host.snapshot, job, now_ms)
+                    {
+                        expiring.push(job.clone());
+                    }
+                }
+            }
+            due.extend(
+                finished
+                    .unreleased
+                    .iter()
+                    .filter(|job| executions.get(job).is_some_and(|e| e.ended))
+                    .cloned(),
+            );
+        }
+        due.sort_unstable();
+        for job in due {
+            let open_replay = self
                 .host
                 .lock()
                 .expect("host lock")
@@ -820,70 +916,78 @@ impl Runtime {
                 .per_job
                 .executions[&job]
                 .replay_completion
-                .is_none()
-            {
+                .is_none();
+            if open_replay {
                 tick_step(
-                    &mut failure,
+                    failure,
                     "settlement_replay",
                     self.publish_job_settlement(&job),
                 );
             }
-            if !self
-                .released_jobs
+            // Release is durable and idempotent, including across host
+            // restarts, so once is enough. A failed release is retried on
+            // every tick.
+            let released = self
+                .finished_jobs
                 .lock()
-                .expect("released jobs")
-                .contains(&job)
-            {
+                .expect("finished jobs")
+                .released
+                .contains(&job);
+            if !released {
                 let result = self.job_resources.release(&job);
                 if result.is_ok() {
-                    self.released_jobs
-                        .lock()
-                        .expect("released jobs")
-                        .insert(job.clone());
+                    let mut finished = self.finished_jobs.lock().expect("finished jobs");
+                    finished.unreleased.remove(&job);
+                    finished.released.insert(job);
                 }
-                tick_step(&mut failure, "release", result);
-            }
-            let expire = {
-                let host = self.host.lock().expect("host lock");
-                crate::billing::chunk_retention_over(&host.snapshot, &job, now_ms)
-                    && host.snapshot.per_job.executions[&job].replay_completion
-                        == Some(crate::state::jobs::storage::ReplayCompletion::Terminal)
-            };
-            if expire {
-                tick_step(
-                    &mut failure,
-                    "expire_job_replay",
-                    self.job_stream(&job)
-                        .and_then(|stream| stream.expire_chunks(now_ms)),
-                );
+                tick_step(failure, "release", result);
             }
         }
-        tick_step(
-            &mut failure,
-            "billing",
-            self.host.lock().expect("host lock").billing_tick(now_ms),
-        );
-        let streams: Vec<_> = self
-            .job_streams
-            .lock()
-            .expect("job streams")
-            .values()
-            .cloned()
-            .collect();
-        for stream in streams {
-            tick_step(&mut failure, "expire_replay", stream.expire_chunks(now_ms));
+        for job in expiring {
+            let terminal = self
+                .host
+                .lock()
+                .expect("host lock")
+                .snapshot
+                .per_job
+                .executions[&job]
+                .replay_completion
+                == Some(ReplayCompletion::Terminal);
+            if terminal {
+                let result = self
+                    .job_stream(&job)
+                    .and_then(|stream| self.expire_stream(&job, &stream, now_ms));
+                tick_step(failure, "expire_job_replay", result);
+            }
         }
-        let result = self.host.lock().expect("host lock").retention_tick(now_ms);
-        tick_step(&mut failure, "retention", result);
-        tick_step(&mut failure, "recoveries", self.tick_recoveries(now_ms));
-        tick_step(
-            &mut failure,
-            "account_removals",
-            self.start_removals(now_ms),
-        );
-        self.tick_balloon(now_ms);
-        if let Some(error) = failure {
-            return Err(error);
+        full_pass
+    }
+
+    /// Expires returned files of replays whose execution has not ended or
+    /// whose completion is not recorded, which `settle_finished_jobs` skips.
+    fn expire_open_streams(&self, now_ms: u64, failure: &mut Option<anyhow::Error>) {
+        let streams: Vec<_> = {
+            let streams = self.job_streams.lock().expect("job streams");
+            let finished = self.finished_jobs.lock().expect("finished jobs");
+            streams
+                .iter()
+                .filter(|(job, _)| !finished.expired.contains(*job))
+                .map(|(job, stream)| (job.clone(), stream.clone()))
+                .collect()
+        };
+        for (job, stream) in streams {
+            let result = self.expire_stream(&job, &stream, now_ms);
+            tick_step(failure, "expire_replay", result);
+        }
+    }
+
+    fn expire_stream(&self, job: &str, stream: &stream::Stream, now_ms: u64) -> Result<()> {
+        if stream.expire_chunks(now_ms)? {
+            self.finished_jobs
+                .lock()
+                .expect("finished jobs")
+                .expired
+                .insert(job.to_owned());
         }
         Ok(())
     }
@@ -923,8 +1027,8 @@ impl Runtime {
             .snapshot
             .per_job
             .executions
-            .values()
-            .any(|e| {
+            .open()
+            .any(|(_, e)| {
                 !e.ended
                     && e.evidence.as_ref().is_some_and(|e| {
                         e.exit.is_none() && (e.gone_at_ms.is_some() || e.stop.is_some())
@@ -971,7 +1075,8 @@ impl Runtime {
             .snapshot
             .per_job
             .executions
-            .values()
+            .open()
+            .map(|(_, e)| e)
             // Normal receipt settlement commits ended only after helper stop
             // succeeds. Do not replay that completed cleanup just because the
             // process-local stop cache is empty after restart. Older hosts could

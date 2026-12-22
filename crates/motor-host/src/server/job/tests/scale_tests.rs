@@ -83,7 +83,7 @@ fn job_id(index: usize) -> String {
 /// A finished job as a per-job host retains it: an ended lease, a billing
 /// record holding its terminal and accepted usage, and an ended execution
 /// whose replay is terminal, shaped like the records on a production host.
-fn insert_finished(snapshot: &mut Snapshot, job: &str, ended_at_ms: u64) {
+pub(super) fn insert_finished(snapshot: &mut Snapshot, job: &str, ended_at_ms: u64) {
     let claims = claims(job);
     let claims_json = serde_json::to_value(&claims).unwrap();
     let started_at_ms = ended_at_ms.saturating_sub(20_000);

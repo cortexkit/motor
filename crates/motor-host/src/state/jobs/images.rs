@@ -310,7 +310,8 @@ impl Host {
             .snapshot
             .per_job
             .executions
-            .values()
+            .open()
+            .map(|(_, e)| e)
             .filter(|e| !e.ended)
             .filter_map(|e| Some((e.image_generation.as_deref()?, e.claims.sub.as_str())))
             .collect();
@@ -341,8 +342,8 @@ impl Host {
                 changes.push((id.clone(), unused));
             }
         }
-        // Releasing a job that holds nothing is the common case: the tick
-        // retries every finished job's release. It writes nothing.
+        // Releasing a job that holds nothing is common, for example when a
+        // restarted host releases every finished job again. It writes nothing.
         if changes.is_empty() {
             return Ok(());
         }

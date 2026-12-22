@@ -16,7 +16,7 @@ impl Runtime {
             .snapshot
             .per_job
             .disks
-            .iter()
+            .open()
             .filter(|(_, d)| d.quarantined)
             .map(|(id, _)| id.clone())
             .collect();

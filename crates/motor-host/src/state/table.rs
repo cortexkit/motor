@@ -19,8 +19,14 @@
 //! Reading a key looks at the changes first and then the base, and iteration
 //! merges both in key order, so a table reads exactly like the map it
 //! replaces and serializes to the same JSON object.
+//!
+//! Most retained records are finished and never change again, while the host
+//! asks many times a second which jobs still need work. A record type can say
+//! which of its records are open (see [`Record`]); [`Table::open`] then reads
+//! only those. The base holds the keys of its open records, and a changed
+//! record is asked directly, so no caller has to report a change.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{btree_map, BTreeMap};
+use std::collections::{btree_map, BTreeMap, BTreeSet};
 use std::iter::Peekable;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -33,10 +39,45 @@ fn next_version() -> u64 {
     VERSIONS.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Counts the records this thread reads from any table, so a test can check
+/// that periodic work does not depend on how many finished records are kept.
+#[cfg(test)]
+pub(crate) mod reads {
+    use std::cell::Cell;
+    thread_local! {
+        static READS: Cell<u64> = const { Cell::new(0) };
+    }
+    pub(super) fn add() {
+        READS.with(|n| n.set(n.get() + 1));
+    }
+    pub(crate) fn during<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        let before = READS.with(Cell::get);
+        let value = f();
+        (value, READS.with(Cell::get) - before)
+    }
+}
+
+/// A value a [`Table`] can hold.
+pub trait Record {
+    /// Whether a table keeps track of this type's open records.
+    /// [`Table::open`] does not compile for a type that leaves this `false`.
+    const TRACKS_OPEN: bool = false;
+    /// Whether periodic work may still have something to do for this record.
+    /// It must depend on the record alone.
+    fn is_open(&self) -> bool {
+        false
+    }
+}
+impl Record for u32 {}
+impl Record for u64 {}
+impl Record for String {}
+
 #[derive(Clone)]
 struct Base<V> {
     version: u64,
     entries: BTreeMap<String, V>,
+    /// The keys in `entries` whose record is open.
+    open: BTreeSet<String>,
 }
 
 pub struct Table<V> {
@@ -47,18 +88,23 @@ pub struct Table<V> {
     len: usize,
 }
 
-impl<V> Default for Table<V> {
+impl<V: Record> Default for Table<V> {
     fn default() -> Self {
         Self::from(BTreeMap::new())
     }
 }
 
-impl<V> From<BTreeMap<String, V>> for Table<V> {
+impl<V: Record> From<BTreeMap<String, V>> for Table<V> {
     fn from(entries: BTreeMap<String, V>) -> Self {
         Self {
             len: entries.len(),
             base: Arc::new(Base {
                 version: next_version(),
+                open: entries
+                    .iter()
+                    .filter(|(_, value)| value.is_open())
+                    .map(|(key, _)| key.clone())
+                    .collect(),
                 entries,
             }),
             changes: BTreeMap::new(),
@@ -76,10 +122,46 @@ impl<V: Clone> Clone for Table<V> {
     }
 }
 
-impl<V> Table<V> {
+impl<V: Record> Table<V> {
     pub fn new() -> Self {
         Self::default()
     }
+    /// The open records in key order, without reading any other record.
+    pub fn open(&self) -> impl Iterator<Item = (&String, &V)> + '_ {
+        const { assert!(V::TRACKS_OPEN, "this record type is never open") }
+        let mut base = self
+            .base
+            .open
+            .iter()
+            .filter(|key| !self.changes.contains_key(*key))
+            .map(|key| (key, &self.base.entries[key]))
+            .peekable();
+        let mut changes = self
+            .changes
+            .iter()
+            .filter_map(|(key, change)| Some((key, change.as_ref()?)))
+            .filter(|(_, value)| value.is_open())
+            .peekable();
+        std::iter::from_fn(move || {
+            let from_change = match (base.peek(), changes.peek()) {
+                (Some((base, _)), Some((change, _))) => change < base,
+                (base, _) => base.is_none(),
+            };
+            let item = if from_change {
+                changes.next()
+            } else {
+                base.next()
+            };
+            #[cfg(test)]
+            if item.is_some() {
+                reads::add();
+            }
+            item
+        })
+    }
+}
+
+impl<V> Table<V> {
     pub fn len(&self) -> usize {
         self.len
     }
@@ -87,6 +169,8 @@ impl<V> Table<V> {
         self.len == 0
     }
     pub fn get(&self, key: &str) -> Option<&V> {
+        #[cfg(test)]
+        reads::add();
         match self.changes.get(key) {
             Some(change) => change.as_ref(),
             None => self.base.entries.get(key),
@@ -125,7 +209,7 @@ impl<V> Table<V> {
     }
 }
 
-impl<V: Clone> Table<V> {
+impl<V: Clone + Record> Table<V> {
     /// A mutable reference to `key`'s value. The first one copies that one
     /// record out of the shared base.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut V> {
@@ -215,6 +299,12 @@ impl<V: Clone> Table<V> {
         }
         let base = Arc::make_mut(&mut self.base);
         for (key, change) in std::mem::take(&mut self.changes) {
+            let open = change.as_ref().is_some_and(V::is_open);
+            if !open {
+                base.open.remove(&key);
+            } else if !base.open.contains(&key) {
+                base.open.insert(key.clone());
+            }
             match change {
                 Some(value) => drop(base.entries.insert(key, value)),
                 None => drop(base.entries.remove(&key)),
@@ -229,7 +319,7 @@ pub struct Entry<'a, V> {
     key: String,
 }
 
-impl<'a, V: Clone> Entry<'a, V> {
+impl<'a, V: Clone + Record> Entry<'a, V> {
     pub fn or_insert_with(self, value: impl FnOnce() -> V) -> &'a mut V {
         let Entry { table, key } = self;
         if !table.contains_key(&key) {
@@ -280,6 +370,8 @@ impl<'a, V> Iterator for Iter<'a, V> {
                 self.base.next()
             };
             if let Some(item) = item {
+                #[cfg(test)]
+                reads::add();
                 self.remaining = self.remaining.saturating_sub(1);
                 return Some(item);
             }
@@ -314,13 +406,13 @@ impl<V> std::ops::Index<&String> for Table<V> {
     }
 }
 
-impl<V: Clone> FromIterator<(String, V)> for Table<V> {
+impl<V: Clone + Record> FromIterator<(String, V)> for Table<V> {
     fn from_iter<I: IntoIterator<Item = (String, V)>>(entries: I) -> Self {
         Self::from(entries.into_iter().collect::<BTreeMap<_, _>>())
     }
 }
 
-impl<V: Clone> Extend<(String, V)> for Table<V> {
+impl<V: Clone + Record> Extend<(String, V)> for Table<V> {
     fn extend<I: IntoIterator<Item = (String, V)>>(&mut self, entries: I) {
         for (key, value) in entries {
             self.insert(key, value);
@@ -358,7 +450,7 @@ impl<V: Serialize> Serialize for Table<V> {
     }
 }
 
-impl<'de, V: Deserialize<'de>> Deserialize<'de> for Table<V> {
+impl<'de, V: Deserialize<'de> + Record> Deserialize<'de> for Table<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         BTreeMap::deserialize(deserializer).map(Self::from)
     }
@@ -449,6 +541,70 @@ mod tests {
         assert_eq!(pairs(&kept), [("b".to_owned(), 2), ("c".to_owned(), 3)]);
         assert_eq!(t.len(), 3);
         assert_ne!(t.version(), kept.version());
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Job {
+        done: bool,
+    }
+    impl Record for Job {
+        const TRACKS_OPEN: bool = true;
+        fn is_open(&self) -> bool {
+            !self.done
+        }
+    }
+
+    /// The open keys, checked against a read of the whole table.
+    fn open(t: &Table<Job>) -> Vec<String> {
+        let open: Vec<String> = t.open().map(|(key, _)| key.clone()).collect();
+        let scanned: Vec<String> = t
+            .iter()
+            .filter(|(_, job)| !job.done)
+            .map(|(key, _)| key.clone())
+            .collect();
+        assert_eq!(open, scanned);
+        open
+    }
+
+    #[test]
+    fn open_follows_every_way_a_record_can_change() {
+        let job = |done| Job { done };
+        let mut t: Table<Job> = [("a", false), ("b", true), ("c", false), ("d", false)]
+            .map(|(key, done)| (key.to_owned(), job(done)))
+            .into_iter()
+            .collect();
+        assert_eq!(open(&t), ["a", "c", "d"]);
+        for committed in [false, true] {
+            // Uncommitted changes and folded ones must read the same.
+            let mut next = t.clone();
+            next.insert("aa".into(), job(false));
+            next.insert("ab".into(), job(true));
+            next.get_mut("a").unwrap().done = true;
+            next.get_mut("b").unwrap().done = false;
+            next.remove("d");
+            next.entry("e".into()).or_insert(job(false)).done = false;
+            if committed {
+                next.commit();
+            }
+            assert_eq!(open(&next), ["aa", "b", "c", "e"]);
+            assert_eq!(open(&t), ["a", "c", "d"], "the original is untouched");
+        }
+        for value in t.values_mut() {
+            value.done = !value.done;
+        }
+        assert_eq!(open(&t), ["b"]);
+        t.commit();
+        t.retain(|_, job| job.done);
+        assert_eq!(open(&t), [""; 0]);
+    }
+
+    #[test]
+    fn open_reads_no_finished_record() {
+        let t: Table<Job> = (0..1_000)
+            .map(|n| (format!("{n:04}"), Job { done: n != 500 }))
+            .collect();
+        let (found, read) = reads::during(|| t.open().count());
+        assert_eq!((found, read), (1, 1));
     }
 
     #[test]
