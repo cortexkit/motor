@@ -696,7 +696,9 @@ fn fixture() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>) {
         hysteresis_mib: 10,
         workspace_disk_cap_bytes: 1024,
         workspace_growth_reservation_bytes: 1024,
-        boot_deadline_ms: 1000,
+        // Real time in most tests, so generous: a busy build server can take
+        // seconds over a boot that is meant to succeed.
+        boot_deadline_ms: 60_000,
         recovery_timeout_ms: 10000,
         exit_evidence_bound_ms: 1000,
         teardown_timeout_ms: 1000,
@@ -716,17 +718,17 @@ fn fixture() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>) {
         .unwrap();
     (runtime, fake, storage)
 }
-/// Holds the VM boot at `stage` until the test opens the gate. The fixture's
-/// 1 s boot deadline is for tests that expect a hung boot to time out; a test
-/// that releases the boot itself raises it, so a slow machine can't end the
-/// session before the test gets there.
-fn hold_boot(runtime: &Arc<Runtime>, fake: &Fake, stage: &'static str) {
+/// Holds the VM boot at `stage` until the test opens the gate.
+fn hold_boot(fake: &Fake, stage: &'static str) {
+    *fake.hang.lock().unwrap() = stage;
+}
+/// Gives boots one second, for tests in which a boot must run out of time.
+fn short_boot_deadline(runtime: &Arc<Runtime>) {
     if let crate::config::HostSettings::PerJob(settings) =
         &mut runtime.host.lock().unwrap().settings
     {
-        settings.boot_deadline_ms = 60_000;
+        settings.boot_deadline_ms = 1000;
     }
-    *fake.hang.lock().unwrap() = stage;
 }
 fn claim(runtime: &Arc<Runtime>, c: &Claims) -> u64 {
     let mut host = runtime.host.lock().unwrap();
@@ -900,7 +902,8 @@ async fn no_boot_before_first_frame_and_busy_disk_has_queue_frames() {
 async fn hung_boot_and_runner_start_time_out_without_delivery_and_release_all() {
     for stage in ["boot", "runner"] {
         let (runtime, fake, storage) = fixture();
-        *fake.hang.lock().unwrap() = stage;
+        short_boot_deadline(&runtime);
+        hold_boot(&fake, stage);
         let c = claims(JOB);
         let id = claim(&runtime, &c);
         let (mut client, task) = start(runtime.clone(), c, id).await;
@@ -1141,6 +1144,7 @@ async fn owner_wait_clock_is_paused_and_capacity_wait_clock_uses_the_budget() {
 #[test]
 fn timeout_after_delivery_keeps_delivery_and_lost_usage_and_releases_once() {
     let (runtime, fake, storage) = fixture();
+    short_boot_deadline(&runtime);
     let c = claims(JOB);
     let id = claim(&runtime, &c);
     boot_at(&mut runtime.host.lock().unwrap(), JOB, 100);
@@ -1762,7 +1766,7 @@ async fn hosted_client_wire_exchange_accepts_pinned_runner_hello_and_runs_after_
         serde_json::to_value(motor_runner::runner_hello(&config, true, true, true)).unwrap();
     *storage.pinned_hello.lock().unwrap() = Some(pinned.clone());
     *fake.hello.lock().unwrap() = Some(pinned);
-    hold_boot(&runtime, &fake, "boot");
+    hold_boot(&fake, "boot");
     struct ReleaseGate(Arc<Fake>);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
@@ -2018,7 +2022,7 @@ async fn tick_never_adopts_while_helper_start_or_guest_attach_is_in_flight() {
 #[tokio::test]
 async fn run_validated_before_vm_ready_remains_spooled_until_hello() {
     let (runtime, fake, storage) = fixture();
-    hold_boot(&runtime, &fake, "runner");
+    hold_boot(&fake, "runner");
     let c = claims(JOB);
     let id = claim(&runtime, &c);
     existing_workspace(&runtime, JOB);
@@ -2157,7 +2161,7 @@ async fn runner_refusal_after_host_acceptance(large_upload: bool) {
     fake.stall_after_refusal
         .store(large_upload, Ordering::SeqCst);
     if large_upload {
-        hold_boot(&runtime, &fake, "runner");
+        hold_boot(&fake, "runner");
     }
     let mut c = claims(JOB);
     let id = claim(&runtime, &c);
@@ -2278,9 +2282,8 @@ async fn runner_refusal_after_host_acceptance_is_a_stored_no_start_terminal() {
 /// queued heartbeats with no end.
 #[tokio::test]
 async fn queued_job_ended_before_boot_reaches_live_and_reattached_callers() {
-    let (runtime, fake, storage) = fixture();
+    let (runtime, _, storage) = fixture();
     // Keep the job holding the checkout from timing out its own boot.
-    hold_boot(&runtime, &fake, "none");
     claim(&runtime, &claims(JOB));
     runtime
         .host
@@ -2365,8 +2368,7 @@ async fn queued_job_ended_before_boot_reaches_live_and_reattached_callers() {
 /// from a broken connection while it still counts itself as uploading.
 #[tokio::test]
 async fn queued_job_ended_while_its_caller_still_uploads_gets_the_stored_terminal() {
-    let (runtime, fake, storage) = fixture();
-    hold_boot(&runtime, &fake, "none");
+    let (runtime, _, storage) = fixture();
     claim(&runtime, &claims(JOB));
     runtime
         .host

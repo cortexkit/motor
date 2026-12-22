@@ -4,7 +4,6 @@ const ROOT: &str = "/home/repository";
 
 fn setup() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>, Claims, u64) {
     let (runtime, fake, storage) = fixture();
-    hold_boot(&runtime, &fake, "unused");
     let mut c = claims(JOB);
     c.cache_write = Some(true);
     let id = claim(&runtime, &c);
@@ -530,7 +529,7 @@ async fn run_at_root(client: &mut tokio::io::DuplexStream, root: &str) {
 #[tokio::test]
 async fn helper_forks_unlocked_and_attach_carries_marker_until_booted_job_ends() {
     let (runtime, fake, _storage, c, id) = setup();
-    hold_boot(&runtime, &fake, "fork");
+    hold_boot(&fake, "fork");
     {
         let mut host = runtime.host.lock().unwrap();
         donor(&mut host, "first", 2);
@@ -600,7 +599,6 @@ async fn helper_forks_unlocked_and_attach_carries_marker_until_booted_job_ends()
 #[tokio::test]
 async fn accepted_fork_upload_uses_queue_budget_until_the_command_starts() {
     let (runtime, fake, _) = fixture();
-    hold_boot(&runtime, &fake, "unused");
     let mut c = claims(JOB);
     c.cache_write = Some(true);
     c.max_s = 25;
@@ -711,7 +709,7 @@ async fn fork_errors_and_unknown_operation_leave_empty_have_and_job_runs() {
 #[tokio::test]
 async fn donor_have_changed_during_clone_still_attaches_forked_with_empty_have() {
     let (runtime, fake, _storage, c, id) = setup();
-    hold_boot(&runtime, &fake, "fork");
+    hold_boot(&fake, "fork");
     donor(&mut runtime.host.lock().unwrap(), "donor", 1);
     let (mut client, task) = start(runtime.clone(), c, id).await;
     next_type(&mut client, "lease_ok").await;

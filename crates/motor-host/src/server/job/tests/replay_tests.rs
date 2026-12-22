@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn incomplete_spooled_upload_disconnects_and_sixty_second_reattaches_do_not_replay_run() {
     let (runtime, fake, storage) = fixture();
-    hold_boot(&runtime, &fake, "runner");
+    hold_boot(&fake, "runner");
     let mut guest = peer(&fake);
     let c = claims(JOB);
     let id = claim(&runtime, &c);

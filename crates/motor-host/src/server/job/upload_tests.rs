@@ -7,7 +7,7 @@ use tokio::io::ReadBuf;
 #[tokio::test]
 async fn full_spool_with_buffered_heartbeat_replays_when_vm_becomes_ready() {
     let (runtime, fake, storage) = fixture();
-    hold_boot(&runtime, &fake, "runner");
+    hold_boot(&fake, "runner");
     let c = claims(JOB);
     let id = claim(&runtime, &c);
     let mut frames = vec![hello(), run(JOB)];
@@ -72,7 +72,7 @@ async fn full_spool_with_buffered_heartbeat_replays_when_vm_becomes_ready() {
 async fn upload_larger_than_spool_reaches_the_guest_after_boot() {
     let logs = crate::test_logs::Capture::start();
     let (runtime, fake, storage) = fixture();
-    hold_boot(&runtime, &fake, "runner");
+    hold_boot(&fake, "runner");
     let c = claims(JOB);
     let id = claim(&runtime, &c);
     // Each chunk carries 525,000 bytes ("YWFh" decodes to "aaa").
@@ -186,7 +186,7 @@ async fn upload_larger_than_spool_reaches_the_guest_after_boot() {
 #[tokio::test]
 async fn live_upload_continues_while_caller_heartbeat_write_is_blocked() {
     let (runtime, fake, _) = fixture();
-    hold_boot(&runtime, &fake, "runner");
+    hold_boot(&fake, "runner");
     let (host, guest) = UnixStream::pair().unwrap();
     fake.scripted.lock().unwrap().push_back(host);
     guest.set_nonblocking(true).unwrap();
@@ -291,7 +291,7 @@ async fn live_upload_continues_while_caller_heartbeat_write_is_blocked() {
 async fn real_guest_upload(chunks: u64, release_at: impl Fn(u64) -> u64) -> Value {
     use sha2::{Digest, Sha256};
     let (runtime, fake, storage) = fixture();
-    hold_boot(&runtime, &fake, "runner");
+    hold_boot(&fake, "runner");
     let root = storage.root.path().join("guest");
     let mut config = motor_runner::Config::new(root.join("disk"), "runner");
     config.tenant_vm = true;
@@ -811,7 +811,6 @@ async fn interrupted_upload_abrupt_eof_keeps_result_unobserved_until_attach() {
 #[tokio::test]
 async fn upload_cut_after_boot_replays_no_start_to_early_and_late_attach() {
     let (runtime, fake, _storage) = fixture();
-    hold_boot(&runtime, &fake, "unused");
     let (host_end, runner_end) = UnixStream::pair().unwrap();
     fake.scripted.lock().unwrap().push_back(host_end);
     runner_end.set_nonblocking(true).unwrap();

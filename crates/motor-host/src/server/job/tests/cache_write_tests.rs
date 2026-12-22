@@ -9,7 +9,6 @@ async fn boot_forwards_only_eligible_grant_selector_and_the_persisted_deny() {
         (Some(true), true),
     ] {
         let (runtime, fake, _storage) = fixture();
-        hold_boot(&runtime, &fake, "unused");
         let mut c = claims(JOB);
         c.cache_write = claim_value;
         let id = claim(&runtime, &c);

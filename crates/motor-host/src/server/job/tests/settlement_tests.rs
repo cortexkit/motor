@@ -132,6 +132,7 @@ fn deadline_stop_records_detail_and_logs_once_across_retries() {
         ),
     ] {
         let (runtime, fake, _) = fixture();
+        short_boot_deadline(&runtime);
         if started {
             running(&runtime, JOB, true, true);
         } else {

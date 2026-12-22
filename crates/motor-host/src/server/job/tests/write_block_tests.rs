@@ -166,7 +166,7 @@ async fn boot_while_blocked_resends_deny_before_job_lease() {
 async fn block_set_during_boot_retries_failed_resync_and_stops_unacknowledged_vm() {
     for failures in [2, 4] {
         let (runtime, fake, _storage) = fixture();
-        hold_boot(&runtime, &fake, "runner");
+        hold_boot(&fake, "runner");
         struct ReleaseGate(Arc<Fake>);
         impl Drop for ReleaseGate {
             fn drop(&mut self) {
@@ -229,7 +229,7 @@ async fn block_set_during_boot_retries_failed_resync_and_stops_unacknowledged_vm
 #[tokio::test]
 async fn undelivered_live_refusal_owns_reply_when_replay_publishes_before_boot_error() {
     let (runtime, fake, _storage) = fixture();
-    hold_boot(&runtime, &fake, "runner");
+    hold_boot(&fake, "runner");
     let c = claims(JOB);
     let id = claim(&runtime, &c);
     let (mut client, task) = start(runtime.clone(), c, id).await;
