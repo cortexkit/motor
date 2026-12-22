@@ -1311,7 +1311,7 @@ then other idle. Prefer a matching warm hint within the warm-idle
 tier; otherwise use the first host in its tier with its bytewise lowest matching VM id, or
 `vm: null` without a warm match. The same rule applies when `/replace` looks for another host:
 a busy host is not a choice, and a replace that finds no other host answers as it does when no
-host fits. `repo_hash`, `net` and `queued` do not affect placement.
+host fits. `repo_hash`, `net` and `queued` do not affect placement on registered hosts.
 
 **In-flight ledger.** A heartbeat's free figures don't count a job placed on the host since that
 sample. So that a burst of placements inside one heartbeat interval spreads over hosts instead of
@@ -1608,10 +1608,11 @@ the remaining wait as Retry-After. A billing or start-limit refusal on create do
 setup or status checks on machines already started.
 Then, in one transaction that computes the budget candidate again (402 `budget_exhausted` below
 10 seconds), a provisioning record keyed by `job_id` claims a pool slot. A sandbox records the
-`workspace_key_hash` of the lease last booked on it; an entry with no recorded workspace matches
-nothing, and the hash is compared for equality only. Placement takes (a) a running, ready,
-free sandbox that last served the same workspace, oldest first; (b) any running, ready, free
-sandbox of the right size, oldest first; or (c) a fresh sandbox under the cap. A lease never waits
+`workspace_key_hash` and `repo_hash` of the lease last booked on it; an entry with no recorded
+hash matches nothing, and the hashes are compared for equality only. Placement takes (a) a running,
+ready, free sandbox that last served the same workspace, oldest first; (b) one that last served the
+same repository, oldest first; (c) any running, ready, free
+sandbox of the right size, oldest first; or (d) a fresh sandbox under the cap. A lease never waits
 on a resume. A ready sandbox whose remaining Boat TTL is insufficient is retired and the lease
 is placed afresh; it is never stopped and restarted. Placement hints never select a sandbox.
 
@@ -1657,8 +1658,10 @@ aggregate. This includes a create whose reply was lost: Boat may have started th
 `hydrated`, then through setup), the answer is **202** with exactly
 `{"status":"provisioning","retry_after_ms":5000}`. A re-request with the same `job_id` and lease
 hash joins the record and answers from broker state; a different body is 409 `job_conflict`. A
-record has a 360-second deadline from the claim: the sandbox's 300-second start window plus
-60 seconds for the create request and timeout handling. If the sandbox times out before the
+record has a 360-second deadline from the claim, and a new one from the moment its create is sent
+to Boat: the sandbox's 300-second start window plus
+60 seconds for the create request and timeout handling. A create can queue behind other starts
+before it is sent, so the 202 answers can go on for up to 12 minutes. If the sandbox times out before the
 record expires, the next request ends the record and answers once with 503 `no_capacity` and
 `Retry-After: 60`. A start refused by Boat is likewise answered once with 503 `no_capacity` and
 Boat's wait. After expiry or that refusal reply, the next request starts over: for a lease not
