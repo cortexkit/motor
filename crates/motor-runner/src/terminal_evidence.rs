@@ -1,6 +1,10 @@
 //! Bounded, best-effort evidence collected before an ended unit is reset.
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[path = "cpu_probe.rs"]
+mod cpu_probe;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExecutionEvidence {
     pub(crate) output_storage_full: bool,
@@ -16,11 +20,35 @@ pub(crate) struct ExecutionEvidence {
     cpu_stall_usec: Option<u64>,
     io_stall_usec: Option<u64>,
     steal_permille_since_boot: Option<u64>,
+    #[cfg(target_os = "linux")]
+    boat_machine: Option<BoatMachineEvidence>,
     main_code: Option<i32>,
     main_status: Option<i32>,
     result: Option<String>,
     workspace: VolumeEvidence,
     state: VolumeEvidence,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+pub(super) struct BoatMachineEvidence {
+    probe: Option<cpu_probe::Times>,
+    start_ticks: Option<CpuTicks>,
+    steal_during: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl BoatMachineEvidence {
+    pub(super) fn sample_start() -> Self {
+        let probe = cpu_probe::measure();
+        // The start sample precedes backend launch, so the steal interval
+        // covers launch setup as well as the command but excludes the probe.
+        Self {
+            probe,
+            start_ticks: CpuTicks::read(),
+            steal_during: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,23 +101,74 @@ fn pressure_some_total(text: &str) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn steal_permille_since_boot(stat: &str) -> Option<u64> {
-    let mut columns = stat
-        .lines()
-        .next()?
-        .strip_prefix("cpu ")?
-        .split_ascii_whitespace();
-    let mut ticks = || columns.next()?.parse::<u64>().ok().map(u128::from);
-    // The guest columns after steal are already counted in user and nice.
-    let mut total = 0;
-    for _ in 0..7 {
-        total += ticks()?;
+#[derive(Clone, Copy, Debug)]
+struct CpuTicks {
+    total: u128,
+    steal: u128,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CpuTicks {
+    #[cfg(target_os = "linux")]
+    fn read() -> Option<Self> {
+        use std::io::{BufRead, BufReader};
+        let file = fs::File::open("/proc/stat").ok()?;
+        Self::parse(&BufReader::new(file).lines().next()?.ok()?)
     }
-    let steal = ticks()?;
-    u64::try_from((1000 * steal).checked_div(total + steal)?).ok()
+
+    fn parse(stat: &str) -> Option<Self> {
+        let mut columns = stat
+            .lines()
+            .next()?
+            .strip_prefix("cpu ")?
+            .split_ascii_whitespace();
+        let mut ticks = || columns.next()?.parse::<u64>().ok().map(u128::from);
+        // The guest columns after steal are already counted in user and nice.
+        let mut total = 0;
+        for _ in 0..7 {
+            total += ticks()?;
+        }
+        let steal = ticks()?;
+        Some(Self {
+            total: total + steal,
+            steal,
+        })
+    }
+
+    fn steal_permille(self) -> Option<u64> {
+        if self.steal > self.total {
+            return None;
+        }
+        u64::try_from((1000 * self.steal).checked_div(self.total)?).ok()
+    }
+
+    fn since(self, before: Self) -> Option<Self> {
+        Some(Self {
+            total: self.total.checked_sub(before.total)?,
+            steal: self.steal.checked_sub(before.steal)?,
+        })
+    }
 }
 
 impl ExecutionEvidence {
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_machine_start(&mut self, machine: BoatMachineEvidence) {
+        self.boat_machine = Some(machine);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_machine_ticks(&mut self, ticks: Option<CpuTicks>, boat_profile: bool) {
+        self.steal_permille_since_boot = ticks
+            .and_then(CpuTicks::steal_permille)
+            .or(self.steal_permille_since_boot);
+        if boat_profile {
+            let machine = self.boat_machine.get_or_insert_with(Default::default);
+            machine.steal_during = ticks
+                .zip(machine.start_ticks)
+                .and_then(|(end, start)| end.since(start)?.steal_permille());
+        }
+    }
+
     pub(super) fn runtime_timed_out(&self) -> bool {
         self.result.as_deref() == Some("timeout")
     }
@@ -211,11 +290,24 @@ impl ExecutionEvidence {
             self.max_events.map(|_| false)
         };
         let millis = |usec: Option<u64>| value(usec.map(|n| n / 1000));
-        format!("memory.peak={} memory.max={} memory.max_hit={} memory.events[last_available,max={},oom={},oom_kill={}] memory[stall_ms={}] cpu[usage_ms={},throttled={},throttled_ms={},stall_ms={}] io[stall_ms={}] machine[steal_permille_since_boot={}] ExecMainCode={} ExecMainStatus={} workspace[free_bytes={},free_inodes={}] runner_state[free_bytes={},free_inodes={}]",
+        format!("memory.peak={} memory.max={} memory.max_hit={} memory.events[last_available,max={},oom={},oom_kill={}] memory[stall_ms={}] cpu[usage_ms={},throttled={},throttled_ms={},stall_ms={}] io[stall_ms={}] {} ExecMainCode={} ExecMainStatus={} workspace[free_bytes={},free_inodes={}] runner_state[free_bytes={},free_inodes={}]",
             value(self.peak), value(self.limit), value(hit), value(self.max_events), value(self.oom), value(self.oom_kill),
             millis(self.memory_stall_usec), millis(self.cpu_usage_usec), value(self.cpu_nr_throttled), millis(self.cpu_throttled_usec),
-            millis(self.cpu_stall_usec), millis(self.io_stall_usec), value(self.steal_permille_since_boot),
+            millis(self.cpu_stall_usec), millis(self.io_stall_usec), self.machine_detail(),
             value(self.main_code), value(self.main_status), value(self.workspace.bytes), value(self.workspace.inodes), value(self.state.bytes), value(self.state.inodes))
+    }
+
+    fn machine_detail(&self) -> String {
+        let since_boot = value(self.steal_permille_since_boot);
+        #[cfg(target_os = "linux")]
+        if let Some(machine) = &self.boat_machine {
+            return format!(
+                "machine[steal_permille_since_boot={since_boot},steal_permille_during_job={},probe_us={}]",
+                value(machine.steal_during),
+                value(machine.probe.map(|t| format!("{}/{}", t.wall_us, t.cpu_us))),
+            );
+        }
+        format!("machine[steal_permille_since_boot={since_boot}]")
     }
 }
 
@@ -241,15 +333,7 @@ impl Runner {
             }
         }
         #[cfg(target_os = "linux")]
-        {
-            use std::io::{BufRead, BufReader};
-            evidence.steal_permille_since_boot = fs::File::open("/proc/stat")
-                .ok()
-                .and_then(|file| BufReader::new(file).lines().next()?.ok())
-                .as_deref()
-                .and_then(steal_permille_since_boot)
-                .or(evidence.steal_permille_since_boot);
-        }
+        evidence.record_machine_ticks(CpuTicks::read(), self.core.config.boat_profile);
         evidence.workspace =
             VolumeEvidence::read(&crate::caller_path::evidence_volume(&self.core.config, job));
         evidence.state = VolumeEvidence::read(&self.core.trees.state);
@@ -522,6 +606,8 @@ mod tests {
     #[test]
     fn machine_steal_uses_only_the_first_eight_aggregate_cpu_columns() {
         let stat = "cpu  100 20 200 500 30 40 60 50 95 19\ncpu0 100 20 200 500 30 40 60 0 95 19\n";
+        let steal_permille_since_boot =
+            |stat| CpuTicks::parse(stat).and_then(CpuTicks::steal_permille);
         let evidence = ExecutionEvidence {
             steal_permille_since_boot: steal_permille_since_boot(stat),
             ..Default::default()
@@ -541,5 +627,67 @@ mod tests {
         ] {
             assert_eq!(steal_permille_since_boot(stat), None, "{stat:?}");
         }
+    }
+
+    #[test]
+    fn machine_steal_during_job_uses_counter_deltas() {
+        let before = CpuTicks::parse("cpu 100 20 200 500 30 40 60 50").unwrap();
+        let steal_since = |after| CpuTicks::parse(after)?.since(before)?.steal_permille();
+        assert_eq!(steal_since("cpu 100 20 200 590 30 40 60 60"), Some(100));
+        assert_eq!(steal_since("cpu 100 20 200 600 30 40 60 50"), Some(0));
+        assert_eq!(steal_since("cpu 100 20 200 500 30 40 60 50"), None);
+        assert_eq!(steal_since("cpu 100 20 200 600 30 40 60 49"), None);
+        assert_eq!(steal_since("cpu 100 20 200 490 30 40 60 70"), None);
+        assert_eq!(steal_since("cpu 100 20 200 500 30 40 60"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boat_machine_detail_formats_values_and_missing_samples() {
+        let mut evidence = ExecutionEvidence::default();
+        evidence.record_machine_ticks(None, true);
+        assert_eq!(
+            evidence.machine_detail(),
+            "machine[steal_permille_since_boot=unavailable,steal_permille_during_job=unavailable,probe_us=unavailable]"
+        );
+
+        evidence.record_machine_start(BoatMachineEvidence {
+            probe: Some(cpu_probe::Times {
+                wall_us: 81_234,
+                cpu_us: 80_990,
+            }),
+            start_ticks: CpuTicks::parse("cpu 100 20 200 500 30 40 60 50"),
+            steal_during: None,
+        });
+        evidence.record_machine_ticks(CpuTicks::parse("cpu 100 20 200 590 30 40 60 60"), true);
+        assert_eq!(
+            evidence.machine_detail(),
+            "machine[steal_permille_since_boot=54,steal_permille_during_job=100,probe_us=81234/80990]"
+        );
+        evidence.record_machine_ticks(None, true);
+        assert_eq!(
+            evidence.machine_detail(),
+            "machine[steal_permille_since_boot=54,steal_permille_during_job=unavailable,probe_us=81234/80990]"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_boat_terminal_detail_is_unchanged() {
+        let mut evidence = ExecutionEvidence::default();
+        evidence.record_machine_ticks(CpuTicks::parse("cpu 100 20 200 500 30 40 60 50"), false);
+        assert_eq!(
+            evidence.detail(),
+            concat!(
+                "memory.peak=unavailable memory.max=unavailable memory.max_hit=unavailable ",
+                "memory.events[last_available,max=unavailable,oom=unavailable,oom_kill=unavailable] ",
+                "memory[stall_ms=unavailable] ",
+                "cpu[usage_ms=unavailable,throttled=unavailable,throttled_ms=unavailable,stall_ms=unavailable] ",
+                "io[stall_ms=unavailable] machine[steal_permille_since_boot=50] ",
+                "ExecMainCode=unavailable ExecMainStatus=unavailable ",
+                "workspace[free_bytes=unavailable,free_inodes=unavailable] ",
+                "runner_state[free_bytes=unavailable,free_inodes=unavailable]"
+            )
+        );
     }
 }

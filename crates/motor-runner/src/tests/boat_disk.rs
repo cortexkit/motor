@@ -128,6 +128,15 @@ async fn boat_queues_a_second_small_job_through_setup_and_execution() {
             terminal(&runner, id).await.outcome,
             Outcome::Exit { code: 0 }
         );
+        #[cfg(target_os = "linux")]
+        {
+            let saved: Job = read_json(&runner.record_path(id)).unwrap();
+            let terminal = saved.terminal.unwrap();
+            let detail = terminal.refusal_detail().unwrap();
+            let (_, probe) = detail.split_once(",probe_us=").unwrap();
+            let (times, _) = probe.split_once(']').unwrap();
+            assert!(times.split_once('/').is_some(), "{detail}");
+        }
     }
 }
 

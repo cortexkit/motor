@@ -18,6 +18,28 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::net::{UnixListener, UnixStream};
 
+impl Runner {
+    /// `launch` for a job that tests set up by hand, with no dispatch to undo.
+    #[cfg(test)]
+    pub(crate) fn launch_without_dispatch(
+        &self,
+        s: Setup,
+        prepared: io::Result<Prepared>,
+    ) -> io::Result<()> {
+        let mut pending = PendingStart {
+            runner: self.clone(),
+            id: s.id,
+            workspace: paths::request(&s.request)
+                .caller_workspace_key
+                .text()
+                .clone(),
+            base: s.base,
+            undo: None,
+        };
+        self.launch(s, prepared, &mut pending)
+    }
+}
+
 fn capture_runner_logs(work: impl FnOnce()) -> String {
     #[derive(Clone, Default)]
     struct LogBytes(Arc<Mutex<Vec<u8>>>);

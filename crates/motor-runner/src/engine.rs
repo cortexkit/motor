@@ -8718,26 +8718,6 @@ impl Runner {
         self.core.backend.materialize(config, &self.core.trees, s)
     }
 
-    /// `launch` for a job that tests set up by hand, with no dispatch to undo.
-    #[cfg(test)]
-    pub(crate) fn launch_without_dispatch(
-        &self,
-        s: Setup,
-        prepared: io::Result<Prepared>,
-    ) -> io::Result<()> {
-        let mut pending = PendingStart {
-            runner: self.clone(),
-            id: s.id,
-            workspace: paths::request(&s.request)
-                .caller_workspace_key
-                .text()
-                .clone(),
-            base: s.base,
-            undo: None,
-        };
-        self.launch(s, prepared, &mut pending)
-    }
-
     /// Give up a prepared job that will not run: shut down its Windows VM,
     /// waiting for the VM's I/O thread, then drop the rest. Dropping a
     /// `PreparedVm` alone only signals that thread to stop.
@@ -8766,6 +8746,11 @@ impl Runner {
         pending: &mut PendingStart,
     ) -> io::Result<()> {
         let id = s.id;
+        // Sample before taking the job log lock so cancel can still settle a
+        // queued job. Started is recorded later, so the probe is not run time.
+        #[cfg(target_os = "linux")]
+        let machine_start = (self.core.config.boat_profile && prepared.is_ok())
+            .then(terminal_evidence::BoatMachineEvidence::sample_start);
         let log = self.job_log(id);
         let _write = log.lock_write();
         let r = s.request.clone();
@@ -9048,6 +9033,11 @@ impl Runner {
         job.sibling_sources = sibling_sources;
         #[cfg(target_os = "linux")]
         {
+            if let Some(machine_start) = machine_start {
+                job.execution_evidence
+                    .get_or_insert_with(Default::default)
+                    .record_machine_start(machine_start);
+            }
             job.output_rewrites = crate::output_rewrite::for_job(&self.core.config, &r);
         }
         let started_ms = self.now();
