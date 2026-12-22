@@ -816,6 +816,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn expired_hosted_restart_provisioning_window_does_not_reset() {
+        // Twelve minutes of 30-second waits, the broker's longest start claim.
+        const REPLIES: usize = 24;
         let _clock = HeldClock::new();
         let waits = crate::logging::Captured::default();
         let _logs = crate::logging::scoped(waits.clone());
@@ -826,11 +828,11 @@ mod tests {
                 serde_json::json!({"status":"provisioning", "retry_after_ms":30_000}),
                 "",
             ),
-            12,
+            REPLIES,
         ));
         let (scratch, repo) = committed_repo();
         let (after, id) = expired_hosted_restart(&h, &scratch.0.join("state"), &repo).await;
-        for count in 1..=12 {
+        for count in 1..=REPLIES {
             until("the recovered provisioning wait", || {
                 waits.text().matches("hosted broker retry wait").count() == count
             })
@@ -840,7 +842,7 @@ mod tests {
         }
         let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
         assert_expired_restart(terminal_without_more_time(job).await);
-        assert_eq!(lease_bodies(&h).len(), 12);
+        assert_eq!(lease_bodies(&h).len(), REPLIES);
         assert_eq!(h.runs.load(Ordering::SeqCst), 0);
         after.close().await;
     }
