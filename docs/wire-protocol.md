@@ -237,6 +237,9 @@ When ck-motor recovers a hosted job whose `Run` was sent before the restart and
 the host reports an interrupted upload before the command started, ck-motor
 reports `lost_to_restart` to the caller without changing the host's terminal.
 
+A hosted job whose upload is cut while ck-motor keeps running can return to the
+placement wait instead of ending `transfer_interrupted`; see rule 7.4.
+
 Several diagnostic codes share an existing typed reason:
 
 | Code retained in detail | Typed wire reason | Produced when |
@@ -437,13 +440,25 @@ no gap can open while chunks are still arriving. Tests:
 `backlog_terminal_on_lifecycle_reconnect_keeps_streaming_chunks_contiguous`,
 `backlog_terminal_after_host_restart_keeps_streaming_chunks_contiguous`.
 
-7.4. Once `ck-motor` has attempted to send `run`, it never resubmits it and
-never invents a before-start outcome. If the acknowledgement is lost, it
+7.4. Once `ck-motor` has attempted to send `run`, it resubmits the command only
+when the runner proves that it never started, and it never invents a
+before-start outcome. If the acknowledgement is lost, it
 attaches to the same job ID to learn what happened. Tests:
 `lost_upload_a_before_runner_reads_run`, `lost_upload_b_after_accepted`,
 `lost_upload_c_midway_second_bundle`, `lost_upload_d_first_verified_second_held`
 (each ends as `transfer_interrupted` with `ran: none` and runs nothing; a
 replayed `run` returns the same terminal), `lost_upload_e_after_last_byte_runs_once`.
+
+A hosted job whose runner reports `transfer_interrupted` with `ran: none` goes
+back to the queue under the same job ID, at most twice, unless the caller
+cancelled it or its queue-wait budget has run out. Each attempt sends a new
+`run` under a new booking, so no runner sees a job ID twice. The caller's stream
+carries one `accepted`; `placement_wait` progress can follow it, and
+`queue_wait` progress resumes after the new admission. Tests:
+`cut_upload_is_rebooked_in_place_and_accepted_once`,
+`third_cut_upload_delivers_the_runners_refusal`,
+`cut_upload_without_proof_is_not_resubmitted`. See
+[Direct runs](module.md#direct-runs) for the full rule.
 
 7.5. A caller that disconnects detaches; the job keeps running and its history
 stays retrievable for 24 hours. Test: `cancelled_request_detaches_and_the_job_keeps_running`

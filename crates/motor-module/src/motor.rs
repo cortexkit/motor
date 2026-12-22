@@ -105,7 +105,7 @@ struct Submission {
 
 struct SubmissionSignals {
     ready: watch::Sender<()>,
-    restarting: bool,
+    resuming: Option<restart::Resuming>,
 }
 impl Drop for Submission {
     fn drop(&mut self) {
@@ -679,17 +679,17 @@ impl Motor {
                 }
                 return;
             }
-            if let Err(e) = motor
-                .run_job_for_caller(
+            let result = motor
+                .run_job_boxed(
                     id,
                     (request, returns, caller),
                     env_not_forwarded,
                     (wait, None),
                     &tx,
-                    rx,
+                    rx.clone(),
                 )
-                .await
-            {
+                .await;
+            if let Err(e) = motor.recover_cut_uploads(id, result, &tx, rx).await {
                 let _ = tx
                     .send(Err(io::Error::other(format!(
                         "job_id={id}: {e}; query exec.status or exec.attach by job_id"
@@ -779,7 +779,7 @@ impl Motor {
             id,
             SubmissionSignals {
                 ready,
-                restarting: false,
+                resuming: None,
             },
         );
         Submission {
@@ -1144,7 +1144,12 @@ impl Motor {
             progress,
         )
         .await
-        .inspect_err(|error| self.log_hosted_failure(id, "run_snapshot", error))
+        .inspect_err(|error| {
+            // A cut upload can still go back to the queue; it logs its own line.
+            if restart::cut_upload(error).is_none() {
+                self.log_hosted_failure(id, "run_snapshot", error);
+            }
+        })
         .map(|_| ())
     }
 
@@ -3084,12 +3089,7 @@ impl Motor {
                         ));
                     }
                     terminal.job_id = id;
-                    if !completed_replay
-                        && hosted
-                        && self
-                            .hosted_state(id)
-                            .is_some_and(|route| route.interrupted_upload(&terminal))
-                    {
+                    if !completed_replay && self.rebooks_cut_upload(id, &terminal) {
                         // Return the proof to the owner after releasing this transport.
                         return Err(io::Error::other(restart::InterruptedUpload(terminal)));
                     }
@@ -3495,7 +3495,7 @@ impl Motor {
         Self::check_followup_route(job.as_ref())?;
         let lease_wait = self.hosted_lease_wait_status(id, job.as_ref());
         // A broker-reported checkout wait is more specific than the restart notice.
-        if self.restarting(id)
+        if self.resume_notice(id).is_some()
             && !lease_wait
                 .as_ref()
                 .and_then(|reply| reply.waiting_on.as_deref())
@@ -3510,7 +3510,7 @@ impl Motor {
         {
             return Ok(JobStatusReply {
                 state: "queued".into(),
-                waiting_on: Some(restart::NOTICE.into()),
+                waiting_on: self.resume_notice(id).map(Into::into),
                 ..hosted_result::empty_status(id)
             });
         }
@@ -3732,6 +3732,8 @@ mod queue_tests;
 mod boat_capacity_tests;
 #[cfg(test)]
 mod boat_only_tests;
+#[cfg(test)]
+mod cut_upload_tests;
 #[cfg(test)]
 mod fleet_capacity_tests;
 #[cfg(test)]

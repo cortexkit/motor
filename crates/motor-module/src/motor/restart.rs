@@ -2,6 +2,18 @@ use super::*;
 use tokio::time::Instant;
 
 pub(super) const NOTICE: &str = "resuming after a Remote Builds restart";
+pub(super) use crate::hosted::CUT_UPLOAD_LABEL as CUT_UPLOAD_NOTICE;
+
+type JobFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>;
+
+/// Why a submission is placing its job again, while it still owns the job.
+pub(super) struct Resuming {
+    notice: &'static str,
+    /// The runner's refusal of an upload cut while ck-motor kept running. The
+    /// caller receives it unchanged if the job cannot be placed again in time.
+    refusal: Option<TerminalRecord>,
+}
 
 #[derive(Debug)]
 pub(super) struct InterruptedUpload(pub TerminalRecord);
@@ -13,6 +25,19 @@ impl std::fmt::Display for InterruptedUpload {
 }
 
 impl std::error::Error for InterruptedUpload {}
+
+/// The runner's refusal, when `error` reports an upload that was cut before
+/// the command started.
+pub(super) fn cut_upload(error: &io::Error) -> Option<&TerminalRecord> {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<InterruptedUpload>())
+        .map(|cut| &cut.0)
+}
+
+pub(super) fn is_notice(detail: &str) -> bool {
+    matches!(detail, NOTICE | CUT_UPLOAD_NOTICE)
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ResumeData<R = RunRequest, O = crate::ReturnOptions, C = String> {
@@ -35,10 +60,10 @@ pub(super) struct PlacementBudget {
     pub probe: bool,
 }
 
-pub(super) fn notice(id: Uuid) -> StreamRecord {
+fn progress_notice(id: Uuid, notice: &str) -> StreamRecord {
     StreamRecord::Progress(
-        Progress::new(ProgressPhase::PlacementWait, 0, Some(NOTICE.into()))
-            .expect("restart progress detail is valid")
+        Progress::new(ProgressPhase::PlacementWait, 0, Some(notice.into()))
+            .expect("resume progress detail is valid")
             .with_job_id(id),
     )
 }
@@ -53,7 +78,10 @@ impl Motor {
             id,
             SubmissionSignals {
                 ready: watch::channel(()).0,
-                restarting: true,
+                resuming: Some(Resuming {
+                    notice: NOTICE,
+                    refusal: None,
+                }),
             },
         );
         Some(Submission {
@@ -62,12 +90,77 @@ impl Motor {
         })
     }
 
-    pub(super) fn restarting(&self, id: Uuid) -> bool {
+    /// Marks this submission as placing its job again after a cut upload. The
+    /// submission that sent the upload may still own the job; keep its entry,
+    /// so waiting attaches stay subscribed.
+    fn resubmit_cut_upload(&self, id: Uuid, refusal: TerminalRecord) -> Submission {
         self.submissions
             .lock()
             .unwrap()
-            .get(&id)
-            .is_some_and(|s| s.restarting)
+            .entry(id)
+            .or_insert_with(|| SubmissionSignals {
+                ready: watch::channel(()).0,
+                resuming: None,
+            })
+            .resuming = Some(Resuming {
+            notice: CUT_UPLOAD_NOTICE,
+            refusal: Some(refusal),
+        });
+        Submission {
+            motor: self.clone(),
+            id,
+        }
+    }
+
+    /// What a caller sees while this job is being placed again.
+    pub(super) fn resume_notice(&self, id: Uuid) -> Option<&'static str> {
+        let submissions = self.submissions.lock().unwrap();
+        Some(submissions.get(&id)?.resuming.as_ref()?.notice)
+    }
+
+    /// Whether `terminal` sends this job back to the queue instead of ending
+    /// it. Only the job's result owner can carry that out.
+    pub(super) fn rebooks_cut_upload(&self, id: Uuid, terminal: &TerminalRecord) -> bool {
+        self.hosted_results.lock().unwrap().contains_key(&id)
+            && self
+                .storage
+                .job(id)
+                .is_some_and(|job| job.rebooks_cut_upload(terminal, crate::storage::now_ms()))
+    }
+
+    /// Runs a job's submission. The future is large and nests inside its
+    /// caller's. Boxing it here, not in the caller, keeps the copies that
+    /// construction makes off the stack while the job runs.
+    pub(super) fn run_job_boxed<'a>(
+        &'a self,
+        id: Uuid,
+        submission: (RunRequest, crate::ReturnOptions, String),
+        env_not_forwarded: Vec<String>,
+        budget: (u64, Option<Restored>),
+        tx: &'a mpsc::Sender<io::Result<StreamRecord>>,
+        wake: watch::Receiver<bool>,
+    ) -> JobFuture<'a> {
+        Box::pin(self.run_job_for_caller(id, submission, env_not_forwarded, budget, tx, wake))
+    }
+
+    /// Places the job again for as long as `result` reports a cut upload.
+    /// `rebooks_cut_upload` limits how often that can happen. Boxed for the
+    /// same reason as `run_job_boxed`.
+    pub(super) fn recover_cut_uploads<'a>(
+        &'a self,
+        id: Uuid,
+        mut result: io::Result<()>,
+        tx: &'a mpsc::Sender<io::Result<StreamRecord>>,
+        wake: watch::Receiver<bool>,
+    ) -> JobFuture<'a> {
+        Box::pin(async move {
+            while let Some(terminal) = result.as_ref().err().and_then(cut_upload).cloned() {
+                result = self
+                    .restart_interrupted_upload(id, &terminal, tx, wake.clone())
+                    .await;
+            }
+            result
+        })
     }
 
     pub(super) fn restart_hosted_placement(&self) {
@@ -93,7 +186,8 @@ impl Motor {
             let steps = tx.clone();
             let producer = tokio::spawn(async move {
                 let _submission = submission;
-                if let Err(error) = motor.run_restarted(id, &steps, wake).await {
+                let result = motor.run_restarted(id, &steps, wake.clone()).await;
+                if let Err(error) = motor.recover_cut_uploads(id, result, &steps, wake).await {
                     let _ = steps.send(Err(error)).await;
                 }
             });
@@ -101,16 +195,29 @@ impl Motor {
         }
     }
 
-    pub(super) async fn restart_interrupted_upload(
+    async fn restart_interrupted_upload(
         &self,
         id: Uuid,
         terminal: &TerminalRecord,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
         wake: watch::Receiver<bool>,
     ) -> io::Result<()> {
-        let _submission = self
-            .restart_submission(id)
-            .ok_or_else(|| io::Error::other("upload recovery already owns this job"))?;
+        let live = self
+            .hosted_state(id)
+            .is_some_and(|route| route.run_delivery == crate::hosted::RunDelivery::Sent);
+        let _submission = if live {
+            let mut refusal = terminal.clone();
+            refusal.job_id = id;
+            refusal.retry_after_ms = None;
+            refusal.refusal_detail = refusal.refusal_detail.map(bounded_detail);
+            tracing::warn!(job_id = %id, step = "upload",
+                cause = refusal.refusal_detail.as_deref().unwrap_or("no detail from the runner"),
+                "hosted upload was cut before the command started; asking for a server again");
+            self.resubmit_cut_upload(id, refusal)
+        } else {
+            self.restart_submission(id)
+                .ok_or_else(|| io::Error::other("upload recovery already owns this job"))?
+        };
         self.storage.save_interrupted_upload(id)?;
         if self.storage.job(id).is_some_and(|job| job.resume.is_none()) {
             let mut cause = "ck-motor restarted before this job's upload finished; the command never started; the saved run request is missing".to_owned();
@@ -133,7 +240,20 @@ impl Motor {
         cause: &str,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
     ) -> io::Result<()> {
-        let terminal = self.storage.settle_restart(id, cause)?;
+        let refusal = self
+            .submissions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|s| s.resuming.as_ref()?.refusal.clone());
+        let terminal = match refusal {
+            Some(refusal) => {
+                tracing::warn!(job_id = %id, step = "upload", cause,
+                    "could not place the job again after its upload was cut");
+                self.storage.settle_cut_upload(id, refusal)?
+            }
+            None => self.storage.settle_restart(id, cause)?,
+        };
         emit(tx, StreamRecord::Terminal(terminal)).await
     }
 
@@ -193,8 +313,15 @@ impl Motor {
                 .restart_refusal(id, "the saved snapshot is missing", tx)
                 .await;
         };
+        // The new acceptance replaces the saved one. The names of variables
+        // that were not forwarded are known only from the first.
+        let env_not_forwarded = job
+            .submission
+            .and_then(|record| record.accepted?.env_not_forwarded)
+            .unwrap_or_default();
         if request.progress() {
-            emit(tx, notice(id)).await?;
+            let notice = self.resume_notice(id).unwrap_or(NOTICE);
+            emit(tx, progress_notice(id, notice)).await?;
         }
         let parent = self.spool_root.clone();
         let config = self.config.clone();
@@ -233,7 +360,7 @@ impl Motor {
             };
             match tokio::time::timeout_at(
                 cleanup_deadline,
-                client.rebook_after_restart(id, &self.storage),
+                client.rebook_never_started(id, &self.storage),
             )
             .await
             {
@@ -252,10 +379,10 @@ impl Motor {
                 }
             }
         }
-        Box::pin(self.run_job_for_caller(
+        self.run_job_boxed(
             id,
             (request, returns, caller),
-            Vec::new(),
+            env_not_forwarded,
             (
                 remaining.div_ceil(1000),
                 Some(Restored {
@@ -265,7 +392,7 @@ impl Motor {
             ),
             tx,
             wake,
-        ))
+        )
         .await
     }
 }

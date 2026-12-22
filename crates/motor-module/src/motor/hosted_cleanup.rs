@@ -143,7 +143,7 @@ impl Motor {
     /// error delivering a pre-Run cancel must not abandon a granted booking.
     pub(super) fn recover_hosted(&self, id: Uuid) {
         self.recover_hosted_releases(id);
-        if self.restarting(id) && !*self.hosted_cleanup.shutdown.borrow() {
+        if self.resume_notice(id).is_some() && !*self.hosted_cleanup.shutdown.borrow() {
             return;
         }
         let Some(job) = self.storage.job(id) else {

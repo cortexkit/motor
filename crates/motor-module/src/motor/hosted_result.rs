@@ -473,7 +473,7 @@ impl Motor {
                                 cursor = seq.saturating_add(1);
                                 records.push(record.clone());
                             } else if original
-                                || matches!(record, StreamRecord::Progress(p) if p.detail() == Some(super::restart::NOTICE))
+                                || matches!(record, StreamRecord::Progress(p) if p.detail().is_some_and(super::restart::is_notice))
                             {
                                 records.push(record.clone());
                             }
@@ -717,14 +717,16 @@ impl Motor {
                 if let Some(terminal) = reply
                     .as_ref()
                     .and_then(|reply| reply.terminal.as_ref())
-                    .filter(|terminal| {
-                        motor
-                            .hosted_state(id)
-                            .is_some_and(|s| s.interrupted_upload(terminal))
-                    })
+                    .filter(|terminal| motor.rebooks_cut_upload(id, terminal))
                 {
+                    let cut = super::restart::InterruptedUpload(terminal.clone());
                     if let Err(error) = motor
-                        .restart_interrupted_upload(id, terminal, &tx, owner.wake.subscribe())
+                        .recover_cut_uploads(
+                            id,
+                            Err(io::Error::other(cut)),
+                            &tx,
+                            owner.wake.subscribe(),
+                        )
                         .await
                     {
                         let _ = tx.send(Err(error)).await;
@@ -742,27 +744,13 @@ impl Motor {
                     return;
                 }
             }
-            if let Err(error) = motor
+            let result = motor
                 .follow(id, cursor, None, &tx, owner.wake.subscribe())
+                .await;
+            if let Err(error) = motor
+                .recover_cut_uploads(id, result, &tx, owner.wake.subscribe())
                 .await
             {
-                if let Some(interruption) = error
-                    .get_ref()
-                    .and_then(|error| error.downcast_ref::<super::restart::InterruptedUpload>())
-                {
-                    if let Err(error) = motor
-                        .restart_interrupted_upload(
-                            id,
-                            &interruption.0,
-                            &tx,
-                            owner.wake.subscribe(),
-                        )
-                        .await
-                    {
-                        let _ = tx.send(Err(error)).await;
-                    }
-                    return;
-                }
                 let _ = tx.send(Err(error)).await;
             }
         })
@@ -895,10 +883,7 @@ impl Motor {
                             return None;
                         }
                         terminal.job_id = id;
-                        if !self
-                            .hosted_state(id)
-                            .is_some_and(|s| s.interrupted_upload(terminal))
-                        {
+                        if !self.rebooks_cut_upload(id, terminal) {
                             *terminal = self.persist_hosted_terminal(id, terminal.clone()).ok()?;
                             owner.state.lock().unwrap().probe_settlement = true;
                         }
