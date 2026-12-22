@@ -11,8 +11,8 @@ use super::*;
 /// an all-clear, the runner was restarted and its preparation with it.
 const REPORT_TTL_MS: u64 = 150_000;
 
-/// How long the job's terminal may take to arrive once the VM is known to be
-/// stuck. Stopping the VM earlier would leave the caller without its reason.
+/// How long to wait for the record that says how the job ended before its VM is
+/// stopped. Stopping the VM earlier would leave the caller without the reason.
 const TERMINAL_WAIT_MS: u64 = 15_000;
 
 #[derive(Default)]
