@@ -215,7 +215,17 @@ class GitSeedTests(unittest.TestCase):
         shallow = self.root / 'shallow'
         commit(app, 'source', 'second\n')
         git(self.root, 'clone', '--quiet', '--depth=1', 'file://' + str(app), str(shallow))
+        git(shallow, 'remote', 'set-url', 'origin', 'https://github.com/example/app')
         self.refuses('shallow clone', shallow)
+        # A cut in another branch's history takes nothing from the published one.
+        git(app, 'checkout', '--quiet', '--orphan', 'other')
+        cut = commit(app, 'other', 'other\n')
+        git(app, 'checkout', '--quiet', 'main')
+        (app / '.git/shallow').write_text(cut + '\n')
+        self.output = self.root / 'whole'
+        manifest, _ = self.export(app)
+        self.assertEqual(len(self.contents(manifest['entries'][0])[1]), 1)
+        self.output = self.root / 'seed'
         git(app, 'symbolic-ref', '--delete', 'refs/remotes/origin/HEAD')
         self.refuses('git remote set-head origin --auto', app)
 

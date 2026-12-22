@@ -156,7 +156,8 @@ a dependency with a printed line. It also skips a dependency commit that isn't
 in the local Cargo Git databases (`$CARGO_HOME/git/db`); run `cargo fetch` in the
 checkout to get it. The list must use the paths jobs are sent from, because the
 runner finds a repository's history by that exact path. Symlinks, linked
-worktrees and shallow clones are refused, and so is a seed over 3 GiB. The output
+worktrees and clones that lack part of the published history are refused, and so
+is a seed over 3 GiB. The output
 is `git-seed.json` and one file per bundle under `bundles/`, mode 0600; nothing
 is overwritten. Two pinned commits of one dependency are two complete bundles.
 

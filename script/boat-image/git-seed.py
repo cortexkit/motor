@@ -102,9 +102,16 @@ def git_store(path):
         raise Refused(f'{path} is a linked worktree; list its main checkout')
     if store.is_symlink() or (store / 'objects').is_symlink():
         raise Refused(f'the Git folder of {path} is a symlink')
-    if git(path, 'rev-parse', '--is-shallow-repository') != 'false':
-        raise Refused(f'{path} is a shallow clone and lacks its full history')
     return store
+
+
+def full_history(store, commit):
+    """Whether `store` holds every ancestor of `commit`. A clone can be shallow
+    only for some fetched branch that the exported commit doesn't contain."""
+    if git(store, 'rev-parse', '--is-shallow-repository') == 'false':
+        return True
+    cut = set((store / 'shallow').read_text().split())
+    return cut.isdisjoint(git(store, 'rev-list', commit).split())
 
 
 class Visibility:
@@ -181,8 +188,7 @@ def cargo_store(url, commit):
         if not store.name.lower().startswith(prefix) or store.is_symlink() or (store / 'objects').is_symlink():
             continue
         try:
-            if (git(store, 'cat-file', '-t', commit) == 'commit'
-                    and git(store, 'rev-parse', '--is-shallow-repository') == 'false'):
+            if git(store, 'cat-file', '-t', commit) == 'commit' and full_history(store, commit):
                 return store
         except subprocess.CalledProcessError:
             continue
@@ -240,7 +246,10 @@ def collect(repositories, output):
         refusal = visibility.refusal(name[1])
         if refusal:
             raise Refused(f'refusing {path} ({name[1]}): {refusal}')
-        checkouts.append((path, store, published_commit(path)))
+        commit = published_commit(path)
+        if not full_history(store, commit):
+            raise Refused(f'{path} is a shallow clone and lacks the full history of its published commit')
+        checkouts.append((path, store, commit))
     bundles = Bundles(output)
     entries, dependencies = [], set()
     for path, store, commit in checkouts:
