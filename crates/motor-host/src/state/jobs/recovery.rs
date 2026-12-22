@@ -64,7 +64,9 @@ impl Host {
     /// Reserve recovery ahead of later claims, but never steal admitted permits.
     #[cfg(unix)]
     pub(crate) fn reserve_recovery(&mut self, disk_id: &str, now_ms: u64) -> Result<(), Error> {
-        let disk = &self.snapshot.per_job.disks[disk_id];
+        let Some(disk) = self.snapshot.per_job.disks.get(disk_id) else {
+            return Ok(());
+        };
         if !disk.quarantined
             || disk.recovery.is_some()
             || disk.attached_job.is_some()

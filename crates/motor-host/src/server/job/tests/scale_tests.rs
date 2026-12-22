@@ -1,7 +1,7 @@
 //! Cost of host work against a day of retained per-job history.
 //!
 //! A per-job host keeps every finished execution, its lease and its billing
-//! record until a day after the broker accepts its usage, so a busy host holds
+//! record for at least a day after the broker accepts its usage, so a busy host holds
 //! thousands of finished records. Host work (the periodic tick, and a durable
 //! save such as the relay watermark written for every output frame) has to
 //! cost in proportion to what changes, not to how much finished history the
@@ -23,6 +23,20 @@ struct Counting;
 thread_local! {
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
     static ALLOCATED_BYTES: Cell<u64> = const { Cell::new(0) };
+    static FREED_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+fn count_freed(bytes: usize) {
+    let _ = FREED_BYTES.try_with(|n| n.set(n.get() + bytes as u64));
+}
+
+/// The bytes `f` leaves allocated, or less than zero when it frees more than
+/// it allocates. Everything it does must stay on the calling thread.
+pub(super) fn held_by<T>(f: impl FnOnce() -> T) -> (T, i64) {
+    let held = || ALLOCATED_BYTES.with(Cell::get) as i64 - FREED_BYTES.with(Cell::get) as i64;
+    let before = held();
+    let value = f();
+    (value, held() - before)
 }
 
 fn count(bytes: usize) {
@@ -41,10 +55,12 @@ unsafe impl GlobalAlloc for Counting {
         System.alloc_zeroed(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count_freed(layout.size());
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         count(new_size);
+        count_freed(layout.size());
         System.realloc(ptr, layout, new_size)
     }
 }
@@ -74,7 +90,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Cost) {
     (value, cost)
 }
 
-const LIVE: &str = "00000000-0000-7000-8000-00000000ffff";
+pub(super) const LIVE: &str = "00000000-0000-7000-8000-00000000ffff";
 
 fn job_id(index: usize) -> String {
     format!("00000000-0000-7000-8000-{:012x}", index + 0x1000)
@@ -150,7 +166,7 @@ pub(super) fn insert_finished(snapshot: &mut Snapshot, job: &str, ended_at_ms: u
 
 /// A per-job host whose durable store holds `finished` finished jobs (plus a
 /// tenth as many no-start and nonce records) and one running job, `LIVE`.
-fn retained_host(directory: &std::path::Path, finished: usize) -> Host {
+pub(super) fn retained_host(directory: &std::path::Path, finished: usize) -> Host {
     let (mut journal, mut snapshot) = crate::store::SqliteJournal::open(directory).unwrap();
     let now = unix_ms();
     for index in 0..finished {

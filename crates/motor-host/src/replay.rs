@@ -440,31 +440,47 @@ pub(crate) fn present(journal: &Path, job: &str) -> Result<bool> {
 
 /// Delete the replay after further opens and writes have been fenced.
 pub(crate) fn erase(journal: &Path, job: &str) -> Result<()> {
-    let Some((replay, directory)) = replay_directory(journal, job)? else {
+    unlink(journal, job)?;
+    sync_unlinked(journal)
+}
+
+/// Deletes the replay's folder like `erase`, but durably only once
+/// `sync_unlinked` returns, so that many replays can share that sync. Until
+/// then a crash can bring back any part of it.
+pub(crate) fn unlink(journal: &Path, job: &str) -> Result<()> {
+    let Some((replay, Some(directory))) = replay_directory(journal, job)? else {
         return Ok(());
     };
-    if let Some(directory) = directory {
-        let store = Store {
-            directory,
-            index: Index::default(),
-            #[cfg(test)]
-            crash_before_index: false,
-        };
-        store.clean_files()?;
-        match store.unlink("index.json") {
-            Ok(()) => store.directory.sync_all()?,
-            Err(error) if missing(&error) => (),
-            Err(error) => return Err(error),
-        }
-        // An unknown entry keeps the directory nonempty and erasure unconfirmed.
-        if unsafe { libc::unlinkat(replay.as_raw_fd(), name(job)?.as_ptr(), libc::AT_REMOVEDIR) }
-            != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
+    let store = Store {
+        directory,
+        index: Index::default(),
+        #[cfg(test)]
+        crash_before_index: false,
+    };
+    store.unlink_unused()?;
+    match store.unlink("index.json") {
+        Err(error) if !missing(&error) => return Err(error),
+        _ => (),
     }
-    replay.sync_all()?;
+    // An unknown entry keeps the directory nonempty and erasure unconfirmed.
+    if unsafe { libc::unlinkat(replay.as_raw_fd(), name(job)?.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(())
+}
+
+/// Makes every earlier `unlink` durable. The sync of the parent folder covers
+/// the files too: they cannot outlive the folder that held them.
+pub(crate) fn sync_unlinked(journal: &Path) -> Result<()> {
+    match open(
+        &File::open(journal)?,
+        "replay",
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    ) {
+        Ok(replay) => Ok(replay.sync_all()?),
+        Err(error) if missing(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn remove(journal: &Path, job: &str) -> Result<()> {
@@ -773,6 +789,17 @@ impl Store {
         self.index = next;
         self.clean_files()
     }
+    /// Whether `expire_chunks` would change what a reader sees: the replay has
+    /// returned files, or a manifest that reports them, not yet expired.
+    pub(crate) fn holds_returned_files(&self) -> bool {
+        self.index.chunks_expired != Some(true)
+            && self.index.entries.iter().any(|entry| {
+                matches!(
+                    entry.kind.as_deref(),
+                    Some("return_chunk" | "return_manifest")
+                )
+            })
+    }
     pub(crate) fn expire_chunks(&mut self) -> Result<()> {
         // Chunks expire only after the terminal: before it, more chunks can
         // still arrive, and dropping the stored ones would leave a sequence
@@ -795,6 +822,11 @@ impl Store {
         Ok(())
     }
     fn clean_files(&self) -> Result<()> {
+        self.unlink_unused()?;
+        self.directory.sync_all()?;
+        Ok(())
+    }
+    fn unlink_unused(&self) -> Result<()> {
         let used: std::collections::BTreeSet<_> = self
             .index
             .entries
@@ -808,7 +840,6 @@ impl Store {
                 self.unlink(&file)?;
             }
         }
-        self.directory.sync_all()?;
         Ok(())
     }
     pub(crate) fn frame(&self, position: usize) -> Result<Option<Vec<u8>>> {

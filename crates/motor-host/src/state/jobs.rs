@@ -12,6 +12,8 @@ pub(crate) mod have;
 pub mod images;
 pub mod recovery;
 pub(crate) mod residency;
+#[cfg(unix)]
+pub(crate) mod retention;
 pub mod storage;
 
 pub(super) const WARM_WORKSPACE_LIMIT: usize = 64;

@@ -71,8 +71,11 @@ pub(super) struct FinishedJobs {
     /// without waiting for the next pass.
     unreleased: BTreeSet<String>,
     released: BTreeSet<String>,
-    /// Jobs whose returned files have expired.
+    /// Jobs whose returned files have expired, or that returned none.
     expired: BTreeSet<String>,
+    /// The last job of the previous batch of deleted executions, while more
+    /// may follow it.
+    forget_after: Option<String>,
 }
 
 struct ExpiredDeadline {
@@ -273,9 +276,16 @@ impl Runtime {
                 if let Ok(stream) = self.job_stream(job) {
                     if let Err(error) = stream::publish_settlement(self, job, &stream) {
                         tracing::warn!(jti = job, %error, "job_final_replay_unavailable");
+                    } else if let Err(error) = self.expire_stream(job, &stream, unix_ms()) {
+                        // The replay is open now; expiring its returned files
+                        // later would mean opening it again.
+                        tracing::warn!(jti = job, %error, "job_replay_expiry_failed");
                     }
                 }
                 self.job_resources.release(job)?;
+                // A server can hold thousands of finished jobs. Close each
+                // replay before opening the next.
+                self.unload_finished_jobs();
                 continue;
             }
             let assignment = self.job_resources.acquire(&execution)?;
@@ -834,6 +844,10 @@ impl Runtime {
         }
         let result = self.host.lock().expect("host lock").retention_tick(now_ms);
         tick_step(&mut failure, "retention", result);
+        if full_pass {
+            self.unload_finished_jobs();
+            tick_step(&mut failure, "forget_jobs", self.forget_finished_jobs());
+        }
         tick_step(&mut failure, "recoveries", self.tick_recoveries(now_ms));
         tick_step(
             &mut failure,
@@ -915,9 +929,9 @@ impl Runtime {
                 .expect("host lock")
                 .snapshot
                 .per_job
-                .executions[&job]
-                .replay_completion
-                .is_none();
+                .executions
+                .get(&job)
+                .is_some_and(|e| e.replay_completion.is_none());
             if open_replay {
                 tick_step(
                     failure,
@@ -951,14 +965,15 @@ impl Runtime {
                 .expect("host lock")
                 .snapshot
                 .per_job
-                .executions[&job]
-                .replay_completion
-                == Some(ReplayCompletion::Terminal);
+                .executions
+                .get(&job)
+                .is_some_and(|e| e.replay_completion == Some(ReplayCompletion::Terminal));
             if terminal {
                 let result = self
                     .job_stream(&job)
                     .and_then(|stream| self.expire_stream(&job, &stream, now_ms));
                 tick_step(failure, "expire_job_replay", result);
+                self.unload_finished_jobs();
             }
         }
         full_pass
@@ -2304,6 +2319,7 @@ async fn cancel<S: AsyncWrite + Unpin>(
 
 pub(super) mod balloon;
 pub(super) mod recovery;
+mod retention;
 pub(super) mod stream;
 #[cfg(test)]
 mod tests;

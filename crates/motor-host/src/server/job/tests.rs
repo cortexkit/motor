@@ -17,6 +17,7 @@ mod heartbeat_tests;
 mod reattach_tests;
 mod recovery_tests;
 mod residency_tests;
+mod retention_tests;
 mod scale_tests;
 mod startup_tests;
 #[path = "upload_tests.rs"]

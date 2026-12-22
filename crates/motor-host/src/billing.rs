@@ -1072,7 +1072,9 @@ impl Host {
     /// Per-job VM records also wait until a successful broker reply to their
     /// usage report is saved as `usage_accepted_at_ms`. They remain alongside
     /// replay files for 24 hours plus the attach-token lifetime after the later
-    /// of that acceptance and the job's end.
+    /// of that acceptance and the job's end. This pass empties their replay but
+    /// leaves the execution record and the replay's folder; the runtime deletes
+    /// both once nothing needs them (see `Host::forgettable_executions`).
     ///
     /// The deletion is one ordinary snapshot save, so it is exactly as
     /// crash-safe as every other state change: the journal publishes the

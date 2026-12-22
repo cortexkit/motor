@@ -36,10 +36,10 @@ impl Runtime {
             let crate::config::HostSettings::PerJob(settings) = &host.settings else {
                 return Ok(());
             };
-            (
-                host.snapshot.per_job.disks[disk_id].clone(),
-                settings.recovery_timeout_ms,
-            )
+            let Some(disk) = host.snapshot.per_job.disks.get(disk_id) else {
+                return Ok(());
+            };
+            (disk.clone(), settings.recovery_timeout_ms)
         };
         let Some(mut recovery) = disk.recovery.clone() else {
             return Ok(());

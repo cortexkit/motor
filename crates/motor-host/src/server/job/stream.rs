@@ -149,6 +149,14 @@ impl Stream {
         }
         Ok(due)
     }
+    /// Whether this replay still holds returned files to expire.
+    pub(super) fn holds_returned_files(&self) -> bool {
+        self.store
+            .lock()
+            .expect("replay store")
+            .as_ref()
+            .is_ok_and(Store::holds_returned_files)
+    }
     pub(super) fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut store = self.store.lock().expect("replay store");
         let already_quarantined = store.is_err();

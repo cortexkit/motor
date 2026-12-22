@@ -1881,6 +1881,155 @@ async fn fake_clock_chunk_expiry_and_delayed_usage_acceptance_survive_restart_wi
     );
 }
 
+/// The jobs this process keeps an open replay, launch state or stop lock for.
+fn loaded_jobs(runtime: &Runtime) -> BTreeSet<String> {
+    let mut jobs: BTreeSet<_> = runtime
+        .job_streams
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    jobs.extend(runtime.job_launches.lock().unwrap().keys().cloned());
+    jobs.extend(runtime.job_stops.lock().unwrap().keys().cloned());
+    jobs
+}
+
+#[tokio::test]
+async fn a_finished_job_leaves_memory_at_once_and_disk_after_its_retention() {
+    use crate::billing::{RECORD_RETENTION_MS, REPLAY_RETENTION_MS};
+    let (runtime, fake, storage) = fixture();
+    let (mut client, task, mut guest) = launched(&runtime, &fake).await;
+    for record in records() {
+        guest.write_all(&record).await.unwrap();
+    }
+    while next_record(&mut client).await.value["type"] != "terminal" {}
+    assert_eq!(guest_frame(&mut guest).await["type"], "terminal_stored");
+    let now = unix_ms();
+    // The VM is still shutting down.
+    runtime.tick_jobs(now).unwrap();
+    assert!(loaded_jobs(&runtime).contains(JOB));
+    drop(client);
+    task.await.unwrap().unwrap();
+    power_off(&runtime, &fake);
+    drop(guest);
+
+    // An attached caller keeps the replay open.
+    let attached = runtime.job_stream(JOB).unwrap();
+    // The relay thread ends on its own time.
+    let mut now = now;
+    let began = std::time::Instant::now();
+    while Arc::strong_count(&attached) > 2 {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    now += FINISHED_PASS_MS;
+    runtime.tick_jobs(now).unwrap();
+    assert_eq!(runtime.job_streams.lock().unwrap().len(), 1);
+    drop(attached);
+    now += FINISHED_PASS_MS;
+    runtime.tick_jobs(now).unwrap();
+    assert_eq!(loaded_jobs(&runtime), BTreeSet::new());
+
+    // A reattach opens the stored replay again.
+    let kinds = |frames: Vec<Vec<u8>>| -> Vec<String> {
+        frames
+            .iter()
+            .map(|f| {
+                crate::replay::decode(f).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let stored = [
+        "started",
+        "output",
+        "return_result",
+        "return_chunk",
+        "return_manifest",
+        "terminal",
+    ];
+    assert_eq!(kinds(replayed(&runtime).await), stored);
+    now += FINISHED_PASS_MS;
+    runtime.tick_jobs(now).unwrap();
+    assert_eq!(loaded_jobs(&runtime), BTreeSet::new());
+
+    // The returned file expires after an hour although no replay is open.
+    now += RECORD_RETENTION_MS;
+    runtime.tick_jobs(now).unwrap();
+    assert_eq!(loaded_jobs(&runtime), BTreeSet::new());
+    let left = kinds(replayed(&runtime).await);
+    assert!(!left.contains(&"return_chunk".to_owned()), "{left:?}");
+
+    let request = {
+        let host = runtime.host.lock().unwrap();
+        let outbox = &host.snapshot.outbox;
+        outbox
+            .iter()
+            .find(|r| r.job.as_deref() == Some(JOB))
+            .unwrap()
+            .clone()
+    };
+    let reply = json!({"job_id":JOB,"settled_vcpu_ms":100,"released_vcpu_ms":0});
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .finish_request_at(&request, 200, &reply, now)
+        .unwrap();
+    let directory = storage.root.path().join("replay").join(JOB);
+    let disk_id = {
+        let host = runtime.host.lock().unwrap();
+        host.snapshot.per_job.executions[JOB].disk_id.clone()
+    };
+    now += REPLAY_RETENTION_MS;
+    runtime.tick_jobs(now).unwrap();
+    assert!(runtime
+        .host
+        .lock()
+        .unwrap()
+        .snapshot
+        .leases
+        .contains_key(JOB));
+    now += crate::billing::RETENTION_INTERVAL_MS;
+    runtime.tick_jobs(now).unwrap();
+    {
+        // The checkout disk is still warm, and this is the only job that used it.
+        let host = runtime.host.lock().unwrap();
+        assert!(!host.snapshot.leases.contains_key(JOB));
+        assert!(!host.snapshot.billing.contains_key(JOB));
+        assert!(host.snapshot.per_job.executions.contains_key(JOB));
+    }
+    {
+        let mut host = runtime.host.lock().unwrap();
+        let mut next = host.snapshot.clone();
+        next.per_job.disks.get_mut(&disk_id).unwrap().deleted = true;
+        host.save(next).unwrap();
+    }
+    // The host still counts the callers above as connected: this test serves
+    // them without the listener, which closes a connection when it ends.
+    now += FINISHED_PASS_MS;
+    runtime.tick_jobs(now).unwrap();
+    assert!(directory.exists());
+    for id in 1..=3 {
+        runtime.host.lock().unwrap().close(id).unwrap();
+    }
+    now += FINISHED_PASS_MS;
+    runtime.tick_jobs(now).unwrap();
+    assert!(!directory.exists());
+    assert_eq!(loaded_jobs(&runtime), BTreeSet::new());
+    let mut attach = claims(JOB);
+    attach.purpose = Purpose::Attach;
+    attach.exp = now / 1000 + 300;
+    assert!(runtime.host.lock().unwrap().claim(attach, now).is_err());
+    let restarted = reopen(&runtime, fake, storage);
+    let host = restarted.host.lock().unwrap();
+    assert!(!host.snapshot.per_job.executions.contains_key(JOB));
+    assert!(!host.snapshot.per_job.disks.contains_key(&disk_id));
+}
+
 #[test]
 fn old_execution_snapshot_has_conservative_replay_defaults() {
     let (runtime, _, _) = fixture();
