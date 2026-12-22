@@ -378,7 +378,7 @@ class RunnerHostTests(unittest.TestCase):
                 "namespaces": {"net": "net:[2]", "pid": "pid:[2]", "mnt": "mnt:[2]"},
                 "private_shm": True, "shm_writable": True, "nproc": "8",
                 "execution_capabilities": {'checks': {'a_tmpdir_hardlink_exec': True, 'b_bin_sh': True, 'c_bun_shebang': True}},
-                "limits": {"memory.max": "15569256448", "cpu.max": "800000 100000", "pids.max": "4096"},
+                "limits": {"memory.max": "15569256448", "cpu.max": "max 100000", "pids.max": "4096"},
                 "provider_environment": {"ASCII_TOKEN": False, "BOAT_ID": False, "BOAT_CLI_TOKEN": False},
                 "status_security": {'NoNewPrivs':'1','CapEff':'0000000000000000','CapBnd':'0000000000000000'},
                 "proc_mountinfo": ['25 20 0:22 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=invisible',
@@ -404,7 +404,7 @@ class RunnerHostTests(unittest.TestCase):
         job = self.fixture()
         baseline = self.baseline()
         self.assertTrue(all(host.isolation_checks(job, baseline).values()))
-        for key, value in (("memory.max", "max"), ("cpu.max", "max 100000"), ("pids.max", "max")):
+        for key, value in (("memory.max", "max"), ("cpu.max", "400000 100000"), ("pids.max", "max")):
             job = self.fixture()
             job["limits"][key] = value
             self.assertFalse(all(host.isolation_checks(job, baseline).values()))
@@ -415,17 +415,16 @@ class RunnerHostTests(unittest.TestCase):
         job["provider_environment"]["ASCII_TOKEN"] = True
         self.assertFalse(host.isolation_checks(job, baseline)["no_provider_job_environment"])
 
-    def test_cpu_limit_follows_the_measured_sandbox_and_requested_vcpus(self):
+    def test_a_job_may_use_every_cpu_of_its_sandbox(self):
         default = dict(self.baseline(), sizing={"nproc": 4})
         job = self.fixture()
-        job["nproc"], job["limits"]["cpu.max"] = "4", "400000 100000"
+        job["nproc"] = "4"
         self.assertTrue(host.isolation_checks(job, default)["cpu_limit"])
         job["limits"]["cpu.max"] = "200000 100000"
-        self.assertTrue(host.isolation_checks(job, default, 2)["cpu_limit"])
-        # A job sized for large on a default sandbox, or a host CPU count never measured.
-        large_job = self.fixture()
-        self.assertFalse(host.isolation_checks(large_job, default)["cpu_limit"])
-        job["limits"]["cpu.max"] = "400000 100000"
+        self.assertFalse(host.isolation_checks(job, default)["cpu_limit"])
+        # A job that sees another CPU count than its sandbox has, or a host CPU count never measured.
+        self.assertFalse(host.isolation_checks(self.fixture(), default)["cpu_limit"])
+        job["limits"]["cpu.max"] = "max 100000"
         self.assertFalse(host.isolation_checks(job, dict(self.baseline(), sizing={}))["cpu_limit"])
 
     def sized_host(self, nproc, max_weight, ceiling, memory_max=6979321856, flag=6979321856):

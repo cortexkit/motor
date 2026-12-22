@@ -564,8 +564,9 @@ qualification.
 
 Everything else stays: job account, private network, private `/dev/shm`, strict
 root/mount restrictions, capability dropping, memory ceiling, CPU placement and
-KillMode=control-group teardown. Boat units additionally set CPUQuota per
-requested vCPU and TasksMax=4096. No pressure workload is used to test limits:
+KillMode=control-group teardown. Boat units additionally set
+TasksMax=4096. They have no CPUQuota: a job is alone on its machine and may use
+all of its cores, also when it asked for fewer vCPUs. No pressure workload is used to test limits:
 the live job reads its own `memory.max`, `cpu.max` and `pids.max`.
 
 Boat jobs have no shared compile cache (no sccache, no `/motor-cache`), but a
@@ -1198,7 +1199,7 @@ the operator must rebuild and rerun the expanded probe for that evidence.
   `PrivatePIDs=yes`; that older profile substituted the `/proc` and signal
   controls above. The current profile uses `job-pid-init` instead.
 - **cgroup limits** from the job's own `memory.max`, `cpu.max`, `pids.max`:
-  `cpu.max` `800000 100000` (8 vCPUs) with `nproc` 8, `pids.max` 4096, and
+  `cpu.max` `max 100000` (no quota) with `nproc` 8, `pids.max` 4096, and
   `memory.max` equal to the start wrapper's budget:
 
   | Phase | MemAvailable before runner | Runner idle | memory.max | MiB |

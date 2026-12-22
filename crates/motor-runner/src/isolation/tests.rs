@@ -631,7 +631,8 @@ fn boat_command_preserves_isolation_and_limits_without_private_pids() {
         assert!(args
             .iter()
             .any(|a| a.starts_with("--property=TemporaryFileSystem=/dev/shm:")));
-        assert_eq!(args.contains(&"--property=CPUQuota=200%"), boat);
+        // A Boat job is alone on its machine and may use every core of it.
+        assert!(!args.iter().any(|a| a.contains("CPUQuota")), "{args:?}");
         assert_eq!(args.contains(&"--property=TasksMax=4096"), boat);
         // Boat jobs see the same non-process /proc entries as build-server
         // jobs (/proc/stat, /proc/meminfo, ...): the sandbox VM runs one job,

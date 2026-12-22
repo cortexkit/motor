@@ -4220,11 +4220,8 @@ impl Sandbox {
             // hides other accounts' processes, and ProtectKernelTunables keeps
             // /proc/sys read-only.
             cmd.arg("--property=TasksMax=4096");
-            cmd.arg("--property=CPUQuotaPeriodSec=100ms");
-            cmd.arg(format!(
-                "--property=CPUQuota={}%",
-                u64::from(resources.vcpus) * 100
-            ));
+            // No CPUQuota: the job is alone on a machine that is paid for as a
+            // whole, so cores beyond its requested vCPUs would only sit idle.
         }
         if self.private_pids {
             cmd.arg("--property=PrivatePIDs=yes");

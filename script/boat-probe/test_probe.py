@@ -740,7 +740,7 @@ class ExitStatusTests(unittest.TestCase):
 
 def runner_phase(name, memory_max, code=23):
     job = {"user": "motor-job", "interfaces": ["lo"], "nproc": "8", "namespaces": {"pid": "pid:[1]"},
-           "limits": {"memory.max": str(memory_max), "cpu.max": "800000 100000", "pids.max": "4096"}}
+           "limits": {"memory.max": str(memory_max), "cpu.max": "max 100000", "pids.max": "4096"}}
     return {"name": name,
             "host": {"namespaces": {"pid": "pid:[1]"},
                      "memory_budget": {"mem_available_bytes": memory_max + (600 << 20), "runner_idle_bytes": 88 << 20,

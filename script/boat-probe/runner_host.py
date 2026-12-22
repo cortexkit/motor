@@ -831,23 +831,20 @@ EMPTY_OUTPUT_REPOLLS = 5
 EMPTY_OUTPUT_REPOLL_SECONDS = 1.0
 
 
-def isolation_result_checks(result, host, weight=None):
+def isolation_result_checks(result, host):
     if result['code'] != 0:
         return {'isolation_job_completed': False}
     try:
         payload = json.loads(result['stdout'])
     except ValueError as error:
         raise ValueError('isolation job exited zero but did not emit JSON evidence') from error
-    return isolation_checks(payload, host, weight)
+    return isolation_checks(payload, host)
 
 
-def isolation_checks(job, host, weight=None):
-    """`weight` is the vCPUs the job asked for; by default the sandbox's measured CPUs."""
+def isolation_checks(job, host):
     cpu = job["limits"]["cpu.max"].split()
     budget = host['memory_budget']
     usable = usable_vcpus(host)
-    weight = usable if weight is None else weight
-    cpu_expected = [str(weight * 100000), "100000"] if weight else None
     expected = (budget['mem_available_bytes'] - budget['runner_idle_bytes'] - budget['margin_bytes']) // (1 << 20) * (1 << 20)
     return {
         "job_account": job["user"] == "motor-job" and job["uid"] != 0,
@@ -857,8 +854,8 @@ def isolation_checks(job, host, weight=None):
         # The 1 GiB floor is the start wrapper's and the runner's own refusal floor, the same on
         # every size; the budget itself is what this sandbox measured.
         "memory_limit": job["limits"]["memory.max"] == str(budget['memory_max_bytes']) and budget['memory_max_bytes'] == expected and expected > (1 << 30),
-        # The runner sets CPUQuota to the job's requested vCPUs; nproc is the sandbox's CPUs.
-        "cpu_limit": usable is not None and len(cpu) == 2 and cpu == cpu_expected and job['nproc'] == str(usable),
+        # A job is alone on its machine, so it may use every CPU whatever it asked for.
+        "cpu_limit": usable is not None and cpu == ["max", "100000"] and job['nproc'] == str(usable),
         "pid_limit": job["limits"]["pids.max"] == "4096",
         "no_provider_job_environment": not any(job["provider_environment"].values()),
         "no_provider_job_access": provider_access_denied(job['provider_access']),
@@ -1652,7 +1649,7 @@ class RunnerHost:
                             passed, report, reason = sandbox_job_check(parsed)
                             self.check(label + '.' + name, passed, report, reason=reason)
                         elif name == "isolation":
-                            checks = isolation_result_checks(parsed, host, weight)
+                            checks = isolation_result_checks(parsed, host)
                             isolation = json.loads(parsed['stdout']) if parsed['code'] == 0 and not all(checks.values()) else {}
                             for key, passed in checks.items():
                                 reason = None if passed else (pid_failure_reason(key, isolation, host) if parsed['code'] == 0
