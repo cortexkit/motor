@@ -1,6 +1,6 @@
 # Checks in a real Git Bash that recording a pipeline's exit codes changes nothing
 # else. Run on Windows with Git installed, from any folder and account:
-#   pwsh -NoProfile -File script/windows-vm/test_pipestatus.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File script/windows-vm/test_pipestatus.ps1
 # The job agent cannot be built or started here, so the three texts below repeat
 # crates/motor-winagent (environment.rs and pipestatus.rs); a unit test there
 # fails when they differ.
@@ -36,6 +36,9 @@ function Invoke-Job([string]$Arguments, [string]$Command) {
     $start.StandardOutputEncoding = $utf8
     $start.StandardErrorEncoding = $utf8
     $start.EnvironmentVariables['MOTOR_JOB_COMMAND'] = $Command
+    # Bash ignores BASH_ENV in a first shell that SSH started. The job agent never
+    # runs under SSH, but this script may.
+    foreach ($name in 'SSH_CLIENT', 'SSH2_CLIENT') { $start.EnvironmentVariables.Remove($name) }
     $process = [Diagnostics.Process]::Start($start)
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
