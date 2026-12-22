@@ -21,12 +21,17 @@ pub(super) struct Limits {
     pub depth: usize,
     pub elapsed: Duration,
 }
+// A tree above these limits loses its warm build files before the next job. So
+// one job's largest tree has to stay below them: its own files up to the job's
+// inode limit, plus the checkout and what earlier jobs left.
+const ENTRIES: usize = 2 << 20;
+const _: () = assert!(ENTRIES as u64 >= 2 * super::INODE_CAP);
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            entries: 262_144,
+            entries: ENTRIES,
             depth: 128,
-            elapsed: Duration::from_secs(5),
+            elapsed: Duration::from_secs(15),
         }
     }
 }

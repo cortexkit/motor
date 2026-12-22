@@ -19,7 +19,12 @@ const MOUNT: &str = "/var/lib/motor-boat";
 // Provisional: the existing admission floor, not a measured Boat snapshot bound.
 // The write-to-quota + stop/resume probe records the headroom needed to tune it.
 const PROVISIONAL_RESERVE: u64 = 24 * 1024 * 1024 * 1024;
-const INODE_CAP: u64 = 65_536;
+// New files and folders one job may create. A debug build of a large workspace
+// makes several hundred thousand, and a job that reaches this limit sees "No
+// space left on device" with most of the disk free. XFS takes 512 bytes from
+// the root disk for each, outside the job's block quota: half a GiB here, which
+// the reserve above covers.
+const INODE_CAP: u64 = 1 << 20;
 const INODE_RESERVE: u64 = 8192;
 pub(crate) const MIN_COLD_CAP_BYTES: u64 = 8 << 30;
 pub(crate) const READY_FREE_BYTES: u64 =

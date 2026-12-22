@@ -294,16 +294,25 @@ async fn hosted_json_aliases_reach_the_daemon_like_the_default_mode() {
             let args: Vec<_> = prefix.into_iter().chain(tail.iter().copied()).collect();
             // Closing the connection before the handshake gives the normal
             // module-unavailable result without running a daemon or a booking.
-            let output = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut reached = 0;
+            let output = tokio::time::timeout(Duration::from_secs(60), async {
                 let mut child = cli.command(&args);
-                let (output, _) = tokio::join!(child.output(), async {
-                    let (stream, _) = cli.listener.accept().await.unwrap();
-                    drop(stream);
-                });
-                output.unwrap()
+                // The client may connect again after a closed connection. Left
+                // unanswered, that attempt would wait in the listener's backlog.
+                let refuse = async {
+                    loop {
+                        drop(cli.listener.accept().await.unwrap());
+                        reached += 1;
+                    }
+                };
+                tokio::select! {
+                    output = child.output() => output.unwrap(),
+                    () = refuse => unreachable!(),
+                }
             })
             .await
             .unwrap_or_else(|_| panic!("{args:?} did not reach the daemon and exit"));
+            assert!(reached > 0, "{args:?} did not reach the daemon");
             assert_eq!(output.status.code(), Some(200), "{args:?}: {output:?}");
             assert_eq!(
                 String::from_utf8_lossy(&output.stderr).trim_end(),

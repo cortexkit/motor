@@ -836,8 +836,8 @@ The setup reservation stays held. A cold physical cap below 8 GiB produces the
 existing safe refused-before-start `RunnerDiskFull`, withdraws the ready marker,
 and cannot run the command. Automatic placement elsewhere is not implemented.
 A cold checkout that itself exceeds the total cap is a no-start
-setup failure. Inodes retain an additional cap of 65,536 and an 8,192-inode
-bookkeeping reserve. Boat dispatch enforces one job, including setup, regardless
+setup failure. A job may create 1,048,576 inodes beyond those its checkout
+already holds, and 8,192 stay reserved for bookkeeping. Boat dispatch enforces one job, including setup, regardless
 of weight or workspace. Older leases retain their inode ownership until cleanup
 but cannot spend unused allowance after the singleton successor starts.
 
@@ -852,8 +852,8 @@ must never bypass the job project. The unit mount test enumerates every writable
 bind's host source against the quota roots rather than accepting known destinations.
 
 Quota walking is iterative and descriptor-relative, validates all physical
-roots first, deduplicates `(dev, ino)`, and is limited to 262,144 entries, depth
-128 and five seconds. Cached-tree preflight precedes permission repair and
+roots first, deduplicates `(dev, ino)`, and is limited to 2,097,152 entries, depth
+128 and 15 seconds. Cached-tree preflight precedes permission repair and
 requests cold eviction for cached pathnames beyond PATH_MAX, before whole-path
 checkout or permission tools encounter them. Every retired runtime is detached
 into private quarantine before its lease is removed; failed detachment keeps the
