@@ -378,7 +378,7 @@ class RunnerHostTests(unittest.TestCase):
                 "namespaces": {"net": "net:[2]", "pid": "pid:[2]", "mnt": "mnt:[2]"},
                 "private_shm": True, "shm_writable": True, "nproc": "8",
                 "execution_capabilities": {'checks': {'a_tmpdir_hardlink_exec': True, 'b_bin_sh': True, 'c_bun_shebang': True}},
-                "limits": {"memory.max": "15569256448", "cpu.max": "max 100000", "pids.max": "4096"},
+                "limits": {"memory.max": "15569256448", "cpu.max": "absent", "pids.max": "4096"},
                 "provider_environment": {"ASCII_TOKEN": False, "BOAT_ID": False, "BOAT_CLI_TOKEN": False},
                 "status_security": {'NoNewPrivs':'1','CapEff':'0000000000000000','CapBnd':'0000000000000000'},
                 "proc_mountinfo": ['25 20 0:22 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=invisible',
@@ -420,6 +420,10 @@ class RunnerHostTests(unittest.TestCase):
         job = self.fixture()
         job["nproc"] = "4"
         self.assertTrue(host.isolation_checks(job, default)["cpu_limit"])
+        job["limits"]["cpu.max"] = "absent"
+        self.assertTrue(host.isolation_checks(job, default)["cpu_limit"])
+        job["limits"]["memory.max"] = "absent"
+        self.assertFalse(host.isolation_checks(job, default)["memory_limit"])
         job["limits"]["cpu.max"] = "200000 100000"
         self.assertFalse(host.isolation_checks(job, default)["cpu_limit"])
         # A job that sees another CPU count than its sandbox has, or a host CPU count never measured.

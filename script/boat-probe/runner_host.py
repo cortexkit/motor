@@ -175,7 +175,7 @@ data = {'user': pwd.getpwuid(os.getuid()).pw_name, 'uid': os.getuid(),
         'namespaces': {n: os.readlink('/proc/self/ns/'+n) for n in ('net','pid','mnt')},
         'private_shm': private, 'shm_writable': probe.read_text() == 'private',
         'nproc': subprocess.check_output(['nproc'], text=True).strip(),
-        'cgroup': str(cg), 'limits': {n: (cg/n).read_text().strip() for n in ('memory.max','cpu.max','pids.max')},
+        'cgroup': str(cg), 'limits': {n: (cg/n).read_text().strip() if (cg/n).exists() else 'absent' for n in ('memory.max','cpu.max','pids.max')},
         'provider_environment': {k: True for k in os.environ if k == 'ASCII_TOKEN' or k.startswith('BOAT_')},
         'provider_access': provider_access(PROVIDER_PATHS, PROVIDER_PIDS)}
 data['process_visibility'] = {'proc':visible, 'ps':{'exit_code':ps.returncode,'rows':ps_rows,'stderr':ps.stderr},
@@ -855,7 +855,9 @@ def isolation_checks(job, host):
         # every size; the budget itself is what this sandbox measured.
         "memory_limit": job["limits"]["memory.max"] == str(budget['memory_max_bytes']) and budget['memory_max_bytes'] == expected and expected > (1 << 30),
         # A job is alone on its machine, so it may use every CPU whatever it asked for.
-        "cpu_limit": usable is not None and cpu == ["max", "100000"] and job['nproc'] == str(usable),
+        # Its unit then sets no CPU property, and systemd leaves the CPU controller off:
+        # the job's cgroup has no cpu.max at all.
+        "cpu_limit": usable is not None and cpu in (["max", "100000"], ["absent"]) and job['nproc'] == str(usable),
         "pid_limit": job["limits"]["pids.max"] == "4096",
         "no_provider_job_environment": not any(job["provider_environment"].values()),
         "no_provider_job_access": provider_access_denied(job['provider_access']),
