@@ -681,9 +681,23 @@ affects the amount.
 Success is **200** with exactly:
 
 ```text
-{tenant_id, allowance, reserved_vcpu_ms, settled_vcpu_ms,
+{tenant_id, eligible, allowance, reserved_vcpu_ms, settled_vcpu_ms,
  running_jobs:[{job_id, host, vm, vcpus, max_s, reserved_vcpu_ms, last_elapsed_ms}]}
 ```
+
+`tenant_id` is `acct:<account>` for the authenticated account. `eligible` is a JSON boolean
+for showing Remote Builds settings. It is true only when the operator has set a positive
+lifetime allowance or `"unlimited"` and the broker has neither closed the account nor marked
+it for erasure. A missing or zero allowance, a closure, and either stage of erasure (`erasing`
+or `erased`) all give false. The reply does not say which condition applied.
+
+An account that has spent or reserved its whole positive allowance remains eligible. The value
+does not depend on host capacity, platform or access to overflow machines. It does not grant a lease, change
+an existing job or change settings. The lease route still checks every new request.
+
+Readers show the controls only on an explicit `true` for the current account and computer.
+Treat an older reply without `eligible`, a failed read, a stale result or a tenant mismatch as
+unknown. Do not start a job to test eligibility. The broker sends `Cache-Control: private, no-store`.
 
 `allowance` is the JSON string `"unlimited"` or a JSON number, never a numeric string. A missing
 allowance row means 0. `running_jobs` contains only reserved jobs, ordered by `job_id`. An account
@@ -1474,8 +1488,9 @@ A `lost` finish retires the sandbox: the client cannot prove its job stopped, so
 deleted rather than booked again. Other finish outcomes retain ordinary ready reuse.
 
 A start still unready after `START_TIMEOUT_MS` (5 minutes) gets the bounded timeout diagnostic,
-then is stopped and marked `kept_for_provider` when fewer than two boxes are already kept across
-all tenants. Otherwise it is stopped and deleted normally. D1 `provider_sandboxes.kept_at_ms`
+then is stopped and deleted normally. Only while `BOAT_KEEP_TIMED_OUT` is on (off by default) is it
+marked `kept_for_provider` instead, when fewer than two boxes are already kept across
+all tenants. D1 `provider_sandboxes.kept_at_ms`
 persists the reservation. A kept sandbox never takes a job and frees running capacity only once
 its stop is confirmed. The broker logs `boat_sandbox_kept` with `{sandbox_id, incarnation,
 started_at_ms, timed_out_at_ms}` and no tenant or workspace. Cron deletes it 24 hours after it
