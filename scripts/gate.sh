@@ -296,7 +296,20 @@ lane_vcpus() {
   esac
 }
 
+# On a busy night a lane can wait longer than the default 30 minutes for a
+# server, and one expired wait throws away the whole gate run. Lanes that only
+# compile may also run on overflow machines; the lanes that run tests stay on
+# the registered servers, where their results are comparable.
+lane_placement() {
+  echo --queue-wait 10800
+  case "$1" in
+    linux-lint | windows-clippy | musl) echo --allow-spill ;;
+  esac
+}
+
 echo "gate logs: $logs"
+# lane_placement prints separate arguments on purpose.
+# shellcheck disable=SC2046
 for lane in "${lanes[@]}"; do
   (
     start=$SECONDS
@@ -305,13 +318,13 @@ for lane in "${lanes[@]}"; do
     if [ "$lane" = macos-clippy ]; then
       bash -c "$body" >"$logs/$lane.log" 2>&1 || code=$?
     elif [ "$lane" = remote-serial ]; then
-      ck motor run --vcpus "$(lane_vcpus "$lane")" --cwd "$root" -- "$serial_body" >"$logs/$lane.log" 2>&1 || code=$?
+      ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$root" -- "$serial_body" >"$logs/$lane.log" 2>&1 || code=$?
     elif [ "$lane" = mixed-version ]; then
       # Serial mode makes no lane clones, so lane_root is unset there.
       if $serial; then cwd=$root; else cwd="$lane_root/$lane"; fi
-      ck motor run --vcpus "$(lane_vcpus "$lane")" --net --cwd "$cwd" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
+      ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --net --cwd "$cwd" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
     else
-      ck motor run --vcpus "$(lane_vcpus "$lane")" --cwd "$lane_root/$lane" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
+      ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$lane_root/$lane" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
     fi
     echo "$code $((SECONDS - start))" >"$logs/$lane.result"
   ) &
