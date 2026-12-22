@@ -787,7 +787,7 @@ class RunnerHostRenderTests(unittest.TestCase):
         self.assertIn("Runner-host verdict: **PASSED**. Checks: 3 of 3 passed.", text)
         self.assertIn("Exit status under the current rules: 0 (the run did not record one)", text)
         self.assertIn('| initial | 1 of 1 | 23 | 0 | [1.23, 1.5, 1.0] | "motor-job" | ["lo"] | "14105444352" | '
-                      '"800000 100000" | "4096" | "8" | true |', text)
+                      '"max 100000" | "4096" | "8" | true |', text)
         self.assertIn("| Create from measurement snapshot to first finished job | 68.1 |", text)
         self.assertIn("| Source upload and recipe install | 63.6 |", text)
         self.assertIn("| resumed | ", text)

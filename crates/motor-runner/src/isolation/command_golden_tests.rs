@@ -34,7 +34,7 @@ fn render(name: &str, sandbox: &Sandbox, f: &Fixture, durable: bool) -> String {
 /// SHA-256 of the rendered argv of every case below.
 // The writer case uses the 24 GiB floor for MemoryMax and /dev/shm; foreground
 // jobs retain their existing resource properties and request-based deadlines.
-const PINNED_SHA256: &str = "f23f56beed08957d2b25727a009852d5c48a8f02c65596ddba763a8c3c160c70";
+const PINNED_SHA256: &str = "7bd45a527c5344a0638eab704083aae056af6123eff93bb29cd3982d25f1de5b";
 
 #[test]
 fn job_unit_commands_match_the_pinned_argv() {
