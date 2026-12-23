@@ -1969,6 +1969,18 @@ pub fn settle(terminal: &TerminalRecord, err: &mut dyn Write) -> u8 {
 fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u8 {
     let id = terminal.job_id;
     let message = match (&terminal.killed, &terminal.outcome) {
+        // The first thing a new user meets: what to do comes before the codes.
+        (_, Outcome::RefusedBeforeStart { .. })
+            if terminal
+                .refusal_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("hosted_account_auth_required")) =>
+        {
+            Some(format!(
+                "refused before start: builds need a CortexKit account. Sign in with `ck account \
+                 login`, then start the job again (hosted_account_auth_required, job_id={id})"
+            ))
+        }
         (_, Outcome::RefusedBeforeStart { reason }) => {
             let reason: String = reason.clone().into();
             let detail = terminal
@@ -3813,6 +3825,12 @@ mod tests {
                     .with_refusal_detail("runner_sign_unavailable")
                     .with_retry_after_ms(1500),
                 format!("ck motor run: refused before start: runner_authentication_failed: runner_sign_unavailable (retry after 1500 ms) (job_id={id})\n"),
+            ),
+            (
+                refused.clone().with_refusal_detail(
+                    crate::hosted::Error::AccountAuthRequired.detail(),
+                ),
+                format!("ck motor run: refused before start: builds need a CortexKit account. Sign in with `ck account login`, then start the job again (hosted_account_auth_required, job_id={id})\n"),
             ),
             (
                 refused.with_refusal_detail("runner_sign_grant_refused"),

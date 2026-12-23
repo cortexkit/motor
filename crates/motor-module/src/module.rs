@@ -2092,6 +2092,10 @@ mod health_tests {
             assert_eq!(vault.requests.lock().unwrap().len(), 1, "at {seconds}s");
             let report = handler.health().await;
             assert_eq!(report.status, HealthStatus::Ok, "at {seconds}s");
+            assert_eq!(
+                report.summary.as_deref(),
+                Some("Builds need a CortexKit account. Sign in with `ck account login`")
+            );
             let metrics = report.metrics.unwrap();
             assert_eq!(
                 metrics["connection"]["sign_in"],
@@ -2104,6 +2108,8 @@ mod health_tests {
         assert_eq!(vault.requests.lock().unwrap().len(), 2);
         let report = handler.health().await;
         assert_eq!(report.status, HealthStatus::Ok);
+        // Not reaching the account service says nothing about the sign-in.
+        assert_eq!(report.summary, None);
         assert_eq!(
             report.metrics.unwrap()["connection"]["sign_in"],
             "not confirmed; retry sign-in"

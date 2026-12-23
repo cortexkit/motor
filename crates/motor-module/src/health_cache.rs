@@ -41,6 +41,11 @@ pub(crate) fn availability(status: &str, reason: Option<&str>) -> Value {
     value
 }
 
+const NOT_SIGNED_IN: &str = "not signed in; sign in with ck";
+/// Shown to a person instead of "Running normally". Being signed out is no
+/// fault, so the status stays ok, but no build can run until somebody signs in.
+const SIGN_IN_SUMMARY: &str = "Builds need a CortexKit account. Sign in with `ck account login`";
+
 pub(crate) fn account_health(check: crate::hosted::check::Check) -> Value {
     let refused = matches!(check.broker_status, Some(401 | 403));
     let accepted = check
@@ -50,7 +55,7 @@ pub(crate) fn account_health(check: crate::hosted::check::Check) -> Value {
         "sign_in": match check.status.as_str() {
             "ok" if !refused => "signed in",
             "transient" => "not confirmed; retry sign-in",
-            _ => "not signed in; sign in with ck",
+            _ => NOT_SIGNED_IN,
         },
         "broker": if accepted { "ok" } else { "unavailable" },
     })
@@ -196,8 +201,9 @@ impl HealthCache {
         if jobs.is_none() {
             detail.push_str("; job state not confirmed yet");
         }
+        let signed_out = refusal.is_none() && connection["sign_in"] == NOT_SIGNED_IN;
         HealthReport {
-            summary: None,
+            summary: signed_out.then(|| SIGN_IN_SUMMARY.into()),
             status: if refusal.is_some() {
                 HealthStatus::Failing
             } else if degraded {
