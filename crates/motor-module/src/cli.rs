@@ -1873,9 +1873,10 @@ async fn consume<C: ExecClient + ?Sized>(
                 if let Some(state) = &hosted {
                     let _ = writeln!(
                         err,
-                        "ck motor {name}: job_id={} {}",
+                        "ck motor {name}: job_id={} {}{}",
                         terminal.job_id,
-                        state.billed_line()
+                        state.billed_line(),
+                        memory_use(&terminal)
                     );
                 }
                 if let Some(file) = session.secret_file.as_ref().filter(|file| file.is_default) {
@@ -2010,6 +2011,22 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
         let _ = writeln!(err, "ck motor {name}: {message}");
     }
     exit_code(terminal)
+}
+
+/// The job's highest memory use, shown after every job: a caller that asks for
+/// far more than it needs waits longer for a server and can't know it otherwise.
+fn memory_use(terminal: &TerminalRecord) -> String {
+    let Some(peak) = terminal.memory_peak_working_mib() else {
+        return String::new();
+    };
+    let peak = peak as f64 / 1024.0;
+    terminal.memory_stated_mib().map_or_else(
+        || format!(", used at most {peak:.1} GiB of memory"),
+        |stated| {
+            let stated = stated as f64 / 1024.0;
+            format!(", used at most {peak:.1} of {stated} GiB of memory")
+        },
+    )
 }
 
 /// Why the server stopped a job for memory when the job itself could not say:
@@ -4447,6 +4464,18 @@ mod hosted_cli_tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn the_last_line_shows_the_highest_memory_use_when_it_is_known() {
+        let terminal = || TerminalRecord::new(Uuid::now_v7(), Outcome::Exit { code: 0 }, 0, 0, 0);
+        assert_eq!(memory_use(&terminal()), "");
+        let used = || terminal().with_memory_peak_working_mib(4300);
+        assert_eq!(memory_use(&used()), ", used at most 4.2 GiB of memory");
+        assert_eq!(
+            memory_use(&used().with_memory_stated_mib(16384)),
+            ", used at most 4.2 of 16 GiB of memory"
+        );
     }
 
     #[tokio::test]
