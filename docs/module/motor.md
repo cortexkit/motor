@@ -215,7 +215,7 @@ From your computer, Remote Builds connects to:
 - **CortexKit's broker**, over HTTPS, signed in as your CortexKit account, to place every job.
 - **CortexKit's hosted Linux servers**, over pinned TLS to `motor-host`, to send the snapshot and command and receive output. Overflow sandboxes at a cloud provider are reached through that provider's SSH proxy.
 - **Registered Windows and macOS hosts**, over pinned TLS to `motor-host`, using the endpoint and public-key pin in the broker's grant. The host checks the signed lease and its own account allowlist before relaying the job to its local runner. Remote Builds does not use SSH for these jobs.
-- **The CortexKit credential vault and daemon** on your computer.
+- **The CortexKit credential vault and the CortexKit service** on your computer.
 - **Git** on your computer, to read the checkout it snapshots.
 
 A job can reach:
@@ -268,7 +268,7 @@ Remote Builds doesn't ask for approval per job. Instead, everything that widens 
 
 ## Settings
 
-The CortexKit daemon manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit config folder: `~/.config/cortexkit/motor.jsonc` on macOS and Linux, and the same path inside your WSL2 Linux environment on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart. An invalid change is refused and the previous settings stay in effect.
+The CortexKit service manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit config folder: `~/.config/cortexkit/motor.jsonc` on macOS and Linux, and the same path inside your WSL2 Linux environment on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart. An invalid change is refused and the previous settings stay in effect.
 
 An example that turns on direct runs and network jobs:
 
@@ -434,7 +434,7 @@ my-laptop: daemon running; broker ok; sign-in: signed in; linux: available (requ
 
 It reports:
 
-- **Daemon:** whether the module is running and connected to the CortexKit daemon.
+- **Daemon:** whether the module is running and connected to the CortexKit service.
 - **Broker:** whether CortexKit's broker answers this computer.
 - **Sign-in:** whether your CortexKit account is signed in on this computer.
 - **Each platform** (`linux`, `windows`, `macos`): `available`, `busy` (jobs are waiting for a machine) or `unavailable`, with a reason. On every platform, "available (requests accepted)" means the broker accepts this computer's CortexKit account credentials. It does not mean the account is eligible for that platform or that capacity is available. A current placement or capacity wait from this computer makes that platform busy.
