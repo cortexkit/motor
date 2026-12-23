@@ -563,9 +563,9 @@ prerequisite evidence shows KVM API 12 and AMD nested=1/SVM, not a boot or speed
 qualification.
 
 Everything else stays: job account, private network, private `/dev/shm`, strict
-root/mount restrictions, capability dropping, memory ceiling, CPU placement and
+root/mount restrictions, capability dropping, memory ceiling and
 KillMode=control-group teardown. Boat units additionally set
-TasksMax=4096. They have no CPUQuota: a job is alone on its machine and may use
+TasksMax=4096. They have no CPUQuota and no AllowedCPUs: a job is alone on its machine and may use
 all of its cores, also when it asked for fewer vCPUs. No pressure workload is used to test limits:
 the live job reads its own `memory.max`, `cpu.max` and `pids.max`.
 

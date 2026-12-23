@@ -4185,8 +4185,9 @@ impl Sandbox {
             // hides other accounts' processes, and ProtectKernelTunables keeps
             // /proc/sys read-only.
             cmd.arg("--property=TasksMax=4096");
-            // No CPUQuota: the job is alone on a machine that is paid for as a
-            // whole, so cores beyond its requested vCPUs would only sit idle.
+            // No CPUQuota here and no AllowedCPUs below: the job is alone on a
+            // machine that is paid for as a whole, so cores beyond its
+            // requested vCPUs would only sit idle.
         }
         if self.private_pids {
             cmd.arg("--property=PrivatePIDs=yes");
@@ -4220,7 +4221,7 @@ impl Sandbox {
         } else {
             cmd.arg("--collect");
         }
-        if !cpus.is_empty() {
+        if !cpus.is_empty() && !self.boat_profile {
             cmd.arg(format!(
                 "--property=AllowedCPUs={}",
                 crate::cpu::format_list(cpus)

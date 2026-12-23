@@ -1014,7 +1014,9 @@ def parity_job_check(parsed):
 
 # vCPUs a probe job asks for, by job name, when it needs a fixed count. A job not listed
 # asks for every vCPU the sandbox measured, the way one spilled job uses a whole sandbox.
-JOB_VCPUS = {}
+# The isolation job asks for one, so that its cpu_limit check, which expects every CPU of
+# the sandbox, fails when the runner holds a job to the CPUs it asked for.
+JOB_VCPUS = {'isolation': 1}
 
 
 def usable_vcpus(host):

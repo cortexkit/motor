@@ -15,10 +15,12 @@ produce.
   (`crates/motor-runner/src/tests/vcpu.rs`).
 - The claim is also the default for `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and
   `NEXTEST_TEST_THREADS`. A job on a Boat overflow machine is alone there, so it
-  has no CPU quota and these defaults are all of the machine's cores; its claim
-  and its usage record keep the vCPUs it asked for. Test:
-  `a_boat_job_defaults_to_every_core_of_its_machine`
-  (`crates/motor-runner/src/backend_tests.rs`).
+  has no CPU quota and no `AllowedCPUs=`, and these defaults are all of the
+  machine's cores; its claim and its usage record keep the vCPUs it asked for.
+  Tests: `a_boat_job_defaults_to_every_core_of_its_machine`
+  (`crates/motor-runner/src/backend_tests.rs`),
+  `boat_command_preserves_isolation_and_limits_without_private_pids`
+  (`crates/motor-runner/src/isolation/tests.rs`).
 - A claim of 0, or larger than the runner's claim limit, is refused before
   upload with `runner_full` and a detail naming the limit. The claim limit is
   the smaller of `max_weight` and the allocatable CPU count, or just
@@ -42,7 +44,8 @@ produce.
 ## The CPU allocator
 
 The runner gives each Linux job specific logical CPUs, records them in the job
-record before setup, and pins the job's service to them with `AllowedCPUs=`.
+record before setup, and pins the job's service to them with `AllowedCPUs=`
+(except on a Boat overflow machine, where the job is alone).
 
 - The topology comes from the host's online CPUs and their hyperthread siblings.
   For isolated Linux jobs, the runner intersects those CPUs with the effective

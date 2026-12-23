@@ -471,7 +471,7 @@ class RunnerHostTests(unittest.TestCase):
         weight, reason = host.job_vcpus(8, 4, "default")
         self.assertIsNone(weight)
         self.assertEqual(reason, "skipped: the job asks for 8 vCPUs and this default sandbox has 4 usable vCPUs")
-        self.assertEqual(host.JOB_VCPUS, {})
+        self.assertEqual(host.JOB_VCPUS, {"isolation": 1})
 
     def test_verify_prepared_refuses_a_sandbox_of_the_wrong_size(self):
         probe = Mock()

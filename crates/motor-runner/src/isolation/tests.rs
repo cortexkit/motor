@@ -609,6 +609,8 @@ fn boat_command_preserves_isolation_and_limits_without_private_pids() {
             .unwrap();
         let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(args.contains(&"--property=PrivatePIDs=yes"), private_pids);
+        // Alone on its machine, a Boat job is not held to the CPUs of its claim.
+        assert_eq!(args.contains(&"--property=AllowedCPUs=1,2"), !boat);
         let expected_memory = if boat {
             14 * (1_u64 << 30)
         } else {

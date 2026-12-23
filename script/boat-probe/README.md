@@ -80,15 +80,14 @@ measured. A runner-host run records, per size and phase, under `sizing.<size>` i
 (`nproc`), the runner's `--max-weight`/`--rustc-slots`, the endpoint's
 `vcpu_ceiling`, MemTotal, MemAvailable before the runner started, and the job
 `memory.max` the runner was given. Probe jobs ask for the sandbox's measured vCPUs
-(the client's optional fifth argument); `isolation.cpu_limit` expects `cpu.max`
-for that request and `nproc` equal to the measured count. `runner_vcpus_follow_sandbox`
-fails when the runner or endpoint still uses another size's CPU count (an image
+(the client's optional fifth argument). The `isolation` job asks for one, and
+`isolation.cpu_limit` still expects no quota and an `nproc` equal to the measured
+count: a job may use the whole machine. `runner_vcpus_follow_sandbox` fails when the runner or endpoint still uses another size's CPU count (an image
 recipe from before the start wrapper measured CPUs bakes in the build sandbox's
 count), and `runner_memory_from_measurement` requires the runner's
 `--boat-memory-max-bytes` to equal the budget measured in that sandbox. A job
 listed in `runner_host.JOB_VCPUS` with more vCPUs than the sandbox has is skipped
-and recorded under `phases[].skipped_jobs` with the reason, not failed; no current
-job has a fixed request.
+and recorded under `phases[].skipped_jobs` with the reason, not failed.
 
 Every prepared image so far was saved on `large`. When Boat refuses to create a
 smaller size from such a snapshot (any 4xx except 401/404/408/429, a 403 naming
