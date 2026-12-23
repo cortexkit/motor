@@ -3127,7 +3127,7 @@ impl Motor {
                     }
                     if completed_replay {
                         let state = self.hosted_state(id).unwrap();
-                        let terminal = state.received_terminal(terminal);
+                        let terminal = state.received_terminal(terminal, self.pending(id));
                         if state.replay_end_seq.is_some_and(|end| cursor < end)
                             || terminal.outcome == Outcome::HistoryExpired
                             || (state.has_real_terminal()

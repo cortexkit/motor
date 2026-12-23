@@ -34,9 +34,11 @@ pub(crate) struct Boat {
     pub attach_gate: tokio::sync::watch::Sender<bool>,
     pub attach_outcome: Arc<Mutex<Outcome>>,
     pub disconnect_replay: Arc<AtomicBool>,
-    /// Accept this many more Runs, then drop each connection after the first
-    /// chunk of its upload. An attach learns that nothing started.
+    /// Accept this many more Runs, wait for `upload_gate`, then drop each
+    /// connection after the first chunk of its upload. An attach learns that
+    /// nothing started, even when a Cancel arrived first.
     pub cut_uploads: Arc<AtomicUsize>,
+    pub upload_gate: tokio::sync::watch::Sender<bool>,
     _http: Http,
     _host: JoinHandle<()>,
 }
@@ -81,6 +83,7 @@ impl Boat {
         let close_replay = disconnect_replay.clone();
         let cut_uploads = Arc::new(AtomicUsize::new(0));
         let cuts = cut_uploads.clone();
+        let (upload_gate, reads_upload) = tokio::sync::watch::channel(true);
         let cut_jobs = Arc::new(Mutex::new(std::collections::HashSet::<Uuid>::new()));
         let task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = host.accept().await {
@@ -96,6 +99,7 @@ impl Boat {
                 let replay_outcome = replay_outcome.clone();
                 let close_replay = close_replay.clone();
                 let cuts = cuts.clone();
+                let mut reads_upload = reads_upload.clone();
                 let cut_jobs = cut_jobs.clone();
                 tokio::spawn(async move {
                     let Ok(motor_lease::Prelude::LeaseHello {
@@ -212,6 +216,7 @@ impl Boat {
                                     )
                                     .await
                                     .unwrap();
+                                    let _ = reads_upload.wait_for(|open| *open).await;
                                     while let Ok(Some(frame)) = read_frame_async(&mut socket).await
                                     {
                                         if matches!(frame, Frame::BundleChunk { .. }) {
@@ -281,7 +286,8 @@ impl Boat {
                                         0,
                                         0,
                                     )
-                                    .with_ran(Ran::None);
+                                    .with_ran(Ran::None)
+                                    .with_refusal_detail(super::tests::harness::CUT_DETAIL);
                                     write_frame_async(&mut socket, &Frame::Terminal(terminal))
                                         .await
                                         .unwrap();
@@ -427,6 +433,7 @@ impl Boat {
             attach_outcome,
             disconnect_replay,
             cut_uploads,
+            upload_gate,
             _http: http,
             _host: task,
         }

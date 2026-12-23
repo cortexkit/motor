@@ -218,6 +218,16 @@ pub struct HostedJobState {
     pub(crate) broker_url: String,
     pub(crate) token_source: BrokerTokenSource,
 }
+/// The runner proves that nothing started because the bundle upload was cut.
+fn reports_cut_upload(terminal: &TerminalRecord) -> bool {
+    terminal.ran == Some(Ran::None)
+        && matches!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::TransferInterrupted,
+            }
+        )
+}
 /// Keep wire-only additions on the route, so older clients can still decode
 /// the strict lease body when opening a journal or checkpoint.
 fn store_lease_request<S: serde::Serializer>(
@@ -279,19 +289,45 @@ impl HostedJobState {
     }
 
     pub(crate) fn interrupted_upload(&self, terminal: &TerminalRecord) -> bool {
-        self.can_recover_sent_upload()
-            && terminal.ran == Some(Ran::None)
-            && matches!(
-                terminal.outcome,
-                Outcome::RefusedBeforeStart {
-                    reason: RefusalReason::TransferInterrupted,
-                }
-            )
+        self.can_recover_sent_upload() && reports_cut_upload(terminal)
     }
 
-    /// Interpret a runner terminal using the saved route. A synthesized
-    /// summary cannot prove what the runner emitted or why a connection ended.
-    pub(crate) fn received_terminal(&self, mut terminal: TerminalRecord) -> TerminalRecord {
+    /// Whether the runner's `terminal` reports an upload that ended because the
+    /// caller cancelled the job. ck-motor stops sending the bundle once a cancel
+    /// is recorded, and the runner can then report the cut stream instead of
+    /// the cancel that caused it. `cancel_pending` is the job's stored cancel,
+    /// which an acknowledgment replaces with a mark on this route.
+    pub(crate) fn upload_cut_by_cancel(
+        &self,
+        terminal: &TerminalRecord,
+        cancel_pending: bool,
+    ) -> bool {
+        if self.started_at_ms.is_some() || !reports_cut_upload(terminal) {
+            return false;
+        }
+        match self.terminal.as_ref().filter(|_| self.has_real_terminal()) {
+            // A replay repeats the recorded result: a cancel that arrives after
+            // the job ended must not change it.
+            Some(recorded) => {
+                recorded.outcome == Outcome::Cancelled && recorded.ran == Some(Ran::None)
+            }
+            None => cancel_pending || self.cancel_settlement_ready(),
+        }
+    }
+
+    /// Interpret a runner terminal using the saved route and the job's stored
+    /// cancel. A synthesized summary cannot prove what the runner emitted or
+    /// why a connection ended.
+    pub(crate) fn received_terminal(
+        &self,
+        mut terminal: TerminalRecord,
+        cancel_pending: bool,
+    ) -> TerminalRecord {
+        if self.upload_cut_by_cancel(&terminal, cancel_pending) {
+            // The runner's detail stays, so logs still show how the upload ended.
+            terminal.outcome = Outcome::Cancelled;
+            return terminal;
+        }
         let connection_loss = match &terminal.outcome {
             Outcome::RefusedBeforeStart {
                 reason: RefusalReason::TransferInterrupted,
@@ -316,13 +352,7 @@ impl HostedJobState {
         }
         if self.run_delivery == RunDelivery::RecoveredSent
             && self.started_at_ms.is_none()
-            && terminal.ran == Some(Ran::None)
-            && matches!(
-                terminal.outcome,
-                Outcome::RefusedBeforeStart {
-                    reason: RefusalReason::TransferInterrupted,
-                },
-            )
+            && reports_cut_upload(&terminal)
         {
             let outcome = Outcome::RefusedBeforeStart {
                 reason: RefusalReason::LostToRestart,

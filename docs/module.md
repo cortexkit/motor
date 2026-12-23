@@ -199,6 +199,14 @@ running.
 
 For a hosted upload blocked before VM boot, cancellation closes the upload before its sole owner reconnects, and the host returns `cancelled` with `ran: none` only while its interrupted-upload result remains unobserved and unreported (tests: `queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_start`, `interrupted_upload_cancel_preserves_already_delivered_terminal`, and `interrupted_upload_cancel_preserves_usage_already_reported`).
 
+If the host instead reports `transfer_interrupted` with `ran: none` after a
+cancel was requested, ck-motor records the job as `cancelled` with `ran: none`,
+keeps the host's detail, and finishes a Boat booking as `cancelled`. This also
+applies when ck-motor restarted in between (tests:
+`cancel_during_a_cut_upload_never_books_again`,
+`cancel_during_a_boat_upload_reports_cancelled_to_the_caller_and_the_broker` and
+`an_upload_cut_by_a_cancel_is_stored_as_cancelled`).
+
 AFT, the agent tool, currently uses one connection and one route per remote job
 (at most two or three calls in flight). Its live cancellation sends a Cancel
 frame on the run subscription and immediately follows with attach, or status

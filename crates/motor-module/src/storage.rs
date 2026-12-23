@@ -205,7 +205,7 @@ impl Job {
     /// of ending it. The terminal must prove that nothing started. A restart of
     /// ck-motor cut the upload itself, so it always recovers. An upload cut
     /// while ck-motor kept running recovers a limited number of times, within
-    /// the queue-wait budget, and never against the caller's cancel.
+    /// the queue-wait budget. A cancelled job never goes back to the queue.
     pub(crate) fn rebooks_cut_upload(&self, terminal: &TerminalRecord, now: u64) -> bool {
         let Some(route) = self
             .hosted_route_ref()
@@ -213,14 +213,16 @@ impl Job {
         else {
             return false;
         };
+        if route.upload_cut_by_cancel(terminal, self.pending_cancel) {
+            return false;
+        }
         if route.run_delivery == crate::hosted::RunDelivery::RecoveredSent {
             return true;
         }
         let Some(resume) = &self.resume else {
             return false;
         };
-        !self.pending_cancel
-            && route.upload_rebooks.unwrap_or(0) < MAX_UPLOAD_REBOOKS
+        route.upload_rebooks.unwrap_or(0) < MAX_UPLOAD_REBOOKS
             && !resume["capture"].is_null()
             && resume["submitted_at_ms"].as_u64().is_some_and(|submitted| {
                 now.saturating_sub(submitted) < self.queue_wait_limit_s.saturating_mul(1000)
@@ -1568,7 +1570,7 @@ impl Storage {
             if let Some(end) = replay_end_seq {
                 hosted.replay_end_seq = Some(end);
             }
-            let terminal = hosted.received_terminal(terminal.clone());
+            let terminal = hosted.received_terminal(terminal.clone(), job.pending_cancel);
             if !hosted.has_real_terminal() {
                 hosted.terminal = Some(terminal.clone());
                 hosted.observed_unknown_terminal =

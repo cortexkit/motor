@@ -109,7 +109,7 @@ fn recovered_hosted_terminal_relabels_connection_loss_with_restart_evidence() {
             Some(&expected),
             "stored run_sent: {marker:?}"
         );
-        assert_eq!(route.received_terminal(terminal), expected);
+        assert_eq!(route.received_terminal(terminal, false), expected);
         assert_eq!(
             serde_json::to_value(&route).unwrap().get("run_sent"),
             marker.map(serde_json::Value::Bool).as_ref(),
@@ -117,7 +117,83 @@ fn recovered_hosted_terminal_relabels_connection_loss_with_restart_evidence() {
     }
     let terminal = sent_live.unwrap();
     let route = recovered.job(terminal.job_id).unwrap().hosted.unwrap();
-    assert_eq!(route.received_terminal(terminal.clone()), terminal);
+    assert_eq!(route.received_terminal(terminal.clone(), false), terminal);
+}
+
+#[test]
+fn an_upload_cut_by_a_cancel_is_stored_as_cancelled() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cancelled-upload");
+    let mut storage = Storage::open(&scratch).unwrap();
+    let create = |storage: &Storage| {
+        let id = Uuid::now_v7();
+        storage.create(id, 60, None, None, false).unwrap();
+        storage.hosted_route(id, Default::default()).unwrap();
+        storage.run_sent(id, true).unwrap();
+        id
+    };
+    let cut = |id| {
+        TerminalRecord::new(
+            id,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::TransferInterrupted,
+            },
+            0,
+            0,
+            0,
+        )
+        .with_ran(Ran::None)
+        .with_refusal_detail("the runner's detail")
+    };
+    let stored = |storage: &Storage, id| storage.job(id).unwrap().hosted.unwrap().terminal;
+    for restarted in [false, true] {
+        for acknowledged in [false, true] {
+            let id = create(&storage);
+            storage.cancel(id, true).unwrap();
+            if acknowledged {
+                storage.cancel_acknowledged_with_owner(id, true).unwrap();
+            }
+            if restarted {
+                drop(storage);
+                storage = Storage::open(&scratch).unwrap();
+            }
+            let job = storage.job(id).unwrap();
+            assert!(!job.rebooks_cut_upload(&cut(id), now_ms()));
+            storage.hosted_terminal(id, cut(id)).unwrap();
+            let mut expected = cut(id);
+            expected.outcome = Outcome::Cancelled;
+            assert_eq!(stored(&storage, id), Some(expected.clone()));
+            let route = storage.job(id).unwrap().hosted.unwrap();
+            assert_eq!(route.hosted_code, None);
+            assert_eq!(
+                route.received_terminal(cut(id), false),
+                expected,
+                "a replay repeats the recorded result"
+            );
+        }
+    }
+
+    // A command that started, or that the runner does not rule out, keeps the
+    // runner's own outcome.
+    let id = create(&storage);
+    storage.started(id, true, 1).unwrap();
+    storage.cancel(id, true).unwrap();
+    storage.hosted_terminal(id, cut(id)).unwrap();
+    assert_eq!(stored(&storage, id), Some(cut(id)));
+    let id = create(&storage);
+    storage.cancel(id, true).unwrap();
+    let mut unproven = cut(id);
+    unproven.ran = None;
+    storage.hosted_terminal(id, unproven.clone()).unwrap();
+    assert_eq!(stored(&storage, id), Some(unproven));
+
+    // A cancel that arrives after the job ended changes nothing.
+    let id = create(&storage);
+    storage.hosted_terminal(id, cut(id)).unwrap();
+    storage.cancel(id, true).unwrap();
+    storage.hosted_terminal(id, cut(id)).unwrap();
+    assert_eq!(stored(&storage, id), Some(cut(id)));
+    let route = storage.job(id).unwrap().hosted.unwrap();
+    assert_eq!(route.received_terminal(cut(id), true), cut(id));
 }
 
 #[test]

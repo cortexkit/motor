@@ -78,6 +78,23 @@ fn assert_cut_refusal(terminal: &TerminalRecord) {
     assert_eq!(terminal.refusal_detail.as_deref(), Some(CUT_DETAIL));
 }
 
+/// The caller, `exec.status`, the stored record and the job history must agree.
+async fn assert_cancelled(
+    motor: &Motor,
+    id: Uuid,
+    terminal: &TerminalRecord,
+    detail: Option<&str>,
+) {
+    assert_eq!(terminal.outcome, Outcome::Cancelled, "{terminal:?}");
+    assert_eq!(terminal.ran, Some(Ran::None));
+    assert_eq!(terminal.refusal_detail.as_deref(), detail);
+    let status = motor.job_status(id).await.unwrap();
+    assert_eq!(status.terminal.as_ref(), Some(terminal));
+    let stored = motor.hosted_state(id).unwrap();
+    assert_eq!(stored.terminal.as_ref(), Some(terminal));
+    assert_eq!(stored.hosted_code, None);
+}
+
 fn no_capacity(h: &Harness, retry_after: &'static str) {
     h.lease_replies.lock().unwrap().push_back((
         503,
@@ -170,14 +187,12 @@ async fn cancel_during_a_cut_upload_never_books_again() {
         let motor = open(h.config(), &scratch);
         let mut stream = motor.run(Harness::request(&repo)).unwrap();
         until_accepted(&mut stream).await;
+        let id = stream.job_id;
         stream.cancel().unwrap();
         let records = collect(&mut stream).await;
-        if proof == CutProof::NotStarted {
-            assert_eq!(terminal(&records).outcome, Outcome::Cancelled);
-            assert_eq!(terminal(&records).ran, Some(Ran::None));
-        } else {
-            assert_cut_refusal(terminal(&records));
-        }
+        // The host may name the cut upload instead of the cancel that ended it.
+        let detail = (proof == CutProof::NotStartedDespiteCancel).then_some(CUT_DETAIL);
+        assert_cancelled(&motor, id, terminal(&records), detail).await;
         assert_eq!(lease_bodies(&h).len(), 1);
         assert_eq!(h.runs.load(Ordering::SeqCst), 1);
         drop(stream);
@@ -322,4 +337,43 @@ async fn cut_boat_upload_finishes_the_old_booking_before_the_new_lease() {
     assert_ne!(rebooked["job_id"], id.to_string());
     assert_eq!(boat.runs.load(Ordering::SeqCst), 2);
     motor.close().await;
+}
+
+#[tokio::test]
+async fn cancel_during_a_boat_upload_reports_cancelled_to_the_caller_and_the_broker() {
+    let boat = Boat::new(0, false).await;
+    boat.cut_uploads.store(1, Ordering::SeqCst);
+    // The host never reads the bundle, so the cancel arrives mid-upload.
+    boat.upload_gate.send_replace(false);
+    let (scratch, repo) = large_repo();
+    let motor = open(boat.config.clone(), &scratch);
+    let mut stream = motor.run(Harness::request(&repo)).unwrap();
+    let id = stream.job_id;
+    until_accepted(&mut stream).await;
+    stream.cancel().unwrap();
+    let records = collect(&mut stream).await;
+    assert_cancelled(&motor, id, terminal(&records), Some(CUT_DETAIL)).await;
+    drop(stream);
+    motor.close().await;
+
+    let history = crate::storage::history::tests::records(&scratch.0.join("state"));
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(
+        history[0]["outcome"],
+        serde_json::json!({"type":"cancelled"})
+    );
+    let calls = boat.requests.lock().unwrap().clone();
+    let finishes: Vec<_> = calls
+        .iter()
+        .filter(|(path, _)| path.ends_with("/finish"))
+        .collect();
+    assert_eq!(finishes.len(), 1);
+    assert_eq!(finishes[0].0, format!("/v1/leases/{id}/finish"));
+    assert_eq!(
+        finishes[0].1,
+        serde_json::json!({"outcome":"cancelled","run_ms":0})
+    );
+    let leases = calls.iter().filter(|(path, _)| path == "/v1/leases");
+    assert_eq!(leases.count(), 1);
+    assert_eq!(boat.runs.load(Ordering::SeqCst), 1);
 }
