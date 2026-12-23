@@ -601,6 +601,32 @@ fn job_vm_admission_clears_its_own_build_outputs_before_refusing_for_disk() {
     assert_eq!(inner.jobs[&request.job_id].state, JobState::AwaitingBundles);
 }
 
+/// A copied disk whose checkout can't be used is emptied in the background.
+/// Until that ends the disk still looks full, which must not refuse the job.
+#[test]
+fn job_vm_admission_waits_for_a_discarded_checkout_before_refusing_for_disk() {
+    let f = Fixture::new();
+    let (request, _) = f.run("true");
+    let freed = Arc::new(AtomicBool::new(false));
+    let probe = freed.clone();
+    let mut c = config(&f, move |_| {
+        Ok(if probe.load(Ordering::SeqCst) { 200 } else { 1 })
+    });
+    c.manual_tick = true;
+    c.tenant_vm = true;
+    c.per_job = true;
+    let runner = Runner::open(c).unwrap();
+    let deletion = crate::cleanup::BackgroundDelete::new(runner.core.background_deletes.clone());
+    let deleting = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        freed.store(true, Ordering::SeqCst);
+        drop(deletion);
+    });
+    let admission = runner.accept(request).unwrap();
+    deleting.join().unwrap();
+    assert!(matches!(admission, Admission::Accepted(_)));
+}
+
 /// Above the floor but under the eviction goal, a job VM still clears its own
 /// build before admitting: a job admitted with only the floor left fails
 /// mid-build once it writes more than that. Incremental caches go first, and

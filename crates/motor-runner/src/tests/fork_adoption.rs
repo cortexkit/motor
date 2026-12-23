@@ -302,6 +302,37 @@ async fn refused_nested_adoptions_retire_inherited_trees_and_run_cold() {
     }
 }
 
+/// Parallel jobs of one checkout run on copies of that checkout's own disk.
+/// The copy must keep its files and build output, siblings or not.
+#[test]
+fn a_copy_of_the_same_checkouts_disk_stays_warm() {
+    let f = Fixture::new();
+    let config = forked_config(&f);
+    let roots = config.fixture_adoption_roots.clone().unwrap();
+    let runner = Runner::open(config).unwrap();
+    let (mut request, _) = f.run("true");
+    assert!(!request.siblings.is_empty());
+    let checkout = roots.join("worktrees/r");
+    fs::create_dir_all(checkout.join("target")).unwrap();
+    fs::write(checkout.join("target/artifact"), b"warm").unwrap();
+    request.workspace_key = text(&checkout).into();
+    request.cwd = request.workspace_key.clone();
+    let mut expected = entry(&request);
+    expected.siblings = request.siblings.clone();
+    let mut inner = runner.core.inner.lock().unwrap();
+    inner
+        .catalog
+        .workspaces
+        .insert(text(&checkout).into(), expected.clone());
+    runner
+        .adopt_or_cold_checkout(&mut inner, &request, &roots)
+        .unwrap();
+    assert_eq!(fs::read(checkout.join("target/artifact")).unwrap(), b"warm");
+    let kept = &inner.catalog.workspaces[text(&checkout)];
+    assert_eq!(kept.snapshot, expected.snapshot);
+    assert_eq!(kept.used_ms, expected.used_ms);
+}
+
 #[test]
 fn cold_fallback_rejects_symlinked_destination_before_deleting_any_donor() {
     let f = Fixture::new();

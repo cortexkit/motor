@@ -4218,10 +4218,19 @@ impl Runner {
         request: &Run,
         roots: &Path,
     ) -> Result<(), crate::fork_adoption::MoveError> {
-        let donor = crate::fork_adoption::donor(&inner.catalog, request)?;
         let caller = paths::request(request).caller_workspace_key.text();
-        let source = self.adoption_path(roots, &donor)?;
         let destination = self.adoption_path(roots, caller)?;
+        if inner.catalog.workspaces.contains_key(caller) {
+            // A parallel job of the same checkout gets a copy of that
+            // checkout's own disk. Everything on it is already at this job's
+            // paths, exactly as if the original disk had started again, so
+            // there is nothing to move and its build output stays warm.
+            crate::fork_adoption::confined(roots, &destination)?;
+            tracing::info!(workspace = %caller, "forked disk already holds this checkout");
+            return Ok(());
+        }
+        let donor = crate::fork_adoption::donor(&inner.catalog, request)?;
+        let source = self.adoption_path(roots, &donor)?;
         let previous = inner.catalog.clone();
         let mut rekeyed = false;
         let result = crate::fork_adoption::move_checkout(

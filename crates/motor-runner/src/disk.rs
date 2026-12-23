@@ -1712,6 +1712,7 @@ impl Runner {
         request: &Run,
     ) -> io::Result<Option<RunnerDiskFull>> {
         let _pressure = self.core.disk.lock().unwrap();
+        self.wait_for_discarded_trees()?;
         let full = self.reclaim_disk_space_in_pass(
             self.core.config.boat_profile,
             &mut PressurePass::default(),
@@ -1720,6 +1721,33 @@ impl Runner {
             return Ok(full);
         }
         self.clear_admitting_build_outputs(request, full)
+    }
+
+    /// A job VM that can't use the checkout on its copied disk throws it away
+    /// and deletes it in the background. When the original disk was nearly
+    /// full, the space for this job comes only from that deletion, so measuring
+    /// free space before it ends would refuse a job that has room. Waits only
+    /// while space is short, and not for ever: a deletion that hangs must end
+    /// in the ordinary refusal.
+    fn wait_for_discarded_trees(&self) -> io::Result<()> {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+        const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+        if !self.core.config.per_job {
+            return Ok(());
+        }
+        let floor = self.core.config.free_space_floor_bytes;
+        let started = std::time::Instant::now();
+        while self
+            .core
+            .background_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+            && (self.core.config.free_space_probe)(&self.core.trees.state)? < floor
+            && started.elapsed() < LIMIT
+        {
+            std::thread::sleep(POLL);
+        }
+        Ok(())
     }
 
     /// A job VM serves one job, on a disk that holds only its own account's
