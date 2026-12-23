@@ -1229,6 +1229,7 @@ fn manifest_advertises_exact_capability_and_all_operations() {
     let value = serde_json::to_value(crate::module::manifest("ck-motor")).unwrap();
     assert_eq!(value["display_name"], "Remote Builds");
     assert_eq!(value["module_name"], "Motor");
+    assert_eq!(value["hosts_third_party_code"], false);
     assert_eq!(value["icon"], "hammer");
     assert_eq!(value["ready"], false);
     assert_eq!(value["provides"][0]["concurrency"], "stateless_parallel");

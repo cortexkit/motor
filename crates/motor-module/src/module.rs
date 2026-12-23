@@ -224,6 +224,9 @@ fn build_manifest(module_id: &str, config: Option<&Config>) -> ModuleManifest {
         .icon(ICON)
         .expect("the icon is a valid constant")
         .trust_tier(Some(TrustTier::FirstParty))
+        // Jobs run on the build servers, never on the caller's computer. The
+        // daemon marks a module as first party only if it says so.
+        .hosts_third_party_code(false)
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .capabilities(Some(capabilities(config)))
         .ready(config.is_some())
