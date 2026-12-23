@@ -70,8 +70,14 @@ pub(crate) struct Status {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Hold {
-    Granted,
-    Waiting { accept_until_ms: u64 },
+    // `expires_ms` is missing from the status of an older runner.
+    Granted {
+        expires_ms: Option<u64>,
+    },
+    Waiting {
+        accept_until_ms: u64,
+        expires_ms: Option<u64>,
+    },
 }
 
 impl Status {
@@ -91,6 +97,7 @@ impl Status {
             [free_vcpus, free_mem_mib]
                 .into_iter()
                 .chain(status.accept_until_ms())
+                .chain(status.hold_expires_ms())
                 .all(|value| value <= crate::wire::SAFE_INTEGER),
             "local runner status exceeds the heartbeat's JSON integer range"
         );
@@ -106,7 +113,7 @@ impl Status {
     }
 
     pub(crate) fn hold_granted(&self) -> bool {
-        matches!(self.hold, Some(Hold::Granted))
+        matches!(self.hold, Some(Hold::Granted { .. }))
     }
 
     /// A whole-machine hold has been requested, whether it is still waiting
@@ -126,10 +133,10 @@ impl Status {
     pub(crate) fn hold_allows_run(&self, now_ms: u64, max_s: u64) -> bool {
         match self.hold {
             None => true,
-            Some(Hold::Granted) => false,
-            Some(Hold::Waiting { accept_until_ms }) => {
-                now_ms.saturating_add(max_s.saturating_mul(1000)) <= accept_until_ms
-            }
+            Some(Hold::Granted { .. }) => false,
+            Some(Hold::Waiting {
+                accept_until_ms, ..
+            }) => now_ms.saturating_add(max_s.saturating_mul(1000)) <= accept_until_ms,
         }
     }
 
@@ -149,8 +156,19 @@ impl Status {
 
     pub(crate) fn accept_until_ms(&self) -> Option<u64> {
         match self.hold {
-            Some(Hold::Waiting { accept_until_ms }) => Some(accept_until_ms),
+            Some(Hold::Waiting {
+                accept_until_ms, ..
+            }) => Some(accept_until_ms),
             _ => None,
+        }
+    }
+
+    /// When the hold itself expires, unlike the finish-by time of
+    /// `accept_until_ms`. Its owner can still extend it.
+    pub(crate) fn hold_expires_ms(&self) -> Option<u64> {
+        match self.hold {
+            Some(Hold::Granted { expires_ms } | Hold::Waiting { expires_ms, .. }) => expires_ms,
+            None => None,
         }
     }
 }

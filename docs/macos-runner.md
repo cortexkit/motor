@@ -39,7 +39,10 @@ at least 30 minutes before the hold expires.
 hold alone reports zero free capacity without marking the host as draining.
 With `local_runner.report_reservation` enabled, `motor-host` also sends
 `reservation_active: true` in its broker heartbeat from the hold's request
-until it ends. While the hold waits, the heartbeat keeps the runner's free
+until it ends, together with `reservation_until_ms`, the hold's expiry. The
+runner's admin `status` gives that expiry as `expires_ms` in its `hold` object,
+both while the hold waits and once it is granted. Refreshing the hold can move
+it later. While the hold waits, the heartbeat keeps the runner's free
 capacity and finish-by time; once granted, it reports zero free capacity.
 If a placement races a granted hold, it can be refused before upload as a
 retryable capacity error. Accepted work finishes normally.

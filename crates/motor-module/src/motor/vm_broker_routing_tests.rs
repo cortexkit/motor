@@ -682,6 +682,118 @@ async fn windows_broker_capacity_expiry_is_queue_wait_exceeded() {
     motor.close().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn native_waits_name_the_brokers_queue_until_an_answer_leaves_it_out() {
+    let _clock = HeldClock::new();
+    const RESERVED: &str = "; 5 builds ahead; the server is reserved until about 1 Jan 05:40 UTC";
+    let no_capacity = |queue: Option<serde_json::Value>| {
+        let mut body = serde_json::json!({"error":"no_capacity", "can_go_first":true});
+        if let Some(queue) = queue {
+            body["queue"] = queue;
+        }
+        (503, body, "30")
+    };
+    // 2100-01-01 05:40 UTC, so the end is never past and never today.
+    let reserved = serde_json::json!({"ahead":5, "reserved_until_ms":4_102_465_200_000_u64});
+    for (platform, server) in [
+        (Platform::Macos, "a free macOS server"),
+        (Platform::Windows, "a free Windows server"),
+        (Platform::Linux, "a free Linux server"),
+    ] {
+        let linux = platform == Platform::Linux;
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        h.lease_replies.lock().unwrap().extend([
+            no_capacity(Some(reserved.clone())),
+            no_capacity(Some(reserved.clone())),
+            no_capacity(None),
+            no_capacity(Some(serde_json::json!({"ahead":0}))),
+            (
+                202,
+                serde_json::json!({"status":"provisioning", "retry_after_ms":30_000}),
+                "30",
+            ),
+        ]);
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let mut stream = motor
+            .run(
+                Harness::request(&repo)
+                    .with_platform(platform)
+                    .with_progress(true),
+            )
+            .unwrap();
+        let id = stream.job_id;
+        let full = " (the broker has no free capacity)";
+        for (index, (status, progress)) in [
+            (format!("{full}{RESERVED}"), RESERVED),
+            (format!("{full}{RESERVED}"), RESERVED),
+            (full.to_owned(), ""),
+            (format!("{full}; next in line"), "; next in line"),
+            (String::new(), ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            until("the parsed broker answer", || {
+                waits.text().matches("hosted broker retry wait").count() == index + 1
+            })
+            .await;
+            // A Linux job's texts ignore the queue.
+            let (status, progress) = if linux {
+                (full, "")
+            } else {
+                (status.as_str(), progress)
+            };
+            assert_eq!(
+                motor.job_status(id).await.unwrap().waiting_on,
+                Some(format!("{server}{status}")),
+                "answer {index}"
+            );
+            // The next timed record follows within ten seconds of the answer.
+            while stream.records.try_recv().is_ok() {}
+            tokio::time::advance(Duration::from_secs(10)).await;
+            let mut details = Vec::new();
+            until("a progress record", || {
+                while let Ok(record) = stream.records.try_recv() {
+                    if let StreamRecord::Progress(record) = record.unwrap() {
+                        assert_eq!(record.jobs_ahead(), None);
+                        details.extend(record.detail().map(str::to_owned));
+                    }
+                }
+                !details.is_empty()
+            })
+            .await;
+            let vcpus = if linux { 2 } else { 4 };
+            let detail = details.pop().unwrap();
+            assert!(
+                detail.starts_with(&format!("waiting for a host with room for {vcpus} vCPUs")),
+                "{detail}"
+            );
+            assert!(!linux || !detail.contains("ahead"), "{detail}");
+            assert_eq!(
+                detail.split_once("; ").map(|(_, hint)| hint),
+                progress.strip_prefix("; "),
+                "answer {index}: {detail}"
+            );
+            tokio::time::advance(Duration::from_secs(20)).await;
+        }
+        assert_eq!(
+            terminal_without_more_time(tokio::spawn(records(stream)))
+                .await
+                .outcome,
+            Outcome::Exit { code: 23 }
+        );
+        motor.close().await;
+    }
+}
+
 #[tokio::test]
 async fn windows_broker_refuses_oversized_jobs_before_contact() {
     let h = Harness::new(Behavior::CompleteRun).await;

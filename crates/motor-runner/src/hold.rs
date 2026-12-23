@@ -282,15 +282,16 @@ impl State {
         self.admission_refusal(now, false, |_| false)
     }
 
-    /// None means no honoured hold; Some(false) is an honoured request that
-    /// has not yet been granted.
-    pub(crate) fn granted(&self, now: u64) -> Option<bool> {
-        let (hold, _) = self.honoured(now, &self.latest)?;
-        Some(self.granted.as_ref() == Some(&hold))
+    /// Whether the honoured hold is granted yet, and when it expires in Unix
+    /// milliseconds. None means no honoured hold. Its owner can still replace
+    /// the expiry with a later one.
+    pub(crate) fn granted(&self, now: u64) -> Option<(bool, u64)> {
+        let (hold, expiry_ms) = self.honoured(now, &self.latest)?;
+        Some((self.granted.as_ref() == Some(&hold), expiry_ms))
     }
 
     pub(crate) fn granted_refusal(&mut self, now: u64, record: bool) -> bool {
-        let granted = self.granted(now) == Some(true);
+        let granted = self.granted(now).is_some_and(|(granted, _)| granted);
         if granted && record {
             self.refused_owner = self.granted.as_ref().map(|hold| hold.owner.clone());
         }

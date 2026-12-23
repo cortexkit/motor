@@ -58,6 +58,9 @@ pub fn heartbeat_violation(heartbeat: &Heartbeat) -> Option<&'static str> {
     {
         return Some("reservation_active with free capacity requires accept_until_ms");
     }
+    if heartbeat.reservation_until_ms.is_some() && !heartbeat.reservation_active {
+        return Some("reservation_until_ms requires reservation_active");
+    }
     if !motor_lease::valid_closed_gone(&heartbeat.closed_gone) {
         return Some("closed_gone must contain at most 1024 acct:<ULID> or org:<ULID> subjects in strictly increasing order");
     }
@@ -77,6 +80,7 @@ pub fn heartbeat_violation(heartbeat: &Heartbeat) -> Option<&'static str> {
     ]
     .into_iter()
     .chain(heartbeat.accept_until_ms)
+    .chain(heartbeat.reservation_until_ms)
     .any(|value| value > SAFE_INTEGER)
     {
         return Some("integer above the JSON safe range");
@@ -191,6 +195,7 @@ mod tests {
             tenant_disk: Vec::new(),
             closed_gone: Vec::new(),
             reservation_active: false,
+            reservation_until_ms: None,
         }
     }
 
@@ -221,6 +226,25 @@ mod tests {
         assert_eq!(
             request_violation(path, &serde_json::to_vec(&value).unwrap()),
             Some("heartbeat body does not decode")
+        );
+    }
+
+    #[test]
+    fn reservation_end_requires_a_reservation_and_a_safe_integer() {
+        let mut body = heartbeat();
+        body.free_vcpus = 0;
+        body.free_mem_mib = 0;
+        body.reservation_until_ms = Some(SAFE_INTEGER);
+        assert_eq!(
+            heartbeat_violation(&body),
+            Some("reservation_until_ms requires reservation_active")
+        );
+        body.reservation_active = true;
+        assert_eq!(heartbeat_violation(&body), None);
+        body.reservation_until_ms = Some(SAFE_INTEGER + 1);
+        assert_eq!(
+            heartbeat_violation(&body),
+            Some("integer above the JSON safe range")
         );
     }
 

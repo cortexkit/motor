@@ -91,8 +91,90 @@ impl OverflowLimits {
     }
 }
 
+/// The largest `ahead` the broker sends. It stands for that many or more.
+const AHEAD_LIMIT: u64 = 64;
+
+/// What a lease refusal says about the queue for macOS and Windows servers.
+/// It holds only until the broker's next answer.
+#[derive(Clone, Copy)]
+pub(super) struct BrokerQueue {
+    /// Builds the broker will place before this one, up to `AHEAD_LIMIT`.
+    ahead: u64,
+    /// When every server that could take the job is reserved: the earliest end
+    /// of those reservations, in Unix milliseconds. It can still move later.
+    reserved_until_ms: Option<u64>,
+}
+
+impl BrokerQueue {
+    /// `None` when the reply says nothing about the queue, or says it in a form
+    /// this build doesn't know.
+    pub(super) fn from_refusal(reply: &Value) -> Option<Self> {
+        let queue = reply.get("queue")?;
+        Some(Self {
+            ahead: queue
+                .get("ahead")?
+                .as_u64()
+                .filter(|&ahead| ahead <= AHEAD_LIMIT)?,
+            reserved_until_ms: match queue.get("reserved_until_ms") {
+                Some(until) => Some(until.as_u64()?),
+                None => None,
+            },
+        })
+    }
+
+    fn text(self, now_ms: u64, compact: bool) -> String {
+        let mut text = match self.ahead {
+            0 => "next in line".into(),
+            1 => "1 build ahead".into(),
+            AHEAD_LIMIT => format!("{AHEAD_LIMIT} or more builds ahead"),
+            ahead => format!("{ahead} builds ahead"),
+        };
+        if let Some(until) = self.reserved_until_ms.filter(|&until| until > now_ms) {
+            text.push_str(if compact {
+                "; reserved until about "
+            } else {
+                "; the server is reserved until about "
+            });
+            text.push_str(&utc_time(until, now_ms));
+        }
+        text
+    }
+}
+
+/// A time to the minute, rounded up, with its date unless that is today.
+fn utc_time(at_ms: u64, now_ms: u64) -> String {
+    const DAY_MINUTES: u64 = 24 * 60;
+    let minutes = at_ms.div_ceil(60_000);
+    let (day, minute) = (minutes / DAY_MINUTES, minutes % DAY_MINUTES);
+    let clock = format!("{:02}:{:02} UTC", minute / 60, minute % 60);
+    if day == now_ms / 60_000 / DAY_MINUTES {
+        return clock;
+    }
+    let (day, month) = day_and_month(day);
+    format!("{day} {month} {clock}")
+}
+
+/// The Gregorian day and month of a day counted from 1 January 1970.
+fn day_and_month(unix_day: u64) -> (u64, &'static str) {
+    const MONTHS: [&str; 12] = [
+        "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb",
+    ];
+    // Count from 1 March 0000: a leap day then ends its year, and the calendar
+    // repeats every 400 years (146,097 days).
+    let day = (unix_day + 719_468) % 146_097;
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    // The months from March alternate in length so that five take 153 days.
+    let month = (5 * day + 2) / 153;
+    (day - (153 * month + 2) / 5 + 1, MONTHS[month as usize])
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WaitHint {
+    /// The job needs a macOS or Windows server. The broker reports its queue
+    /// only for those jobs, and the other hints apply only to Linux jobs.
+    pub(super) fixed_vm: bool,
+    pub(super) queue: Option<BrokerQueue>,
     pub(super) overflow: OverflowLimits,
     pub(super) network: bool,
     pub(super) order: ProjectOrder,
@@ -106,6 +188,27 @@ impl WaitHint {
             .map(|id| format!("{PROJECT_FIRST_LABEL}: {}", short_id(id)))
     }
 
+    /// Adds the job's place in the broker's queue to a wait text, then the
+    /// advice for a sooner start.
+    pub(crate) fn append_wait(self, text: &mut String, max_bytes: usize) {
+        self.append_wait_at(text, max_bytes, super::now_s() * 1000);
+    }
+
+    fn append_wait_at(self, text: &mut String, max_bytes: usize, now_ms: u64) {
+        if let Some(queue) = self.queue {
+            let part = [false, true]
+                .map(|compact| queue.text(now_ms, compact))
+                .into_iter()
+                .find(|part| text.len() + 2 + part.len() <= max_bytes);
+            if let Some(part) = part {
+                text.push_str("; ");
+                text.push_str(&part);
+            }
+        }
+        self.append(text, max_bytes);
+    }
+
+    /// Adds only the advice for a sooner start.
     pub(crate) fn append(self, text: &mut String, max_bytes: usize) {
         for compact in [false, true] {
             let Some(advice) = self.advice(compact) else {
@@ -166,5 +269,120 @@ fn time_limit(seconds: u64, compact: bool) -> String {
     } else {
         let plural = if n == 1 { "" } else { "s" };
         format!("{n} {unit}{plural}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 2026-12-23 04:10 UTC.
+    const NOW_MS: u64 = 1_797_999_000_000;
+    /// 2026-12-23 05:40 UTC.
+    const END_MS: u64 = 1_798_004_400_000;
+    const DAY_MS: u64 = 86_400_000;
+    const WAIT: &str = "waiting for a host with room for 4 vCPUs";
+
+    fn wait_text(reply: &Value, start: &str, max_bytes: usize) -> String {
+        let hint = WaitHint {
+            fixed_vm: true,
+            queue: BrokerQueue::from_refusal(reply),
+            ..WaitHint::default()
+        };
+        let mut text = start.to_owned();
+        hint.append_wait_at(&mut text, max_bytes, NOW_MS);
+        text
+    }
+
+    #[test]
+    fn the_queue_hint_names_builds_ahead_and_the_end_of_a_reservation() {
+        for (queue, expected) in [
+            (json!({"ahead":0}), "; next in line"),
+            (json!({"ahead":1}), "; 1 build ahead"),
+            (json!({"ahead":5}), "; 5 builds ahead"),
+            (json!({"ahead":63}), "; 63 builds ahead"),
+            (json!({"ahead":64}), "; 64 or more builds ahead"),
+            (
+                json!({"ahead":5, "reserved_until_ms":END_MS}),
+                "; 5 builds ahead; the server is reserved until about 05:40 UTC",
+            ),
+            (
+                json!({"ahead":0, "reserved_until_ms":END_MS - 59_999}),
+                "; next in line; the server is reserved until about 05:40 UTC",
+            ),
+            (
+                json!({"ahead":5, "reserved_until_ms":END_MS + DAY_MS}),
+                "; 5 builds ahead; the server is reserved until about 24 Dec 05:40 UTC",
+            ),
+            (
+                json!({"ahead":5, "reserved_until_ms":END_MS + 9 * DAY_MS}),
+                "; 5 builds ahead; the server is reserved until about 1 Jan 05:40 UTC",
+            ),
+            // 2028-02-29.
+            (
+                json!({"ahead":5, "reserved_until_ms":END_MS + 433 * DAY_MS}),
+                "; 5 builds ahead; the server is reserved until about 29 Feb 05:40 UTC",
+            ),
+            (
+                json!({"ahead":5, "reserved_until_ms":NOW_MS}),
+                "; 5 builds ahead",
+            ),
+            (
+                json!({"ahead":5, "reserved_until_ms":0}),
+                "; 5 builds ahead",
+            ),
+            // A member added later doesn't hide the ones known here.
+            (json!({"ahead":5, "later":true}), "; 5 builds ahead"),
+        ] {
+            let reply = json!({"error":"no_capacity", "queue":queue, "can_go_first":true});
+            assert_eq!(
+                wait_text(&reply, WAIT, usize::MAX),
+                format!("{WAIT}{expected}"),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_queue_gives_no_hint() {
+        assert_eq!(
+            wait_text(&json!({"error":"no_capacity"}), WAIT, usize::MAX),
+            WAIT
+        );
+        for queue in [
+            json!(null),
+            json!(5),
+            json!([5]),
+            json!({}),
+            json!({"reserved_until_ms":END_MS}),
+            json!({"ahead":65}),
+            json!({"ahead":-1}),
+            json!({"ahead":1.5}),
+            json!({"ahead":"5"}),
+            json!({"ahead":null}),
+            json!({"ahead":5, "reserved_until_ms":null}),
+            json!({"ahead":5, "reserved_until_ms":-1}),
+            json!({"ahead":5, "reserved_until_ms":"soon"}),
+        ] {
+            let reply = json!({"error":"no_capacity", "queue":queue});
+            assert_eq!(wait_text(&reply, WAIT, usize::MAX), WAIT, "{reply}");
+        }
+    }
+
+    #[test]
+    fn the_longest_queue_hint_is_shortened_to_fit_a_progress_record() {
+        let start = "waiting for a host with room for 4 vCPUs and 16383 MiB";
+        let reply = |ahead: u64, until: u64| json!({"error":"no_capacity", "queue":{"ahead":ahead, "reserved_until_ms":until}});
+        let long = wait_text(&reply(64, END_MS + DAY_MS), start, 120);
+        assert_eq!(
+            long,
+            format!("{start}; 64 or more builds ahead; reserved until about 24 Dec 05:40 UTC")
+        );
+        assert!(long.len() <= 120, "{}", long.len());
+        assert_eq!(
+            wait_text(&reply(5, END_MS), start, 120),
+            format!("{start}; 5 builds ahead; the server is reserved until about 05:40 UTC")
+        );
     }
 }

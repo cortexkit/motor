@@ -913,8 +913,10 @@ impl Runner {
             let draining = self.admission_closed(&inner);
             let hold = self.vm_hold_status(&inner, now);
             let held = match hold.as_ref() {
-                Some(VmHoldStatus::Granted) => true,
-                Some(VmHoldStatus::Waiting { accept_until_ms }) => *accept_until_ms <= now,
+                Some(VmHoldStatus::Granted { .. }) => true,
+                Some(VmHoldStatus::Waiting {
+                    accept_until_ms, ..
+                }) => *accept_until_ms <= now,
                 None => false,
             };
             let unavailable = draining

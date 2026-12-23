@@ -200,6 +200,11 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   budget. If the budget runs out with capacity as the final cause, `ck-motor`
   reports `refused_before_start` / `queue_wait_exceeded`, the same reason as
   for an expired wait in a machine's queue.
+- While a macOS or Windows job waits at the broker, its wait text names the
+  builds ahead of it and the end of a reservation that keeps every suitable
+  server busy, when the broker reports them. Neither affects the queue-wait
+  budget. Test:
+  `native_waits_name_the_brokers_queue_until_an_answer_leaves_it_out`.
 - A job's queue-wait clock starts when its bundles are verified and pinned, not
   at acceptance; upload, fetch and setup do not count. Test:
   `upload_fetch_and_setup_do_not_spend_queue_wait_budget`.

@@ -751,6 +751,15 @@ impl Host {
             .is_some_and(|s| s.hold_active())
     }
 
+    /// The latest known end of the reservation that `reservation_active`
+    /// reports. The broker refuses an end without a reservation.
+    fn reservation_until_ms(&self) -> Option<u64> {
+        self.local_runner_status
+            .as_ref()
+            .filter(|_| self.reservation_active())?
+            .hold_expires_ms()
+    }
+
     /// The heartbeat body without the memory log line. The broker loop builds
     /// one with a placeholder free-memory figure on every tick only to compare
     /// lifecycle state; logging that placeholder would record a false zero.
@@ -828,6 +837,7 @@ impl Host {
             draining,
             accept_until_ms,
             reservation_active: self.reservation_active(),
+            reservation_until_ms: self.reservation_until_ms(),
             tenant_disk: self.tenant_disk(now_ms),
             closed_gone: Vec::new(),
             revoked_ack: self

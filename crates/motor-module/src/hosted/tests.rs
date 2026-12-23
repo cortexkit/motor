@@ -86,8 +86,8 @@ fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
     .unwrap();
     let hint = |body: &serde_json::Value| WaitHint {
         overflow: OverflowLimits::from_refusal(body),
-        network: false,
         order: ProjectOrder::from_refusal(body),
+        ..WaitHint::default()
     };
     assert_eq!(
         Error::WorkspaceBusy(10_000)

@@ -205,6 +205,10 @@ impl Sender {
                 {
                     heartbeat.closed_gone = gone;
                     heartbeat.reservation_active = reservation_active;
+                    // The broker refuses an end without its reservation.
+                    heartbeat.reservation_until_ms = heartbeat
+                        .reservation_until_ms
+                        .filter(|_| reservation_active);
                     sent.body = serde_json::to_vec(&heartbeat)?;
                 }
                 reported = Some((
