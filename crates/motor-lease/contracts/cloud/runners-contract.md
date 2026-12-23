@@ -189,7 +189,7 @@ request bytes, not canonical JSON.
 Every error body is exactly `{"error":"<code>"}`, with no other member, except `no_host_fits`,
 which is exactly `{"error":"no_host_fits","max_vcpus":<integer>,"max_mem_mib":<integer>}` in that member order,
 `bad_request`, which may also carry `field` as described below, and `no_capacity`,
-which may also carry `reason` and `overflow` as described below.
+which may also carry `reason`, `first_job_id`, `overflow`, `queue` and `can_go_first` as described below.
 
 **The `bad_request` field.** A 400 `bad_request` raised while validating a request body carries an
 optional string member `field`, after `error`, naming what failed:
@@ -256,8 +256,29 @@ full or briefly paused. A client must accept `no_capacity` with or without it, a
 `blocked_by` value or a member of `overflow` it does not know. No other route sends it.
 `test-vectors/runners/overflow-blocked.json` records exact request and reply bytes.
 
+**The `no_capacity` queue member.** On `macos-arm64`, `windows-x64` and `windows-arm64`, a 503
+`no_capacity` reply to `POST /v1/leases` carries the object member `queue`, after `error`, `reason`,
+`first_job_id` and `overflow`, when the job is a waiter (see "Waiter reservation"):
+`{"error":"no_capacity","queue":{"ahead":5,"reserved_until_ms":1798004400000}}`.
+
+- `ahead`, always present: how many waiters of the same platform, of any account, are older than this
+  job and still ask. 0 means that it is the oldest. The count stops at 64. A project's first job counts
+  from the place of its project's oldest waiter, and that waiter from the place of the first job. This
+  is the order and not a promise: until a job has waited two minutes, free room goes to whichever job
+  asks first, and a host can suit a younger job but not an older one.
+- `reserved_until_ms`, optional: Unix milliseconds. Every host that could take this job is kept from it
+  by a reservation whose end the host stated in its heartbeat (`reservation_until_ms`). With several
+  hosts it is the earliest end. A reservation can end sooner. The member is absent when any such host
+  is only full, in maintenance, silent or unhealthy, has stated no end, or stated one that has passed.
+
+On `linux-x64` the member never appears: several hosts and Boat serve one queue there, so a place in it
+would say little about the wait. A job that isn't a waiter gets no `queue`, such as one with
+`workspace_busy` or a binding placement hint. A client must accept `no_capacity` with or without it and
+must ignore members of `queue` it does not know. No other route sends it.
+`test-vectors/runners/queue-place.json` records exact request and reply bytes, with the heartbeats.
+
 **The `no_capacity` member `can_go_first`.** A 503 `no_capacity` reply to `POST /v1/leases` may end with
-`"can_go_first":true`, after `error`, `reason`, `first_job_id` and `overflow`. It means that
+`"can_go_first":true`, after `error`, `reason`, `first_job_id`, `overflow` and `queue`. It means that
 [`POST /v1/leases/first`](#post-v1leasesfirst) would work for this job now and would put it ahead of at
 least one other: the account has the right, the job sent a `queue_key` and is a waiter, it is not first
 already, and its project has another waiter that is first or has waited longer. Otherwise the member is
@@ -980,7 +1001,8 @@ The exact body is:
 ```text
 {free_vcpus, free_mem_mib, queued, warm:[{tenant, workspace_key_hash, vm, busy?}],
  running:[{job_id, state, elapsed_ms}], healthy, draining?, revoked_ack?:[job_id,…], accept_until_ms?,
- tenant_disk?:[{tenant, disk_free_gib, disk_total_gib}], closed_gone?:[subject,…], reservation_active?:true}
+ tenant_disk?:[{tenant, disk_free_gib, disk_total_gib}], closed_gone?:[subject,…], reservation_active?:true,
+ reservation_until_ms?}
 ```
 
 Integers are non-negative safe integers. `healthy` is boolean. `warm` and `running` each have at
@@ -1006,6 +1028,15 @@ reservation does not restart the clock. Only a newer accepted heartbeat without 
 host generation resets it. A full maintenance drain still sends `draining: true` even during a
 reservation. Enable the sender only after the broker accepts the flag; stop sending it
 before reverting to a broker that does not. See `test-vectors/runners/host-reservation.json`.
+
+The optional member `reservation_until_ms`, a non-negative safe integer in Unix milliseconds on the
+broker's clock, is the latest end of the whole reservation. It may accompany `reservation_active: true`
+from the request on, and is not the end of the wait for running jobs, which is `accept_until_ms`.
+Without `reservation_active`, or with another value, the broker returns 400 `bad_request` with
+`field: "reservation_until_ms"`. The latest accepted heartbeat replaces it. It changes neither
+placement nor alerts: the broker only passes it on to waiting jobs as
+[`reserved_until_ms`](#error-catalog). A broker that does not know the member refuses the whole
+heartbeat, so send it only after the broker accepts it. See `test-vectors/runners/queue-place.json`.
 
 The optional member `draining` is boolean; absent and `false` mean the same. Only the latest
 accepted snapshot stored by PlacementDO controls draining: a delayed older heartbeat cannot set
@@ -1451,9 +1482,18 @@ requests it had to refuse and reserves a host for the one that has waited longes
   grows with its platform's queue: the number of waiters not yet placed divided by 4, rounded up,
   at least 5 and at most 30 seconds. So a long queue asks about four times a second altogether,
   and freed room is still found at once. The waiter holding the platform's reservation and the
-  five oldest waiters keep 5, because the next reservation usually goes to one of them. When the lease was also
+  five oldest waiters keep 5, because the next reservation usually goes to one of them. So do the
+  five waiters that are next for a Boat sandbox (see below). When the lease was also
   offered to Boat and refused there, the longer of the two waits is sent, also to those at the
   front. A client that waits the full time keeps its place, because a waiter lasts 90 seconds.
+- *Boat order.* Boat sandboxes also go to the oldest waiters first. The order counts only waiters of
+  the same account and platform that may use one (`allow_spill`, and nothing in `overflow.blocked_by`
+  applies) and that asked within the last 35 seconds. A lease gets a ready sandbox only if more
+  sandboxes are ready than waiters are before it. Otherwise it gets 202 `provisioning` only if a start is
+  left for it: an account has at most twice as many starts under way as the broker runs at the same
+  time. Every other lease gets 503 `no_capacity` and stays in the queue, where it can still get
+  room on a host. A lease that is not a waiter (`placement: "boat"`, or refused `workspace_busy`) has
+  nobody before it.
 - *Binding hints.* A request with a binding `placement_hint` never becomes a waiter. It still
   binds to the hinted host, reserved or not.
 - *Queue key.* A host can refuse a placed job at admission (for example `host_full` when a
@@ -1513,8 +1553,9 @@ requests it had to refuse and reserves a host for the one that has waited longes
     asking even once. A placement does not end it: a job that a host refused at admission returns
     under the same key and is still first. A job refused `workspace_busy` loses its waiter record and with
     it the mark; the client may mark it again once it waits for capacity.
-  - Boat is not affected. A job refused `project_first` is offered to Boat exactly like a job refused for
-    capacity.
+  - *Boat.* A job refused `project_first` is offered to Boat exactly like a job refused for capacity. In
+    the Boat order the first job and the oldest waiter of its project change places, so the project
+    gets no more sandboxes than its waiters' ages give it.
 - *Counting.* Each request that skips a reserved host counts once in
   `host_placement_refusals_by_size` under reason `reserved` for that host.
 

@@ -1,0 +1,240 @@
+{
+  "note": "TEST-ONLY bytes from the broker. A Mac is reserved with a stated end, an older and a younger job are refused, an end without a reservation is refused, and the Mac is then full without a reservation. Client Authorization is omitted; the seed reproduces the host key.",
+  "test_only_host_seed_hex": "3636363636363636363636363636363636363636363636363636363636363636",
+  "clock_ms": 1792195200123,
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "host": {
+    "host_id": "host-mac-queue",
+    "public_key_hex": "68f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f96",
+    "endpoint": "queue.example:7443",
+    "endpoint_spki_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "platform": "macos-arm64"
+  },
+  "heartbeat_reserved": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/hosts/host-mac-queue/heartbeat",
+      "body": {
+        "free_vcpus": 0,
+        "free_mem_mib": 0,
+        "queued": 0,
+        "warm": [],
+        "running": [],
+        "healthy": true,
+        "reservation_active": true,
+        "reservation_until_ms": 1792198200123
+      },
+      "headers": {
+        "Content-Type": "application/json",
+        "CK-Host": "host-mac-queue",
+        "CK-Timestamp": "1792195200123",
+        "CK-Counter": "1",
+        "CK-Signature": "da6b81011278ec188d81aba825c9d554c76da9de970c6a6ca23a99bb7aa89550e481d298e2c5e2fbe6c59d3804085f04c242c9ae90aea9a725bb618c28930c06"
+      },
+      "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"reservation_active\":true,\"reservation_until_ms\":1792198200123}"
+    },
+    "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-queue/heartbeat\n409431b38f770c7f944dd8474d09082f08384dc4a17fba987cfd9cf9bec46c72\n1792195200123\n1",
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "ignored": [],
+        "closed_subjects": []
+      },
+      "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+    }
+  },
+  "lease_older": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abce1",
+        "vcpus": 4,
+        "platform": "macos-arm64",
+        "net": true,
+        "workspace_key_hash": "1111111111111111111111111111111111111111111",
+        "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 1800,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": false,
+        "mem_mib": 6144,
+        "queue_key": "build-1"
+      },
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abce1\",\"vcpus\":4,\"platform\":\"macos-arm64\",\"net\":true,\"workspace_key_hash\":\"1111111111111111111111111111111111111111111\",\"repo_hash\":\"NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":1800,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"mem_mib\":6144,\"queue_key\":\"build-1\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "5"
+      },
+      "body": {
+        "error": "no_capacity",
+        "queue": {
+          "ahead": 0,
+          "reserved_until_ms": 1792198200123
+        }
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"queue\":{\"ahead\":0,\"reserved_until_ms\":1792198200123}}"
+    }
+  },
+  "lease_younger": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abce2",
+        "vcpus": 4,
+        "platform": "macos-arm64",
+        "net": true,
+        "workspace_key_hash": "2222222222222222222222222222222222222222222",
+        "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 1800,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": false,
+        "mem_mib": 6144,
+        "queue_key": "build-2"
+      },
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abce2\",\"vcpus\":4,\"platform\":\"macos-arm64\",\"net\":true,\"workspace_key_hash\":\"2222222222222222222222222222222222222222222\",\"repo_hash\":\"NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":1800,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"mem_mib\":6144,\"queue_key\":\"build-2\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "5"
+      },
+      "body": {
+        "error": "no_capacity",
+        "queue": {
+          "ahead": 1,
+          "reserved_until_ms": 1792198200123
+        }
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"queue\":{\"ahead\":1,\"reserved_until_ms\":1792198200123}}"
+    }
+  },
+  "heartbeat_end_without_reservation": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/hosts/host-mac-queue/heartbeat",
+      "body": {
+        "free_vcpus": 0,
+        "free_mem_mib": 0,
+        "queued": 0,
+        "warm": [],
+        "running": [],
+        "healthy": true,
+        "reservation_until_ms": 1792198200123
+      },
+      "headers": {
+        "Content-Type": "application/json",
+        "CK-Host": "host-mac-queue",
+        "CK-Timestamp": "1792195205123",
+        "CK-Counter": "2",
+        "CK-Signature": "d677cae9c2a4352a1d886225660ab9d6d44b0e13d3ba48bdcb13076e0fa0913ed1a8fc9f3e052c0b12bdc646b3232c31c90a9c023e24b6a72b43c1ee45396205"
+      },
+      "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true,\"reservation_until_ms\":1792198200123}"
+    },
+    "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-queue/heartbeat\n60b429b6742ab4df8ae9129b0b6ae2c473fbd6133cacf65eeea3f7a41f57eb15\n1792195205123\n2",
+    "reply": {
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": "bad_request",
+        "field": "reservation_until_ms"
+      },
+      "body_bytes": "{\"error\":\"bad_request\",\"field\":\"reservation_until_ms\"}"
+    }
+  },
+  "heartbeat_full": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/hosts/host-mac-queue/heartbeat",
+      "body": {
+        "free_vcpus": 0,
+        "free_mem_mib": 0,
+        "queued": 0,
+        "warm": [],
+        "running": [],
+        "healthy": true
+      },
+      "headers": {
+        "Content-Type": "application/json",
+        "CK-Host": "host-mac-queue",
+        "CK-Timestamp": "1792195205123",
+        "CK-Counter": "3",
+        "CK-Signature": "6bd890ee34ee6b9307b8f1f5c6306b3380c68b12f48b7978930a8d572616ca9aa1c66610d605d0170adea70f5ce268abe9b1fadb487d2aedeeb3a3ab57f84e0f"
+      },
+      "body_bytes": "{\"free_vcpus\":0,\"free_mem_mib\":0,\"queued\":0,\"warm\":[],\"running\":[],\"healthy\":true}"
+    },
+    "signed_string": "ck-host-v1\nPOST\n/v1/hosts/host-mac-queue/heartbeat\nc1cfe4ce199b5fba3c5fbf7f60cdfb3103be76d73f20280b6b000ac05c8fba32\n1792195205123\n3",
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "ignored": [],
+        "closed_subjects": []
+      },
+      "body_bytes": "{\"ignored\":[],\"closed_subjects\":[]}"
+    }
+  },
+  "lease_younger_not_reserved": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abce2",
+        "vcpus": 4,
+        "platform": "macos-arm64",
+        "net": true,
+        "workspace_key_hash": "2222222222222222222222222222222222222222222",
+        "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 1800,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": false,
+        "mem_mib": 6144,
+        "queue_key": "build-2"
+      },
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abce2\",\"vcpus\":4,\"platform\":\"macos-arm64\",\"net\":true,\"workspace_key_hash\":\"2222222222222222222222222222222222222222222\",\"repo_hash\":\"NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":1800,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"mem_mib\":6144,\"queue_key\":\"build-2\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "5"
+      },
+      "body": {
+        "error": "no_capacity",
+        "queue": {
+          "ahead": 1
+        }
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"queue\":{\"ahead\":1}}"
+    }
+  }
+}
