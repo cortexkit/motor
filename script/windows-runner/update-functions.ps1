@@ -228,6 +228,7 @@ function Invoke-RunnerHostUpdate {
     param([string]$Root, [string]$Bundle, [switch]$Rollback, [int]$ReadyTimeoutSeconds = 300,
           [string]$MetricsEndpoint = '', [string]$MetricsHostId = '', [switch]$DisableMetrics,
           [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB,
+          [ValidateSet('4','5','6','7','8','9','10','11','12','13','14','15','16')][string]$VmProcessors,
           $HostSettings)
     . "$PSScriptRoot\service-definition.ps1"
     $null = Get-RunnerMetricsArguments $MetricsEndpoint $MetricsHostId
@@ -284,6 +285,20 @@ function Invoke-RunnerHostUpdate {
     }
     foreach ($path in @('bin/motor-runner.exe','bin/motor-winagent.exe')) {
         if (-not $payload.ContainsKey($path) -or -not $files.ContainsKey($payload[$path])) { throw "Release manifest omits $path" }
+    }
+    $knowsProcessors = $payload.ContainsKey('bin/hyperv.ps1') -and (Test-RunnerVmProcessorsSupport (Join-Path $source $payload['bin/hyperv.ps1']))
+    if ($VmProcessors -and -not $knowsProcessors) { throw 'This release always gives the job VM 4 processors; repeat the command without -VmProcessors' }
+    $sizedConfig = if ($null -ne $newConfig) { $newConfig } else { $config }
+    $removedProcessors = $null
+    if ($knowsProcessors) {
+        if ($VmProcessors) { $sizedConfig = Set-RunnerVmProcessors $sizedConfig $VmProcessors }
+    } else {
+        $line = Get-RunnerVmProcessorsLine $sizedConfig
+        if ($line) { $removedProcessors = $line.Value; $sizedConfig = Set-RunnerVmProcessors $sizedConfig '' }
+    }
+    if ($sizedConfig -cne $config) {
+        Assert-RunnerUpdateTree $configPath
+        $newConfig = $sizedConfig
     }
     # This is the same sidecar hash the runner compares at startup. The parent
     # pin was read from its sealed provisioning record by the original install.
@@ -443,6 +458,7 @@ function Invoke-RunnerHostUpdate {
                 try { Remove-Item -LiteralPath $path -Recurse -Force } catch { Write-Warning "MotorRunner is ready, but scratch cleanup failed at $path; inspect it before the next update: $_" -WarningAction Continue }
             }
         }
+        if ($removedProcessors) { Write-Host "Removed vm_processors = $removedProcessors from vm.toml: this release always gives the job VM 4 processors. Pass -VmProcessors $removedProcessors when you update to a release that supports it." }
         Write-Host "Host payload ready; fleet admission remains closed until full qualification passes. Previous payload retained at $previous; restore it with update.ps1 -Rollback."
     }
 }

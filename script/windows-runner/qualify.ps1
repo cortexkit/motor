@@ -104,7 +104,9 @@ if ($LocalRegistryOnly) {
 }
 $parent = "$Root\baselines\ally-hvsock.vhdx"
 $parentHash = (Get-FileHash -LiteralPath $parent -Algorithm SHA256).Hash
-$memoryMiB = (Get-RunnerVmMemoryField (Get-Content -LiteralPath "$Root\vm.toml" -Raw)).Value
+$vmConfig = Get-Content -LiteralPath "$Root\vm.toml" -Raw
+$memoryMiB = (Get-RunnerVmMemoryField $vmConfig).Value
+$vmProcessors = Get-RunnerVmProcessors $vmConfig
 $evidenceCopied = $false
 $stopInProgress = $false
 try {
@@ -141,7 +143,7 @@ try {
             $target = if ($id -eq $victim) { 'e0e16197-dd56-4a10-9195-5ee7a155a838' } else { (Get-VM -Name "motor-ally-$victim").Id.Guid }
             $targets = '["' + ([Guid]::Parse([string]$target)).ToString('D') + '"]'
             $bootNonce = ([Guid]$id).ToString('N')
-            & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $id -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $bootNonce -PeerTargetsJson $targets -MemoryMiB $memoryMiB
+            & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $id -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $bootNonce -PeerTargetsJson $targets -MemoryMiB $memoryMiB -VmProcessors $vmProcessors
             if ($id -eq $attacker) { Set-VM -Name "motor-ally-$id" -ProcessorCount 2; Set-VMMemory -VMName "motor-ally-$id" -StartupBytes 2GB }
         }
         $victimVm = [Guid](Get-VM -Name "motor-ally-$victim").Id
@@ -254,7 +256,7 @@ try {
     Write-Host "PASS native-loopback-refused $($timeline.result) no-agent-bytes-disclosed"
     Start-Service MotorRunner
     Wait-RunnerQualificationService
-    & $Python "$Root\bin\qualify-jobs.py" --root $Root --evidence "$Evidence\real-jobs"
+    & $Python "$Root\bin\qualify-jobs.py" --root $Root --evidence "$Evidence\real-jobs" --vm-processors $vmProcessors --vm-memory-mib $memoryMiB
     if ($LASTEXITCODE -ne 0) { throw 'Real runner protocol/cache/output qualification failed' }
     if (@(Get-VM -Name 'motor-ally-*' -ErrorAction SilentlyContinue).Count -or @(Get-ChildItem "$Root\vm\jobs" -Force).Count -or @(Get-ChildItem "$Root\vm\caches" -Filter '*.attached').Count) { throw 'Qualification left a job VM, disk directory or attachment marker' }
     if ((Get-FileHash -LiteralPath $parent -Algorithm SHA256).Hash -ne $parentHash) { throw 'Sealed parent changed during qualification' }

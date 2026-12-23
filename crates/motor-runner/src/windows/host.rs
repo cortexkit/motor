@@ -195,6 +195,7 @@ fn path(
 
 pub(super) fn validate(config: &Config) -> io::Result<()> {
     let vm = config.windows.as_ref().expect("validated Windows config");
+    super::processors::refuse_on_qemu(vm)?;
     let root = &vm.layout_root;
     // Only test command injection permits a scratch layout. Production always
     // uses the dedicated /srv/build tree, never a checkout or a home directory.

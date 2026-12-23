@@ -194,7 +194,8 @@ toolchain_version = "1.99.0" # the Rust version in the baseline
 # overlay_growth_quota_bytes = 42949672960   # optional; default 40 GiB
 ```
 
-Unknown keys are refused. `cpu_set` must equal the fixed set hard-coded in
+Unknown keys are refused. So is `vm_processors`, which works only with Hyper-V:
+the QEMU VM always has 4 processors. `cpu_set` must equal the fixed set hard-coded in
 `VmConfig::load`; the QEMU unit and the provisioning script use the same CPUs.
 `toolchain_version` is part of each cache disk's key, so changing it starts the
 caches cold.

@@ -91,6 +91,26 @@ class InstallScriptTests(unittest.TestCase):
         self.assertNotIn('Resolve-RunnerHoldWriter', update)
         self.assertIn('Write-MotorHostRegistration $enrollment $ceiling', update)
 
+    def test_vm_processors_key_is_written_only_when_the_operator_chooses(self):
+        install = (HERE / 'install.ps1').read_text()
+        self.assertIn("if ($PSBoundParameters.ContainsKey('VmProcessors')) { Add-Content \"$Root\\vm.toml\" \"vm_processors = $VmProcessors\" -Encoding ascii }", install)
+        template = install.split('@"\nlayout_root', 1)[1].split('\n"@', 1)[0]
+        self.assertNotIn('vm_processors', template)
+        update = (HERE / 'update.ps1').read_text()
+        self.assertIn("if ($PSBoundParameters.ContainsKey('VmProcessors')) { $sizeOptions.VmProcessors = $VmProcessors }", update)
+        self.assertIn('-HostSettings $hostSettings @sizeOptions', update)
+        # Every decision about the key precedes the first write to the host.
+        helpers = (HERE / 'update-functions.ps1').read_text()
+        self.assertLess(helpers.index("Set-RunnerVmProcessors $sizedConfig ''"), helpers.index('New-Item -ItemType Directory -Path $next'))
+
+    def test_every_prepare_call_passes_the_installed_vm_size(self):
+        hyperv = (HERE / 'hyperv.ps1').read_text()
+        self.assertIn('-ProcessorCount ([int]$VmProcessors) ', hyperv)
+        for name in ('qualify.ps1', 'diagnose-connect.ps1'):
+            calls = re.findall(r'-Operation Prepare [^\n]*', (HERE / name).read_text())
+            self.assertEqual(len(calls), 1, name)
+            self.assertIn('-MemoryMiB $memoryMiB -VmProcessors $vmProcessors', calls[0])
+
     def test_hold_window_is_opt_in_and_requires_a_writer(self):
         install = (HERE / 'install.ps1').read_text()
         self.assertIn("[Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWindow", install)

@@ -13,6 +13,7 @@ param(
     [Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWindow,
     [Parameter(ParameterSetName='Install')][ValidateNotNullOrEmpty()][string]$HoldWriter,
     [Parameter(ParameterSetName='Install')][ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB = '8192',
+    [Parameter(ParameterSetName='Install')][ValidateSet('4','5','6','7','8','9','10','11','12','13','14','15','16')][string]$VmProcessors,
     [switch]$NoStart,
     [switch]$AdoptSpikeRegistration,
     [switch]$AdoptProvisioningRoot
@@ -154,6 +155,8 @@ cpu_set = [0, 1, 2, 3]
 concurrent_jobs = 1
 toolchain_version = 'rustc 1.99.0 + 1.99.1 + 1.100.0 (Windows MSVC; default/stable 1.99.0)'
 "@ | Set-Content "$Root\vm.toml" -Encoding ascii
+# Without the key the runner uses 4, and the file stays readable by older runners.
+if ($PSBoundParameters.ContainsKey('VmProcessors')) { Add-Content "$Root\vm.toml" "vm_processors = $VmProcessors" -Encoding ascii }
 if ($holdSetting) { Add-Content "$Root\vm.toml" $holdSetting -Encoding ascii }
 $serviceDefinition = Get-RunnerServiceDefinition $Root $MetricsEndpoint $MetricsHostId
 $enrollment = Invoke-MotorHostEnrollment $Root $hostSettings $installedHost $nativeLogPath

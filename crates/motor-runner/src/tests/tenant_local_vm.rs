@@ -161,3 +161,55 @@ fn windows_lease_uses_configured_memory_and_an_offline_matching_run() {
         .unwrap()
         .contains("16384 MiB"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_windows_job_books_four_vcpus_on_a_vm_with_more_processors() {
+    let fixture = Fixture::new();
+    let mut config = platform_config(&fixture, BackendKind::WindowsVm);
+    config.vm_tenant_test_platform = Some("windows-x64");
+    config.vm_tenant_channels = Some("tenant-windows-test".into());
+    config.vm_tenant_host = Some("S-1-5-80-123-456-789-1001-1002".into());
+    config.manual_tick = true;
+    let path = config.vm_config.clone().unwrap();
+    let mut settings = fs::read_to_string(&path).unwrap();
+    settings.push_str("vm_processors = 8\n");
+    fs::write(&path, settings).unwrap();
+    let runner = Runner::open_with_backend(config, Box::new(backend::HostBackend)).unwrap();
+    let vm = runner.config().windows.as_ref().unwrap();
+    assert_eq!(vm.vm_processors, Some(8));
+
+    let status = runner.tenant_admin_status().unwrap();
+    assert_eq!(status["vm_vcpus"], 4);
+    assert_eq!(status["slots_total"], 1);
+    assert_eq!(status["slots_free"], 1);
+
+    let submit = |vcpus| {
+        let (mut run, _) = fixture.run("exit 0");
+        run.platform = Some(Platform::Windows);
+        run.timeout = Some(30);
+        run.weight_hint = Some(vcpus);
+        let mut lease = lease(run.job_id, LeasePurpose::Run);
+        lease.platform = "windows-x64".into();
+        lease.vcpus = vcpus;
+        lease.mem_mib = Some(8192);
+        (lease.jti, runner.accept_tenant(run, &lease).unwrap())
+    };
+    let (refused, admission) = submit(8);
+    assert!(matches!(
+        admission,
+        Admission::Refused(RefusalReason::RequestRejected)
+    ));
+    let terminal = runner.job_status(refused).unwrap().terminal.unwrap();
+    assert!(terminal
+        .refusal_detail()
+        .unwrap()
+        .contains("lease vcpus must equal 4"));
+    let (_, admission) = submit(4);
+    assert!(
+        !matches!(admission, Admission::Refused(_)),
+        "a lease of the booked size was refused"
+    );
+    let status = runner.tenant_admin_status().unwrap();
+    assert_eq!(status["slots_free"], 0);
+}

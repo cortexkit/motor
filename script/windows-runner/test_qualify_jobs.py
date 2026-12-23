@@ -5,6 +5,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -128,7 +129,41 @@ class QualificationReadinessTests(unittest.TestCase):
 
     def test_real_jobs_check_bun_even_with_a_custom_gate(self):
         source = (HERE / "qualify-jobs.py").read_text()
-        self.assertIn('date -u +%s; " + BUN_VERSION_CHECK + " || exit $?; " + ', source)
+        self.assertIn('+ BUN_VERSION_CHECK + " || exit $?; " + ', source)
+
+    def test_real_jobs_check_the_configured_processors_even_with_a_custom_gate(self):
+        source = (HERE / "qualify-jobs.py").read_text()
+        self.assertIn('date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + ', source)
+        qualification = (HERE / "qualify.ps1").read_text()
+        self.assertIn('$vmProcessors = Get-RunnerVmProcessors $vmConfig', qualification)
+        self.assertIn('--vm-processors $vmProcessors --vm-memory-mib $memoryMiB\n', qualification)
+        # The VM that tries to reach another guest keeps its fixed small size.
+        self.assertIn('if ($id -eq $attacker) { Set-VM -Name "motor-ally-$id" -ProcessorCount 2;', qualification)
+
+    def test_full_qualification_requires_the_configured_vm_size(self):
+        evidence = self.root / "full"
+        with patch.object(JOBS, "run") as full, patch("sys.stderr", io.StringIO()) as errors:
+            with self.assertRaises(SystemExit):
+                JOBS.main(["--root", str(self.root), "--evidence", str(evidence), "--vm-processors", "8"])
+            self.assertIn("requires --vm-processors and --vm-memory-mib", errors.getvalue())
+            full.assert_not_called()
+            JOBS.main(["--root", str(self.root), "--evidence", str(evidence), "--vm-processors", "8", "--vm-memory-mib", "12288"])
+        self.assertEqual(full.call_args.args[-2:], (8, 12288))
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash processor guard")
+    def test_parallelism_check_rejects_wrong_processors_and_defaults(self):
+        for configured, memory, guest, defaults, passes in (
+                (8, 12288, "8\r", (8, 8, 8), True), (8, 8192, "8", (5, 5, 5), True),
+                (4, 8192, "4", (4, 4, 4), True), (16, 12288, "16", (8, 8, 8), True),
+                (8, 12288, "4", (8, 8, 8), False), (8, 12288, "", (8, 8, 8), False),
+                (8, 12288, "8", (4, 8, 8), False), (8, 12288, "8", (8, 4, 8), False),
+                (8, 12288, "8", (8, 8, 4), False), (8, 12288, "8", ("", "", ""), False)):
+            with self.subTest(configured=configured, memory=memory, guest=guest, defaults=defaults):
+                environment = dict(os.environ, **dict(zip(
+                    ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"), map(str, defaults))))
+                command = f"pwsh() {{ printf '%s\n' '{guest}'; }}; " + JOBS.parallelism_check(configured, memory)
+                result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=environment)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash for the Git Bash version guard")
     def test_bun_version_check_rejects_wrong_missing_and_failed_bun(self):
@@ -267,7 +302,7 @@ class QualificationReadinessTests(unittest.TestCase):
                     self.assertIn("rustc 1.99.0 ", result.stdout)
 
     def test_real_jobs_check_numbered_and_checkout_pinned_rust_even_with_a_custom_gate(self):
-        source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate):", 1)[1]
+        source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):", 1)[1]
         self.assertIn('+ RUNE_TOOLCHAIN_CHECK + " || exit $?; " + ', source)
         self.assertIn('+ RUST_1100_VERSION_CHECK + " || exit $?; " + ', source)
         self.assertIn('+ PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ', source)
@@ -571,7 +606,7 @@ class QualificationReadinessTests(unittest.TestCase):
     def test_stopped_service_fails_before_creating_job_fixture(self):
         with patch.object(JOBS, "runner_service_status", return_value="Stopped"), patch.object(JOBS, "fixture") as create:
             with self.assertRaisesRegex(JOBS.RunnerBridgeUnavailable, "runner service not running"):
-                JOBS.run(self.root, self.runner, self.root, "cargo test")
+                JOBS.run(self.root, self.runner, self.root, "cargo test", 8, 12288)
         create.assert_not_called()
 
     def test_qualification_waits_for_service_protocol_before_real_jobs(self):
@@ -621,7 +656,7 @@ class QualificationReadinessTests(unittest.TestCase):
         for witness in ("Set-Content -LiteralPath 'file.txt' -Stream 'hidden'", "Get-Item -LiteralPath 'file.txt' -Stream 'hidden'"):
             self.assertIn(witness, ads[1])
             self.assertIn(witness, operator)
-        run_source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate):", 1)[1]
+        run_source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):", 1)[1]
         self.assertLess(run_source.index("qualify_return_cases(root, runner, evidence)"), run_source.index("for iteration in range(5)"))
         self.assertEqual(JOBS.RETURN_QUALIFICATION_BYTES, b"motor requested return qualification")
 
@@ -810,7 +845,7 @@ class QualificationReadinessTests(unittest.TestCase):
             self.assertIn(witness, probe)
         operator = (HERE.parents[1] / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
         self.assertIn('include_str!("../../../../script/windows-runner/qualify-crash-dumps.ps1")', operator)
-        run_source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate):", 1)[1]
+        run_source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):", 1)[1]
         self.assertLess(run_source.index("qualify_crash_dumps(root, runner, evidence)"), run_source.index("for iteration in range(5)"))
 
     def test_crash_dump_probe_ships_with_full_hyperv_qualification(self):

@@ -91,7 +91,8 @@ the host.
   shutdown. The creation-time VM configuration checks and later samples are
   evidence, not a claim that a privileged operator cannot attach a device between samples. Additional
   host hvsock registrations fail preflight for review; none are silently removed.
-- Shipping capacity is **one 4-vCPU / 8-GiB job**. The native resources and
+- Shipping capacity is **one job that books 4 vCPUs**, in a VM with 4 processors
+  and 8 GiB unless the operator sets another size. The native resources and
   scheduler support at most two, but do not raise `concurrent_jobs` to 2 until a
   separate two-real-job native concurrency qualification has passed and its
   evidence has been reviewed. The two-VM peer test is not that qualification.
@@ -329,6 +330,18 @@ if ($LASTEXITCODE -ne 0) { throw 'Installation failed; preserve the root and ins
 Get-Service MotorRunner
 ```
 
+Two optional parameters set the size of the job VM on this machine:
+
+- `-MemoryMiB`: 8192 to 16384 in steps of 1024; default 8192.
+- `-VmProcessors`: 4 to 16; default 4. The runner refuses to start if the number
+  is above the host's logical processors.
+
+More processors make sense on a machine that runs one job at a time and has idle
+threads. A job still books and pays for 4 vCPUs, and the machine doesn't take
+more jobs. By default Cargo and the test tools run one task per processor, but no
+more than one per 1,536 MiB of VM memory, so raise the memory too: 8 tasks need
+12288 MiB.
+
 Resolve the host's actual Python executable as the operator, then pass that path
 to the SYSTEM wrapper. This needs no SYSTEM rustup/cargo profile:
 
@@ -422,6 +435,13 @@ Restore the protected previous payload with
 fresh-parent provisioning and reinstall path below, not a host-only update.
 Rolling back to a release without configurable VM memory requires `-MemoryMiB 8192`,
 because older runners accept only 8192 MiB.
+
+An update or rollback also takes `-MemoryMiB` and `-VmProcessors`, and keeps the
+installed value of each one you leave out. Older runners refuse to start when
+`vm.toml` contains `vm_processors`. When `update.ps1` installs or restores such a
+release, it removes the key, prints the removed value, and the VM has 4
+processors again. Pass `-VmProcessors` when you return to a newer release. Always
+use the newer release's `update.ps1` for this; an older one leaves the key in place.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$src\script\windows-runner\update.ps1" -Bundle $src

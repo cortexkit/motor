@@ -2,6 +2,10 @@ use super::{Admission, Config, Inner, Job, RefusalReason, Run, Runner};
 use motor_protocol::VerifiedLease;
 use std::io;
 
+/// The vCPUs a VM job books: status, leases, slots and billing all use this.
+/// It is not the VM's processor count. A Hyper-V machine may give its job VM
+/// more processors (`vm_processors` in `vm.toml`) out of its own idle capacity;
+/// the job still books and pays for 4, so keep the two apart.
 pub(super) const VM_VCPUS: u32 = 4;
 const MACOS_VM_MEMORY_MIB: u64 = 6144;
 

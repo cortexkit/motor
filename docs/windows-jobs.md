@@ -25,8 +25,9 @@ registered host allowed for the caller's account, and `ck-motor` connects to
 and relays the job to its local `motor-runner`. Remote Builds has no SSH route
 for Windows jobs and does not send them to Linux overflow sandboxes.
 
-1.3. The lease and Run use 4 vCPUs, the VM's fixed size, whatever `vcpus` the
-request asks for. With `memory_sizes` enabled, a request may state a minimum `memory_mib`
+1.3. The lease and Run use 4 vCPUs, whatever `vcpus` the request asks for. That
+is what every Windows job books and pays for, even on a machine that gives its
+job VM more processors (see [section 7](#7-start-cancel-and-restart)). With `memory_sizes` enabled, a request may state a minimum `memory_mib`
 (CLI: `--memory` in GiB). The lease requests 8192 MiB if memory is omitted or at
 most 8192 MiB, and 16384 MiB for values from 8193 to 16384 MiB. Requests above
 16384 MiB are refused before upload. The job gets the host's fixed VM;
@@ -446,10 +447,31 @@ fails before reporting an exit code, the outcome is `outcome_unknown`. Tests:
 
 ## 7. Start, cancel and restart
 
-The Hyper-V job VM has 4 vCPUs. Its memory is set per machine at install time:
+The size of the Hyper-V job VM is set per machine at install time. Memory is
 8–16 GiB in 1 GiB increments (default 8 GiB). An update keeps the installed
 value unless the operator supplies `-MemoryMiB`. Jobs cannot choose the VM's memory.
 A minimum memory request selects a runner; it does not resize the VM.
+
+The VM has 4 processors by default. The operator can give it up to 16, but no
+more than the host's logical processors, with `-VmProcessors` (`vm_processors`
+in `vm.toml`). The extra processors are the machine's own idle capacity, lent to
+the job that runs. A job still books and pays for 4 vCPUs: the runner's status,
+the capacity advertised to the broker, slots and billing don't change. Tests:
+`supported_counts_reach_the_control_script`,
+`counts_outside_the_range_or_above_the_host_are_refused`
+(`crates/motor-runner/src/windows/processors.rs`),
+`a_windows_job_books_four_vcpus_on_a_vm_with_more_processors`
+(`crates/motor-runner/src/tests/tenant_local_vm.rs`).
+
+`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS` and `NEXTEST_TEST_THREADS` default to the
+number of processors the VM has, but to no more than one per 1,536 MiB of its
+memory: 4 on 4 processors with 8 GiB, 5 on 8 processors with 8 GiB, and 8 on 8
+processors with 12 GiB. A value the job sets itself wins. Tests:
+`default_uses_every_processor_that_memory_allows`
+(`crates/motor-winagent/src/parallelism.rs`),
+`defaults_only_fill_missing_merged_values_and_request_duplicates_are_rejected`
+(`crates/motor-winagent/src/lib.rs`).
+
 The job VM has a fixed 16 GiB page file, so memory above the VM's RAM pages to disk.
 
 Before creating a Hyper-V job VM, the runner checks that the host has enough

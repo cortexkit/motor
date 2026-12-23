@@ -1403,8 +1403,14 @@ mod guest {
             let git_bin = git_native_bin(|path| Path::new(path).is_dir())?;
             // MSYS can collapse backslashes when it parses the Windows command
             // line. Pass the job text in the environment instead.
-            let (line, environment) =
-                bash_launch(command, profile, base, git_bin, record_pipestatus)?;
+            let (line, environment) = bash_launch(
+                command,
+                profile,
+                base,
+                git_bin,
+                motor_winagent::parallelism::guest_default()?,
+                record_pipestatus,
+            )?;
             let mut line = wide(line);
             let cwd = wide(&mapped_cwd(&command.cwd)?);
             let mut process: PROCESS_INFORMATION = unsafe { zeroed() };

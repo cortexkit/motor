@@ -3,6 +3,7 @@
 Replace the host payload from a verified release, in elevated Windows PowerShell 5.1.
 .NOTES
 Rolling back to a release without configurable VM memory requires -MemoryMiB 8192, because older runners accept only 8192 MiB.
+Rolling back to a release without configurable VM processors removes vm_processors from vm.toml, because older runners refuse the key.
 #>
 [CmdletBinding(DefaultParameterSetName='Release')]
 param(
@@ -13,6 +14,8 @@ param(
     [Parameter(Mandatory, ParameterSetName='RetireSsh')][switch]$RetireLegacySsh,
     [Parameter(ParameterSetName='Release')][Parameter(ParameterSetName='Rollback')]
     [ValidateSet('8192','9216','10240','11264','12288','13312','14336','15360','16384')][string]$MemoryMiB,
+    [Parameter(ParameterSetName='Release')][Parameter(ParameterSetName='Rollback')]
+    [ValidateSet('4','5','6','7','8','9','10','11','12','13','14','15','16')][string]$VmProcessors,
     [Parameter(ParameterSetName='Release')][string[]]$Accounts,
     [Parameter(ParameterSetName='Release')][string]$Endpoint,
     [Parameter(ParameterSetName='Release')][string]$HostId,
@@ -51,11 +54,12 @@ if ($StageMetrics) {
     Write-Host 'Metrics command staged; MotorRunner was not stopped or started. Applies at the next planned restart.'
     return
 }
-$memoryOption = @{}
-if ($PSBoundParameters.ContainsKey('MemoryMiB')) { $memoryOption.MemoryMiB = $MemoryMiB }
+$sizeOptions = @{}
+if ($PSBoundParameters.ContainsKey('MemoryMiB')) { $sizeOptions.MemoryMiB = $MemoryMiB }
+if ($PSBoundParameters.ContainsKey('VmProcessors')) { $sizeOptions.VmProcessors = $VmProcessors }
 $hostSettings = $null
 if ($PSBoundParameters.ContainsKey('Accounts') -or $PSBoundParameters.ContainsKey('Endpoint') -or $PSBoundParameters.ContainsKey('HostId')) {
     . "$PSScriptRoot\hosted.ps1"
     $hostSettings = New-MotorHostSettings $Accounts $Endpoint $HostId
 }
-Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics -HostSettings $hostSettings @memoryOption
+Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics -HostSettings $hostSettings @sizeOptions

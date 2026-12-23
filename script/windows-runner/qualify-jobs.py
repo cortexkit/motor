@@ -375,6 +375,20 @@ PINNED_TOOLCHAIN_CHECK = (
 )
 
 
+def parallelism_check(vm_processors, vm_memory_mib):
+    """Check that the guest has the configured processors and that a job which
+    names no count runs one task per processor, at most one per 1,536 MiB."""
+    tasks = max(1, min(vm_processors, vm_memory_mib // 1536))
+    names = ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS")
+    return (
+        "guest_processors=$(pwsh -NoProfile -NonInteractive -Command '[Environment]::ProcessorCount') && "
+        "guest_processors=${guest_processors%$'\\r'} && printf 'guest_processors=%s\\n' \"$guest_processors\" && "
+        + "".join(f"printf '{name}=%s\\n' \"${name}\" && " for name in names)
+        + f"test \"$guest_processors\" = {vm_processors} && "
+        + " && ".join(f"test \"${name}\" = {tasks}" for name in names)
+    )
+
+
 GIT_DEP_URL = "https://dep.invalid/itoa-fixture"
 
 
@@ -596,7 +610,7 @@ def qualify_return_cases(root, runner, evidence):
             channel.close()
 
 
-def run(root, runner, evidence, gate):
+def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):
     require_runner_service()
     qualify_preparation_cases(root, runner, evidence)
     qualify_source_seal(root, runner, evidence)
@@ -617,7 +631,7 @@ def run(root, runner, evidence, gate):
         job = str(uuid.uuid4())
         channel = Channel(runner, root, evidence / f"bridge-{iteration}.log")
         try:
-            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
+            command = "export RUSTUP_AUTO_INSTALL=0; printf 'MOTOR_CLOCK_UTC='; date -u +%s; " + parallelism_check(vm_processors, vm_memory_mib) + " || exit $?; " + BUN_VERSION_CHECK + " || exit $?; " + JQ_VERSION_CHECK + " || exit $?; " + CACHE_DRIVE_CHECK + " || exit $?; " + NEXTEST_VERSION_CHECK + " || exit $?; " + PYTHON_CHECK + " || exit $?; " + NATS_VERSION_CHECK + " || exit $?; " + LLVM_CHECK + " || exit $?; " + STABLE_VERSION_CHECK + " || exit $?; " + RUNE_TOOLCHAIN_CHECK + " || exit $?; " + RUST_1100_VERSION_CHECK + " || exit $?; " + PINNED_TOOLCHAIN_CHECK + " || exit $?; " + ("test -f /c/t/qualification-cache-marker && " if iteration else "") + gate + " && printf cached > /c/t/qualification-cache-marker"
             request = dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key="/qualification/workspace", repository_root="/qualification/workspace", cwd="/qualification/workspace", command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=commit, tree_hash=tree, integration_tip=commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository="/qualification/workspace", length=len(data), sha256=hashlib.sha256(data).hexdigest())])
             channel.send(request)
             channel.until("accepted")
@@ -663,17 +677,21 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=Path(r"C:\ProgramData\MotorRunner"))
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--gate-command", default="cargo test --locked --offline -- --nocapture && cargo clippy --all-targets --locked --offline -- -D warnings")
+    parser.add_argument("--vm-processors", type=int, help="Processors the installed vm.toml gives the job VM; required for the full qualification")
+    parser.add_argument("--vm-memory-mib", type=int, help="Memory the installed vm.toml gives the job VM; required for the full qualification")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--wait-ready", action="store_true", help="Wait for service Running and a validated Windows Hello after parent verification")
     mode.add_argument("--preparation-only", action="store_true", help="Run only the tagged offline Git and no-lockfile jobs once each")
     args = parser.parse_args(argv)
+    if not (args.wait_ready or args.preparation_only) and (args.vm_processors is None or args.vm_memory_mib is None):
+        parser.error("the full qualification requires --vm-processors and --vm-memory-mib")
     args.evidence.mkdir(parents=True, exist_ok=False)
     if args.wait_ready:
         wait_for_service_ready(args.root, args.root / "bin/motor-runner.exe", args.evidence)
     elif args.preparation_only:
         qualify_preparation_cases(args.root, args.root / "bin/motor-runner.exe", args.evidence)
     else:
-        run(args.root, args.root / "bin/motor-runner.exe", args.evidence, args.gate_command)
+        run(args.root, args.root / "bin/motor-runner.exe", args.evidence, args.gate_command, args.vm_processors, args.vm_memory_mib)
 
 
 if __name__ == "__main__":

@@ -331,27 +331,22 @@ impl Resources {
         super::ensure_parent_guard(config)?;
         let vm = config.windows.as_ref().unwrap();
         let cache = vm.caches().disk(&self.workspace);
+        let mut arguments = vec![
+            "-Parent".into(),
+            vm.baseline_path().to_string_lossy().into(),
+            "-ParentSha256".into(),
+            vm.parent_sha256.clone(),
+            "-OverlayQuotaBytes".into(),
+            vm.overlay_growth_quota_bytes.to_string(),
+            "-Cache".into(),
+            cache.to_string_lossy().into(),
+            "-Nonce".into(),
+            nonce.into(),
+        ];
+        arguments.extend(super::processors::prepare_size_args(vm));
         checked_setup(
             config,
-            control(
-                config,
-                "Prepare",
-                Some(self.id),
-                &[
-                    "-Parent".into(),
-                    vm.baseline_path().to_string_lossy().into(),
-                    "-ParentSha256".into(),
-                    vm.parent_sha256.clone(),
-                    "-MemoryMiB".into(),
-                    vm.memory_mib.to_string(),
-                    "-OverlayQuotaBytes".into(),
-                    vm.overlay_growth_quota_bytes.to_string(),
-                    "-Cache".into(),
-                    cache.to_string_lossy().into(),
-                    "-Nonce".into(),
-                    nonce.into(),
-                ],
-            )?,
+            control(config, "Prepare", Some(self.id), &arguments)?,
             self.id,
         )?;
         vm.caches().attach(&self.workspace, (config.clock)())?;

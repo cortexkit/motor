@@ -21,8 +21,10 @@ pub(super) fn load(path: &Path) -> io::Result<VmConfig> {
         || vm.prep_cargo_sha256.len() != 64
         || !vm.prep_cargo_sha256.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(invalid(format!("invalid Hyper-V configuration: dedicated root, sealed baseline hashes, 4 processors, {MIN_MEMORY_MIB}–{MAX_MEMORY_MIB} MiB in {MEMORY_STEP_MIB} MiB increments and at most two slots required; deploy one slot until native concurrency qualification is approved")));
+        return Err(invalid(format!("invalid Hyper-V configuration: dedicated root, sealed baseline hashes, cpu_set [0, 1, 2, 3], {MIN_MEMORY_MIB}–{MAX_MEMORY_MIB} MiB in {MEMORY_STEP_MIB} MiB increments and at most two slots required; deploy one slot until native concurrency qualification is approved")));
     }
+    let host_processors = std::thread::available_parallelism()?.get();
+    super::processors::check(&vm, u32::try_from(host_processors).unwrap_or(u32::MAX))?;
     let baseline = vm.baseline_path();
     let metadata = fs::symlink_metadata(&baseline)?;
     if !metadata.is_file() || !metadata.permissions().readonly() {

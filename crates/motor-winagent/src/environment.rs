@@ -100,9 +100,10 @@ pub fn bash_launch(
     profile: &str,
     base: BTreeMap<String, String>,
     git_bin: &str,
+    parallelism: u32,
     record_pipestatus: bool,
 ) -> io::Result<(&'static str, Vec<u16>)> {
-    let mut env = command.environment(profile, base, git_bin)?;
+    let mut env = command.environment(profile, base, git_bin, parallelism)?;
     env.insert("MOTOR_JOB_COMMAND".into(), command.command.clone());
     Ok((
         if record_pipestatus {
@@ -194,6 +195,7 @@ mod tests {
             r"C:\Users\motor-job",
             BTreeMap::from([("Motor_Job_Command".into(), "profile override".into())]),
             r"C:\Program Files\Git\mingw64\bin",
+            4,
             record,
         )
         .unwrap();

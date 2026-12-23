@@ -20,6 +20,7 @@ pub mod cache_format;
 pub mod cache_steps;
 pub mod clock;
 pub mod environment;
+pub mod parallelism;
 pub mod pipestatus;
 pub mod returned;
 pub mod source_seal;
@@ -805,11 +806,13 @@ impl Command {
 
     /// Overlay the loaded user's Windows environment without inheriting service variables.
     /// Agent-owned values still take precedence over accepted request values.
+    /// `parallelism` fills the job and thread counts that nobody set.
     pub fn environment(
         &self,
         profile: &str,
         base: BTreeMap<String, String>,
         git_bin: &str,
+        parallelism: u32,
     ) -> io::Result<BTreeMap<String, String>> {
         self.validate()?;
         let cargo_home = format!("{profile}\\.cargo");
@@ -861,11 +864,12 @@ impl Command {
             }
         }
         env.extend(request);
+        let parallelism = parallelism.to_string();
         for (key, value) in [
             ("CARGO_TARGET_DIR", CACHE_MOUNT.trim_end_matches('\\')),
-            ("CARGO_BUILD_JOBS", "4"),
-            ("RUST_TEST_THREADS", "4"),
-            ("NEXTEST_TEST_THREADS", "4"),
+            ("CARGO_BUILD_JOBS", parallelism.as_str()),
+            ("RUST_TEST_THREADS", parallelism.as_str()),
+            ("NEXTEST_TEST_THREADS", parallelism.as_str()),
         ] {
             env.entry(key.into()).or_insert_with(|| value.into());
         }
@@ -2306,6 +2310,7 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base.clone(),
                 "C:\\Program Files\\Git\\ucrt64\\bin",
+                4,
             )
             .unwrap();
         for (key, value) in base {
@@ -2337,6 +2342,7 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base,
                 "C:\\Program Files\\Git\\ucrt64\\bin",
+                4,
             )
             .unwrap();
         assert_eq!(env["RUST_TEST_THREADS"], "2");
@@ -2355,10 +2361,12 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base,
                 "C:\\Program Files\\Git\\ucrt64\\bin",
+                8,
             )
             .unwrap();
         assert_eq!(env["CARGO_BUILD_JOBS"], "3");
-        assert_eq!(env["NEXTEST_TEST_THREADS"], "4");
+        assert_eq!(env["RUST_TEST_THREADS"], "8");
+        assert_eq!(env["NEXTEST_TEST_THREADS"], "8");
         command.env = BTreeMap::from([
             ("RUST_TEST_THREADS".into(), "1".into()),
             ("rust_test_threads".into(), "2".into()),
@@ -2368,7 +2376,8 @@ mod tests {
                 .environment(
                     "C:\\Users\\motor-job",
                     base_environment(),
-                    "C:\\Program Files\\Git\\ucrt64\\bin"
+                    "C:\\Program Files\\Git\\ucrt64\\bin",
+                    4,
                 )
                 .is_err()
         );
@@ -2387,6 +2396,7 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
+                4,
             )
             .unwrap();
         assert_eq!(env["CARGO_NET_OFFLINE"], "true");
@@ -2414,6 +2424,7 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
+                4,
             )
             .unwrap();
         let paths: Vec<_> = env["PATH"].split(';').collect();
@@ -2435,6 +2446,7 @@ mod tests {
                 "C:\\Users\\motor-job",
                 base_environment(),
                 "C:\\Program Files\\Git\\mingw64\\bin",
+                4,
             )
             .unwrap();
         assert_eq!(
@@ -2451,7 +2463,8 @@ mod tests {
                 .environment(
                     "C:\\Users\\motor-job",
                     base_environment(),
-                    "C:\\Program Files\\Git\\mingw64\\bin"
+                    "C:\\Program Files\\Git\\mingw64\\bin",
+                    4,
                 )
                 .unwrap()
                 .get("CARGO_TARGET_DIR")
@@ -2465,6 +2478,7 @@ mod tests {
                     "C:\\Users\\motor-job",
                     base_environment(),
                     "C:\\Program Files\\Git\\mingw64\\bin",
+                    4,
                 )
                 .unwrap();
             assert_eq!(env["CARGO_TARGET_DIR"], "C:\\custom-target");

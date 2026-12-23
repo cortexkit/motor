@@ -338,5 +338,6 @@ function Uninstall-MotorHostService([string]$Root, [string]$LogPath) {
 
 function Write-MotorHostRegistration($Enrollment, [string]$MemoryMiB) {
     Write-Host $Enrollment.Registration.TrimEnd()
+    # What a job books and pays for, even if vm_processors gives its VM more.
     Write-Host "Per-job ceiling: 4 vCPU / $MemoryMiB MiB"
 }

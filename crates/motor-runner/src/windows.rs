@@ -35,6 +35,7 @@ mod memory;
 pub(crate) mod prep;
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod prep_error;
+mod processors;
 #[cfg(test)]
 pub(crate) mod returned_tests;
 #[cfg(any(windows, test))]
@@ -137,6 +138,12 @@ pub(crate) struct VmConfig {
     #[serde(default = "default_quota")]
     pub overlay_growth_quota_bytes: u64,
     pub memory_mib: u64,
+    /// Processors of the Hyper-V job VM; absent means 4. A job still books and
+    /// pays for 4 vCPUs whatever this says: status, leases, slots and billing
+    /// use the fixed booked size. The extra processors are the machine's own
+    /// idle capacity, lent to the one job that runs, so don't derive the booked
+    /// size from this field.
+    pub vm_processors: Option<u32>,
     pub cpu_set: Vec<u32>,
     pub toolchain_version: String,
     #[cfg(windows)]

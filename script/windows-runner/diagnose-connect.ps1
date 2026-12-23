@@ -214,12 +214,13 @@ No guest password/DPAPI files, registry hives, memory dumps or complete disk are
     if (-not $hashMatch.Success) { throw 'Cannot read the configured parent SHA-256' }
     $parentHash = $hashMatch.Groups[1].Value
     $memoryMiB = (Get-RunnerVmMemoryField $config).Value
+    $vmProcessors = Get-RunnerVmProcessors $config
     $parentGuard = Open-RunnerVerifiedParent $parent $parentHash "$Root\state\parent-verified.json"
     Save-Json "$Evidence\diagnostic.json" @{job=$job; vm_name=$vmName; parent=$parent; parent_sha256=$parentHash; nonce=$nonce; cache=$cache; service_id=$serviceId.ToString(); connect_attempt_ms=250; boot_deadline_seconds=120; started_utc=$startedUtc.ToString('o')}
     Save-Json "$Evidence\host-agent-binary.json" @{path="$Root\bin\motor-winagent.exe"; sha256=(Get-FileHash -LiteralPath "$Root\bin\motor-winagent.exe" -Algorithm SHA256).Hash}
     # Use installed production setup rather than duplicating its isolation settings.
     $prepared = $true
-    & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $job -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $nonce -MemoryMiB $memoryMiB
+    & "$Root\bin\hyperv.ps1" -Operation Prepare -Root $Root -Job $job -Parent $parent -ParentSha256 $parentHash -Cache $cache -Nonce $nonce -MemoryMiB $memoryMiB -VmProcessors $vmProcessors
     $vm = Get-VM -Name $vmName
     $vmId = $vm.Id.ToString()
     Save-Json "$Evidence\vm-settings.json" @{

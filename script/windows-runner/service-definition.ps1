@@ -7,6 +7,53 @@ function Get-RunnerVmMemoryField([string]$Config) {
     return $fields[0].Groups[1]
 }
 
+# Processors of the job VM. The key is absent until an operator chooses a count;
+# the runner then gives the VM 4. Jobs book and pay for 4 vCPUs either way.
+function Get-RunnerVmProcessorsLine([string]$Config) {
+    $topLevel = [regex]::new('(?m)^[ \t]*\[').Split($Config, 2)[0]
+    $lines = [regex]::Matches($topLevel, '(?m)^[ \t]*[''"]?vm_processors\b[^\r\n]*(?:\r?\n|\z)')
+    if (-not $lines.Count) { return $null }
+    $line = [regex]::Match($lines[0].Value, '\A[ \t]*vm_processors[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#[^\r\n]*)?\r?\n?\z')
+    if ($lines.Count -ne 1 -or -not $line.Success) { throw 'Expected at most one top-level decimal vm_processors in the installed vm.toml' }
+    return [pscustomobject]@{
+        Index=$lines[0].Index; Length=$lines[0].Length
+        ValueIndex=$lines[0].Index + $line.Groups[1].Index; Value=$line.Groups[1].Value
+    }
+}
+
+function Get-RunnerVmProcessors([string]$Config) {
+    $line = Get-RunnerVmProcessorsLine $Config
+    if ($line) { return $line.Value }
+    return '4'
+}
+
+# Return the configuration with this processor count, or without the key when
+# the count is empty. Every other byte stays as it was.
+function Set-RunnerVmProcessors([string]$Config, [string]$VmProcessors) {
+    $line = Get-RunnerVmProcessorsLine $Config
+    if (-not $VmProcessors) {
+        if ($line) { return $Config.Remove($line.Index, $line.Length) }
+        return $Config
+    }
+    if ($line) { return $Config.Remove($line.ValueIndex, $line.Value.Length).Insert($line.ValueIndex, $VmProcessors) }
+    # Put a new key above memory_mib: that is always at the top level, before
+    # any table, and works even if the file has no final line break.
+    $memory = (Get-RunnerVmMemoryField $Config).Index
+    $start = $Config.LastIndexOf([char]10, $memory) + 1
+    $newline = if ($Config.Contains("`r`n")) { "`r`n" } else { "`n" }
+    return $Config.Insert($start, "vm_processors = $VmProcessors$newline")
+}
+
+# Older runners refuse to start when vm.toml has a key they don't know. A
+# release's runner and hyperv.ps1 ship together, so the script's parameters
+# tell whether that runner knows vm_processors, without running it.
+function Test-RunnerVmProcessorsSupport([string]$HypervScript) {
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($HypervScript, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -or -not $ast.ParamBlock) { return $false }
+    return [bool]@($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'VmProcessors' }).Count
+}
+
 function Close-RunnerQualificationGate([string]$Root) {
     Assert-RunnerPrivateDirectory "$Root\state\ally"
     $marker = [IO.File]::Open("$Root\state\ally\qualification-required", [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)

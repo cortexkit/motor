@@ -60,6 +60,9 @@ pub(crate) const RUNNER_KEY: &str = "local:runner";
 pub(crate) struct Status {
     slots_total: u32,
     slots_free: u32,
+    /// What one job books and pays for, not how many processors its VM has. A
+    /// Windows machine may give the VM more from its own idle capacity; that is
+    /// never advertised to the broker or billed.
     pub(crate) vm_vcpus: u32,
     pub(crate) vm_memory_mib: u64,
     pub(crate) draining: bool,
