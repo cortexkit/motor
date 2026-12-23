@@ -40,8 +40,10 @@ pub struct Config {
     // pinned production ck-motor can load a config written by this version.
     #[serde(skip_serializing_if = "is_false")]
     pub admit_direct_exec: bool,
-    /// Allow explicit memory sizes and advertise support for them.
-    #[serde(skip_serializing_if = "is_false")]
+    /// Allow explicit memory sizes and advertise support for them. On by
+    /// default. Omitted when on, so ck-motor versions that reject the unknown
+    /// key can still load a config written with the default.
+    #[serde(skip_serializing_if = "is_true")]
     pub memory_sizes: bool,
     /// Allow a run to send explicitly named Git-ignored files.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -182,7 +184,7 @@ impl Default for Config {
             linux_jobs_online_by_default: false,
             cancel_other_checkout_requires_force: default_cancel_other_checkout_requires_force(),
             admit_direct_exec: false,
-            memory_sizes: false,
+            memory_sizes: true,
             allow_named_ignored_files: false,
             direct_exec_max_timeout_secs: DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS,
         }
@@ -327,27 +329,30 @@ mod tests {
     }
 
     #[test]
-    fn memory_sizes_defaults_off_omits_false_and_gates_the_capability() {
-        let config = Config::default();
-        assert!(!config.memory_sizes);
-        assert!(serde_json::to_value(&config)
-            .unwrap()
-            .get("memory_sizes")
-            .is_none());
-        assert!(!crate::module::manifest_with_config("motor", &config)
-            .capabilities
-            .unwrap()
-            .provides
-            .contains(&motor_protocol::MEMORY_CAPABILITY.into()));
-        let config: Config =
-            serde_json::from_value(serde_json::json!({"memory_sizes":true})).unwrap();
-        assert!(config.memory_sizes);
-        assert_eq!(serde_json::to_value(&config).unwrap()["memory_sizes"], true);
-        assert!(crate::module::manifest_with_config("motor", &config)
-            .capabilities
-            .unwrap()
-            .provides
-            .contains(&motor_protocol::MEMORY_CAPABILITY.into()));
+    fn memory_sizes_default_on_and_an_explicit_false_withdraws_the_capability() {
+        for (settings, enabled) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"memory_sizes": true}), true),
+            (serde_json::json!({"memory_sizes": false}), false),
+        ] {
+            let config: Config = serde_json::from_value(settings).unwrap();
+            assert_eq!(config.memory_sizes, enabled);
+            assert_eq!(
+                serde_json::to_value(&config)
+                    .unwrap()
+                    .get("memory_sizes")
+                    .and_then(serde_json::Value::as_bool),
+                (!enabled).then_some(false)
+            );
+            assert_eq!(
+                crate::module::manifest_with_config("motor", &config)
+                    .capabilities
+                    .unwrap()
+                    .provides
+                    .contains(&motor_protocol::MEMORY_CAPABILITY.into()),
+                enabled
+            );
+        }
     }
 
     #[test]

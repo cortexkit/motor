@@ -922,16 +922,16 @@ async fn hosted_invalid_memory_refuses_before_snapshot_lease_or_ssh() {
 #[tokio::test]
 async fn memory_switch_refuses_explicit_sizes_before_any_contact() {
     let h = Harness::new(Behavior::Normal).await;
-    for (enabled, platform, detail) in [
-        (false, None, "exec-remote-memory/v1"),
-        (false, Some(Platform::Linux), "exec-remote-memory/v1"),
-        (false, Some(Platform::Windows), "exec-remote-memory/v1"),
-        (false, Some(Platform::Macos), "exec-remote-memory/v1"),
+    for platform in [
+        None,
+        Some(Platform::Linux),
+        Some(Platform::Windows),
+        Some(Platform::Macos),
     ] {
         let scratch = Scratch::new();
         let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
         let mut config = h.config();
-        config.memory_sizes = enabled;
+        config.memory_sizes = false;
         let motor = test_motor(config, &scratch.0.join("state"), ssh.clone()).unwrap();
         let mut request =
             RunRequest::new("/home/missing", "/home/missing", "/home/missing", "true")
@@ -946,7 +946,14 @@ async fn memory_switch_refuses_explicit_sizes_before_any_contact() {
             }
         );
         assert_eq!(result.ran, Some(Ran::None));
-        assert!(result.refusal_detail().unwrap().contains(detail));
+        let detail = result.refusal_detail().unwrap();
+        assert!(
+            detail.starts_with(
+                "hosted_request_rejected: memory_mib requires exec-remote-memory/v1; \
+                 memory_sizes is disabled"
+            ) && detail.contains("set `memory_sizes` to `true`"),
+            "{detail}"
+        );
         assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
     }
     assert!(h.requests.lock().unwrap().is_empty());

@@ -27,6 +27,10 @@ components. They do not ship in this repository.
 - The module registers not ready with a settings-independent manifest. It
   publishes settings-dependent capabilities in a catalog update and becomes
   ready once it has applied its first settings view and opened storage.
+- Vault permission: the manifest's `provider_declarations` ask the credential
+  vault for one thing, an account token for the audience `cortexkit-runners`, so
+  a new computer needs no grant made by hand. The module's own secrets need no
+  grant. Test: `every_manifest_declares_only_the_runner_account_token`.
 - Operations: `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`,
   `workspace.prepare`, `workspace.drop` and `remote_builds.eligibility`.
 - Requires SubC daemon **0.36.35 or newer**. The module uses subc-client-rs
@@ -301,7 +305,7 @@ the daemon refuses leaves a restarted ck-motor waiting for settings. Test:
 | `network_routing` | `false` | Live | Allow outbound internet access for Linux jobs. |
 | `linux_jobs_online_by_default` | `false` | Live | Give Linux jobs that don't say otherwise outbound internet access. Needs `network_routing` to be on. A job with network access can send anything it can read to the internet. |
 | `cancel_other_checkout_requires_force` | `true` | Live | Ask for `--force` before cancelling a job that another checkout started. |
-| `memory_sizes` | `false` | Live | Accept `memory_mib` requests for Linux, macOS and Windows. |
+| `memory_sizes` | `true` | Live | Accept `memory_mib` requests for Linux, macOS and Windows. |
 | `allow_named_ignored_files` | `false` | Live | Allow runs to send explicitly named Git-ignored files that pass [the snapshot rules](snapshot-contents.md#2-what-goes-in). |
 | `worktree_roots` | `cortexkit/alfonso/worktrees` under the data home, or `[]` without a data home | Live | Absolute roots under which linked worktrees are recognised as task workspaces. |
 
@@ -333,6 +337,33 @@ from the broker. For a Linux operator canary that selects a specific host and
 VM through the broker, see [pinned hosted runs](#pinned-hosted-runs).
 
 Source: `crates/motor-module/src/config.rs`.
+
+### Requests a setting refuses
+
+Three settings can stop a request. The refusal says what is off, names the
+setting and says where to turn it on: on the Settings page or in `motor.jsonc`.
+For the first two, `exec.run` returns the text as the terminal record's
+`refusal_detail`, after the diagnostic code `hosted_request_rejected: `. For
+`admit_direct_exec` it is the message of the refused bind, because no request is
+read. `ck motor run` prints the text on stderr and exits 200. Callers may match on
+the beginning of a text, so keep it when you change the rest:
+
+| Setting that is off | Reason or code | The text begins with |
+| --- | --- | --- |
+| `memory_sizes` | `request_rejected` | `memory_mib requires exec-remote-memory/v1; memory_sizes is disabled` |
+| `network_routing` | `network_unsupported` | `outbound network for remote jobs is not available yet; run without net` |
+| `admit_direct_exec` | `motor_direct_refused` | `motor refuses direct binds` |
+
+A route that was bound before `admit_direct_exec` was turned off gets
+`motor_route_not_admitted` with the same advice. A macOS or Windows job that asks
+for network gets the `network_unsupported` text without a setting, because those
+jobs never get network. Tests:
+`a_terminal_shows_the_setting_and_where_to_turn_it_on`,
+`memory_switch_refuses_explicit_sizes_before_any_contact`,
+`direct_net_runs_still_require_network_routing`,
+`direct_bind_is_refused_as_before_while_the_switch_is_off`,
+`a_bound_terminal_route_is_told_which_setting_was_turned_off`,
+`vm_network_refusal_names_no_setting_because_none_helps`.
 
 ## Who may call it
 
@@ -674,10 +705,11 @@ still returns the real result. Tests:
 `boat_finish_keeps_the_output_for_a_caller_that_lost_its_connection`,
 `boat_finish_waits_at_most_a_minute_for_an_absent_caller`.
 
-**Job memory.** With `memory_sizes` on, ck-motor lists `exec-remote-memory/v1`
-and accepts `memory_mib` for Linux, macOS and Windows. With the switch off, an
-explicit size is refused before start. Linux sizes are in whole GiB (multiples
-of 1024 MiB), up to 262,144 MiB, and are forwarded to the broker. For registered
+**Job memory.** With `memory_sizes` on, the default, ck-motor lists
+`exec-remote-memory/v1` and accepts `memory_mib` for Linux, macOS and Windows.
+With the switch off, an explicit size is refused before start. Linux sizes are
+in whole GiB (multiples of 1024 MiB), up to 262,144 MiB, and are forwarded to the
+broker. For registered
 Linux hosts, the default is 1.5 GiB per vCPU rounded up to a whole GiB, at least
 4 GiB but no more than 2 GiB per vCPU, then clamped to the host's per-job memory
 ceiling. The broker uses that default for an omitted or smaller size and
@@ -890,7 +922,7 @@ non-executable when the bit is reported. A runner that doesn't report the bit
 from the build folder (`target/`) don't report the bit yet and are left as
 before.
 
-`--memory N`: Requires `memory_sizes`. On Linux, it requests a job memory limit
+`--memory N`: Refused if `memory_sizes` is off. On Linux, it requests a job memory limit
 in GiB. On macOS and Windows, it requests a minimum VM size in GiB; the lease
 uses the corresponding size from the table above. Without the flag, the
 platform's default applies.

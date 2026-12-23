@@ -292,7 +292,12 @@ async fn assert_network_refused_before_capture_or_upload(network: motor_protocol
     );
     assert_eq!(
         t.refusal_detail(),
-        Some("outbound network for remote jobs is not available yet; run without net")
+        Some(
+            "outbound network for remote jobs is not available yet; run without net, \
+             or turn on internet access for Linux jobs, which is off: \
+             set `network_routing` to `true` in the settings of the module `motor`, \
+             on the Settings page or in `motor.jsonc` in the CortexKit config folder"
+        )
     );
     assert_eq!(t.retry_after_ms(), None);
     assert_eq!(t.ran, Some(Ran::None));

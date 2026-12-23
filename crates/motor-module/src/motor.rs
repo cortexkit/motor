@@ -507,7 +507,7 @@ impl Motor {
         // Resolve once before placement and save the same network for Run and resume.
         request.network = self.effective_network(&request);
         let memory_refusal = (request.memory_mib.is_some() && !self.config.memory_sizes)
-            .then_some("memory_mib requires exec-remote-memory/v1; memory_sizes is disabled");
+            .then(crate::setting_refusals::memory_sizes_off);
         let linux = matches!(request.platform, None | Some(Platform::Linux));
         #[cfg(any(test, feature = "operator-direct-probe"))]
         let linux = linux && !self.test_fixture_direct_route;
@@ -653,13 +653,7 @@ impl Motor {
             }
             if let Some(detail) = memory_refusal {
                 if let Err(error) = motor
-                    .refused(
-                        id,
-                        RefusalReason::RequestRejected,
-                        None,
-                        Some(detail.into()),
-                        &tx,
-                    )
+                    .refused(id, RefusalReason::RequestRejected, None, Some(detail), &tx)
                     .await
                 {
                     let _ = tx.send(Err(error)).await;
@@ -1145,10 +1139,12 @@ impl Motor {
                     id,
                     RefusalReason::NetworkUnsupported,
                     None,
-                    Some(
-                        "outbound network for remote jobs is not available yet; run without net"
-                            .into(),
-                    ),
+                    // Turning on network routing doesn't give these VMs network.
+                    Some(if fixed_vm {
+                        crate::setting_refusals::NETWORK_UNAVAILABLE.into()
+                    } else {
+                        crate::setting_refusals::network_routing_off()
+                    }),
                     tx,
                 )
                 .await;

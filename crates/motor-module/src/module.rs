@@ -229,6 +229,7 @@ fn build_manifest(module_id: &str, config: Option<&Config>) -> ModuleManifest {
         .hosts_third_party_code(false)
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .capabilities(Some(capabilities(config)))
+        .provider_declarations(Some(crate::vault::declarations()))
         .ready(config.is_some())
         .bindings(Some(Bindings {
             storage: StorageBinding {
@@ -475,6 +476,14 @@ impl Handler {
             catalog: tokio::sync::Mutex::new(()),
         }));
         Ok(self)
+    }
+
+    /// What a direct caller reads while `admit_direct_exec` is off.
+    fn direct_refusal(&self) -> String {
+        crate::setting_refusals::direct_exec_off(&format!(
+            "{} refuses direct binds",
+            self.module_id
+        ))
     }
 
     fn current_config(&self) -> Config {
@@ -1272,7 +1281,7 @@ impl ModuleHandler for Handler {
             Some(Principal::Direct) => {
                 return BindDecision::reject(
                     "motor_direct_refused",
-                    format!("{} refuses direct binds", self.module_id),
+                    self.direct_refusal(),
                 )
             }
             Some(Principal::Unverified) | None => {
@@ -1387,17 +1396,23 @@ impl ModuleHandler for Handler {
                 Some(Principal::Direct) if desktop => {
                     return Ok(HandlerOutcome::Error {
                         code: "motor_direct_refused".into(),
-                        message: format!("{} refuses direct binds", self.module_id),
+                        message: self.direct_refusal(),
                     });
                 }
-                _ => {
+                principal => {
+                    let message = format!(
+                        "{} requires an admitted reserved:aft or reserved:prefrontal route",
+                        self.module_id
+                    );
                     return Ok(HandlerOutcome::Error {
                         code: "motor_route_not_admitted".into(),
-                        message: format!(
-                            "{} requires an admitted reserved:aft or reserved:prefrontal route",
-                            self.module_id
-                        ),
-                    })
+                        // The setting was turned off after this route was bound.
+                        message: if principal == Some(Principal::Direct) {
+                            crate::setting_refusals::direct_exec_off(&message)
+                        } else {
+                            message
+                        },
+                    });
                 }
             };
             // AFT executes commands; core owns remote workspace lifecycle. Check

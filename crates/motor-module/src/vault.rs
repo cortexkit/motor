@@ -2,7 +2,32 @@ use cortexkit_claustrum_client::{
     ClaustrumCredentialResolver, CredentialResolverError, CredentialResolverFuture, ModuleSecret,
     ModuleSecretError, ModuleSecretSummary, ModuleSecretWritten, Secret,
 };
+use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
+use subc_protocol::provider_declarations::ProviderDeclarations;
+
+/// The credential vault's module id.
+pub(crate) const MODULE_ID: &str = "claustrum";
+
+/// The one vault permission ck-motor needs, declared in its manifest so the
+/// vault grants it on a computer where nobody has granted it by hand: account
+/// bearers for the runner broker. The `module_secret.*` operations below need
+/// no grant, because the vault keeps each module's own secrets apart by the
+/// identity the daemon attests for the caller.
+///
+/// The vault refuses an entry with any other member.
+pub(crate) fn declarations() -> ProviderDeclarations {
+    let serde_json::Value::Object(entry) = json!({
+        "v": 1,
+        "grants": [{
+            "audience": crate::hosted::account::AUDIENCE,
+            "operation": "account_token",
+        }],
+    }) else {
+        unreachable!("the declaration is an object literal")
+    };
+    ProviderDeclarations::from([(MODULE_ID.into(), entry)])
+}
 
 /// The module-private vault operations needed by hosted placement.
 pub trait ModuleSecrets: Send + Sync {
@@ -87,6 +112,31 @@ impl ModuleSecrets for VaultResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use subc_protocol::manifest::validate_hello_provider_declarations;
+
+    #[test]
+    fn every_manifest_declares_only_the_runner_account_token() {
+        let config = crate::Config::default();
+        for manifest in [
+            crate::module::manifest("motor"),
+            crate::module::manifest_with_config("motor", &config),
+        ] {
+            let mut hello = json!({ "manifest": manifest });
+            assert_eq!(
+                hello["manifest"]["provider_declarations"],
+                json!({"claustrum": {
+                    "v": 1,
+                    "grants": [{"audience": "cortexkit-runners", "operation": "account_token"}],
+                }})
+            );
+            validate_hello_provider_declarations(&hello).unwrap();
+
+            // The same HELLO with a malformed entry must not pass.
+            hello["manifest"]["provider_declarations"]["claustrum"] = json!([]);
+            let error = validate_hello_provider_declarations(&hello).unwrap_err();
+            assert_eq!(error.code(), "invalid_provider_declarations");
+        }
+    }
 
     #[tokio::test]
     async fn failed_consumer_opens_are_not_cached_for_hosted_secrets() {

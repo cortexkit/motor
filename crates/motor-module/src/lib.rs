@@ -21,6 +21,7 @@ mod managed_settings;
 pub mod module;
 mod motor;
 mod return_paths;
+mod setting_refusals;
 mod snapshot;
 mod storage;
 pub use return_paths::ReturnOptions;

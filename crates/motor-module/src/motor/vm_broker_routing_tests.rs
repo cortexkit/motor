@@ -584,6 +584,34 @@ async fn macos_broker_platform_refusal_keeps_reason_and_sizes_without_fallback()
 }
 
 #[tokio::test]
+async fn vm_network_refusal_names_no_setting_because_none_helps() {
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let (scratch, repo) = committed_repo();
+    let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let motor = test_motor(h.config(), &scratch.0.join("state"), ssh).unwrap();
+    for platform in [Platform::Macos, Platform::Windows] {
+        let request = Harness::request(&repo)
+            .with_platform(platform)
+            .with_network(motor_protocol::Network::Outbound);
+        let refused = terminal(motor.run(request).unwrap()).await;
+        assert_eq!(
+            refused.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::NetworkUnsupported
+            }
+        );
+        assert_eq!(
+            refused.refusal_detail(),
+            Some(
+                "hosted_request_rejected: outbound network for remote jobs is not available yet; \
+                 run without net"
+            )
+        );
+    }
+    motor.close().await;
+}
+
+#[tokio::test]
 async fn windows_broker_rounds_up_lease_claims_and_run_weight() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();

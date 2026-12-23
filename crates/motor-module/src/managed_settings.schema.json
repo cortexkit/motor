@@ -66,7 +66,7 @@
       "x-ck-level": "advanced",
       "type": "boolean",
       "description": "Let jobs ask for a memory size. Linux sizes use whole GiB. macOS and Windows jobs reserve the smallest VM that fits the request.",
-      "default": false
+      "default": true
     },
     "allow_named_ignored_files": {
       "title": "Named Git-ignored files",

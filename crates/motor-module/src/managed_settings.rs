@@ -280,18 +280,21 @@ mod tests {
             .unwrap();
         assert!(!defaults.linux_jobs_online_by_default);
         assert!(defaults.cancel_other_checkout_requires_force);
+        assert!(defaults.memory_sizes);
         let changed = declaration
             .candidate(
                 "motor",
                 json!({
                     "linux_jobs_online_by_default": true,
                     "cancel_other_checkout_requires_force": false,
+                    "memory_sizes": false,
                 }),
                 &defaults,
             )
             .unwrap();
         assert!(changed.linux_jobs_online_by_default);
         assert!(!changed.cancel_other_checkout_requires_force);
+        assert!(!changed.memory_sizes);
     }
 
     #[test]

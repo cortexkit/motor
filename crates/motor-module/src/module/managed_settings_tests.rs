@@ -76,6 +76,8 @@ impl Daemon {
         assert_eq!(hello.header.ty, FrameType::Hello);
         let body: Value = serde_json::from_slice(&hello.body).unwrap();
         assert_eq!(body["manifest"]["ready"], false);
+        subc_protocol::manifest::validate_hello_provider_declarations(&body).unwrap();
+        assert!(body["manifest"]["provider_declarations"]["claustrum"].is_object());
         assert!(!body.to_string().contains(NETWORK_CAPABILITY));
         assert!(handler
             .health()
@@ -158,6 +160,16 @@ impl Daemon {
         self.reply(corr, json!(reply)).await;
     }
 
+    async fn bind(&mut self, bind: Value) {
+        send(&mut self.wire, FrameType::Request, 800, bind).await;
+        let reply = timeout(DEADLINE, read_frame(&mut self.wire))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response);
+    }
+
     async fn changed(&mut self, generation: u64) {
         send(
             &mut self.wire,
@@ -193,13 +205,17 @@ impl Daemon {
 }
 
 async fn send(wire: &mut TcpStream, ty: FrameType, corr: u64, body: Value) {
+    send_on(wire, ty, 0, corr, body).await;
+}
+
+async fn send_on(wire: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, body: Value) {
     write_frame(
         wire,
         &Frame::build(
             ty,
             Flags::new(false, Priority::Passive, false),
-            0,
-            0,
+            channel,
+            u32::from(channel != 0),
             corr,
             serde_json::to_vec(&body).unwrap(),
         )
@@ -314,9 +330,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
         .ends_with("/cortexkit/motor.jsonc"));
     daemon.reply(corr, json!({"op":"config.declare"})).await;
 
-    daemon
-        .deliver(json!({"memory_sizes":true,"admit_direct_exec":true}), 0)
-        .await;
+    daemon.deliver(json!({"admit_direct_exec":true}), 0).await;
     let (corr, update) = daemon.request("catalog.update").await;
     let provides = update["capabilities"]["provides"].as_array().unwrap();
     assert!(provides.contains(&json!(MEMORY_CAPABILITY)));
@@ -353,7 +367,7 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     assert!(retained.admit_direct_exec && retained.memory_sizes && !retained.network_routing);
 
     daemon.changed(2).await;
-    daemon.deliver(json!({"network_routing":true,"linux_jobs_online_by_default":true,"cancel_other_checkout_requires_force":false}), 2).await;
+    daemon.deliver(json!({"network_routing":true,"linux_jobs_online_by_default":true,"cancel_other_checkout_requires_force":false,"memory_sizes":false}), 2).await;
     let (corr, update) = daemon.request("catalog.update").await;
     let provides = update["capabilities"]["provides"].as_array().unwrap();
     assert!(provides.contains(&json!(NETWORK_CAPABILITY)));
@@ -369,6 +383,56 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
     assert!(!config.cancel_other_checkout_requires_force);
     let health = daemon.handler.health().await.metrics.unwrap();
     assert_eq!(health["settings"]["pending_restart"], json!([]));
+    daemon.finish().await;
+}
+
+#[tokio::test]
+async fn a_bound_terminal_route_is_told_which_setting_was_turned_off() {
+    let mut daemon = Daemon::start(true).await;
+    let (corr, _) = daemon.request("config.declare").await;
+    daemon.reply(corr, json!({"op":"config.declare"})).await;
+    daemon.deliver(json!({"admit_direct_exec":true}), 0).await;
+    for _ in ["capabilities", "readiness"] {
+        let (corr, _) = daemon.request("catalog.update").await;
+        daemon.reply(corr, json!({"op":"catalog.update"})).await;
+    }
+    daemon
+        .bind(json!({
+            "op":"route.bind", "route_channel":7, "epoch":1,
+            "target":{"kind":"management_surface", "module_id":"motor"},
+            "identity":{"harness":"ck-motor-run", "session":"s"},
+            "principal":{"kind":"direct"}, "scope":null
+        }))
+        .await;
+
+    daemon.changed(1).await;
+    daemon.deliver(json!({}), 1).await;
+    let (corr, applied) = daemon.request("config.applied").await;
+    assert_eq!(applied["result"], "ack");
+    daemon.reply(corr, json!({"op":"config.applied"})).await;
+
+    send_on(
+        &mut daemon.wire,
+        FrameType::Request,
+        7,
+        900,
+        json!({"op":"exec.run", "params":{}}),
+    )
+    .await;
+    let refused = timeout(DEADLINE, read_frame(&mut daemon.wire))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(refused.header.ty, FrameType::Error);
+    let refused: Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(refused["code"], "motor_route_not_admitted");
+    let message = refused["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("motor requires an admitted reserved:aft or reserved:prefrontal route")
+            && message.contains("set `admit_direct_exec` to `true`"),
+        "{message}"
+    );
     daemon.finish().await;
 }
 

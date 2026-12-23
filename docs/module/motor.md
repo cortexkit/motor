@@ -70,7 +70,7 @@ ck motor run -- sh -c 'cargo test -p mycrate 2>&1 | grep FAILED'
 # Reserve 8 vCPUs and allow up to 30 minutes.
 ck motor run --vcpus 8 --timeout 1800 -- cargo build --release
 
-# Ask for 16 GiB of memory (needs /memory_sizes turned on).
+# Ask for 16 GiB of memory.
 ck motor run --memory 16 -- cargo test
 
 # Request a Windows job through the broker.
@@ -180,7 +180,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **Read-only source.** Your source files are sealed against edits, and `.git` is read-only. Build output, temporary files and new files are writable. A tracked file you name in `return_paths` is writable, so a job can update it and send it back.
 - **Network.** Offline by default: the job can use loopback only. With network allowed (`--net`, and [`/network_routing`](#/network_routing) turned on), the job can open connections to public IPv4 addresses on the internet. Private and local network ranges and the server itself stay unreachable, inbound connections are dropped, and DNS uses a fixed resolver. Offline jobs get `CARGO_NET_OFFLINE=true`.
 - **CPUs.** `--vcpus` reserves CPUs; the command can't use more than it reserved.
-- **Memory.** With [`/memory_sizes`](#/memory_sizes) turned on, a job can ask for memory in whole GiB. A request no server can hold is refused before start. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed.
+- **Memory.** A job can ask for memory in whole GiB, unless you turn off [`/memory_sizes`](#/memory_sizes). A request no server can hold is refused before start. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed.
 - **Timeout.** The timeout counts from the moment the command starts. When it runs out, the whole job is stopped.
 - **Disk.** There is no per-job disk quota.
 
@@ -192,7 +192,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **Paths.** Your checkout path is mapped under `C:\m`, so `/Users/me/project` becomes `C:\m\Users\me\project`. Paths Windows can't hold (reserved names such as `CON`, names ending in a dot or space, and two paths that differ only in letter case) are refused before start. Tracked symlinks arrive as plain files holding the link target.
 - **No `.git` folder.** The checkout is a plain copy of the files, so `git` commands inside the job fail. The `CK_REMOTE_SOURCE_COMMIT` environment variable names the commit. Run steps that need Git history on Linux or on your computer.
 - **Build cache.** Each checkout keeps its own build-cache disk on the runner, so `target/` survives between jobs from the same checkout.
-- **Memory.** The VM size is set when the runner is installed. A memory request (`--memory`, with [`/memory_sizes`](#/memory_sizes) on) asks the broker for a host whose VM meets that size; it does not resize the VM.
+- **Memory.** The VM size is set when the runner is installed. A memory request (`--memory`) asks the broker for a host whose VM meets that size; it does not resize the VM.
 - **Exit codes.** A Windows command reports its full 32-bit exit code; a crash shows its Windows status code, such as `0xC0000005`.
 - **One VM at a time.** A Windows runner runs one job VM at a time.
 - **Restarts.** If the runner restarts while a job is running, that job ends with an unknown outcome.
@@ -203,7 +203,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **No network.** The job VM has no network adapter. A request for network is refused.
 - **Paths.** The checkout appears at its own absolute path. Siblings are read-only.
 - **Build disk.** Each checkout keeps its build folder on its own disk on the runner, so `target/` survives between jobs from the same checkout. Inside the job, `CARGO_TARGET_DIR` points at that disk and `target` links to it.
-- **Memory.** With [`/memory_sizes`](#/memory_sizes) on, a request may ask for up to 6144 MiB. The lease requests 4 vCPUs, the VM's fixed size, whatever the request asks for, and 6144 MiB for an omitted or fitting memory request; the memory request does not resize the VM. Larger memory requests are refused before upload.
+- **Memory.** A request may ask for up to 6144 MiB. The lease requests 4 vCPUs, the VM's fixed size, whatever the request asks for, and 6144 MiB for an omitted or fitting memory request; the memory request does not resize the VM. Larger memory requests are refused before upload.
 - **Returned files.** Files returned from `target/` don't keep their executable bit yet; files elsewhere do.
 
 ## Security
@@ -251,12 +251,11 @@ On the remote side:
 
 ### What needs your approval
 
-Remote Builds doesn't ask for approval per job. Instead, everything that widens what a job or a caller can do is off until you turn it on in the settings file:
+Remote Builds doesn't ask for approval per job. Instead, these widen what a job or a caller can do, so they are off until you turn them on in the settings file:
 
 - running jobs from your terminal and scripts ([`/admit_direct_exec`](#/admit_direct_exec)),
 - giving jobs internet access ([`/network_routing`](#/network_routing)),
-- sending files Git ignores ([`/allow_named_ignored_files`](#/allow_named_ignored_files)),
-- choosing job memory sizes ([`/memory_sizes`](#/memory_sizes)).
+- sending files Git ignores ([`/allow_named_ignored_files`](#/allow_named_ignored_files)).
 
 ### Known limits
 
@@ -299,7 +298,7 @@ Lower it to keep direct jobs short. `ck motor run` never asks for more than 7200
 
 ### `/network_routing`
 
-Lets jobs that ask for outbound network access (`--net`, or the network option in an agent request) have it. When it is off, such jobs are refused before start as `network_unsupported`.
+Lets jobs that ask for outbound network access (`--net`, or the network option in an agent request) have it. When it is off, such jobs are refused before start as `network_unsupported`, and the refusal names this setting.
 
 Default: `false`.
 
@@ -307,11 +306,11 @@ Turn it on if your builds need to download packages or tools while they run. Net
 
 ### `/memory_sizes`
 
-Lets Linux, Windows and macOS jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size becomes the job's memory limit, and a size no server can hold is refused before start. On Windows it asks for a host whose VM meets the requested size. On macOS, a request may ask for up to 6144 MiB and uses the fixed-size VM. When it is off, a job that names a size is refused before start.
+Lets Linux, Windows and macOS jobs ask for a memory size (`--memory`, in whole GiB). On Linux the size becomes the job's memory limit, and a size no server can hold is refused before start. On Windows it asks for a host whose VM meets the requested size. On macOS, a request may ask for up to 6144 MiB and uses the fixed-size VM. When it is off, a job that names a size is refused before start, and the refusal names this setting.
 
-Default: `false`.
+Default: `true`.
 
-Turn it on if some of your builds need more memory than the default.
+Turn it off if every job should get the default memory size.
 
 ### `/allow_named_ignored_files`
 
@@ -345,7 +344,7 @@ Main options:
 
 - `--platform linux|windows|macos`: where to run. Default `linux`.
 - `--vcpus N`: vCPUs to reserve. Default: the runner's default.
-- `--memory N`: memory in GiB. On Linux, the job's memory limit; on Windows, the smallest VM size to accept; on macOS, up to 6 GiB (6144 MiB), without resizing the VM. Needs [`/memory_sizes`](#/memory_sizes).
+- `--memory N`: memory in GiB. On Linux, the job's memory limit; on Windows, the smallest VM size to accept; on macOS, up to 6 GiB (6144 MiB), without resizing the VM. Refused if you turned off [`/memory_sizes`](#/memory_sizes).
 - `--timeout SECONDS`: stop the command after this long. Default 3600, at most 7200, or lower if [`/direct_exec_max_timeout_secs`](#/direct_exec_max_timeout_secs) says so.
 - `--net`: allow outbound internet access (Linux only). Needs [`/network_routing`](#/network_routing).
 - `--cwd PATH`: the folder to run in. Its Git checkout is the one sent. Default: the current folder.
@@ -450,7 +449,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`hosted_platform_unsupported` or `hosted_no_host_fits`.** The broker could not place the requested platform for your account, or no eligible host fits the requested size. These refusals happen before upload. The detail retains the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or fall back to SSH.
 
-**`ck motor run` is refused straight away.** Direct runs are off by default. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
+**`ck motor run` is refused straight away.** Direct runs are off by default, and the refusal says so with `motor_direct_refused`. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
 
 **The job waits a long time, then is refused with `queue_wait_exceeded`.** No machine became free within the queue wait (30 minutes unless the request sets its own limit). Nothing ran, so you can submit it again. If the refusal includes a retry hint, wait that long first. If another of your jobs holds the same checkout, run the new job from a separate checkout.
 
@@ -464,7 +463,9 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **A linked worktree is refused.** Remote Builds needs to find the worktree's main checkout through Git. Run from the main checkout instead.
 
-**`network_unsupported`.** The job asked for network, but [`/network_routing`](#/network_routing) is off, or the job is on Windows or macOS, where jobs never get network.
+**`network_unsupported`.** The job asked for network, but [`/network_routing`](#/network_routing) is off, or the job is on Windows or macOS, where jobs never get network. If the setting is the reason, the refusal names it.
+
+**"memory_sizes is disabled".** The job asked for a memory size, but [`/memory_sizes`](#/memory_sizes) is off. Set it to `true`, or run the job without a memory size.
 
 **An `--env` variable is refused.** The name isn't a forwarded build variable, or it looks like a secret. Set the variable inside the command instead, for example `ck motor run -- 'export MY_FLAG=1 && make test'`.
 
@@ -474,7 +475,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`git` fails inside a Windows job with "not a git repository".** Windows checkouts have no `.git` folder. Run Git commands on Linux or on your computer, and use `CK_REMOTE_SOURCE_COMMIT` if the build needs the commit.
 
-**A Linux job is reported as killed at its memory limit.** The job used more memory than it was given. Ask for more with `--memory` (with [`/memory_sizes`](#/memory_sizes) on).
+**A Linux job is reported as killed at its memory limit.** The job used more memory than it was given. Ask for more with `--memory`.
 
 ### Refusal reasons
 

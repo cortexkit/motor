@@ -20,6 +20,8 @@ test run does not establish a working tenant VM, a deployed broker or a complete
 - An account grant for ck-motor's outbound route to the claustrum vault. The
   daemon authenticates this caller as `reserved:motor` using the supervised
   module's launch nonce; this is not an inbound exec route to ck-motor.
+  ck-motor declares this grant in its manifest; a vault that reads such
+  declarations needs no grant made by hand.
   CKCRED must support `credential.account_token` for audience
   `cortexkit-runners`. A person must run `ck account login` if authentication is
   required; ck-motor does not open an interactive login.

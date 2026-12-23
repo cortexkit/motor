@@ -1424,7 +1424,12 @@ async fn direct_bind_is_refused_as_before_while_the_switch_is_off() {
     let daemon = Daemon::start_with_module_id(&f, f.config.clone(), "motor").await;
     let refused = error(&daemon.bind(DIRECT_CHANNEL, direct()).await);
     assert_eq!(refused["code"], "motor_direct_refused");
-    assert_eq!(refused["message"], "motor refuses direct binds");
+    assert_eq!(
+        refused["message"],
+        "motor refuses direct binds: running remote jobs from a terminal or script is off; \
+         to turn it on, set `admit_direct_exec` to `true` in the settings of the module `motor`, \
+         on the Settings page or in `motor.jsonc` in the CortexKit config folder"
+    );
     assert_eq!(
         daemon.bind(AFT_CHANNEL, aft()).await.header.ty,
         FrameType::Response
@@ -1836,6 +1841,11 @@ async fn direct_net_runs_still_require_network_routing() {
         Outcome::RefusedBeforeStart {
             reason: motor_protocol::RefusalReason::NetworkUnsupported,
         }
+    );
+    let detail = last_terminal(&records).refusal_detail().unwrap();
+    assert!(
+        detail.contains("set `network_routing` to `true`"),
+        "{detail}"
     );
     assert!(f.proxy.frames.lock().unwrap().is_empty());
 }

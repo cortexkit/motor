@@ -12,7 +12,7 @@ use tokio::sync::{watch, Mutex};
 pub(super) const BROKER_TIMEOUT: Duration = Duration::from_secs(15);
 // Cover the HTTP deadline with room for dispatch between the vault and broker.
 const MIN_TTL_MS: u64 = 90_000;
-const AUDIENCE: &str = "cortexkit-runners";
+pub(crate) const AUDIENCE: &str = "cortexkit-runners";
 
 type Reply<'a> = Pin<Box<dyn Future<Output = io::Result<Value>> + Send + 'a>>;
 pub(crate) trait Target: Send + Sync {
@@ -159,7 +159,7 @@ impl Vault {
         let reply = consumer
             .call(
                 RouteTarget::ManagementSurface {
-                    module_id: "claustrum".into(),
+                    module_id: crate::vault::MODULE_ID.into(),
                 },
                 BindIdentity::new(&self.module_id, "motor-account-token"),
                 serde_json::to_vec(&request).expect("serializable account request"),
