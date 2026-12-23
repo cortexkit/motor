@@ -146,3 +146,112 @@ async fn account_change_rechecks_immediately_and_discards_the_in_flight_reply() 
     );
     handler.shutdown().await;
 }
+
+/// A handler that has just started, whose vault refuses it `refusals` times.
+async fn starting_handler(
+    http: &Http,
+    refusals: usize,
+) -> (Handler, Arc<FakeVault>, cortexkit_test_support::ScratchDir) {
+    let mut replies: Vec<_> = (0..refusals).map(|_| Ok(refusal("not_found"))).collect();
+    replies.push(Ok(account_token("account")));
+    let vault = FakeVault::new(replies);
+    let config = Config {
+        runner_instance: "test".into(),
+        broker_url: Some(http.url.clone()),
+        broker_token_source: crate::BrokerTokenSource::Fake,
+        ..Default::default()
+    };
+    let root = cortexkit_test_support::ScratchDir::new("motor-eligibility-startup");
+    let motor = Motor::open(config.clone(), &root)
+        .unwrap()
+        .with_module_secrets(SaltVault::starting(Some(vec![7; 32]), 1));
+    let handler = Handler::new(config)
+        .with_motor(motor)
+        .with_account_tokens(vault.starting_client());
+    handler.start_health_sampler();
+    (handler, vault, root)
+}
+
+fn eligibility_answer(handler: &Handler) -> Value {
+    let subc_client_rs::HandlerOutcome::Response(bytes) = handler.eligibility_reply().unwrap()
+    else {
+        panic!("expected a reply");
+    };
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn health_text(handler: &Handler) -> String {
+    use subc_client_rs::ModuleHandler;
+    let report = handler.health().await;
+    format!("{} {}", report.detail.unwrap(), report.metrics.unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_starting_module_answers_with_the_real_account_once_the_vault_recognises_it() {
+    use crate::motor::pinned_routing_tests::{until, HeldClock};
+    let _clock = HeldClock::new();
+    let http = Http::new(|_, _| (200, json!({"tenant_id":"acct:account", "eligible":true}))).await;
+    let (handler, vault, _root) = starting_handler(&http, 1).await;
+    until("the refused request", || {
+        vault.requests.lock().unwrap().len() == 1
+    })
+    .await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let waiting = eligibility_answer(&handler);
+    assert_eq!(waiting["eligible"], Value::Null);
+    assert_eq!(waiting["checked_at_ms"], 0, "nothing was checked yet");
+    let text = health_text(&handler).await;
+    assert!(!text.contains("sign in with ck"), "{text}");
+    assert!(!text.contains("not signed in"), "{text}");
+
+    time::advance(Duration::from_secs(1)).await;
+    until("the tenant read", || {
+        http.requests.lock().unwrap().len() == 1
+    })
+    .await;
+    // The placement key's vault connection is refused once as well.
+    let started = std::time::Instant::now();
+    while handler.eligibility.lock().unwrap().checked_at_ms == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        time::advance(Duration::from_millis(100)).await;
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
+            .await
+            .unwrap();
+    }
+    let answer = eligibility_answer(&handler);
+    assert_eq!(answer["eligible"], true);
+    assert!(answer["account_ref"].is_string(), "{answer}");
+    let text = health_text(&handler).await;
+    assert!(text.contains("sign-in: signed in"), "{text}");
+    handler.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vault_that_never_recognises_the_module_gives_the_refusal_after_the_window() {
+    use crate::motor::pinned_routing_tests::{until, HeldClock};
+    let _clock = HeldClock::new();
+    let http = Http::new(|_, _| panic!("no broker request without a token")).await;
+    let (handler, vault, _root) = starting_handler(&http, 7).await;
+    for (asked, wait) in [1, 2, 4, 8, 8, 7].into_iter().enumerate() {
+        until("a refused request", || {
+            vault.requests.lock().unwrap().len() == asked + 1
+        })
+        .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let text = health_text(&handler).await;
+        assert!(!text.contains("not signed in"), "{text}");
+        time::advance(Duration::from_secs(wait)).await;
+    }
+    until("the published refusal", || {
+        handler.eligibility.lock().unwrap().checked_at_ms != 0
+    })
+    .await;
+    assert_eq!(eligibility_answer(&handler)["eligible"], Value::Null);
+    let text = health_text(&handler).await;
+    assert!(text.contains("not signed in; sign in with ck"), "{text}");
+    handler.shutdown().await;
+}

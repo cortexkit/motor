@@ -236,6 +236,10 @@ its machine-readable metrics. Tests:
 `health_hides_retained_host_leases_from_text_and_metrics`,
 `machine_counts_only_its_jobs_per_platform_and_live_capacity_waits`.
 
+Until the first account check after a start has answered, for at most 40 seconds,
+the sign-in reads `not confirmed yet; checking`, and no text asks to sign in. Test:
+`an_unanswered_first_check_asks_nobody_to_sign_in`.
+
 Availability comes from a read-only `GET /v1/tenant` with the account bearer.
 The sampler caches the account result between checks, which run at most once
 every five minutes. Machine-job samples run every 15 seconds. The sampler does
@@ -476,6 +480,27 @@ The key used to hash hosted workspace and repository identities lives in ck-moto
 private space in the credential vault. Losing the key only makes each checkout’s
 next hosted job start in a fresh workspace instead of reusing its previous hosted
 workspace. If the vault is unavailable, hosted jobs are refused as never started.
+
+### The first 30 seconds after a start
+
+After every start the vault answers ck-motor with `not_found` until the daemon
+has recognised it as a first-party module, which takes a second or two, and up to
+about 20 seconds until everything is back. For 30 seconds after its start,
+ck-motor therefore treats a `not_found` as "not ready yet" and asks again on a new
+connection, after 1, 2, 4 and then every 8 seconds. This covers the account token
+and the placement key, for new and resumed jobs, reattaching, settling a job, the
+account health check and eligibility. New and resumed jobs wait within their
+queue-wait budget and can be cancelled meanwhile. After the 30 seconds, or once
+the vault has handed out a token, a refused token is final. The placement key has
+its own connection, so it keeps its 30 seconds until it has been read once. An
+account that isn't signed in is reported at once. Tests:
+`a_run_waits_until_the_vault_recognises_the_module`,
+`a_run_is_refused_when_the_vault_still_refuses_after_the_window`,
+`a_resumed_job_waits_until_the_vault_recognises_the_module`,
+`a_reattach_waits_until_the_vault_recognises_the_module`,
+`a_starting_module_answers_with_the_real_account_once_the_vault_recognises_it`,
+`a_vault_that_never_recognises_the_module_gives_the_refusal_after_the_window`,
+`a_refused_connection_is_replaced_before_the_next_request`.
 
 With the journal backend, each synchronous mutation appends the complete changed
 records and deleted keys

@@ -3784,7 +3784,7 @@ mod fleet_routing_tests;
 #[cfg(test)]
 mod hosted_refusal_tests;
 #[cfg(test)]
-mod pinned_routing_tests;
+pub(crate) mod pinned_routing_tests;
 #[cfg(test)]
 mod vm_broker_routing_tests;
 #[cfg(test)]

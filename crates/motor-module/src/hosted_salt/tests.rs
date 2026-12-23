@@ -20,6 +20,10 @@ pub(crate) struct FakeVault {
     put_error: Mutex<Option<ModuleSecretError>>,
     competing_value: Mutex<Option<Vec<u8>>>,
     mismatch: Mutex<bool>,
+    /// How many more connections the vault refuses, because it hasn't
+    /// recognised the module, and until when such a refusal isn't final.
+    unrecognised: AtomicUsize,
+    starting_until: Option<tokio::time::Instant>,
 }
 
 impl FakeVault {
@@ -29,7 +33,23 @@ impl FakeVault {
         assert_eq!(self.lists.load(Ordering::SeqCst), 0);
     }
     pub(crate) fn new(value: Option<Vec<u8>>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::with_startup(value, 0, None))
+    }
+    /// The vault of a module that has just started, which refuses the module's
+    /// first `unrecognised` connections.
+    pub(crate) fn starting(value: Option<Vec<u8>>, unrecognised: usize) -> Arc<Self> {
+        Arc::new(Self::with_startup(
+            value,
+            unrecognised,
+            Some(tokio::time::Instant::now() + startup::WINDOW),
+        ))
+    }
+    fn with_startup(
+        value: Option<Vec<u8>>,
+        unrecognised: usize,
+        starting_until: Option<tokio::time::Instant>,
+    ) -> Self {
+        Self {
             value: Mutex::new(value),
             gets: AtomicUsize::new(0),
             puts: AtomicUsize::new(0),
@@ -39,7 +59,9 @@ impl FakeVault {
             put_error: Mutex::default(),
             competing_value: Mutex::default(),
             mismatch: Mutex::new(false),
-        })
+            unrecognised: AtomicUsize::new(unrecognised),
+            starting_until,
+        }
     }
 }
 
@@ -59,6 +81,9 @@ impl ModuleSecrets for FakeVault {
         assert_eq!(name, NAME);
         self.gets.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            if self.unrecognised.load(Ordering::SeqCst) > 0 {
+                return Err(absent());
+            }
             if let Some(error) = self.get_errors.lock().unwrap().pop_front() {
                 return Err(error);
             }
@@ -75,6 +100,11 @@ impl ModuleSecrets for FakeVault {
     ) -> CredentialResolverFuture<'_, Result<Vec<ModuleSecretSummary>, ModuleSecretError>> {
         self.lists.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
+            // Loading the key lists after a refused get, on the same connection.
+            if self.unrecognised.load(Ordering::SeqCst) > 0 {
+                self.unrecognised.fetch_sub(1, Ordering::SeqCst);
+                return Err(absent());
+            }
             if let Some(error) = self.list_error.lock().unwrap().take() {
                 return Err(error);
             }
@@ -129,6 +159,35 @@ impl ModuleSecrets for FakeVault {
             })
         })
     }
+    fn starting_until(&self) -> Option<tokio::time::Instant> {
+        self.starting_until
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unrecognised_module_waits_for_its_key_but_only_during_the_window() {
+    let root = cortexkit_test_support::ScratchDir::new("salt-startup");
+    let started = tokio::time::Instant::now();
+    let salt = HostedSalt::new(root.path());
+    let vault = FakeVault::starting(Some(vec![27; 32]), 2);
+    salt.set_resolver(vault.clone());
+    assert_eq!(salt.get().await.unwrap(), [27; 32]);
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(3));
+
+    // A computer without a key yet creates one instead of waiting for it.
+    let created = tokio::time::Instant::now();
+    let salt = HostedSalt::new(root.path());
+    let vault = FakeVault::starting(None, 0);
+    salt.set_resolver(vault.clone());
+    salt.get().await.unwrap();
+    assert_eq!(vault.puts.load(Ordering::SeqCst), 1);
+    assert_eq!(created.elapsed(), std::time::Duration::ZERO);
+
+    let refused = tokio::time::Instant::now();
+    let salt = HostedSalt::new(root.path());
+    salt.set_resolver(FakeVault::starting(Some(vec![27; 32]), usize::MAX));
+    assert_eq!(salt.get().await, Err(Failure::NotAttested));
+    assert_eq!(refused.elapsed(), startup::WINDOW);
 }
 
 // Existing hosted protocol fixtures opt into an in-memory vault explicitly.

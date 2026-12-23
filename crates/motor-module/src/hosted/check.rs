@@ -130,7 +130,7 @@ async fn check_with_probe(
     if !refresh && observed.account.is_none() {
         return Sample::refused(observed, Error::AccountNotFound);
     }
-    let (mut identity, bearer) = tokens.fetch(refresh).await;
+    let (mut identity, bearer) = tokens.fetch_ready(refresh).await;
     let mut token = match bearer {
         Ok(token) => token,
         Err(error) => return Sample::refused(identity, error),

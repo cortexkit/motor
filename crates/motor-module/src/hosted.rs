@@ -1559,16 +1559,23 @@ impl Client {
         self.post_authorized(path, body, bearer).await
     }
     async fn bearer(&self) -> Result<String, Error> {
+        self.bearer_answer(true).await
+    }
+    /// `ready` waits out the vault's refusals just after ck-motor's start.
+    /// Placement passes false, because its own retry waits them out and can be
+    /// cancelled.
+    async fn bearer_answer(&self, ready: bool) -> Result<String, Error> {
         match self.route.token_source {
             BrokerTokenSource::Fake => {
                 std::env::var("MOTOR_FAKE_BROKER_TOKEN").map_err(|_| Error::Auth)
             }
             BrokerTokenSource::CkAccount => {
-                self.account_tokens
-                    .as_ref()
-                    .ok_or(Error::AccountNotFound)?
-                    .bearer()
-                    .await
+                let tokens = self.account_tokens.as_ref().ok_or(Error::AccountNotFound)?;
+                if ready {
+                    tokens.fetch_ready(false).await.1
+                } else {
+                    tokens.bearer().await
+                }
             }
         }
     }
@@ -1579,10 +1586,13 @@ impl Client {
     ) -> Result<String, Error> {
         let mut retry_deadline = deadline;
         let mut last_transient = None;
-        let mut backoff = Duration::from_secs(1);
+        let mut backoff = crate::vault::startup::Backoff::default();
         loop {
             let (error, hint) = match self
-                .while_placing(tokio::time::timeout_at(retry_deadline, self.bearer()))
+                .while_placing(tokio::time::timeout_at(
+                    retry_deadline,
+                    self.bearer_answer(false),
+                ))
                 .await?
             {
                 Ok(Err(error @ Error::AccountTransient(hint))) => (error, hint),
@@ -1596,15 +1606,7 @@ impl Client {
                 retry_deadline = deadline.min(now + BROKER_TRANSPORT_BUDGET);
             }
             last_transient = Some(error);
-            let delay = hint.map(Duration::from_millis).unwrap_or_else(|| {
-                let delay = backoff;
-                backoff = (backoff * 2).min(Duration::from_secs(8));
-                delay
-            });
-            let retry_at = now
-                .checked_add(delay)
-                .unwrap_or(retry_deadline)
-                .min(retry_deadline);
+            let retry_at = backoff.next(hint, retry_deadline);
             self.progress
                 .phase(motor_protocol::ProgressPhase::PlacementWait);
             #[cfg(test)]
@@ -2018,7 +2020,20 @@ impl Client {
             self.wait_answers.lock().unwrap().observe(cut_off);
             self.wait_rebook(*provisioning_deadline, cut_off).await?;
         }
-        let salt = storage.hosted_salt.get().await.map_err(Error::Vault)?;
+        // Just after a start this waits until the vault recognises ck-motor.
+        let salt_deadline = if recovery_probe {
+            tokio::time::Instant::now() + BROKER_TRANSPORT_BUDGET
+        } else {
+            *provisioning_deadline
+        };
+        let salt = self
+            .while_placing(tokio::time::timeout_at(
+                salt_deadline,
+                storage.hosted_salt.get(),
+            ))
+            .await?
+            .map_err(|_| self.wait_expired(cut_off))?
+            .map_err(Error::Vault)?;
         let avoid_host = job
             .hosted
             .as_ref()

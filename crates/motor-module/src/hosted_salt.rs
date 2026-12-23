@@ -1,4 +1,4 @@
-use crate::vault::ModuleSecrets;
+use crate::vault::{startup, ModuleSecrets};
 use cortexkit_claustrum_client::{CredentialErrorClass, ModuleSecret, ModuleSecretError, Secret};
 use std::{
     fs, io,
@@ -49,6 +49,16 @@ impl HostedSalt {
         *self.resolver.lock().unwrap() = Some(resolver);
     }
 
+    /// How long [`Self::get`] may still wait for the vault to recognise ck-motor.
+    pub(crate) fn startup_left(&self) -> std::time::Duration {
+        let resolver = self.resolver.lock().unwrap();
+        startup::left(
+            resolver
+                .as_ref()
+                .and_then(|resolver| resolver.starting_until()),
+        )
+    }
+
     pub(crate) async fn get(&self) -> Result<[u8; 32], Failure> {
         let value = self
             .value
@@ -59,7 +69,20 @@ impl HostedSalt {
                     .unwrap()
                     .clone()
                     .ok_or(Failure::Unavailable)?;
-                self.load(resolver.as_ref()).await.map(Secret::new)
+                let mut backoff = startup::Backoff::default();
+                loop {
+                    let loaded = self.load(resolver.as_ref()).await;
+                    let (Err(Failure::NotAttested | Failure::Unavailable), Some(until)) = (
+                        &loaded,
+                        resolver
+                            .starting_until()
+                            .filter(|until| tokio::time::Instant::now() < *until),
+                    ) else {
+                        return loaded.map(Secret::new);
+                    };
+                    tracing::info!("the vault has not recognised ck-motor yet");
+                    tokio::time::sleep_until(backoff.next(None, until)).await;
+                }
             })
             .await?;
         Ok(*value.expose())

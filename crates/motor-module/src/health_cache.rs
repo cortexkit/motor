@@ -9,6 +9,7 @@ pub(crate) const ACCOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60
 pub(crate) const SAMPLE_TIMEOUT: Duration = Duration::from_secs(10);
 const STALE_AFTER: Duration = Duration::from_secs(120);
 const FAILURE_LIMIT: u32 = 3;
+const CHECKING: &str = "not confirmed yet; checking";
 
 pub(crate) struct HealthCache {
     created: Instant,
@@ -95,13 +96,28 @@ impl HealthCache {
             "sign_in": "not confirmed; sign in with ck",
         });
         let account = self.account.as_ref().filter(|_| fresh && !account_stale);
+        // The first check can wait for the vault to recognise ck-motor. Until it
+        // answers, nothing is known about the sign-in, so don't ask for one.
+        let first_check = self.account.is_none()
+            && self.last_account_success.is_none()
+            && self.failures == 0
+            && now.saturating_duration_since(self.created)
+                < crate::vault::startup::WINDOW + SAMPLE_TIMEOUT;
         connection["sign_in"] = account
             .map_or(json!("not confirmed; sign in with ck"), |account| {
                 account["sign_in"].clone()
             });
         connection["broker"] =
             account.map_or(json!("unavailable"), |account| account["broker"].clone());
-        let hosted = if connection["sign_in"] != "signed in" {
+        if first_check {
+            connection["sign_in"] = json!(CHECKING);
+        }
+        let hosted = if first_check {
+            availability(
+                "unavailable",
+                Some("checking your sign-in; try again shortly"),
+            )
+        } else if connection["sign_in"] != "signed in" {
             availability("unavailable", Some("sign in with ck, then retry"))
         } else if connection["broker"] != "ok" {
             availability(

@@ -995,6 +995,60 @@ mod tests {
         after.close().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_job_waits_until_the_vault_recognises_the_module() {
+        use crate::hosted::account::tests::{refusal, token, FakeVault};
+        let _clock = HeldClock::new();
+        let logs = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(logs.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let before = test_motor(h.config(), &root, ssh.clone()).unwrap();
+        let (id, _) = hosted_job(&before, 120);
+        // The fixture's broker is plain HTTP, so only the job's saved route can
+        // name the account as its token source.
+        before
+            .storage
+            .hosted_update(id, |route| {
+                route.token_source = crate::BrokerTokenSource::CkAccount;
+            })
+            .unwrap();
+        save_capture(&before, id, &repo, crate::storage::now_ms());
+        before.close().await;
+
+        let vault = FakeVault::new(vec![
+            Ok(refusal("not_found")),
+            Ok(token("hosted-test-bearer")),
+        ]);
+        let after = crate::Motor::with_connector(h.config(), &root, ssh)
+            .unwrap()
+            .with_module_secrets(crate::hosted_salt::tests::FakeVault::starting(
+                Some(vec![7; 32]),
+                1,
+            ))
+            .with_account_tokens(vault.starting_client());
+        after.resume_finishes().await;
+        let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+        until("the wait for the placement key", || {
+            logs.text()
+                .contains("the vault has not recognised ck-motor yet")
+        })
+        .await;
+        tokio::time::advance(Duration::from_millis(1001)).await;
+        until("the wait for the account token", || {
+            logs.text().contains("hosted account retry wait")
+        })
+        .await;
+        assert!(!job.is_finished());
+        tokio::time::advance(Duration::from_millis(1001)).await;
+        let terminal = terminal_without_more_time(job).await;
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+        after.close().await;
+    }
+
     #[tokio::test]
     async fn expired_runner_full_rebook_does_not_contact_the_broker() {
         let h = Harness::new(Behavior::CompleteRun).await;

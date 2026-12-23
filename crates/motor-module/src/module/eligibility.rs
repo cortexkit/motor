@@ -3,6 +3,7 @@ use crate::{
     health_cache::{account_health, HealthCache, ACCOUNT_REFRESH_INTERVAL, SAMPLE_TIMEOUT},
     hosted::{account::AccountIdentity, check},
     storage::now_ms,
+    vault::startup,
     AccountTokens, Config, Motor,
 };
 use serde_json::{json, Value};
@@ -77,8 +78,15 @@ impl AccountSampler {
             let started = changes.as_mut().map_or_else(Default::default, |changes| {
                 changes.borrow_and_update().clone()
             });
+            // Just after a start the check waits until the vault recognises
+            // ck-motor. The next one is five minutes away, so let it finish.
+            let starting = startup::left(
+                self.tokens
+                    .as_ref()
+                    .and_then(|tokens| tokens.starting_until()),
+            );
             let sample = time::timeout(
-                SAMPLE_TIMEOUT,
+                SAMPLE_TIMEOUT + starting,
                 check::sample(self.tokens.as_ref(), &self.config, refresh),
             )
             .await
@@ -97,7 +105,10 @@ impl AccountSampler {
                         changes.as_mut().unwrap().mark_changed();
                         continue;
                     }
-                    salt = time::timeout(SAMPLE_TIMEOUT, self.motor.hosted_salt().get()) => salt
+                    salt = time::timeout(
+                        SAMPLE_TIMEOUT + self.motor.hosted_salt().startup_left(),
+                        self.motor.hosted_salt().get(),
+                    ) => salt
                     .ok()
                     .and_then(Result::ok)
                     .map(|salt| account_ref(&salt, account)),

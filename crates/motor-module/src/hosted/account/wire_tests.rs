@@ -3,7 +3,7 @@ use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 
-async fn response(stream: &mut tokio::net::TcpStream, request: &Frame, body: Value) {
+pub(crate) async fn response(stream: &mut tokio::net::TcpStream, request: &Frame, body: Value) {
     let frame = Frame::build(
         FrameType::Response,
         Flags::new(false, Priority::Interactive, false),
@@ -30,7 +30,12 @@ async fn account_real_request_uses_sdk_identity_without_a_legacy_override() {
     account_roundtrip(false).await;
 }
 
-async fn account_roundtrip(legacy_nonce: bool) {
+/// A listener that a client finds through the connection file at the returned path.
+pub(crate) async fn daemon() -> (
+    tokio::net::TcpListener,
+    subc_transport::ConnectionInfo,
+    PathBuf,
+) {
     let root = cortexkit_test_support::scratch_root()
         .join(format!("account-wire-{}", motor_protocol::Uuid::now_v7()));
     std::fs::create_dir_all(&root).unwrap();
@@ -57,33 +62,47 @@ async fn account_roundtrip(legacy_nonce: bool) {
         .unwrap()
         .write_all(&serde_json::to_vec(&connection).unwrap())
         .unwrap();
-    let daemon = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        authenticate_server(
-            &mut stream,
-            &connection.key,
-            &connection.daemon_id,
-            &connection.daemon_ver,
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-        // The SDK negotiates daemon capabilities before opening its first route.
-        let describe = read_frame(&mut stream).await.unwrap().unwrap();
-        assert_eq!(describe.header.channel, 0);
-        assert_eq!(describe.header.ty, FrameType::Request);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&describe.body).unwrap(),
-            json!({"op":"server.describe"})
-        );
-        response(
-            &mut stream,
-            &describe,
-            json!({"op":"server.describe", "protocol_ver":1,
+    (listener, connection, path)
+}
+
+/// Accepts one connection and answers up to the route the client opens on it.
+pub(crate) async fn accept(
+    listener: &tokio::net::TcpListener,
+    connection: &subc_transport::ConnectionInfo,
+) -> (tokio::net::TcpStream, Frame) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    authenticate_server(
+        &mut stream,
+        &connection.key,
+        &connection.daemon_id,
+        &connection.daemon_ver,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    // The SDK negotiates daemon capabilities before opening its first route.
+    let describe = read_frame(&mut stream).await.unwrap().unwrap();
+    assert_eq!(describe.header.channel, 0);
+    assert_eq!(describe.header.ty, FrameType::Request);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&describe.body).unwrap(),
+        json!({"op":"server.describe"})
+    );
+    response(
+        &mut stream,
+        &describe,
+        json!({"op":"server.describe", "protocol_ver":1,
                 "subc_ops":[], "capabilities":[], "connected_clients":1}),
-        )
-        .await;
-        let route = read_frame(&mut stream).await.unwrap().unwrap();
+    )
+    .await;
+    let route = read_frame(&mut stream).await.unwrap().unwrap();
+    (stream, route)
+}
+
+async fn account_roundtrip(legacy_nonce: bool) {
+    let (listener, connection, path) = daemon().await;
+    let daemon = tokio::spawn(async move {
+        let (mut stream, route) = accept(&listener, &connection).await;
         assert_eq!(route.header.channel, 0);
         let body: Value = serde_json::from_slice(&route.body).unwrap();
         assert_eq!(body["op"], "route.open");

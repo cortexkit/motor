@@ -16,6 +16,13 @@ impl FakeVault {
     pub fn client(self: &Arc<Self>) -> Arc<AccountTokens> {
         Arc::new(AccountTokens::with_target(self.clone()))
     }
+    /// A client whose module has just started.
+    pub fn starting_client(self: &Arc<Self>) -> Arc<AccountTokens> {
+        Arc::new(AccountTokens::with_startup(
+            self.clone(),
+            Some(Instant::now() + startup::WINDOW),
+        ))
+    }
 }
 impl Target for FakeVault {
     fn request(&self, request: Value) -> Reply<'_> {
@@ -385,4 +392,85 @@ async fn account_jwt_and_raw_vault_errors_never_reach_logs() {
     for secret in ["secret.jwt.non_disclosure", "private-vault-code"] {
         assert!(!lines.contains(secret), "secret reached logs");
     }
+}
+
+/// Lets each wait for the vault pass until `task` ends, and says how long
+/// they took together. The caller holds the clock.
+async fn wait_out<T>(
+    task: tokio::task::JoinHandle<T>,
+    vault: &FakeVault,
+    waits_s: &[u64],
+) -> (T, Duration) {
+    use crate::motor::pinned_routing_tests::until;
+    let started = Instant::now();
+    for (asked, wait) in waits_s.iter().enumerate() {
+        until("a request the vault refused", || {
+            vault.requests.lock().unwrap().len() > asked
+        })
+        .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished(), "stopped waiting after {asked} waits");
+        tokio::time::advance(Duration::from_secs(*wait)).await;
+    }
+    until("an answer without more time", || task.is_finished()).await;
+    (task.await.unwrap(), started.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reattach_waits_until_the_vault_recognises_the_module() {
+    let _clock = crate::motor::pinned_routing_tests::HeldClock::new();
+    let http = super::super::test_http::Http::new(|path, _| {
+        assert_eq!(path, "/v1/leases/fixture/reattach");
+        (200, json!({"ok":true}))
+    })
+    .await;
+    // Reattach, release and finish all get their token through this call.
+    let vault = FakeVault::new(vec![
+        Ok(refusal("not_found")),
+        Err(io::Error::other("the daemon closed the first connection")),
+        Ok(token("first.jwt.fixture")),
+    ]);
+    let mut route = super::super::HostedJobState::new(&crate::Config::default());
+    route.broker_url = http.url.clone();
+    let client =
+        super::super::Client::new(route).with_account_tokens(Some(vault.starting_client()));
+    let call = tokio::spawn(async move {
+        client
+            .post_ready::<_, Value>("/v1/leases/fixture/reattach", &json!({}))
+            .await
+    });
+    let (reply, waited) = wait_out(call, &vault, &[1, 2]).await;
+    assert_eq!(reply, Ok(json!({"ok":true})));
+    assert_eq!(waited, Duration::from_secs(3));
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_vault_refusal_is_final_after_the_window_or_the_first_token() {
+    let _clock = crate::motor::pinned_routing_tests::HeldClock::new();
+    let vault = FakeVault::new((0..7).map(|_| Ok(refusal("not_found"))).collect());
+    let client = vault.starting_client();
+    let fetch = tokio::spawn(async move { client.fetch_ready(true).await.1 });
+    let (result, waited) = wait_out(fetch, &vault, &[1, 2, 4, 8, 8, 7]).await;
+    assert_eq!(result, Err(Error::AccountNotFound));
+    assert_eq!(waited, startup::WINDOW);
+
+    let vault = FakeVault::new(vec![
+        Ok(token("first.jwt.fixture")),
+        Ok(refusal("not_found")),
+    ]);
+    let client = vault.starting_client();
+    assert!(client.fetch_ready(true).await.1.is_ok());
+    assert_eq!(
+        client.fetch_ready(true).await.1,
+        Err(Error::AccountNotFound)
+    );
+    // An account that isn't signed in is a real answer, not a missing one.
+    let vault = FakeVault::new(vec![Ok(refusal("auth_required"))]);
+    assert_eq!(
+        vault.starting_client().fetch_ready(true).await.1,
+        Err(Error::AccountAuthRequired)
+    );
 }

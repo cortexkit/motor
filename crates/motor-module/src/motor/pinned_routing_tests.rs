@@ -228,11 +228,11 @@ pub(super) fn lease_settlement_requests(h: &Harness) -> Vec<String> {
 /// harness's real loopback sockets, which would fire queue-wait deadlines in
 /// the middle of a lease request. Tokio makes no such jump while a blocking
 /// task runs, so this holds one open.
-pub(super) struct HeldClock {
+pub(crate) struct HeldClock {
     _release: std::sync::mpsc::Sender<()>,
 }
 impl HeldClock {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (release, held) = std::sync::mpsc::channel::<()>();
         tokio::task::spawn_blocking(move || {
             let _ = held.recv();
@@ -242,7 +242,7 @@ impl HeldClock {
 }
 
 /// Waits in real time, without moving the held clock, until `done` holds.
-pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let started = std::time::Instant::now();
     while !done() {
         assert!(

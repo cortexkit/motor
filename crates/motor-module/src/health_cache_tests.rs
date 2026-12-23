@@ -375,3 +375,27 @@ fn failing_detail_leads_with_reason_before_caller_facing_summary() {
         "module_not_initialized"
     );
 }
+
+#[test]
+fn an_unanswered_first_check_asks_nobody_to_sign_in() {
+    let mut cache = HealthCache::default();
+    let start = cache.created;
+    cache.update(None, start);
+    let asks_for_sign_in = |cache: &HealthCache, now| {
+        let report = cache.report(now);
+        let text = format!("{} {}", report.detail.unwrap(), report.metrics.unwrap());
+        text.contains("sign in with ck") || text.contains("not signed in")
+    };
+    let window = crate::vault::startup::WINDOW + SAMPLE_TIMEOUT;
+    assert!(!asks_for_sign_in(&cache, start));
+    assert!(!asks_for_sign_in(
+        &cache,
+        start + window - Duration::from_secs(1)
+    ));
+    assert!(asks_for_sign_in(&cache, start + window));
+    // A definite answer counts at once.
+    cache.update(Some(true), start);
+    cache.account =
+        Some(json!({"sign_in": "not signed in; sign in with ck", "broker": "unavailable"}));
+    assert!(asks_for_sign_in(&cache, start));
+}

@@ -2,12 +2,16 @@
 //! least 90 seconds left for broker calls. ck-motor already holds this bearer
 //! while making a call; refresh tokens stay in the vault, never in this cache.
 use super::Error;
+use crate::vault::startup;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{future::Future, io, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use subc_client_rs::{CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
-use tokio::sync::{watch, Mutex};
+use tokio::{
+    sync::{watch, Mutex},
+    time::Instant,
+};
 
 pub(super) const BROKER_TIMEOUT: Duration = Duration::from_secs(15);
 // Cover the HTTP deadline with room for dispatch between the vault and broker.
@@ -25,6 +29,9 @@ pub struct AccountTokens {
     target: Arc<dyn Target>,
     cached: Mutex<Option<Token>>,
     identity: watch::Sender<AccountIdentity>,
+    /// Until when a `not_found` can mean the vault hasn't recognised ck-motor
+    /// yet. Cleared by the first token, which proves that it has.
+    starting: std::sync::Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Default)]
@@ -34,20 +41,58 @@ pub(crate) struct AccountIdentity {
 }
 impl AccountTokens {
     pub fn new(connection: PathBuf, module_id: String) -> Self {
-        Self::with_target(Arc::new(Vault {
-            connection,
-            module_id,
-        }))
+        Self::with_startup(
+            Arc::new(Vault {
+                connection,
+                module_id,
+            }),
+            Some(Instant::now() + startup::WINDOW),
+        )
     }
+    #[cfg(test)]
     pub(crate) fn with_target(target: Arc<dyn Target>) -> Self {
+        Self::with_startup(target, None)
+    }
+    pub(crate) fn with_startup(target: Arc<dyn Target>, starting: Option<Instant>) -> Self {
         Self {
             target,
             cached: Mutex::new(None),
             identity: watch::Sender::default(),
+            starting: std::sync::Mutex::new(starting),
         }
     }
+    /// One answer from the cache or the vault. While the vault may not have
+    /// recognised ck-motor yet, its refusal is reported as transient, so a
+    /// caller that waits out an unreachable account service waits this out too.
     pub(crate) async fn bearer(&self) -> Result<String, Error> {
         self.fetch(false).await.1
+    }
+
+    /// The end of the startup window, while a refusal can still be one the
+    /// vault takes back.
+    pub(crate) fn starting_until(&self) -> Option<Instant> {
+        self.starting
+            .lock()
+            .unwrap()
+            .filter(|until| Instant::now() < *until)
+    }
+
+    /// `fetch` for callers without a retry of their own: during the startup
+    /// window it asks again until the vault gives a definite answer.
+    pub(super) async fn fetch_ready(
+        &self,
+        refresh: bool,
+    ) -> (AccountIdentity, Result<String, Error>) {
+        let mut backoff = startup::Backoff::default();
+        loop {
+            let answer = self.fetch(refresh).await;
+            let (Err(Error::AccountTransient(hint)), Some(until)) =
+                (&answer.1, self.starting_until())
+            else {
+                return answer;
+            };
+            tokio::time::sleep_until(backoff.next(*hint, until)).await;
+        }
     }
 
     pub(crate) fn subscribe_identity(&self) -> watch::Receiver<AccountIdentity> {
@@ -83,10 +128,17 @@ impl AccountTokens {
             .and_then(decode);
         let bearer = match token {
             Ok(token) => {
+                *self.starting.lock().unwrap() = None;
                 self.observe_account(Some(&token.account));
                 let bearer = token.jwt.clone();
                 *cached = Some(token);
                 Ok(bearer)
+            }
+            // Each request opens its own connection, so asking again reaches the
+            // vault as whatever the daemon has recognised ck-motor as by then.
+            Err(Error::AccountNotFound) if self.starting_until().is_some() => {
+                tracing::info!("the vault has not recognised ck-motor yet");
+                Err(Error::AccountTransient(None))
             }
             Err(error) => {
                 if matches!(error, Error::AccountNotFound | Error::AccountAuthRequired) {
@@ -229,4 +281,4 @@ fn decode(reply: Value) -> Result<Token, Error> {
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
-mod wire_tests;
+pub(crate) mod wire_tests;

@@ -439,6 +439,8 @@ It reports:
 - **Each platform** (`linux`, `windows`, `macos`): `available`, `busy` (jobs are waiting for a machine) or `unavailable`, with a reason. On every platform, "available (requests accepted)" means the broker accepts this computer's CortexKit account credentials. It does not mean the account is eligible for that platform or that capacity is available. A current placement or capacity wait from this computer makes that platform busy.
 - **Your jobs:** how many of this computer's jobs are running or waiting for capacity on each platform. Jobs whose state couldn't be confirmed are counted separately, with a hint to check them with `ck motor attach JOB_ID --status`.
 
+Just after a start, the sign-in can read "not confirmed yet; checking" for up to 40 seconds. You don't need to do anything.
+
 The report turns unhealthy when background checks keep failing or haven't succeeded for two minutes. When it is unhealthy, the reason comes first in the line.
 
 ### Common problems
