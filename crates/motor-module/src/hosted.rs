@@ -901,8 +901,8 @@ pub(crate) const BOAT_MAX_TIMEOUT_S: u64 = 7200;
 const LEASE_VCPUS: std::ops::RangeInclusive<u32> = 1..=64;
 const FIXED_VM_VCPUS: u32 = 4;
 const MACOS_MEMORY_MIB: u64 = 6144;
-const WINDOWS_SMALL_MEMORY_MIB: u64 = 8192;
-const WINDOWS_LARGE_MEMORY_MIB: u64 = 16384;
+/// The smallest and the largest memory a Windows job VM can be installed with.
+const WINDOWS_MEMORY_MIB: std::ops::RangeInclusive<u64> = 8192..=16384;
 
 pub(crate) fn fixed_vm(platform: Option<&motor_protocol::Platform>) -> bool {
     matches!(
@@ -938,7 +938,7 @@ pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
         // macOS and Windows runners did. Memory is still refused above the
         // largest VM, because a job that needs more would run out of it.
         let max_memory = if request.platform == Some(motor_protocol::Platform::Windows) {
-            WINDOWS_LARGE_MEMORY_MIB
+            *WINDOWS_MEMORY_MIB.end()
         } else {
             MACOS_MEMORY_MIB
         };
@@ -983,7 +983,10 @@ pub(crate) fn validation_detail(request: &RunRequest, error: Error) -> String {
             format!("macOS supports memory_mib at most {MACOS_MEMORY_MIB} MiB")
         }
         Error::RequestInvalid(Some(field)) if windows && field.as_str() == "memory_mib" => {
-            format!("Windows supports memory_mib up to {WINDOWS_SMALL_MEMORY_MIB} or {WINDOWS_LARGE_MEMORY_MIB} MiB, depending on the VM")
+            format!(
+                "Windows supports memory_mib at most {} MiB",
+                WINDOWS_MEMORY_MIB.end()
+            )
         }
         Error::RequestInvalid(Some(field)) if field.as_str() == "vcpus" => {
             format!(
@@ -1262,12 +1265,14 @@ fn lease_body(
         allow_spill,
         mem_mib: match request.platform {
             Some(motor_protocol::Platform::Macos) => Some(MACOS_MEMORY_MIB),
+            // Windows machines differ in their VM's memory, so the broker gets
+            // the size the job needs, in the whole GiB it takes.
             Some(motor_protocol::Platform::Windows) => Some(
-                if request.memory_mib.unwrap_or_default() <= WINDOWS_SMALL_MEMORY_MIB {
-                    WINDOWS_SMALL_MEMORY_MIB
-                } else {
-                    WINDOWS_LARGE_MEMORY_MIB
-                },
+                request
+                    .memory_mib
+                    .unwrap_or_default()
+                    .next_multiple_of(1024)
+                    .max(*WINDOWS_MEMORY_MIB.start()),
             ),
             _ => request.memory_mib,
         },

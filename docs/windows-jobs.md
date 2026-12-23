@@ -28,9 +28,8 @@ for Windows jobs and does not send them to Linux overflow sandboxes.
 1.3. The lease and Run use 4 vCPUs, whatever `vcpus` the request asks for. That
 is what every Windows job books and pays for, even on a machine that gives its
 job VM more processors (see [section 7](#7-start-cancel-and-restart)). With `memory_sizes` on (the default), a request may state a minimum `memory_mib`
-(CLI: `--memory` in GiB). The lease requests 8192 MiB if memory is omitted or at
-most 8192 MiB, and 16384 MiB for values from 8193 to 16384 MiB. Requests above
-16384 MiB are refused before upload. The job gets the host's fixed VM;
+(CLI: `--memory` in GiB). The lease requests that size, rounded up to whole GiB,
+and at least 8192 MiB. Requests above 16384 MiB are refused before upload. The job gets the host's fixed VM;
 requesting more memory does not resize it. The module surfaces the broker's
 `platform_unsupported` or `no_host_fits` refusal before upload rather than
 retrying at a smaller size. Temporary capacity waits use the job's queue budget.

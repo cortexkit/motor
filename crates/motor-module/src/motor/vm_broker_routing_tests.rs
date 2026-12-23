@@ -625,7 +625,8 @@ async fn windows_broker_rounds_up_lease_claims_and_run_weight() {
         (None, None, 8192),
         (Some(2), Some(4096), 8192),
         (Some(4), Some(8192), 8192),
-        (None, Some(8193), 16384),
+        (None, Some(8193), 9216),
+        (None, Some(12288), 12288),
         (Some(4), Some(16384), 16384),
         // The VM's size is fixed, so a larger vCPU request still runs on it.
         (Some(8), None, 8192),
@@ -658,7 +659,7 @@ async fn windows_broker_rounds_up_lease_claims_and_run_weight() {
         assert!(frames.iter().any(|frame| matches!(frame, Frame::Run(run)
             if run.job_id == id && run.platform == Some(Platform::Windows) && run.weight_hint == Some(4))));
     }
-    assert_eq!(h.runs.load(Ordering::SeqCst), 6);
+    assert_eq!(h.runs.load(Ordering::SeqCst), 7);
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
     motor.close().await;
 }
@@ -833,7 +834,7 @@ async fn windows_broker_refuses_oversized_jobs_before_contact() {
     let request = Harness::request(&repo).with_platform(Platform::Windows);
     for (request, expected) in [(
         request.with_memory_mib(16385),
-        &["memory_mib", "8192", "16384"][..],
+        &["memory_mib", "at most 16384 MiB"][..],
     )] {
         let refused = terminal(motor.run(request).unwrap()).await;
         assert_eq!(

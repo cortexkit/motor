@@ -754,7 +754,7 @@ or smaller requests round up to a supported VM size:
 | Platform | vCPUs in the lease | Memory in the lease |
 | --- | --- | --- |
 | macOS | 4, the VM's fixed size, for any request | 6144 MiB when omitted or at most 6144 MiB |
-| Windows | 4, the VM's fixed size, for any request | 8192 MiB when omitted or at most 8192 MiB; 16384 MiB for 8193–16384 MiB |
+| Windows | 4, the VM's fixed size, for any request | The stated size rounded up to whole GiB, at least 8192 MiB (also when omitted) and at most 16384 MiB |
 
 Memory requests above those limits are refused before upload, naming the field
 and the supported sizes. The Run frame's `weight_hint` matches the lease's 4 vCPUs.
