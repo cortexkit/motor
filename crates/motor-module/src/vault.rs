@@ -198,7 +198,7 @@ mod tests {
         let serving = tokio::spawn(async move {
             let mut open = Vec::new();
             for reply in [
-                json!({"error": {"code": "not_found", "class": "not_found"}}),
+                json!({"error": {"code": "not_found", "class": "permanent"}}),
                 json!({"name": "hosted-salt", "version": 1, "protected": true, "value": "BwcH"}),
             ] {
                 let (mut stream, route) = accept(&listener, &connection).await;

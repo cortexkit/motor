@@ -252,8 +252,12 @@ fn decode(reply: Value) -> Result<Token, Error> {
         if !error.get("code").is_some_and(Value::is_string) {
             return Err(Error::AccountInvalid);
         }
+        // The class says only whether to retry. An unknown caller and one without
+        // the permission are both refused with this code, as `permanent`.
+        if error["code"] == "not_found" {
+            return Err(Error::AccountNotFound);
+        }
         return Err(match error.get("class").and_then(Value::as_str) {
-            Some("not_found") => Error::AccountNotFound,
             Some("auth_required") => Error::AccountAuthRequired,
             Some("permanent") => Error::AccountPermanent,
             Some("transient") => Error::AccountTransient(match error.get("retry_after_ms") {

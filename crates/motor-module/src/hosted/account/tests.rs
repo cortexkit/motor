@@ -45,8 +45,14 @@ pub(crate) fn token(jwt: &str) -> Value {
         "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
     }})
 }
-pub(crate) fn refusal(class: &str) -> Value {
-    json!({"result":{"error":{"class":class, "code":"private-vault-code", "retry_after_ms":4321}}})
+/// The vault's refusal of this class, or its `not_found`, which is a code of
+/// the class `permanent`.
+pub(crate) fn refusal(kind: &str) -> Value {
+    let (class, code) = match kind {
+        "not_found" => ("permanent", "not_found"),
+        class => (class, "private-vault-code"),
+    };
+    json!({"result":{"error":{"class":class, "code":code, "retry_after_ms":4321}}})
 }
 
 pub(crate) async fn expire_cached_token(client: &AccountTokens) {
@@ -467,10 +473,15 @@ async fn a_vault_refusal_is_final_after_the_window_or_the_first_token() {
         client.fetch_ready(true).await.1,
         Err(Error::AccountNotFound)
     );
-    // An account that isn't signed in is a real answer, not a missing one.
-    let vault = FakeVault::new(vec![Ok(refusal("auth_required"))]);
-    assert_eq!(
-        vault.starting_client().fetch_ready(true).await.1,
-        Err(Error::AccountAuthRequired)
-    );
+    // Every other refusal is a real answer, also right after a start.
+    for (class, error) in [
+        ("auth_required", Error::AccountAuthRequired),
+        ("permanent", Error::AccountPermanent),
+    ] {
+        let vault = FakeVault::new(vec![Ok(refusal(class))]);
+        assert_eq!(
+            vault.starting_client().fetch_ready(true).await.1,
+            Err(error)
+        );
+    }
 }
