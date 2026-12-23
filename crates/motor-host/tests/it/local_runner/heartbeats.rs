@@ -131,6 +131,28 @@ fn a_reported_reservation_carries_its_end_from_request_through_grant() {
         );
         at += 15_000;
     }
+    // The host signs these exact bytes. In the broker's contract the end
+    // stands directly after the reservation it belongs to.
+    let mut granted = reply(1);
+    granted["status"]["hold"] = json!({"state":"granted","expires_ms":1_792_198_200_123_u64});
+    f.reply(granted);
+    publisher.step(at).unwrap();
+    assert_eq!(
+        std::str::from_utf8(
+            &f.runtime
+                .host
+                .lock()
+                .unwrap()
+                .snapshot
+                .outbox
+                .last()
+                .unwrap()
+                .body
+        )
+        .unwrap(),
+        r#"{"free_vcpus":0,"free_mem_mib":0,"queued":0,"warm":[],"running":[],"healthy":true,"reservation_active":true,"reservation_until_ms":1792198200123}"#
+    );
+    at += 15_000;
     // Once the hold ends, the heartbeat has the bytes it had before the
     // reservation members existed.
     f.reply(reply(1));

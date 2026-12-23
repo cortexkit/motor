@@ -859,7 +859,9 @@ every suitable one is:
 ahead; the server is reserved until about 05:40 UTC`. With no build ahead it
 reads `next in line`, and from 64 on `64 or more builds ahead`. The time comes
 with its date when it isn't today (UTC). A reservation can still be extended, so
-the time is not a promise, and one already past is left out. The text always
+the time is not a promise, and one already past is left out. A wait without a
+time doesn't mean that no server is reserved: the job may still be able to start
+before the reservation does. The text always
 follows the usual wait, changes only when the broker's answer does, and goes
 away once an answer carries no `queue`. A progress record is limited to 120
 bytes, so a long one says `reserved until about` instead. `jobs_ahead` stays
