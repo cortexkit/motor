@@ -3,7 +3,7 @@ use crate::{
     hosted::tests::harness::{Behavior, Harness, NoSsh, Scratch},
     HostedJobState,
 };
-use motor_protocol::{Outcome, TerminalRecord};
+use motor_protocol::{Outcome, Platform, TerminalRecord};
 use serde_json::{json, Value};
 use std::sync::{atomic::AtomicUsize, Arc};
 
@@ -197,33 +197,43 @@ async fn jobs_that_do_not_wait_are_explained_from_the_store_without_asking_the_b
 }
 
 #[tokio::test]
-async fn other_platforms_are_refused() {
-    let rig = Rig::new().await;
-    let id = rig.waiting(ID);
-    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-    rig.update(id, |state| {
-        state.lease_request = Some(motor_lease::LeaseRequest {
-            job_id: ID.into(),
-            vcpus: 4,
-            platform: "macos-arm64".into(),
-            net: false,
-            workspace_key_hash: "a".repeat(43),
-            repo_hash: "a".repeat(43),
-            placement_hint: None,
-            avoid_host: None,
-            timeout_s: 60,
-            requester_jwk: motor_lease::RequesterJwk::from_key(&key.verifying_key()),
-            allow_spill: Some(false),
-            mem_mib: None,
-            placement: None,
-            queue_key: None,
-        })
-    });
-    assert_eq!(
-        rig.refused().await,
-        format!("{ID} is a macOS build; only Linux builds can go first")
-    );
-    assert_eq!(rig.asked(), 0);
+async fn macos_and_windows_builds_go_first_too() {
+    for platform in ["macos-arm64", "windows-x64"] {
+        let rig = Rig::new().await;
+        let id = rig.waiting(ID);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        rig.update(id, |state| {
+            state.lease_request = Some(motor_lease::LeaseRequest {
+                job_id: ID.into(),
+                vcpus: 4,
+                platform: platform.into(),
+                net: false,
+                workspace_key_hash: "a".repeat(43),
+                repo_hash: "a".repeat(43),
+                placement_hint: None,
+                avoid_host: None,
+                timeout_s: 60,
+                requester_jwk: motor_lease::RequesterJwk::from_key(&key.verifying_key()),
+                allow_spill: Some(false),
+                mem_mib: None,
+                placement: None,
+                queue_key: None,
+            })
+        });
+        rig.answer(200, json!({"result":"first", "ahead_of":2}));
+        assert_eq!(
+            rig.motor.put_first(PREFIX).await,
+            Ok(Reply {
+                job_id: id,
+                ahead_of: 2
+            }),
+            "{platform}"
+        );
+        assert_eq!(
+            *rig.h.first_bodies.lock().unwrap(),
+            vec![json!({"job_id":QUEUE_KEY})]
+        );
+    }
 }
 
 #[tokio::test]

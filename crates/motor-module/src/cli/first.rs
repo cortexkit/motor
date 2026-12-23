@@ -11,9 +11,10 @@ use subc_client_rs::{CallError, CallOptions};
 
 pub(super) const DETAILS: &str = "\
 JOB_ID is a full job ID or at least its first 13 characters, as the waiting text
-of a build shows them. The build must be a Linux build that still waits for a
-server. Only the order among the waiting builds of the same project changes;
-other projects' builds keep their places. No job secret is needed.
+of a build shows them. The build must still wait for a server. It takes the
+place of its project's oldest waiting build for the same platform (Linux, macOS
+or Windows). Other projects' builds keep their places, and a running build is
+never stopped. No job secret is needed.
 
 Exit status: 0 when the build goes first, 200 when it can't (the reason is on
 stderr), 204 for bad arguments or when a worker's shell runs it.";

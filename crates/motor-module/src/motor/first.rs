@@ -4,7 +4,7 @@
 
 use super::Motor;
 use crate::{hosted::first::FirstError, storage::Job};
-use motor_protocol::{Platform, Uuid};
+use motor_protocol::Uuid;
 use serde::{Deserialize, Serialize};
 
 /// The operation name. Like the other operator-only operations it is served
@@ -53,20 +53,10 @@ pub(crate) fn job_prefix(text: &str) -> Option<String> {
 }
 
 /// The key the job's lease requests carry, or why the job doesn't wait for a
-/// Linux server.
+/// server. The broker keeps a line for each platform.
 fn queue_key(id: Uuid, job: &Job) -> Result<String, Refusal> {
     let not_waiting =
         |state: String| Err(refusal("motor_job_not_waiting", format!("{id} {state}")));
-    let other = match job.platform() {
-        Some(Platform::Macos) => Some("macOS"),
-        Some(Platform::Windows) => Some("Windows"),
-        _ => None,
-    };
-    if let Some(platform) = other {
-        return not_waiting(format!(
-            "is a {platform} build; only Linux builds can go first"
-        ));
-    }
     let route = job.hosted_route_ref();
     if job.local_terminal.is_some()
         || job.remote_terminal.is_some()

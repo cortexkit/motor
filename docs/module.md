@@ -908,7 +908,9 @@ checkout. When all four are busy, `ck motor run` says
 and `ck motor attach --status` shows the same wait in `waiting_on`. A Windows
 or macOS runner serializes jobs using the same checkout.
 
-While the broker keeps room for a build named with `ck motor first`, the
+`ck motor first` works for Linux, macOS and Windows builds, each within its
+platform's line (test: `macos_and_windows_builds_go_first_too`).
+While the broker keeps room for a build put first that way, the
 project's other builds wait as for any lack of capacity, and the wait reads
 `another build of this project goes first: ` with the start of that job's ID.
 After two minutes, a build that the broker says could go first itself

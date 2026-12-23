@@ -149,7 +149,7 @@ Some refusals carry a hint such as `(retry after 1500 ms)`, telling you how long
 
 ### Waiting in the queue
 
-When no machine is free, a job waits at the broker or in a machine's queue. It waits up to 30 minutes unless the request sets its own limit, however long the job's own timeout is. The timeout limits how long the command may run once it starts, not how long it waits to start. If the queue-wait budget runs out while waiting for capacity, the job is refused before start with `queue_wait_exceeded`, so it is safe to submit again later.
+When no machine is free, a job waits at the broker or in a machine's queue. It waits up to 4 hours unless the request sets its own limit, however long the job's own timeout is. The timeout limits how long the command may run once it starts, not how long it waits to start. If the queue-wait budget runs out while waiting for capacity, the job is refused before start with `queue_wait_exceeded`, so it is safe to submit again later.
 
 While it waits, `ck motor run` shows why on stderr, for example:
 
@@ -419,6 +419,16 @@ Example:
 ck motor cancel 2f6c1e4a-8d3b-4f7a-9c21-5b0e7d9a1c34
 ```
 
+### `ck motor first`
+
+Puts one waiting build before its project's other waiting builds. The build takes the place of the project's oldest waiting build for the same platform. Other projects' builds keep their places, and a running build is never stopped.
+
+```text
+ck motor first JOB_ID
+```
+
+`JOB_ID` is the full job ID, or at least its first 13 characters, as the waiting text of a build shows them. Exit status 0 means the build goes first; 200 means it can't, with the reason on stderr; 204 means bad arguments.
+
 ## Troubleshooting
 
 ### What `ck doctor` checks
@@ -453,7 +463,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`ck motor run` is refused straight away.** Direct runs are off by default, and the refusal says so with `motor_direct_refused`. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
 
-**The job waits a long time, then is refused with `queue_wait_exceeded`.** No machine became free within the queue wait (30 minutes unless the request sets its own limit). Nothing ran, so you can submit it again. If the refusal includes a retry hint, wait that long first. If another of your jobs holds the same checkout, run the new job from a separate checkout.
+**The job waits a long time, then is refused with `queue_wait_exceeded`.** No machine became free within the queue wait (4 hours unless the request sets its own limit). Nothing ran, so you can submit it again. If the refusal includes a retry hint, wait that long first. If another of your jobs holds the same checkout, run the new job from a separate checkout.
 
 **Exit status 201, or the outcome is "unknown".** The command may have run. Don't rerun it blindly: run `ck motor attach JOB_ID --status` to see what happened, or `ck motor attach JOB_ID` to follow it.
 
