@@ -29,7 +29,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub(crate) use wait_hint::{split_first_offer, WaitHint, PROJECT_FIRST_LABEL};
-use wait_hint::{OverflowLimits, ProjectOrder};
+use wait_hint::{BrokerQueue, OverflowLimits, ProjectOrder};
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     // Reqwest has no built-in TLS provider with these Cargo features and
@@ -787,14 +787,14 @@ impl Error {
         let reason: String = match self {
             Self::WorkspaceBusy(_) => {
                 let mut label = WORKSPACE_BUSY_LABEL.to_owned();
-                hint.append(&mut label, usize::MAX);
+                hint.append_wait(&mut label, usize::MAX);
                 return Some(label);
             }
             Self::NoHostFits(vcpus, memory_mib, _) => no_host_fits_limits(vcpus, memory_mib)
                 .unwrap_or_else(|| "no server can fit this job".into()),
             Self::Capacity | Self::NoCapacity(_) => {
                 if let Some(mut label) = hint.project_first() {
-                    hint.append(&mut label, usize::MAX);
+                    hint.append_wait(&mut label, usize::MAX);
                     return Some(label);
                 }
                 "the broker has no free capacity".into()
@@ -804,7 +804,7 @@ impl Error {
             _ => return None,
         };
         let mut label = format!("{target} ({reason})");
-        hint.append(&mut label, usize::MAX);
+        hint.append_wait(&mut label, usize::MAX);
         Some(label)
     }
     fn request_field(&self) -> Option<&str> {
@@ -1692,6 +1692,7 @@ impl Client {
         if reply.status().as_u16() == 202 && path == "/v1/leases" {
             self.report_overflow_limits(OverflowLimits::default());
             self.report_project_order(ProjectOrder::default());
+            self.report_queue(None);
             let provisioning: ProvisioningReply = reply.json().await.map_err(broker_body_error)?;
             return if provisioning.status == "provisioning" {
                 Err(Error::Provisioning(provisioning.retry_after_ms))
@@ -1745,13 +1746,14 @@ impl Client {
             if let Some(reply) = no_capacity {
                 self.report_overflow_limits(OverflowLimits::from_refusal(reply));
             }
-            // Unlike the job's own limits, the order can change with every
-            // answer, so any other refusal withdraws it.
+            // Unlike the job's own limits, the order and the queue can change
+            // with every answer, so any other refusal withdraws them.
             self.report_project_order(
                 no_capacity
                     .map(ProjectOrder::from_refusal)
                     .unwrap_or_default(),
             );
+            self.report_queue(no_capacity.and_then(BrokerQueue::from_refusal));
             // Account policy refusals apply only to lease creation; other
             // routes must keep treating a 403 as an authentication failure.
             if status == 403 && path == "/v1/leases" && broker_code == Some("boat_only_not_allowed")
@@ -1869,6 +1871,7 @@ impl Client {
         if path == "/v1/leases" {
             self.report_overflow_limits(OverflowLimits::default());
             self.report_project_order(ProjectOrder::default());
+            self.report_queue(None);
         }
         reply.json().await.map_err(|error| {
             *self.broker_failure.lock().unwrap() =
@@ -1876,15 +1879,26 @@ impl Client {
             broker_body_error(error)
         })
     }
-    fn report_overflow_limits(&self, overflow: OverflowLimits) {
-        if let Some(hint) = &mut self.wait_answers.lock().unwrap().hint {
-            hint.overflow = overflow;
+    /// Changes the hint of a job for a Linux server, or of one for a macOS or
+    /// Windows server.
+    fn update_hint(&self, fixed_vm: bool, update: impl FnOnce(&mut WaitHint)) {
+        let mut answers = self.wait_answers.lock().unwrap();
+        if let Some(hint) = answers.hint.as_mut().filter(|h| h.fixed_vm == fixed_vm) {
+            update(hint);
         }
     }
+    fn report_overflow_limits(&self, overflow: OverflowLimits) {
+        self.update_hint(false, |hint| hint.overflow = overflow);
+    }
     fn report_project_order(&self, order: ProjectOrder) {
-        if let Some(hint) = &mut self.wait_answers.lock().unwrap().hint {
-            hint.order = order;
-        }
+        self.update_hint(false, |hint| hint.order = order);
+    }
+    fn report_queue(&self, queue: Option<BrokerQueue>) {
+        self.update_hint(true, |hint| hint.queue = queue);
+    }
+    fn queue_known(&self) -> bool {
+        let hint = self.wait_answers.lock().unwrap().hint;
+        hint.is_some_and(|hint| hint.queue.is_some())
     }
     /// The job to name in the advice to run `ck motor first`, once it has
     /// waited long enough and the broker's latest answer says the command
@@ -1981,8 +1995,9 @@ impl Client {
     ) -> Result<(Channel, Lease), Error> {
         let fixed_vm = fixed_vm(request.platform.as_ref());
         *self.wait_answers.lock().unwrap() = WaitAnswers {
-            hint: (!fixed_vm).then_some(WaitHint {
-                network: request.network.is_some(),
+            hint: Some(WaitHint {
+                fixed_vm,
+                network: !fixed_vm && request.network.is_some(),
                 ..WaitHint::default()
             }),
             since: Some(tokio::time::Instant::now()),
@@ -2610,6 +2625,7 @@ impl Client {
             let request_deadline = transport_deadline
                 .unwrap_or(request_bound)
                 .min(request_bound);
+            let queue_known = self.queue_known();
             let request = self.post_authorized(path, body, bearer);
             tokio::pin!(request);
             // Disconnect is not rollback: the broker commits a reservation before
@@ -2657,7 +2673,10 @@ impl Client {
                 if let (Some(label), Some(id)) = (&mut label, offer) {
                     wait_hint::append_first_offer(label, id);
                 }
-                if label.is_some() || (was_busy && busy_since.is_none()) {
+                // An answer that gives no wait of its own can still end the one
+                // shown: the checkout is free, or the broker's queue is unknown.
+                let queue_withdrawn = queue_known && hint.queue.is_none();
+                if label.is_some() || queue_withdrawn || (was_busy && busy_since.is_none()) {
                     self.progress.report_hosted_lease_wait(label);
                     self.progress.report_placement_hint(hint);
                 }

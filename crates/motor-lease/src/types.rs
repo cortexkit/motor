@@ -457,6 +457,11 @@ pub struct Heartbeat {
         deserialize_with = "deserialize_reservation_active"
     )]
     pub reservation_active: bool,
+    /// The latest end named so far for that whole reservation, in Unix
+    /// milliseconds; its holder can still extend it. The broker refuses the
+    /// heartbeat when this comes without `reservation_active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_until_ms: Option<u64>,
 }
 
 fn deserialize_reservation_active<'de, D: serde::Deserializer<'de>>(

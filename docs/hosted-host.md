@@ -21,12 +21,13 @@ jobs to a `motor-runner` on the same machine. The runner owns the VM lifecycle;
 | `platform` | `macos-arm64`, `windows-x64`, or `linux-x64`. It must match the host OS and architecture and the broker registration. Windows supports only local-runner mode. |
 | `accounts` | Non-empty list of broker subjects of the form `acct:<ULID>` or `org:<ULID>`. Use the same allowlist at the broker and on the host. The host checks the lease subject for an exact match on both Run and Attach. |
 | `job_channel`, `event_channel`, `admin_channel` | Paths to the runner's jobs, events, and admin channels: Unix sockets on macOS, named pipes on Windows. The installers set these to match the runner's `--vm-tenant-channels` and configure `--vm-tenant-host` for the host agent's identity. |
-| `report_reservation` | Defaults to `false`; set it to `true` only after the broker accepts `reservation_active`, and set it back to `false` before rolling back to a broker that does not. |
+| `report_reservation` | Defaults to `false`; set it to `true` only after the broker accepts `reservation_active` and `reservation_until_ms`, and set it back to `false` before rolling back to a broker that does not. Deploy the broker before a host that sends `reservation_until_ms`. |
 
 The host samples the runner's admin `status` with a five-second deadline. Each
 available slot contributes one VM's vCPUs and memory to the heartbeat's
 `free_vcpus` and `free_mem_mib`. The heartbeat includes runner drain state,
-the finish-by time (`accept_until_ms`) of a waiting hold, and attributable warm
+the finish-by time (`accept_until_ms`) of a waiting hold, a reported
+reservation's end (`reservation_until_ms`), and attributable warm
 workspace hashes. A granted hold alone leaves the host healthy with zero free
 capacity. A timeout, error, or incomplete or inconsistent status makes the host
 advertise `healthy: false` and zero free capacity instead of reusing stale data.

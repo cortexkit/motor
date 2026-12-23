@@ -82,8 +82,14 @@ is required with no default, except `report_reservation`:
   `MotorRunner` service. These checks happen before the host sends any frame.
 - `report_reservation` (default `false`): on `macos-arm64`, send
   `reservation_active: true` in the heartbeat from the moment a whole-machine
-  hold is requested until it ends, both while it waits and once granted. Turn it on only after the broker accepts that field, and off again
-  before rolling back to a broker that does not.
+  hold is requested until it ends, both while it waits and once granted. When
+  the runner's status names the hold's expiry, `reservation_until_ms` carries it
+  and is never sent without `reservation_active`. This setting is the only
+  switch for both members. The broker refuses a whole heartbeat over a member
+  it doesn't know, so deploy the broker first: turn the setting on, and install
+  a host version that sends `reservation_until_ms`, only after the broker
+  accepts both members. Turn it off again before rolling back to a broker that
+  does not.
 
 There is no helper or tenant binding in this mode. The runner supplies a fixed
 VM size per slot, and each new job takes one slot. The lease's vCPU count must

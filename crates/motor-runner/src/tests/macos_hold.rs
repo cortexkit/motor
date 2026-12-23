@@ -96,6 +96,10 @@ fn write_hold(runner: &Runner) {
     write_hold_for(runner, "nightly-check");
 }
 
+/// The expiry `write_hold_for` sets, 2026-01-01 04:00 UTC.
+#[cfg(target_os = "linux")]
+const HOLD_EXPIRES_MS: u64 = 1_767_240_000_000;
+
 fn write_hold_for(runner: &Runner, owner: &str) {
     write_hold_expiring(runner, owner, "2026-01-01T04:00:00Z");
 }
@@ -314,7 +318,9 @@ async fn vm_tenant_status_and_wire_admission_distinguish_waiting_and_granted_hol
     assert_eq!(waiting["slots_free"], 1);
     assert_eq!(
         waiting["hold"],
-        serde_json::json!({"state":"waiting","accept_until_ms":start + 600_000})
+        serde_json::json!({
+            "state":"waiting", "accept_until_ms":start + 600_000, "expires_ms":HOLD_EXPIRES_MS,
+        })
     );
     assert_eq!(waiting["draining"], false);
 
@@ -322,7 +328,10 @@ async fn vm_tenant_status_and_wire_admission_distinguish_waiting_and_granted_hol
     wait_for(&runner, || granted(&runner));
     let granted = runner.tenant_admin_status().unwrap();
     assert_eq!(granted["slots_free"], 0);
-    assert_eq!(granted["hold"], serde_json::json!({"state":"granted"}));
+    assert_eq!(
+        granted["hold"],
+        serde_json::json!({"state":"granted", "expires_ms":HOLD_EXPIRES_MS})
+    );
     assert_eq!(granted["draining"], false);
 
     let mut run = other_workspace_request(&f, Some(30));

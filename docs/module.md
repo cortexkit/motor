@@ -852,6 +852,23 @@ status and in one placement progress record. Tests:
 `a_build_that_waits_behind_the_project_first_one_says_so_within_its_queue_budget`,
 `going_first_is_offered_once_after_two_minutes_while_the_broker_allows_it`.
 
+For macOS and Windows lease waits, placement progress and status also say how
+many builds the broker places first, and until when the servers are reserved if
+every suitable one is:
+`waiting for a free macOS server (the broker has no free capacity); 5 builds
+ahead; the server is reserved until about 05:40 UTC`. With no build ahead it
+reads `next in line`, and from 64 on `64 or more builds ahead`. The time comes
+with its date when it isn't today (UTC). A reservation can still be extended, so
+the time is not a promise, and one already past is left out. The text always
+follows the usual wait, changes only when the broker's answer does, and goes
+away once an answer carries no `queue`. A progress record is limited to 120
+bytes, so a long one says `reserved until about` instead. `jobs_ahead` stays
+absent during this wait, because it counts jobs at a runner. Tests:
+`the_queue_hint_names_builds_ahead_and_the_end_of_a_reservation`,
+`a_missing_or_malformed_queue_gives_no_hint`,
+`the_longest_queue_hint_is_shortened_to_fit_a_progress_record`,
+`native_waits_name_the_brokers_queue_until_an_answer_leaves_it_out`.
+
 For Linux lease waits, placement progress, status and a queue-expiry refusal can
 suggest a shorter time limit, fewer vCPUs, less memory, or no outbound network.
 These changes can help a job start sooner, but do not guarantee it. The broker

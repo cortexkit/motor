@@ -11,8 +11,13 @@ const MACOS_HOLD_WORK_MARGIN_MS: u64 = 30 * 60 * 1_000;
 #[derive(serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(super) enum VmHoldStatus {
-    Granted,
-    Waiting { accept_until_ms: u64 },
+    Granted {
+        expires_ms: u64,
+    },
+    Waiting {
+        accept_until_ms: u64,
+        expires_ms: u64,
+    },
 }
 
 fn deadline_ms(start_ms: u64, timeout_s: u64) -> Option<u64> {
@@ -102,15 +107,18 @@ impl Runner {
     }
 
     pub(super) fn vm_hold_status(&self, inner: &Inner, now: u64) -> Option<VmHoldStatus> {
-        let granted = self.core.hold.as_ref()?.lock().unwrap().granted(now)?;
+        let (granted, expires_ms) = self.core.hold.as_ref()?.lock().unwrap().granted(now)?;
         Some(if granted {
-            VmHoldStatus::Granted
+            VmHoldStatus::Granted { expires_ms }
         } else {
             let accept_until_ms = hold_commitments(inner)
                 .ok()
                 .and_then(|(end, _)| end)
                 .map_or(now, |end| end.saturating_sub(SETUP_MARGIN_MS));
-            VmHoldStatus::Waiting { accept_until_ms }
+            VmHoldStatus::Waiting {
+                accept_until_ms,
+                expires_ms,
+            }
         })
     }
 

@@ -1207,7 +1207,7 @@ fn persisted_heartbeat_reservation_respects_current_reporting_setting() {
             host.local_runner_status = Some(
                 Status::from_reply(json!({"ok":true,"status":{
                     "slots_total":2, "slots_free":2, "vm_vcpus":4, "vm_memory_mib":6144,
-                    "draining":false, "warm":[], "hold":{"state":"granted"},
+                    "draining":false, "warm":[], "hold":{"state":"granted","expires_ms":NOW * 1000 + 60_000},
                 }}))
                 .unwrap(),
             );
@@ -1223,11 +1223,11 @@ fn persisted_heartbeat_reservation_respects_current_reporting_setting() {
         let mut expected: Value =
             serde_json::from_slice(&reopened.snapshot.outbox[0].body).unwrap();
         assert_eq!(expected["reservation_active"], true);
+        assert_eq!(expected["reservation_until_ms"], NOW * 1000 + 60_000);
         if !enabled {
-            expected
-                .as_object_mut()
-                .unwrap()
-                .remove("reservation_active");
+            let expected = expected.as_object_mut().unwrap();
+            expected.remove("reservation_active");
+            expected.remove("reservation_until_ms");
         }
 
         let runtime = Runtime::new("host".into(), reopened, Arc::new(NoVm));

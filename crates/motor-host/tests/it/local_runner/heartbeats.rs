@@ -86,12 +86,69 @@ fn mac_hold_reports_reservation_from_request_through_grant_and_matches_cloud_vec
 }
 
 #[test]
+fn a_reported_reservation_carries_its_end_from_request_through_grant() {
+    let f = Fixture::new();
+    set_reservation_reporting(&f, LocalPlatform::MacosArm64, true);
+    let mut publisher = Heartbeats::new(f.runtime.clone());
+    let mut at = unix_ms();
+    let accept_until_ms = at + 120_000;
+    let expires_ms = at + 3_600_000;
+    // An older runner names no end. A hold can be extended after its grant.
+    for (hold, end) in [
+        (
+            json!({"state":"waiting","accept_until_ms":accept_until_ms}),
+            None,
+        ),
+        (
+            json!({"state":"waiting","accept_until_ms":accept_until_ms,"expires_ms":expires_ms}),
+            Some(expires_ms),
+        ),
+        (
+            json!({"state":"granted","expires_ms":expires_ms}),
+            Some(expires_ms),
+        ),
+        (
+            json!({"state":"granted","expires_ms":expires_ms + 60_000}),
+            Some(expires_ms + 60_000),
+        ),
+        (json!({"state":"granted"}), None),
+    ] {
+        let mut status = reply(1);
+        status["status"]["hold"] = hold.clone();
+        f.reply(status);
+        publisher.step(at).unwrap();
+        let body: Value = latest_body(&f);
+        assert_eq!(body["reservation_active"], true, "{hold}");
+        assert_eq!(
+            body.get("reservation_until_ms"),
+            end.map(Value::from).as_ref(),
+            "{hold}"
+        );
+        assert_eq!(
+            body.get("accept_until_ms").is_some(),
+            hold["state"] == "waiting",
+            "{hold}"
+        );
+        at += 15_000;
+    }
+    // Once the hold ends, the heartbeat has the bytes it had before the
+    // reservation members existed.
+    f.reply(reply(1));
+    publisher.step(at).unwrap();
+    let host = f.runtime.host.lock().unwrap();
+    assert_eq!(
+        std::str::from_utf8(&host.snapshot.outbox.last().unwrap().body).unwrap(),
+        r#"{"free_vcpus":4,"free_mem_mib":6144,"queued":0,"warm":[],"running":[],"healthy":true}"#
+    );
+}
+
+#[test]
 fn reservation_flag_is_omitted_without_an_enabled_mac_hold() {
     let f = Fixture::new();
     let mut publisher = Heartbeats::new(f.runtime.clone());
     let mut at = unix_ms();
     let mut granted = reply(2);
-    granted["status"]["hold"] = json!({"state":"granted"});
+    granted["status"]["hold"] = json!({"state":"granted","expires_ms":at + 3_600_000});
 
     for (platform, enabled, status) in [
         (LocalPlatform::MacosArm64, true, reply(2)),
@@ -103,10 +160,12 @@ fn reservation_flag_is_omitted_without_an_enabled_mac_hold() {
         f.reply(status.clone());
         publisher.step(at).unwrap();
         let body: Value = latest_body(&f);
-        assert!(
-            body.get("reservation_active").is_none(),
-            "{platform:?}, reporting enabled: {enabled}, status reply: {status}"
-        );
+        for member in ["reservation_active", "reservation_until_ms"] {
+            assert!(
+                body.get(member).is_none(),
+                "{member}, {platform:?}, reporting enabled: {enabled}, status reply: {status}"
+            );
+        }
         at += 15_000;
     }
 }
