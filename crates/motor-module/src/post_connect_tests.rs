@@ -141,6 +141,7 @@ async fn connected_channel() -> (Channel, tokio::io::DuplexStream) {
                 return_chunked: false,
                 queue_move: false,
                 sibling_paths: false,
+                dependency_deltas: false,
                 default_branch_tip: false,
                 gate_jobs: false,
                 platforms: Vec::new(),

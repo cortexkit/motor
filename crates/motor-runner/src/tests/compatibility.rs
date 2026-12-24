@@ -239,6 +239,7 @@ async fn users_runner_hello_matches_pre_mapping_bytes() {
             return_chunked: true,
             queue_move: false,
             sibling_paths: true,
+            dependency_deltas: false,
             platforms: Vec::new(),
         };
         write_frame_async(&mut stream, &hello).await.unwrap();

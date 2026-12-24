@@ -407,3 +407,35 @@ that tip's history nor dependencies only the tip needs. Tests:
 `locked_git_fetch_failure_refuses_before_upload` (`git_dependencies.rs`);
 `local_git_dependency_refuses_before_requesting_a_lease` (`snapshot_detail_tests.rs`);
 `offline_locked_git_dependency_is_fetched_and_reused` (`snapshot.rs`).
+
+7.2.1. When the runner's `hello` advertises `dependency_deltas`, `ck-motor`
+leaves out of a dependency bundle the history the runner already holds for the
+same URL. It excludes each commit the runner reports whose commit and root tree
+are in the Git cache the bundle is made from; such a commit need not be an
+ancestor of the locked one. If the reported commits already contain the locked
+commit, the job names it without a bundle, and the runner finds the object in
+its mirror. If no reported commit is in the cache, or Git can't bundle the
+difference, the bundle carries the full history. Tests:
+`git_dependency_bundle_leaves_out_history_the_runner_holds` (`snapshot.rs`),
+`next_locked_commit_uploads_only_what_the_runner_lacks` (`git_dependencies.rs`).
+
+7.2.2. Before it imports anything, the runner checks each dependency bundle in
+a new repository of its own. A bundle must carry exactly the ref it declares.
+Without prerequisites it must also carry its full history. With prerequisites,
+each one must be a commit under `refs/ck-motor/dep/` in the mirror of that URL,
+or an ancestor of one: such a ref is written only after the commit's whole
+history was checked, while an object that is merely present may lack its
+parents. Git names the commits where the new history leaves the held one, so
+they often have no ref of their own. Any other prerequisite refuses the job
+before start as `transfer_interrupted`. The checking repository reads the
+mirror's objects without copying them and holds the mirror's lock meanwhile, and
+Git verifies the new history down to the prerequisites. An image's Git seed
+accepts no prerequisites. Tests:
+`dependency_delta_on_held_history_builds_offline`,
+`dependency_prerequisite_without_a_dependency_ref_is_missing_history`,
+`dependency_delta_that_hides_a_missing_parent_is_refused`,
+`unterminated_or_malformed_dependency_header_is_refused`,
+`two_ref_dependency_bundle_is_refused_before_any_import`
+(`crates/motor-runner/src/tests/git_dependencies.rs`),
+`seed_refuses_a_dependency_delta_even_on_held_history`
+(`crates/motor-runner/src/tests/git_seed.rs`).

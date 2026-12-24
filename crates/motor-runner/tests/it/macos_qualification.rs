@@ -783,6 +783,7 @@ fn cancel_installed(id: uuid::Uuid) -> std::io::Result<()> {
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
+            dependency_deltas: false,
             platforms: vec!["macos".into()],
         },
     )?;

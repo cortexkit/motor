@@ -1639,11 +1639,13 @@ impl Snapshots {
         Ok(self)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn transfer_bundles(
         &self,
         id: Uuid,
         held: &[RepositoryCandidates],
         dependency_capability: Option<&[GitDependencyCandidates]>,
+        dependency_deltas: bool,
         cache: &crate::git_dependency_cache::Cache,
         network: bool,
         fill_tip: bool,
@@ -1667,6 +1669,7 @@ impl Snapshots {
             &sources,
             &self.tip_only_dependencies,
             dependency_capability,
+            dependency_deltas,
             &cargo_home()?,
             cache,
             &self.spool.0,
@@ -1886,6 +1889,7 @@ pub(crate) fn dependency_bundles(
     sources: &BTreeMap<String, Vec<String>>,
     tip_only: &BTreeSet<(String, String)>,
     capability: Option<&[GitDependencyCandidates]>,
+    deltas: bool,
     home: &Path,
     cache: &crate::git_dependency_cache::Cache,
     spool: &Path,
@@ -1922,7 +1926,32 @@ pub(crate) fn dependency_bundles(
             }
             if !runner_held {
                 if let Some(cache) = cached {
-                    match dependency_bundle(cache, url, commit, spool, upload.len() as u32) {
+                    let index = upload.len() as u32;
+                    if deltas {
+                        let held: Vec<_> = held
+                            .iter()
+                            .filter(|h| h.url == *url)
+                            .flat_map(|h| h.commits.iter().cloned())
+                            .collect();
+                        match dependency_delta(cache, url, commit, &held, spool, index) {
+                            Ok(DependencyDelta::Unrelated) => {}
+                            Ok(DependencyDelta::Contained) => {
+                                declarations.push(dependency);
+                                continue;
+                            }
+                            Ok(DependencyDelta::Bundle(manifest)) => {
+                                dependency.bundle = Some(manifest.clone());
+                                upload.push(manifest);
+                                declarations.push(dependency);
+                                continue;
+                            }
+                            // The full history below needs nothing from the runner.
+                            Err(error) => {
+                                tracing::info!(job_id = %id, url, commit, %error, "sending the full history of a git dependency; its difference from the runner's history could not be bundled");
+                            }
+                        }
+                    }
+                    match dependency_bundle(cache, url, commit, spool, index) {
                         Ok(manifest) => {
                             dependency.bundle = Some(manifest.clone());
                             upload.push(manifest);
@@ -1962,22 +1991,7 @@ fn dependency_bundle(
     spool: &Path,
     index: u32,
 ) -> io::Result<BundleManifest> {
-    // A failed optional bundle must not leave a directory or lock at the next
-    // upload index, which a required dependency may need to reuse.
-    let temporary = spool.join(format!("dependency-{}.git", Uuid::now_v7().as_u128()));
-    fs::create_dir(&temporary)?;
-    git(
-        &temporary,
-        &[
-            "init",
-            "--bare",
-            if commit.len() == 64 {
-                "--object-format=sha256"
-            } else {
-                "--object-format=sha1"
-            },
-        ],
-    )?;
+    let temporary = dependency_repository(spool, commit)?;
     let reference = format!("refs/ck-motor/dep/{commit}");
     // Fetch into our own repository; even refs and gc metadata in Cargo's
     // cache must remain untouched.
@@ -1993,13 +2007,43 @@ fn dependency_bundle(
             .arg(cache)
             .arg(format!("{commit}:{reference}")),
     )?;
-    let bundle_path = temporary.join("bundle");
     output(
         command(&temporary)
-            .args(["bundle", "create"])
-            .arg(&bundle_path)
+            .args(["bundle", "create", "bundle"])
             .arg(&reference),
     )?;
+    dependency_manifest(&temporary, url, spool, index)
+}
+
+/// A new bare repository in the spool. A failed optional bundle must not leave
+/// a directory or lock at the next upload index, which a required dependency
+/// may need to reuse, so its name does not contain the index.
+fn dependency_repository(spool: &Path, commit: &str) -> io::Result<PathBuf> {
+    let temporary = spool.join(format!("dependency-{}.git", Uuid::now_v7().as_u128()));
+    fs::create_dir(&temporary)?;
+    git(
+        &temporary,
+        &[
+            "init",
+            "--bare",
+            if commit.len() == 64 {
+                "--object-format=sha256"
+            } else {
+                "--object-format=sha1"
+            },
+        ],
+    )?;
+    Ok(temporary)
+}
+
+/// Move the finished `bundle` of a temporary repository to its upload index.
+fn dependency_manifest(
+    temporary: &Path,
+    url: &str,
+    spool: &Path,
+    index: u32,
+) -> io::Result<BundleManifest> {
+    let bundle_path = temporary.join("bundle");
     let mut file = File::open(&bundle_path)?;
     let mut digest = Sha256::new();
     let mut length = 0;
@@ -2019,6 +2063,87 @@ fn dependency_bundle(
         length,
         sha256: format!("{:x}", digest.finalize()),
     })
+}
+
+enum DependencyDelta {
+    /// The runner reported no commit that the local repository holds too.
+    Unrelated,
+    /// History the runner holds already contains the locked commit.
+    Contained,
+    Bundle(BundleManifest),
+}
+
+/// Bundle a locked commit without the history of the commits the runner holds
+/// for the same URL. A held commit need not be an ancestor: locked commits often
+/// sit on branches that were later rewritten, and Git then leaves out what the
+/// two histories share.
+fn dependency_delta(
+    cache: &Path,
+    url: &str,
+    commit: &str,
+    held: &[String],
+    spool: &Path,
+    index: u32,
+) -> io::Result<DependencyDelta> {
+    // These IDs come from the runner and become Git arguments below.
+    let held: Vec<_> = held
+        .iter()
+        .filter(|held| held.len() == commit.len() && valid_dependency_commit(held))
+        .collect();
+    if held.is_empty() {
+        return Ok(DependencyDelta::Unrelated);
+    }
+    let temporary = dependency_repository(spool, commit)?;
+    // Read the cache's objects in place instead of copying the whole history.
+    // Refs are written only to our own repository, never to Cargo's cache.
+    let objects = fs::canonicalize(cache)?.join("objects");
+    let objects = text(&objects)?;
+    if objects.contains('\n') {
+        return Err(io::Error::other("newline in Git object directory path"));
+    }
+    fs::write(
+        temporary.join("objects/info/alternates"),
+        format!("{objects}\n"),
+    )?;
+    // Git can exclude a held commit only if it can read the commit and its tree
+    // here. One process checks them all, because a runner can hold thousands.
+    let query = temporary.join("held-commits");
+    let names: String = held
+        .iter()
+        .map(|held| format!("{held}^{{commit}}^{{tree}}\n"))
+        .collect();
+    fs::write(&query, names)?;
+    let found = output(
+        command(&temporary)
+            .args(["cat-file", "--batch-check=%(objecttype)"])
+            .stdin(File::open(&query)?),
+    )?;
+    let excluded: Vec<_> = held
+        .iter()
+        .zip(found.lines())
+        .filter(|(_, found)| *found == "tree")
+        .map(|(held, _)| format!("^{held}"))
+        .collect();
+    if excluded.is_empty() {
+        return Ok(DependencyDelta::Unrelated);
+    }
+    // `git bundle create` refuses to write a bundle without commits.
+    let new = output(
+        command(&temporary)
+            .args(["rev-list", "--max-count=1", commit])
+            .args(&excluded),
+    )?;
+    if new.is_empty() {
+        return Ok(DependencyDelta::Contained);
+    }
+    let reference = format!("refs/ck-motor/dep/{commit}");
+    git(&temporary, &["update-ref", &reference, commit])?;
+    output(
+        command(&temporary)
+            .args(["bundle", "create", "bundle", &reference])
+            .args(&excluded),
+    )?;
+    dependency_manifest(&temporary, url, spool, index).map(DependencyDelta::Bundle)
 }
 
 #[cfg(test)]
@@ -2967,6 +3092,7 @@ mod tests {
                     &snapshots.git_dependencies,
                     &snapshots.tip_only_dependencies,
                     Some(&[]),
+                    false,
                     &home,
                     &cache,
                     &snapshots.spool.0,
@@ -3067,6 +3193,7 @@ mod tests {
                 &snapshots.git_dependencies,
                 &tip_only,
                 Some(held),
+                false,
                 &home,
                 &cache,
                 &snapshots.spool.0,
@@ -3198,6 +3325,7 @@ mod tests {
             &sources,
             &tip_only,
             Some(&[]),
+            false,
             &home,
             &crate::git_dependency_cache::Cache::new(&scratch),
             &spool,
@@ -3224,6 +3352,129 @@ mod tests {
             .unwrap(),
             format!("{commit} refs/ck-motor/dep/{commit}")
         );
+    }
+
+    /// Commits named as prerequisites in a bundle's header.
+    fn prerequisites(bundle: &Path) -> Vec<String> {
+        let bytes = fs::read(bundle).unwrap();
+        bytes
+            .split(|&byte| byte == b'\n')
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.strip_prefix(b"-"))
+            .map(|line| String::from_utf8(line[..40].to_vec()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn git_dependency_bundle_leaves_out_history_the_runner_holds() {
+        let (scratch, dependency, _, first) = repository();
+        // Hashes do not compress, so a bundle's size shows whether it has this file.
+        let large: Vec<u8> = (0..8192u32)
+            .flat_map(|block| Sha256::digest(block.to_le_bytes()))
+            .collect();
+        fs::write(dependency.join("large"), &large).unwrap();
+        let base = prepare_commit(&dependency, &first);
+        let change = |name: &str, parent: &str| {
+            fs::write(dependency.join("source.txt"), name).unwrap();
+            let commit = prepare_commit(&dependency, parent);
+            let reference = format!("refs/heads/{name}");
+            git(&dependency, &["update-ref", &reference, &commit]).unwrap();
+            commit
+        };
+        let wanted = change("wanted", &base);
+        let descendant = change("descendant", &wanted);
+        let diverged = change("diverged", &base);
+        let treeless = change("treeless", &base);
+        let url = "https://example.invalid/held.git";
+        let home = scratch.join("cargo-home");
+        let cache = home.join("git/db/held-test");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        git(
+            &dependency,
+            &["clone", "--bare", ".", text(&cache).unwrap()],
+        )
+        .unwrap();
+        let tree = git(&cache, &["rev-parse", &format!("{treeless}^{{tree}}")]).unwrap();
+        fs::remove_file(cache.join("objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+
+        let sources = BTreeMap::from([(url.to_owned(), vec![wanted.clone()])]);
+        let bundle = |name: &str, deltas, held: Vec<&String>| {
+            let spool = scratch.join(format!("spool-{name}"));
+            fs::create_dir(&spool).unwrap();
+            let held = [
+                GitDependencyCandidates {
+                    url: url.into(),
+                    commits: held.into_iter().cloned().collect(),
+                },
+                // Another repository's mirror says nothing about this one.
+                GitDependencyCandidates {
+                    url: "https://example.invalid/other.git".into(),
+                    commits: vec![descendant.clone()],
+                },
+            ];
+            let mut upload = Vec::new();
+            let mut declarations = dependency_bundles(
+                &sources,
+                &BTreeSet::new(),
+                Some(&held),
+                deltas,
+                &home,
+                &crate::git_dependency_cache::Cache::new(&scratch),
+                &spool,
+                &mut upload,
+                Uuid::now_v7(),
+                false,
+            )
+            .unwrap();
+            let declaration = declarations.pop().unwrap();
+            assert!(declarations.is_empty(), "{name}");
+            assert_eq!(declaration.url, url, "{name}");
+            assert_eq!(declaration.commits, std::slice::from_ref(&wanted), "{name}");
+            assert_eq!(declaration.bundle, upload.pop(), "{name}");
+            assert!(upload.is_empty(), "{name}");
+            declaration.bundle.map(|manifest| {
+                let path = spool.join("bundle-0");
+                let bytes = fs::read(&path).unwrap();
+                assert_eq!(manifest.length, bytes.len() as u64, "{name}");
+                assert_eq!(
+                    manifest.sha256,
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    "{name}"
+                );
+                assert_eq!(
+                    git(&cache, &["bundle", "list-heads", text(&path).unwrap()]).unwrap(),
+                    format!("{wanted} refs/ck-motor/dep/{wanted}"),
+                    "{name}"
+                );
+                (prerequisites(&path), bytes.len())
+            })
+        };
+
+        let absent = "a".repeat(40);
+        for (name, held) in [
+            ("ancestor", vec![&base]),
+            ("diverged", vec![&diverged]),
+            ("several", vec![&absent, &treeless, &diverged, &base]),
+        ] {
+            let (prerequisites, length) = bundle(name, true, held).unwrap();
+            assert_eq!(prerequisites, std::slice::from_ref(&base), "{name}");
+            assert!(length < large.len() / 20, "{name}: {length} bytes");
+        }
+        assert!(
+            bundle("contained", true, vec![&descendant]).is_none(),
+            "the runner already has the commit behind the one it holds"
+        );
+        for (name, deltas, held) in [
+            ("nothing-held", true, vec![]),
+            ("unknown-commit", true, vec![&absent]),
+            ("tree-missing-here", true, vec![&treeless]),
+            ("old-runner", false, vec![&base]),
+            ("old-runner-contained", false, vec![&descendant]),
+        ] {
+            let (prerequisites, length) = bundle(name, deltas, held).unwrap();
+            assert!(prerequisites.is_empty(), "{name}: {prerequisites:?}");
+            assert!(length > large.len(), "{name}: {length} bytes");
+        }
     }
 
     #[test]
@@ -3284,7 +3535,15 @@ mod tests {
         fs::write(sibling.join("Cargo.lock"), "invalid later lockfile").unwrap();
         let motor_cache = crate::git_dependency_cache::Cache::new(&spool);
         let (_, dependencies, upload) = snapshots
-            .transfer_bundles(Uuid::now_v7(), &[], Some(&[]), &motor_cache, false, true)
+            .transfer_bundles(
+                Uuid::now_v7(),
+                &[],
+                Some(&[]),
+                false,
+                &motor_cache,
+                false,
+                true,
+            )
             .unwrap();
         assert_eq!(dependencies.len(), 1, "sibling dependency was not declared");
         assert_eq!(dependencies[0].url, url);
@@ -3302,7 +3561,15 @@ mod tests {
             commits: vec![commit],
         }];
         let (_, dependencies, _) = snapshots
-            .transfer_bundles(Uuid::now_v7(), &[], Some(&held), &motor_cache, false, true)
+            .transfer_bundles(
+                Uuid::now_v7(),
+                &[],
+                Some(&held),
+                false,
+                &motor_cache,
+                false,
+                true,
+            )
             .unwrap();
         assert!(dependencies[0].bundle.is_none());
     }
@@ -3355,6 +3622,7 @@ mod tests {
             &snapshots.git_dependencies,
             &snapshots.tip_only_dependencies,
             Some(&[]),
+            false,
             &home,
             &crate::git_dependency_cache::Cache::new(&scratch),
             &snapshots.spool.0,
@@ -3432,7 +3700,7 @@ mod tests {
         let id = Uuid::now_v7();
         let motor_cache = crate::git_dependency_cache::Cache::new(&scratch);
         let (workspace, dependencies, upload) = snapshots
-            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false, true)
+            .transfer_bundles(id, &[], Some(&[]), false, &motor_cache, false, true)
             .unwrap();
         assert_eq!(workspace.len(), 1);
         assert_eq!(dependencies.len(), 1);
@@ -3460,7 +3728,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, spool.join("dependency-98.git")).unwrap();
 
         let (workspace, dependencies, upload) = snapshots
-            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false, true)
+            .transfer_bundles(id, &[], Some(&[]), false, &motor_cache, false, true)
             .expect("a second transfer must regenerate the job's bundles");
         assert_eq!(workspace.len(), 1);
         assert_eq!(dependencies.len(), 1);
@@ -3492,7 +3760,7 @@ mod tests {
         snapshots.tip_only_dependencies.insert((url.into(), commit));
         for (fill_tip, uploads) in [(true, 2), (false, 1)] {
             let (_, dependencies, upload) = snapshots
-                .transfer_bundles(id, &[], Some(&[]), &motor_cache, false, fill_tip)
+                .transfer_bundles(id, &[], Some(&[]), false, &motor_cache, false, fill_tip)
                 .unwrap();
             assert_eq!(upload.len(), uploads, "{fill_tip}");
             assert_eq!(dependencies.len(), uploads - 1, "{fill_tip}");

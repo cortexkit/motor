@@ -169,6 +169,7 @@ impl Boat {
                             return_chunked: false,
                             queue_move: false,
                             sibling_paths: false,
+                            dependency_deltas: false,
                         },
                     )
                     .await

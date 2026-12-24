@@ -44,6 +44,7 @@ pub fn runner_hello(
         return_chunked: config.supports_returns(),
         queue_move: config.supports_queue_move(),
         sibling_paths: config.sibling_snapshot_mode(),
+        dependency_deltas: true,
         protocol_version: PROTOCOL_VERSION,
         started,
         default_branch_tip: default_branch_tip && !config.per_job,

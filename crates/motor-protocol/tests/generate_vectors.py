@@ -137,6 +137,8 @@ def main():
         "hello-queue-move": {"type": "hello", "protocol_version": 1,
                              "queue_move": True, "platforms": ["windows"],
                              "job_vm_memory_mib": 16384},
+        "hello-dependency-deltas": {"type": "hello", "protocol_version": 1,
+                                    "dependency_deltas": True},
         "have": {"type": "have", "repositories": [
             {"repository": REPO, "commits": [COMMIT, TIP]},
             {"repository": SIBLING, "commits": [SIBLING_COMMIT]}]},

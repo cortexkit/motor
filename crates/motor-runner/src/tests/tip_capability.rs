@@ -10,6 +10,7 @@ async fn connect_tip(socket: &Path, capable: bool) -> UnixStream {
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
+            dependency_deltas: false,
             protocol_version: PROTOCOL_VERSION,
             started: true,
             default_branch_tip: true,
@@ -24,11 +25,13 @@ async fn connect_tip(socket: &Path, capable: bool) -> UnixStream {
     if let Frame::Hello {
         return_paths,
         return_chunked,
+        dependency_deltas,
         ..
     } = &mut expected
     {
         *return_paths = true;
         *return_chunked = true;
+        *dependency_deltas = true;
     }
     assert_eq!(read_next(&mut stream).await, expected);
     stream

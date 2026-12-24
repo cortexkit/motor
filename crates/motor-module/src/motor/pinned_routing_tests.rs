@@ -73,6 +73,7 @@ impl Connector for DirectPeer {
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,
+                        dependency_deltas: false,
                     },
                 )
                 .await
