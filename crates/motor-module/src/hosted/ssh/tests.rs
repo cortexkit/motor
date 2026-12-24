@@ -1,6 +1,25 @@
 use super::*;
 use cortexkit_test_support::ScratchDir;
-use tokio::net::TcpListener;
+use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+fn runtime(key: &SigningKey) -> Runtime {
+    Runtime::new(&cortexkit_test_support::scratch_root(), key).unwrap()
+}
+async fn tunnel(lease: &Lease, key: &SigningKey) -> Pipe {
+    connect_runtime(
+        Uuid::nil(),
+        lease,
+        runtime(key),
+        Command::new(ssh_program()),
+    )
+    .await
+    .unwrap()
+}
+async fn soon<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
+}
 
 pub(crate) struct Sshd {
     _scratch: ScratchDir,
@@ -16,13 +35,10 @@ impl Sshd {
         let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
             .unwrap();
         let host = scratch.join("host");
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(
-            &host,
-            key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
-        )
-        .unwrap();
-        fs::set_permissions(&host, fs::Permissions::from_mode(0o600)).unwrap();
+        create_private_file(&host)
+            .unwrap()
+            .write_all(key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes())
+            .unwrap();
         let user = String::from_utf8(
             std::process::Command::new("id")
                 .arg("-un")
@@ -116,21 +132,21 @@ impl Sshd {
 
 #[test]
 fn lease_identity_is_private_and_removed_on_drop_and_failure() {
-    use std::os::unix::fs::PermissionsExt;
-    let runtime = Runtime::new(&SigningKey::from_bytes(&[9; 32])).unwrap();
+    let runtime = runtime(&SigningKey::from_bytes(&[9; 32]));
     let root = runtime.root.clone();
-    assert_eq!(
-        fs::metadata(&root).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    assert_eq!(
-        fs::metadata(root.join("identity"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join("identity")), 0o600);
+    }
+    #[cfg(windows)]
+    {
+        subc_os::windows_acl::verify_private_dir(&root).unwrap();
+        let identity = File::open(root.join("identity")).unwrap();
+        subc_os::windows_acl::verify_owner_only(&identity).unwrap();
+    }
     let identity = ssh_key::PrivateKey::read_openssh_file(&root.join("identity")).unwrap();
     assert_eq!(
         identity.public_key().key_data().ed25519().unwrap().as_ref(),
@@ -143,7 +159,6 @@ fn lease_identity_is_private_and_removed_on_drop_and_failure() {
 
 #[tokio::test]
 async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
-    use tokio::io::AsyncWriteExt;
     let server = Sshd::new().await;
     let key = SigningKey::from_bytes(&[5; 32]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -156,11 +171,8 @@ async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
         socket.read_exact(&mut bytes).await.unwrap();
         socket.write_all(&bytes).await.unwrap();
     });
-    let runtime = Runtime::new(&key).unwrap();
-    let root = runtime.root.clone();
-    let mut pipe = connect_runtime(Uuid::nil(), &lease, runtime, Command::new("ssh"))
-        .await
-        .unwrap();
+    let mut pipe = tunnel(&lease, &key).await;
+    let root = pipe._runtime.root.clone();
     pipe.write_all(b"echo").await.unwrap();
     let mut bytes = [0; 4];
     pipe.read_exact(&mut bytes).await.unwrap();
@@ -171,15 +183,156 @@ async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
     let wrong = Sshd::new().await;
     let mut lease = lease;
     lease.ssh.as_mut().unwrap().host_key = wrong.host_key.clone();
-    let runtime = Runtime::new(&key).unwrap();
+    let runtime = runtime(&key);
     let root = runtime.root.clone();
+    let asked = std::time::Instant::now();
     assert_eq!(
-        connect_runtime(Uuid::nil(), &lease, runtime, Command::new("ssh"))
+        connect_runtime(Uuid::nil(), &lease, runtime, Command::new(ssh_program()))
             .await
             .err(),
         Some(Error::SshKey)
     );
+    assert!(
+        asked.elapsed() < LOGIN_LIMIT / 2,
+        "a wrong key is reported at once"
+    );
     assert!(!root.exists());
+}
+
+#[tokio::test]
+async fn private_folder_may_have_spaces_quotes_and_a_percent_sign_in_its_path() {
+    let server = Sshd::new().await;
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    server.authorize(&key, port);
+    let parent = ScratchDir::new("boat-temp");
+    let parent = parent.join("Ana O'Brien Pérez 100%");
+    fs::create_dir(&parent).unwrap();
+    let runtime = Runtime::new(&parent, &key).unwrap();
+    connect_runtime(
+        Uuid::nil(),
+        &server.lease(port),
+        runtime,
+        Command::new(ssh_program()),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ending_the_input_keeps_the_replies_and_a_finished_connection_logs_nothing() {
+    let logs = crate::logging::Captured::default();
+    let _guard = crate::logging::scoped(logs.clone());
+    let server = Sshd::new().await;
+    let key = SigningKey::from_bytes(&[3; 32]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    server.authorize(&key, port);
+    let mut pipe = tunnel(&server.lease(port), &key).await;
+    let (mut far, _) = listener.accept().await.unwrap();
+    pipe.write_all(b"request").await.unwrap();
+    pipe.shutdown().await.unwrap();
+    assert_eq!(
+        pipe.write(b"more").await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    let mut request = Vec::new();
+    soon(
+        "the far end must see the end",
+        far.read_to_end(&mut request),
+    )
+    .await
+    .unwrap();
+    assert_eq!(request, b"request");
+    far.write_all(b"reply").await.unwrap();
+    drop(far);
+    let mut reply = Vec::new();
+    soon("the reply must arrive", pipe.read_to_end(&mut reply))
+        .await
+        .unwrap();
+    assert_eq!(reply, b"reply");
+    // The task that owns ssh ends, and drops its receiver, once it has decided
+    // whether to log.
+    soon("ssh must end", pipe.close.as_mut().unwrap().closed()).await;
+    assert!(!logs.text().contains("SSH tunnel ended"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn refused_forward_ends_the_connection_at_once_and_logs_the_cause() {
+    let logs = crate::logging::Captured::default();
+    let _guard = crate::logging::scoped(logs.clone());
+    let server = Sshd::new().await;
+    let key = SigningKey::from_bytes(&[2; 32]);
+    server.authorize(&key, 9);
+    let mut pipe = tunnel(&server.lease(10), &key).await;
+    let asked = std::time::Instant::now();
+    assert_eq!(
+        soon("the refusal must arrive", pipe.read(&mut [0; 1]))
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(asked.elapsed() < LOGIN_LIMIT / 2);
+    let line = logged(&logs, "SSH tunnel ended").await;
+    assert!(line.contains("administratively prohibited"), "{line}");
+}
+
+#[tokio::test]
+async fn a_full_upload_waits_for_the_network_and_does_not_hold_up_replies() {
+    const UPLOAD: usize = 64 << 20;
+    let server = Sshd::new().await;
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    server.authorize(&key, port);
+    let pipe = tunnel(&server.lease(port), &key).await;
+    let (mut far, _) = listener.accept().await.unwrap();
+    let (mut output, mut input) = tokio::io::split(pipe);
+    let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = written.clone();
+    let mut upload = tokio::spawn(async move {
+        let block = vec![7; 64 << 10];
+        while count.load(std::sync::atomic::Ordering::SeqCst) < UPLOAD {
+            input.write_all(&block).await.unwrap();
+            count.fetch_add(block.len(), std::sync::atomic::Ordering::SeqCst);
+        }
+        input.shutdown().await.unwrap();
+        input
+    });
+    // The far end reads nothing yet, so the upload must come to a halt.
+    let mut before = 0;
+    soon("the upload must halt", async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = written.load(std::sync::atomic::Ordering::SeqCst);
+            if now > 0 && now == before {
+                break;
+            }
+            before = now;
+        }
+    })
+    .await;
+    assert!(before < UPLOAD, "writes are held back, not collected");
+    far.write_all(b"reply").await.unwrap();
+    let mut reply = [0; 5];
+    soon(
+        "replies pass a halted upload",
+        output.read_exact(&mut reply),
+    )
+    .await
+    .unwrap();
+    assert_eq!(&reply, b"reply");
+    let mut received = 0;
+    let mut block = vec![0; 1 << 20];
+    soon("the upload must go on", async {
+        while let n @ 1.. = far.read(&mut block).await.unwrap() {
+            received += n;
+        }
+    })
+    .await;
+    soon("the upload must end", &mut upload).await.unwrap();
+    assert_eq!(received, UPLOAD);
 }
 
 #[test]
@@ -199,7 +352,7 @@ fn cloud_boat_requester_openssh_public_key_matches_client_identity() {
         .collect::<Vec<_>>()
         .try_into()
         .unwrap();
-    let runtime = Runtime::new(&SigningKey::from_bytes(&seed)).unwrap();
+    let runtime = runtime(&SigningKey::from_bytes(&seed));
     let identity = ssh_key::PrivateKey::read_openssh_file(&runtime.root.join("identity")).unwrap();
     assert_eq!(
         identity.public_key().to_openssh().unwrap(),
@@ -207,28 +360,39 @@ fn cloud_boat_requester_openssh_public_key_matches_client_identity() {
     );
 }
 
-/// Opens a tunnel through a fake ssh that runs `script`, with `$DIR` set to
-/// the tunnel's private folder. The test holds the far end of the forward.
-async fn fake_tunnel(job: Uuid, script: &str) -> (Pipe, UnixStream, PathBuf) {
-    let runtime = Runtime::new(&SigningKey::from_bytes(&[6; 32])).unwrap();
-    let root = runtime.root.clone();
-    let listener = tokio::net::UnixListener::bind(root.join("forward")).unwrap();
+fn lease_to(job: Uuid) -> Lease {
     let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
         .unwrap()
         .public_key()
         .to_openssh()
         .unwrap();
-    let lease = serde_json::from_value(serde_json::json!({
+    serde_json::from_value(serde_json::json!({
         "provider":"boat", "ssh":{"endpoint":"192.0.2.7:2222","host_key":key,"user":"boatuser"}, "runner_port":7000,
         "lease_id":"fixture", "job_id":job, "placement":{"host":"boat:test", "vm":"test"},
         "job_token":"unused", "token_expires_at_ms":u64::MAX, "max_s":30,"reserved_vcpu_ms":60000
     }))
-    .unwrap();
+    .unwrap()
+}
+
+/// Opens a tunnel through a fake ssh that reports its login and runs `script`,
+/// with `$DIR` set to the tunnel's private folder. The script's input and
+/// output are the far end of the connection.
+#[cfg(unix)]
+async fn fake_tunnel(job: Uuid, script: &str) -> (Pipe, PathBuf) {
+    let runtime = runtime(&SigningKey::from_bytes(&[6; 32]));
+    let root = runtime.root.clone();
     let mut ssh = Command::new("/bin/sh");
-    ssh.env("DIR", &root).args(["-c", script, "ssh"]);
-    let pipe = connect_runtime(job, &lease, runtime, ssh).await.unwrap();
-    let (far, _) = listener.accept().await.unwrap();
-    (pipe, far, root)
+    ssh.env("DIR", &root)
+        .arg("-c")
+        .arg(format!(
+            r#"echo "Authenticated to 192.0.2.7 ([192.0.2.7]:2222) using \"publickey\"." >&2
+            {script}"#
+        ))
+        .arg("ssh");
+    let pipe = connect_runtime(job, &lease_to(job), runtime, ssh)
+        .await
+        .unwrap();
+    (pipe, root)
 }
 
 async fn logged(logs: &crate::logging::Captured, expected: &str) -> String {
@@ -244,6 +408,7 @@ async fn logged(logs: &crate::logging::Captured, expected: &str) -> String {
     .unwrap_or_else(|_| panic!("no {expected:?} in {}", logs.text()))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn lost_tunnel_logs_its_exit_and_last_error_without_blocking_on_stderr() {
     let logs = crate::logging::Captured::default();
@@ -254,13 +419,17 @@ async fn lost_tunnel_logs_its_exit_and_last_error_without_blocking_on_stderr() {
         // Far more error output than a pipe holds. An unread pipe would keep
         // this ssh from ever reaching its exit, which it does once "written"
         // or the whole folder is gone.
-        let (mut pipe, far, root) = fake_tunnel(
+        let (mut pipe, root) = fake_tunnel(
             job,
             r#"yes "debug noise" | head -c 1000000 >&2
             touch "$DIR/written"
             while [ -e "$DIR/written" ]; do sleep 0.02; done
+            exec >&-
+            sleep 0.1
             echo "Load key $DIR/identity: boatuser@192.0.2.7 port 2222:" \
                 "Timeout, server 192.0.2.7 not responding." >&2
+            echo "Transferred: sent 3616, received 3272 bytes, in 1.9 seconds" >&2
+            echo "Bytes per second: sent 1872.7, received 1694.6" >&2
             exit 255"#,
         )
         .await;
@@ -273,7 +442,6 @@ async fn lost_tunnel_logs_its_exit_and_last_error_without_blocking_on_stderr() {
         .expect("ssh must not block on its error output");
         assert!(!logs.text().contains(&job.to_string()));
         fs::remove_file(root.join("written")).unwrap();
-        drop(far);
         assert_eq!(pipe.read(&mut [0; 1]).await.unwrap(), 0);
         let held = (!drop_pipe_first).then_some(pipe);
         let line = logged(&logs, &job.to_string()).await;
@@ -291,11 +459,12 @@ async fn lost_tunnel_logs_its_exit_and_last_error_without_blocking_on_stderr() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn closing_the_tunnel_stops_ssh_without_a_log_line() {
     let logs = crate::logging::Captured::default();
     let _guard = crate::logging::scoped(logs.clone());
-    let (pipe, _far, root) = fake_tunnel(
+    let (pipe, root) = fake_tunnel(
         Uuid::now_v7(),
         r#"echo $$ > "$DIR/pid.tmp"; mv "$DIR/pid.tmp" "$DIR/pid"; exec sleep 600"#,
     )
@@ -327,4 +496,111 @@ async fn closing_the_tunnel_stops_ssh_without_a_log_line() {
     .await
     .expect("closing the tunnel must stop ssh");
     assert!(!logs.text().contains("SSH tunnel ended"), "{}", logs.text());
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn ssh_that_never_logs_in_is_given_up_after_the_limit() {
+    let runtime = runtime(&SigningKey::from_bytes(&[8; 32]));
+    let root = runtime.root.clone();
+    let mut ssh = Command::new("/bin/sh");
+    ssh.args(["-c", "exec sleep 600", "ssh"]);
+    let asked = tokio::time::Instant::now();
+    let job = Uuid::nil();
+    assert_eq!(
+        connect_runtime(job, &lease_to(job), runtime, ssh)
+            .await
+            .err(),
+        Some(Error::Connect)
+    );
+    assert_eq!(asked.elapsed().as_secs(), LOGIN_LIMIT.as_secs());
+    assert!(!root.exists());
+}
+
+#[tokio::test]
+async fn a_missing_ssh_program_is_a_failed_connection_and_named_in_the_log() {
+    let logs = crate::logging::Captured::default();
+    let _guard = crate::logging::scoped(logs.clone());
+    let runtime = runtime(&SigningKey::from_bytes(&[8; 32]));
+    let ssh = Command::new(runtime.root.join("no-ssh-here"));
+    let job = Uuid::now_v7();
+    assert_eq!(
+        connect_runtime(job, &lease_to(job), runtime, ssh)
+            .await
+            .err(),
+        Some(Error::Connect)
+    );
+    let line = logged(&logs, &job.to_string()).await;
+    assert!(line.contains("ssh could not be started"), "{line}");
+    assert!(!line.contains("no-ssh-here"), "{line}");
+}
+
+#[test]
+fn windows_ssh_comes_from_the_search_path_then_windows_then_git() {
+    let scratch = ScratchDir::new("boat-find-ssh");
+    let program = |path: &[&str]| {
+        let file = path.iter().fold(scratch.to_path_buf(), |p, s| p.join(s));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "").unwrap();
+        file
+    };
+    let folder = |file: &Path| file.parent().unwrap().to_owned();
+    let system = scratch.join("Windows");
+    let empty = scratch.join("empty");
+    let git = program(&["Git", "cmd", "git.exe"]);
+    let inner_git = program(&["Git", "mingw64", "bin", "git.exe"]);
+    let path = [empty.clone(), folder(&git)];
+    assert_eq!(find_windows_ssh(&path, Some(&system)), None);
+    let beside_git = program(&["Git", "usr", "bin", "ssh.exe"]);
+    assert_eq!(
+        find_windows_ssh(&path, Some(&system)),
+        Some(beside_git.clone())
+    );
+    assert_eq!(
+        find_windows_ssh(&[folder(&inner_git)], None),
+        Some(beside_git)
+    );
+    let windows = program(&["Windows", "System32", "OpenSSH", "ssh.exe"]);
+    assert_eq!(find_windows_ssh(&path, Some(&system)), Some(windows));
+    let own = program(&["own", "ssh.exe"]);
+    let path = ["relative".into(), empty, folder(&git), folder(&own)];
+    assert_eq!(find_windows_ssh(&path, Some(&system)), Some(own));
+}
+
+#[test]
+fn log_line_names_the_cause_without_any_part_of_the_private_folders_path() {
+    let secrets = Secrets {
+        folder: "motor-boat-abc".into(),
+        host: Ipv4Addr::new(192, 0, 2, 7),
+        port: "2222".into(),
+        user: "boatuser".into(),
+    };
+    let ended = "Transferred: sent 1, received 1 bytes, in 1.9 seconds\r\n\
+                 Bytes per second: sent 1.0, received 1.0\r\n";
+    for (printed, expected) in [
+        ("", "no error output"),
+        (
+            "Authenticated to 192.0.2.7 ([192.0.2.7]:2222) using \"publickey\".\r\n",
+            "no error output",
+        ),
+        (
+            "Connection to 192.0.2.7 closed by remote host.\r\n",
+            "Connection to *** closed by remote host.",
+        ),
+        (
+            "channel 0: open failed: connect failed: Connection refused\r\n\
+             stdio forwarding failed\r\n",
+            "channel 0: open failed: connect failed: Connection refused",
+        ),
+        (
+            "Load key \"C:/Users/Ana Maria P\\303\\251rez/AppData/Local/Temp/motor-boat-abc/identity\": Permission denied\r\n",
+            "Load key *** Permission denied",
+        ),
+        (
+            "Load key \"C:\\\\Users\\\\Ana Maria Perez\\\\Temp\\\\motor-boat-abc\\\\identity\": bad permissions\r\n",
+            "Load key *** bad permissions",
+        ),
+    ] {
+        assert_eq!(secrets.last_line(&format!("{printed}{ended}")), expected);
+    }
 }
