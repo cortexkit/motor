@@ -1177,7 +1177,9 @@ mod tests {
                 .split_whitespace()
                 .skip_while(|word| *word != "serve")
                 .skip(1)
-                .map(|word| word.replace("%i", "e2e"))
+                // systemd removes the quotes around an argument, as around the
+                // Boat unit's '*'.
+                .map(|word| word.trim_matches('\'').replace("%i", "e2e"))
                 .collect();
             let flags: Vec<usize> = flagged
                 .iter()
