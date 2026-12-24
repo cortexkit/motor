@@ -1140,7 +1140,7 @@ when the budget expired before ck-motor returned. If ck-motor cannot requeue
 the job or read the saved request or snapshot, it ends `lost_to_restart` and
 can be resubmitted safely. A job that may have started is never sent again.
 If `ck motor run` loses its connection because
-ck-motor restarted, it waits up to 60 seconds for ck-motor to return and
+ck-motor restarted, it waits up to 10 minutes for ck-motor to return and
 reattaches. If that fails, it prints the attach command.
 
 A hosted job on any platform also goes back to the queue when its upload is cut

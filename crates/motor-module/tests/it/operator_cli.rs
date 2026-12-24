@@ -531,6 +531,9 @@ struct PlacementClient {
     unknown_job: bool,
     pause_on_close: bool,
     eof_on_close: bool,
+    attach_outage: Option<Duration>,
+    first_attach: std::sync::OnceLock<tokio::time::Instant>,
+    first_retry: std::sync::OnceLock<Duration>,
 }
 
 impl PlacementClient {
@@ -550,6 +553,9 @@ impl PlacementClient {
             unknown_job: false,
             pause_on_close: false,
             eof_on_close: false,
+            attach_outage: None,
+            first_attach: std::sync::OnceLock::new(),
+            first_retry: std::sync::OnceLock::new(),
         }
     }
 
@@ -624,8 +630,20 @@ impl ExecClient for PlacementClient {
         job_id: Uuid,
         secret: &str,
     ) -> Result<Box<dyn RecordStream>, SubmitError> {
-        self.attaches.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.attaches.fetch_add(1, Ordering::SeqCst);
         self.secrets.lock().unwrap().push(secret.into());
+        let started = self.first_attach.get_or_init(tokio::time::Instant::now);
+        if let Some(outage) = self.attach_outage {
+            if attempt == 0 {
+                return std::future::pending().await;
+            }
+            self.first_retry.get_or_init(|| started.elapsed());
+            if started.elapsed() < outage {
+                return Err(SubmitError::CapabilityUnavailable(
+                    "daemon restarting".into(),
+                ));
+            }
+        }
         self.resolve()?;
         let job_id = if self.unknown_job {
             Uuid::now_v7()
@@ -1206,7 +1224,7 @@ async fn cli_attach_and_status_wait_for_a_capability_claimant() {
 }
 
 #[tokio::test]
-async fn cli_capability_gap_is_bounded_and_keeps_the_refused_exit_code() {
+async fn cli_capability_gap_is_bounded_for_attach_and_status() {
     let f = Fixture::new(Cut::None, 28).await;
     let daemon = Daemon::start(&f, direct_config(&f)).await;
     tokio::time::pause();
@@ -1228,16 +1246,34 @@ async fn cli_capability_gap_is_bounded_and_keeps_the_refused_exit_code() {
             &mut interrupts,
         )
         .await;
-        assert_eq!(code, cli::EXIT_REFUSED);
-        assert!((Duration::from_secs(60)..Duration::from_millis(60_010)).contains(&start.elapsed()));
+        let (bound, attempt_limit) = if status {
+            assert_eq!(code, cli::EXIT_REFUSED);
+            assert!(terminal.text("err").contains("capability_unprovided"));
+            (Duration::from_secs(60), 40)
+        } else {
+            assert_eq!(code, cli::EXIT_UNKNOWN);
+            assert!(terminal
+                .text("err")
+                .contains("timed out waiting for ck-motor"));
+            assert!(terminal
+                .text("err")
+                .contains("reattach with `ck motor attach"));
+            (Duration::from_secs(600), 310)
+        };
+        assert!((bound..bound + Duration::from_millis(10)).contains(&start.elapsed()));
         let attempts =
             client.attaches.load(Ordering::SeqCst) + client.statuses.load(Ordering::SeqCst);
-        assert!(attempts > 2 && attempts < 40, "{attempts} attempts");
+        assert!(
+            attempts > 2 && attempts < attempt_limit,
+            "{attempts} attempts"
+        );
         assert_eq!(
-            terminal.text("err").matches("waiting for ck-motor").count(),
+            terminal
+                .text("err")
+                .matches(": waiting for ck-motor")
+                .count(),
             1
         );
-        assert!(terminal.text("err").contains("capability_unprovided"));
         assert!(!terminal.text("err").contains("not-disclosed"));
         assert_eq!(terminal.text("out"), "");
     }
@@ -1290,6 +1326,42 @@ async fn cli_run_reattaches_without_resubmitting_or_reprinting_output() {
         .iter()
         .all(|seen| seen == secret.trim()));
     assert!(!terminal.text("err").contains(secret.trim()));
+}
+
+#[tokio::test]
+async fn cli_run_reattaches_after_a_95_second_outage_and_a_hanging_attempt() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let daemon = Daemon::start(&f, direct_config(&f)).await;
+    daemon.bind(DIRECT_CHANNEL, direct()).await;
+    daemon.bind(OTHER_DIRECT_CHANNEL, direct()).await;
+    let mut client = PlacementClient::new(daemon, 0);
+    client.pause_on_close = true;
+    client.attach_outage = Some(Duration::from_secs(95));
+    let terminal = Terminal::default();
+    let path = f.scratch.join("restart-reattach.key");
+    let (_tx, mut interrupts) = mpsc::channel(1);
+    let code = cli::drive_run(
+        &client,
+        &timed(&f, "printf 'first\\n'; exit 17", 60),
+        Some(cli::SecretFile::create(&path).unwrap()),
+        &mut Side("out", terminal.clone()),
+        &mut Side("err", terminal.clone()),
+        &mut interrupts,
+    )
+    .await;
+    let errors = terminal.text("err");
+    assert_eq!(code, 17, "{errors}");
+    assert_eq!(client.runs.load(Ordering::SeqCst), 1);
+    assert!(client.attaches.load(Ordering::SeqCst) > 2);
+    let first_retry = client.first_retry.get().unwrap();
+    assert!((Duration::from_secs(15)..Duration::from_secs(16)).contains(first_retry));
+    assert_eq!(terminal.text("out"), "first\n");
+    assert_eq!(
+        errors
+            .matches("ck motor run: waiting for ck-motor (up to 10 min); the job goes on")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1367,10 +1439,12 @@ async fn cli_run_reattach_gap_times_out_with_the_saved_attach_command() {
     assert_eq!(code, cli::EXIT_UNKNOWN);
     assert_eq!(client.runs.load(Ordering::SeqCst), 1);
     assert!(client.attaches.load(Ordering::SeqCst) > 2);
+    let elapsed = client.first_attach.get().unwrap().elapsed();
+    assert!((Duration::from_secs(600)..Duration::from_millis(600_010)).contains(&elapsed));
     let errors = terminal.text("err");
     assert!(errors.contains("reattach with `ck motor attach "));
     assert!(errors.contains(&format!("--secret-file '{}'", path.display())));
-    assert_eq!(errors.matches("waiting for ck-motor").count(), 1);
+    assert_eq!(errors.matches(": waiting for ck-motor").count(), 1);
     assert!(!errors.contains(fs::read_to_string(path).unwrap().trim()));
 }
 

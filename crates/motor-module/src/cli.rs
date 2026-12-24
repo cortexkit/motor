@@ -42,6 +42,7 @@ use queue_display::{linux_lease_wait, QueueDisplay};
 mod queue_display;
 #[cfg(test)]
 mod queue_tests;
+mod reattach;
 mod records;
 #[cfg(test)]
 mod return_tests;
@@ -101,7 +102,7 @@ built locally (bad arguments or a local problem such as the checkout or git),
 nothing submitted; retrying without a change will not help.
 
 Ctrl-C or SIGTERM cancels the job and waits for its outcome; a second one stops
-waiting. If the route closes, run tries to reattach for up to 60 seconds without
+waiting. If the route closes, run tries to reattach for up to 10 minutes without
 resubmitting the job. The job keeps running until it ends or its timeout stops it.
 Save the one-time job ID printed on stderr and the secret file path, or use
 --secret-file. By default, the secret is saved in ck-motor's private data
@@ -1116,6 +1117,8 @@ async fn drive_run_with_secret_directory<C: ExecClient + ?Sized>(
             secret_for_attach: None,
             default_secret_directory,
             default_secret_file: None,
+            initial_recovery: None,
+            attach_secret_path: None,
         },
         out,
         err,
@@ -1137,6 +1140,20 @@ struct Session {
     secret_for_attach: Option<String>,
     default_secret_directory: Option<PathBuf>,
     default_secret_file: Option<PathBuf>,
+    initial_recovery: Option<reattach::Wait>,
+    attach_secret_path: Option<PathBuf>,
+}
+
+impl Session {
+    fn reattach_hint(&self, job_id: Option<Uuid>, name: &str, err: &mut dyn Write) {
+        let path = self.attach_secret_path.as_deref().or_else(|| {
+            self.secret_file
+                .as_ref()
+                .filter(|file| !file.is_default)
+                .map(|file| file.path.as_path())
+        });
+        reattach_hint(job_id, path, name, err);
+    }
 }
 
 /// Reattach, typing in the secret through `stdin` when no default file exists.
@@ -1149,12 +1166,11 @@ pub async fn drive_attach_with_stdin<C: ExecClient + ?Sized>(
     interrupts: &mut mpsc::Receiver<()>,
 ) -> u8 {
     let found = local_reattach_secret(args.job_id, args.secret_file.as_deref(), stdin);
-    let default_secret_file = found.default_file.clone();
     drive_attach_inner(
         client,
         args,
         found,
-        default_secret_file,
+        reattach::Wait::new(),
         out,
         err,
         interrupts,
@@ -1175,7 +1191,16 @@ pub async fn drive_attach<C: ExecClient + ?Sized>(
         default_file: None,
         saved_file: None,
     };
-    drive_attach_inner(client, args, found, None, out, err, interrupts).await
+    drive_attach_inner(
+        client,
+        args,
+        found,
+        reattach::Wait::new(),
+        out,
+        err,
+        interrupts,
+    )
+    .await
 }
 
 /// The lookup `ck motor attach` and `ck motor cancel` share: the file an
@@ -1257,11 +1282,12 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
     client: &C,
     args: &AttachArgs,
     found: ReattachSecret,
-    default_secret_file: Option<PathBuf>,
+    mut recovery: reattach::Wait,
     out: &mut dyn Write,
     err: &mut dyn Write,
     interrupts: &mut mpsc::Receiver<()>,
 ) -> u8 {
+    let default_secret_file = found.default_file;
     if args.status {
         return match wait_for_motor(|| client.status_json(args.job_id, &found.secret), err).await {
             Ok(value) => {
@@ -1295,9 +1321,12 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
             Err(failure) => attach_failure(failure, "attach", err),
         };
     }
-    let stream = match wait_for_motor(|| client.attach(args.job_id, &found.secret), err).await {
+    let stream = match recovery
+        .retry(|| client.attach(args.job_id, &found.secret), "attach", err)
+        .await
+    {
         Ok(stream) => stream,
-        Err(failure) => return attach_failure(failure, "attach", err),
+        Err(failure) => return initial_reattach_failure(failure, args, &recovery, err),
     };
     consume(
         client,
@@ -1314,19 +1343,38 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
             ),
             files_copied: None,
             job_id: Some(args.job_id),
-            // A typed-in secret cannot be adopted: the plaintext would then
-            // override what the caller proved it knows.
-            secret: found.default_file.is_none().then(|| found.secret.clone()),
+            // Reuse the same caller-provided credential, not stream metadata.
+            secret: Some(found.secret),
             secret_file: found.saved_file,
             secret_for_attach: None,
             default_secret_directory: None,
             default_secret_file,
+            initial_recovery: recovery.announced.then_some(recovery),
+            attach_secret_path: args.secret_file.clone(),
         },
         out,
         err,
         interrupts,
     )
     .await
+}
+
+fn initial_reattach_failure(
+    failure: SubmitError,
+    args: &AttachArgs,
+    recovery: &reattach::Wait,
+    err: &mut dyn Write,
+) -> u8 {
+    let code = attach_failure(failure, "attach", err);
+    if code == EXIT_UNKNOWN && Instant::now() >= recovery.deadline {
+        reattach_hint(
+            Some(args.job_id),
+            args.secret_file.as_deref(),
+            "attach",
+            err,
+        );
+    }
+    code
 }
 
 /// Report a failed reattach or cancel under `name` (`attach` or `cancel`).
@@ -1510,8 +1558,7 @@ async fn consume<C: ExecClient + ?Sized>(
     let mut hosted_placement_pending = false;
     let mut received = false;
     let mut last_output_seq = None;
-    let mut recovery_deadline: Option<Instant> = None;
-    let mut recovery_announced = false;
+    let mut recovery = session.initial_recovery.take();
     let mut cancel_wanted = false;
     let mut cancel_sent = false;
     let mut queue_display = QueueDisplay::new(name == "run" && client.offer_gate_spill());
@@ -1530,7 +1577,7 @@ async fn consume<C: ExecClient + ?Sized>(
                 tokio::time::timeout(Duration::from_secs(2), client.status(job_id.unwrap(), session.secret.as_deref().unwrap())).await
             // Hosted placement happens before Accepted, but the initial progress
             // record already gives the CLI the job's ID and secret.
-            }, if name == "run" && (admitted || hosted_placement_pending) && job_id.is_some() && session.secret.is_some() && !queue_display.started && recovery_deadline.is_none() => {
+            }, if name == "run" && (admitted || hosted_placement_pending) && job_id.is_some() && session.secret.is_some() && !queue_display.started && recovery.is_none() => {
                 if let Ok(Ok(status)) = status {
                     // Before Accepted, only show a wait reported by ck-motor itself.
                     if admitted || status.waiting_on.as_deref().is_some_and(|waiting| {
@@ -1558,28 +1605,28 @@ async fn consume<C: ExecClient + ?Sized>(
         };
         let route_lost = match &next {
             Ok(None) => true,
-            Err(failure) => matches!(
-                failure.code.as_deref(),
-                Some("outcome_unknown" | "route_closed")
-            ),
+            Err(failure) => failure.code.as_deref().is_some_and(|code| {
+                matches!(code, "outcome_unknown" | "route_closed")
+                    || reattach::unavailable_code(code)
+            }),
             Ok(Some(_)) => false,
         };
-        if name == "run" && route_lost {
+        if route_lost {
             if let (Some(id), Some(secret)) = (job_id, session.secret.as_deref()) {
                 let retry_at = Instant::now()
-                    + if recovery_deadline.is_some() {
+                    + if recovery.is_some() {
                         Duration::from_secs(1)
                     } else {
                         Duration::ZERO
                     };
-                let deadline = *recovery_deadline.get_or_insert(Instant::now() + CAPABILITY_WAIT);
+                let wait = recovery.get_or_insert_with(reattach::Wait::new);
                 loop {
                     let result = tokio::select! {
                         biased;
                         Some(()) = interrupts.recv() => None,
                         result = async {
-                            tokio::time::sleep_until(retry_at.min(deadline)).await;
-                            wait_for_motor_until(|| client.attach(id, secret), err, deadline, &mut recovery_announced).await
+                            tokio::time::sleep_until(retry_at.min(wait.deadline)).await;
+                            wait.retry(|| client.attach(id, secret), name, err).await
                         } => Some(result),
                     };
                     match result {
@@ -1595,7 +1642,7 @@ async fn consume<C: ExecClient + ?Sized>(
                         }
                         Some(Err(failure)) => {
                             attach_failure(failure, "attach", err);
-                            reattach_hint(job_id, session.secret_file.as_ref(), err);
+                            session.reattach_hint(job_id, name, err);
                             return EXIT_UNKNOWN;
                         }
                         None if cancel_wanted => {
@@ -1604,7 +1651,7 @@ async fn consume<C: ExecClient + ?Sized>(
                                 "ck motor {name}: stopped waiting; a cancel was requested. {}",
                                 job_hint(job_id)
                             );
-                            reattach_hint(job_id, session.secret_file.as_ref(), err);
+                            session.reattach_hint(job_id, name, err);
                             return EXIT_UNKNOWN;
                         }
                         None => {
@@ -1627,19 +1674,20 @@ async fn consume<C: ExecClient + ?Sized>(
                     job_hint(job_id)
                 );
                 if name == "run" {
-                    reattach_hint(job_id, session.secret_file.as_ref(), err);
+                    session.reattach_hint(job_id, name, err);
                 }
                 return EXIT_UNKNOWN;
             }
             Err(failure) => {
-                if recovery_deadline.is_some()
+                if name == "run"
+                    && recovery.is_some()
                     && !matches!(
                         failure.code.as_deref(),
                         Some("outcome_unknown" | "route_closed")
                     )
                 {
                     attach_failure(SubmitError::NotSent(failure.message), "attach", err);
-                    reattach_hint(job_id, session.secret_file.as_ref(), err);
+                    session.reattach_hint(job_id, name, err);
                     return EXIT_UNKNOWN;
                 }
                 if !received && failure.code.as_deref() == Some("motor_job_not_found") {
@@ -1675,7 +1723,7 @@ async fn consume<C: ExecClient + ?Sized>(
                     job_hint(job_id)
                 );
                 if name == "run" {
-                    reattach_hint(job_id, session.secret_file.as_ref(), err);
+                    session.reattach_hint(job_id, name, err);
                 }
                 return EXIT_UNKNOWN;
             }
@@ -1697,7 +1745,7 @@ async fn consume<C: ExecClient + ?Sized>(
             .as_object_mut()
             .and_then(|record| record.remove("direct_job"))
         {
-            if session.secret_for_attach.is_some() {
+            if name == "attach" || session.secret_for_attach.is_some() {
                 let _ = writeln!(
                     err,
                     "ck motor {name}: ignored a direct_job record on an attach stream"
@@ -1860,8 +1908,7 @@ async fn consume<C: ExecClient + ?Sized>(
                 last_output_seq = Some(output.seq);
                 // Only new output ends a recovery window: replayed acceptance
                 // alone must not let a repeatedly closing route wait forever.
-                recovery_deadline = None;
-                recovery_announced = false;
+                recovery = None;
                 let bytes = &output.bytes.0;
                 let _ = match output.stream {
                     OutputStream::Stderr => err.write_all(bytes).and_then(|()| err.flush()),
@@ -1919,18 +1966,22 @@ fn retain_terminal_secret(path: &Path) -> std::io::Result<()> {
     open_default_secret(path)?.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
 }
 
-fn reattach_hint(job_id: Option<Uuid>, secret_file: Option<&SecretFile>, err: &mut dyn Write) {
+fn reattach_hint(
+    job_id: Option<Uuid>,
+    secret_file: Option<&Path>,
+    name: &str,
+    err: &mut dyn Write,
+) {
     if let Some(id) = job_id {
         let file = secret_file
-            .filter(|file| !file.is_default)
-            .map(|file| {
+            .map(|path| {
                 format!(
                     " {}",
-                    command_line(&["--secret-file".into(), file.path.display().to_string()])
+                    command_line(&["--secret-file".into(), path.display().to_string()])
                 )
             })
             .unwrap_or_default();
-        let _ = writeln!(err, "ck motor run: outcome unknown; reattach with `ck motor attach {id}{file}` (otherwise read the saved secret from stdin)");
+        let _ = writeln!(err, "ck motor {name}: outcome unknown; reattach with `ck motor attach {id}{file}` (otherwise read the saved secret from stdin)");
     }
 }
 
@@ -2132,7 +2183,11 @@ impl SubcClient {
         let consumer = SubcConsumer::connect_default(ConsumerOptions::default())
             .await
             .map_err(|e| SubmitError::Unknown(format!("connect to the subc daemon: {e}")))?;
-        Ok(Self {
+        Ok(Self::with_consumer(workspace, consumer))
+    }
+
+    fn with_consumer(workspace: &Path, consumer: SubcConsumer) -> Self {
+        Self {
             consumer,
             route: Mutex::new(None),
             return_workspace: workspace_root(Some(workspace)).ok(),
@@ -2141,15 +2196,19 @@ impl SubcClient {
             boat_only: false,
             placement: None,
             offer_gate_spill: false,
-        })
+        }
     }
 
     async fn refresh_route(&self) -> Result<(), SubmitError> {
+        self.open_route(connection_error).await
+    }
+
+    async fn open_route(&self, classify: fn(CallError) -> SubmitError) -> Result<(), SubmitError> {
         let module_id = self
             .consumer
             .resolve_provider(crate::module::CAPABILITY)
             .await
-            .map_err(connection_error)?;
+            .map_err(classify)?;
         let identity =
             BindIdentity::new("ck-motor-run", format!("ck-motor-run-{}", Uuid::now_v7()));
         let handle = self
@@ -2162,7 +2221,7 @@ impl SubcClient {
                 CallOptions::default(),
             )
             .await
-            .map_err(connection_error)?;
+            .map_err(classify)?;
         // A route belongs to one module placement; never reuse it for reattach.
         *self.route.lock().await = Some(ClientRoute { handle, module_id });
         Ok(())
@@ -2185,10 +2244,7 @@ impl SubcClient {
             )
             .await
             .map_err(|error| {
-                if op == "exec.attach"
-                    && (matches!(error, CallError::StaleRouteHandle(_))
-                        || error.close_reason().is_some())
-                {
+                if op == "exec.attach" && reattach::transient_call_error(&error) {
                     SubmitError::CapabilityUnavailable(error.to_string())
                 } else {
                     submit_error(error, &route.module_id)
@@ -2213,7 +2269,7 @@ impl SubcClient {
 fn stream_failure(error: CallError) -> StreamFailure {
     let code = if matches!(error, CallError::OutcomeUnknown(_)) {
         Some("outcome_unknown")
-    } else if error.close_reason().is_some() {
+    } else if error.close_reason().is_some() || error.is_route_dead() {
         Some("route_closed")
     } else {
         error.code()
@@ -2298,7 +2354,14 @@ impl ExecClient for SubcClient {
         job_id: Uuid,
         secret: &str,
     ) -> Result<Box<dyn RecordStream>, SubmitError> {
-        self.refresh_route().await?;
+        self.open_route(|error| {
+            if reattach::transient_call_error(&error) {
+                SubmitError::CapabilityUnavailable(error.to_string())
+            } else {
+                connection_error(error)
+            }
+        })
+        .await?;
         self.subscribe("exec.attach", AttachRequest::new(job_id, 0), Some(secret))
             .await
     }
@@ -2657,7 +2720,6 @@ pub async fn attach_main(args: &[String]) -> u8 {
         eprintln!("ck motor attach: {message}");
         return EXIT_USAGE;
     }
-    let default_secret_file = found.default_file.clone();
     let workspace = match std::env::current_dir() {
         Ok(path) => path,
         Err(_) => {
@@ -2672,15 +2734,29 @@ pub async fn attach_main(args: &[String]) -> u8 {
             return EXIT_UNKNOWN;
         }
     };
-    let client = match SubcClient::connect_for_attach(&workspace).await {
-        Ok(client) => client,
-        Err(failure) => return attach_failure(failure, "attach", &mut std::io::stderr()),
+    let mut recovery = reattach::Wait::new();
+    let client = if args.status {
+        match SubcClient::connect_for_attach(&workspace).await {
+            Ok(client) => client,
+            Err(failure) => return attach_failure(failure, "attach", &mut std::io::stderr()),
+        }
+    } else {
+        let mut err = std::io::stderr();
+        let connect = || async {
+            SubcConsumer::connect_default(ConsumerOptions::default())
+                .await
+                .map_err(reattach::daemon_connect_error)
+        };
+        match recovery.retry(connect, "attach", &mut err).await {
+            Ok(consumer) => SubcClient::with_consumer(&workspace, consumer),
+            Err(failure) => return initial_reattach_failure(failure, &args, &recovery, &mut err),
+        }
     };
     drive_attach_inner(
         &client,
         &args,
         found,
-        default_secret_file,
+        recovery,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
         &mut interrupts,
@@ -4468,6 +4544,8 @@ mod hosted_cli_tests {
                     secret_for_attach: None,
                     default_secret_directory: None,
                     default_secret_file: None,
+                    initial_recovery: None,
+                    attach_secret_path: None,
                 },
                 &mut out,
                 &mut err,
@@ -4541,6 +4619,8 @@ mod hosted_cli_tests {
                     secret_for_attach: None,
                     default_secret_directory: None,
                     default_secret_file: None,
+                    initial_recovery: None,
+                    attach_secret_path: None,
                 },
                 &mut out,
                 &mut err,
@@ -4683,12 +4763,11 @@ mod hosted_cli_tests {
         let (_, mut interrupts) = mpsc::channel(1);
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let default_file = found.default_file.clone();
         let code = drive_attach_inner(
             &client,
             &args,
             found,
-            default_file,
+            reattach::Wait::new(),
             &mut out,
             &mut err,
             &mut interrupts,
@@ -4734,7 +4813,6 @@ mod hosted_cli_tests {
             let found = reattach_secret(id, None, &b""[..], |id| {
                 SecretFile::open_default(&directory, id)
             });
-            let default_file = found.default_file.clone();
             let (_, mut interrupts) = mpsc::channel(1);
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -4747,7 +4825,7 @@ mod hosted_cli_tests {
                         status: true
                     },
                     found,
-                    default_file,
+                    reattach::Wait::new(),
                     &mut out,
                     &mut err,
                     &mut interrupts
