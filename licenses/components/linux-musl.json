@@ -1,0 +1,16 @@
+[
+  {
+    "name": "musl libc (the static C library in Rust 1.100.0's Linux musl target)",
+    "version": "1.2.5",
+    "license": "MIT",
+    "source": "https://musl.libc.org/releases/musl-1.2.5.tar.gz",
+    "text_file": "musl.txt"
+  },
+  {
+    "name": "LLVM libunwind (the stack unwinder in Rust 1.100.0's Linux musl target)",
+    "version": "23.1.5",
+    "license": "Apache-2.0 WITH LLVM-exception",
+    "source": "https://github.com/rust-lang/llvm-project/tree/0a5579eb649d3634a9c30ac873300cc2944fa070/libunwind",
+    "text_file": "llvm-libunwind.txt"
+  }
+]

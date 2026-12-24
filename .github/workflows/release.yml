@@ -1,0 +1,335 @@
+name: Release
+
+# Builds the packages of ck-motor for the five targets `ck setup` installs on.
+# A manual run builds, signs and checks them and keeps them as this run's
+# artifacts. A tag `v<version>` does the same and then uploads them to a draft
+# release. Nothing here publishes: a person reads the draft and publishes it.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # The oldest core that `ck setup` and `ck upgrade` install this module on. An
+  # older one doesn't recognise the module as CortexKit's own on a new computer.
+  # The value goes into release-manifest.json, which can't hold a comment.
+  MOTOR_REQUIRES_CORE: '0.25.19'
+
+jobs:
+  verify:
+    name: Verify release version and source
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      # `ck upgrade` compares what the installed program reports with the
+      # release it came from. A tag that disagrees with the crate version would
+      # look like a failed upgrade on every run.
+      - name: Compare the tag with the motor-module crate version
+        id: source
+        shell: bash
+        run: |
+          revision=$(git rev-parse HEAD)
+          [[ "$revision" == "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ]]
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "motor-module"))')
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the motor-module crate version $version"
+            exit 1
+          fi
+          printf 'revision=%s\nversion=%s\n' "$revision" "$version" >> "$GITHUB_OUTPUT"
+
+      # The builds below run no tests, so a tag needs CI's result for its commit.
+      - name: Require green push CI on main for a tag
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! git merge-base --is-ancestor "$REVISION" origin/main; then
+            echo "::error::$REVISION has not landed on origin/main"
+            exit 1
+          fi
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$REVISION" --branch main \
+            --event push --status success --limit 100 --json databaseId --jq '.[].databaseId')
+          if [[ -z "$runs" ]]; then
+            echo "::error::no successful ci.yml push run on main for $REVISION"
+            exit 1
+          fi
+          echo "Successful push CI runs for $REVISION: $runs"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      # Packaging can fail for another reason on each system, so let all finish.
+      fail-fast: false
+      # Every target builds on its own architecture, so each program is run
+      # before it ships.
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+          - target: linux-x64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+          - target: windows-x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+          - target: windows-arm64
+            runner: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      RELEASE_DIR: target/${{ matrix.rust_target }}/release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$RUST_TARGET"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+
+      # On an ARM Windows runner the C code of the TLS libraries needs clang-cl,
+      # which the runner's image has.
+      - name: Build ck-motor, name its commit and check the program for build folders
+        run: |
+          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
+            arm64:ARM64|x64:X64) ;;
+            *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
+          esac
+          bash scripts/release/build.sh "$RUST_TARGET"
+
+      - name: Check that the Linux program is static
+        if: runner.os == 'Linux'
+        run: python scripts/release/assets.py check-linux "$RELEASE_DIR/ck-motor"
+
+      - name: Check that the Windows program needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        run: python scripts/release/assets.py check-windows "$RELEASE_DIR/ck-motor.exe"
+
+      # Every download carries the license texts of what is in it, from three
+      # places:
+      # - The step below finds the Rust crates, the C code they compile, Rust's
+      #   standard library and Microsoft's C runtime by itself.
+      # - It can't see the musl library and the unwinder that Rust links into a
+      #   static Linux program. `licenses/components/linux-musl.json` lists them.
+      #   Update it with rust-toolchain.toml. The other systems have nothing to
+      #   add, so `licenses/components.json` is empty.
+      # - The THIRD-PARTY-NOTICES.md at the root of this repository lists test
+      #   fixtures, build-machine scripts and other source files. None of them
+      #   is part of ck-motor, so that file isn't in the package. If something in
+      #   it ever becomes part of the program, list it under `licenses/` too.
+      - name: Generate third-party notices
+        uses: &third-party-notices cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
+        with:
+          manifest-paths: crates/motor-module/Cargo.toml
+          target: ${{ matrix.rust_target }}
+          components: ${{ runner.os == 'Linux' && 'components/linux-musl.json' || 'components.json' }}
+          program-name: Remote Builds
+          output: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+
+      - name: Check the notices for build folders
+        run: python scripts/release/build_paths.py check "$RELEASE_DIR/THIRD-PARTY-NOTICES.md"
+
+      # Signing comes before packing, and the checksum after both: signing
+      # changes the program, and notarizing may change the ZIP. A missing secret
+      # stops the build, because macOS doesn't open an unsigned program that
+      # someone downloaded with a browser.
+      - name: Import Developer ID certificate
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
+        run: |
+          : "${DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64:?missing Developer ID certificate}"
+          : "${DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD:?missing Developer ID certificate password}"
+          umask 077
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          password=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          export CERTIFICATE_PATH="$RUNNER_TEMP/developer-id.p12"
+          python -c 'import base64,os; open(os.environ["CERTIFICATE_PATH"], "wb").write(base64.b64decode(os.environ["DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64"]))'
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$CERTIFICATE_PATH" -k "$keychain" -P "$DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD" -A
+          security list-keychain -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          rm -f "$CERTIFICATE_PATH"
+
+      - name: Sign, package and notarize the macOS archive
+        if: runner.os == 'macOS'
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
+          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
+          umask 077
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
+          unset APP_STORE_CONNECT_API_KEY
+          bash scripts/release/macos-sign-notarize.sh "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+
+      - name: Remove signing credentials
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8"
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security delete-keychain "$keychain"
+          fi
+
+      - name: Package the Linux or Windows archive
+        if: runner.os != 'macOS'
+        run: python scripts/release/assets.py pack "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+
+      - name: Check third-party notices in the ZIP
+        uses: *third-party-notices
+        with:
+          mode: check
+          manifest-paths: crates/motor-module/Cargo.toml
+          target: ${{ matrix.rust_target }}
+          components: ${{ runner.os == 'Linux' && 'components/linux-musl.json' || 'components.json' }}
+          program-name: Remote Builds
+          archive: target/release-assets/ck-motor-${{ matrix.target }}.zip
+
+      - name: Run the packaged program and write the ZIP's checksum
+        run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: target/release-assets/
+          if-no-files-found: error
+
+  assemble:
+    name: Verify all packages and write the release manifest
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: built-assets
+          merge-multiple: true
+
+      - name: Verify the files and add the manifest and documentation page
+        run: python3 scripts/release/assets.py assemble built-assets release-assets --page docs/module/motor.md
+
+      # The shared step words every module's release alike. `first-version` is
+      # the first public version and stays as it is; every later one needs its
+      # file of changes. A tag stops here while the docs address doesn't answer.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: motor
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/motor.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
+
+      - name: Show the release's title and text
+        run: cat release-text/title.txt release-text/text.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-text
+          path: release-text/
+          if-no-files-found: error
+
+  draft:
+    name: Create a draft release and verify its files
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [verify, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-text
+          path: release-text
+
+      - name: Upload to a draft and compare the uploaded files
+        shell: bash
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
+            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
+          gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
+          diff -r release-assets draft-assets
+          tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_revision" != "$RELEASE_REVISION" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME no longer refers to $RELEASE_REVISION; don't publish this draft"
+            exit 1
+          fi
+          echo "The draft for $GITHUB_REF_NAME holds the built files. Publish it by hand after reading it."

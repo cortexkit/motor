@@ -70,6 +70,7 @@ TEST_FILES = [
     "scripts/tests/test_gate.py",
     "scripts/tests/test_no_build_scripts.py",
     "scripts/tests/test_build_ck_motor_card.py",
+    "scripts/tests/test_release_assets.py",
     "scripts/tests/test_release_builds.py",
     "scripts/tests/test_safety_fences.py",
     "scripts/tests/test_test_binary_fold.py",

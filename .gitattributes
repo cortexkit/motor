@@ -1,3 +1,8 @@
 # Generated canonical doctor manifest: its bytes are checked exactly, so never
 # convert its line ending.
 crates/motor-module/doctor-manifest.json -text
+# Git on Windows runners writes CRLF by default. Bash can't run a script with
+# CRLF, and the lock file's checksum, which every release build records, has to
+# be the same on every system.
+/scripts/release/*.sh text eol=lf
+/Cargo.lock text eol=lf

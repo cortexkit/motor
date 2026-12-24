@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Builds the release ck-motor for one Rust target from a clean checkout, and
+# checks that the program names the commit it was built from. The release
+# workflow runs it on each target's own runner.
+#
+# scripts/build-ck-motor-card.sh passes the same build facts, but it builds for
+# the computer it runs on, which on Linux means a program tied to that
+# computer's glibc, and it leaves the build folders in the program.
+#
+# Usage: scripts/release/build.sh <rust target>
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+die() { printf 'release build: %s\n' "$*" >&2; exit 1; }
+
+target="${1:?usage: $0 <rust target>}"
+suffix=""
+case "$target" in
+  aarch64-apple-darwin) ;;
+  x86_64-unknown-linux-musl | aarch64-unknown-linux-musl)
+    # Rust brings its own musl for linking. The C code in the dependencies has
+    # to be compiled against musl's headers too, never against glibc's.
+    command -v musl-gcc >/dev/null || die "musl-gcc is required; install musl-tools"
+    export "CC_${target//-/_}=musl-gcc"
+    ;;
+  x86_64-pc-windows-msvc | aarch64-pc-windows-msvc)
+    suffix=.exe
+    # AWS-LC assembles its x86-64 code with NASM, which a Windows runner may not
+    # have. Its package holds the assembled files for that case, but uses them
+    # only when allowed to. It ignores this on ARM.
+    export AWS_LC_SYS_PREBUILT_NASM=1
+    ;;
+  *) die "unsupported target: $target" ;;
+esac
+
+commit=$(git rev-parse HEAD)
+[[ "$commit" == "${RELEASE_REVISION:-$commit}" ]] || die "expected $RELEASE_REVISION, checked out $commit"
+# A changed tree's bytes would not be the commit the program claims. Untracked
+# files count too, since a release runner's checkout has none.
+clean() { [[ -z "$(git status --porcelain --untracked-files=all)" ]]; }
+clean || die "refusing to build a changed tree as $commit"
+
+python=python3
+[[ -z "$suffix" ]] || python=python
+
+export MOTOR_BUILD_COMMIT="$commit"
+export CK_BUILD_GIT_SHA="$commit"
+export CK_BUILD_GIT_STATUS=clean
+CK_BUILD_LOCK_DIGEST=$("$python" -c 'import hashlib, pathlib; print(hashlib.sha256(pathlib.Path("Cargo.lock").read_bytes()).hexdigest())')
+export CK_BUILD_LOCK_DIGEST
+
+# Cargo ignores the flags in the configuration file if one of these is set.
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+export CARGO_TARGET_DIR=target
+mkdir -p target
+"$python" scripts/release/build_paths.py config "$target" > target/release-build.toml
+cat target/release-build.toml
+
+echo "building ck-motor for $target at $commit"
+cargo build --locked --release --target "$target" --config target/release-build.toml \
+  -p motor-module --bin ck-motor
+[[ "$(git rev-parse HEAD)" == "$commit" ]] && clean || die "the checkout changed during the build"
+
+built="target/$target/release/ck-motor$suffix"
+# The `ck-` names are kept for installed programs, so the same bytes run under a
+# `ckdev-` name.
+probe="target/$target/release/ckdev-motor$suffix"
+cp "$built" "$probe"
+version=$("$probe" --version) || die "the built program does not run"
+rm -f "$probe"
+[[ "$version" == *"($commit)" ]] || die "ck-motor does not name commit $commit: $version"
+echo "ck-motor --version: $version"
+
+"$python" scripts/release/build_paths.py check "$built"
+# A Mach-O debug map names object files on the build computer. Cargo can finish
+# even when stripping it failed, so look for it.
+if [[ "$target" == *-apple-darwin ]]; then
+  entries=$(nm -a "$built" | grep -c ' OSO ' || true)
+  [[ "$entries" == 0 ]] || die "ck-motor still carries $entries debug-map entries"
+fi
