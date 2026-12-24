@@ -604,6 +604,7 @@ pub(crate) enum Error {
     Released,
     NotGranted,
     Budget,
+    NoCredit,
     Platform {
         reason: Option<RequestField>,
         max_vcpus: Option<u64>,
@@ -726,6 +727,7 @@ impl Error {
             Self::Released => "hosted_job_released",
             Self::NotGranted => "hosted_not_granted",
             Self::Budget => "hosted_budget_exhausted",
+            Self::NoCredit => "hosted_no_credit",
             Self::Platform { .. } => "hosted_platform_unsupported",
             Self::AccountNotFound => "hosted_account_not_found",
             Self::AccountAuthRequired => "hosted_account_auth_required",
@@ -793,6 +795,11 @@ impl Error {
             format!("{}: hosted account closed", self.code())
         } else if self == Self::Budget {
             format!("{}: this account has used up its build budget", self.code())
+        } else if self == Self::NoCredit {
+            format!(
+                "{}: this account's CortexKit credit is used up, so it can't start new builds until it has credit again",
+                self.code()
+            )
         } else if self == Self::BoatHostFull {
             format!("{}; spill_attempted={}", self.code(), self.code())
         } else if let Self::NoHostFits(vcpus, memory_mib, reason) = self {
@@ -1905,6 +1912,7 @@ impl Client {
                         Error::ReattachUnknown
                     }
                     Some("budget_exhausted") => Error::Budget,
+                    Some("no_credit") if status == 402 => Error::NoCredit,
                     Some("platform_unsupported") => Error::Platform {
                         reason: None,
                         max_vcpus: None,
@@ -1930,6 +1938,10 @@ impl Client {
                         tracing::warn!(broker_code, "unrecognized hosted broker conflict");
                         Error::BrokerRefused
                     }
+                    // A newer broker may name another reason why the account
+                    // can't pay. Asking again gets the same answer, and the
+                    // broker isn't unreachable.
+                    _ if status == 402 => Error::BrokerRefused,
                     _ => Error::Broker,
                 },
             );

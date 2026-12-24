@@ -436,6 +436,9 @@ async fn broker_http_refusals_do_not_enter_transport_backoff() {
     for (status, code, expected) in [
         (400, "bad_request", Error::RequestInvalid(None)),
         (401, "unauthorized", Error::Auth),
+        (402, "budget_exhausted", Error::Budget),
+        (402, "no_credit", Error::NoCredit),
+        (402, "newer_code", Error::BrokerRefused),
         (403, "account_closed", Error::AccountClosed),
         (409, "job_conflict", Error::Rejected),
         (422, "no_host_fits", Error::NoHostFits(None, None, None)),
