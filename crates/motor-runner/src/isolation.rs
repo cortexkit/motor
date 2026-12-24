@@ -3975,7 +3975,12 @@ impl Sandbox {
             )?);
         }
         let resolver = self.runtime.0.join("resolv.conf");
-        fs::write(&resolver, "nameserver 1.1.1.1\nnameserver 9.9.9.9\n")?;
+        // Jobs reach only IPv4 addresses, so a name's IPv6 addresses are useless
+        // and must not be the whole answer when the IPv4 reply is lost.
+        fs::write(
+            &resolver,
+            "options no-aaaa\nnameserver 1.1.1.1\nnameserver 9.9.9.9\n",
+        )?;
         fs::set_permissions(&resolver, fs::Permissions::from_mode(0o444))?;
         grant(&resolver)?;
         self.read_only

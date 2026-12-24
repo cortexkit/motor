@@ -18,7 +18,11 @@ pub(crate) fn install(directory: &Path, resolvers: &[String], owner: u32) -> io:
             "daemon DNS needs one to three resolver addresses",
         ));
     }
-    let mut contents = String::from("options timeout:2 attempts:1\n");
+    // The VM has no IPv6. With both address families asked for, a lost IPv4 answer
+    // would leave only unreachable IPv6 addresses, and curl then reuses that
+    // answer for a minute, longer than Cargo's retries. A second attempt covers
+    // the lost answer itself.
+    let mut contents = String::from("options timeout:2 attempts:2 no-aaaa\n");
     for resolver in resolvers {
         let address = resolver.parse::<Ipv4Addr>().map_err(io::Error::other)?;
         contents.push_str(&format!("nameserver {address}\n"));
@@ -68,7 +72,7 @@ mod tests {
         assert_eq!(metadata.uid(), owner);
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
-            "options timeout:2 attempts:1\nnameserver 1.1.1.1\n"
+            "options timeout:2 attempts:2 no-aaaa\nnameserver 1.1.1.1\n"
         );
         install(&directory, &["8.8.8.8".into()], owner).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().ino(), metadata.ino());

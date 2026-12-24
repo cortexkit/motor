@@ -588,6 +588,9 @@ pub(crate) fn fetch_command_with_lock(
     }
     cmd.env("CARGO_HOME", cargo)
         .env("RUSTUP_HOME", rustup)
+        // Retry an unreachable registry for about 40 seconds instead of ten: a
+        // failure here ends a job that may have waited long for its server.
+        .env("CARGO_NET_RETRY", "6")
         // The archive lower is append-only for its lifetime: Cargo may fill a
         // new/empty .crate, but must not age-delete a published archive. Index,
         // source trees and Git are private job state, not live lowers. Manual

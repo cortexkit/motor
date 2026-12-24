@@ -62,7 +62,7 @@ def public():
     command('curl', '-4', '--fail', '--silent', '--show-error', '--max-time', '20',
             'https://registry.npmjs.org/lodash')
     resolver = pathlib.Path('/etc/resolv.conf')
-    assert resolver.read_text() == 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n'
+    assert resolver.read_text() == 'options no-aaaa\nnameserver 1.1.1.1\nnameserver 9.9.9.9\n'
     try:
         resolver.write_text('nameserver 127.0.0.53\n')
     except OSError as error:
