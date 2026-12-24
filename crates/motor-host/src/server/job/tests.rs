@@ -594,6 +594,7 @@ struct Storage {
     prepare_entered: tokio::sync::Notify,
     pinned_hello: Mutex<Option<Value>>,
     released: tokio::sync::Notify,
+    fail_next_release: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     recovery_available: AtomicBool,
     /// When set, acquire refuses if the host lock is already held, as the
     /// production image manager would hang taking it.
@@ -613,6 +614,7 @@ impl Storage {
             prepare_entered: tokio::sync::Notify::new(),
             pinned_hello: Mutex::new(None),
             released: tokio::sync::Notify::new(),
+            fail_next_release: Mutex::new(None),
             recovery_available: AtomicBool::new(false),
             host: std::sync::OnceLock::new(),
         })
@@ -672,6 +674,10 @@ impl Resources for Storage {
         Ok(())
     }
     fn release(&self, job: &str) -> Result<()> {
+        if let Some(failed) = self.fail_next_release.lock().unwrap().take() {
+            let _ = failed.send(());
+            anyhow::bail!("account image release failed");
+        }
         if self.held.lock().unwrap().remove(job) {
             *self.releases.lock().unwrap().entry(job.into()).or_default() += 1;
             self.released.notify_one();
@@ -1984,12 +1990,15 @@ async fn account_preparation_timeout_refuses_before_start_and_releases_after_cop
     task.await.unwrap().unwrap();
     assert!(fake.calls.lock().unwrap().is_empty());
     assert!(storage.held.lock().unwrap().contains(JOB));
+    // Force cleanup onto the retry path, even if the copy worker reaches
+    // resource release before the next host tick.
+    let (release_attempted, first_release) = tokio::sync::oneshot::channel();
+    *storage.fail_next_release.lock().unwrap() = Some(release_attempted);
     storage.fail_prepare.store(true, Ordering::Release);
     *storage.prepare_gate.0.lock().unwrap() = true;
     storage.prepare_gate.1.notify_all();
-    tokio::time::timeout(Duration::from_secs(2), storage.released.notified())
-        .await
-        .unwrap();
+    first_release.await.unwrap();
+    runtime.tick_jobs(unix_ms()).unwrap();
     assert!(!storage.held.lock().unwrap().contains(JOB));
     let host = runtime.host.lock().unwrap();
     assert!(host.snapshot.per_job.executions[JOB].ended);
