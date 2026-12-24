@@ -1,6 +1,8 @@
 use super::*;
+use crate::caller_paths::{settle_with, Caller};
 use crate::hosted_salt::tests::{motor as test_motor, storage as test_storage};
-use motor_protocol::{ReturnFailureCause, ReturnPathsFailed, ReturnedFile};
+use motor_protocol::{Frame, ReturnFailureCause, ReturnPathsFailed, ReturnedFile};
+use sha2::{Digest, Sha256};
 
 fn request() -> RunRequest {
     RunRequest::new("/w/key", "/w/main", "/w/key/sub", "true")
@@ -539,5 +541,162 @@ mod hosted {
                 );
             }
         }
+    }
+}
+
+/// What an agent caller on Windows sends and receives, kept as samples for the
+/// programs that call ck-motor there. Set `MOTOR_RECORD_WINDOWS_CALLER=1` to
+/// write the files again after a deliberate change.
+#[test]
+fn recorded_samples_of_a_windows_caller_are_current() {
+    let id = Uuid::parse_str("0192a64a-1234-7000-8000-000000000001").unwrap();
+    let submitted = RunRequest::new(
+        r"\\?\C:\Users\Ana\shop",
+        r"\\?\C:\Users\Ana\shop",
+        r"C:\Users\Ana\shop",
+        "cargo build --release",
+    )
+    .with_timeout(600)
+    .with_return_paths(vec!["dist/shop.txt".into()])
+    .with_return_chunked(true);
+    let mut request = submitted.clone();
+    settle_with(&mut request, &mut [], |path| Some(path.to_owned()));
+    assert_eq!(request.workspace_key, request.cwd);
+
+    // The runner knows only the stand-in.
+    let runner = Caller::Windows.wire_path(&request.cwd).unwrap();
+    let mut terminal = TerminalRecord::new(id, Outcome::Exit { code: 0 }, 4200, 1300, 2048)
+        .with_ran(motor_protocol::Ran::Remote)
+        .with_tree_hash("3".repeat(40))
+        .with_last_seq(3);
+    terminal.workspace_changes = Some(vec!["Cargo.lock".into(), "dist/shop.txt".into()]);
+    let file = b"ready\n";
+    let frames = [
+        Frame::Accepted(motor_protocol::Accepted::new(id, 0).with_env_not_forwarded(Vec::new())),
+        Frame::Started {
+            job_id: id,
+            seq: 0,
+            queue_wait_ms: 1300,
+            started_at_ms: 1_780_000_000_000,
+            path_mapping: None,
+        },
+        Frame::Output(motor_protocol::Output::new(
+            1,
+            motor_protocol::OutputStream::Stderr,
+            BytePayload(
+                format!("warning: unused variable: `total`\n --> {runner}/src/main.rs:3:9\n")
+                    .into_bytes(),
+            ),
+        )),
+        Frame::ReturnChunk(shared::ReturnChunk::new(
+            id,
+            2,
+            0,
+            0,
+            BytePayload(file.to_vec()),
+        )),
+        Frame::ReturnManifest(shared::ReturnManifest::new(
+            id,
+            3,
+            vec![shared::ReturnManifestEntry::returned(
+                format!("{runner}/dist/shop.txt"),
+                file.len() as u64,
+                format!("{:x}", Sha256::digest(file)),
+            )
+            .with_chunks(1)
+            .with_executable(false)],
+            file.len() as u64,
+            shared::RETURN_CHUNKED_MAX_BYTES_CAP,
+        )),
+        Frame::Terminal(terminal),
+    ];
+    let scratch = cortexkit_test_support::ScratchDir::new("windows-caller");
+    let storage = test_storage(&scratch).unwrap();
+    storage.create(id, 1800, None, None, false).unwrap();
+    storage
+        .return_requested(id, submitted.return_paths.clone())
+        .unwrap();
+    let records: Vec<_> = frames
+        .into_iter()
+        .flat_map(|mut frame| {
+            Caller::Windows.incoming(&mut frame).unwrap();
+            let record = match frame {
+                Frame::Accepted(record) => StreamRecord::Accepted(record),
+                Frame::Started {
+                    seq,
+                    queue_wait_ms,
+                    started_at_ms,
+                    ..
+                } => StreamRecord::Started(motor_protocol::Started::new(
+                    seq,
+                    queue_wait_ms,
+                    started_at_ms,
+                )),
+                Frame::Output(record) => StreamRecord::Output(record),
+                Frame::ReturnChunk(record) => StreamRecord::ReturnChunk(record),
+                Frame::ReturnManifest(record) => StreamRecord::ReturnManifest(record),
+                Frame::Terminal(record) => StreamRecord::Terminal(record),
+                other => panic!("no record for {other:?}"),
+            };
+            agent_records(&storage, id, 0, record)
+        })
+        .collect();
+    let StreamRecord::Output(output) = &records[2] else {
+        panic!("{records:?}")
+    };
+    assert_eq!(
+        output.bytes.0,
+        b"warning: unused variable: `total`\n --> C:/Users/Ana/shop/src/main.rs:3:9\n"
+    );
+    assert!(!serde_json::to_string(&records).unwrap().contains("win-c"));
+    check_sample("run", &submitted, &records);
+
+    let folder = r"\\nas\builds\shop";
+    let submitted = RunRequest::new(folder, folder, folder, "cargo build").with_timeout(600);
+    let error = crate::hosted::Error::Path;
+    let refused = TerminalRecord::new(
+        id,
+        Outcome::RefusedBeforeStart {
+            reason: error.reason(),
+        },
+        0,
+        0,
+        0,
+    )
+    .with_ran(motor_protocol::Ran::None)
+    .with_refusal_detail(crate::hosted::validation_detail(
+        &submitted,
+        error,
+        Caller::Windows,
+    ));
+    check_sample(
+        "refused-network-folder",
+        &submitted,
+        &[StreamRecord::Terminal(refused)],
+    );
+}
+
+/// Compare `test-vectors/windows-caller/<name>` in the three forms that the
+/// other corpus has: readable, RFC 8785, and the latter's SHA-256.
+fn check_sample(name: &str, request: &RunRequest, records: &[StreamRecord]) {
+    let sample = serde_json::json!({"request": request, "records": records});
+    let jcs = serde_json_canonicalizer::to_vec(&sample).unwrap();
+    // Read back, so that the members are in the same order in every build.
+    let sorted: serde_json::Value = serde_json::from_slice(&jcs).unwrap();
+    let mut pretty = serde_json::to_vec_pretty(&sorted).unwrap();
+    pretty.push(b'\n');
+    let digest = format!("{:x}", Sha256::digest(&jcs)).into_bytes();
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/windows-caller");
+    for (form, bytes) in [("json", pretty), ("jcs", jcs), ("sha256", digest)] {
+        let path = folder.join(format!("{name}.{form}"));
+        if std::env::var_os("MOTOR_RECORD_WINDOWS_CALLER").is_some() {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        assert!(
+            std::fs::read(&path).unwrap() == bytes,
+            "{} is not current",
+            path.display()
+        );
     }
 }

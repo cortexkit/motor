@@ -1,5 +1,6 @@
 use crate::{
     allowed_env,
+    caller_paths::CALLER,
     diagnostics::{record_unreachable, UnreachableStep},
     snapshot::{self, Snapshots},
     storage::{JobAttribution, JobLease, Storage},
@@ -500,9 +501,10 @@ impl Motor {
         hosted_test: bool,
         boat_only: bool,
         placement: Option<motor_lease::Placement>,
-        returns: crate::ReturnOptions,
+        mut returns: crate::ReturnOptions,
         (key, caller): (Option<submission_key::KeyRecord>, String),
     ) -> io::Result<JobStream> {
+        CALLER.settle(&mut request, &mut returns.return_paths);
         let submitted_at_ms = crate::storage::now_ms();
         let gate_job = gate != GatePolicy::Ordinary;
         let (attribution, secret_hash) = identity;
@@ -529,7 +531,7 @@ impl Motor {
             crate::hosted::validate(&request).err().map(|error| {
                 (
                     error.reason(),
-                    crate::hosted::validation_detail(&request, error),
+                    crate::hosted::validation_detail(&request, error, CALLER),
                 )
             })
         } else {
@@ -1099,7 +1101,7 @@ impl Motor {
         let (request, returns, caller) = submission;
         let resume_placement = restored.as_ref().map(|saved| saved.placement);
         let hosted = self.hosted_state(id).is_some();
-        if let Err(code) = validate_return_request(
+        if let Err(code) = CALLER.validate_returns(
             &request.workspace_key,
             &returns.return_paths,
             returns.return_max_bytes,

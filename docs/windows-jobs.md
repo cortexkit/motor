@@ -323,7 +323,9 @@ Test: `in_place_and_windows_siblings_still_require_neighbours`.
 
 4.2. The `started` record carries `path_mapping: {host_prefix: "/",
 guest_prefix: "C:\\m"}` so the caller can translate paths in output back.
-`ck-motor` forwards it unchanged. Linux jobs omit the field. Tests:
+`ck-motor` forwards it unchanged, except on Windows, where it translates the
+output itself and omits the mapping (see
+[Windows folders](module.md#windows-folders)). Linux jobs omit the field. Tests:
 `windows_backend_streams_collects_and_preserves_full_width_status_at_wire_seam`,
 `started_path_mapping_round_trips_native_windows_prefixes`,
 `started_mapping_is_optional_and_absence_keeps_legacy_wire_bytes`,

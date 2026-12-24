@@ -7,6 +7,7 @@ mod codec;
 mod create_only_probe;
 mod environment;
 pub mod logging;
+pub mod output_rewrite;
 pub mod runner_diagnostics;
 mod tenant;
 mod types;

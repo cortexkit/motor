@@ -2538,3 +2538,37 @@ fn validate_refuses_requests_no_valid_lease_body_can_carry() {
         );
     }
 }
+
+/// The broker finds a warm disk by these hashes, so every spelling of a Windows
+/// folder has to give the hash of the one name that runners know.
+#[test]
+fn a_windows_folder_is_hashed_by_its_stand_in() {
+    let hash = |path: &str, caller| {
+        keyed_hash(
+            &[7; 32],
+            "ck-ws-v1",
+            &super::broker_path(path, caller).unwrap(),
+        )
+    };
+    let known = hash("/Users/win-c/Users/Ana/shop", Caller::Same);
+    for path in [r"C:\Users\Ana\shop", r"\\?\C:\Users\Ana\shop"] {
+        assert_eq!(hash(path, Caller::Windows), known, "{path}");
+    }
+    assert_eq!(
+        super::broker_path(r"\\nas\shop", Caller::Windows),
+        Err(Error::Path)
+    );
+}
+
+#[test]
+fn a_refused_windows_folder_is_explained_without_the_stand_in() {
+    let request = RunRequest::new(r"C:\shop", r"C:\shop", r"C:\shop", "true");
+    assert_eq!(super::refused_path(&request, Caller::Windows), None);
+    let request = request.with_siblings(vec![r"\\?\UNC\nas\lib".into()]);
+    let refused = super::refused_path(&request, Caller::Windows).unwrap();
+    assert!(
+        refused.starts_with(r"\\?\UNC\nas\lib: this folder is on the network"),
+        "{refused}"
+    );
+    assert!(!refused.contains("/Users"), "{refused}");
+}

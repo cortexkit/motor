@@ -1043,17 +1043,20 @@ direct run prints the reason and exits 200.
 Hosted jobs require `workspace_key`, `repository_root`, `cwd` and each sibling
 to be under `/Users` or `/home`, including their symlink targets, with no `..`
 components, because hosted runners recreate caller paths only under those two
-roots. `worktree_roots` does not extend these allowed prefixes.
+roots. `worktree_roots` does not extend these allowed prefixes. On Windows any
+folder on a local drive is allowed instead; see
+[Windows folders](#windows-folders).
 
 When run from a main checkout with a separate Git directory, `ck motor run`
 uses the checkout itself as the repository root. A linked worktree is refused
 if Git does not identify a verifiable main checkout for it; run from the main
 checkout instead.
 
-Windows callers are supported only through WSL2, with the checkout in the WSL
-filesystem. A checkout on a Windows drive (`/mnt/c`, `/mnt/C/x`, or a symlink
-that resolves into one) is refused before any snapshot or runner contact, with
-the message
+On Windows, `ck-motor` runs natively or inside WSL2. The native program takes
+ordinary Windows folders, as [below](#windows-folders). Inside WSL2 the checkout
+has to be in the WSL filesystem: one on a Windows drive (`/mnt/c`, `/mnt/C/x`,
+or a symlink that resolves into one) is refused before any snapshot or runner
+contact, with the message
 `ck-motor: this checkout is on a Windows drive (<path>). Under WSL, move it into the WSL filesystem (for example under ~/) and run ck motor there.`
 The check covers `workspace_key`, `repository_root`, `cwd` and each sibling, at
 the supplied spelling and again after resolving symlinks, and it is applied by
@@ -1061,6 +1064,50 @@ agent `exec.run`, `workspace.prepare` and `ck motor run` alike. `/mnt/data`,
 `/mnt/cc` and `/mnt/c2` are not Windows drives and are never refused. Drives
 under a custom `[automount]` root (for example `/c/...`) are not detected.
 Source: `crates/motor-module/src/wsl.rs`.
+
+### Windows folders
+
+Runners know a caller's folder as a path under `/Users` or `/home`. The native
+Windows program therefore gives them a stand-in for each folder and translates
+their answers back:
+
+| On the computer | In a Linux or macOS job | In a Windows job |
+| --- | --- | --- |
+| `C:\Users\Ana\shop` | `/Users/win-c/Users/Ana/shop` | `C:\m\Users\win-c\Users\Ana\shop` |
+| `D:\work\shop` | `/Users/win-d/work/shop` | `C:\m\Users\win-d\work\shop` |
+
+- **Where the stand-in occurs.** Only in frames to and from a runner, and in the
+  lease's `workspace_key_hash` and `repo_hash`. Stored jobs, `ck motor list`,
+  replies and logs have the real path. `ck-motor` resolves the folder first, so
+  each way to write it (letter case, `\\?\`, a `subst` drive) gives one stand-in.
+- **To the runner:** `workspace_key`, `repository_root`, `cwd`, siblings,
+  `return_paths` and the names of offered repositories. The command and the
+  caller's environment values are sent as they are.
+- **From the runner:** output, refusal and progress texts, changed paths,
+  returned files and the terminal record, before they are stored. In a Linux or
+  macOS job's output `/Users/win-c/Users/Ana/shop/src/a.rs` becomes
+  `C:/Users/Ana/shop/src/a.rs`, with forward slashes. In a Windows job's output
+  either separator is kept, also where text writes each backslash twice.
+- **Record numbers don't change**, because each output record is translated
+  alone. If the end of a record cuts the part that names the drive
+  (`/Users/win-c/`), that one path keeps the stand-in.
+- **`started` has no `path_mapping`** for a native Windows caller, because the
+  output of a Windows job is already translated.
+- **Files a job writes** are returned byte for byte. A path inside one is the
+  path the job saw.
+
+Refused before anything is uploaded, as `hosted_path_outside_roots` with a
+sentence that names the folder: a network folder (`\\server\share`, also behind a
+drive letter), a volume without a drive letter, a path with `..`, and a name that
+a runner cannot hold (a device name such as `aux`, a name ending in a dot or a
+space, or one longer than 255 bytes in UTF-8). `return_paths` outside the
+checkout are refused as `return_paths_exceeded`, as elsewhere.
+
+Source: `crates/motor-module/src/caller_paths.rs`. Tests: `caller_paths::tests`,
+`a_windows_caller_and_its_runner_each_see_their_own_paths`,
+`a_windows_folder_is_hashed_by_its_stand_in`,
+`a_refused_windows_folder_is_explained_without_the_stand_in`. A sample request and
+its records: [test-vectors/windows-caller](../test-vectors/windows-caller/README.md).
 
 ### Reattaching after a disconnect
 

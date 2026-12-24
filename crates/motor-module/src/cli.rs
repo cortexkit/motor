@@ -869,7 +869,7 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     )
     .with_env(args.env.clone())
     .with_timeout(args.timeout)
-    .with_return_paths(args.return_paths.clone())
+    .with_return_paths(crate::caller_paths::CALLER.returned(&text(&workspace)?, &args.return_paths))
     .with_return_chunked(
         !args.return_paths.is_empty() || return_cap(args) > motor_protocol::RETURN_MAX_BYTES,
     )

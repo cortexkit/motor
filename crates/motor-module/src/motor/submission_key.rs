@@ -1,6 +1,6 @@
 //! Caller keys share the job's journal record and its submission/attach fence.
 use super::{JobStream, Motor};
-use crate::storage::JobAttribution;
+use crate::{caller_paths::CALLER, storage::JobAttribution};
 use motor_protocol::{
     allowed_env, Accepted, AttachRequest, Outcome, Ran, RefusalReason, RunRequest, StreamRecord,
 };
@@ -45,6 +45,7 @@ impl Motor {
         principal: &str,
     ) -> io::Result<JobStream> {
         let Some(key) = request.submission_key.clone() else {
+            CALLER.settle(&mut request, &mut []);
             let returns = match crate::agent_route::take_return_request(&mut request) {
                 Ok(returns) => returns,
                 Err(crate::agent_route::ReturnRequestError::InvalidParams(message)) => {
@@ -83,6 +84,7 @@ impl Motor {
                     run_sent: false,
                     accepted: None,
                 };
+                CALLER.settle(&mut request, &mut []);
                 let returns = match crate::agent_route::take_return_request(&mut request) {
                     Ok(returns) => returns,
                     Err(crate::agent_route::ReturnRequestError::InvalidParams(message)) => {

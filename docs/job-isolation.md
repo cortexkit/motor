@@ -543,7 +543,7 @@ partial suffix is emitted unchanged, once, before the terminal record. Tests:
 `longest_match_across_every_write_split_and_page_boundary`,
 `only_listed_boundary_bytes_or_eof_allow_rewriting`,
 `eof_resolves_complete_and_partial_paths_without_rescanning_insertions`
-(`crates/motor-runner/src/output_rewrite.rs`),
+(`crates/motor-protocol/src/output_rewrite.rs`),
 `rewrite_durable_two_monitor_restarts_preserve_source_offsets`,
 `rewrite_durable_partial_path_survives_quiet_passes_and_exit_once`
 (`crates/motor-runner/src/tests/monitoring.rs`).

@@ -504,6 +504,11 @@ impl Channel {
         })
     }
     fn new(pipe: Box<dyn Duplex>) -> Self {
+        Self::for_caller(pipe, crate::caller_paths::CALLER)
+    }
+    /// All job frames pass through the two tasks below, so this is where a
+    /// caller's folder gets the name that runners know, and gets its own back.
+    fn for_caller(pipe: Box<dyn Duplex>, caller: crate::caller_paths::Caller) -> Self {
         let (mut read, mut write) = tokio::io::split(pipe);
         let (tx, mut writes) = mpsc::channel::<WriteRequest>(2);
         let (incoming, rx) = mpsc::channel(16);
@@ -527,9 +532,13 @@ impl Channel {
                     // Return the boundary byte to the shared reader. Once a
                     // frame starts, an outbound failure must not truncate it.
                     let mut prefixed = first.as_slice().chain(ActiveReader::new(&mut read));
-                    motor_protocol::read_record_async(&mut prefixed)
+                    let mut record = motor_protocol::read_record_async(&mut prefixed)
                         .await?
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame"))
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated frame"))?;
+                    if let Incoming::Frame(frame) = &mut record {
+                        caller.incoming(frame)?;
+                    }
+                    Ok(record)
                 }
                 .await;
                 match result {
@@ -562,7 +571,7 @@ impl Channel {
                 Duration::from_secs(1),
             );
             loop {
-                let (frame, ack) = tokio::select! {
+                let (mut frame, ack) = tokio::select! {
                     request = writes.recv() => match request { Some((f, a)) => (f, Some(a)), None => break },
                     _ = heartbeat.tick(), if *heartbeat_state.borrow() => (Frame::Heartbeat { queue_wait_ms: None, queue_status: None, setup: None }, None),
                     changed = heartbeat_state.changed() => {
@@ -572,7 +581,10 @@ impl Channel {
                         continue;
                     }
                 };
-                let result = write_active_with_peer(&mut write, &frame, Some(&last_frame)).await;
+                let result = match caller.outgoing(&mut frame) {
+                    Ok(()) => write_active_with_peer(&mut write, &frame, Some(&last_frame)).await,
+                    Err(error) => Err(error),
+                };
                 let failed = result.is_err();
                 if let Some(ack) = ack {
                     let _ = ack.send(result);
@@ -943,6 +955,47 @@ mod disconnect_tests {
             .expect("a failed write must not discard a readable final response");
         assert!(matches!(incoming, Incoming::Frame(frame) if frame == expected));
         assert!(channel.next().await.is_err());
+    }
+
+    /// Every connection to a runner is a `Channel`, so translating here covers
+    /// all of them: submission, relay, reattach and replay.
+    #[tokio::test]
+    async fn a_windows_caller_and_its_runner_each_see_their_own_paths() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let mut channel =
+            Channel::for_caller(Box::new(client), crate::caller_paths::Caller::Windows);
+        let have = |repository: &str| Frame::Have {
+            repositories: vec![RepositoryCandidates {
+                repository: repository.into(),
+                commits: Vec::new(),
+            }],
+            git_dependencies: Vec::new(),
+        };
+        channel.send(have(r"C:\Users\Ana\shop")).await.unwrap();
+        assert_eq!(
+            read_frame_async(&mut peer).await.unwrap(),
+            Some(have("/Users/win-c/Users/Ana/shop"))
+        );
+        // An uploading connection keeps early answers and hands them out later.
+        let output = |seq, text: &str| {
+            Frame::Output(Output::new(
+                seq,
+                OutputStream::Stdout,
+                BytePayload(text.as_bytes().to_vec()),
+            ))
+        };
+        for seq in [7, 9] {
+            write_frame_async(&mut peer, &output(seq, "/Users/win-c/Users/Ana/shop/a.rs"))
+                .await
+                .unwrap();
+        }
+        channel.send_upload(Frame::Status, |_| {}).await.unwrap();
+        for seq in [7, 9] {
+            let Incoming::Frame(frame) = channel.next_job().await.unwrap() else {
+                panic!("expected a known frame");
+            };
+            assert_eq!(frame, output(seq, "C:/Users/Ana/shop/a.rs"));
+        }
     }
 
     #[tokio::test]

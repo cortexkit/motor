@@ -107,6 +107,15 @@ ck motor run --env RUST_BACKTRACE=1 --env RUSTUP_TOOLCHAIN=stable -- cargo test
 
 Only build variables are forwarded: names starting with `RUST_`, `CARGO_` or `NEXTEST_`, plus `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTUP_TOOLCHAIN`, `CI`, `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE`. A few `CARGO_` names that point at local folders, such as `CARGO_HOME` and `CARGO_TARGET_DIR`, are not forwarded. Names containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `CREDENTIAL` are always refused, so secrets can't be passed in through the environment. If you name a variable that would not be forwarded, the run is refused before anything is uploaded; set that variable inside the command instead.
 
+### Use it on Windows
+
+Start builds from an ordinary folder on a drive of your computer, such as `C:\Users\Ana\shop`. Spaces and letters such as `ü` are fine. Linked Git worktrees work too.
+
+- **What the job sees.** A Linux or macOS job has your folder at `/Users/win-c/Users/Ana/shop`, a Windows job at `C:\m\Users\win-c\Users\Ana\shop`. Use paths relative to the working folder in your command: the command is sent exactly as you wrote it, so `C:\Users\Ana\shop` in it leads nowhere.
+- **What you see.** Your own paths. A compiler error in a Linux or macOS job names `C:/Users/Ana/shop/src/main.rs`, with forward slashes, which Windows programs accept. Very rarely one path in long output keeps the job's form. Files the job writes, such as reports, contain the paths the job saw.
+- **What doesn't work.** A folder on the network (`\\server\share`, also when it has a drive letter), a volume without a drive letter, and names such as `aux` or names that end in a dot or a space. The build is refused before anything is uploaded, and the message says which folder is the problem.
+- **WSL2.** Remote Builds also works inside WSL2. There, the checkout has to be in the WSL file system, not under `/mnt/c`.
+
 ### Include another repository
 
 If the build needs a neighbouring repository, send it along with `--sibling`. It is captured with the same rules as the main checkout and is read-only inside the job:
@@ -519,9 +528,9 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`snapshot_failed`.** The snapshot couldn't be captured, most often because untracked files total more than 2 GiB. The refusal names the largest files. Add build output and other large files to `.gitignore`, or delete them.
 
-**Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there.
+**Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there. On Windows, the checkout has to be on a drive of your computer with a drive letter, not on the network; see [Use it on Windows](#use-it-on-windows).
 
-**On Windows: "this checkout is on a Windows drive".** On Windows, Remote Builds works inside WSL2, and the checkout must live in the WSL file system, not on a Windows drive such as `/mnt/c`. Move it under your WSL home folder (for example `~/`) and run there.
+**In WSL2: "this checkout is on a Windows drive".** Inside WSL2 the checkout must live in the WSL file system, not on a Windows drive such as `/mnt/c`. Move it under your WSL home folder (for example `~/`) and run there, or run `ck motor` in Windows itself.
 
 **A linked worktree is refused.** Remote Builds needs to find the worktree's main checkout through Git. Run from the main checkout instead.
 
