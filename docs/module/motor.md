@@ -212,7 +212,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 
 From your computer, Remote Builds connects to:
 
-- **CortexKit's broker**, over HTTPS, signed in as your CortexKit account, to place every job. Broker HTTPS connections also accept certificates from your computer's own list when the built-in list doesn't know their issuer, never relaxing `motor-host` public-key pins.
+- **CortexKit's broker**, over HTTPS, signed in as your CortexKit account, to place every job. When a company network or an antivirus program inspects this connection, Remote Builds accepts its certificate if your computer's own certificate list has it.
 - **CortexKit's hosted Linux servers**, over pinned TLS to `motor-host`, to send the snapshot and command and receive output. Overflow sandboxes at a cloud provider are reached through that provider's SSH proxy.
 - **Registered Windows and macOS hosts**, over pinned TLS to `motor-host`, using the endpoint and public-key pin in the broker's grant. The host checks the signed lease and its own account allowlist before relaying the job to its local runner. Remote Builds does not use SSH for these jobs.
 - **The CortexKit credential vault and the CortexKit service** on your computer.
