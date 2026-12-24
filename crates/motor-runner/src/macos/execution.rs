@@ -842,10 +842,10 @@ fn start_io(
                     transport.deadline = None;
                     Ok(())
                 })?;
-                if !staged.cargo_warnings.is_empty() {
+                if !staged.warnings.is_empty() {
                     forward(
                         &stderr_tx,
-                        std::mem::take(&mut staged.cargo_warnings).into_bytes(),
+                        std::mem::take(&mut staged.warnings).into_bytes(),
                         &transport.entry,
                     )?;
                 }

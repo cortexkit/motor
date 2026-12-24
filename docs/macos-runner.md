@@ -113,6 +113,30 @@ snapshot before retrying. The runner does not convert lockfiles or execute
 caller lifecycle scripts on the host; dependency installation uses
 `bun install --frozen-lockfile --ignore-scripts`.
 
+### Patched packages and failed installs
+
+The folder where Bun runs holds only the files an install needs, not the whole
+checkout. That includes the patch files that `patchedDependencies` names in the
+root's `package.json` or `bun.lock`, so patched packages are installed with
+their patches. A patch must be a regular file ending in `.patch` or `.diff`
+inside that root; a missing file, a link, or a path that is absolute or contains
+`..` is not copied, and Bun then reports the missing patch.
+
+As on Linux, a failed `bun install` in the workspace or a sibling does not
+refuse the job. The job's error output starts with a warning that gives Bun's
+error, and the job runs without that root's `node_modules`; nothing partly
+installed there reaches the job. The refusals before the install, such as a
+binary lockfile or an unsupported dependency source, still apply, as do those
+for installed links that leave the job's trees, for cancellation and for the
+ten-minute limit on the whole preparation.
+
+Tests: `real_bun_installs_a_patched_package_with_its_patch_applied`,
+`prep_copies_named_patch_files_without_following_links_or_leaving_the_root`,
+`failed_bun_install_warns_and_publishes_nothing_of_that_root`,
+`cancelled_bun_install_is_still_refused` and
+`escaping_install_link_refuses_all_publication`
+(`crates/motor-runner/src/macos/tests.rs`).
+
 ## Guest boot contract
 
 `motor-macagent` runs as root in a single-job macOS VM. Its executable is built

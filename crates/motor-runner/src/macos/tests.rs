@@ -194,7 +194,7 @@ pub(crate) fn capture_finished_workspace_after_stop(
         workspace,
         siblings: vec![],
         prepared_javascript_directories: vec![],
-        cargo_warnings: String::new(),
+        warnings: String::new(),
         source_files: vec![],
     };
     execution::capture_changes(runtime, trees, &entry, request, &staged);
@@ -859,7 +859,7 @@ fn escaping_install_link_refuses_all_publication() {
 }
 
 #[test]
-fn pinned_tools_are_checked_on_every_prep_and_fetch_errors_name_package() {
+fn pinned_tools_are_checked_on_every_prep_and_install_warnings_name_package() {
     let mut f = Fixture::new();
     write(&f.source.join("package.json"), "{}");
     f.staging.tools.bun = tool(
@@ -867,13 +867,12 @@ fn pinned_tools_are_checked_on_every_prep_and_fetch_errors_name_package() {
         "#!/bin/sh\necho 'failed to fetch named-package' >&2\nexit 1\n",
     );
     let r = f.request();
-    let error = f
+    let warnings = f
         .staging
         .prepare(&r, Cancellation::default())
-        .err()
         .unwrap()
-        .to_string();
-    assert!(error.contains("named-package"), "{error}");
+        .warnings;
+    assert!(warnings.contains("named-package"), "{warnings}");
     host::set_permissions(
         &f.staging.tools.bun.path,
         host::Permissions::from_mode(0o700),
@@ -895,6 +894,179 @@ fn pinned_tools_are_checked_on_every_prep_and_fetch_errors_name_package() {
         .join("jobs")
         .join(r.job_id.to_string())
         .exists());
+}
+
+/// Declares the sibling `/Users/motor/sibling` for `request` from the files.
+fn add_sibling(f: &Fixture, request: &mut Run, files: &[(&str, &str)]) {
+    let source = f.scratch.join("sibling");
+    for (path, text) in files {
+        write(&source.join(path), text);
+    }
+    git(&source, &["init"]);
+    let (commit, tree_hash) = commit(&source);
+    let canonical_path = "/Users/motor/sibling";
+    let mirror = f.staging.trees.mirror(canonical_path);
+    git(
+        &source,
+        &[
+            "clone",
+            "--mirror",
+            source.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    request.siblings.push(motor_protocol::SiblingSnapshot {
+        canonical_path: canonical_path.into(),
+        commit,
+        tree_hash,
+        base_commit: None,
+    });
+}
+
+#[test]
+fn failed_bun_install_warns_and_publishes_nothing_of_that_root() {
+    let mut f = Fixture::new();
+    write(&f.source.join("package.json"), "{}");
+    write(&f.source.join("bun.lock"), "{}");
+    // The failed root leaves partial packages at its top and in a member, and
+    // prints a byte that is not UTF-8.
+    f.staging.tools.bun = tool(
+        f.scratch.join("tools/bun"),
+        r#"#!/bin/sh
+set -eu
+mkdir -p node_modules packages/a/node_modules
+echo partial > node_modules/marker
+echo partial > packages/a/node_modules/marker
+case "$PWD" in
+    */sibling) exit 0 ;;
+esac
+printf 'bun install\n\377\nerror: patch file not found\n' >&2
+exit 1
+"#,
+    );
+    let mut request = f.request();
+    add_sibling(&f, &mut request, &[("package.json", "{}")]);
+    let prepared = f
+        .staging
+        .prepare(&request, Cancellation::default())
+        .unwrap();
+    assert_eq!(
+        prepared.warnings,
+        "warning: JavaScript install failed for \"/Users/motor/project\" using \"bun.lock\"; \
+         running without installed dependencies: dependency preparation failed (exit status: 1): \
+         bun install | \u{fffd} | error: patch file not found\n",
+    );
+    assert!(prepared.workspace.join("package.json").is_file());
+    assert!(!prepared.workspace.join("node_modules").exists());
+    assert!(!prepared.workspace.join("packages").exists());
+    assert!(prepared.prepared_javascript_directories.is_empty());
+    let sibling = &prepared.siblings[0].1;
+    assert!(sibling.join("node_modules/marker").is_file());
+    assert!(sibling.join("packages/a/node_modules/marker").is_file());
+}
+
+#[test]
+fn cancelled_bun_install_is_still_refused() {
+    let mut f = Fixture::new();
+    write(&f.source.join("package.json"), "{}");
+    let started = f.scratch.join("bun-started");
+    f.staging.tools.bun = tool(
+        f.scratch.join("tools/bun"),
+        &format!(
+            "#!/bin/sh\nmkdir node_modules\ntouch '{}'\nexec sleep 1000\n",
+            started.display()
+        ),
+    );
+    let request = f.request();
+    let cancel = Cancellation::default();
+    let error = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| f.staging.prepare(&request, cancel.clone()));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !started.exists() && !worker.is_finished() && Instant::now() < deadline {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        cancel.cancel();
+        worker.join().unwrap().err().unwrap().to_string()
+    });
+    assert!(started.exists(), "{error}");
+    assert!(error.contains("cancelled"), "{error}");
+    let job = f
+        .staging
+        .state
+        .join("jobs")
+        .join(request.job_id.to_string());
+    assert!(!job.join("Users/motor/project/node_modules").exists());
+}
+
+#[test]
+fn prep_copies_named_patch_files_without_following_links_or_leaving_the_root() {
+    let mut f = Fixture::new();
+    let outside = f.scratch.join("outside.patch");
+    write(&outside, "outside");
+    for path in [
+        "patches/@scope%2Fnamed@1.0.0.patch",
+        "patches/unnamed.patch",
+        "patches/folder.patch/file",
+        "real/through-link.patch",
+        "lock-only.diff",
+        "yarn.lock",
+        ".env",
+        ".npmrc",
+        "target/built.patch",
+    ] {
+        write(&f.source.join(path), path);
+    }
+    symlink(&outside, f.source.join("patches/link.patch")).unwrap();
+    symlink("unnamed.patch", f.source.join("patches/inner-link.patch")).unwrap();
+    symlink("real", f.source.join("linked")).unwrap();
+    let named: BTreeMap<_, _> = [
+        "./patches/@scope%2Fnamed@1.0.0.patch",
+        "patches/missing.patch",
+        "patches/folder.patch",
+        "patches/link.patch",
+        "patches/inner-link.patch",
+        "linked/through-link.patch",
+        "patches/../patches/unnamed.patch",
+        "../sibling/sibling.patch",
+        outside.to_str().unwrap(),
+        "yarn.lock",
+        ".env",
+        ".npmrc",
+        "target/built.patch",
+        "",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, path)| (format!("dep-{i}@1.0.0"), path))
+    .collect();
+    write(
+        &f.source.join("package.json"),
+        &serde_json::json!({ "patchedDependencies": named }).to_string(),
+    );
+    write(
+        &f.source.join("bun.lock"),
+        "{\n  // Bun writes comments and trailing commas.\n  \"patchedDependencies\": {\n    \"dep@1.0.0\": \"lock-only.diff\",\n  },\n}\n",
+    );
+    f.staging.tools.bun = tool(
+        f.scratch.join("tools/bun"),
+        "#!/bin/sh\nset -eu\nfound=$(find . ! -type d | LC_ALL=C sort)\nmkdir node_modules\necho \"$found\" > node_modules/found\ncp patches/@scope*.patch node_modules/\n",
+    );
+    let mut request = f.request();
+    add_sibling(&f, &mut request, &[("sibling.patch", "sibling")]);
+    let prepared = f
+        .staging
+        .prepare(&request, Cancellation::default())
+        .unwrap();
+    assert_eq!(prepared.warnings, "");
+    let modules = prepared.workspace.join("node_modules");
+    assert_eq!(
+        host::read_to_string(modules.join("found")).unwrap(),
+        "./bun.lock\n./lock-only.diff\n./package.json\n./patches/@scope%2Fnamed@1.0.0.patch\n",
+    );
+    assert_eq!(
+        host::read_to_string(modules.join("@scope%2Fnamed@1.0.0.patch")).unwrap(),
+        "patches/@scope%2Fnamed@1.0.0.patch",
+    );
 }
 
 #[test]
@@ -1262,6 +1434,63 @@ fn real_cargo_and_bun_ignore_hostile_config_and_lifecycle_scripts() {
 }
 
 #[test]
+fn real_bun_installs_a_patched_package_with_its_patch_applied() {
+    let test = "real_bun_installs_a_patched_package_with_its_patch_applied";
+    let Some([bun]) = real_tools(test, ["bun"]) else {
+        return;
+    };
+    let mut f = Fixture::new();
+    f.staging.tools.bun = bun;
+    // Bun uses an unpacked package it finds in its cache under this name, so
+    // the install needs no registry.
+    let cached = f.staging.state.join("prep-bun/patched-dep@1.0.0@@@1");
+    write(
+        &cached.join("package.json"),
+        r#"{"name":"patched-dep","version":"1.0.0"}"#,
+    );
+    write(&cached.join("index.js"), "module.exports = \"original\";\n");
+    let patch = "patches/@scope%2Fpatched-dep@1.0.0.patch";
+    write(
+        &f.source.join(patch),
+        "diff --git a/index.js b/index.js\nindex 0000000..1111111 100644\n--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = \"original\";\n+module.exports = \"patched\";\n",
+    );
+    let dependencies = serde_json::json!({ "patched-dep": "1.0.0" });
+    let patched = serde_json::json!({ "patched-dep@1.0.0": patch });
+    write(
+        &f.source.join("package.json"),
+        &serde_json::json!({
+            "name": "consumer",
+            "dependencies": dependencies,
+            "patchedDependencies": patched,
+        })
+        .to_string(),
+    );
+    write(
+        &f.source.join("bun.lock"),
+        &serde_json::json!({
+            "lockfileVersion": 1,
+            "workspaces": {"": {"name": "consumer", "dependencies": dependencies}},
+            "patchedDependencies": patched,
+            "packages": {
+                "patched-dep": [
+                    "patched-dep@1.0.0", "", {}, format!("sha512-{}==", "A".repeat(86)),
+                ],
+            },
+        })
+        .to_string(),
+    );
+    let prepared = f
+        .staging
+        .prepare(&f.request(), Cancellation::default())
+        .unwrap();
+    assert_eq!(prepared.warnings, "");
+    assert_eq!(
+        host::read_to_string(prepared.workspace.join("node_modules/patched-dep/index.js")).unwrap(),
+        "module.exports = \"patched\";\n",
+    );
+}
+
+#[test]
 fn bundled_private_commit_with_unreachable_url_preps_offline_and_missing_commit_refuses() {
     check_bundled_private_commit(
         Path::new(""),
@@ -1315,7 +1544,7 @@ esac
         .prepare(&f.request(), Cancellation::default())
         .unwrap();
     assert_eq!(
-        prepared.cargo_warnings,
+        prepared.warnings,
         "warning: nested Cargo fetch failed in \"/Users/motor/project/fixtures/broken\"\n",
     );
     assert_eq!(
@@ -1395,7 +1624,7 @@ esac
         .prepare(&f.request(), Cancellation::default())
         .unwrap();
     assert_eq!(
-        prepared.cargo_warnings,
+        prepared.warnings,
         "warning: nested Cargo fetch failed in \"/Users/motor/project/fixtures/broken\"\n",
     );
     assert!(prepared.cargo_home.join("git/db/used-1").is_dir());
@@ -1478,7 +1707,7 @@ esac
         .staging
         .prepare(&f.request(), Cancellation::default())
         .unwrap();
-    assert_eq!(prepared.cargo_warnings, "");
+    assert_eq!(prepared.warnings, "");
     assert_eq!(
         host::read_to_string(prepared.cargo_home.join("registry/cache/fetch-order")).unwrap(),
         "root\nown\n",
@@ -1573,7 +1802,7 @@ esac
         .staging
         .prepare(&request, Cancellation::default())
         .unwrap();
-    assert!(prepared.cargo_warnings.is_empty());
+    assert!(prepared.warnings.is_empty());
 }
 
 fn check_bundled_private_commit(workspace_subdir: &Path, test: &str) {

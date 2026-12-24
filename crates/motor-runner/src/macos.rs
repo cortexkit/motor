@@ -290,7 +290,9 @@ pub struct Prepared {
     pub siblings: Vec<(String, PathBuf)>,
     pub cargo_home: PathBuf,
     pub prepared_javascript_directories: Vec<PathBuf>,
-    cargo_warnings: String,
+    /// Failed nested Cargo fetches and JavaScript installs, one line each. The
+    /// job's error output starts with them.
+    warnings: String,
     /// Regular files enumerated from the requested workspace commit in the
     /// trusted mirror, before preparation. Siblings use read-only VM shares.
     pub source_files: Vec<PathBuf>,
@@ -438,8 +440,10 @@ impl Staging {
             .map(|(logical, ..)| Ok(prep.join(mapped(logical)?)))
             .collect::<io::Result<_>>()?;
         for ((logical, ..), dest) in roots.iter().zip(&prep_roots) {
-            Dir::open(&job.join(mapped(logical)?), false)?
-                .copy_inputs(&Dir::open(dest, true)?, &control)?;
+            let source = Dir::open(&job.join(mapped(logical)?), false)?;
+            let inputs = Dir::open(dest, true)?;
+            source.copy_inputs(&inputs, &control)?;
+            source.copy_patches(&inputs, &preflight::patch_files(&inputs), &control)?;
         }
         steps.done("copy_inputs");
         let preflight::Validated {
@@ -510,7 +514,7 @@ impl Staging {
             }
         }
         steps.done("cargo_fetch");
-        let mut cargo_warnings = String::new();
+        let mut warnings = String::new();
         let mut nested_aliases_touched = false;
         // Fetch all Cargo graphs while the trees still contain only the inputs
         // preflight validated, before Bun adds packages and links.
@@ -541,11 +545,7 @@ impl Staging {
                 control.check()?;
                 let folder = Path::new("/").join(directory.strip_prefix(&prep).map_err(invalid)?);
                 // Quote untrusted folder names so even embedded newlines stay on one line.
-                writeln!(
-                    cargo_warnings,
-                    "warning: nested Cargo fetch failed in {folder:?}"
-                )
-                .unwrap();
+                writeln!(warnings, "warning: nested Cargo fetch failed in {folder:?}").unwrap();
             }
         }
         steps.done("nested_cargo_fetch");
@@ -603,14 +603,15 @@ impl Staging {
         steps.done("cargo_checkout_select");
         if nested_limit_reached {
             writeln!(
-                cargo_warnings,
+                warnings,
                 "warning: skipped nested Cargo fetches beyond the limit of {} per job",
                 preflight::MAX_NESTED_CARGO_FETCHES,
             )
             .unwrap();
         }
-        for root in &prep_roots {
-            if Dir::open(root, false)?.contains("package.json".as_ref())? {
+        for ((logical, ..), root) in roots.iter().zip(&prep_roots) {
+            let inputs = Dir::open(root, false)?;
+            if inputs.contains("package.json".as_ref())? {
                 // A nested lock can pin a different commit of the same branch.
                 // Restore the root preparation's aliases before running Bun.
                 // Replay every root lock in the original order, so the aliases
@@ -633,7 +634,28 @@ impl Staging {
                         "file:https"
                     },
                 );
-                process::run(&mut cmd, &prep, &control)?;
+                if let Err(error) = process::run(&mut cmd, &prep, &control) {
+                    // Only Bun's own failure is a warning, because a job can use
+                    // its sources without dependencies. Cancellation and the
+                    // setup deadline still end the preparation.
+                    control.check()?;
+                    if !process::is_command_failure(&error) {
+                        return Err(error);
+                    }
+                    for installation in preflight::installations(root, &control)? {
+                        fs::remove(&installation)?;
+                    }
+                    let lockfile = if inputs.contains("bun.lock".as_ref())? {
+                        "bun.lock"
+                    } else {
+                        "package.json"
+                    };
+                    warnings.push_str(&crate::javascript::install_failure_warning(
+                        logical,
+                        Path::new(lockfile),
+                        &error.to_string(),
+                    ));
+                }
             }
         }
         steps.done("bun_install");
@@ -709,7 +731,7 @@ impl Staging {
                 .collect::<io::Result<_>>()?,
             cargo_home: job_cargo,
             prepared_javascript_directories,
-            cargo_warnings,
+            warnings,
             source_files,
             tree: job,
         })

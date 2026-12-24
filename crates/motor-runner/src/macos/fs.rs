@@ -4,6 +4,7 @@ use crate::storage::invalid;
 #[cfg(not(target_os = "macos"))]
 use std::os::unix::fs::PermissionsExt;
 use std::{
+    collections::BTreeSet,
     ffi::{CStr, CString, OsString},
     fs::File,
     io::{self, Read, Write},
@@ -12,7 +13,7 @@ use std::{
         unix::ffi::{OsStrExt, OsStringExt},
         unix::fs::MetadataExt,
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 pub(super) struct Dir(File);
@@ -425,17 +426,7 @@ impl Dir {
             let text = name
                 .to_str()
                 .ok_or_else(|| invalid("non-UTF8 prep input"))?;
-            if matches!(
-                text,
-                ".git"
-                    | "node_modules"
-                    | "target"
-                    | ".cargo"
-                    | "rust-toolchain"
-                    | "rust-toolchain.toml"
-                    | ".npmrc"
-                    | "bunfig.toml"
-            ) {
+            if excluded_input(text) {
                 continue;
             }
             let frame = stack.last().unwrap();
@@ -457,20 +448,68 @@ impl Dir {
                 }
                 let mut output = frame.destination.file(&name, true)?;
                 if !text.ends_with(".rs") {
-                    let mut source = frame.source.file(&name, false)?;
-                    loop {
-                        control.check()?;
-                        let n = source.read(&mut buffer[..])?;
-                        if n == 0 {
-                            break;
-                        }
-                        output.write_all(&buffer[..n])?;
-                    }
+                    let source = frame.source.file(&name, false)?;
+                    copy_contents(source, &mut output, &mut buffer[..], control)?;
                 }
                 output.flush()?;
             }
         }
         Ok(())
+    }
+    /// Copies the patch files `paths`, relative to this directory, to the same
+    /// places in `to`. A path that is missing, passes through a link or is not
+    /// a regular file is left out, and Bun then reports the missing patch.
+    pub(super) fn copy_patches(
+        &self,
+        to: &Dir,
+        paths: &BTreeSet<PathBuf>,
+        control: &Control,
+    ) -> io::Result<()> {
+        let mut buffer = Box::new([0; 65536]);
+        for path in paths {
+            control.check()?;
+            let (Some(source), Some(parent), Some(name)) =
+                (self.nested_file(path)?, path.parent(), path.file_name())
+            else {
+                continue;
+            };
+            let mut destination = to.child(".".as_ref(), false)?;
+            for part in parent {
+                destination = destination.child(part, true)?;
+            }
+            let mut output = match destination.file(name, true) {
+                Ok(output) => output,
+                // Two spellings of one file on a case-insensitive disk.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            copy_contents(source, &mut output, &mut buffer[..], control)?;
+        }
+        Ok(())
+    }
+    /// Opens the regular file `path` below this directory without following a
+    /// link in any part of it. Returns `None` when there is no such file.
+    fn nested_file(&self, path: &Path) -> io::Result<Option<File>> {
+        let mut dir = self.child(".".as_ref(), false)?;
+        let mut parts = path.components().peekable();
+        while let Some(part) = parts.next() {
+            let Component::Normal(name) = part else {
+                return Ok(None);
+            };
+            match (dir.kind(name), parts.peek().is_none()) {
+                (Ok(libc::S_IFREG), true) => return dir.file(name, false).map(Some),
+                (Ok(libc::S_IFDIR), false) => dir = dir.child(name, false)?,
+                (Ok(_), _) => return Ok(None),
+                (Err(e), _)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.raw_os_error() == Some(libc::ENAMETOOLONG) =>
+                {
+                    return Ok(None)
+                }
+                (Err(e), _) => return Err(e),
+            }
+        }
+        Ok(None)
     }
     pub(super) fn clone_into(&self, to: &Dir, control: &Control) -> io::Result<()> {
         let mut stack = vec![CopyFrame::new(
@@ -577,6 +616,38 @@ impl Dir {
         })?;
         to.0.sync_all()?;
         self.0.sync_all()
+    }
+}
+
+/// Names the preparation copy leaves out: Git data, build output, installed
+/// packages and settings that would change what the host's Cargo or Bun does.
+pub(super) fn excluded_input(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".cargo"
+            | "rust-toolchain"
+            | "rust-toolchain.toml"
+            | ".npmrc"
+            | "bunfig.toml"
+    )
+}
+
+fn copy_contents(
+    mut source: File,
+    output: &mut File,
+    buffer: &mut [u8],
+    control: &Control,
+) -> io::Result<()> {
+    loop {
+        control.check()?;
+        let n = source.read(buffer)?;
+        if n == 0 {
+            return output.flush();
+        }
+        output.write_all(&buffer[..n])?;
     }
 }
 

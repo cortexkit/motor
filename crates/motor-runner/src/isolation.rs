@@ -836,23 +836,6 @@ pub(crate) fn javascript_install_failure(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), JavascriptInstallFailure(error.to_string()))
 }
 
-fn javascript_failure_tail(detail: &str, max_bytes: usize) -> String {
-    // Reserve room for replacing up to nineteen newlines with " | ".
-    let mut start = detail.len().saturating_sub(max_bytes.saturating_sub(38));
-    while !detail.is_char_boundary(start) {
-        start += 1;
-    }
-    let lines = detail[start..].lines().rev().take(20).collect::<Vec<_>>();
-    lines
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(" | ")
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
 fn prepare_javascript_advisory(
     workspace: &Path,
     repository: &str,
@@ -893,15 +876,13 @@ fn prepare_javascript_advisory(
                     return Err(error);
                 }
                 remove_javascript_node_modules(workspace, tracked, &entry)?;
-                let prefix = format!(
-                    "warning: JavaScript install failed for {repository:?} using {:?}; running without installed dependencies: ",
-                    entry.directory.join(entry.lockfile),
-                );
-                let tail = javascript_failure_tail(
-                    &error.to_string(),
-                    4096usize.saturating_sub(prefix.len() + 1),
-                );
-                prepared.warnings.push(format!("{prefix}{tail}\n"));
+                prepared
+                    .warnings
+                    .push(crate::javascript::install_failure_warning(
+                        repository,
+                        &entry.directory.join(entry.lockfile),
+                        &error.to_string(),
+                    ));
             }
             Err(error) => return Err(error),
         }

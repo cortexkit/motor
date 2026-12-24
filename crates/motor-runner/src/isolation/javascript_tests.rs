@@ -2530,7 +2530,7 @@ fn javascript_warning_tail_is_one_bounded_line_with_recent_output() {
     let detail = (0..40)
         .map(|n| format!("line {n}: {}\n", "é".repeat(100)))
         .collect::<String>();
-    let tail = javascript_failure_tail(&detail, 4096);
+    let tail = crate::javascript::failure_tail(&detail, 4096);
     assert!(tail.len() <= 4096, "{}", tail.len());
     assert!(!tail.contains('\n'));
     assert!(!tail.contains("line 0:"));

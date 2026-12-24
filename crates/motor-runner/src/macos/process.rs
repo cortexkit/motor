@@ -8,6 +8,23 @@ use std::{
     time::Duration,
 };
 
+/// The command could not start or exited unsuccessfully. Cancellation, the setup
+/// deadline and trouble with the log file are reported as other errors.
+#[derive(Debug)]
+struct CommandFailure(String);
+impl std::fmt::Display for CommandFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+impl std::error::Error for CommandFailure {}
+fn command_failure(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, CommandFailure(message))
+}
+pub(super) fn is_command_failure(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<CommandFailure>())
+}
+
 /// A process group's lifetime ends even when its leader exits before descendants.
 struct Group(std::process::Child);
 impl Drop for Group {
@@ -102,15 +119,19 @@ pub(super) fn output(cmd: &mut Command, logs: &Path, control: &Control) -> io::R
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log.try_clone()?));
     let result = (|| {
-        let mut group = Group(cmd.spawn()?);
+        let mut group = Group(cmd.spawn().map_err(|error| {
+            command_failure(format!("dependency preparation could not start: {error}"))
+        })?);
         let status = wait(&mut group, control)?;
         log.rewind()?;
-        let mut output = String::new();
-        log.take(65536).read_to_string(&mut output)?;
+        let mut output = Vec::new();
+        log.take(65536).read_to_end(&mut output)?;
+        // The size limit can split a character, and tools may print any bytes.
+        let output = String::from_utf8_lossy(&output).into_owned();
         if status.success() {
             return Ok(output);
         }
-        Err(invalid(format!(
+        Err(command_failure(format!(
             "dependency preparation failed ({status}): {output}"
         )))
     })();

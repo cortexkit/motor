@@ -62,3 +62,33 @@ pub(crate) fn discover_javascript_installs(
     });
     Ok(installs)
 }
+
+/// The one-line warning, ending in a newline, for a job that starts without the
+/// dependencies of a failed install. `lockfile` is relative to `repository`.
+/// Only the end of `detail` is kept: package managers print the cause last.
+#[cfg(unix)]
+pub(crate) fn install_failure_warning(repository: &str, lockfile: &Path, detail: &str) -> String {
+    let prefix = format!(
+        "warning: JavaScript install failed for {repository:?} using {lockfile:?}; running without installed dependencies: "
+    );
+    let tail = failure_tail(detail, 4096usize.saturating_sub(prefix.len() + 1));
+    format!("{prefix}{tail}\n")
+}
+
+#[cfg(unix)]
+pub(crate) fn failure_tail(detail: &str, max_bytes: usize) -> String {
+    // Reserve room for replacing up to nineteen newlines with " | ".
+    let mut start = detail.len().saturating_sub(max_bytes.saturating_sub(38));
+    while !detail.is_char_boundary(start) {
+        start += 1;
+    }
+    let lines = detail[start..].lines().rev().take(20).collect::<Vec<_>>();
+    lines
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}

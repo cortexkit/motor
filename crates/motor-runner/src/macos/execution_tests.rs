@@ -586,7 +586,7 @@ fn staged(root: &Path, id: Uuid) -> Staged {
         cargo_home: tree.join("cargo-home"),
         siblings: vec![],
         prepared_javascript_directories: vec![],
-        cargo_warnings: String::new(),
+        warnings: String::new(),
         source_files: vec![],
     }
 }

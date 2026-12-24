@@ -2,7 +2,7 @@ use super::{fs::Dir, Control, Trees};
 use crate::storage::invalid;
 use motor_protocol::GitDependency;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Component, Path, PathBuf},
 };
@@ -373,6 +373,48 @@ fn bun(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<
         }
     }
     Ok(())
+}
+/// The patch files an installation root's `package.json` and `bun.lock` name in
+/// `patchedDependencies`, as plain paths below that root. Any other path is left
+/// out. The names are caller input, so only patch files qualify: anything else
+/// could place a file Bun reads as settings, such as `.env` or `yarn.lock`, in
+/// the folder where the host runs it. Unreadable files are left to `validate`.
+pub(super) fn patch_files(root: &Dir) -> BTreeSet<PathBuf> {
+    let manifest = root
+        .text("package.json".as_ref())
+        .and_then(|text| serde_json::from_str(&text).map_err(invalid));
+    let lock = root
+        .text("bun.lock".as_ref())
+        .and_then(|text| bun_json(&text));
+    [manifest, lock]
+        .into_iter()
+        .flatten()
+        .flat_map(|value: serde_json::Value| {
+            value
+                .get("patchedDependencies")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(serde_json::Map::values)
+                .filter_map(|path| patch_path(path.as_str()?))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+fn patch_path(text: &str) -> Option<PathBuf> {
+    if text.contains('\0') || !(text.ends_with(".patch") || text.ends_with(".diff")) {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for part in Path::new(text).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) if !name.to_str().is_some_and(super::fs::excluded_input) => {
+                path.push(name)
+            }
+            _ => return None,
+        }
+    }
+    (path.components().count() <= super::fs::MAX_TREE_DEPTH).then_some(path)
 }
 pub(super) const MAX_NESTED_CARGO_FETCHES: usize = 16;
 
