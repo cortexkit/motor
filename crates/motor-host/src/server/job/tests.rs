@@ -13,6 +13,7 @@ mod closure_tests;
 mod deadline_tests;
 mod finished_jobs_tests;
 mod fork_tests;
+mod have_copy_tests;
 mod heartbeat_tests;
 mod overdue_setup_tests;
 mod reattach_tests;
@@ -1143,6 +1144,7 @@ async fn owner_wait_clock_is_paused_and_capacity_wait_clock_uses_the_budget() {
     while runtime.job_launches.lock().unwrap()[JOB]
         .in_flight
         .load(Ordering::SeqCst)
+        != 0
     {
         tokio::task::yield_now().await;
     }

@@ -254,7 +254,9 @@ read-only `check-config` command refuse malformed maps. The helper uses the
 account in its root-owned workspace registry to supply the fixed-path policy
 to Job VMs, never Recovery VMs. Neither the start request nor guest input can
 add roots. For a new worktree with `fork_checkouts: true`, the helper copies
-an eligible warm checkout disk from the same account and repository. If no donor
+an eligible warm checkout disk from the same account and repository. The host asks
+for the copy before it answers the caller's first `have`, and again at boot only if
+no copy was recorded ([details](hosted-host.md#new-per-job-worktrees)). If no donor
 can be copied, or forking is disabled, the new disk starts empty. An existing
 disk is never replaced.
 The list travels on a job VM's boot command line, so settings validation refuses

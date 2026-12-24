@@ -1,8 +1,8 @@
 use super::*;
 
-const ROOT: &str = "/home/repository";
+pub(super) const ROOT: &str = "/home/repository";
 
-fn setup() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>, Claims, u64) {
+pub(super) fn setup() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>, Claims, u64) {
     let (runtime, fake, storage) = fixture();
     let mut c = claims(JOB);
     c.cache_write = Some(true);
@@ -10,7 +10,7 @@ fn setup() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>, Claims, u64) {
     (runtime, fake, storage, c, id)
 }
 
-fn donor(host: &mut Host, id: &str, used: u64) {
+pub(super) fn donor(host: &mut Host, id: &str, used: u64) {
     let mut execution = host.snapshot.per_job.executions[JOB].clone();
     let mut disk = host.snapshot.per_job.disks[&execution.disk_id].clone();
     disk.queue.clear();
@@ -404,7 +404,7 @@ fn fork_log_records_selected_position_clone_time_and_commit_outcome() {
         host.snapshot.per_job.executions[JOB].clone()
     };
     *fake.fork_reply.lock().unwrap() = Some("second".into());
-    let logs = crate::test_logs::capture(|| fork_workspace(&runtime, &execution, ROOT));
+    let logs = crate::test_logs::capture(|| fork_workspace(&runtime, &execution, ROOT, "boot"));
     assert!(
         logs.iter().any(|line| line.contains("workspace_forked")
             && line.contains("second")
@@ -448,7 +448,7 @@ fn failed_preclone_mark_save_does_not_fork_and_leaves_the_disk_empty() {
         host.replace_journal(Box::new(FailOneSave(AtomicBool::new(true))));
         host.snapshot.per_job.executions[JOB].clone()
     };
-    fork_workspace(&runtime, &execution, ROOT);
+    fork_workspace(&runtime, &execution, ROOT, "boot");
     assert!(fake.forks.lock().unwrap().is_empty());
     let host = runtime.host.lock().unwrap();
     let disk = &host.snapshot.per_job.disks[&execution.disk_id];
@@ -753,7 +753,7 @@ async fn lost_fork_reply_reloads_durable_mark_and_next_boot_attaches_forked() {
     };
     *fake.fork_journal.lock().unwrap() = Some(storage.root.path().join("journal.json"));
     fake.fork_reply_lost.store(true, Ordering::SeqCst);
-    fork_workspace(&runtime, &execution, ROOT);
+    fork_workspace(&runtime, &execution, ROOT, "boot");
     assert_eq!(
         fake.workspace_contents.lock().unwrap()[&execution.disk_id],
         Some("donor".into())

@@ -483,7 +483,9 @@ workspace's incremental directories, not its base. Test:
   (`crates/motor-runner/src/tests.rs`).
 - Per-job hosts copy an eligible warm checkout disk for a new worktree when
   forking is enabled; otherwise, or if no donor can be copied, the disk starts
-  empty. Host storage admission evicts idle checkout disks, not build bases.
+  empty. The copy is made at the caller's first `have`, while the job is still
+  queued, so a job that ends before its VM boots can leave a copied disk behind.
+  That disk is evicted like any other idle one. Host storage admission evicts idle checkout disks, not build bases.
   Each host storage check stops starting new evictions after its 10-second
   budget, and a later admission can continue reclaiming space.
 - In a job VM the disk holds only the incoming job's own checkout, which the

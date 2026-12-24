@@ -711,10 +711,25 @@ and tool prerequisites. No drain is needed. From the repository root:
 
 ### New per-job worktrees
 
-An existing checkout disk keeps its own files. For a new worktree, the host
-waits for Run to identify the repository. With `fork_checkouts: true`, the helper
-copies an eligible warm checkout disk for that repository and account. If no
-donor can be copied, or forking is disabled, the new disk starts empty.
+An existing checkout disk keeps its own files. For a new worktree with
+`fork_checkouts: true`, the helper copies an eligible warm checkout disk of the
+same repository and account. This happens at the caller's first `have`, whose
+first repository names the worktree's own. The reply then lists the commits the
+copy holds, and the caller uploads only what is missing.
+
+- If the copy takes longer than 3 seconds, the host answers that it holds
+  nothing, and the caller sends its whole history. The copy continues, and the VM
+  boots from it once it is finished.
+- If no disk was copied by then, the host tries again at boot, after Run named
+  the repository. A recorded copy is never replaced, even if Run names another
+  repository.
+- If no donor can be copied, or forking is disabled, the new disk starts empty.
+- A job that ends before its VM boots leaves the copied disk for the worktree's
+  next job. Until a VM has run from it, that disk is no donor. It is evicted under
+  disk pressure like any other idle disk.
+
+The log line `workspace_forked` has `step="have"` or `step="boot"`. Tests:
+`crates/motor-host/src/server/job/tests/have_copy_tests.rs`.
 
 ### Root remote-cache credential command
 

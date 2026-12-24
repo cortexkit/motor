@@ -8,10 +8,18 @@ use tokio::io::AsyncSeekExt;
 
 mod runner_diagnostics;
 
+/// How long the first `have` of a new workspace waits for the copy of a warm
+/// disk. A copy normally takes well under a second; past this limit the caller
+/// is better off sending its whole history than waiting.
+const HAVE_COPY_WAIT: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub(super) struct Launch {
     started: AtomicBool,
-    in_flight: AtomicBool,
+    /// Blocking steps now running for this launch. Preparing the account's
+    /// image and copying a warm disk can overlap; only the last one to end may
+    /// settle a job that was cancelled meanwhile.
+    in_flight: AtomicUsize,
     cancelled: AtomicBool,
     pending: AtomicBool,
     prestart_limit_ms: Mutex<Option<u64>>,
@@ -145,8 +153,18 @@ impl Runtime {
         if starts_vm {
             launch.started.store(true, Ordering::Release);
         }
-        launch.in_flight.store(true, Ordering::SeqCst);
+        launch.in_flight.fetch_add(1, Ordering::SeqCst);
         Ok(launch)
+    }
+
+    /// Ends a step begun by `launch_phase`. A cancel that arrived during the
+    /// step left the job for the last running step to settle.
+    fn end_launch_phase(&self, job: &str, launch: &Launch, unclean: bool) -> Result<()> {
+        launch.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if launch.cancelled.load(Ordering::SeqCst) {
+            self.stop_job(job, true, unclean)?;
+        }
+        Ok(())
     }
 
     pub(super) fn per_job(&self) -> bool {
@@ -195,7 +213,7 @@ impl Runtime {
                 .cloned();
             if let Some(launch) = &launch {
                 launch.cancelled.store(true, Ordering::SeqCst);
-                if launch.in_flight.load(Ordering::SeqCst) {
+                if launch.in_flight.load(Ordering::SeqCst) != 0 {
                     return Ok(());
                 }
             }
@@ -745,7 +763,8 @@ impl Runtime {
                 .expect("job launches")
                 .get(job)
                 .is_some_and(|launch| {
-                    launch.pending.load(Ordering::SeqCst) || launch.in_flight.load(Ordering::SeqCst)
+                    launch.pending.load(Ordering::SeqCst)
+                        || launch.in_flight.load(Ordering::SeqCst) != 0
                 })
             {
                 continue;
@@ -1584,21 +1603,20 @@ pub(crate) fn job_vm_memory(slice: &std::path::Path) -> Result<crate::helper::Jo
     })
 }
 
-fn fork_workspace(runtime: &Runtime, execution: &Execution, root: &str) {
+/// Copies a warm disk of this repository into the job's workspace, unless the
+/// workspace was used or already holds a copy. `step` names the caller in the
+/// log: "have" or "boot".
+fn fork_workspace(runtime: &Runtime, execution: &Execution, root: &str, step: &'static str) {
     let job = &execution.claims.jti;
-    if !runtime
-        .host
-        .lock()
-        .expect("host lock")
-        .job_workspace_is_new(job)
-    {
-        return;
-    }
-    let fork_plan = runtime
-        .host
-        .lock()
-        .expect("host lock")
-        .job_fork_plan(job, root);
+    let fork_plan = {
+        // One lock for the check and the plan, so that two jobs queued for the
+        // same workspace cannot both start a copy into it.
+        let mut host = runtime.host.lock().expect("host lock");
+        if !host.job_workspace_awaits_copy(job) {
+            return;
+        }
+        host.job_fork_plan(job, root)
+    };
     match fork_plan {
         Ok(Some(plan)) => {
             let started = std::time::Instant::now();
@@ -1620,7 +1638,7 @@ fn fork_workspace(runtime: &Runtime, execution: &Execution, root: &str) {
                     // which donor's cached commits the new disk inherited: the
                     // helper's durable forked flag still makes the runner remove
                     // the donor's job history on first boot.
-                    tracing::info!(jti = %job, donor_id = reply.donor_id,
+                    tracing::info!(jti = %job, step, donor_id = reply.donor_id,
                         candidate_count = plan.request.donor_ids.len(), ?selected_position,
                         size_rule = "size rule applied by the helper",
                         clone_elapsed_ms = elapsed_ms, committed = committed.is_ok(),
@@ -1633,20 +1651,99 @@ fn fork_workspace(runtime: &Runtime, execution: &Execution, root: &str) {
                         .lock()
                         .expect("host lock")
                         .release_job_fork(&plan);
-                    tracing::info!(jti = %job, donor_ids = ?plan.request.donor_ids,
+                    tracing::info!(jti = %job, step, donor_ids = ?plan.request.donor_ids,
                         candidate_count = plan.request.donor_ids.len(),
                         size_rule = "size rule applied by the helper", clone_elapsed_ms = elapsed_ms,
                          committed = false, %error, "workspace_fork_failed; using empty workspace");
                 }
             }
         }
-        // No used checkout disk of this repository is available to copy, so
-        // the job starts on an empty disk and builds everything.
-        Ok(None) => tracing::info!(jti = %job, "workspace_fork_unavailable; using empty workspace"),
+        // No used checkout disk of this repository is available to copy. Boot
+        // looks once more; if there is still none, the job starts on an empty
+        // disk and builds everything.
+        Ok(None) => {
+            tracing::info!(jti = %job, step, "workspace_fork_unavailable; using empty workspace")
+        }
         Err(error) => {
-            tracing::info!(jti = %job, %error, "workspace_fork_plan_failed; using empty workspace");
+            tracing::info!(jti = %job, step, %error, "workspace_fork_plan_failed; using empty workspace");
         }
     }
+}
+
+/// Makes a new workspace's copy of a warm disk before the host answers what
+/// that workspace holds. When another job queued for the same workspace is
+/// already copying, this waits for that copy instead, until `answer_by`.
+async fn copy_before_have(
+    runtime: Arc<Runtime>,
+    execution: Execution,
+    root: String,
+    answer_by: tokio::time::Instant,
+) {
+    let job = execution.claims.jti.clone();
+    loop {
+        while try_host(&runtime).is_none_or(|host| host.job_workspace_copy_running(&job)) {
+            if tokio::time::Instant::now() >= answer_by {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let r = runtime.clone();
+        let e = execution.clone();
+        let repository = root.clone();
+        let copied = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let job = &e.claims.jti;
+            let launch = r.launch_phase(job, false)?;
+            fork_workspace(&r, &e, &repository, "have");
+            // True when another job's copy began first and is still running.
+            let overtaken = r
+                .host
+                .lock()
+                .expect("host lock")
+                .job_workspace_copy_running(job);
+            r.end_launch_phase(job, &launch, false)?;
+            Ok(overtaken)
+        })
+        .await;
+        match copied {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return,
+            Ok(Err(error)) => {
+                tracing::info!(jti = %job, %error, "workspace_fork_before_have_stopped");
+                return;
+            }
+            Err(error) => {
+                tracing::error!(jti = %job, %error, "workspace_fork_before_have_panicked");
+                return;
+            }
+        }
+    }
+}
+
+/// A caller's `have` frame, kept until the workspace's copy is made.
+struct HaveQuestion {
+    repositories: Vec<motor_protocol::RepositoryCandidates>,
+    dependencies: Vec<String>,
+}
+
+/// Answers from the workspace's record, which lists a donor's commits only once
+/// its copy is recorded. Before that the answer is empty and promises nothing.
+async fn answer_have<S: AsyncWrite + Unpin>(
+    runtime: &Runtime,
+    job: &str,
+    client: &mut S,
+    questions: &mut Vec<HaveQuestion>,
+) -> Result<()> {
+    for question in std::mem::take(questions) {
+        let reply = runtime.host.lock().expect("host lock").job_have(
+            job,
+            question.repositories,
+            question.dependencies,
+        );
+        write_frame(client, &serde_json::to_value(reply)?)
+            .await
+            .map_err(client_io)?;
+    }
+    Ok(())
 }
 
 async fn boot(
@@ -1668,7 +1765,9 @@ async fn boot(
                 .context("workspace cap missing")?
                 .cap_bytes;
             if let Some(root) = repository_root {
-                fork_workspace(&r, &e, &root);
+                // Usually the first `have` already made the copy. This covers a
+                // copy that failed then, and a caller that never asked.
+                fork_workspace(&r, &e, &root, "boot");
             }
             let selector = (e.claims.cache_write == Some(true) && !r.remote_cache_write_blocked())
                 .then_some(e.claims.jti.as_str());
@@ -1684,10 +1783,7 @@ async fn boot(
             }
             Ok(())
         })();
-        launch.in_flight.store(false, Ordering::SeqCst);
-        if launch.cancelled.load(Ordering::SeqCst) {
-            r.stop_job(&e.claims.jti, true, false)?;
-        }
+        r.end_launch_phase(&e.claims.jti, &launch, false)?;
         result
     })
     .await??;
@@ -1712,11 +1808,10 @@ async fn boot(
             .expect("write block operation");
         start.cache_write_blocked = r.remote_cache_write_blocked();
         let result = control.start_job(&start);
-        launch.in_flight.store(false, Ordering::SeqCst);
         if launch.cancelled.load(Ordering::SeqCst) {
             tracing::warn!(jti = start.job_id, "cancelled_job_start_completed_late");
-            r.stop_job(&start.job_id, true, true)?;
         }
+        r.end_launch_phase(&start.job_id, &launch, true)?;
         result
     })
     .await??;
@@ -2024,10 +2119,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let e = execution.clone();
     let preparation = tokio::task::spawn_blocking(move || {
         let result = r.job_resources.prepare(&e);
-        phase.in_flight.store(false, Ordering::SeqCst);
-        if phase.cancelled.load(Ordering::SeqCst) {
-            r.stop_job(&e.claims.jti, true, false)?;
-        }
+        r.end_launch_phase(&e.claims.jti, &phase, false)?;
         result
     });
     let mut preparing = Some(Box::pin(async move {
@@ -2037,6 +2129,10 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     }));
     let mut have_replies = 0usize;
     let mut withdraw_replies = 0usize;
+    type Copying = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+    let mut copying: Option<Copying> = None;
+    let mut questions = Vec::new();
+    let mut answer_by = expires;
     let mut accepted = false;
     let mut queue_clock = QueueClock::new();
     let mut queue_limit_ms = None;
@@ -2069,6 +2165,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         // state sample can delay launch, but must not delay caller heartbeats.
         let can_boot = check_boot
             && preparing.is_none()
+            && copying.is_none()
             && starting.is_none()
             && ready.is_none()
             && (!new_workspace || repository_root.is_some());
@@ -2145,6 +2242,16 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     launch_session.0.pending.store(false, Ordering::SeqCst);
                 }
             },
+            _ = async { copying.as_mut().expect("copy in progress").as_mut().await }, if copying.is_some() => {
+                copying = None;
+                check_boot = true;
+                answer_have(runtime, &claims.jti, client, &mut questions).await?;
+            },
+            // The copy goes on. Boot waits for it and uses it.
+            _ = tokio::time::sleep_until(answer_by), if !questions.is_empty() => {
+                tracing::info!(jti = claims.jti, "workspace_fork_slower_than_have; answering without it");
+                answer_have(runtime, &claims.jti, client, &mut questions).await?;
+            },
             _ = tokio::time::sleep_until(expires), if !accepted => anyhow::bail!("queued lease expired"),
             frame = reader.next(client), if spool.has_room() => {
                 let frame = frame.map_err(client_io)?;
@@ -2156,9 +2263,24 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 match frame.value["type"].as_str() {
                     Some("have") if !accepted => {
                         let motor_protocol::Frame::Have { repositories, git_dependencies } = serde_json::from_value(frame.value)? else { unreachable!() };
-                        let reply = runtime.host.lock().expect("host lock").job_have(&claims.jti, repositories, git_dependencies);
-                        write_frame(client, &serde_json::to_value(reply)?).await.map_err(client_io)?;
                         have_replies += 1;
+                        // ck-motor lists the workspace's own repository first.
+                        // Only the connection's first question starts a copy.
+                        let root = repositories.first().map(|r| r.repository.clone()).filter(|_| have_replies == 1);
+                        questions.push(HaveQuestion { repositories, dependencies: git_dependencies });
+                        if let Some(root) = root {
+                            let wait = {
+                                let host = runtime.host.lock().expect("host lock");
+                                host.job_workspace_awaits_copy(&claims.jti) || host.job_workspace_copy_running(&claims.jti)
+                            };
+                            if wait {
+                                answer_by = tokio::time::Instant::now() + HAVE_COPY_WAIT;
+                                copying = Some(Box::pin(copy_before_have(runtime.clone(), execution.clone(), root, answer_by)));
+                            }
+                        }
+                        if copying.is_none() {
+                            answer_have(runtime, &claims.jti, client, &mut questions).await?;
+                        }
                     },
                     Some("run") if !accepted => {
                         let motor_protocol::Frame::Run(run) = serde_json::from_value(frame.value)? else { unreachable!() };
@@ -2167,6 +2289,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
                             && run.network.as_ref().is_some_and(|n| n == &motor_protocol::Network::Outbound) == claims.net
                             && run.platform.as_ref().is_none_or(|p| p == &motor_protocol::Platform::Linux)
                             && run.timeout.is_some_and(|s| s <= claims.max_s), "queued Run does not match lease");
+                        // A caller that no longer waits still gets its replies in order.
+                        answer_have(runtime, &claims.jti, client, &mut questions).await?;
                         queue_clock = QueueClock::new();
                         // Only this authenticated job's Run selects its repository cache;
                         // the account remains the verified lease's subject.

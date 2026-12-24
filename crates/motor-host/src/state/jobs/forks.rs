@@ -40,6 +40,27 @@ impl Host {
             .values()
             .any(|e| e.disk_id == execution.disk_id && e.boot_started && e.claims.jti != job)
     }
+
+    /// Whether a warm disk may be copied into this job's workspace now. After a
+    /// recorded copy the answer stays no: callers were told what that copy
+    /// holds, and another donor may hold less.
+    #[cfg(unix)]
+    pub(crate) fn job_workspace_awaits_copy(&self, job: &str) -> bool {
+        let disk_id = &self.snapshot.per_job.executions[job].disk_id;
+        self.job_workspace_is_new(job)
+            && self.snapshot.per_job.disks[disk_id].forked_from.is_none()
+            && !self.fork_holds.contains_key(disk_id)
+    }
+
+    /// Whether a copy into this job's workspace is running, for this job or
+    /// for another one queued for the same workspace.
+    #[cfg(unix)]
+    pub(crate) fn job_workspace_copy_running(&self, job: &str) -> bool {
+        let disk_id = &self.snapshot.per_job.executions[job].disk_id;
+        // Only a disk that a VM used can be held as a donor instead.
+        self.job_workspace_is_new(job) && self.fork_holds.contains_key(disk_id)
+    }
+
     #[cfg(unix)]
     pub(crate) fn note_job_repository(&mut self, job: &str, root: &str) -> Result<(), Error> {
         if root.is_empty() {
@@ -161,12 +182,18 @@ impl Host {
             hold.users += 1;
             donor.revision = hold.revision;
         }
+        // No VM may boot from the destination, and no other copy into it may
+        // start, until this copy has ended.
+        self.fork_holds
+            .entry(request.disk_id.clone())
+            .or_default()
+            .users += 1;
         Ok(Some(Plan { request, donors }))
     }
 
     #[cfg(unix)]
     pub(crate) fn release_job_fork(&mut self, plan: &Plan) {
-        for id in plan.donors.keys() {
+        for id in plan.donors.keys().chain([&plan.request.disk_id]) {
             if let Some(hold) = self.fork_holds.get_mut(id) {
                 hold.users -= 1;
                 if hold.users == 0 {
