@@ -1296,14 +1296,18 @@ impl Motor {
                         {
                             return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
                         }
-                        // Keep the upload recovery refusal, but let a resumed
-                        // lease wait report the same broker answer as a fresh wait.
+                        // A retry after an interrupted upload also spends the
+                        // original queue budget, even in a fresh process.
                         if resume_placement.is_some_and(|saved| !saved.only_waiting)
                             && hosted_deadline
                                 .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
                         {
                             return self
-                                .restart_refusal(id, "the original queue-wait budget expired", tx)
+                                .restart_wait_expired(
+                                    id,
+                                    client.queue_wait_expiry_detail(Some(error)),
+                                    tx,
+                                )
                                 .await
                                 .map(|_| false);
                         }
@@ -1566,7 +1570,13 @@ impl Motor {
                 if remaining.is_zero() && !expired_probe {
                     drop(channel);
                     return self
-                        .restart_refusal(id, "the original queue-wait budget expired", tx)
+                        .restart_wait_expired(
+                            id,
+                            client
+                                .as_ref()
+                                .and_then(|client| client.queue_wait_expiry_detail(None)),
+                            tx,
+                        )
                         .await
                         .map(|_| false);
                 }

@@ -260,17 +260,32 @@ impl Motor {
         emit(tx, StreamRecord::Terminal(terminal)).await
     }
 
-    async fn restart_wait_expired(
+    pub(super) async fn restart_wait_expired(
         &self,
         id: Uuid,
-        only_waiting: bool,
+        detail: Option<String>,
         tx: &mpsc::Sender<io::Result<StreamRecord>>,
     ) -> io::Result<()> {
-        if !only_waiting {
+        // A live rebook already has a refusal from the runner. A recovered
+        // submission has no live refusal to preserve when its budget runs out.
+        let live_cut = self
+            .submissions
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|s| s.resuming.as_ref()?.refusal.as_ref())
+            .is_some();
+        if live_cut {
             return self
                 .restart_refusal(id, "the original queue-wait budget expired", tx)
                 .await;
         }
+        let detail = detail.or_else(|| {
+            let route = self
+                .hosted_state(id)
+                .filter(|route| route.runner_full_rebook)?;
+            self.hosted_client(route).queue_wait_expiry_detail(None)
+        });
         let refusal = TerminalRecord::new(
             id,
             Outcome::RefusedBeforeStart {
@@ -280,7 +295,9 @@ impl Motor {
             0,
             0,
         )
-        .with_refusal_detail("queue wait expired before hosted placement resumed");
+        .with_refusal_detail(bounded_detail(
+            detail.unwrap_or_else(|| "queue wait expired".into()),
+        ));
         let terminal = self.storage.settle_never_started(id, refusal)?;
         emit(tx, StreamRecord::Terminal(terminal)).await
     }
@@ -332,7 +349,7 @@ impl Motor {
                 .as_ref()
                 .is_some_and(|route| !route.run_sent() && !route.runner_full_rebook);
         if remaining == 0 && !probe {
-            return self.restart_wait_expired(id, only_waiting, tx).await;
+            return self.restart_wait_expired(id, None, tx).await;
         }
         let Some(deadline) = Instant::now().checked_add(Duration::from_millis(remaining)) else {
             return self
@@ -379,7 +396,7 @@ impl Motor {
             }
         };
         if self.pending(id) || (!probe && Instant::now() >= deadline) {
-            return self.restart_wait_expired(id, only_waiting, tx).await;
+            return self.restart_wait_expired(id, None, tx).await;
         }
         if let Some(state) = hosted {
             let client = self.hosted_client(state);
@@ -404,7 +421,7 @@ impl Motor {
                 }
                 Err(_) => {
                     return self
-                        .restart_refusal(id, "the original queue-wait budget expired", tx)
+                        .restart_wait_expired(id, client.queue_wait_expiry_detail(None), tx)
                         .await
                 }
             }
@@ -751,6 +768,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_upload_with_expired_restart_budget_is_a_queue_refusal() {
+        let h = Harness::new(Behavior::InterruptedAttach).await;
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let before = test_motor(h.config(), &root, ssh.clone()).unwrap();
+        let (id, route) = hosted_job(&before, 1);
+        save_capture(
+            &before,
+            id,
+            &repo,
+            crate::storage::now_ms().saturating_sub(2000),
+        );
+        let (connection, _) = before
+            .hosted_client(route)
+            .run(id, &Harness::request(&repo), &before.storage)
+            .await
+            .unwrap();
+        drop(connection);
+        before.storage.run_sent(id, true).unwrap();
+        before.storage.shutdown().unwrap();
+        drop(before);
+
+        let after = test_motor(h.config(), &root, ssh).unwrap();
+        after.resume_finishes().await;
+        let (_, terminal) = records(after.attach(AttachRequest::new(id, 0)).unwrap()).await;
+        assert_expired_restart(&terminal, "queue wait expired");
+        assert_eq!(lease_bodies(&h).len(), 1);
+        assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+        after.close().await;
+    }
+
+    #[tokio::test]
     async fn finished_boat_interruption_rebooks_after_another_restart() {
         let boat = Boat::new(0, false).await;
         let (scratch, repo) = committed_repo();
@@ -1074,7 +1124,7 @@ mod tests {
         let (_, terminal) = records(after.attach(AttachRequest::new(id, 0)).unwrap()).await;
         assert_expired_restart(
             &terminal,
-            "queue wait expired before hosted placement resumed",
+            "hosted_host_full; queue wait expired; final_cause=hosted_host_full",
         );
         assert!(lease_bodies(&h).is_empty());
         assert_eq!(h.runs.load(Ordering::SeqCst), 0);
@@ -1098,15 +1148,14 @@ mod tests {
         let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
         let before = test_motor(h.config(), &root, ssh.clone()).unwrap();
         let (id, route) = hosted_job(&before, wait);
+        // Expire the queue budget without making the fixture old enough for
+        // storage to forget the job before the broker sees its lease request.
+        let age_ms = if cancel { (wait + 1) * 1000 } else { 2000 };
         save_capture(
             &before,
             id,
             &repo,
-            if cancel {
-                0
-            } else {
-                crate::storage::now_ms().saturating_sub(2000)
-            },
+            crate::storage::now_ms().saturating_sub(age_ms),
         );
         if cancel {
             let (channel, _) = before

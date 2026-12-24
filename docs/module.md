@@ -1154,7 +1154,9 @@ carries no second `Accepted`. Progress returns to `placement_wait` with
 as `queued`, waiting on the same text. This happens at most twice for one job,
 and ck-motor restarts keep the count. After that, or if the queue-wait budget
 has run out or the snapshot cannot be read, the caller receives the runner's
-refusal unchanged. A cancelled job is never queued again. Tests
+refusal unchanged. If ck-motor instead recovers the cut upload after a restart
+and the original queue-wait budget has expired, it ends `queue_wait_exceeded`.
+A cancelled job is never queued again. Tests
 (`crates/motor-module/src/motor/cut_upload_tests.rs`):
 `cut_upload_is_rebooked_in_place_and_accepted_once`,
 `cut_boat_upload_finishes_the_old_booking_before_the_new_lease`,

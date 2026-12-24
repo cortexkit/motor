@@ -1541,6 +1541,20 @@ impl Client {
     pub(crate) fn wait_expired(&self, pending: Error) -> Error {
         self.wait_answers.lock().unwrap().expire(pending)
     }
+    pub(crate) fn queue_wait_expiry_detail(&self, pending: Option<Error>) -> Option<String> {
+        let mut answers = self.wait_answers.lock().unwrap();
+        let pending = pending.or(answers.last_response).or_else(|| {
+            // A rebooking after the runner reports that it is full survives a
+            // restart even when the previous process's broker replies are gone.
+            self.route.runner_full_rebook.then_some(Error::HostFull)
+        })?;
+        let error = if answers.expired.is_some() {
+            pending
+        } else {
+            answers.expire(pending)
+        };
+        Some(answers.detail(error, error.detail()))
+    }
     fn boat_wait_expired(&self) -> Error {
         // Boat's settlement and rebooking waits already have their own detail.
         self.wait_answers.lock().unwrap().expired = Some(ExpiryDetail::KeepBoatDetail);
