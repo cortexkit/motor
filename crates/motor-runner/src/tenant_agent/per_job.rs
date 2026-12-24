@@ -235,9 +235,20 @@ fn workspace_steps(
         None => run("mkfs.xfs", &["/dev/vdb"])?,
         Some(_) => return Err(io::Error::other("workspace disk is not XFS")),
     }
+    // Cargo reads a unit's fingerprint whenever a build uses that unit, so exact
+    // read times tell which outputs a checkout still needs; `relatime` would
+    // renew them only once a day. `lazytime` keeps the updates in memory, so
+    // they add no journal writes while a job reads its files.
     run(
         "mount",
-        &["-t", "xfs", "-o", "nosuid,nodev", "/dev/vdb", "/tenant"],
+        &[
+            "-t",
+            "xfs",
+            "-o",
+            "nosuid,nodev,strictatime,lazytime",
+            "/dev/vdb",
+            "/tenant",
+        ],
     )?;
     // The host grows a checkout's disk file when its size cap rises, so an
     // existing filesystem can be smaller than its disk. A failed grow leaves
@@ -460,7 +471,7 @@ mod tests {
             let calls = calls.into_inner();
             let mount = (
                 "mount".to_owned(),
-                "-t xfs -o nosuid,nodev /dev/vdb /tenant".to_owned(),
+                "-t xfs -o nosuid,nodev,strictatime,lazytime /dev/vdb /tenant".to_owned(),
             );
             let grow = ("grow".to_owned(), String::new());
             match kind {
