@@ -11,6 +11,7 @@ from importlib.machinery import SourceFileLoader
 import json
 import os
 import pwd
+import shlex
 import stat
 import subprocess
 import sys
@@ -314,6 +315,15 @@ class RecipeTests(unittest.TestCase):
         self.assertIn('--free-space-eviction-bytes 42949672960', unit)
         self.assertIn('--return-chunked-max-bytes 134217728 --return-budget-bytes 2147483648', unit)
         self.assertIn('RuntimeDirectoryMode=0700', unit)
+        # systemd removes the quotes and expands no wildcard, so the runner gets a
+        # bare *. The image is the same for every account and must name none.
+        command = next(line for line in unit.splitlines() if line.startswith('ExecStart='))
+        words = shlex.split(command)
+        self.assertEqual(words.count('--fixed-path-repository'), 1)
+        self.assertEqual(words[words.index('--fixed-path-repository') + 1], '*')
+        self.assertNotIn('--account-subject', words)
+        kept = start.sized_runner_args(start.boat_runner_args(words[2:]), 4)
+        self.assertEqual(kept[kept.index('--fixed-path-repository') + 1], '*')
         self.assertNotIn("[Install]", (HERE / "motor-boat-bridge.service").read_text())
         self.assertEqual(self.pins["probe_port"], 19443)
 

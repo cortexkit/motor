@@ -60,6 +60,13 @@ impl Runner {
             job.workspace_key_hash.clone_from(&lease.workspace_key_hash);
             return;
         }
+        // One Boat image serves every account, so only the lease can name the
+        // one in this job's fixed checkout path.
+        job.fixed_path_account = Some(&lease.sub)
+            .filter(|subject| {
+                config.boat_profile && crate::caller_path::fixed_options::valid_account(subject)
+            })
+            .cloned();
         job.memory_stated_mib = lease
             .mem_mib
             .filter(|&memory| memory > 0 && config.tenant_vm && !config.boat_profile);

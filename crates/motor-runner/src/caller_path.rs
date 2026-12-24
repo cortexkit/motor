@@ -7,6 +7,7 @@ use motor_protocol::{Prepare, Run, SiblingSnapshot};
 use std::path::Path;
 use std::{fs, io, path::PathBuf};
 pub(crate) mod catalog;
+pub(crate) mod fixed_options;
 // Caller roots are only mapped on Linux, so only Linux runners forget them.
 #[cfg(target_os = "linux")]
 pub(crate) mod forget;
@@ -113,6 +114,17 @@ pub(crate) fn fixed_paths(
     config: &crate::Config,
     request: &Run,
 ) -> Result<Option<FixedPaths>, &'static str> {
+    fixed_paths_for(config, config.account_subject.as_deref(), request)
+}
+
+/// The same plan for an account that `config` does not name: before a Boat job
+/// is admitted, only its lease does.
+#[cfg(target_os = "linux")]
+pub(crate) fn fixed_paths_for(
+    config: &crate::Config,
+    account: Option<&str>,
+    request: &Run,
+) -> Result<Option<FixedPaths>, &'static str> {
     let repository = &request.repository_root;
     if !config
         .fixed_path_repositories
@@ -121,9 +133,7 @@ pub(crate) fn fixed_paths(
     {
         return Ok(None);
     }
-    let account = config
-        .account_subject
-        .as_deref()
+    let account = account
         .ok_or("fixed checkout path requires an account subject")?
         .replace(':', "-");
     let name = Path::new(repository)

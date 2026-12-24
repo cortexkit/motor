@@ -1,4 +1,5 @@
-//! Move a fork's checkout without copying files or changing their timestamps.
+//! Move a checkout to another folder's place without copying files or changing
+//! their timestamps.
 use crate::{caller_path as paths, storage::Catalog};
 use motor_protocol::Run;
 use std::{

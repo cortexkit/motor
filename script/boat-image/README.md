@@ -798,6 +798,25 @@ The fleet defaults remain 128 GiB hard / twice that (256 GiB) soft. The existing
 `--free-space-eviction-bytes` optionally overrides the soft goal and must exceed
 the floor, otherwise the original twice-floor rule applies.
 
+### The next folder keeps the build results
+
+The unit passes `--fixed-path-repository '*'`, so every job runs at
+`/w/<account>/<repo-key>/<name>`, as on the build servers. It passes no
+`--account-subject`: the image is the same for every account, and each job's
+verified lease names the account. A job whose lease names no valid account runs
+at the caller's paths. Streamed output shows the caller's path either way.
+
+Before the sweep that frees the machine for a job, the runner looks for a
+checkout of the job's repository that another folder left behind. If it is the
+only one, was used at the same fixed path and nothing uses it any more, the
+runner renames it to the new folder's place and the job starts with its
+`target/`. It waits up to 30 seconds for the previous job's cleanup to end.
+Otherwise the job starts as before and the runner logs `checkout not taken over`
+with the reason. A folder below `/Users` and one below `/home` never exchange
+checkouts, because those are separate mounts. After a crash in the middle of a
+move, the next start removes the `.adopt-*` folder it left below either root.
+See `docs/job-isolation.md`, item 3.9.9, for the conditions and tests.
+
 ### Per-job disk quota
 
 The Boat state mount uses XFS `prjquota`; startup refuses a mount without

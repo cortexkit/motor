@@ -326,7 +326,8 @@ checkout until its thread returns.
 ## Fixed-path build bases
 
 Linux repositories can opt into `fixed_path_repositories` (repeated runner
-`--fixed-path-repository` options with `--account-subject` and isolation).
+`--fixed-path-repository` options with `--account-subject` and isolation;
+Boat machines take the account from each job's lease instead).
 The setting is off by default; Windows and macOS are unchanged. Before
 deploying the runner on an unprivileged Linux host, reinstall its matching
 permissions helper and sudoers rules even with no repository enabled. The

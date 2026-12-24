@@ -453,7 +453,9 @@ repository root exactly, or `--fixed-path-repository '*'` alone for every
 repository. Roots must be absolute, distinct and contain no whitespace; `*`
 cannot be mixed with roots. Enabling any repository requires isolation and a
 valid `--account-subject <sub>` (`acct:` or `org:` followed by 26 Crockford
-base-32 characters). Without the opt-in, neither subject nor isolation is
+base-32 characters). Only a Boat runner may leave the subject out: its image is
+the same for every account, so each job's verified lease names the account
+(3.9.9). Without the opt-in, neither subject nor isolation is
 required by these options. Windows and macOS runners are unchanged. Tests:
 `accepts_fixed_path_roots_and_wildcard_without_tenant_mode`,
 `refuses_malformed_fixed_path_roots`,
@@ -588,6 +590,41 @@ installation. Tests: `install_contract_requires_matching_helper_and_both_staging
 `test_missing_helper_grant_aborts_before_drain_or_stop`
 (`script/runner/test_deploy.py`). The operator's reinstall itself is not covered
 by a test.
+
+3.9.9. **On a Boat machine the next folder takes over the checkout.** Boat
+enables fixed paths for every repository, and the account in the path is the
+subject of the job's verified lease. It is saved with the job. A job whose lease
+names no valid account runs at the caller's paths. Admission renames the
+machine's checkout of the repository to the arriving job's folder when all of
+these hold; otherwise the checkout stays where it is and the job starts as usual:
+
+- the job's folder has no checkout, and the machine holds exactly one of the same
+  repository root;
+- that checkout's last prepared job used the same fixed path, and so the same
+  account;
+- neither side declares siblings;
+- no job is unfinished or being prepared, the runner is not draining, no job is
+  quarantined and no source seal is pending. Admission waits up to 30 seconds for
+  an earlier job's cleanup;
+- the request passes ordinary path authorization, both folders are below the same
+  workspace root or caller root, and the runner is root.
+
+Only the name changes: files keep their inodes and times, and the ordinary reset
+of a reused checkout follows. Records, output and returned files of the older
+folder's jobs are stored by job ID and stay readable. The machine belongs to one
+account, so no build result reaches another account. Tests
+(`crates/motor-runner/src/tests/boat_checkout.rs`):
+`the_next_folder_compiles_only_what_changed`,
+`an_older_folders_job_stays_readable_after_a_restart_and_the_move`,
+`every_unmet_condition_leaves_the_checkout_where_it_is`,
+`a_job_of_another_or_no_account_never_takes_a_checkout_over`,
+`only_a_boat_jobs_lease_names_the_account_of_its_fixed_path`,
+`checkouts_move_within_a_mapped_root_and_never_between_roots`,
+`startup_removes_interrupted_moves_below_every_checkout_root`,
+`admission_waits_for_an_earlier_jobs_cleanup_but_not_for_ever`,
+`admission_moves_the_checkout_only_as_root`. These tests run without a sandbox
+and call the move behind the root check; the move and the fixed path inside a
+Boat sandbox have no automated test.
 
 ## 4. Processes
 

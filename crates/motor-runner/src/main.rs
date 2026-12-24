@@ -796,6 +796,28 @@ mod fixed_path_options {
         .err()
         .unwrap();
         assert!(err.to_string().contains("requires job isolation"));
+        // A Boat image serves every account, so there each job's lease names
+        // the one in its path. No other runner may leave the account out.
+        #[cfg(target_os = "linux")]
+        {
+            let boat = [
+                "--boat-profile",
+                "--tenant-vm",
+                "--tenant-socket-dir",
+                "/run/motor-tenant",
+                "--fixed-path-repository",
+                "*",
+            ];
+            assert!(parse(&boat, true).unwrap().account_subject.is_none());
+            assert!(parse(&boat, false).is_err());
+            let malformed = [&boat[..], &["--account-subject", "acct:short"]].concat();
+            assert!(parse(&malformed, true).is_err());
+            for role in [&["--tenant-vm"][..], &["--tenant-vm", "--per-job"]] {
+                let args = [role, &["--fixed-path-repository", "*"]].concat();
+                let err = parse(&args, true).err().unwrap();
+                assert!(err.to_string().contains("requires --account-subject"));
+            }
+        }
         let config = parse(&[], false).unwrap();
         assert!(config.fixed_path_repositories.is_empty());
         assert!(config.account_subject.is_none());

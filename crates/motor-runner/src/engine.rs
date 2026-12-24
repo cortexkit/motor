@@ -47,6 +47,7 @@ const HELD_OFFER_MS: u64 = 6 * 60 * 60 * 1000;
 #[path = "accounting.rs"]
 mod accounting;
 mod admission_gate;
+mod boat_checkout;
 #[path = "disk.rs"]
 mod disk;
 #[cfg(target_os = "linux")]
@@ -139,7 +140,8 @@ pub struct Config {
     /// `/w/<account>/<repo-key>/<name>`; `*` selects all roots.
     pub fixed_path_repositories: Vec<String>,
     /// Account subject for the checkout path's account component, independent
-    /// of tenant-VM mode.
+    /// of tenant-VM mode. In the Boat profile each job's lease supplies it, on
+    /// that job's own copy of this configuration (see `job_config`).
     pub account_subject: Option<String>,
     /// Explicit single-tenant Boat compatibility: systemd before 257 cannot
     /// create private PID namespaces. All other job isolation remains enabled.
@@ -545,47 +547,6 @@ fn refuse_before_start(
     }
 }
 
-pub(crate) fn check_fixed_path_options(
-    repositories: &[String],
-    account_subject: Option<&str>,
-    isolate_jobs: bool,
-) -> io::Result<()> {
-    if repositories.is_empty() {
-        return Ok(());
-    }
-    let mut seen = BTreeSet::new();
-    for root in repositories {
-        if (root != "*" && !root.starts_with('/'))
-            || root.chars().any(char::is_whitespace)
-            || !seen.insert(root)
-            || (root == "*" && repositories.len() != 1)
-        {
-            return Err(io::Error::other(
-                "--fixed-path-repository requires distinct absolute roots without whitespace, or * alone",
-            ));
-        }
-    }
-    let valid_subject = account_subject
-        .and_then(|sub| sub.strip_prefix("acct:").or_else(|| sub.strip_prefix("org:")))
-        .is_some_and(|id| {
-            id.len() == 26
-                && id.bytes().all(|b| {
-                    matches!(b, b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z')
-                })
-        });
-    if !valid_subject {
-        return Err(io::Error::other(
-            "--fixed-path-repository requires --account-subject with an acct: or org: Crockford base32 identity",
-        ));
-    }
-    if !isolate_jobs {
-        return Err(io::Error::other(
-            "--fixed-path-repository requires job isolation",
-        ));
-    }
-    Ok(())
-}
-
 impl Config {
     fn workspace_forked(&self) -> io::Result<bool> {
         let marker = Path::new(WORKSPACE_FORKED_MARKER);
@@ -807,10 +768,11 @@ impl Config {
         if self.per_job && (!self.tenant_vm || self.boat_profile) {
             return Err(io::Error::other("--per-job requires a tenant runner"));
         }
-        check_fixed_path_options(
+        paths::fixed_options::check(
             &self.fixed_path_repositories,
             self.account_subject.as_deref(),
-            self.isolate_jobs,
+            self.boat_profile,
+            self.isolate_jobs || paths::startup::test_unisolated(self),
         )?;
         if let Some(max) = self.return_chunked_max_bytes {
             if !(RETURN_CHUNKED_MAX_BYTES_CAP..=RETURN_LARGE_MAX_BYTES_CAP).contains(&max)
@@ -2372,6 +2334,8 @@ impl Runner {
             #[cfg(test)]
             let roots = config.fixture_adoption_roots.as_deref().unwrap_or(roots);
             crate::fork_adoption::clean_staging(roots)?;
+        } else if config.boat_profile {
+            boat_checkout::clean_staging(&config);
         }
         // Collect mappings from both files and all job records before dropping
         // duplicate keys. A caller-catalog.json copy that loses to catalog.json
@@ -4201,7 +4165,10 @@ impl Runner {
 
     #[cfg(target_os = "linux")]
     fn adoption_path(&self, roots: &Path, caller: &str) -> io::Result<PathBuf> {
-        paths::authorize(&self.core.config, caller, false)?;
+        let host = paths::authorize(&self.core.config, caller, false)?;
+        if self.core.config.boat_profile {
+            return Ok(host);
+        }
         #[cfg(test)]
         if let Some(fixture) = &self.core.config.fixture_adoption_roots {
             if roots == fixture && Path::new(caller).starts_with(fixture) {
@@ -4297,7 +4264,7 @@ impl Runner {
         if let Err(error) = self.core.trees.adopt_interrupted(&from, &to) {
             tracing::error!(%donor, %error, "cannot mark an adopted checkout for its reset");
         }
-        tracing::info!(%donor, workspace = %caller, "forked checkout adopted");
+        tracing::info!(%donor, workspace = %caller, "checkout adopted");
         Ok(())
     }
 
@@ -4438,6 +4405,8 @@ impl Runner {
         // operator re-renders it, and the maintenance pass re-reads it there,
         // so neither this hot path nor the state lock spawns systemctl.
         let _ = self.observe_hold();
+        #[cfg(target_os = "linux")]
+        self.await_boat_checkout(&request, lease);
         let (_admission, initial_refusal) = {
             let _restore = self.reserve_restore_barrier();
             let mut inner = self.core.inner.lock().unwrap();
@@ -4457,6 +4426,8 @@ impl Runner {
                 });
                 inner.per_job_id.get_or_insert(request.job_id);
             }
+            #[cfg(target_os = "linux")]
+            self.adopt_boat_checkout(&mut inner, &request, lease);
             let refusal = self
                 .qualification_refusal(qualification)
                 .or_else(|| self.vm_tenant_refusal(&inner, lease, false))
@@ -8603,7 +8574,7 @@ impl Runner {
                         let request = crate::boat_quota::cold_cache(&error).unwrap();
                         tracing::info!(job_id = %s.id, workspace = %paths::request(&s.request).caller_workspace_key.text(), initial_bytes = ?request.initial_bytes, cap_bytes = request.cap_bytes, minimum_growth_bytes = request.minimum_growth, "evicting Boat cache before one cold materialization retry");
                         self.evict_boat_setup_workspace(s)?;
-                        let mut cold = self.core.config.clone();
+                        let mut cold = self.job_config(s.id).into_owned();
                         cold.boat_cold_materialization = true;
                         return self.materialize_config(s, &cold).map_err(|error| {
                             if let Some(request) = crate::boat_quota::cold_cache(&error) {
@@ -8622,7 +8593,7 @@ impl Runner {
     }
 
     fn materialize(&self, s: &Setup) -> io::Result<Prepared> {
-        self.materialize_config(s, &self.core.config)
+        self.materialize_config(s, &self.job_config(s.id))
     }
     fn materialize_config(&self, s: &Setup, config: &Config) -> io::Result<Prepared> {
         #[cfg(test)]
@@ -8673,6 +8644,7 @@ impl Runner {
         let r = s.request.clone();
         let snapshots = s.snapshots.take();
         let sibling_sources = snapshots.as_ref().map(|snapshots| snapshots.sources());
+        let config = self.job_config(id);
         let mut inner = self.core.inner.lock().unwrap();
         if s.base {
             // A warm build never checks its siblings out, and in snapshot
@@ -8698,6 +8670,7 @@ impl Runner {
                     .get_mut(paths::request(&r).caller_workspace_key.text())
                 {
                     workspace.last_job_id = Some(id);
+                    workspace.fixed_path = boat_checkout::fixed_path(&config, &r);
                 }
             }
             // Only a setup that completed, and so completed its switch
@@ -8877,31 +8850,30 @@ impl Runner {
                 hook(&prepared.host_cwd)?;
             }
         }
-        let launch = match self.core.backend.launch(
-            &self.core.config,
-            &self.core.trees,
-            &s,
-            &prepared,
-            job.weight,
-        ) {
-            Ok(l) => l,
-            Err(error) => {
-                pending.settled();
-                self.release_prepared(prepared);
-                let mut inner = self.core.inner.lock().unwrap();
-                inner.launching.remove(&id);
-                inner.starting.remove(&id);
-                inner
-                    .reserved
-                    .remove(paths::request(&r).caller_workspace_key.text());
-                return refuse(
-                    &mut inner,
-                    RefusalReason::WorkspaceSetupFailed,
-                    Some(workspace_setup_detail("launch isolated job", &error)),
-                    &error,
-                );
-            }
-        };
+        let launch =
+            match self
+                .core
+                .backend
+                .launch(&config, &self.core.trees, &s, &prepared, job.weight)
+            {
+                Ok(l) => l,
+                Err(error) => {
+                    pending.settled();
+                    self.release_prepared(prepared);
+                    let mut inner = self.core.inner.lock().unwrap();
+                    inner.launching.remove(&id);
+                    inner.starting.remove(&id);
+                    inner
+                        .reserved
+                        .remove(paths::request(&r).caller_workspace_key.text());
+                    return refuse(
+                        &mut inner,
+                        RefusalReason::WorkspaceSetupFailed,
+                        Some(workspace_setup_detail("launch isolated job", &error)),
+                        &error,
+                    );
+                }
+            };
         #[cfg(test)]
         if !self.core.config.vm_instance() {
             if let Some(processes) = &self.core.config.test_processes {
@@ -8957,7 +8929,7 @@ impl Runner {
                     .get_or_insert_with(Default::default)
                     .record_machine_start(machine_start);
             }
-            job.output_rewrites = crate::output_rewrite::for_job(&self.core.config, &r);
+            job.output_rewrites = crate::output_rewrite::for_job(&config, &r);
         }
         let started_ms = self.now();
         job.started_ms = Some(started_ms);

@@ -162,6 +162,11 @@ pub(crate) struct Job {
     pub cache_write_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_key_hash: Option<String>,
+    /// The account in this job's fixed checkout path, from its verified lease.
+    /// Only Boat jobs carry it, and it is kept so a restarted runner computes
+    /// the same path. Without it such a job runs at the caller's paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_path_account: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mappings: Vec<crate::caller_path::CallerRoot>,
     pub request: Option<Run>,
@@ -367,6 +372,7 @@ impl Job {
             cache_write: false,
             cache_write_account: None,
             workspace_key_hash: None,
+            fixed_path_account: None,
             mappings: vec![],
             request,
             state: JobState::AwaitingBundles,
@@ -583,6 +589,11 @@ pub(crate) struct Workspace {
     /// with the entry, which is removed when the workspace is deleted.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sibling_freshness: BTreeMap<String, crate::sibling_snapshots::freshness::Record>,
+    /// The fixed path the last prepared job saw this checkout at. It contains
+    /// the account. Only the Boat profile records it: another folder of the
+    /// repository may take the checkout over only if its job uses the same path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

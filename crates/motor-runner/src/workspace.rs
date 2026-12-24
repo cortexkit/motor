@@ -1074,11 +1074,7 @@ pub(crate) fn record_workspace_entry(
     siblings: &[SiblingSnapshot],
     now: u64,
 ) {
-    let sibling_freshness = catalog
-        .workspaces
-        .remove(key)
-        .map(|previous| previous.sibling_freshness)
-        .unwrap_or_default();
+    let previous = catalog.workspaces.remove(key).unwrap_or_default();
     catalog.workspaces.insert(
         key.to_string(),
         Workspace {
@@ -1088,7 +1084,10 @@ pub(crate) fn record_workspace_entry(
             siblings: siblings.to_vec(),
             used_ms: now,
             last_job_id: None,
-            sibling_freshness,
+            sibling_freshness: previous.sibling_freshness,
+            // A stopped or failed preparation runs no job, so the build
+            // results still belong to the path recorded before it.
+            fixed_path: previous.fixed_path,
         },
     );
 }

@@ -124,7 +124,7 @@ pub(crate) fn options(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-fn test_unisolated(config: &Config) -> bool {
+pub(crate) fn test_unisolated(config: &Config) -> bool {
     #[cfg(test)]
     {
         config.test_allow_unisolated_caller_roots

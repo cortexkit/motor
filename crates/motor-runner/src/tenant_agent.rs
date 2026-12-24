@@ -558,8 +558,14 @@ impl RunnerArgs {
                 _ => return Err(io::Error::other("unsupported runner-args option")),
             }
         }
-        // Tenant runners always enable job isolation in the runner's defaults.
-        crate::engine::check_fixed_path_options(&fixed_path_repositories, account_subject, true)?;
+        // A tenant runner serves one account and must name it. Tenant runners
+        // always enable job isolation in the runner's defaults.
+        crate::caller_path::fixed_options::check(
+            &fixed_path_repositories,
+            account_subject,
+            false,
+            true,
+        )?;
         let required: Vec<PathBuf> = ROOTS.iter().map(PathBuf::from).collect();
         let mut actual_roots = roots;
         let mut actual_owned = owned.clone();

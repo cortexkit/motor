@@ -540,7 +540,9 @@ This separate, Linux-only optimization is off by default. Provisioning's
 alone. It renders repeated `--fixed-path-repository` options and
 `--account-subject`; roots must be absolute, distinct and whitespace-free, and
 the runner requires a valid subject and isolation when enabled. A record with
-no setting preserves its arguments. Tests:
+no setting preserves its arguments. Boat machines enable every repository, and
+there the account comes from each job's lease; see
+[Boat machines](#boat-machines). Tests:
 `test_fixed_path_disabled_runner_args_golden`,
 `test_fixed_path_enabled_record_round_trips_and_renders`,
 `test_fixed_path_records_refuse_malformed_roots`
@@ -607,6 +609,20 @@ own directory reads cannot keep an otherwise-stale unit warm. Tests:
 `captured_layouts_are_swept_inside_only_physical_workspace_hash_roots`,
 `v2_empty_out_stays_stale_across_both_deletion_scans`
 (`crates/motor-runner/src/cargo_gc.rs`).
+
+### Boat machines
+
+A Boat machine runs one job after another for one account and keeps no build
+bases. It keeps the last checkout instead. When the next job comes from another
+folder of the same repository, admission renames that checkout to the new
+folder's place before it frees space, and the ordinary reuse of a checkout
+follows: changed files are written with new times, unchanged files keep theirs,
+and `target/` stays. Both folders' jobs see the fixed path, so Cargo rebuilds
+only what changed. The older folder can take the checkout back the same way.
+The conditions are in
+[job-isolation.md](job-isolation.md#39-fixed-checkout-paths-and-build-bases),
+item 3.9.9. Test: `the_next_folder_compiles_only_what_changed`
+(`crates/motor-runner/src/tests/boat_checkout.rs`).
 
 ### Store and publication
 
