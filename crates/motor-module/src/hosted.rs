@@ -6,6 +6,10 @@ pub(crate) mod fence_probe;
 mod finish;
 pub(crate) mod first;
 pub(crate) mod placement;
+#[cfg(unix)]
+mod ssh;
+#[cfg(windows)]
+#[path = "hosted/ssh_unavailable.rs"]
 mod ssh;
 #[cfg(test)]
 pub(crate) mod test_http;
@@ -1039,6 +1043,12 @@ pub(crate) fn validation_detail(request: &RunRequest, error: Error) -> String {
     format!("{}; {remedy}", error.detail())
 }
 fn allowed_path(path: &Path) -> bool {
+    // Until Windows folders get a stand-in path, their own names go to the
+    // runner, which refuses them. Tests use a runner that takes any path.
+    #[cfg(windows)]
+    if path.is_absolute() {
+        return !path.components().any(|c| matches!(c, Component::ParentDir));
+    }
     (path.starts_with("/Users") || path.starts_with("/home"))
         && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
