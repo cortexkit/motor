@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ finally:
 
 REVISION = "a" * 40
 VERSION = "0.1.0"
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64")
 
 
 def scratch_directory(test):
@@ -57,8 +58,9 @@ class ReleaseAssets(unittest.TestCase):
 
     def build(self, target, *, version=VERSION, revision=REVISION, manifest_revision=REVISION, lock_digest=None):
         """A stand-in ck-motor that answers --version and --manifest as the
-        real one does, and checks it runs under its `ckdev-` name. Like the real
-        one, it has another id unless the environment gives it one."""
+        real one does. Like the real one, it has another id unless the
+        environment gives it one. Test programs may not run under a `ck-` name,
+        which belongs to installed programs, so it insists on `ckdev-motor`."""
         manifest = {"module_id": "ck-motor", "module_version": version,
                     "provenance": {"build_git_sha": manifest_revision,
                                    "build_lock_digest": lock_digest or self.lock_digest}}
@@ -103,14 +105,13 @@ else:
 
     def make_inventory(self):
         for target in TARGETS:
-            name = "ck-motor" + (".exe" if target.startswith("windows-") else "")
-            path = self.source / name
+            path = self.source / "ck-motor"
             path.write_text(f"stand-in for {target}\n")
             path.chmod(0o755)
             self.pack(target)
             archive = self.built / f"ck-motor-{target}.zip"
             with ZipFile(archive) as zipped:
-                self.assertEqual(zipped.namelist(), [name, "THIRD-PARTY-NOTICES.md"])
+                self.assertEqual(zipped.namelist(), ["ck-motor", "THIRD-PARTY-NOTICES.md"])
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
@@ -132,6 +133,17 @@ else:
         digest = hashlib.sha256(page.read_bytes()).hexdigest()
         self.assertEqual((release / "module-motor.md.sha256").read_text(), f"{digest}  module-motor.md\n")
 
+    def test_the_workflow_builds_what_a_release_holds(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        built = re.findall(r"^ +- target: (\S+)$", workflow, re.M)
+        self.assertEqual(built, list(assets.TARGETS))
+
+    def test_a_windows_package_holds_the_exe(self):
+        (self.source / "ck-motor.exe").write_text("stand-in\n")
+        self.pack("windows-x64")
+        with ZipFile(self.built / "ck-motor-windows-x64.zip") as archive:
+            self.assertEqual(assets.archive_member(archive, "windows-x64").filename, "ck-motor.exe")
+
     def test_assembly_refuses_a_missing_core_or_an_empty_page(self):
         self.make_inventory()
         for floor in ("", "0.25", "v0.25.19"):
@@ -143,8 +155,8 @@ else:
 
     def test_assembly_refuses_a_corrupt_or_missing_file(self):
         self.make_inventory()
-        (self.built / "ck-motor-windows-arm64.zip").write_bytes(b"not the archived binary")
-        with self.assertRaisesRegex(ValueError, "ck-motor-windows-arm64.zip.sha256: checksum does not match"):
+        (self.built / "ck-motor-linux-arm64.zip").write_bytes(b"not the archived binary")
+        with self.assertRaisesRegex(ValueError, "ck-motor-linux-arm64.zip.sha256: checksum does not match"):
             self.assemble(self.root / "release")
         self.built = self.root / "built-missing"
         self.make_inventory()
