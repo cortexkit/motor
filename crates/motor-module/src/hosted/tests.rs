@@ -74,16 +74,12 @@ fn cloud_project_first_refusals_carry_the_order_of_the_project() {
 
 #[test]
 fn a_wait_for_the_accounts_own_limit_says_so() {
-    let mut body = serde_json::json!({
-        "error": "no_capacity",
-        "reason": "account_limit",
-        "account_limit": {
-            "max_vcpus": 16,
-            "max_mem_mib": 49_152,
-            "used_vcpus": 12,
-            "used_mem_mib": 24_576,
-        },
-    });
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/account-limit.json"
+    ))
+    .unwrap();
+    let reply = |name: &str| vectors[name]["reply"]["body"].clone();
+    let mut body = reply("lease_over_limit");
     let hint = |body: &serde_json::Value| WaitHint {
         account_limit: AccountLimit::from_refusal(body),
         ..WaitHint::default()
@@ -113,9 +109,16 @@ fn a_wait_for_the_accounts_own_limit_says_so() {
         Some("a free Linux server (the broker has no free capacity)")
     );
 
-    let too_large = |reason| Error::NoHostFits(Some(16), Some(49_152), RequestField::new(reason));
+    let body = reply("lease_too_large");
+    let too_large = |reason| {
+        Error::NoHostFits(
+            body["max_vcpus"].as_u64(),
+            body["max_mem_mib"].as_u64(),
+            RequestField::new(reason),
+        )
+    };
     assert_eq!(
-        too_large("account_limit").detail(),
+        too_large(body["reason"].as_str().unwrap()).detail(),
         "hosted_no_host_fits: a job of this account may ask for at most 16 vCPUs and 48 GiB memory; \
          reason=account_limit"
     );
