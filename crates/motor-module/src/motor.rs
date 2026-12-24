@@ -3549,7 +3549,8 @@ impl Motor {
         let lease_wait = self.hosted_lease_wait_status(id, job.as_ref());
         // A broker-reported wait for the checkout or for another build of the
         // project is more specific than the restart notice.
-        if self.resume_notice(id).is_some()
+        let notice = job.as_ref().and_then(|job| self.wait_notice(id, job));
+        if notice.is_some()
             && !lease_wait
                 .as_ref()
                 .and_then(|reply| reply.waiting_on.as_deref())
@@ -3567,7 +3568,7 @@ impl Motor {
         {
             return Ok(JobStatusReply {
                 state: "queued".into(),
-                waiting_on: self.resume_notice(id).map(Into::into),
+                waiting_on: notice.map(Into::into),
                 ..hosted_result::empty_status(id)
             });
         }

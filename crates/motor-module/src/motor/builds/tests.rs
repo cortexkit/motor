@@ -233,6 +233,36 @@ async fn builds_with_a_server_come_first_then_the_waiting_ones_by_platform_and_a
 }
 
 #[tokio::test]
+async fn the_restart_is_the_reason_only_until_the_build_asks_for_a_server_again() {
+    let rig = Rig::new().await;
+    let resumed = waiting(&rig, 0, "linux-x64");
+    // Its files were copied before the restart.
+    rig.motor
+        .storage
+        .save_resume(resumed, Some(serde_json::json!({"capture": {}})))
+        .unwrap();
+    let _submission = rig.motor.restart_submission(resumed).unwrap();
+    let _seen = rig.motor.observe_health_submission(
+        resumed,
+        Platform::Linux,
+        Reporter::new(true, 4),
+    );
+    for (asked, reason) in [
+        (false, restart::NOTICE),
+        (true, "waiting for a free Linux server"),
+    ] {
+        rig.update(resumed, |route| {
+            route.lease_attempted = asked;
+            route.lease_queue_key = Some("key".into());
+        });
+        assert_eq!(list(&rig)[0].reason.as_deref(), Some(reason));
+        let status = rig.motor.job_status(resumed).await.unwrap();
+        assert_eq!(status.state, "queued");
+        assert_eq!(status.waiting_on.as_deref() == Some(restart::NOTICE), !asked);
+    }
+}
+
+#[tokio::test]
 async fn files_still_being_copied_here_are_not_a_wait_for_a_server() {
     let rig = Rig::new().await;
     let id = waiting(&rig, 0, "linux-x64");

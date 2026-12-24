@@ -224,7 +224,7 @@ impl Motor {
             }
             // The same choice as in the caller's own status: after a restart or
             // a cut upload only these two waits say more than the notice.
-            let notice = self.resume_notice(id).map(str::to_owned);
+            let notice = self.wait_notice(id, job).map(str::to_owned);
             let label = reporter
                 .and_then(|reporter| reporter.hosted_lease_wait())
                 .filter(|label| {

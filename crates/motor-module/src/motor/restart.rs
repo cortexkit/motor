@@ -72,7 +72,7 @@ fn progress_notice(id: Uuid, notice: &str, inputs_captured_at_ms: Option<u64>) -
 }
 
 impl Motor {
-    fn restart_submission(&self, id: Uuid) -> Option<Submission> {
+    pub(super) fn restart_submission(&self, id: Uuid) -> Option<Submission> {
         let mut active = self.submissions.lock().unwrap();
         if active.contains_key(&id) {
             return None;
@@ -119,6 +119,18 @@ impl Motor {
     pub(super) fn resume_notice(&self, id: Uuid) -> Option<&'static str> {
         let submissions = self.submissions.lock().unwrap();
         Some(submissions.get(&id)?.resuming.as_ref()?.notice)
+    }
+
+    /// `resume_notice` for a job's wait text. Once a resumed job has asked for a
+    /// server again it waits like any other, so the restart isn't the reason
+    /// any more.
+    pub(super) fn wait_notice(&self, id: Uuid, job: &crate::storage::Job) -> Option<&'static str> {
+        self.resume_notice(id).filter(|notice| {
+            *notice != NOTICE
+                || !job
+                    .hosted_route_ref()
+                    .is_some_and(|route| route.lease_attempted)
+        })
     }
 
     /// Whether `terminal` sends this job back to the queue instead of ending
