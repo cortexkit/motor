@@ -41,7 +41,7 @@ usage() {
   echo 'Default: fast, then all available lanes in parallel.'
   echo 'Lanes: linux-lint linux-tests mixed-version windows-clippy musl script-tests macos-clippy'
   echo '--lane always runs fast first; --fast submits no jobs and builds nothing.'
-  echo '--serial runs remote lanes in one job from this checkout (no side clones).'
+  echo '--serial runs remote lanes in one job from this checkout (no side checkouts).'
   echo 'Parallel checkouts: $MOTOR_GATE_ROOT or ~/Work/Projects/CortexKit-scratch/motor-gate/<lane>.'
   echo 'Requires Python 3.11+, Cargo and (for remote lanes) ck motor run.'
 }
@@ -242,11 +242,17 @@ if [ "${#remote_lanes[@]}" -gt 0 ] && ! $serial; then
   )
   for lane in "${remote_lanes[@]}"; do
     checkout="$lane_root/$lane"
-    if [ ! -e "$checkout" ]; then
-      git clone --quiet --no-checkout "$root" "$checkout"
-      echo 'motor-gate' >"$checkout/.git/motor-gate-owned"
+    # A worktree of this repository, not a clone: the servers then start a lane
+    # without a disk of its own from another checkout's finished build.
+    if [ "$(cat "$checkout/.git/motor-gate-owned" 2>/dev/null)" = motor-gate ]; then
+      rm -rf "$checkout" # a clone made by an earlier version of this script
     fi
-    if [ ! -f "$checkout/.git/motor-gate-owned" ] || [ "$(<"$checkout/.git/motor-gate-owned")" != motor-gate ]; then
+    if [ ! -e "$checkout" ]; then
+      git worktree add --quiet --force --detach --no-checkout "$checkout" "$snapshot"
+      echo 'motor-gate' >"$(git -C "$checkout" rev-parse --absolute-git-dir)/motor-gate-owned"
+    fi
+    if [ "$(git -C "$checkout" rev-parse --show-toplevel 2>/dev/null)" != "$checkout" ] ||
+      [ "$(cat "$(git -C "$checkout" rev-parse --absolute-git-dir)/motor-gate-owned" 2>/dev/null)" != motor-gate ]; then
       echo "Refusing to reset a checkout not created by this gate: $checkout" >&2
       exit 2
     fi
@@ -320,7 +326,7 @@ for lane in "${lanes[@]}"; do
     elif [ "$lane" = remote-serial ]; then
       ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$root" -- "$serial_body" >"$logs/$lane.log" 2>&1 || code=$?
     elif [ "$lane" = mixed-version ]; then
-      # Serial mode makes no lane clones, so lane_root is unset there.
+      # Serial mode makes no lane checkouts, so lane_root is unset there.
       if $serial; then cwd=$root; else cwd="$lane_root/$lane"; fi
       ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --net --cwd "$cwd" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
     else
