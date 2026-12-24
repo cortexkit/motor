@@ -34,8 +34,8 @@ const MAX_UPLOAD_REBOOKS: u8 = 2;
 // starting at successful terminal delivery or the caller's latest access.
 const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 const RETENTION_RENEWAL_MS: u64 = 60 * 1000;
-// Missing terminal observation or delivery stops pinning a record once its
-// retention deadline has passed by this grace period. Cleanup holds still win.
+// Let jobs with no observed terminal outlive their retention deadline by this
+// grace period. Keep active streams, pending cancels, and unfinished hosted work.
 const STALE_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 // Only records whose stored keys are exactly local_terminal, pending_cancel,
 // and queue_wait_limit_s use this migration horizon. Agent jobs can run without
@@ -359,15 +359,43 @@ impl Job {
                 .max(now.saturating_add(RETENTION_MS)),
         );
     }
-    fn settlement_retired(&self) -> bool {
-        self.settled_before_run()
-            && self.local_terminal.as_ref().is_some_and(|terminal| {
-                terminal.outcome
-                    == (Outcome::RefusedBeforeStart {
-                        reason: RefusalReason::LostToRestart,
-                    })
-                    && terminal.ran == Some(Ran::None)
-            })
+    fn retention_expired(&self, now: u64) -> bool {
+        if self.terminal_observed_at_ms.is_some()
+            || self.terminal_delivered_at_ms.is_some()
+            || self.local_terminal.is_some()
+            || self.remote_terminal.is_some()
+            || self
+                .hosted_route_ref()
+                .is_some_and(|route| route.has_real_terminal())
+        {
+            return self.retain_until_ms.is_some_and(|until| now >= until);
+        }
+        // A timeout-free job can still be running after the caller's retention
+        // deadline. Forgetting its submission key could start a second run.
+        if self.health_deadline_ms == Some(u64::MAX) {
+            return false;
+        }
+        self.retain_until_ms
+            .or_else(|| self.retention_from_submission())
+            .is_some_and(|until| now.saturating_sub(until) > STALE_GRACE_MS)
+    }
+    fn retention_from_submission(&self) -> Option<u64> {
+        let from_resume = self.resume.as_ref().and_then(|resume| {
+            let submitted = resume["submitted_at_ms"].as_u64()?;
+            let timeout = resume["request"]["timeout"].as_u64()?;
+            Some(
+                submitted.saturating_add(
+                    timeout
+                        .saturating_add(self.queue_wait_limit_s)
+                        .saturating_mul(1000),
+                ),
+            )
+        });
+        // Starting clears the saved request. The health deadline still carries
+        // the execution and queue budgets, plus a small allowance for setup.
+        from_resume
+            .or(self.health_deadline_ms)
+            .map(|deadline| deadline.saturating_add(RETENTION_MS))
     }
     /// For a job sent to the build server because the broker answered
     /// `no_host_fits`, the `max_vcpus` that answer named (inner None when it
@@ -546,20 +574,10 @@ impl State {
             self.verified_tips.remove(&oldest);
         }
         self.jobs.retain(|id, job| {
-            let retention_stale = job.retain_until_ms.is_some_and(|until| {
-                now.checked_sub(until)
-                    .is_some_and(|elapsed| elapsed > STALE_GRACE_MS)
-            });
             self.active_jobs.contains_key(id)
                 || job.pending_cancel
                 || job.hosted.as_ref().is_some_and(|s| s.needs_cleanup())
-                || (!retention_stale
-                    && !job.legacy_expired(*id, now)
-                    && (job.terminal_observed_at_ms.is_none()
-                        || (job.terminal_delivered_at_ms.is_none()
-                            && !job.health_retired()
-                            && !job.settlement_retired())
-                        || job.retain_until_ms.is_none_or(|until| until > now)))
+                || (!job.retention_expired(now) && !job.legacy_expired(*id, now))
         });
         // Legacy cache entries get a full horizon on first load. Snapshot entries
         // are transfer hints, but keep those named by retained jobs as well.
@@ -1972,7 +1990,7 @@ mod retention_tests {
     }
 
     #[test]
-    fn pruning_removes_only_delivered_expired_jobs_and_inactive_snapshots() {
+    fn pruning_removes_expired_terminals_and_inactive_snapshots() {
         let temp = cortexkit_test_support::ScratchDir::new("motor-storage-retention");
         let now = now_ms();
         let expired = Uuid::now_v7();
@@ -2003,7 +2021,11 @@ mod retention_tests {
             storage.job(expired).is_none(),
             "delivered, expired history must be pruned"
         );
-        for id in [undelivered, attachable, cancelling, legacy] {
+        assert!(
+            storage.job(undelivered).is_none(),
+            "an undelivered terminal expires at the same deadline as a delivered one"
+        );
+        for id in [attachable, cancelling, legacy] {
             assert!(
                 storage.job(id).is_some(),
                 "unsettled or attachable history must survive"
@@ -2014,7 +2036,7 @@ mod retention_tests {
         drop(storage);
         let reopened = Storage::open(&temp).unwrap();
         assert!(reopened.job(expired).is_none());
-        assert!(reopened.job(undelivered).is_some());
+        assert!(reopened.job(undelivered).is_none());
     }
 
     #[test]
@@ -2028,6 +2050,7 @@ mod retention_tests {
         let active = Uuid::now_v7();
         let cancelling = Uuid::now_v7();
         let cleanup = Uuid::now_v7();
+        let finishing = Uuid::now_v7();
         let record = |observed: bool, delivered: bool| Job {
             queue_wait_limit_s: 60,
             terminal_observed_at_ms: observed.then_some(1),
@@ -2069,15 +2092,32 @@ mod retention_tests {
                 ..record(true, true)
             }),
         );
+        state.jobs.insert(
+            finishing,
+            Arc::new(Job {
+                hosted: Some(crate::HostedJobState {
+                    finish_done: true,
+                    pending_finish: Some(crate::hosted::placement::Finish {
+                        outcome: "exit".into(),
+                        run_ms: 1,
+                        cpu_probe: None,
+                    }),
+                    ..crate::HostedJobState::default()
+                }),
+                ..record(true, true)
+            }),
+        );
 
-        state.prune(boundary);
+        state.prune(until - 1);
         assert!(state.jobs.contains_key(&observed_undelivered));
+        state.prune(until);
+        assert!(!state.jobs.contains_key(&observed_undelivered));
+        state.prune(boundary);
         assert!(state.jobs.contains_key(&never_observed));
 
         state.prune(boundary + 1);
-        assert!(!state.jobs.contains_key(&observed_undelivered));
         assert!(!state.jobs.contains_key(&never_observed));
-        for id in [active, cancelling, cleanup] {
+        for id in [active, cancelling, cleanup, finishing] {
             assert!(state.jobs.contains_key(&id), "cleanup hold lost: {id}");
         }
         for id in [no_deadline_undelivered, no_deadline_unobserved] {
@@ -2086,6 +2126,54 @@ mod retention_tests {
                 "a record without a retention deadline changed rules: {id}"
             );
         }
+    }
+
+    #[test]
+    fn unresolved_jobs_use_saved_finite_deadlines_but_keep_unbounded_jobs() {
+        let submitted = 10_000;
+        let queue_wait = 30;
+        let time_limit = 120;
+        let queued = Uuid::now_v7();
+        let running = Uuid::now_v7();
+        let unbounded = Uuid::now_v7();
+        let mut state = State::default();
+        state.jobs.insert(
+            queued,
+            Arc::new(Job {
+                queue_wait_limit_s: queue_wait,
+                resume: Some(json!({
+                    "submitted_at_ms": submitted,
+                    "request": {"timeout": time_limit},
+                })),
+                ..Job::default()
+            }),
+        );
+        let execution_deadline = submitted + (time_limit + queue_wait) * 1000;
+        let health_deadline = execution_deadline + 600_000;
+        for (id, deadline, retention) in [
+            (running, health_deadline, None),
+            (unbounded, u64::MAX, Some(submitted)),
+        ] {
+            state.jobs.insert(
+                id,
+                Arc::new(Job {
+                    health_deadline_ms: Some(deadline),
+                    retain_until_ms: retention,
+                    ..Job::default()
+                }),
+            );
+        }
+
+        let grace = RETENTION_MS + STALE_GRACE_MS;
+        state.prune(execution_deadline + grace);
+        assert!(state.jobs.contains_key(&queued));
+        state.prune(execution_deadline + grace + 1);
+        assert!(!state.jobs.contains_key(&queued));
+        state.prune(health_deadline + grace);
+        assert!(state.jobs.contains_key(&running));
+        state.prune(health_deadline + grace + 1);
+        assert!(!state.jobs.contains_key(&running));
+        assert!(state.jobs.contains_key(&unbounded));
     }
 
     #[test]

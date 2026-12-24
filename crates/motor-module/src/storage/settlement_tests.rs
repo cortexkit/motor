@@ -235,7 +235,9 @@ fn reopen_restores_no_run_records_without_replacing_real_terminals() {
             .update(|s| {
                 let job = Arc::make_mut(s.jobs.get_mut(&id).unwrap());
                 let hosted = job.hosted.as_mut().unwrap();
-                hosted.finish_done = !case.starts_with("unsettled");
+                // An unfinished booking needs evidence that a lease was attempted.
+                hosted.lease_attempted = case.starts_with("unsettled");
+                hosted.finish_done = !hosted.lease_attempted;
                 hosted.billing = crate::hosted::BillingStatus::Pending;
                 match case {
                     "never_started" | "unsettled" => {}
