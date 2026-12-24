@@ -58,9 +58,10 @@ class ReleaseAssets(unittest.TestCase):
 
     def build(self, target, *, version=VERSION, revision=REVISION, manifest_revision=REVISION, lock_digest=None):
         """A stand-in ck-motor that answers --version and --manifest as the
-        real one does. Like the real one, it has another id unless the
-        environment gives it one. Test programs may not run under a `ck-` name,
-        which belongs to installed programs, so it insists on `ckdev-motor`."""
+        real one does. Like the real one, its manifest declares the module id
+        `ck-motor` unless SUBC_MODULE_ID names another. Test programs may not
+        run under a `ck-` name, which belongs to installed programs, so it
+        insists on `ckdev-motor`."""
         manifest = {"module_id": "ck-motor", "module_version": version,
                     "provenance": {"build_git_sha": manifest_revision,
                                    "build_lock_digest": lock_digest or self.lock_digest}}
