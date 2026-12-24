@@ -25,6 +25,15 @@ const CHECKOUT_CHANGED: &str = "checkout changed during capture";
 const SLOW_GIT: Duration = Duration::from_secs(2);
 
 pub(crate) fn command(path: &Path) -> Command {
+    // Packing a large checkout can use every core for seconds. Many jobs can be
+    // submitted at once, and the person's own programs on this computer go first.
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = Command::new("nice");
+        cmd.args(["-n", "10", "git"]);
+        cmd
+    };
+    #[cfg(not(unix))]
     let mut cmd = Command::new("git");
     // Ignore ambient repository/index selectors and AFT's injected hook path.
     for name in [
@@ -38,7 +47,8 @@ pub(crate) fn command(path: &Path) -> Command {
     ] {
         cmd.env_remove(name);
     }
-    cmd.arg("--no-optional-locks").arg("-C").arg(path);
+    cmd.args(["--no-optional-locks", "-c", "pack.threads=4", "-C"])
+        .arg(path);
     cmd
 }
 pub(crate) fn output_bytes(cmd: &mut Command) -> io::Result<Vec<u8>> {
