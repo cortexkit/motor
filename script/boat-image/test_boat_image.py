@@ -580,6 +580,32 @@ class RecipeTests(unittest.TestCase):
                 run.assert_not_called()
             self.assertTrue((users / 'job-stdin').exists())
 
+    def test_only_files_older_than_the_image_are_moved_off_a_mount_point(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, saved_at = Path(tmp, 'motor-boat'), Path(tmp, 'image-saved-at')
+            aside = Path(tmp, 'motor-boat-build-residue-motor-boat')
+            (path / 'state/jobs').mkdir(parents=True)
+            (path / 'state/catalog.json').write_text('{}')
+            for entry in (path / 'state/jobs', path / 'state/catalog.json', path / 'state'):
+                os.utime(entry, ns=(1_000, 1_000))
+            with patch.object(start, 'IMAGE_SAVED_AT', saved_at):
+                start.set_aside_build_residue(path)
+                self.assertTrue((path / 'state').exists(), 'an image without the mark')
+                saved_at.write_text('1000\n')
+                start.set_aside_build_residue(path)
+                self.assertTrue((path / 'state').exists(), 'files as new as the image')
+                saved_at.write_text('2000\n')
+                (path / 'state/jobs/late').touch()
+                os.utime(path / 'state/jobs/late', ns=(1_000, 1_000))
+                start.set_aside_build_residue(path)
+                self.assertTrue((path / 'state').exists(), 'an entry added after the image')
+                os.utime(path / 'state/jobs', ns=(1_000, 1_000))
+                start.set_aside_build_residue(path)
+                self.assertEqual(list(path.iterdir()), [])
+                self.assertEqual((aside / 'state/catalog.json').read_text(), '{}')
+                start.set_aside_build_residue(path)
+                self.assertEqual(list(path.iterdir()), [])
+
     def test_prepare_storage_uses_systemd_owners_and_records_readiness(self):
         with tempfile.TemporaryDirectory() as tmp:
             state, users, evidence = Path(tmp, 'state'), Path(tmp, 'Users'), Path(tmp, 'evidence')

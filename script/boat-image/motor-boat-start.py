@@ -38,6 +38,8 @@ IDENTITY = Path('/etc/motor/tenant/id')
 STATE = Path('/var/lib/motor-boat')
 USERS = Path('/Users')
 IMAGE = Path('/var/lib/motor-boat.xfs')
+# Written on the build machine, in nanoseconds since 1970, right before Boat saves the image.
+IMAGE_SAVED_AT = Path('/var/lib/motor-boat-image-saved-at')
 STORAGE_EVIDENCE = Path('/run/motor-boat-storage.json')
 ENDPOINT_READY = Path('/run/motor/endpoint-ready')
 STORAGE_HEALTH = Path('/run/motor-boat-storage/health.json')
@@ -252,6 +254,35 @@ def empty_mountpoint(path):
         raise RuntimeError(f'refusing to mount over non-empty directory {path}; stop services and inspect the root-disk data')
 
 
+def set_aside_build_residue(path):
+    """Move files of the image build off a mount point on the root disk.
+
+    Boat also saves a machine's files in the background. A save that runs while
+    the build has the state disk mounted records the disk's files as the root
+    disk's own, and Boat then restores them into every machine made from the
+    image. Nothing there is newer than the image. A file a service wrote after
+    losing its mount is newer, or its directory is, and stays for a person to
+    inspect: the caller then refuses to mount."""
+    if path.is_symlink() or not path.is_dir() or next(path.iterdir(), None) is None:
+        return
+    try:
+        saved_at = int(IMAGE_SAVED_AT.read_text())
+    except (FileNotFoundError, ValueError):
+        return
+    device = path.lstat().st_dev
+    # A directory's time changes when an entry is added to it. The mount point's
+    # own time also changes when Boat puts it back, so only its contents count.
+    for directory, names, files in os.walk(path):
+        for name in names + files:
+            entry = os.lstat(os.path.join(directory, name))
+            if entry.st_dev != device or entry.st_mtime_ns >= saved_at:
+                return
+    aside = IMAGE_SAVED_AT.with_name(f'motor-boat-build-residue-{path.name}')
+    path.rename(aside)
+    path.mkdir()
+    print(f'moved files of the image build from {path} to {aside}', flush=True)
+
+
 def check_storage():
     rows = mounts()
     state, users = state_mount(rows), users_mount(rows)
@@ -288,6 +319,7 @@ def prepare_storage():
         try:
             validate(rows)
         except (OSError, RuntimeError):
+            set_aside_build_residue(path)
             empty_mountpoint(path)
     # The evidence file blocks fresh mount-unit starts after verification. It may be
     # removed only with both consumers stopped and both target views checked.

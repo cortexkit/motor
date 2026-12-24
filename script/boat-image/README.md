@@ -366,7 +366,12 @@ or ioctl failure aborts installation rather than changing copy semantics.
 Both mount points must be empty on the root disk in the image. After hydration,
 `motor-boat-storage.service` checks the current views before mounting anything;
 non-empty directories cause a logged refusal, never automatic deletion or a
-mount hiding existing data. The restore gate waits for Boat to retire its public
+mount hiding existing data. One exception: Boat also saves files in the
+background, and a save during the image build can record the mounted state
+disk's files as the root disk's own. When everything below a mount point is
+older than `/var/lib/motor-boat-image-saved-at`, which the build writes right
+before Boat saves the image, the service moves it to
+`/var/lib/motor-boat-build-residue-*` and continues. The restore gate waits for Boat to retire its public
 ext4 binds at both paths and for five seconds of stable real-disk observations;
 the early restore marker alone does not cover deferred mount cleanup. Boat's
 private bind mounts under `/var/lib/ascii-lazy/sysbind` remain owned by Boat's

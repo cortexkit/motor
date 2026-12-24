@@ -1369,7 +1369,8 @@ class RunnerHost:
         self.check(label + '.identity_and_probe_keys_absent', all(hygiene[k] is True for k in ('identity_absent','boat_cli_configs_absent','probe_authorizations_absent')), hygiene)
         self.execute(sid, "sudo -n sync && sudo -n systemctl stop Users.mount 'var-lib-motor\\x2dboat.mount' motor-boat-storage && "
                           'sudo -n sync && '
-                          'sudo -n /usr/bin/python3 /usr/local/libexec/motor-boat-start.py --check-mountpoints')
+                          'sudo -n /usr/bin/python3 /usr/local/libexec/motor-boat-start.py --check-mountpoints && '
+                          'date +%s%N | sudo -n tee /var/lib/motor-boat-image-saved-at >/dev/null && sudo -n sync')
         return hygiene
 
     def save_snapshot(self, sid, name, retained=False):
