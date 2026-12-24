@@ -500,8 +500,10 @@ async fn assert_exit_usage(platform: LocalPlatform, outcome: Outcome) {
         assert_eq!(verified["workspace_key_hash"], json!(f.claims.workspace_key_hash));
         assert!(verified.get("mem_burst_mib").is_none());
         assert_eq!(read_frame(&mut job).await.unwrap(), hello);
-        write_frame(&mut job, &hello).await.unwrap();
-        assert_eq!(read_frame(&mut client).await.unwrap(), hello);
+        // Capabilities of the runner reach the client unchanged.
+        let reply = json!({"type":"hello","protocol_version":1,"dependency_deltas":true});
+        write_frame(&mut job, &reply).await.unwrap();
+        assert_eq!(read_frame(&mut client).await.unwrap(), reply);
         let run = json!({"type":"run", "job_id":JOB});
         write_frame(&mut client, &run).await.unwrap();
         assert_eq!(read_frame(&mut job).await.unwrap(), run);

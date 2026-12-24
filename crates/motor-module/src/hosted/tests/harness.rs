@@ -555,6 +555,7 @@ impl Harness {
                                 return_chunked: false,
                                 queue_move: false,
                                 sibling_paths: false,
+                                dependency_deltas: false,
                                 protocol_version: if matches!(behavior, Behavior::WrongHello) {
                                     PROTOCOL_VERSION + 1
                                 } else {

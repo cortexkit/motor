@@ -1521,11 +1521,13 @@ impl Motor {
             let transfer_snapshots = snapshots.clone();
             let network = request.network == Some(Network::Outbound);
             let git_dependency_cache = self.git_dependency_cache.clone();
+            let dependency_deltas = channel.dependency_deltas;
             let bundles = tokio::task::spawn_blocking(move || {
                 transfer_snapshots.transfer_bundles(
                     id,
                     &held.0,
                     held.1.as_deref(),
+                    dependency_deltas,
                     &git_dependency_cache,
                     network,
                 )
@@ -3891,6 +3893,7 @@ mod delivery_tests {
                             return_chunked: false,
                             queue_move: false,
                             sibling_paths: false,
+                            dependency_deltas: false,
                             protocol_version: PROTOCOL_VERSION,
                             started: false,
                             default_branch_tip: false,

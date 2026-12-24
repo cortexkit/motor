@@ -281,6 +281,67 @@ async fn cached_tip_dependency_is_offered_without_changing_snapshot() {
 }
 
 #[tokio::test]
+async fn next_locked_commit_uploads_only_what_the_runner_lacks() {
+    if isolated_tip_cargo_home("next_locked_commit_uploads_only_what_the_runner_lacks") {
+        return;
+    }
+    use super::recovery::{collect, terminal};
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new(Cut::None, 28).await;
+    let dependency = f.scratch.join("dependency");
+    fs::create_dir(&dependency).unwrap();
+    git(&dependency, &["init"]);
+    // Hashes do not compress, so a bundle's size shows whether it has this file.
+    let large: Vec<u8> = (0..8192u32)
+        .flat_map(|block| Sha256::digest(block.to_le_bytes()))
+        .collect();
+    fs::write(dependency.join("large"), &large).unwrap();
+    let oldest = commit_all(&dependency, "oldest");
+    fs::write(dependency.join("source"), "held\n").unwrap();
+    let held = commit_all(&dependency, "held");
+    fs::write(dependency.join("source"), "next\n").unwrap();
+    let next = commit_all(&dependency, "next");
+    let cache = tip_cargo_home().join("git/db/commons-test");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    git(
+        &dependency,
+        &["clone", "--bare", ".", cache.to_str().unwrap()],
+    );
+    let motor = f.motor();
+    let mut lengths = Vec::new();
+    for commit in [&held, &next, &oldest] {
+        fs::write(
+            f.key.join("Cargo.lock"),
+            lock(&[format!("git+{TIP_URL}#{commit}")]),
+        )
+        .unwrap();
+        commit_all(&f.key, "lock");
+        f.proxy.frames.lock().unwrap().clear();
+        let records = collect(motor.run(f.request("true")).unwrap()).await;
+        assert_eq!(terminal(&records).outcome, Outcome::Exit { code: 0 });
+        let frames = f.proxy.frames.lock().unwrap();
+        let run = frames
+            .iter()
+            .find_map(|frame| match frame {
+                Frame::Run(run) => Some(run),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(run.git_dependencies.len(), 1);
+        assert_eq!(
+            run.git_dependencies[0].commits,
+            std::slice::from_ref(commit)
+        );
+        lengths.push(run.git_dependencies[0].bundle.as_ref().map(|b| b.length));
+    }
+    let large = large.len() as u64;
+    assert!(
+        matches!(lengths[..], [Some(full), Some(delta), None] if full > large && delta < large / 20),
+        "{large} bytes of history: {lengths:?}"
+    );
+}
+
+#[tokio::test]
 async fn missing_tip_only_dependency_does_not_block_job() {
     if isolated_tip_cargo_home("missing_tip_only_dependency_does_not_block_job") {
         return;
@@ -399,6 +460,7 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
         &sources,
         &BTreeSet::new(),
         Some(&held),
+        false,
         &home,
         &motor_cache,
         &spool,
@@ -439,6 +501,7 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
         &sources,
         &BTreeSet::new(),
         Some(&held),
+        false,
         &home,
         &motor_cache,
         &spool,
@@ -539,6 +602,7 @@ fn old_runner_without_capability_receives_no_dependency_chunks() {
         &sources,
         &BTreeSet::new(),
         None,
+        false,
         &home,
         &motor_cache,
         &spool,
@@ -554,6 +618,7 @@ fn old_runner_without_capability_receives_no_dependency_chunks() {
             &sources,
             &BTreeSet::new(),
             Some(&[]),
+            false,
             &home,
             &motor_cache,
             &spool,

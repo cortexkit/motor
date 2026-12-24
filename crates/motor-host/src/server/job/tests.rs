@@ -801,6 +801,26 @@ fn hello_promises_cannot_outgrow_the_assigned_runner() {
     assert!(!hello_covers(&malformed, &promised));
 }
 
+#[test]
+fn image_hello_offers_dependency_deltas_to_every_client() {
+    let mut assignment = Assignment {
+        image_generation_id: "image".into(),
+        hello: hello(),
+        spool: std::path::PathBuf::new(),
+        guest_init: json!({}),
+    };
+    // The image's runner decides alone: a client does not name what it can send.
+    let client = json!({"type":"hello","protocol_version":1});
+    assert!(promised_hello(&assignment, &client)
+        .get("dependency_deltas")
+        .is_none());
+    assignment.hello["dependency_deltas"] = json!(true);
+    let promised = promised_hello(&assignment, &client);
+    assert_eq!(promised["dependency_deltas"], true);
+    assert!(hello_covers(&assignment.hello, &promised));
+    assert!(!hello_covers(&hello(), &promised));
+}
+
 #[tokio::test]
 async fn no_boot_before_first_frame_and_busy_disk_has_queue_frames() {
     let (runtime, fake, storage) = fixture();
@@ -1792,6 +1812,7 @@ async fn hosted_client_wire_exchange_accepts_pinned_runner_hello_and_runs_after_
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
+            dependency_deltas: false,
             protocol_version: PROTOCOL_VERSION,
             started: true,
             default_branch_tip: false,
@@ -1882,6 +1903,7 @@ async fn slow_first_account_copy_is_outside_boot_clock_and_not_adoptable() {
             return_chunked: false,
             queue_move: false,
             sibling_paths: false,
+            dependency_deltas: false,
             protocol_version: PROTOCOL_VERSION,
             started: true,
             default_branch_tip: false,

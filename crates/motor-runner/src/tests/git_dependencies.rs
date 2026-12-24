@@ -243,6 +243,258 @@ fn dependency_wrong_ref_annotated_tag_and_prerequisites_are_refused() {
         .validate_dependency_bundles(&directory, &[d])
         .is_err());
 }
+
+/// Commits named as prerequisites in a bundle's header.
+fn header_prerequisites(bundle: &[u8]) -> Vec<String> {
+    bundle
+        .split(|&byte| byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix(b"-"))
+        .map(|line| String::from_utf8(line[..40].to_vec()).unwrap())
+        .collect()
+}
+
+/// Check out `parent`, then commit a crate whose `value()` returns `value`.
+fn dependency_revision(source: &Path, parent: Option<&str>, value: u32) -> String {
+    if let Some(parent) = parent {
+        git(source, &["checkout", "--detach", parent]);
+    }
+    fs::write(
+        source.join("src/lib.rs"),
+        format!("pub fn value() -> u32 {{ {value} }}\n"),
+    )
+    .unwrap();
+    commit(source, &format!("revision {value}")).0
+}
+
+fn dependency_source(f: &Fixture) -> PathBuf {
+    let source = f.scratch.join("delta-dep");
+    fs::create_dir_all(source.join("src")).unwrap();
+    git(&source, &["init"]);
+    fs::write(
+        source.join("Cargo.toml"),
+        "[package]\nname = \"tiny_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    source
+}
+
+#[test]
+fn dependency_delta_on_held_history_builds_offline() {
+    let f = Fixture::new();
+    let source = dependency_source(&f);
+    let base = dependency_revision(&source, None, 1);
+    let held = dependency_revision(&source, Some(&base), 2);
+    let newer = dependency_revision(&source, Some(&held), 3);
+    // Not an ancestor or descendant of any held commit: they share only `base`,
+    // which has no ref of its own in the mirror.
+    let diverged = dependency_revision(&source, Some(&base), 4);
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let (full, bytes) = dep_bundle(&f, &source, &held, 0, &[]);
+    import(
+        &runner,
+        &stage(&f, &full, &bytes),
+        std::slice::from_ref(&full),
+    );
+    let mirror = runner.core.trees.dependency_mirror(URL);
+    let excluded = format!("^{held}");
+    let rustup = PathBuf::from(std::env::var_os("RUSTUP_HOME").unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".rustup")
+            .into_os_string()
+    }));
+    for (index, wanted, value, prerequisite) in [(1, &newer, 3, &held), (2, &diverged, 4, &base)] {
+        let (delta, bytes) = dep_bundle(&f, &source, wanted, index, &[&excluded]);
+        assert_eq!(
+            header_prerequisites(&bytes),
+            std::slice::from_ref(prerequisite)
+        );
+        import(
+            &runner,
+            &stage(&f, &delta, &bytes),
+            std::slice::from_ref(&delta),
+        );
+        git(&mirror, &["fsck", "--connectivity-only", wanted]);
+
+        let workspace = f.scratch.join(format!("delta-workspace-{index}"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("Cargo.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ntiny_dep = {{ git = \"{URL}\", rev = \"{wanted}\" }}\n")).unwrap();
+        fs::write(
+            workspace.join("src/main.rs"),
+            format!("const _: () = assert!({value} > 0);\nfn main() {{ assert_eq!(tiny_dep::value(), {value}); }}\n"),
+        )
+        .unwrap();
+        let lock = format!("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"tiny_dep\"]\n[[package]]\nname = \"tiny_dep\"\nversion = \"0.1.0\"\nsource = \"git+{URL}?rev={wanted}#{wanted}\"\n");
+        fs::write(workspace.join("Cargo.lock"), &lock).unwrap();
+        let cargo = f.scratch.join(format!("delta-cargo-{index}"));
+        fs::create_dir_all(&cargo).unwrap();
+        let trees = &runner.core.trees;
+        let (routes, missing) = trees.dependency_fetch_routes(&[delta], &lock).unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
+        trees.refresh_dependency_aliases(&lock, &routes).unwrap();
+        let fetch = fetch_command(&trees.state, &workspace, &routes, &cargo, &rustup)
+            .unwrap()
+            .env("CARGO_NET_OFFLINE", "false")
+            .output()
+            .unwrap();
+        assert!(
+            fetch.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fetch.stderr)
+        );
+        let run = Command::new("cargo")
+            .args(["run", "--locked", "--offline"])
+            .current_dir(&workspace)
+            .env("CARGO_HOME", &cargo)
+            .env("RUSTUP_HOME", &rustup)
+            .env("CARGO_TARGET_DIR", workspace.join("target"))
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+    let refs = git(
+        &mirror,
+        &["for-each-ref", "--format=%(refname)", "refs/ck-motor/"],
+    );
+    let mut expected = [&held, &newer, &diverged].map(|c| format!("refs/ck-motor/dep/{c}"));
+    expected.sort();
+    assert_eq!(refs.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn dependency_prerequisite_without_a_dependency_ref_is_missing_history() {
+    let f = Fixture::new();
+    let source = dependency_source(&f);
+    let held = dependency_revision(&source, None, 1);
+    let unproven = dependency_revision(&source, Some(&held), 2);
+    let wanted = dependency_revision(&source, Some(&unproven), 3);
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let trees = &runner.core.trees;
+    let (full, bytes) = dep_bundle(&f, &source, &held, 0, &[]);
+    import(&runner, &stage(&f, &full, &bytes), &[full]);
+    let mirror = trees.dependency_mirror(URL);
+    let (delta, bytes) = dep_bundle(&f, &source, &wanted, 1, &[&format!("^{unproven}")]);
+    assert_eq!(
+        header_prerequisites(&bytes),
+        std::slice::from_ref(&unproven)
+    );
+    let upload = stage(&f, &delta, &bytes);
+    let validate = || trees.validate_dependency_bundles(&upload, std::slice::from_ref(&delta));
+    let refused = |state: &str| {
+        let error = validate().unwrap_err();
+        assert_eq!(
+            crate::engine::transfer_refusal(&error),
+            RefusalReason::TransferInterrupted,
+            "{state}: {error}"
+        );
+        assert!(error.to_string().contains(&unproven), "{state}: {error}");
+    };
+    refused("absent");
+    // The object and all its ancestors arrive, but no dependency ref reaches it.
+    git(&mirror, &["fetch", text(&source), &unproven]);
+    git(&mirror, &["cat-file", "-e", &unproven]);
+    refused("present as an object");
+    git(&mirror, &["update-ref", "refs/heads/alias", &unproven]);
+    refused("reachable from another kind of ref");
+    let reference = format!("refs/ck-motor/dep/{unproven}");
+    git(&mirror, &["update-ref", &reference, &unproven]);
+    validate().unwrap();
+}
+
+#[test]
+fn dependency_delta_that_hides_a_missing_parent_is_refused() {
+    let f = Fixture::new();
+    let source = dependency_source(&f);
+    let held = dependency_revision(&source, None, 1);
+    let side = dependency_revision(&source, Some(&held), 2);
+    let main = dependency_revision(&source, Some(&held), 3);
+    let tree = git(&source, &["rev-parse", &format!("{main}^{{tree}}")]);
+    let merge = git(
+        &source,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            &main,
+            "-p",
+            &side,
+            "-m",
+            "merge",
+        ],
+    );
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let trees = &runner.core.trees;
+    let (full, bytes) = dep_bundle(&f, &source, &held, 0, &[]);
+    import(&runner, &stage(&f, &full, &bytes), &[full]);
+    let (delta, bytes) = dep_bundle(
+        &f,
+        &source,
+        &merge,
+        1,
+        &[&format!("^{held}"), &format!("^{side}")],
+    );
+    let mut named = header_prerequisites(&bytes);
+    named.sort();
+    let mut expected = [held.clone(), side.clone()];
+    expected.sort();
+    assert_eq!(named, expected);
+    // Drop the header line that admits the second parent is not in the bundle.
+    let marker = format!("\n-{side}");
+    let start = bytes
+        .windows(marker.len())
+        .position(|window| window == marker.as_bytes())
+        .unwrap();
+    let end = start + 1 + bytes[start + 1..].iter().position(|&b| b == b'\n').unwrap();
+    let lying = [&bytes[..start], &bytes[end..]].concat();
+    assert_eq!(header_prerequisites(&lying), std::slice::from_ref(&held));
+    let error = trees
+        .validate_dependency_bundles(&stage(&f, &delta, &lying), std::slice::from_ref(&delta))
+        .unwrap_err();
+    assert!(error.to_string().contains(&side), "{error}");
+
+    let excluded = format!("^{held}");
+    let (honest, bytes) = dep_bundle(&f, &source, &merge, 2, &[&excluded]);
+    import(&runner, &stage(&f, &honest, &bytes), &[honest]);
+}
+
+#[test]
+fn unterminated_or_malformed_dependency_header_is_refused() {
+    let f = Fixture::new();
+    let runner = Runner::open(f.config()).unwrap();
+    let oid = git(&f.main, &["rev-parse", "HEAD"]);
+    let (d, bytes) = dep_bundle(&f, &f.main, &oid, 0, &[]);
+    let end = bytes.windows(2).position(|w| w == b"\n\n").unwrap();
+    let mut malformed = bytes.clone();
+    malformed.splice(end + 1..end + 1, *b"-HEAD\n");
+    for (bytes, reason) in [
+        (&bytes[..=end], "unterminated dependency bundle header"),
+        (&malformed[..], "invalid dependency bundle prerequisite"),
+    ] {
+        let error = runner
+            .core
+            .trees
+            .validate_dependency_bundles(&stage(&f, &d, bytes), std::slice::from_ref(&d))
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
 #[test]
 fn bundled_entries_require_one_commit_and_no_duplicate_bundle() {
     let f = Fixture::new();

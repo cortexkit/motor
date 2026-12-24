@@ -921,6 +921,7 @@ impl crate::Connector for TerminalBeforeUsage {
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,
+                        dependency_deltas: false,
                     },
                 )
                 .await
@@ -1300,6 +1301,7 @@ impl crate::Connector for SilentStatus {
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: false,
+                        dependency_deltas: false,
                     },
                 )
                 .await

@@ -194,6 +194,31 @@ fn seeded_dependency_is_reported_after_the_first_start() {
     seed(&f, &config, &entries, true).unwrap();
 }
 
+/// An upload may continue history the mirror already holds, but an image must
+/// not depend on what an earlier image left there.
+#[test]
+fn seed_refuses_a_dependency_delta_even_on_held_history() {
+    let f = Fixture::new();
+    let config = state(&f);
+    seed(&f, &config, &[dependency(&f)], false).unwrap();
+    let (next, _) = commit(&f.sibling, "next\n");
+    let mut delta = entry(
+        &f,
+        &f.sibling,
+        &format!("refs/ck-motor/dep/{next}"),
+        &["^HEAD~1"],
+    );
+    delta["kind"] = "dependency".into();
+    delta["url"] = URL.into();
+    let error = seed(&f, &config, &[delta], false).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("bundle does not carry its full history"),
+        "{error}"
+    );
+}
+
 #[test]
 fn refused_seed_leaves_no_mirror() {
     let f = Fixture::new();

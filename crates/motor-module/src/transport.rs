@@ -80,6 +80,8 @@ pub(crate) struct Channel {
     pub return_chunked_max_bytes: u64,
     pub gate_jobs: bool,
     pub sibling_paths: bool,
+    /// The runner's Hello advertised Git dependency bundles with prerequisites.
+    pub dependency_deltas: bool,
     pub platforms: Vec<String>,
     /// This client's Hello advertised default-branch tips, so a Run on this
     /// channel carries the resolved integration tip and the runner may fill
@@ -288,6 +290,7 @@ impl Channel {
                 return_chunked: false,
                 queue_move: false,
                 sibling_paths: false,
+                dependency_deltas: false,
                 protocol_version: PROTOCOL_VERSION,
                 started: true,
                 default_branch_tip: fill_tips,
@@ -325,6 +328,7 @@ impl Channel {
                     return_chunked,
                     return_chunked_max_bytes,
                     sibling_paths,
+                    dependency_deltas,
                     ..
                 } => {
                     let mut channel = Self::new(pipe);
@@ -335,6 +339,7 @@ impl Channel {
                     channel.return_chunked_max_bytes = return_chunked_max_bytes
                         .unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
                     channel.sibling_paths = sibling_paths;
+                    channel.dependency_deltas = dependency_deltas;
                     channel.fill_tips = fill_tips;
                     channel.enable_heartbeats();
                     return Ok(channel);
@@ -404,7 +409,7 @@ impl Channel {
                     advance(&mut attempt, UnreachableStep::HelloSend);
                     let mut channel = Self::new(pipe);
                     channel
-                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, protocol_version: PROTOCOL_VERSION,
+                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, dependency_deltas: false, protocol_version: PROTOCOL_VERSION,
                         started: true,
                         default_branch_tip: true,
                         gate_jobs: true,
@@ -418,7 +423,7 @@ impl Channel {
                     match channel.next().await.map_err(|error| {
                         AttemptFailure::Step(UnreachableStep::HelloRecv, error.to_string())
                     })? {
-                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, .. })
+                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, dependency_deltas, .. })
                             if protocol_version == PROTOCOL_VERSION =>
                         {
                             channel.platforms = platforms;
@@ -427,6 +432,7 @@ impl Channel {
                             channel.return_chunked = return_chunked;
                             channel.return_chunked_max_bytes = return_chunked_max_bytes.unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
                             channel.sibling_paths = sibling_paths;
+                            channel.dependency_deltas = dependency_deltas;
                             channel.fill_tips = true;
                             channel.enable_heartbeats();
                             tracing::info!(job_or_workspace_id = %id, elapsed_ms = started.elapsed().as_millis() as u64, "runner handshake complete");
@@ -582,6 +588,7 @@ impl Channel {
             return_chunked: false,
             return_chunked_max_bytes: motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP,
             sibling_paths: false,
+            dependency_deltas: false,
             platforms: Vec::new(),
             fill_tips: false,
             tx,
@@ -714,6 +721,7 @@ mod hello_tests {
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: true,
+                        dependency_deltas: fill_tips,
                         platforms: vec!["linux".into()],
                     },
                 )
@@ -724,6 +732,7 @@ mod hello_tests {
                 tokio::join!(Channel::from_hosted(Box::new(client), fill_tips), server);
             let channel = channel.unwrap();
             assert!(channel.sibling_paths);
+            assert_eq!(channel.dependency_deltas, fill_tips);
             assert_eq!(channel.fill_tips, fill_tips);
         }
     }
@@ -754,6 +763,7 @@ mod hello_tests {
                     return_chunked: false,
                     queue_move: false,
                     sibling_paths: false,
+                    dependency_deltas: false,
                     protocol_version: PROTOCOL_VERSION,
                     started: true,
                     default_branch_tip: false,
@@ -793,6 +803,7 @@ mod hello_tests {
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: capable,
+                        dependency_deltas: capable,
                         protocol_version: PROTOCOL_VERSION,
                         started: true,
                         default_branch_tip: false,
@@ -810,6 +821,7 @@ mod hello_tests {
             let channel = channel.unwrap();
             assert_eq!(channel.gate_jobs, capable);
             assert_eq!(channel.sibling_paths, capable);
+            assert_eq!(channel.dependency_deltas, capable);
         }
     }
 }

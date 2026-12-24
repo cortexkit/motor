@@ -1509,6 +1509,7 @@ fn peer(config: &Config, child: &mut Daemon) -> std::os::unix::net::UnixStream {
                     return_chunked: false,
                     queue_move: false,
                     sibling_paths: false,
+                    dependency_deltas: false,
                     protocol_version: PROTOCOL_VERSION,
                     started: true,
                     default_branch_tip: false,

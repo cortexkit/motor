@@ -482,6 +482,11 @@ define_frames! {
         /// not just beside the repository root. Absent on in-place and Windows runners.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sibling_paths: bool,
+        /// The runner accepts a Git dependency bundle with prerequisites when its
+        /// mirror of the same URL already holds their checked history. Without it,
+        /// every dependency bundle must carry its full history.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dependency_deltas: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         platforms: Vec<String>,
     },

@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 
 pub(crate) fn valid_commit(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64)
@@ -169,6 +169,90 @@ pub(crate) fn fetch_context(workspace: &Path, routes: &BTreeMap<String, PathBuf>
         .join("; ")
 }
 
+/// The commits a dependency bundle needs from its receiver, from the `-<commit>`
+/// lines of its header. Unlike [`super::bundle_prerequisites`] this refuses a
+/// header it can't read in full, because every commit named here must be checked
+/// before the bundle may be used.
+fn dependency_prerequisites(bundle: &Path, commit_length: usize) -> io::Result<Vec<String>> {
+    // The declared ref and one line per prerequisite; this bound keeps a corrupt
+    // file from being read whole.
+    let mut header = BufReader::new(fs::File::open(bundle)?).take(1 << 20);
+    let mut prerequisites = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        header.read_until(b'\n', &mut line)?;
+        // The commit's subject follows its ID and need not be valid UTF-8.
+        let Some(line) = line.strip_suffix(b"\n") else {
+            return Err(invalid("unterminated dependency bundle header"));
+        };
+        if line.is_empty() {
+            return Ok(prerequisites);
+        }
+        let Some(line) = line.strip_prefix(b"-") else {
+            continue;
+        };
+        let commit = line
+            .split(|&byte| byte == b' ')
+            .next()
+            .and_then(|commit| std::str::from_utf8(commit).ok())
+            .filter(|commit| commit.len() == commit_length && valid_commit(commit))
+            .ok_or_else(|| invalid("invalid dependency bundle prerequisite"))?;
+        prerequisites.push(commit.to_owned());
+    }
+}
+
+/// Refuse prerequisites whose history this URL's mirror has not checked. A
+/// `refs/ck-motor/dep/` ref is written only once a commit's whole history was
+/// verified, so everything reachable from one is complete. Git names the points
+/// where the new history leaves the held one, which often have no ref of their
+/// own, so reachability counts, not the ref's name. An object that is merely
+/// present proves nothing: its ancestors may be missing.
+fn require_checked_history(mirror: &Path, url: &str, prerequisites: &[String]) -> io::Result<()> {
+    let missing = || {
+        crate::engine::missing_history(format!(
+            "dependency {url} prerequisites {}",
+            prerequisites[..prerequisites.len().min(4)].join(" ")
+        ))
+    };
+    if !mirror.is_dir() {
+        return Err(missing());
+    }
+    let mut command = super::git_command(mirror);
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        // A file that never exists, so that no graft can hide missing parents.
+        .env("GIT_GRAFT_FILE", mirror.join("no-grafts"))
+        .args(["rev-list", "--max-count=1", "--stdin", "--not"])
+        .arg("--glob=refs/ck-motor/dep/*");
+    let mut input = prerequisites.join("\n");
+    input.push('\n');
+    // Git fails when a prerequisite is absent and prints a commit when one is
+    // present but not reachable from a dependency ref.
+    let output = super::git_input(command, input.as_bytes())?;
+    if output.status.success() && output.stdout.is_empty() {
+        Ok(())
+    } else {
+        Err(missing())
+    }
+}
+
+/// Let `repository` read the objects of `mirror` without copying them.
+fn borrow_objects(repository: &Path, mirror: &Path) -> io::Result<()> {
+    let objects = std::path::absolute(mirror.join("objects"))?;
+    let objects = objects
+        .to_str()
+        .filter(|path| !path.contains('\n'))
+        .ok_or_else(|| invalid("dependency mirror path"))?;
+    // Git writes this file with forward slashes on every platform.
+    #[cfg(windows)]
+    let objects = objects.replace('\\', "/");
+    fs::write(
+        repository.join("objects/info/alternates"),
+        format!("{objects}\n"),
+    )
+}
+
 impl Trees {
     #[cfg(target_os = "linux")]
     pub(crate) fn checkout_dependency_lockfiles(
@@ -250,9 +334,12 @@ impl Trees {
         Ok(reply)
     }
 
-    /// Validate every dependency bundle in an empty repository before any mirror
-    /// import. A dependency bundle must carry its full history, not require objects
-    /// from an earlier job's commit; the empty repository detects such prerequisites.
+    /// Validate every dependency bundle in its own new repository before any
+    /// mirror import. A bundle without prerequisites must carry its full history,
+    /// which the empty repository proves. A bundle with prerequisites may only
+    /// continue history that this URL's mirror already holds and has checked: the
+    /// repository then borrows the mirror's objects and gets a ref for each
+    /// prerequisite, so Git checks the new history down to them.
     pub fn validate_dependency_bundles(
         &self,
         directory: &Path,
@@ -262,38 +349,20 @@ impl Trees {
         for d in dependencies {
             let Some(b) = &d.bundle else { continue };
             let spool = directory.join(b.index.to_string());
-            let mut header = BufReader::new(fs::File::open(&spool)?);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if header.read_line(&mut line)? == 0 {
-                    return Err(invalid("unterminated dependency bundle header"));
-                }
-                if let Some(prerequisite) = line.strip_prefix('-') {
-                    if let Some(commit) = prerequisite
-                        .split_whitespace()
-                        .next()
-                        .filter(|commit| valid_commit(commit))
-                    {
-                        let mirror = self.dependency_mirror(&d.url);
-                        if git(
-                            &mirror,
-                            &["cat-file", "-e", &format!("{commit}^{{commit}}")],
-                        )
-                        .is_err()
-                        {
-                            return Err(crate::engine::missing_history(format!(
-                                "dependency {} prerequisite {commit}",
-                                d.url
-                            )));
-                        }
-                    }
-                    return Err(invalid("dependency bundle has prerequisites"));
-                }
-                if line.trim_end().is_empty() {
-                    break;
-                }
-            }
+            let prerequisites = dependency_prerequisites(&spool, d.commits[0].len())?;
+            let mirror = self.dependency_mirror(&d.url);
+            let lock = self.dependency_lock(&mirror);
+            // Held until this bundle is checked, so nothing removes the mirror
+            // or its objects while the validation repository borrows them.
+            let _guard = if prerequisites.is_empty() {
+                None
+            } else {
+                let guard = crate::setup_log::lock_wait("dependency_mirror", || {
+                    crate::setup_control::lock(&lock)
+                })?;
+                require_checked_history(&mirror, &d.url, &prerequisites)?;
+                Some(guard)
+            };
             let reference = format!("refs/ck-motor/dep/{}", d.commits[0]);
             let expected = format!("{} {reference}", d.commits[0]);
             let validation = directory.join(format!("validate-dependency-{}", b.index));
@@ -310,6 +379,14 @@ impl Trees {
                     },
                 ],
             )?;
+            if !prerequisites.is_empty() {
+                borrow_objects(&validation, &mirror)?;
+                let refs: Vec<_> = prerequisites
+                    .iter()
+                    .map(|commit| (format!("refs/ck-motor/held/{commit}"), commit.clone()))
+                    .collect();
+                super::update_refs(&validation, &refs)?;
+            }
             let spool = spool.to_str().ok_or_else(|| invalid("bundle path"))?;
             let heads = git(&validation, &["bundle", "list-heads", spool])?;
             if heads != expected {

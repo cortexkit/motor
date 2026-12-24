@@ -10,6 +10,7 @@ const FRAME_CASES: &[&str] = &[
     "hello-default-branch-tip",
     "hello-gate-jobs",
     "hello-queue-move",
+    "hello-dependency-deltas",
     "run-gate-job",
     "have",
     "have_reply",
@@ -1291,6 +1292,7 @@ fn hello_without_started_capability_keeps_legacy_wire_bytes() {
             job_vm_memory_mib: None,
             queue_move: false,
             sibling_paths: false,
+            dependency_deltas: false,
             started: false,
             default_branch_tip: false,
             gate_jobs: false,
@@ -1309,6 +1311,7 @@ fn hello_without_started_capability_keeps_legacy_wire_bytes() {
             job_vm_memory_mib: None,
             queue_move: false,
             sibling_paths: false,
+            dependency_deltas: false,
             started: true,
             default_branch_tip: false,
             gate_jobs: false,
@@ -1331,6 +1334,7 @@ fn hello_default_branch_tip_capability_is_additive() {
             job_vm_memory_mib: None,
             queue_move: false,
             sibling_paths: false,
+            dependency_deltas: false,
             started: true,
             default_branch_tip: true,
             gate_jobs: false,
@@ -1371,6 +1375,18 @@ fn hello_sibling_paths_capability_is_additive_and_defaults_false() {
             wire.get("sibling_paths"),
             enabled.then_some(&serde_json::Value::Bool(true))
         );
+    }
+}
+
+#[test]
+fn hello_dependency_deltas_capability_is_additive_and_defaults_false() {
+    for (name, enabled) in [("hello", false), ("hello-dependency-deltas", true)] {
+        let wire = vector("frames", name);
+        let frame: Frame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            matches!(frame, Frame::Hello { dependency_deltas, .. } if dependency_deltas == enabled)
+        );
+        assert_eq!(serde_json::to_value(frame).unwrap(), wire);
     }
 }
 

@@ -152,6 +152,7 @@ impl Endpoint {
                 return_chunked: false,
                 queue_move: false,
                 sibling_paths: false,
+                dependency_deltas: false,
                 platforms: Vec::new(),
             };
             write_frame(&mut runner, &serde_json::to_value(hello).unwrap())
