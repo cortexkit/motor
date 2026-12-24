@@ -924,19 +924,20 @@ status and in one placement progress record. Tests:
 `going_first_is_offered_once_after_two_minutes_while_the_broker_allows_it`.
 
 For macOS and Windows lease waits, placement progress and status also say how
-many builds the broker places first, and until when the servers are reserved if
-every suitable one is:
+many builds the broker places first, and until when at the latest the servers are
+reserved if every suitable one is:
 `waiting for a free macOS server (the broker has no free capacity); 5 builds
-ahead; the server is reserved until about 05:40 UTC`. With no build ahead it
-reads `next in line`, and from 64 on `64 or more builds ahead`. The time comes
-with its date when it isn't today (UTC). A reservation can still be extended, so
-the time is not a promise, and one already past is left out. A wait without a
-time doesn't mean that no server is reserved: the job may still be able to start
-before the reservation does. The text always
-follows the usual wait, changes only when the broker's answer does, and goes
-away once an answer carries no `queue`. A progress record is limited to 120
-bytes, so a long one says `reserved until about` instead. `jobs_ahead` stays
-absent during this wait, because it counts jobs at a runner. Tests:
+ahead; the server is reserved, until 05:40 UTC at the latest`. With no build
+ahead it reads `next in line`, and from 64 on `64 or more builds ahead`. The
+time comes with its date when it isn't today (UTC). A reservation usually ends
+sooner, so the time is not an appointment, and one already past is left out. A
+wait without a time doesn't mean that no server is reserved: the job may still
+be able to start before the reservation does. The text always follows the usual
+wait, changes only when the broker's answer does, and goes away once an answer
+carries no `queue`. A progress record is limited to 120 bytes, so a long one
+leaves out `the server is`, and the longest says `reserved, ends by` and the
+time. `jobs_ahead` stays absent during this wait, because it counts jobs at a
+runner. Tests:
 `the_queue_hint_names_builds_ahead_and_the_end_of_a_reservation`,
 `a_missing_or_malformed_queue_gives_no_hint`,
 `the_longest_queue_hint_is_shortened_to_fit_a_progress_record`,

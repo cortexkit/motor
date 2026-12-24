@@ -101,7 +101,8 @@ pub(super) struct BrokerQueue {
     /// Builds the broker will place before this one, up to `AHEAD_LIMIT`.
     ahead: u64,
     /// When every server that could take the job is reserved: the earliest end
-    /// of those reservations, in Unix milliseconds. It can still move later.
+    /// of those reservations, in Unix milliseconds. Each states its latest end
+    /// and usually ends sooner.
     reserved_until_ms: Option<u64>,
 }
 
@@ -122,22 +123,24 @@ impl BrokerQueue {
         })
     }
 
-    fn text(self, now_ms: u64, compact: bool) -> String {
-        let mut text = match self.ahead {
+    /// The hint in ever shorter words, for texts with a length limit.
+    fn texts(self, now_ms: u64) -> [String; 3] {
+        let ahead: String = match self.ahead {
             0 => "next in line".into(),
             1 => "1 build ahead".into(),
             AHEAD_LIMIT => format!("{AHEAD_LIMIT} or more builds ahead"),
             ahead => format!("{ahead} builds ahead"),
         };
-        if let Some(until) = self.reserved_until_ms.filter(|&until| until > now_ms) {
-            text.push_str(if compact {
-                "; reserved until about "
-            } else {
-                "; the server is reserved until about "
-            });
-            text.push_str(&utc_time(until, now_ms));
-        }
-        text
+        let Some(until) = self.reserved_until_ms.filter(|&until| until > now_ms) else {
+            return std::array::from_fn(|_| ahead.clone());
+        };
+        let until = utc_time(until, now_ms);
+        [
+            format!("the server is reserved, until {until} at the latest"),
+            format!("reserved, until {until} at the latest"),
+            format!("reserved, ends by {until}"),
+        ]
+        .map(|reserved| format!("{ahead}; {reserved}"))
     }
 }
 
@@ -196,8 +199,8 @@ impl WaitHint {
 
     fn append_wait_at(self, text: &mut String, max_bytes: usize, now_ms: u64) {
         if let Some(queue) = self.queue {
-            let part = [false, true]
-                .map(|compact| queue.text(now_ms, compact))
+            let part = queue
+                .texts(now_ms)
                 .into_iter()
                 .find(|part| text.len() + 2 + part.len() <= max_bytes);
             if let Some(part) = part {
@@ -305,24 +308,24 @@ mod tests {
             (json!({"ahead":64}), "; 64 or more builds ahead"),
             (
                 json!({"ahead":5, "reserved_until_ms":END_MS}),
-                "; 5 builds ahead; the server is reserved until about 05:40 UTC",
+                "; 5 builds ahead; the server is reserved, until 05:40 UTC at the latest",
             ),
             (
                 json!({"ahead":0, "reserved_until_ms":END_MS - 59_999}),
-                "; next in line; the server is reserved until about 05:40 UTC",
+                "; next in line; the server is reserved, until 05:40 UTC at the latest",
             ),
             (
                 json!({"ahead":5, "reserved_until_ms":END_MS + DAY_MS}),
-                "; 5 builds ahead; the server is reserved until about 24 Dec 05:40 UTC",
+                "; 5 builds ahead; the server is reserved, until 24 Dec 05:40 UTC at the latest",
             ),
             (
                 json!({"ahead":5, "reserved_until_ms":END_MS + 9 * DAY_MS}),
-                "; 5 builds ahead; the server is reserved until about 1 Jan 05:40 UTC",
+                "; 5 builds ahead; the server is reserved, until 1 Jan 05:40 UTC at the latest",
             ),
             // 2028-02-29.
             (
                 json!({"ahead":5, "reserved_until_ms":END_MS + 433 * DAY_MS}),
-                "; 5 builds ahead; the server is reserved until about 29 Feb 05:40 UTC",
+                "; 5 builds ahead; the server is reserved, until 29 Feb 05:40 UTC at the latest",
             ),
             (
                 json!({"ahead":5, "reserved_until_ms":NOW_MS}),
@@ -377,12 +380,12 @@ mod tests {
         let long = wait_text(&reply(64, END_MS + DAY_MS), start, 120);
         assert_eq!(
             long,
-            format!("{start}; 64 or more builds ahead; reserved until about 24 Dec 05:40 UTC")
+            format!("{start}; 64 or more builds ahead; reserved, ends by 24 Dec 05:40 UTC")
         );
         assert!(long.len() <= 120, "{}", long.len());
         assert_eq!(
             wait_text(&reply(5, END_MS), start, 120),
-            format!("{start}; 5 builds ahead; the server is reserved until about 05:40 UTC")
+            format!("{start}; 5 builds ahead; reserved, until 05:40 UTC at the latest")
         );
     }
 }

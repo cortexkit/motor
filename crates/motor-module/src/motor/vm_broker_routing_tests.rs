@@ -714,7 +714,8 @@ async fn windows_broker_capacity_expiry_is_queue_wait_exceeded() {
 #[tokio::test(start_paused = true)]
 async fn native_waits_name_the_brokers_queue_until_an_answer_leaves_it_out() {
     let _clock = HeldClock::new();
-    const RESERVED: &str = "; 5 builds ahead; the server is reserved until about 1 Jan 05:40 UTC";
+    const RESERVED: &str =
+        "; 5 builds ahead; the server is reserved, until 1 Jan 05:40 UTC at the latest";
     let no_capacity = |queue: Option<serde_json::Value>| {
         let mut body = serde_json::json!({"error":"no_capacity", "can_go_first":true});
         if let Some(queue) = queue {
