@@ -259,6 +259,25 @@ class GitSeedTests(unittest.TestCase):
             with self.assertRaisesRegex(seed.Refused, message):
                 seed.read_repositories(listed)
 
+    def test_listed_dependencies_are_exported_under_the_same_visibility_rule(self):
+        dependency = self.dependency()
+        app = self.repository('app', 'https://github.com/example/app')
+        url = 'https://github.com/example/dep'
+        listed = self.root / 'dependencies'
+        listed.write_text(f'# pinned by a private project\n{url} {dependency}\n'
+                          f'https://github.com/example/secret {dependency}\n')
+        lines = io.StringIO()
+        with contextlib.redirect_stderr(lines):
+            seed.export([str(app)], self.output, seed.read_dependencies(listed))
+        entries = json.loads((self.output / 'git-seed.json').read_text())['entries']
+        self.assertEqual([(e.get('url'), e['commit']) for e in entries if e['kind'] == 'dependency'],
+                         [(url, dependency)])
+        self.assertIn('its visibility is PRIVATE', lines.getvalue())
+        for text in (url, f'{url} main', f'{url} {dependency[:12]}', f'{url} {dependency} more'):
+            listed.write_text(text)
+            with self.assertRaisesRegex(seed.Refused, 'line 1 is not a URL and a full commit'):
+                seed.read_dependencies(listed)
+
     def test_lockfile_vectors_match_ck_motor_and_the_runner(self):
         vectors = json.loads((HERE / 'git-seed-vectors.json').read_text())
         self.assertEqual([{'url': url, 'commit': pinned} for url, pinned in

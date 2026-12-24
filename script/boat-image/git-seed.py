@@ -86,6 +86,19 @@ def read_repositories(path):
     return repositories
 
 
+def read_dependencies(path):
+    """(URL, commit) pairs, one `URL COMMIT` per line."""
+    dependencies = set()
+    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+        fields = line.split()
+        if not fields or fields[0].startswith('#'):
+            continue
+        if len(fields) != 2 or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', fields[1]):
+            raise Refused(f'dependencies file line {number} is not a URL and a full commit')
+        dependencies.add((fields[0], fields[1]))
+    return dependencies
+
+
 def git_store(path):
     """The Git folder of the checkout at `path`, whose spelling must be the one
     ck-motor sends: a mirror is found by the hash of that exact text."""
@@ -230,7 +243,7 @@ class Bundles:
         return sum(self.sizes.values())
 
 
-def collect(repositories, output):
+def collect(repositories, output, extra=()):
     visibility = Visibility()
     checkouts = []
     # Refuse a listed repository before the first bundle is written.
@@ -251,7 +264,7 @@ def collect(repositories, output):
             raise Refused(f'{path} is a shallow clone and lacks the full history of its published commit')
         checkouts.append((path, store, commit))
     bundles = Bundles(output)
-    entries, dependencies = [], set()
+    entries, dependencies = [], set(extra)
     for path, store, commit in checkouts:
         entries.append({'kind': 'repository', 'path': path, **bundles.add(store, REPOSITORY_REF, commit)})
         dependencies.update(locked_dependencies(path, commit))
@@ -278,7 +291,7 @@ def collect(repositories, output):
             'entries': entries, 'total_bytes': bundles.total()}
 
 
-def export(repositories, output):
+def export(repositories, output, dependencies=()):
     """Write git-seed.json and bundles/ into the new folder `output`."""
     output = Path(output)
     try:
@@ -287,7 +300,7 @@ def export(repositories, output):
         raise Refused(f'refusing to overwrite {output}; name a new folder') from error
     try:
         (output / 'bundles').mkdir(mode=0o700)
-        manifest = collect(repositories, output / 'bundles')
+        manifest = collect(repositories, output / 'bundles', dependencies)
         path = output / 'git-seed.json'
         with private_create(path) as stream:
             stream.write((json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode())
@@ -305,6 +318,9 @@ def main():
     arguments = commands.add_parser('export', help='bundle the listed repositories and their public Git dependencies')
     arguments.add_argument('--repositories', type=Path, required=True,
                            help='file with one absolute checkout path per line; # starts a comment line')
+    arguments.add_argument('--dependencies', type=Path,
+                           help='file with further public Git dependencies, one `URL COMMIT` per line, such as those '
+                                'only a private project pins')
     arguments.add_argument('--output', type=Path, required=True, help='folder to create for the manifest and bundles')
     arguments.add_argument('--acknowledge-public-repositories-only', action='store_true',
                            help='required: the seed is stored in an image outside your control for weeks')
@@ -312,7 +328,8 @@ def main():
     if not args.acknowledge_public_repositories_only:
         parser.error('export requires --acknowledge-public-repositories-only')
     try:
-        print(json.dumps(export(read_repositories(args.repositories), args.output), indent=2))
+        print(json.dumps(export(read_repositories(args.repositories), args.output,
+                                read_dependencies(args.dependencies) if args.dependencies else ()), indent=2))
     except Refused as error:
         report(f'git-seed: {error}')
         return 1

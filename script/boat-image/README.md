@@ -150,7 +150,11 @@ python3 script/boat-image/git-seed.py export \
   --output /secure-output/git-seed --acknowledge-public-repositories-only
 ```
 
-Keep the list out of this repository. The export asks GitHub for the visibility
+To include public dependencies that only a private project pins, add
+`--dependencies FILE` with one `URL COMMIT` per line, the URL as in its
+`Cargo.lock`.
+
+Keep the lists out of this repository. The export asks GitHub for the visibility
 of every repository. It refuses a listed one that isn't `PUBLIC`, and skips such
 a dependency with a printed line. It also skips a dependency commit that isn't
 in the local Cargo Git databases (`$CARGO_HOME/git/db`); run `cargo fetch` in the
