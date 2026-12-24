@@ -393,6 +393,7 @@ mod account;
 mod account_outage;
 mod account_startup;
 mod broker_outage;
+mod broker_tls;
 pub(crate) mod capacity;
 pub(crate) mod harness;
 mod replacement;

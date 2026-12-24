@@ -36,7 +36,20 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     // panics without a process default. Library callers and tests can build
     // clients without running main.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    reqwest::Client::builder().use_rustls_tls()
+    reqwest::Client::builder().use_preconfigured_tls(broker_tls_config().clone())
+}
+
+fn broker_tls_config() -> &'static rustls::ClientConfig {
+    static CONFIG: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = cortexkit_tls::client_config(provider)
+            .expect("aws-lc-rs default provider supports default TLS versions");
+        // Reqwest has no http2 feature here and offers only http/1.1 for protocol
+        // negotiation (ALPN); cortexkit-tls's client_config offers none.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config
+    })
 }
 
 pub(crate) fn runner_refusal_code(reason: &RefusalReason, detail: Option<&str>) -> String {

@@ -441,8 +441,11 @@ only. It never validates or chooses presets. Test:
 ## Authenticating to the runner
 
 `ck-motor` uses the caller machine's CortexKit account bearer to ask the broker
-for a lease. For registered hosts, `ck-motor` verifies the broker-provided TLS
-pin and proves possession of the requester key bound to the lease.
+for a lease. Broker HTTPS trusts the built-in certificate list first and the
+computer's own list only for an unknown issuer, never relaxing `motor-host` pins
+(test: `hosted::tests::broker_tls::computer_list_fallback_for_broker_https_and_pinned_host_rules`).
+For registered hosts, `ck-motor` verifies the broker-provided TLS pin and proves
+possession of the requester key bound to the lease.
 `motor-host` verifies the signed lease before relaying to the runner. Eligible
 Linux overflow jobs use the provider's SSH proxy with credentials from the
 lease instead.

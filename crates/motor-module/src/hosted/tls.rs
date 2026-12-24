@@ -196,7 +196,7 @@ impl ConnectFailure {
     }
 }
 
-fn client_config(pin: String) -> Result<rustls::ClientConfig, Error> {
+pub(super) fn client_config(pin: String) -> Result<rustls::ClientConfig, Error> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let verifier = PinVerifier {
         pin,
