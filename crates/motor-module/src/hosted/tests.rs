@@ -73,6 +73,59 @@ fn cloud_project_first_refusals_carry_the_order_of_the_project() {
 }
 
 #[test]
+fn a_wait_for_the_accounts_own_limit_says_so() {
+    let mut body = serde_json::json!({
+        "error": "no_capacity",
+        "reason": "account_limit",
+        "account_limit": {
+            "max_vcpus": 16,
+            "max_mem_mib": 49_152,
+            "used_vcpus": 12,
+            "used_mem_mib": 24_576,
+        },
+    });
+    let hint = |body: &serde_json::Value| WaitHint {
+        account_limit: AccountLimit::from_refusal(body),
+        ..WaitHint::default()
+    };
+    let label = |hint| Error::NoCapacity(5_000).lease_wait_label(LEASE_WAIT_LABEL, hint);
+    let limited = hint(&body);
+    assert_eq!(
+        label(limited).as_deref(),
+        Some(
+            "a free Linux server (this account may use 16 vCPUs and 48 GiB at once, \
+             and 12 and 24 are taken)"
+        )
+    );
+    assert_eq!(
+        limited.special_wait().as_deref(),
+        Some(
+            "waiting for a server; this account may use 16 vCPUs and 48 GiB at once, \
+             and 12 and 24 are taken"
+        )
+    );
+
+    body["account_limit"]["used_vcpus"] = serde_json::Value::Null;
+    let unknown = hint(&body);
+    assert_eq!(unknown.special_wait(), None);
+    assert_eq!(
+        label(unknown).as_deref(),
+        Some("a free Linux server (the broker has no free capacity)")
+    );
+
+    let too_large = |reason| Error::NoHostFits(Some(16), Some(49_152), RequestField::new(reason));
+    assert_eq!(
+        too_large("account_limit").detail(),
+        "hosted_no_host_fits: a job of this account may ask for at most 16 vCPUs and 48 GiB memory; \
+         reason=account_limit"
+    );
+    assert_eq!(
+        too_large("vcpus").detail(),
+        "hosted_no_host_fits: a job may ask for at most 16 vCPUs and 48 GiB memory; reason=vcpus"
+    );
+}
+
+#[test]
 fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/overflow-blocked.json"

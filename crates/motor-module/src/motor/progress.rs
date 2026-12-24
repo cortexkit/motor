@@ -284,7 +284,7 @@ impl Reporter {
 
     pub(crate) fn report_placement_hint(&self, hint: crate::hosted::WaitHint) {
         let plain = self.placement_detail();
-        let mut detail = hint.project_first().unwrap_or_else(|| plain.clone());
+        let mut detail = hint.special_wait().unwrap_or_else(|| plain.clone());
         hint.append_wait(&mut detail, PLACEMENT_DETAIL_MAX_BYTES);
         self.set_phase(
             ProgressPhase::PlacementWait,
