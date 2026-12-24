@@ -200,14 +200,14 @@ async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
 }
 
 #[tokio::test]
-async fn private_folder_may_have_spaces_and_a_percent_sign_in_its_path() {
+async fn private_folder_may_have_spaces_quotes_and_a_percent_sign_in_its_path() {
     let server = Sshd::new().await;
     let key = SigningKey::from_bytes(&[4; 32]);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     server.authorize(&key, port);
     let parent = ScratchDir::new("boat-temp");
-    let parent = parent.join("Ana Maria Pérez 100%");
+    let parent = parent.join("Ana O'Brien Pérez 100%");
     fs::create_dir(&parent).unwrap();
     let runtime = Runtime::new(&parent, &key).unwrap();
     connect_runtime(

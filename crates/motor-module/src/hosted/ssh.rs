@@ -127,9 +127,13 @@ impl Runtime {
     /// The ssh option `key` with a file of the private folder as its value. ssh
     /// splits an unquoted value at spaces, which a Windows user name may
     /// contain, and expands `%`.
+    ///
+    /// The option is separated by a space, not by `=`, because of the ssh of Git
+    /// for Windows: it reads the escaped quotes correctly only if the whole
+    /// argument is quoted, and Rust quotes arguments only if they contain a space.
     fn file_option(&self, key: &str, name: &str) -> String {
         let path = self.root.join(name).display().to_string();
-        format!("{key}=\"{}\"", path.replace('%', "%%"))
+        format!("{key} \"{}\"", path.replace('%', "%%"))
     }
 }
 
