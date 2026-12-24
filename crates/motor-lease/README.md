@@ -71,6 +71,14 @@ snapshot has warm entries for the closed account and an open one gets exactly
 subjects, empty when none of the host's reported tenants is closed. Closure is
 permanent.
 
+`account-limit.json` records an account whose builds may use 16 vCPUs and 48 GiB
+at once. A build beyond that waits: HTTP 503 `no_capacity` with
+`"reason":"account_limit"` and an `account_limit` object. One larger than the
+limit itself is refused for good, 422 `no_host_fits` with the same reason.
+`no-credit.json` records an account that pays from its credit: without credit a
+new lease is HTTP 402 `{"error":"no_credit"}` and no `Retry-After`. Both files
+also record `GET /v1/tenant`.
+
 `settled-reattach.json` records a reattach for a registered-host job that its
 host already settled by usage report: HTTP 200 with a `purpose: "attach"` token
 and the lease's unchanged id, placement, endpoint, SPKI hash, `max_s` and

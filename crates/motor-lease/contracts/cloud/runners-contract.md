@@ -187,9 +187,10 @@ request bytes, not canonical JSON.
 ### Error catalog
 
 Every error body is exactly `{"error":"<code>"}`, with no other member, except `no_host_fits`,
-which is exactly `{"error":"no_host_fits","max_vcpus":<integer>,"max_mem_mib":<integer>}` in that member order,
+which is exactly `{"error":"no_host_fits","max_vcpus":<integer>,"max_mem_mib":<integer>}` in that member order
+and may also carry `reason` at the end (see [Limit per account](#limit-per-account)),
 `bad_request`, which may also carry `field` as described below, and `no_capacity`,
-which may also carry `reason`, `first_job_id`, `overflow`, `queue` and `can_go_first` as described below.
+which may also carry `reason`, `account_limit`, `first_job_id`, `overflow`, `queue` and `can_go_first` as described below.
 
 **The `bad_request` field.** A 400 `bad_request` raised while validating a request body carries an
 optional string member `field`, after `error`, naming what failed:
@@ -218,7 +219,7 @@ accept a 400 `bad_request` without `field`. `test-vectors/runners/bad-request.js
 request and reply bytes.
 
 **The `no_capacity` reason.** A 503 `no_capacity` reply to `POST /v1/leases` may carry the
-optional string member `reason`, after `error`. It has two values:
+optional string member `reason`, after `error`. It has three values:
 
 - `workspace_busy`: `{"error":"no_capacity","reason":"workspace_busy"}`. At least one server has room
   for this job now, and every server that has room is busy with this job's own tenant and
@@ -229,6 +230,9 @@ optional string member `reason`, after `error`. It has two values:
   which the account put first with [`POST /v1/leases/first`](#post-v1leasesfirst). `first_job_id`,
   directly after `reason`, is that job's `queue_key`. It is present only with this reason.
   `test-vectors/runners/project-first.json` records exact request and reply bytes.
+- `account_limit`: the account's own builds take up what it may run at once, so this job waits for them
+  and not for a server. The object member `account_limit` follows directly after `reason` and says how
+  much that is. It is present only with this reason. See [Limit per account](#limit-per-account).
 
 A client must treat a `reason` value it does not know as if the member were absent, and must accept
 `no_capacity` without `reason`. No other route sends `reason`.
@@ -288,13 +292,13 @@ absent; it is never `false`. No other route sends it.
 | --- | --- |
 | 400 | `bad_request`, `platform_unsupported` |
 | 401 | `unauthorized` (client routes), `host_auth_failed` (host routes) |
-| 402 | `budget_exhausted` |
+| 402 | `budget_exhausted`, `no_credit` (lease only); neither carries `Retry-After` |
 | 403 | `account_closed`, `boat_only_not_allowed` (lease only), `queue_first_not_allowed` (`POST /v1/leases/first` only); none carries `Retry-After` |
 | 404 | `not_found`, `job_unknown`, `not_waiting` (`POST /v1/leases/first` only) |
 | 409 | `job_conflict`, `job_admitted`, `job_released`, `job_finished`, `job_settled`, `usage_conflict`, `sandbox_lost` |
 | 422 | `no_host_fits` (lease only; never carries `Retry-After`) |
 | 500 | `internal` |
-| 503 | `no_capacity`, `unavailable`, `replace_pending`; all include `Retry-After`: **10 seconds** for `no_capacity` with `reason: "workspace_busy"`, whatever a Boat refusal or the tenant's Boat start limit would name; 15 seconds for `replace_pending`; otherwise 5 seconds unless a long queue (see "Waiter reservation"), a Boat refusal or the tenant's Boat start limit names a longer wait |
+| 503 | `no_capacity`, `unavailable`, `replace_pending`; all include `Retry-After`: **10 seconds** for `no_capacity` with `reason: "workspace_busy"`, whatever a Boat refusal or the tenant's Boat start limit would name; 10 to 30 seconds with `reason: "account_limit"`; 15 seconds for `replace_pending`; otherwise 5 seconds unless a long queue (see "Waiter reservation"), a Boat refusal or the tenant's Boat start limit names a longer wait |
 
 The checkout can become free at any moment, so a longer Boat wait must not delay the next request.
 
@@ -303,8 +307,12 @@ retryable transport failures; so are a usage report's `job_conflict` (the job wa
 from that host) and a replace's 409 refusals. `sandbox_lost` is final for that job: its Boat sandbox stopped or
 failed under the lease, and ck-motor must start a new `job_id`. `no_host_fits` is final for that
 lease body: retrying it never succeeds while the registry is unchanged, so the client routes the
-job elsewhere or reduces its vCPUs or memory using the reported ceilings. `account_closed` is final for that account: it was
+job elsewhere or reduces its vCPUs or memory using the reported ceilings. With `reason: "account_limit"`
+the ceilings are the account's own, and the answer changes only when the operator raises them. `account_closed` is final for that account: it was
 closed (the customer left) and gets no new lease, ever; see [Account closure](#account-closure).
+`no_credit` is final for that request, but not for the account: the account pays for its builds from its
+credit, the credit is used up, and a new lease works once there is credit again. See
+[Paid from credit](#paid-from-credit). Treat a 402 code you don't know as final for that request too.
 Host retries after a consumed counter must use a new counter.
 
 ## Client endpoints
@@ -438,7 +446,9 @@ After authentication and schema validation, checks proceed in this order:
 
 1. Read the account's allowance, then claim `job_id` in D1. A claim belonging to another tenant is
    404 `job_unknown` and reveals none of that job's data. A closed account writes no new claim
-   (see [Account closure](#account-closure)).
+   (see [Account closure](#account-closure)), and neither does an account whose allowance is 0:
+   its lease for a `job_id` nobody has claimed is refused 402 `budget_exhausted` here. A job the
+   account claimed earlier goes on to the next steps.
 2. Check for an existing `TenantDO` row. A release marker takes precedence and gives 409
    `job_released`, even after settlement. Otherwise a settled job is 409 `job_finished`; a reserved
    job ever reported `admitted` or `started` is 409 `job_admitted`. Otherwise an identical lease hash
@@ -450,7 +460,20 @@ After authentication and schema validation, checks proceed in this order:
    [retention rule](runners.md#retention), a lease whose `job_id` (UUIDv7) time falls at or before
    that tenant's deleted period is refused 404 `job_unknown`, so a deleted job id is never accepted
    again. The D1 claim from step 1 remains, as for any refusal.
-3. Ask for placement. Binding explicit-only hints follow the rule above, without fallback.
+3. Compute the budget candidate from current totals. For finite allowances,
+   `remaining = max(0, allowance − settled_total − reserved_total)` and
+   `max_s = min(timeout_s, floor(remaining / (vcpus × 1000)))`; unlimited uses `timeout_s`.
+   Below 10 the lease is refused 402 `budget_exhausted` before anyone is asked for a place: the
+   queue and its [reservations](#placement-deadlines-and-metering) are shared by all accounts, so
+   a job without budget never waits in it. For an account that is
+   [paid from credit](#paid-from-credit), then check its credit. Without credit the lease is refused
+   402 `no_credit`, and when the credit can't be read, 503 `unavailable`. Reading it can take time, so
+   repeat the checks of step 2 afterwards. For an account with a limit, then check whether its other
+   builds leave room for this one. If not, the lease is refused here, 503 `no_capacity` or 422
+   `no_host_fits`, both with `reason: "account_limit"` (see [Limit per account](#limit-per-account)). A
+   Boat-only lease passes the same checks before Boat is asked. A job with a Boat provisioning
+   record skips this step: it has its room already, and Boat checks the budget itself.
+4. Ask for placement. Binding explicit-only hints follow the rule above, without fallback.
    Otherwise, if no registered host, in any status, has the requested platform, return 400
    `platform_unsupported`. If hosts are registered for it but none is active and selectable
    (including when every one is retired), return 503 `no_capacity`, unless no candidate host could ever fit the lease (below), which is 422
@@ -506,11 +529,10 @@ After authentication and schema validation, checks proceed in this order:
    `TenantDO` job row, reservation, provisioning hold, pool claim or spill record, so a
    re-request of the same body gets the same answer. `test-vectors/runners/no-host-fits-lease.json`
    pins one such request and its exact reply bytes.
-4. Compute the budget candidate from current totals. For finite allowances,
-   `remaining = max(0, allowance − settled_total − reserved_total)` and
-   `max_s = min(timeout_s, floor(remaining / (vcpus × 1000)))`; unlimited uses `timeout_s`.
-   If below 10, repeat the existing-job check before returning 402 `budget_exhausted`.
-5. Sign outside the transaction, then in one synchronous transaction repeat the existing-job
+5. Repeat the existing-job check and compute the budget candidate again, because other jobs of the
+   account can have used the budget meanwhile. Below 10 it is 402 `budget_exhausted`, and the
+   place is given back.
+6. Sign outside the transaction, then in one synchronous transaction repeat the existing-job
    check and recompute the limit. Commit only if it still matches the signed candidate, inserting
    the unique job row and reserving `vcpus × max_s × 1000`. A changed limit below 10 is 402;
    otherwise retry signing. Three mismatches return 503 `unavailable` without a reservation.
@@ -524,7 +546,7 @@ with no totals, 2 vCPUs and timeout 100 gives `max_s: 12`, reservation 24000; 20
 lease granted in full and the 400 `bad_request` (`field: "timeout_s"`) for 21601.
 
 Placement and budget refusals leave no `TenantDO` job row and unchanged totals, but retain the D1
-claim. The same tenant can retry after capacity returns or allowance increases; another tenant
+claim, if step 1 wrote one. The same tenant can retry after capacity returns or allowance increases; another tenant
 still gets 404. Existing-job refusals never mutate its row or totals. Claims, job rows and
 settlement records are deleted 13 months after they were written or settled
 ([retention](runners.md#retention)); a deleted job is unknown from then on.
@@ -562,8 +584,8 @@ tenant's runner, so the broker never sees it and placement ignores it.
 Puts one of the account's waiting jobs first among the waiting jobs of its project. The body is
 exactly `{"job_id": "<queue_key>"}`: the `queue_key` of the waiting job, with the same grammar. The
 token is the one for `POST /v1/leases`. A *project* is all jobs with the same account, `repo_hash`
-and platform. What being first does is in "First of its project" under
-[Placement](#placement-deadlines-and-metering). The checks run in this order:
+and platform; the route works the same on every platform. What being first does is in "First of its
+project" under [Placement](#placement-deadlines-and-metering). The checks run in this order:
 
 1. A closed account gets 403 `account_closed`.
 2. An account without the right gets 403 `queue_first_not_allowed`. An operator grants it per account,
@@ -573,6 +595,12 @@ and platform. What being first does is in "First of its project" under
    does not say which.
 4. Otherwise the reply is 200 `{"result":"first","ahead_of":N}`. `N` counts the project's other waiting
    jobs. Any other job of the project that was first no longer is. Repeating the call is harmless.
+
+A client may put a replacement first and then cancel the old job it replaces: the project keeps the old
+job's turn. Once the old job has been silent for 90 seconds without having been placed, the first job
+takes over its `first_refused_ms` if that is older than its own. Until then, a reservation that falls due
+by the old job's age already goes to the first job, and for 35 seconds after the old job's last request
+the first job also counts from the old job's place in the queue.
 
 ### POST /v1/leases/{job_id}/reattach
 
@@ -760,7 +788,9 @@ processor time the calculation got. A smaller number means a faster core; a `wal
 `cpu_us` means that the core was busy with something else. A client leaves it out when it did not
 measure, for example for a job that never started. A missing reading means "not measured", never
 "fast". The reading comes from inside the sandbox, so the broker may use it only to decide whether it
-books that sandbox again. Today the broker only records it.
+books that sandbox again. Today the broker only records it: of 68 readings above 120,000 on 23 and 24
+December 2026, only 4 were followed by another one on the same sandbox, so deleting it would mostly
+throw away a good machine and its prepared checkout.
 `test-vectors/runners/cpu-probe.json` records exact request and reply bytes.
 
 ### GET /v1/tenant
@@ -769,7 +799,8 @@ Success is **200** with exactly:
 
 ```text
 {tenant_id, eligible, allowance, reserved_vcpu_ms, settled_vcpu_ms,
- running_jobs:[{job_id, host, vm, vcpus, max_s, reserved_vcpu_ms, last_elapsed_ms}]}
+ running_jobs:[{job_id, host, vm, vcpus, max_s, reserved_vcpu_ms, last_elapsed_ms}],
+ max_running_vcpus, max_running_mem_mib, credit_state}
 ```
 
 `tenant_id` is `acct:<account>` for the authenticated account. `eligible` is a JSON boolean
@@ -790,6 +821,26 @@ unknown. Do not start a job to test eligibility. The broker sends `Cache-Control
 allowance row means 0. `running_jobs` contains only reserved jobs, ordered by `job_id`. An account
 with no state reads totals 0 and `running_jobs: []`. The route writes no D1 row or Durable Object
 storage.
+
+`max_running_vcpus` and `max_running_mem_mib` (MiB) are what the account's builds may take up at the
+same time, so a client can say so before a build has to wait. Both are integers, or both are `null` when
+the account has no limit. [Limit per account](#limit-per-account) says what counts. An older broker sends
+neither member: treat that as unknown, not as "no limit".
+`test-vectors/runners/account-limit.json` records the reply for an account with a limit and without one.
+
+`credit_state` says whether an account that pays for its builds from its credit can start a new one now:
+
+| Value | Meaning |
+| --- | --- |
+| `"ok"` | The account has credit, or isn't billed yet. |
+| `"out_of_credit"` | The credit is used up. New builds are refused 402 `no_credit` until there is credit again. |
+| `"unknown"` | The credit couldn't be read just now. This says nothing about the account; ask again later. |
+| `null` | The account isn't [paid from credit](#paid-from-credit), so credit doesn't matter for its builds. |
+
+The state is read anew for each request, so right after a change it can be newer than what
+`POST /v1/leases` goes by. An account without credit keeps `eligible: true` and `allowance: "unlimited"`:
+it may use Remote Builds and just has no credit at the moment. An older broker doesn't send the member:
+treat that as `"unknown"`. `test-vectors/runners/no-credit.json` records the reply with the first three values.
 
 ## Host authentication
 
@@ -857,7 +908,9 @@ After routing, checks run in this order:
    60000 ms is accepted. A skew refusal consumes the counter but applies no body effects.
 5. Schema and bounds are checked: invalid JSON or fields are 400 `bad_request`, with the
    counter consumed.
-6. A failed downstream `TenantDO` write is 503 `unavailable`; retry with a new counter.
+6. A failed downstream `TenantDO` write is 503 `unavailable`; retry with a new counter. The
+   heartbeat's other jobs and its capacity snapshot are stored before that reply, so one account's
+   failure never makes the host count as stale.
 
 All authentication failures are exactly `{"error":"host_auth_failed"}`. Post-counter 4xx
 outcomes never roll the counter back.
@@ -1450,10 +1503,13 @@ requests it had to refuse and reserves a host for the one that has waited longes
   `max_job_vcpus` and `max_job_mem_mib`. Draining, the drain bound, a failed health check, a silent
   host and an old generation don't matter here, so a waiter keeps its age while every host is in
   maintenance. The placement object stores
-  `{job_id, platform, vcpus, mem_mib, first_refused_ms, last_seen_ms}`. A retry of the same
+  `{job_id, platform, vcpus, mem_mib, first_refused_ms, last_seen_ms, next_ask_ms}`. A retry of the same
   `job_id` refreshes `last_seen_ms` and keeps `first_refused_ms`. The record is removed when the
-  job is placed, or when 90 seconds pass with no retry. At most 256 waiters are kept; when the
-  table is full, the one with the oldest `last_seen_ms` is dropped. Without a `queue_key`, a
+  job is placed, or when 90 seconds pass with no retry. At most 256 waiters are kept,
+  placed records of a `queue_key` included. When the table is full, the account that holds the
+  most records loses the one with the oldest `last_seen_ms`, so no account can push the others
+  out. If several hold the most, the asking account gives one up if it is among them, otherwise
+  the oldest `last_seen_ms` decides. Without a `queue_key`, a
   client that books again under a new `job_id` starts a new waiter.
 - *Workspace-busy requests.* A request refused with `reason: "workspace_busy"` is not a
   waiter. The refusal does not create or refresh a waiter record. If a waiter record exists for
@@ -1474,6 +1530,19 @@ requests it had to refuse and reserves a host for the one that has waited longes
   `allow_spill` permits, or gets 503 `no_capacity` as today. No new refusal code reaches clients.
   The waiter is placed by the normal rules: on the reserved host once that host's effective free
   figures cover it, or on any other host that fits it first.
+- *Older waiters first.* A reservation covers one host of a platform. On its other hosts, freed room also
+  goes by age, even when a younger job asks before the older ones. The placement object stores for each
+  refused waiter when it was told to ask again. When a job fits a host, the older waiters of the platform
+  that are due within 3 seconds, before or after now, are looked at in order of age. Each one that could
+  be placed on that host now, by the checks of "Could be placed" below, counts as if it already had been.
+  The job is placed there only if it fits what is left and shares no workspace with one of them. Otherwise
+  it skips the host as if it were reserved, with no new refusal code. Only waiters that are about to ask
+  count, so that room doesn't stand empty for as long as the longest `Retry-After`. A waiter that doesn't
+  fit the host changes nothing, so no host stands idle for a job it cannot take. The rule doesn't apply
+  on a host that the job itself reserved or that has room kept for it, or to a job that
+  [moves to another host](#post-v1leasesjob_idreplace), which already had its turn. No room is left under
+  it to a waiter with kept room, to a waiter whose project has another first job, or to this job's own
+  project's first job, for which "Its room" below applies.
 - *Release.* A reservation ends when its waiter is placed or its waiter record is removed, or
   15 minutes after it began, whichever comes first. A waiter whose reservation timed out may
   reserve again at once, but on another eligible host when one exists, so no single host stays
@@ -1510,7 +1579,7 @@ requests it had to refuse and reserves a host for the one that has waited longes
   - When the waiter is placed, its record is kept, marked placed, for 30 minutes from that
     placement. A later request with the same key within those 30 minutes becomes the waiter
     again with the original `first_refused_ms`. After 30 minutes, or once the record is
-    dropped as the oldest of 256, the key starts a new waiter.
+    dropped from a full table, the key starts a new waiter.
   - The same holds when the job gets a Boat sandbox, ready or still starting (202
     `provisioning`), except that a reservation it holds ends at once. If that sandbox never
     starts, the job's next request that reaches the queue finds its old place.
@@ -1556,8 +1625,9 @@ requests it had to refuse and reserves a host for the one that has waited longes
   - *Boat.* A job refused `project_first` is offered to Boat exactly like a job refused for capacity. In
     the Boat order the first job and the oldest waiter of its project change places, so the project
     gets no more sandboxes than its waiters' ages give it.
-- *Counting.* Each request that skips a reserved host counts once in
-  `host_placement_refusals_by_size` under reason `reserved` for that host.
+- *Counting.* Each request that skips a host because it is reserved, or because its room is left to a
+  first job or to older waiters, counts once in `host_placement_refusals_by_size` under reason
+  `reserved` for that host.
 
 The host's advertised `free_mem_mib` is already net of its own memory holds, so a reserved host
 whose effective figures cover the waiter will admit it. A reservation changes neither host
@@ -1578,7 +1648,131 @@ Each nonzero settlement adds its settled vCPU-ms exactly once to the UTC-hour `r
 `vcpu_ms` aggregate. Zero settlements add nothing. Audit retries and repeated reports do not
 count again. These hourly facts go to account's `RunnersUsageIngest`; the account ledger is not
 the broker's reservation authority. Allowances are lifetime vCPU-ms; a missing row means 0, and
-`unlimited` removes the budget gate. Prices and invoices are outside this contract.
+`unlimited` removes the budget gate. Prices and invoices are outside this contract; for some accounts the
+broker does ask the account service whether there is credit left (see [Paid from credit](#paid-from-credit)).
+
+### Limit per account
+
+All accounts share the same servers and wait in one queue for them, oldest job first. A budget doesn't
+protect that queue, because it only counts the CPU time an account uses in total: an account could send
+100 builds at once, fill every server, and make everybody else wait behind it. So an account can have a
+limit on how many vCPUs and how much memory its builds take up at the same time, on registered hosts and
+on Boat together. Builds beyond the limit wait within the account and never enter the shared queue.
+
+**Which limit.** The operator can give an account two numbers. An account without numbers of its own may
+use 16 vCPUs and 49152 MiB (48 GiB), or has no limit when its allowance is `"unlimited"`.
+[`GET /v1/tenant`](#get-v1tenant) returns the two numbers. For an account without a limit nothing in this
+section applies.
+
+**What counts.**
+
+- A reserved job, until it ends, with its `vcpus` and with the memory reserved for it.
+- A build whose Boat sandbox is starting, with its `vcpus` and with the whole memory of the sandbox. The
+  build has the sandbox to itself, and its reservation has the same size once the sandbox is ready.
+- A build that looks for a place, with its `vcpus` and with its stated `mem_mib` or the default, whichever
+  is larger. It counts although nothing runs yet. Otherwise all builds of an account could enter the queue
+  whenever the servers are full.
+
+Two kinds of reserved jobs don't count, because they can no longer start: a job
+[released](#post-v1leasesjob_idrelease) before a host admitted it, and a job no host has admitted
+60 seconds after its newest run token expired. If a host reports such a job as admitted after all, it
+counts again.
+
+A job that already has its reservation or its Boat provisioning record is not checked again when its
+lease is repeated or [moved](#post-v1leasesjob_idreplace). The exception is a job that no longer counts
+because its run token expired unused: its room may be taken by now. A repeated lease is checked like a new
+one, and can be refused `account_limit` until there is room; the reservation stays as it was. Moving it
+answers 503 `no_capacity` until a repeated lease has renewed the token.
+
+**Order.** An account's builds get its room by age, counted from a build's first request. A build may look
+for a place when it fits what is left after everything that counts and after all older builds of the
+account that are waiting for room and asked in the last 35 seconds. So a large build isn't passed again
+and again by small ones. In return, part of the account's own limit can stay unused until the large build
+fits.
+
+A build that may look for a place keeps its room as long as it asks again within 90 seconds. It loses the
+room when it is refused `workspace_busy`, because it then waits for its own earlier job, and when it is
+refused for good. If it comes back asking for more vCPUs or memory, it is checked again with its old age.
+
+A build is recognised by its `queue_key`, or by its `job_id` without one. With a `queue_key` it also keeps
+its age under a new `job_id` for 30 minutes after it was placed, for example when a host refused it at
+admission or its Boat sandbox never started. The broker remembers at most 256 builds of an account. When
+that many are known, a new one replaces the build that was placed longest ago. If all of them are
+waiting or looking for a place, a further build is refused without being remembered, so its age isn't
+counted yet.
+
+**Refused for now.** While the account has no room, `POST /v1/leases` answers 503:
+
+```text
+{"error":"no_capacity","reason":"account_limit",
+ "account_limit":{"max_vcpus":16,"max_mem_mib":49152,"used_vcpus":12,"used_mem_mib":24576}}
+```
+
+All four members of `account_limit` are integers and always present; memory is in MiB. `used_vcpus` and
+`used_mem_mib` are everything that counts now, without this build and without the account's other builds
+that wait for room. They can be small enough for this build to fit: then an older build waits before it.
+`Retry-After` grows with the number of the account's builds that wait for room: that number divided by 4,
+rounded up, at least 10 and at most 30 seconds. Room comes back as soon as a build ends or is released, so
+keep asking with the same body. The build isn't offered to Boat, isn't a waiter in the shared queue, and
+gets none of the members `overflow`, `queue`, `first_job_id` and `can_go_first`.
+
+**Refused for good.** A build that alone is larger than the limit gets 422 without `Retry-After`:
+
+```text
+{"error":"no_host_fits","max_vcpus":16,"max_mem_mib":49152,"reason":"account_limit"}
+```
+
+Here `max_vcpus` and `max_mem_mib` are the account's limit and say nothing about the servers, which may
+take larger builds from other accounts. Without `reason`, they are the ceilings described in step 4 of
+[`POST /v1/leases`](#post-v1leases). `reason` has no other value on this error. A client that doesn't know
+the member still reads a correct refusal.
+
+`test-vectors/runners/account-limit.json` records exact request and reply bytes.
+
+### Paid from credit
+
+Some accounts pay for their builds from their CortexKit credit. A lifetime allowance makes no sense for
+them, because the credit already says how much they can use. So the operator marks such an account as paid
+from credit. Its `allowance` is then `"unlimited"`, and a new build is refused while the credit is used up.
+Accounts without the mark never see anything of this section. [`GET /v1/tenant`](#get-v1tenant) tells them
+apart: `credit_state` is `null` without the mark.
+
+A marked account always has a [limit](#limit-per-account) on what it runs at once. Without numbers of its
+own that is 16 vCPUs and 49152 MiB, although its allowance is `"unlimited"`.
+
+**Which builds are refused.** Without credit, `POST /v1/leases` answers 402 to a new build:
+
+```text
+{"error":"no_credit"}
+```
+
+There is no `Retry-After`, because waiting doesn't help; only new credit does. The build isn't reserved and
+waits in no line, neither the account's own nor the shared one. A build that was waiting when the credit
+ended gets this reply at its next request. If it is asked for again later, its age starts anew.
+
+`budget_exhausted` is also a 402 but means something else: the operator gave the account a fixed amount of
+CPU time, and that is used up. The person can't change that, but can add credit.
+
+**What goes on.** The broker never stops a build because the credit has ended. A build that runs finishes.
+A build that is reserved, or whose Boat sandbox is starting, can still start, and repeating its lease works
+as before. There is one exception. A reserved build whose run token has expired needs credit again, as it
+needs room again. Otherwise an account could reserve many builds while it has credit and run them long
+after. When such a build is refused, its reservation stays as it was, and repeating the lease works once
+there is credit again. A build whose Boat sandbox failed to start is a new build and is checked like one.
+
+So the credit can go below zero by what the account's last builds cost. New credit pays for that first.
+
+**How soon a change shows.** The broker doesn't ask the account service for every build, but remembers the
+last state. A used-up credit is remembered for 60 seconds, so new credit works within a minute. That there is
+credit is remembered for two hours, and the hourly reports about the account's usage bring newer news.
+So builds can still start for a while after the credit has ended.
+
+**When the credit can't be read.** The last known state then still counts for up to 24 hours if there was
+credit. In every other case the reply is 503 `unavailable` with `Retry-After: 5`. Here this means that
+the broker doesn't know whether there is credit. Ask again, and don't tell the person that the credit is
+used up. An account that is being deleted gets 403 `account_closed`.
+
+`test-vectors/runners/no-credit.json` records exact request and reply bytes.
 
 ### Hosts that admit only listed accounts
 
@@ -1593,7 +1787,7 @@ For a lease whose subject is not on a host's list, every rule in this contract t
 if it were not registered:
 
 - It is never selectable, and the [never-fits](#post-v1leases) candidates leave it out.
-- When step 3 of [POST /v1/leases](#post-v1leases) decides between `platform_unsupported` and
+- When step 4 of [POST /v1/leases](#post-v1leases) decides between `platform_unsupported` and
   `no_capacity`, it counts only hosts that admit the subject. So a platform that only listed hosts
   serve is 400 `platform_unsupported` for any other subject, and no reply names or hints at those
   hosts.
@@ -1680,16 +1874,16 @@ before real spill is turned on.
   claim, reservation or Boat call.
 - **Spill flag.** It requires `allow_spill: true`. With `allow_spill: false` the body is 400
   `bad_request` with `field: "placement"`, before any job claim.
-- **No registered host.** Step 3 of the lease order is skipped: no registered host is considered,
+- **No registered host.** Step 4 of the lease order is skipped: no registered host is considered,
   `placement_hint` and `avoid_host` choose nothing (they still count in the lease hash), and no
   explicit-only binding applies.
 - **Boat gates.** `BOAT_ENABLED` and `BOAT_PLATFORM` apply as for spill. `BOAT_SPILL_ENABLED` does
   not. With Boat off, or a platform other than `BOAT_PLATFORM`, the reply is 503 `no_capacity`
   with Retry-After `5`. A lease whose `timeout_s` exceeds `BOAT_MAX_TIMEOUT_S`, or that no Boat
   size fits under the eligibility rule below, is **422** `no_host_fits` whose `max_vcpus` and
-  `max_mem_mib` count Boat sizes only, computed as in step 3, and is 0 for both when the timeout
+  `max_mem_mib` count Boat sizes only, computed as in step 4, and is 0 for both when the timeout
   is what fails. Like any `no_host_fits`, it leaves no Boat claim or spill record.
-- **Everything else is a Boat spill.** Budget, the shared Boat breaker, start limits, the sandbox cap, warm reuse,
+- **Everything else is a Boat spill.** Budget, [credit](#paid-from-credit), the [limit per account](#limit-per-account), the shared Boat breaker, start limits, the sandbox cap, warm reuse,
   workspace affinity, provisioning hold, booking, billing on the broker's clock with the
   60-second minimum, finish, release and reattach refusals, and replace refusal are exactly as
   for a spilled lease. Its usage is charged to the tenant like any Boat job. The start-health pause
@@ -1713,7 +1907,7 @@ switch off and up to 8 with it on. The smallest qualifying size is used. The Boa
 keeps that size's configured usable memory, not the registered-host allocation, because the
 job owns the sandbox. No
 fitting size is 503 `no_capacity`, or 422 `no_host_fits` when no registered host could ever fit
-the lease either (see step 3 of the lease order). A lease above `BOAT_MAX_TIMEOUT_S` never goes to
+the lease either (see step 4 of the lease order). A lease above `BOAT_MAX_TIMEOUT_S` never goes to
 Boat: it gets the registered-host answer, 503 `no_capacity` when no host
 has room now, or 422 `no_host_fits` with both ceilings counting registered hosts only when no host's
 ceiling could ever fit it. Either 503 names the limit in [`overflow`](#error-catalog).
@@ -1784,6 +1978,11 @@ record expires, the next request ends the record and answers once with 503 `no_c
 Boat's wait. After expiry or that refusal reply, the next request starts over: for a lease not
 restricted to Boat, registered hosts are tried first, so the same `job_id` can get an ordinary
 host reply (201, no `provider`).
+
+A lease isn't tied to the sandbox that starts for it. When another ready sandbox of the right size
+is free, the lease's next request takes it, in the order above, if its Boat TTL is long enough.
+The hold moves along, the start that is left behind charges nothing, and its sandbox serves a later
+lease. A start that wasn't sent to Boat yet is given up. The client only sees the 201 earlier.
 
 **Booking.** The reservation is booked in the request that returns the lease, in one transaction
 that re-checks the budget (counting the record's own hold as available) and that the record is

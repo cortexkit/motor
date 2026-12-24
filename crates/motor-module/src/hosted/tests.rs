@@ -73,6 +73,62 @@ fn cloud_project_first_refusals_carry_the_order_of_the_project() {
 }
 
 #[test]
+fn a_wait_for_the_accounts_own_limit_says_so() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/account-limit.json"
+    ))
+    .unwrap();
+    let reply = |name: &str| vectors[name]["reply"]["body"].clone();
+    let mut body = reply("lease_over_limit");
+    let hint = |body: &serde_json::Value| WaitHint {
+        account_limit: AccountLimit::from_refusal(body),
+        ..WaitHint::default()
+    };
+    let label = |hint| Error::NoCapacity(5_000).lease_wait_label(LEASE_WAIT_LABEL, hint);
+    let limited = hint(&body);
+    assert_eq!(
+        label(limited).as_deref(),
+        Some(
+            "a free Linux server (this account may use 16 vCPUs and 48 GiB at once, \
+             and 12 and 24 are taken)"
+        )
+    );
+    assert_eq!(
+        limited.special_wait().as_deref(),
+        Some(
+            "waiting for a server; this account may use 16 vCPUs and 48 GiB at once, \
+             and 12 and 24 are taken"
+        )
+    );
+
+    body["account_limit"]["used_vcpus"] = serde_json::Value::Null;
+    let unknown = hint(&body);
+    assert_eq!(unknown.special_wait(), None);
+    assert_eq!(
+        label(unknown).as_deref(),
+        Some("a free Linux server (the broker has no free capacity)")
+    );
+
+    let body = reply("lease_too_large");
+    let too_large = |reason| {
+        Error::NoHostFits(
+            body["max_vcpus"].as_u64(),
+            body["max_mem_mib"].as_u64(),
+            RequestField::new(reason),
+        )
+    };
+    assert_eq!(
+        too_large(body["reason"].as_str().unwrap()).detail(),
+        "hosted_no_host_fits: a job of this account may ask for at most 16 vCPUs and 48 GiB memory; \
+         reason=account_limit"
+    );
+    assert_eq!(
+        too_large("vcpus").detail(),
+        "hosted_no_host_fits: a job may ask for at most 16 vCPUs and 48 GiB memory; reason=vcpus"
+    );
+}
+
+#[test]
 fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/overflow-blocked.json"

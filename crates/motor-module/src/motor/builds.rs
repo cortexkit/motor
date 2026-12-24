@@ -34,8 +34,10 @@ pub(crate) enum State {
     Waiting,
     /// It has a server, and its files are being sent there.
     Uploading,
-    /// Its files are being copied on this computer, or its checkout is being
-    /// set up on the server.
+    /// Its files are being copied on this computer. It hasn't asked for a server
+    /// yet, so it isn't in the line.
+    Copying,
+    /// Its checkout is being set up on the server.
     Preparing,
     Running,
 }
@@ -131,8 +133,15 @@ impl Motor {
             .collect();
         builds.sort_by_key(|build| {
             let waiting = build.state == State::Waiting;
+            // A build that is still being copied isn't in the line, so it comes
+            // after those that wait.
+            let place = match build.state {
+                State::Waiting => 1,
+                State::Copying => 2,
+                State::Uploading | State::Preparing | State::Running => 0,
+            };
             (
-                waiting,
+                place,
                 ["linux", "windows", "macos"]
                     .iter()
                     .position(|name| waiting && *name == build.platform),
@@ -165,7 +174,7 @@ impl Motor {
         let since_ms = match state {
             State::Waiting => asked_at_ms,
             State::Running => started_at_ms.unwrap_or(asked_at_ms),
-            State::Uploading | State::Preparing => reporter
+            State::Copying | State::Uploading | State::Preparing => reporter
                 .and_then(|reporter| reporter.step_age())
                 .map(|age| {
                     crate::storage::now_ms()
@@ -220,7 +229,7 @@ impl Motor {
                     .hosted_route_ref()
                     .is_some_and(|route| route.lease_attempted);
             if !copied && reporter.is_some() {
-                return (State::Preparing, None);
+                return (State::Copying, None);
             }
             // The same choice as in the caller's own status: after a restart or
             // a cut upload only these two waits say more than the notice.

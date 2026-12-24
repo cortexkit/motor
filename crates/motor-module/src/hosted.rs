@@ -35,7 +35,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 pub(crate) use wait_hint::{split_first_offer, WaitHint, PROJECT_FIRST_LABEL};
-use wait_hint::{BrokerQueue, OverflowLimits, ProjectOrder};
+use wait_hint::{AccountLimit, BrokerQueue, OverflowLimits, ProjectOrder};
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     // Reqwest has no built-in TLS provider with these Cargo features and
@@ -610,6 +610,7 @@ pub(crate) enum Error {
     Released,
     NotGranted,
     Budget,
+    NoCredit,
     Platform {
         reason: Option<RequestField>,
         max_vcpus: Option<u64>,
@@ -683,16 +684,24 @@ struct ProvisioningReply {
     retry_after_ms: u64,
 }
 
-fn no_host_fits_limits(vcpus: Option<u64>, memory_mib: Option<u64>) -> Option<String> {
+fn no_host_fits_limits(
+    vcpus: Option<u64>,
+    memory_mib: Option<u64>,
+    reason: Option<RequestField>,
+) -> Option<String> {
     let capacity = match (vcpus, memory_mib) {
         (Some(vcpus), Some(memory)) => format!("{vcpus} vCPUs and {} GiB memory", memory / 1024),
         (Some(vcpus), None) => format!("{vcpus} vCPUs"),
         (None, Some(memory)) => format!("{} GiB memory", memory / 1024),
         (None, None) => return None,
     };
-    // The broker's figures are per-job maxima across the eligible servers,
-    // independent of the room free right now.
-    Some(format!("a job may ask for at most {capacity}"))
+    // The broker's figures are per-job maxima, independent of the room free
+    // right now: across the eligible servers, or for this account's builds.
+    let job = match reason {
+        Some(reason) if reason.as_str() == "account_limit" => "a job of this account",
+        _ => "a job",
+    };
+    Some(format!("{job} may ask for at most {capacity}"))
 }
 
 impl Error {
@@ -732,6 +741,7 @@ impl Error {
             Self::Released => "hosted_job_released",
             Self::NotGranted => "hosted_not_granted",
             Self::Budget => "hosted_budget_exhausted",
+            Self::NoCredit => "hosted_no_credit",
             Self::Platform { .. } => "hosted_platform_unsupported",
             Self::AccountNotFound => "hosted_account_not_found",
             Self::AccountAuthRequired => "hosted_account_auth_required",
@@ -799,10 +809,15 @@ impl Error {
             format!("{}: hosted account closed", self.code())
         } else if self == Self::Budget {
             format!("{}: this account has used up its build budget", self.code())
+        } else if self == Self::NoCredit {
+            format!(
+                "{}: this account's CortexKit credit is used up, so it can't start new builds until it has credit again",
+                self.code()
+            )
         } else if self == Self::BoatHostFull {
             format!("{}; spill_attempted={}", self.code(), self.code())
         } else if let Self::NoHostFits(vcpus, memory_mib, reason) = self {
-            let mut detail = match no_host_fits_limits(vcpus, memory_mib) {
+            let mut detail = match no_host_fits_limits(vcpus, memory_mib, reason) {
                 Some(limits) => format!("{}: {limits}", self.code()),
                 None => self.code().into(),
             };
@@ -841,14 +856,19 @@ impl Error {
                 hint.append_wait(&mut label, usize::MAX);
                 return Some(label);
             }
-            Self::NoHostFits(vcpus, memory_mib, _) => no_host_fits_limits(vcpus, memory_mib)
-                .unwrap_or_else(|| "no server can fit this job".into()),
+            Self::NoHostFits(vcpus, memory_mib, reason) => {
+                no_host_fits_limits(vcpus, memory_mib, reason)
+                    .unwrap_or_else(|| "no server can fit this job".into())
+            }
             Self::Capacity | Self::NoCapacity(_) => {
                 if let Some(mut label) = hint.project_first() {
                     hint.append_wait(&mut label, usize::MAX);
                     return Some(label);
                 }
-                "the broker has no free capacity".into()
+                hint.account_limit.map_or_else(
+                    || "the broker has no free capacity".into(),
+                    AccountLimit::text,
+                )
             }
             Self::HostFull => "the server is full".into(),
             Self::StorageFull => "the server's disk is full".into(),
@@ -1767,6 +1787,7 @@ impl Client {
         if reply.status().as_u16() == 202 && path == "/v1/leases" {
             self.report_overflow_limits(OverflowLimits::default());
             self.report_project_order(ProjectOrder::default());
+            self.report_account_limit(None);
             self.report_queue(None);
             let provisioning: ProvisioningReply = reply.json().await.map_err(broker_body_error)?;
             return if provisioning.status == "provisioning" {
@@ -1821,6 +1842,7 @@ impl Client {
             if let Some(reply) = no_capacity {
                 self.report_overflow_limits(OverflowLimits::from_refusal(reply));
             }
+            self.report_account_limit(no_capacity.and_then(AccountLimit::from_refusal));
             // Unlike the job's own limits, the order and the queue can change
             // with every answer, so any other refusal withdraws them.
             self.report_project_order(
@@ -1914,6 +1936,7 @@ impl Client {
                         Error::ReattachUnknown
                     }
                     Some("budget_exhausted") => Error::Budget,
+                    Some("no_credit") if status == 402 => Error::NoCredit,
                     Some("platform_unsupported") => Error::Platform {
                         reason: None,
                         max_vcpus: None,
@@ -1939,6 +1962,10 @@ impl Client {
                         tracing::warn!(broker_code, "unrecognized hosted broker conflict");
                         Error::BrokerRefused
                     }
+                    // A newer broker may name another reason why the account
+                    // can't pay. Asking again gets the same answer, and the
+                    // broker isn't unreachable.
+                    _ if status == 402 => Error::BrokerRefused,
                     _ => Error::Broker,
                 },
             );
@@ -1946,6 +1973,7 @@ impl Client {
         if path == "/v1/leases" {
             self.report_overflow_limits(OverflowLimits::default());
             self.report_project_order(ProjectOrder::default());
+            self.report_account_limit(None);
             self.report_queue(None);
         }
         reply.json().await.map_err(|error| {
@@ -1967,6 +1995,11 @@ impl Client {
     }
     fn report_project_order(&self, order: ProjectOrder) {
         self.update_hint(false, |hint| hint.order = order);
+    }
+    fn report_account_limit(&self, limit: Option<AccountLimit>) {
+        for fixed_vm in [false, true] {
+            self.update_hint(fixed_vm, |hint| hint.account_limit = limit);
+        }
     }
     fn report_queue(&self, queue: Option<BrokerQueue>) {
         self.update_hint(true, |hint| hint.queue = queue);

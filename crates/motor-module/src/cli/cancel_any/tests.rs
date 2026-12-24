@@ -48,6 +48,7 @@ fn the_line_names_project_folder_and_what_happened() {
         ("windows", State::Waiting, "waiting for a Windows server"),
         ("linux", State::Waiting, "waiting for a Linux server"),
         ("linux", State::Uploading, "uploading"),
+        ("linux", State::Copying, "copying its files"),
         ("linux", State::Preparing, "preparing"),
         ("linux", State::Running, "running"),
     ] {

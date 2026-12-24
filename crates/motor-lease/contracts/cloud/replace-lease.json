@@ -163,6 +163,7 @@
     "status": 200,
     "body": {
       "tenant_id": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "eligible": true,
       "allowance": 25000,
       "reserved_vcpu_ms": 24000,
       "settled_vcpu_ms": 0,
@@ -176,7 +177,10 @@
           "reserved_vcpu_ms": 24000,
           "last_elapsed_ms": 0
         }
-      ]
+      ],
+      "max_running_vcpus": 16,
+      "max_running_mem_mib": 49152,
+      "credit_state": null
     }
   }
 }

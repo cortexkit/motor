@@ -62,6 +62,7 @@ an SSH connection or executes a local command.
 | Connection failure before Run | `Unreachable` | `hosted_connect_failed` |
 | Broker unavailable | `Unreachable` | `hosted_broker_unreachable` |
 | Budget exhausted | `RequestRejected` | `hosted_budget_exhausted` |
+| Credit used up | `RequestRejected` | `hosted_no_credit` |
 | Account closed (lease 403 `account_closed`); final, never retried and never sent back to the build server, spilled jobs included | `RequestRejected` | `hosted_account_closed` |
 | Broker platform unavailable | `PlatformUnsupported` | `hosted_platform_unsupported` |
 | No timeout or runtime cap below minimum | `RequestRejected` | `hosted_no_timeout`, `hosted_max_s_too_short` |

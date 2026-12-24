@@ -1262,6 +1262,18 @@ async fn checkout_waits_do_not_trigger_queue_withdrawal() {
 async fn hosted_deliberate_refusals_stay_final() {
     for (status, code, reason, detail) in [
         (
+            402,
+            "no_credit",
+            RefusalReason::RequestRejected,
+            "hosted_no_credit: this account's CortexKit credit is used up",
+        ),
+        (
+            402,
+            "newer_code",
+            RefusalReason::RequestRejected,
+            "hosted_broker_refused",
+        ),
+        (
             403,
             "account_closed",
             RefusalReason::RequestRejected,

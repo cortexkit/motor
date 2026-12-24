@@ -63,6 +63,8 @@ fn cloud_final_files_match_their_manifest_digests() {
         serde_json::from_slice(&std::fs::read(root.join("digest-manifest.json")).unwrap()).unwrap();
     for path in [
         "cloud/runners-contract.md",
+        "cloud/account-limit.json",
+        "cloud/no-credit.json",
         "cloud/queue-place.json",
         "cloud/cpu-probe.json",
         "cloud/project-first.json",
@@ -119,7 +121,15 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "78d15769ff06b9daf133706d12c7d69f5ad7718ba05462e377ed36c606a566cd",
+            "68f377e4d63f0f16eadc652162fbc051da46328fb3cdc600996ff5babcba3e12",
+        ),
+        (
+            "account-limit.json",
+            "be2ce779a61a685159a8fe19047f33e31192cb58879555a15abde6cfdb4e2dae",
+        ),
+        (
+            "no-credit.json",
+            "0b22c6dbe6584f43dc3f21f5e23a9a824f1f84afd1e6486ea169212d7ebe3089",
         ),
         (
             "queue-place.json",
@@ -239,7 +249,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
         ),
         (
             "settled-reattach.json",
-            "1d6a35763c9fd66da3e2383fdcce0ec5903ec19fe27f2c60ff917268bf6ec55e",
+            "8dce06dd160f45d8c13d7b0aba1c8d8d25d9ec7bd1d6476366d3ca920261a66b",
         ),
         (
             "account-closure.json",
@@ -251,7 +261,7 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
         ),
         (
             "replace-lease.json",
-            "f0dd550e59289fb02e172d61ad463b83f72ccb4edaffccf1c3a4e8266fc88a8b",
+            "9f4bbd885f2f001b89c35cf223ce8ffdc9a31c703d3e40e7985a905657b2d39f",
         ),
         (
             "listed-host-leases.json",

@@ -61,6 +61,41 @@ impl ProjectOrder {
     }
 }
 
+/// Set while the account's own limit on what its builds may take up at once
+/// keeps this job waiting, not a lack of servers. It holds only until the
+/// broker's next answer.
+#[derive(Clone, Copy)]
+pub(super) struct AccountLimit {
+    max_vcpus: u64,
+    max_mem_mib: u64,
+    used_vcpus: u64,
+    used_mem_mib: u64,
+}
+
+impl AccountLimit {
+    /// `None` when the job waits for another reason, or when a number is
+    /// missing: the wait then reads as an ordinary wait for capacity.
+    pub(super) fn from_refusal(reply: &Value) -> Option<Self> {
+        let limit = (reply["reason"] == "account_limit").then(|| &reply["account_limit"])?;
+        Some(Self {
+            max_vcpus: limit["max_vcpus"].as_u64()?,
+            max_mem_mib: limit["max_mem_mib"].as_u64()?,
+            used_vcpus: limit["used_vcpus"].as_u64()?,
+            used_mem_mib: limit["used_mem_mib"].as_u64()?,
+        })
+    }
+
+    pub(super) fn text(self) -> String {
+        format!(
+            "this account may use {} vCPUs and {} GiB at once, and {} and {} are taken",
+            self.max_vcpus,
+            self.max_mem_mib / 1024,
+            self.used_vcpus,
+            self.used_mem_mib.div_ceil(1024),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct OverflowLimits {
     timeout_s: Option<u64>,
@@ -181,9 +216,19 @@ pub(crate) struct WaitHint {
     pub(super) overflow: OverflowLimits,
     pub(super) network: bool,
     pub(super) order: ProjectOrder,
+    pub(super) account_limit: Option<AccountLimit>,
 }
 
 impl WaitHint {
+    /// The wait text that replaces the usual one: another build of the project
+    /// goes first, or the account has reached its own limit.
+    pub(crate) fn special_wait(self) -> Option<String> {
+        self.project_first().or_else(|| {
+            self.account_limit
+                .map(|limit| format!("waiting for a server; {}", limit.text()))
+        })
+    }
+
     /// The wait text when another build of the project goes first.
     pub(crate) fn project_first(self) -> Option<String> {
         self.order

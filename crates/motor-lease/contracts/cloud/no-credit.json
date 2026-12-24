@@ -1,0 +1,109 @@
+{
+  "note": "TEST-ONLY bytes from the broker. The account pays for its builds from its CortexKit credit. The replies show it with credit, then with its credit used up, when a new build is refused, and at last while the credit can't be read. Client Authorization is omitted.",
+  "clock_ms": 1792195200123,
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "tenant_ok": {
+    "request": {
+      "method": "GET",
+      "pathname": "/v1/tenant"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "tenant_id": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "eligible": true,
+        "allowance": "unlimited",
+        "reserved_vcpu_ms": 0,
+        "settled_vcpu_ms": 0,
+        "running_jobs": [],
+        "max_running_vcpus": 16,
+        "max_running_mem_mib": 49152,
+        "credit_state": "ok"
+      },
+      "body_bytes": "{\"tenant_id\":\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"eligible\":true,\"allowance\":\"unlimited\",\"reserved_vcpu_ms\":0,\"settled_vcpu_ms\":0,\"running_jobs\":[],\"max_running_vcpus\":16,\"max_running_mem_mib\":49152,\"credit_state\":\"ok\"}"
+    }
+  },
+  "tenant_out_of_credit": {
+    "request": {
+      "method": "GET",
+      "pathname": "/v1/tenant"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "tenant_id": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "eligible": true,
+        "allowance": "unlimited",
+        "reserved_vcpu_ms": 0,
+        "settled_vcpu_ms": 0,
+        "running_jobs": [],
+        "max_running_vcpus": 16,
+        "max_running_mem_mib": 49152,
+        "credit_state": "out_of_credit"
+      },
+      "body_bytes": "{\"tenant_id\":\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"eligible\":true,\"allowance\":\"unlimited\",\"reserved_vcpu_ms\":0,\"settled_vcpu_ms\":0,\"running_jobs\":[],\"max_running_vcpus\":16,\"max_running_mem_mib\":49152,\"credit_state\":\"out_of_credit\"}"
+    }
+  },
+  "lease_no_credit": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abcde",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "Imi8IIGqCis2mp8xyqzsdKUMsLDb63nDcR_3Fc26qQ4",
+        "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+        "placement_hint": {
+          "host": "host-a",
+          "vm": "warm-vm-1"
+        },
+        "avoid_host": null,
+        "timeout_s": 100,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": true
+      },
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abcde\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"Imi8IIGqCis2mp8xyqzsdKUMsLDb63nDcR_3Fc26qQ4\",\"repo_hash\":\"NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s\",\"placement_hint\":{\"host\":\"host-a\",\"vm\":\"warm-vm-1\"},\"avoid_host\":null,\"timeout_s\":100,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":true}"
+    },
+    "reply": {
+      "status": 402,
+      "headers": {},
+      "body": {
+        "error": "no_credit"
+      },
+      "body_bytes": "{\"error\":\"no_credit\"}"
+    }
+  },
+  "tenant_unknown": {
+    "request": {
+      "method": "GET",
+      "pathname": "/v1/tenant"
+    },
+    "reply": {
+      "status": 200,
+      "headers": {},
+      "body": {
+        "tenant_id": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "eligible": true,
+        "allowance": "unlimited",
+        "reserved_vcpu_ms": 0,
+        "settled_vcpu_ms": 0,
+        "running_jobs": [],
+        "max_running_vcpus": 16,
+        "max_running_mem_mib": 49152,
+        "credit_state": "unknown"
+      },
+      "body_bytes": "{\"tenant_id\":\"acct:01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"eligible\":true,\"allowance\":\"unlimited\",\"reserved_vcpu_ms\":0,\"settled_vcpu_ms\":0,\"running_jobs\":[],\"max_running_vcpus\":16,\"max_running_mem_mib\":49152,\"credit_state\":\"unknown\"}"
+    }
+  }
+}
