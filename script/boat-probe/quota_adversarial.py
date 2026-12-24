@@ -58,7 +58,9 @@ def reflink_seed_bytes(capacity, previous_lease):
     # Files that earlier checks left in the workspace count against the job's cap
     # too. Without them here, the seed would push the workspace below the runner's
     # 8 GiB growth minimum, and the runner would rightly evict it before the lane.
-    return max(0, capacity['baseline_bytes'] - previous_lease['initial_blocks'] * 512)
+    # The cap also follows the root disk's free space, and Boat's own background
+    # saves use some of that while the seed job runs, so leave 1 GiB for them.
+    return max(0, capacity['baseline_bytes'] - previous_lease['initial_blocks'] * 512 - (1 << 30))
 
 
 def reflink_seed(baseline_bytes):

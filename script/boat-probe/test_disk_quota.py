@@ -67,7 +67,7 @@ class DiskQuotaChecks(unittest.TestCase):
         capacity = {'cap_bytes': 80454426624, 'baseline_bytes': 71596056576}
         used = 1041872 * 512
         seed = disk_quota.reflink_seed_bytes(capacity, {'initial_blocks': 1041872})
-        self.assertGreaterEqual(capacity['cap_bytes'] - used - seed, 8 * 1024**3)
+        self.assertGreaterEqual(capacity['cap_bytes'] - used - seed, 9 * 1024**3)
         self.assertLess(capacity['cap_bytes'] - used - capacity['baseline_bytes'], 8 * 1024**3)
         self.assertEqual(disk_quota.reflink_seed_bytes({'baseline_bytes': 1}, {'initial_blocks': 8}), 0)
 
