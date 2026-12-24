@@ -5,6 +5,7 @@ mod agent_route;
 mod allocation_tests;
 #[cfg(feature = "bench-client")]
 pub mod benchmark;
+mod caller_paths;
 pub mod cli;
 mod config;
 mod default_tip;

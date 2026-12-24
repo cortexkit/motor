@@ -6,3 +6,5 @@ crates/motor-module/doctor-manifest.json -text
 # be the same on every system.
 /scripts/release/*.sh text eol=lf
 /Cargo.lock text eol=lf
+# These samples are compared byte for byte.
+/test-vectors/windows-caller/* -text

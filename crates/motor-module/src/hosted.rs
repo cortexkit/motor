@@ -12,7 +12,13 @@ pub(crate) mod test_http;
 mod tls;
 mod wait_hint;
 
-use crate::{config::BrokerTokenSource, storage::Storage, transport::Channel, Config};
+use crate::{
+    caller_paths::{Caller, CALLER},
+    config::BrokerTokenSource,
+    storage::Storage,
+    transport::Channel,
+    Config,
+};
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
 use motor_lease::{LeaseRequest, Placement, ReattachRequest, ReleaseRequest, RequesterJwk};
@@ -971,22 +977,44 @@ pub(crate) fn validate(request: &RunRequest) -> Result<(), Error> {
             return Err(Error::RequestInvalid(RequestField::new("memory_mib")));
         }
     }
-    let paths = [
-        &request.workspace_key,
-        &request.repository_root,
-        &request.cwd,
+    match refused_path(request, CALLER) {
+        Some(_) => Err(Error::Path),
+        None => Ok(()),
+    }
+}
+/// The first folder of `request` that runners cannot recreate, and what to do.
+fn refused_path(request: &RunRequest, caller: Caller) -> Option<String> {
+    [
+        ("workspace_key", &request.workspace_key),
+        ("repository_root", &request.repository_root),
+        ("cwd", &request.cwd),
     ]
     .into_iter()
-    .chain(request.siblings.iter());
-    for path in paths {
-        let p = Path::new(path);
-        if !allowed_path(p) || std::fs::canonicalize(p).is_ok_and(|p| !allowed_path(&p)) {
-            return Err(Error::Path);
-        }
-    }
-    Ok(())
+    .chain(request.siblings.iter().map(|path| ("sibling", path)))
+    .find_map(|(field, path)| {
+        let refusal = |path: &str| match caller.wire_path(path) {
+            Ok(path) if allowed_path(Path::new(&*path)) => None,
+            Ok(_) => Some(PATH_REMEDY.to_owned()),
+            Err(why) => Some(why.to_string()),
+        };
+        let remedy = refusal(path).or_else(|| {
+            // A drive letter or a symlink can lead to a folder elsewhere.
+            refusal(&std::fs::canonicalize(path).ok()?.to_string_lossy())
+        })?;
+        Some(match caller {
+            Caller::Same => format!("{field}={path:?}: {remedy}"),
+            Caller::Windows => format!("{path}: {remedy}"),
+        })
+    })
 }
-pub(crate) fn validation_detail(request: &RunRequest, error: Error) -> String {
+/// The form of a canonical path that the broker's folder hashes are made from:
+/// the name that runners know.
+fn broker_path(path: &str, caller: Caller) -> Result<std::borrow::Cow<'_, str>, Error> {
+    caller.wire_path(path).map_err(|_| Error::Path)
+}
+const PATH_REMEDY: &str =
+    "use a path under /Users or /home, including its symlink target, without '..'";
+pub(crate) fn validation_detail(request: &RunRequest, error: Error, caller: Caller) -> String {
     let macos = request.platform == Some(motor_protocol::Platform::Macos);
     let windows = request.platform == Some(motor_protocol::Platform::Windows);
     let remedy = match error {
@@ -1014,26 +1042,7 @@ pub(crate) fn validation_detail(request: &RunRequest, error: Error) -> String {
             "memory_mib={}: set whole GiB (a multiple of 1024 MiB), at most 262144 MiB",
             request.memory_mib.unwrap_or_default()
         ),
-        Error::Path => {
-            let invalid = [
-                ("workspace_key", &request.workspace_key),
-                ("repository_root", &request.repository_root),
-                ("cwd", &request.cwd),
-            ]
-            .into_iter()
-            .chain(request.siblings.iter().map(|path| ("sibling", path)))
-            .find(|(_, path)| {
-                let path = Path::new(path);
-                !allowed_path(path)
-                    || std::fs::canonicalize(path).is_ok_and(|path| !allowed_path(&path))
-            });
-            let remedy =
-                "use a path under /Users or /home, including its symlink target, without '..'";
-            match invalid {
-                Some((field, path)) => format!("{field}={path:?}: {remedy}"),
-                None => remedy.into(),
-            }
-        }
+        Error::Path => refused_path(request, caller).unwrap_or_else(|| PATH_REMEDY.into()),
         _ => return error.detail(),
     };
     format!("{}; {remedy}", error.detail())
@@ -2148,14 +2157,20 @@ impl Client {
                     )
                     .ok_or(Error::Path)?,
                 };
-                let hashes =
-                    crate::storage::checkout_copies::workspace_hashes(&salt, &paths.workspace);
+                let hashes = crate::storage::checkout_copies::workspace_hashes(
+                    &salt,
+                    &broker_path(&paths.workspace, CALLER)?,
+                );
                 let mut body = lease_body(
                     id,
                     request,
                     (
                         hashes[0].clone(),
-                        keyed_hash(&salt, "ck-repo-v1", &paths.repository_root),
+                        keyed_hash(
+                            &salt,
+                            "ck-repo-v1",
+                            &broker_path(&paths.repository_root, CALLER)?,
+                        ),
                     ),
                     repository_hint,
                     avoid_host,
