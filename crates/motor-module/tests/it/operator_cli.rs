@@ -2681,6 +2681,89 @@ async fn cli_cancel_ends_a_running_job_with_killed_cancel() {
     );
 }
 
+/// An agent started one job and `ck motor run` the other. A direct caller that
+/// holds no secret ends both, and each caller reads who did it.
+#[tokio::test]
+async fn cancel_any_ends_jobs_of_other_callers_and_tells_them() {
+    const ENDED: &str = "ended with `ck motor cancel --any` on this computer";
+    let f = Fixture::new(Cut::None, 28).await;
+    let daemon = Daemon::start(&f, direct_config(&f)).await;
+    daemon.bind(DIRECT_CHANNEL, direct()).await;
+    daemon.bind(OTHER_DIRECT_CHANNEL, direct()).await;
+    daemon.bind(AFT_CHANNEL, aft()).await;
+    for op in ["hosted.list", "hosted.cancel_any"] {
+        let denied = error(&daemon.request(AFT_CHANNEL, op, json!({})).await);
+        assert_eq!(denied["code"], "motor_op_not_permitted_for_principal");
+    }
+    let request = timed(&f, "echo started; exec sleep 30", 600);
+    let mut agent = daemon
+        .send(AFT_CHANNEL, json!({"op":"exec.run", "params":request}))
+        .await;
+    loop {
+        let frame = next(&mut agent).await;
+        if let StreamRecord::Output(_) = serde_json::from_slice(&frame.body).unwrap() {
+            break;
+        }
+    }
+    let only_build = || async {
+        let list = daemon
+            .request(OTHER_DIRECT_CHANNEL, "hosted.list", json!({}))
+            .await;
+        let list: Value = serde_json::from_str(&body(&list)).unwrap();
+        assert_eq!(list["builds"].as_array().unwrap().len(), 1, "{list}");
+        list["builds"][0].clone()
+    };
+    let cancel = |id: String| {
+        let daemon = daemon.clone();
+        async move {
+            let reply = daemon
+                .request(
+                    OTHER_DIRECT_CHANNEL,
+                    "hosted.cancel_any",
+                    json!({"job_id":id}),
+                )
+                .await;
+            assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
+            serde_json::from_str::<Value>(&body(&reply)).unwrap()
+        }
+    };
+    let build = only_build().await;
+    assert_eq!(build["state"], "running");
+    assert!(!build.to_string().contains("sleep"), "{build}");
+    let id = build["job_id"].as_str().unwrap().to_owned();
+    let reply = cancel(id[..13].into()).await;
+    assert_eq!(reply["job_id"], json!(id));
+    assert_eq!(reply["was"]["open"]["state"], "running");
+    let terminal = loop {
+        let frame = next(&mut agent).await;
+        if let StreamRecord::Terminal(terminal) = serde_json::from_slice(&frame.body).unwrap() {
+            break terminal;
+        }
+    };
+    assert_eq!(terminal.killed, Some(motor_protocol::Killed::Cancel));
+    assert_eq!(terminal.refusal_detail.as_deref(), Some(ENDED));
+    let status = daemon
+        .request(AFT_CHANNEL, "exec.status", json!({"job_id":id}))
+        .await;
+    let status: Value = serde_json::from_str(&body(&status)).unwrap();
+    assert_eq!(status["terminal"]["refusal_detail"], ENDED);
+
+    let terminal = Terminal::default();
+    let (_tx, mut interrupts) = mpsc::channel(1);
+    let end = async {
+        terminal.marker.notified().await;
+        let id = only_build().await["job_id"].as_str().unwrap().to_owned();
+        cancel(id).await
+    };
+    let (code, _) = tokio::join!(
+        drive(&daemon, request.clone(), &terminal, &mut interrupts),
+        end
+    );
+    assert_eq!(code, cli::EXIT_CANCELLED);
+    let err = terminal.text("err");
+    assert!(err.contains(&format!("was cancelled: {ENDED}\n")), "{err}");
+}
+
 #[tokio::test]
 async fn cli_cancel_reports_a_finished_job_and_exits_zero() {
     let f = Fixture::new(Cut::None, 28).await;

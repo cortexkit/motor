@@ -9,6 +9,7 @@ pub enum Command {
     Attach,
     Cancel,
     First,
+    List,
     HostedCheck,
     HostedFenceProbe,
     StoreCheckpoint,
@@ -42,6 +43,8 @@ pub(super) enum OptionKey {
     Placement,
     Status,
     Force,
+    Any,
+    Json,
     Root,
     Subc,
     Config,
@@ -98,6 +101,8 @@ enum Json {
     Refuse,
     Unchanged,
     Use(&'static str),
+    /// The command itself chooses between its text and its JSON.
+    Offered,
 }
 
 struct Spec {
@@ -175,9 +180,19 @@ const COMMANDS: &[Spec] = &[
     },
     Spec {
         motor: true,
-        options: &[SECRET_FILE, flag(O::Force, "--force", "skip the submitting-checkout check")],
+        options: &[SECRET_FILE, flag(O::Force, "--force", "skip the submitting-checkout check"), flag(O::Any, super::cancel_any::ANY, "end a build that something else on this computer started; needs no secret and works from any folder")],
         details: CANCEL_DETAILS,
-        ..Spec::new(Command::Cancel, "cancel", "JOB_ID [--force] [--secret-file PATH]", "Ask the module to stop a job.")
+        ..Spec::new(Command::Cancel, "cancel", "JOB_ID [--force] [--secret-file PATH] | JOB_ID --any", "Ask the module to stop a job.")
+    },
+    Spec {
+        motor: true,
+        options: &[
+            value(O::Platform, "--platform", "NAME", "only builds for linux, windows or macos"),
+            flag(O::Json, "--json", "print one JSON object instead of the table"),
+        ],
+        details: super::list::DETAILS,
+        json: Json::Offered,
+        ..Spec::new(Command::List, "list", "[--platform NAME] [--json]", "Show this computer's waiting and running builds.")
     },
     Spec {
         motor: true,
@@ -355,6 +370,11 @@ pub fn dispatch(mut args: Vec<String>) -> Result<(Command, Vec<String>), u8> {
                 return Err(level.usage_error(format_args!("--json is not supported; {hint}")))
             }
             Json::Unchanged => args.retain(|word| word != "--json"),
+            Json::Offered => {
+                // It may stand before the command name, which is removed below.
+                args.retain(|word| word != "--json");
+                args.push("--json".into());
+            }
         }
     }
     if let Some(command) = command {

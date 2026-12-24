@@ -50,6 +50,29 @@ struct State {
     reconnecting: bool,
 }
 
+impl State {
+    /// The job's state as the last records from its host show it.
+    fn last_reply(&self, id: Uuid, reconnecting: bool) -> JobStatusReply {
+        let mut reply = self.reply.clone().unwrap_or_else(|| empty_status(id));
+        if self.accepted.is_some() && reply.state == "unknown" {
+            reply.state = "uploading".into();
+        }
+        if self.started {
+            reply.state = "running".into();
+            reply.waiting_on = None;
+            reply.blocker = None;
+            reply.queue_wait_ms = None;
+        }
+        if reconnecting {
+            // The last reply came from the host before the link
+            // dropped. Keep its state, but say why nothing moves.
+            reply.waiting_on = Some(crate::hosted::RECONNECTING_LABEL.into());
+            reply.blocker = None;
+        }
+        reply
+    }
+}
+
 fn sequence(record: &StreamRecord) -> Option<u64> {
     match record {
         StreamRecord::Started(record) => Some(record.seq),
@@ -954,6 +977,14 @@ impl Motor {
         })
     }
 
+    /// What this process last heard about a job sent to a server, without
+    /// asking the server. `None` when no task follows the job.
+    pub(super) fn last_hosted_reply(&self, id: Uuid) -> Option<JobStatusReply> {
+        let owner = self.hosted_results.lock().unwrap().get(&id).cloned()?;
+        let state = owner.state.lock().unwrap();
+        Some(state.last_reply(id, state.reconnecting && !state.finished))
+    }
+
     pub(super) async fn hosted_result_status(&self, id: Uuid, now: u64) -> JobStatusReply {
         let (owner, elected) = self.ensure_hosted_result_entry(id, Some(now), None);
         let already_owned = !elected;
@@ -978,22 +1009,7 @@ impl Motor {
                     || state.error.is_some()
                     || reconnecting
                 {
-                    let mut reply = state.reply.clone().unwrap_or_else(|| empty_status(id));
-                    if state.accepted.is_some() && reply.state == "unknown" {
-                        reply.state = "uploading".into();
-                    }
-                    if state.started {
-                        reply.state = "running".into();
-                        reply.waiting_on = None;
-                        reply.blocker = None;
-                        reply.queue_wait_ms = None;
-                    }
-                    if reconnecting {
-                        // The last reply came from the host before the link
-                        // dropped. Keep its state, but say why nothing moves.
-                        reply.waiting_on = Some(crate::hosted::RECONNECTING_LABEL.into());
-                        reply.blocker = None;
-                    }
+                    let mut reply = state.last_reply(id, reconnecting);
                     if let Some(terminal) = terminal {
                         reply.state = "terminal".into();
                         reply.waiting_on = None;

@@ -44,7 +44,7 @@ impl Drop for Submission {
     }
 }
 
-fn platform_name(platform: &Platform) -> &'static str {
+pub(super) fn platform_name(platform: &Platform) -> &'static str {
     match platform {
         Platform::Windows => "windows",
         Platform::Macos => "macos",

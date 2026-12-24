@@ -242,6 +242,22 @@ impl Reporter {
         self.phase.borrow().as_ref().map(|phase| phase.kind.clone())
     }
 
+    /// Whether the runner said that it prepares the job's checkout.
+    pub(super) fn is_preparing(&self) -> bool {
+        matches!(*self.queue.borrow(), QueueState::Preparing { .. })
+    }
+
+    /// For how long the job has been in the step it reports, if it reports one.
+    pub(super) fn step_age(&self) -> Option<Duration> {
+        let since = match &*self.queue.borrow() {
+            QueueState::Preparing { began, .. } => Some(*began),
+            _ => None,
+        };
+        since
+            .or_else(|| Some(self.phase.borrow().as_ref()?.started))
+            .map(|since| since.elapsed())
+    }
+
     pub(crate) fn phase(&self, kind: ProgressPhase) {
         self.set_phase(kind, None, None);
     }

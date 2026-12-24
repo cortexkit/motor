@@ -830,8 +830,9 @@ impl Handler {
     /// Requests on a route the daemon attested as `Principal::Direct`. Enabling
     /// `admit_direct_exec` permits these local non-agent callers to start jobs and
     /// attach to, cancel or check jobs their route started or whose secret they
-    /// hold, plus the store-free hosted operator checks and putting one waiting
-    /// build before its project's others.
+    /// hold, plus the store-free hosted operator checks, listing this
+    /// computer's builds, putting one waiting build before its project's others
+    /// and cancelling any of the builds.
     async fn handle_direct(
         &self,
         ctx: RequestCtx,
@@ -849,6 +850,8 @@ impl Handler {
                 | "hosted.check"
                 | "hosted.fence_probe"
                 | crate::motor::first::OPERATION
+                | crate::motor::builds::OPERATION
+                | crate::motor::cancel_any::OPERATION
         ) {
             return Ok(HandlerOutcome::Error {
                 code: "motor_op_not_permitted_for_principal".into(),
@@ -880,13 +883,16 @@ impl Handler {
             // the order among the project's own waiting builds.
             crate::motor::first::OPERATION => {
                 let request: crate::motor::first::Request = parse(envelope.params)?;
-                match self.initialized()?.put_first(&request.job_id).await {
-                    Ok(reply) => response(reply),
-                    Err(refusal) => Ok(HandlerOutcome::Error {
-                        code: refusal.code.into(),
-                        message: refusal.message,
-                    }),
-                }
+                operator_reply(self.initialized()?.put_first(&request.job_id).await)
+            }
+            crate::motor::builds::OPERATION => {
+                response(self.initialized()?.builds(&parse(envelope.params)?))
+            }
+            // No job secret: all programs of this user already count as one
+            // direct caller, and whoever started the build may be gone.
+            crate::motor::cancel_any::OPERATION => {
+                let request: crate::motor::cancel_any::Request = parse(envelope.params)?;
+                operator_reply(self.initialized()?.cancel_any(&request.job_id).await)
             }
             "exec.run" => {
                 #[derive(Deserialize, Default)]
@@ -1604,6 +1610,18 @@ mod return_large_tests {
     }
 }
 
+fn operator_reply(
+    reply: Result<impl serde::Serialize, crate::motor::first::Refusal>,
+) -> io::Result<HandlerOutcome> {
+    match reply {
+        Ok(reply) => response(reply),
+        Err(refusal) => Ok(HandlerOutcome::Error {
+            code: refusal.code.into(),
+            message: refusal.message,
+        }),
+    }
+}
+
 pub(crate) fn response(value: impl serde::Serialize) -> io::Result<HandlerOutcome> {
     Ok(HandlerOutcome::Response(
         serde_json::to_vec(&value).map_err(io::Error::other)?,
@@ -1637,7 +1655,10 @@ pub(crate) async fn status_reply(
     let platform = optional_platform(params)?;
     if let Some(id) = params.get("job_id") {
         let id = serde_json::from_value(id.clone()).map_err(io::Error::other)?;
-        let reply = motor.job_status(id).await?;
+        let mut reply = motor.job_status(id).await?;
+        if let Some(terminal) = &mut reply.terminal {
+            motor.explain_cancel(id, terminal);
+        }
         // Billing may have settled after the job's terminal record was
         // streamed; the status reply carries the figure as it stands now.
         let queue_wait_ms = reply
@@ -1756,6 +1777,9 @@ async fn pump_direct_secret(
             .take()
             .map(|secret| serde_json::json!({"job_id": id, "secret": secret.expose()}));
         let job = storage.job(id);
+        if let StreamRecord::Terminal(terminal) = &mut record {
+            crate::motor::cancel_any::explain(terminal, job.as_ref());
+        }
         let hide_names = job.as_ref().is_some_and(|job| job.hides_hosted_names());
         let hosted = job.and_then(|j| j.hosted_route());
         if hide_names {

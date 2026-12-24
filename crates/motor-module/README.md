@@ -9,7 +9,9 @@ subject against its account allowlist and relays the job to `motor-runner`.
 
 The module also provides `ck motor run` for scripts,
 `ck motor attach JOB_ID` to reconnect with a job's one-time secret, and
-`ck motor cancel JOB_ID` to stop a job whose run process is gone.
+`ck motor cancel JOB_ID` to stop a job whose run process is gone. `ck motor list`
+shows this computer's waiting and running jobs, and `ck motor cancel JOB_ID --any`
+ends one that something else started.
 By default, `run` saves the secret in a private file and prints only its path;
 `attach JOB_ID` finds that file automatically. `--secret-file PATH` selects an
 explicit file. If no default file exists, `attach` reads the secret from stdin;

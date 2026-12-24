@@ -7,20 +7,20 @@ use motor_protocol::{Outcome, Platform, TerminalRecord};
 use serde_json::{json, Value};
 use std::sync::{atomic::AtomicUsize, Arc};
 
-const ID: &str = "01a29e4b-4fa9-7000-8000-000000000001";
+pub(in crate::motor) const ID: &str = "01a29e4b-4fa9-7000-8000-000000000001";
 /// Submitted in the same millisecond as [`ID`].
-const TWIN: &str = "01a29e4b-4fa9-7000-8000-000000000002";
-const PREFIX: &str = "01a29e4b-4fa9";
+pub(in crate::motor) const TWIN: &str = "01a29e4b-4fa9-7000-8000-000000000002";
+pub(in crate::motor) const PREFIX: &str = "01a29e4b-4fa9";
 const QUEUE_KEY: &str = "queue-key-of-the-lease";
 
-struct Rig {
+pub(in crate::motor) struct Rig {
     h: Harness,
-    motor: Motor,
+    pub(in crate::motor) motor: Motor,
     _scratch: Scratch,
 }
 
 impl Rig {
-    async fn new() -> Self {
+    pub(in crate::motor) async fn new() -> Self {
         let h = Harness::new(Behavior::Normal).await;
         let scratch = Scratch::new();
         let motor = crate::hosted_salt::tests::motor(
@@ -37,7 +37,7 @@ impl Rig {
     }
 
     /// A job whose lease request the broker has refused so far.
-    fn waiting(&self, id: &str) -> Uuid {
+    pub(in crate::motor) fn waiting(&self, id: &str) -> Uuid {
         let id = id.parse().unwrap();
         let route = HostedJobState {
             lease_queue_key: Some(QUEUE_KEY.into()),
@@ -48,7 +48,7 @@ impl Rig {
         id
     }
 
-    fn update(&self, id: Uuid, change: impl FnOnce(&mut HostedJobState)) {
+    pub(in crate::motor) fn update(&self, id: Uuid, change: impl FnOnce(&mut HostedJobState)) {
         self.motor.storage.hosted_update(id, change).unwrap();
     }
 
@@ -87,6 +87,7 @@ async fn the_broker_gets_the_queue_key_and_its_count_comes_back() {
         *rig.h.first_bodies.lock().unwrap(),
         vec![json!({"job_id":QUEUE_KEY}); 2]
     );
+    assert!(rig.motor.storage.job(id).unwrap().went_first);
 }
 
 #[tokio::test]

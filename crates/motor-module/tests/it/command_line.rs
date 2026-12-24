@@ -88,8 +88,9 @@ async fn help_walks_every_command_path_without_contacting_the_daemon() {
         (
             &["cancel"],
             "ck motor cancel",
-            &["--secret-file", "--force"],
+            &["--secret-file", "--force", "--any"],
         ),
+        (&["list"], "ck motor list", &["--platform", "--json"]),
         (&["first"], "ck motor first", &[]),
         (&[], "ck motor [", &[]),
         (
@@ -188,6 +189,18 @@ async fn bad_arguments_name_the_option_or_command_and_point_to_its_help() {
         ),
         (&["attach", JOB, "--bogus"], "ck motor attach", "--bogus"),
         (&["cancel", "--bogus"], "ck motor cancel", "--bogus"),
+        (
+            &["cancel", "--any", "01a29e4b"],
+            "ck motor cancel",
+            "at least its first 13 characters",
+        ),
+        (&["list", "--bogus"], "ck motor list", "--bogus"),
+        (&["list", JOB], "ck motor list", "only --platform NAME"),
+        (
+            &["--json", "list", "--platform", "bsd"],
+            "ck motor list",
+            "linux, windows or macos",
+        ),
         (&["first", JOB, "--bogus"], "ck motor first", "--bogus"),
         (&["first"], "ck motor first", "exactly one JOB_ID"),
         (
@@ -241,6 +254,37 @@ async fn a_worker_shell_is_told_who_may_put_a_build_first() {
             format!("ck motor first: ask the Fonso you work for to put this build first (ck motor first {id})\n")
         );
     }
+}
+
+#[tokio::test]
+async fn a_worker_shell_may_list_builds_but_not_end_those_of_others() {
+    let cli = Cli::new().await;
+    let output = tokio::select! {
+        biased;
+        _ = cli.listener.accept() => panic!("a refused command contacted the daemon"),
+        output = cli
+            .command(&["cancel", JOB, "--any"])
+            .env("AFT_GH_SHIM_WORKER", "1")
+            .output() => output.unwrap(),
+    };
+    assert_eq!(output.status.code(), Some(204));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("ck motor cancel: ask the Fonso you work for to end this build (ck motor cancel {JOB} --any)\n")
+    );
+    let mut list = cli.command(&["list"]);
+    list.env("AFT_GH_SHIM_WORKER", "1");
+    let mut list = list.spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            connection = cli.listener.accept() => drop(connection.unwrap()),
+            status = list.wait() => panic!("list ended before asking ck-motor: {status:?}"),
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -3,6 +3,7 @@ mod compaction;
 pub(crate) mod history;
 pub(crate) mod inputs_captured;
 mod journal;
+mod operator_marks;
 pub(crate) use journal::{verify_store, StoreIssue, FORMAT_VERSION};
 #[cfg(test)]
 mod journal_tests;
@@ -131,6 +132,15 @@ pub(crate) struct Job {
     pub routed_direct_hosted_max_vcpus: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) inputs_captured: Option<inputs_captured::InputsCaptured>,
+    /// `ck motor first` put this job first. Only shown, never decided on; an
+    /// older ck-motor drops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) went_first: bool,
+    /// `ck motor cancel --any` ended this job, so the cancel didn't come from
+    /// whoever started it. Only shown, never decided on; an older ck-motor
+    /// drops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ended_by_other: bool,
 }
 // Journal equality follows the serialized record. The migration marker is only
 // in-memory bookkeeping and must not turn an unchanged record into an upsert.
@@ -163,6 +173,8 @@ impl PartialEq for Job {
             routed_direct_reason,
             routed_direct_hosted_max_vcpus,
             inputs_captured,
+            went_first,
+            ended_by_other,
         } = self;
         resume == &other.resume
             && submission == &other.submission
@@ -189,6 +201,8 @@ impl PartialEq for Job {
             && routed_direct_reason == &other.routed_direct_reason
             && routed_direct_hosted_max_vcpus == &other.routed_direct_hosted_max_vcpus
             && inputs_captured == &other.inputs_captured
+            && went_first == &other.went_first
+            && ended_by_other == &other.ended_by_other
     }
 }
 impl Job {
@@ -226,6 +240,20 @@ impl Job {
             && !resume["capture"].is_null()
             && resume["submitted_at_ms"].as_u64().is_some_and(|submitted| {
                 now.saturating_sub(submitted) < self.queue_wait_limit_s.saturating_mul(1000)
+            })
+    }
+    /// Whether this job still waits or runs, as far as the store knows.
+    pub(crate) fn is_open(&self) -> bool {
+        self.local_terminal.is_none()
+            && self.remote_terminal.is_none()
+            && self.terminal_observed_at_ms.is_none()
+            && self.hosted.as_ref().is_none_or(|hosted| {
+                // Settlement after restart may finish before health can
+                // record the refusal for a command that was never sent.
+                hosted.terminal.is_none()
+                    && (!hosted.finish_done
+                        || self.interrupted_upload()
+                        || (!hosted.run_sent() && self.build_server_job_id.is_none()))
             })
     }
     pub(crate) fn hosted_complete(&self) -> bool {
@@ -866,19 +894,7 @@ impl Storage {
             .unwrap()
             .jobs
             .iter()
-            .filter(|(_, job)| {
-                job.local_terminal.is_none()
-                    && job.remote_terminal.is_none()
-                    && job.terminal_observed_at_ms.is_none()
-                    && job.hosted.as_ref().is_none_or(|hosted| {
-                        // Settlement after restart may finish before health can
-                        // record the refusal for a command that was never sent.
-                        hosted.terminal.is_none()
-                            && (!hosted.finish_done
-                                || job.interrupted_upload()
-                                || (!hosted.run_sent() && job.build_server_job_id.is_none()))
-                    })
-            })
+            .filter(|(_, job)| job.is_open())
             .map(|(id, job)| (*id, job.as_ref().clone()))
             .collect()
     }

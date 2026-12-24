@@ -52,6 +52,31 @@ pub(crate) fn job_prefix(text: &str) -> Option<String> {
     valid.then(|| text.to_ascii_lowercase())
 }
 
+pub(super) fn not_a_job_id() -> Refusal {
+    refusal(
+        "invalid_params",
+        format!("a job ID or at least its first {MIN_PREFIX} characters is needed"),
+    )
+}
+
+pub(super) fn not_found(prefix: &str) -> Refusal {
+    refusal(
+        "motor_job_not_found",
+        format!("no build here has a job ID that starts with {prefix}"),
+    )
+}
+
+pub(super) fn ambiguous(prefix: &str, what: &str, ids: impl Iterator<Item = Uuid>) -> Refusal {
+    let ids: Vec<_> = ids.map(|id| id.to_string()).collect();
+    refusal(
+        "motor_job_ambiguous",
+        format!(
+            "{prefix} fits several {what}: {}; give more of the job ID",
+            ids.join(", ")
+        ),
+    )
+}
+
 /// The key the job's lease requests carry, or why the job doesn't wait for a
 /// server. The broker keeps a line for each platform.
 fn queue_key(id: Uuid, job: &Job) -> Result<String, Refusal> {
@@ -125,12 +150,7 @@ fn broker_refusal(id: Uuid, error: FirstError) -> Refusal {
 
 impl Motor {
     pub(crate) async fn put_first(&self, wanted: &str) -> Result<Reply, Refusal> {
-        let Some(prefix) = job_prefix(wanted) else {
-            return Err(refusal(
-                "invalid_params",
-                format!("a job ID or at least its first {MIN_PREFIX} characters is needed"),
-            ));
-        };
+        let prefix = job_prefix(wanted).ok_or_else(not_a_job_id)?;
         let (id, queue_key) = self.waiting_job(&prefix)?;
         let route = self
             .hosted_state(id)
@@ -138,6 +158,10 @@ impl Motor {
         match self.hosted_client(route).put_first(&queue_key).await {
             Ok(ahead_of) => {
                 tracing::info!(job_id = %id, ahead_of, "job goes first in its project");
+                // The broker keeps the order; the mark is only for `ck motor list`.
+                if let Err(error) = self.storage.mark_went_first(id) {
+                    tracing::warn!(job_id = %id, %error, "could not store that the job goes first");
+                }
                 Ok(Reply {
                     job_id: id,
                     ahead_of,
@@ -167,24 +191,16 @@ impl Motor {
         match (waiting.len(), others.len()) {
             (1, _) => Ok(waiting.remove(0)),
             (0, 1) => Err(others.remove(0).1),
-            (0, 0) => Err(refusal(
-                "motor_job_not_found",
-                format!("no build here has a job ID that starts with {prefix}"),
-            )),
+            (0, 0) => Err(not_found(prefix)),
             (0, _) => Err(refusal(
                 "motor_job_not_waiting",
                 format!("no build whose job ID starts with {prefix} is waiting for a server"),
             )),
-            _ => {
-                let ids: Vec<_> = waiting.iter().map(|(id, _)| id.to_string()).collect();
-                Err(refusal(
-                    "motor_job_ambiguous",
-                    format!(
-                        "{prefix} fits several waiting builds: {}; give more of the job ID",
-                        ids.join(", ")
-                    ),
-                ))
-            }
+            _ => Err(ambiguous(
+                prefix,
+                "waiting builds",
+                waiting.iter().map(|(id, _)| *id),
+            )),
         }
     }
 
@@ -214,4 +230,4 @@ impl Motor {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

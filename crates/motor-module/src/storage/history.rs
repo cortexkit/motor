@@ -83,6 +83,34 @@ impl History {
         self.root.join("pending").join(format!("{id}.json"))
     }
 
+    /// The folder name of the job's repository and when its command started,
+    /// both only while known.
+    pub(super) fn project_and_start(&self, id: Uuid) -> (Option<String>, Option<u64>) {
+        if let Ok(pending) = self.read_pending(id) {
+            return (pending.project, pending.started_at_ms);
+        }
+        // The pending file is gone once a job ended; its history line stays.
+        let Some(day) = self.attempted.get(&id) else {
+            return (None, None);
+        };
+        #[derive(Deserialize)]
+        struct Entry {
+            job_id: Uuid,
+            project: Option<String>,
+        }
+        let project = File::open(self.root.join(format!("jobs-{day}.jsonl")))
+            .ok()
+            .and_then(|file| {
+                BufReader::new(file)
+                    .lines()
+                    .map_while(Result::ok)
+                    .filter_map(|line| serde_json::from_str::<Entry>(&line).ok())
+                    .find(|entry| entry.job_id == id)
+            })
+            .and_then(|entry| entry.project);
+        (project, None)
+    }
+
     fn read_pending(&self, id: Uuid) -> io::Result<Pending> {
         serde_json::from_reader(File::open(self.pending_path(id))?).map_err(io::Error::other)
     }

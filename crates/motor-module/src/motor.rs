@@ -84,6 +84,8 @@ pub struct Motor {
     wsl: crate::wsl::Checks,
 }
 mod agent_run;
+pub(crate) mod builds;
+pub(crate) mod cancel_any;
 mod direct_placement;
 pub(crate) mod first;
 mod health;

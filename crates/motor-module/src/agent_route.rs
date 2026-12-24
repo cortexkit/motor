@@ -324,6 +324,8 @@ pub(crate) fn agent_records(
             }
         }
     }
+    let mut terminal = terminal;
+    crate::motor::cancel_any::explain(&mut terminal, job.as_ref());
     let state = job.as_ref().and_then(|job| job.hosted_route_ref());
     let hide_names = job.as_ref().is_some_and(|job| job.hides_hosted_names());
     records.push(StreamRecord::Terminal(caller_terminal(

@@ -386,7 +386,7 @@ operation separately. Binding to the module grants nothing by itself.
 | --- | --- |
 | AFT, the agent tool (`reserved:aft`) | `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`, `remote_builds.eligibility` |
 | The CortexKit core (`reserved:prefrontal`) | `workspace.prepare`, `workspace.drop` |
-| A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds; the operator checks `hosted.check` and `hosted.fence_probe`; `hosted.first` for any waiting Linux job in the store |
+| A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds; the operator checks `hosted.check` and `hosted.fence_probe`; `hosted.first` for any waiting job in the store; `hosted.list` and `hosted.cancel_any` for every job in the store |
 | A direct connection the daemon verified as the CortexKit desktop app, when `admit_direct_exec` is off | `remote_builds.eligibility` only |
 | Any other reserved principal, including the core's retired id `reserved:prefrontal-core`, and any other direct, unverified or absent principal | Nothing; refused by name |
 
@@ -1115,7 +1115,36 @@ get the same refusal), 201 when the cancel may not have reached ck-motor, and
 not wait for the job to end; `attach JOB_ID` then shows its final output. A saved
 default secret file is kept, so `attach` can still read it.
 
-`first JOB_ID` puts one waiting Linux build before the other waiting builds of
+`cancel JOB_ID --any` ends a job that something else on this computer started,
+without its secret and from any folder. It resolves the ID as `first` does and
+sends `hosted.cancel_any`, a direct-only operation. ck-motor then runs the same
+cancel as for the job's own caller, whatever the job's state: a waiting job's
+lease is released, a running one is cancelled by its runner. The job record keeps
+`ended_by_other`, and every result that ck-motor sends for that job on
+`exec.run`, `exec.attach` and `exec.status` carries the `refusal_detail` ``ended
+with `ck motor cancel --any` on this computer``. The outcome itself is the same as
+for any cancel, and a job that ended on its own first gets no such text. `ck motor
+run` prints the text; AFT decides what an agent sees of it. A job that had already
+ended is reported with its outcome only, because a stored refusal text can name
+servers. Source: `crates/motor-module/src/motor/cancel_any.rs`; tests:
+`cancel_any_ends_jobs_of_other_callers_and_tells_them`,
+`a_waiting_build_leaves_the_line_and_its_caller_reads_why`.
+
+`list [--platform NAME] [--json]` sends `hosted.list`, also direct-only, and shows
+the jobs in the store that haven't ended. It asks neither the broker nor a server.
+It must never say anything about CortexKit's servers or other customers, so a
+wait reason is one of a few fixed sentences and never the broker's own text. It
+shows no command, output, environment or secret either. Source:
+`crates/motor-module/src/motor/builds.rs`; test:
+`neither_the_text_nor_the_json_says_anything_about_servers_or_other_builds`.
+A job is marked `first` from `went_first` in its record, which `ck motor first`
+sets. An older ck-motor ignores and drops both record members after a rollback
+(test: `a_ck_motor_that_does_not_know_the_marks_still_opens_the_store`).
+
+The shell of an agent's worker (`AFT_GH_SHIM_WORKER=1`) may use `list`, but
+`first` and `cancel --any` refuse there with exit status 204 and say whom to ask.
+
+`first JOB_ID` puts one waiting build before the other waiting builds of
 its project; other projects' builds keep their places. It accepts a full job ID
 or at least its first 13 characters, and refuses a prefix that fits several
 waiting builds. It sends `hosted.first`, a direct-only operation that needs no

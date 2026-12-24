@@ -32,9 +32,13 @@ use tokio::{
     time::Instant,
 };
 
+mod build_text;
+mod cancel_any;
 mod commands;
 mod files_copied;
 pub mod first;
+pub mod list;
+mod operator;
 pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
 use commands::{has_help, unknown_option, OptionKey};
 use queue_display::{linux_lease_wait, QueueDisplay};
@@ -143,7 +147,18 @@ unknown job ID and a wrong secret look the same), 204 for bad arguments, when
 no secret is found, or when the checkout cannot be matched.
 
 The job's reattach secret file is kept, so `ck motor attach JOB_ID` can still
-read the job's final output.";
+read the job's final output.
+
+With --any, cancel ends a build that something else on this computer started, in
+any state, without its secret and from any folder. JOB_ID may then also be the
+first 13 characters, as `ck motor list` shows them. Whoever waits for the build is
+told that `ck motor cancel --any` ended it. It prints one line with the project,
+the folder and what the build was doing:
+  cancelled: PROJECT (FOLDER), was STATE for TIME
+  already finished: PROJECT (FOLDER), OUTCOME
+Exit status with --any: 0 when the build is cancelled or had already ended, 200
+when it can't be (the reason is on stderr), 204 for bad arguments or when a
+worker's shell runs it.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CancelArgs {
@@ -2056,16 +2071,20 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
         (Some(Killed::Deadline), _) => {
             Some(format!("job_id={id} reached its timeout and was stopped"))
         }
-        (Some(Killed::Cancel), _) | (_, Outcome::Cancelled) => {
-            Some(format!("job_id={id} was cancelled"))
-        }
+        (Some(Killed::Cancel), _) | (_, Outcome::Cancelled) => Some(format!(
+            "job_id={id} was cancelled{}",
+            cancel_any::who_cancelled(terminal)
+        )),
         (_, Outcome::Exit { .. } | Outcome::WindowsExit { .. } | Outcome::Signal { .. }) => None,
         (_, Outcome::OutcomeUnknown) if terminal.execution_ended() => Some(format!(
             "outcome unknown for job_id={id}: the server lost its result. Nothing of the job \
              is still running, but its command may have run in part or to the end; start it \
              again if repeating it does no harm"
         )),
-        (_, outcome) => Some(format!("outcome unknown ({outcome:?}) for job_id={id}")),
+        (_, outcome) => Some(format!(
+            "outcome unknown ({outcome:?}) for job_id={id}{}",
+            cancel_any::who_cancelled(terminal)
+        )),
     };
     if let Some(message) = message {
         let _ = writeln!(err, "ck motor {name}: {message}");
@@ -2765,6 +2784,9 @@ pub async fn attach_main(args: &[String]) -> u8 {
 }
 
 pub async fn cancel_main(args: &[String]) -> u8 {
+    if let Some(status) = cancel_any::run(args).await {
+        return status;
+    }
     let args = match parse_cancel_args(args) {
         Ok(Some(args)) => args,
         Ok(None) => {

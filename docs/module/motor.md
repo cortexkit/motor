@@ -226,7 +226,9 @@ A job can reach:
 
 ### Who can start jobs
 
-Only Agent Foundational Toolkit, Agent Coordination (for workspace notices only), and, if you turn on [`/admit_direct_exec`](#/admit_direct_exec), direct local callers such as `ck motor run`. Agent jobs can be followed and cancelled only by the agent tools. A direct caller can follow and cancel only jobs it started, or jobs whose secret it holds.
+Only Agent Foundational Toolkit, Agent Coordination (for workspace notices only), and, if you turn on [`/admit_direct_exec`](#/admit_direct_exec), direct local callers such as `ck motor run`. Only the agent tools can follow an agent's job. A direct caller can follow only jobs it started, or jobs whose secret it holds.
+
+A direct caller can also list this computer's waiting and running jobs, and end any of them, with [`ck motor list`](#ck-motor-list) and [`ck motor cancel --any`](#ck-motor-cancel). Neither needs a secret, and neither shows a job's command or output.
 
 When `/admit_direct_exec` is on, any program running as your user on your computer counts as a direct caller, including commands your agents run in their shells.
 
@@ -234,7 +236,7 @@ When `/admit_direct_exec` is on, any program running as your user on your comput
 
 On your computer, under the CortexKit data folder (`$XDG_DATA_HOME/cortexkit/`, or `~/.local/share/cortexkit/` when `XDG_DATA_HOME` isn't set):
 
-- **Job records** for 24 hours: each job's state, its queue-wait limit, any pending cancellation, which session started it, and for direct runs a hash of the job's secret (never the secret itself).
+- **Job records** for 24 hours: each job's state, its queue-wait limit, any pending cancellation, which session started it, whether `ck motor first` or `ck motor cancel --any` was used on it, and for direct runs a hash of the job's secret (never the secret itself).
 - **Upload bookkeeping:** which commits each remote workspace already has, so later uploads send only what is missing.
 - **Direct-run secrets:** `ck motor run` saves each job's reattach secret in its own file, readable only by you (mode `0600`, in a folder with mode `0700`), named by the job ID. Files older than 24 hours are removed the next time any `ck motor` command runs. Anyone who has a job's secret can attach to, check and cancel that job, and nothing else.
 
@@ -263,6 +265,7 @@ Remote Builds doesn't ask for approval per job. Instead, these widen what a job 
 - **Network means exfiltration is possible.** A job allowed to use the internet can send anything it can read, including your checkout, anywhere on the internet. Only allow network for code you trust.
 - **No per-job disk quota on Linux.** A job can fill its disk while it runs.
 - **Direct callers are one caller.** Every `ck motor` command run by your user on one computer counts as the same caller and can read the same saved secrets. `ck motor cancel`'s check that you are in the job's checkout prevents accidents; it is not a security boundary.
+- **Any direct caller can end any job of this computer.** `ck motor cancel --any` needs no secret, so every program that runs as your user can end a job that an agent or another program started. In the shell of an agent's worker the command refuses to run, which prevents mistakes and not misuse. The caller of the job is told that `ck motor cancel --any` ended it, but not who used it.
 - **macOS runner setup.** motor's macOS runner installer turns off FileVault and makes the dedicated `motor` account log in automatically, because Apple's virtualization needs a logged-in session. Anyone with physical access to that Mac after a restart reaches that account.
 
 ## Settings
@@ -282,7 +285,7 @@ An example that turns on direct runs and network jobs:
 
 ### `/admit_direct_exec`
 
-Lets local programs that aren't agents start jobs, which is what `ck motor run`, `ck motor attach` and `ck motor cancel` need. A direct caller can follow and cancel only the jobs it started, or jobs whose secret it holds.
+Lets local programs that aren't agents start jobs, which is what `ck motor run`, `ck motor attach` and `ck motor cancel` need. A direct caller can follow only the jobs it started, or jobs whose secret it holds. It can list and end every job of this computer.
 
 Default: `false`.
 
@@ -404,12 +407,14 @@ Stops a job, for example one whose `ck motor run` was killed, without resubmitti
 
 ```text
 ck motor cancel JOB_ID [--force] [--secret-file PATH]
+ck motor cancel JOB_ID --any
 ```
 
 Main options:
 
 - `--secret-file PATH`: read the job's secret from this file. Needed when the job was started with `--secret-file`.
 - `--force`: skip the check that you are running the command from the checkout the job came from.
+- `--any`: end a job that something else on this computer started, such as an agent. It needs no secret and works from any folder.
 
 It prints one line: `cancelled` when the job was stopped, or `already finished: OUTCOME` when it had already ended. Exit status 0 means the job is cancelled or had already ended; 200 means the cancel was refused; 201 means the cancel may not have arrived; 204 means bad arguments, no secret found, or a different checkout.
 
@@ -419,6 +424,51 @@ Example:
 ck motor cancel 2f6c1e4a-8d3b-4f7a-9c21-5b0e7d9a1c34
 ```
 
+With `--any`, `JOB_ID` can also be the first 13 characters of a job ID, as [`ck motor list`](#ck-motor-list) shows them. It ends the job whether it waits, uploads, prepares or runs. It prints one line that names the project, the folder and what the job was doing:
+
+```text
+cancelled: my-app (~/work/my-app), was waiting for a macOS server for 41 min
+```
+
+If the job had already ended, the line says so with the outcome: `already finished: my-app (~/work/my-app), exit 0 (job_id=…)`. Exit status 0 means the job is cancelled or had already ended; 200 means it couldn't be cancelled, with the reason on stderr; 204 means bad arguments, or that a worker of an agent ran the command.
+
+Whoever waits for the job gets the usual cancelled outcome, with the text "ended with `ck motor cancel --any` on this computer".
+
+### `ck motor list`
+
+Shows the jobs of this computer that wait, upload or run, whoever started them. It reads only Remote Builds' own records and asks no server.
+
+```text
+ck motor list [--platform linux|windows|macos] [--json]
+```
+
+Jobs that have a server come first. The waiting ones follow, grouped by platform, in the order they were asked for:
+
+```text
+JOB            STATE           PLATFORM  PROJECT  FOR     LIMIT  FOLDER         REASON
+01a2a1b2-3c4d  running         linux     my-app   39 min  1 h    ~/work/my-app
+01a2a1b4-0011  waiting, first  macos     my-lib   41 min  1 h    ~/work/my-lib  waiting for a free macOS server
+```
+
+- **JOB:** the first 13 characters of the job ID. `ck motor first` and `ck motor cancel --any` accept them.
+- **STATE:** `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its files are being copied on this computer or its checkout is being set up on the server; or `running`. A waiting job that `ck motor first` put first is marked `first`.
+- **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
+- **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
+- **LIMIT:** how long its command may run.
+- **REASON:** why a waiting job waits.
+
+The list never shows a job's command, output or environment, and it says nothing about servers or how many jobs wait elsewhere. When there is nothing to show, it prints `No builds are waiting or running.`
+
+`--json` prints one object instead, with every job in `builds`:
+
+```json
+{"builds":[{"job_id":"01a2a1b4-0011-7000-8000-000000000002","state":"waiting","platform":"macos","project":"my-lib","folder":"/home/me/work/my-lib","asked_at_ms":1798000000000,"since_ms":1798000000000,"time_limit_s":3600,"first":true,"reason":"waiting for a free macOS server"}]}
+```
+
+`folder` is the full path. `asked_at_ms` and `since_ms` are Unix times in milliseconds: when the job was asked for, and when its state began. A value that isn't known is `null`, and `reason` is `null` unless the job waits. An empty list is `{"builds":[]}`.
+
+Exit status 0 means the list was printed, also when it is empty; 200 means Remote Builds couldn't answer, with the reason on stderr; 204 means bad arguments.
+
 ### `ck motor first`
 
 Puts one waiting build before its project's other waiting builds. The build takes the place of the project's oldest waiting build for the same platform. Other projects' builds keep their places, and a running build is never stopped.
@@ -427,7 +477,7 @@ Puts one waiting build before its project's other waiting builds. The build take
 ck motor first JOB_ID
 ```
 
-`JOB_ID` is the full job ID, or at least its first 13 characters, as the waiting text of a build shows them. Exit status 0 means the build goes first; 200 means it can't, with the reason on stderr; 204 means bad arguments.
+`JOB_ID` is the full job ID, or at least its first 13 characters, as `ck motor list` and the waiting text of a build show them. Exit status 0 means the build goes first; 200 means it can't, with the reason on stderr; 204 means bad arguments.
 
 ## Troubleshooting
 
