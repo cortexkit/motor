@@ -154,6 +154,19 @@ fn is_default_direct_timeout(value: &u64) -> bool {
 /// The default for [`Config::direct_exec_max_timeout_secs`]: two hours.
 pub const DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS: u64 = 7200;
 
+/// The folder that holds `cortexkit/<module>` for every CortexKit module.
+#[cfg(windows)]
+pub(crate) fn data_home() -> io::Result<PathBuf> {
+    // The daemon and the other modules use the same rule, which also finds the
+    // folder an older installation used.
+    let data = cortexkit_paths::cortexkit_data_dir().map_err(io::Error::other)?;
+    data.parent()
+        .map(Path::to_owned)
+        .ok_or_else(|| io::Error::other("the CortexKit data folder has no parent"))
+}
+
+/// The folder that holds `cortexkit/<module>` for every CortexKit module.
+#[cfg(unix)]
 pub(crate) fn data_home() -> io::Result<PathBuf> {
     // The XDG base-directory specification ignores non-absolute paths.
     std::env::var_os("XDG_DATA_HOME")

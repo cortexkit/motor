@@ -6,7 +6,6 @@ use cortexkit_claustrum_client::{
 };
 use std::{
     collections::VecDeque,
-    os::unix::fs::PermissionsExt,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -217,13 +216,17 @@ pub(crate) fn direct_motor(
         .map(|motor| motor.with_module_secrets(FakeVault::new(Some(vec![7; 32]))))
 }
 
+/// The file of an older ck-motor. None ever ran on Windows, where nothing reads
+/// it, so the tests about its value run only on Unix.
 fn legacy(root: &std::path::Path, value: &[u8]) -> PathBuf {
     let path = root.join(NAME);
     fs::write(&path, value).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     path
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn migration_stores_protected_verifies_and_deletes_file() {
     let root = cortexkit_test_support::ScratchDir::new("salt-migration");
@@ -243,8 +246,10 @@ async fn migration_stores_protected_verifies_and_deletes_file() {
     assert_eq!(vault.gets.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn vault_wins_even_over_an_invalid_legacy_file() {
+    use std::os::unix::fs::PermissionsExt;
     for valid in [true, false] {
         let root = cortexkit_test_support::ScratchDir::new("salt-vault-wins");
         let path = legacy(
@@ -288,6 +293,7 @@ async fn fresh_install_stores_protected_and_caches_only_success() {
     assert_eq!(vault.puts.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn lost_reply_or_concurrent_creation_uses_vault_without_overwriting() {
     for error in [
@@ -307,6 +313,7 @@ async fn lost_reply_or_concurrent_creation_uses_vault_without_overwriting() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn compare_mismatch_keeps_file_and_does_not_cache_failure() {
     let root = cortexkit_test_support::ScratchDir::new("salt-mismatch");
@@ -323,6 +330,7 @@ async fn compare_mismatch_keeps_file_and_does_not_cache_failure() {
     assert_eq!(vault.puts.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unattested_list_or_put_never_falls_back_to_legacy_file() {
     for on_put in [false, true] {
@@ -343,8 +351,10 @@ async fn unattested_list_or_put_never_falls_back_to_legacy_file() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unsafe_legacy_files_are_not_migrated() {
+    use std::os::unix::fs::PermissionsExt;
     for kind in ["mode", "length", "symlink", "directory"] {
         let root = cortexkit_test_support::ScratchDir::new("salt-unsafe");
         let path = legacy(root.path(), &[41; 32]);

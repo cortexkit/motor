@@ -2,15 +2,16 @@
 use cortexkit_exec_remote_types as shared;
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::CString,
     fs::File,
     io::{self, Seek, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
-    },
     path::{Component, Path},
 };
+
+#[cfg_attr(unix, path = "returned_files/unix.rs")]
+#[cfg_attr(windows, path = "returned_files/windows.rs")]
+mod disk;
+
+const NOT_REGULAR: &str = "destination is not a regular file (symlinks are refused)";
 
 pub(super) struct Returns {
     root: Option<std::path::PathBuf>,
@@ -251,38 +252,8 @@ struct Staged {
 impl Staged {
     fn new(root: Option<&Path>) -> Result<Self, String> {
         let root = root.ok_or_else(|| "escape (local workspace unavailable)".to_string())?;
-        let create = || -> io::Result<File> {
-            let directory = open_root(root)?;
-            let temporary = CString::new(format!(
-                ".ck-motor-stage-{}",
-                motor_protocol::Uuid::now_v7()
-            ))
-            .unwrap();
-            let fd = unsafe {
-                libc::openat(
-                    directory.as_raw_fd(),
-                    temporary.as_ptr(),
-                    libc::O_RDWR
-                        | libc::O_CREAT
-                        | libc::O_EXCL
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC,
-                    0o600 as libc::c_uint,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let file = unsafe { File::from_raw_fd(fd) };
-            // Unlink while the descriptor is open: disconnect, reset and process death
-            // discard staging automatically, without ever exposing an incomplete target.
-            if unsafe { libc::unlinkat(directory.as_raw_fd(), temporary.as_ptr(), 0) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(file)
-        };
         Ok(Self {
-            file: create().map_err(|e| format!("read_error ({e})"))?,
+            file: disk::stage(root).map_err(|e| format!("read_error ({e})"))?,
             hash: Sha256::new(),
             size: 0,
             executable: None,
@@ -312,36 +283,6 @@ pub(super) fn relative_path<'a>(root: &Path, path: &'a Path) -> Result<&'a Path,
     Ok(relative)
 }
 
-fn name(path: &std::ffi::OsStr) -> io::Result<CString> {
-    CString::new(path.as_bytes()).map_err(io::Error::other)
-}
-
-fn open_directory(parent: &File, name: &CString) -> io::Result<File> {
-    // Each step is relative to an already-open directory; no path lookup may
-    // follow a symlink, including a concurrently substituted parent.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-fn open_root(root: &Path) -> io::Result<File> {
-    let mut directory = File::open("/")?;
-    for component in root.components() {
-        if let Component::Normal(component) = component {
-            directory = open_directory(&directory, &name(component)?)?;
-        }
-    }
-    Ok(directory)
-}
-
 pub(super) fn install(
     root: &Path,
     path: &Path,
@@ -349,102 +290,13 @@ pub(super) fn install(
     executable: Option<bool>,
 ) -> Result<(), String> {
     let relative = relative_path(root, path)?;
-    let reported_mode = shared::returned_file_mode(executable, relative);
-    let mut install = || -> io::Result<()> {
-        let mut directory = open_root(root)?;
-        for component in relative.parent().unwrap().components() {
-            let Component::Normal(component) = component else {
-                continue;
-            };
-            let component = name(component)?;
-            match open_directory(&directory, &component) {
-                Ok(child) => directory = child,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let result =
-                        unsafe { libc::mkdirat(directory.as_raw_fd(), component.as_ptr(), 0o755) };
-                    if result < 0
-                        && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    directory = open_directory(&directory, &component)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let destination = name(relative.file_name().unwrap())?;
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let result = unsafe {
-            libc::fstatat(
-                directory.as_raw_fd(),
-                destination.as_ptr(),
-                stat.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        // If the file didn't report an executable bit, keep existing permissions.
-        let mut existing_mode = None;
-        if result == 0 {
-            let stat = unsafe { stat.assume_init() };
-            if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-                return Err(io::Error::other(
-                    "destination is not a regular file (symlinks are refused)",
-                ));
-            }
-            if reported_mode.is_none() {
-                existing_mode = Some(stat.st_mode & 0o7777);
-            }
-        } else if io::Error::last_os_error().kind() != io::ErrorKind::NotFound {
-            return Err(io::Error::last_os_error());
-        }
-        let temporary = CString::new(format!(
-            ".ck-motor-return-{}",
-            motor_protocol::Uuid::now_v7()
-        ))
-        .unwrap();
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                temporary.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                reported_mode.unwrap_or(0o666),
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        let result = (|| {
-            if let Some(mode) = existing_mode {
-                if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            io::copy(&mut data, &mut file)?;
-            file.sync_all()?;
-            // renameat replaces the directory entry, never the target of a
-            // symlink swapped in after the no-follow destination check.
-            if unsafe {
-                libc::renameat(
-                    directory.as_raw_fd(),
-                    temporary.as_ptr(),
-                    directory.as_raw_fd(),
-                    destination.as_ptr(),
-                )
-            } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            directory.sync_all()
-        })();
-        if result.is_err() {
-            unsafe {
-                libc::unlinkat(directory.as_raw_fd(), temporary.as_ptr(), 0);
-            }
-        }
-        result
-    };
-    install().map_err(|error| format!("read_error (local write refused: {error})"))
+    disk::install(
+        root,
+        relative,
+        &mut data,
+        shared::returned_file_mode(executable, relative),
+    )
+    .map_err(|error| format!("read_error (local write refused: {error})"))
 }
 
 #[cfg(test)]

@@ -688,7 +688,8 @@ impl Handler {
     fn handle_for_catalog(&self) -> Option<ModuleHandle> {
         self.module_handle.lock().unwrap().clone()
     }
-    #[cfg(test)]
+    /// For the tests that need a runner, which run only on Unix.
+    #[cfg(all(test, unix))]
     pub(crate) fn start_health_sampler_for_test(&self) {
         self.start_health_sampler();
     }

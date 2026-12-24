@@ -1,4 +1,8 @@
-use crate::{storage::Storage, Config};
+use crate::{
+    local_files::{canonicalize, from_git, to_git},
+    storage::Storage,
+    Config,
+};
 use motor_protocol::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -6,13 +10,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod index_modes;
 mod letter_case;
 pub(crate) mod named_ignored;
 
@@ -25,16 +29,7 @@ const CHECKOUT_CHANGED: &str = "checkout changed during capture";
 const SLOW_GIT: Duration = Duration::from_secs(2);
 
 pub(crate) fn command(path: &Path) -> Command {
-    // Packing a large checkout can use every core for seconds. Many jobs can be
-    // submitted at once, and the person's own programs on this computer go first.
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut cmd = Command::new("nice");
-        cmd.args(["-n", "10", "git"]);
-        cmd
-    };
-    #[cfg(not(unix))]
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::child_process::low_priority_git();
     // Ignore ambient repository/index selectors and AFT's injected hook path.
     for name in [
         "GIT_DIR",
@@ -47,8 +42,12 @@ pub(crate) fn command(path: &Path) -> Command {
     ] {
         cmd.env_remove(name);
     }
-    cmd.args(["--no-optional-locks", "-c", "pack.threads=4", "-C"])
-        .arg(path);
+    cmd.args(["--no-optional-locks", "-c", "pack.threads=4"]);
+    // Windows limits most programs to 260 characters per path. Git can go beyond
+    // it, but asks for this setting first.
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
+    cmd.arg("-C").arg(path);
     cmd
 }
 pub(crate) fn output_bytes(cmd: &mut Command) -> io::Result<Vec<u8>> {
@@ -75,6 +74,25 @@ fn output(cmd: &mut Command) -> io::Result<String> {
         .trim()
         .into())
 }
+/// Runs Git with `input` on its standard input.
+fn git_input(cmd: &mut Command, input: &[u8]) -> io::Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("Git stdin was piped");
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let result = child.wait_with_output()?;
+        let written = writer.join().expect("Git input writer panicked");
+        if result.status.success() {
+            written?;
+        }
+        Ok(result)
+    })
+}
+
 pub(crate) fn git(path: &Path, args: &[&str]) -> io::Result<String> {
     output(command(path).args(args))
 }
@@ -90,16 +108,16 @@ pub(crate) fn validate(_config: &Config, key: &str, root: &str, cwd: &str) -> io
     {
         return Err(io::Error::other("paths must be absolute"));
     }
-    let key = fs::canonicalize(key).map_err(|_| io::Error::other("key cannot be canonicalized"))?;
-    let root = fs::canonicalize(root)
+    let key = canonicalize(key).map_err(|_| io::Error::other("key cannot be canonicalized"))?;
+    let root = canonicalize(root)
         .map_err(|_| io::Error::other("repository_root cannot be canonicalized"))?;
-    let cwd = fs::canonicalize(cwd).map_err(|_| io::Error::other("cwd cannot be canonicalized"))?;
+    let cwd = canonicalize(cwd).map_err(|_| io::Error::other("cwd cannot be canonicalized"))?;
     if !cwd.starts_with(&key) {
         return Err(io::Error::other("cwd is outside workspace key"));
     }
     let canonical_git_path = |path: &Path, flag: &str, check: &str| {
         git(path, &["rev-parse", "--path-format=absolute", flag])
-            .and_then(fs::canonicalize)
+            .and_then(canonicalize)
             .map_err(|_| io::Error::other(check.to_string()))
     };
     if canonical_git_path(&key, "--show-toplevel", "key has no repository toplevel")? != key {
@@ -135,12 +153,12 @@ pub(crate) fn validate(_config: &Config, key: &str, root: &str, cwd: &str) -> io
 }
 
 pub(crate) fn workspace_kind(config: &Config, key: &str) -> io::Result<WorkspaceKind> {
-    let key = fs::canonicalize(key)?;
+    let key = canonicalize(key)?;
     Ok(
         if config
             .worktree_roots
             .iter()
-            .any(|root| fs::canonicalize(root).is_ok_and(|root| key.starts_with(root)))
+            .any(|root| canonicalize(root).is_ok_and(|root| key.starts_with(root)))
         {
             WorkspaceKind::Task
         } else {
@@ -276,7 +294,7 @@ fn common_git_dir(path: &Path) -> io::Result<PathBuf> {
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    fs::canonicalize(common)
+    canonicalize(common)
 }
 
 #[derive(Debug)]
@@ -318,7 +336,7 @@ pub(crate) struct CapturedPaths {
 
 impl CapturedPaths {
     pub(crate) fn resolve(key: &str, root: &str) -> Option<Self> {
-        let resolve = |path| fs::canonicalize(path).ok()?.to_str().map(str::to_owned);
+        let resolve = |path| canonicalize(path).ok()?.to_str().map(str::to_owned);
         Some(Self {
             workspace: resolve(key)?,
             repository_root: resolve(root)?,
@@ -454,8 +472,8 @@ pub(crate) fn check_untracked_content<'a>(
                 if runner_owned(name) {
                     continue;
                 }
-                let relative = Path::new(std::ffi::OsStr::from_bytes(name));
-                let metadata = fs::symlink_metadata(path.join(relative)).map_err(|error| {
+                let relative = from_git(name);
+                let metadata = fs::symlink_metadata(path.join(&relative)).map_err(|error| {
                     let mut shown: String = relative
                         .to_string_lossy()
                         .chars()
@@ -646,13 +664,84 @@ impl CaptureChange {
 #[derive(Debug, PartialEq, Eq)]
 struct FileStamp {
     size: u64,
-    mtime: (i64, i64),
-    ctime: (i64, i64),
+    directory: bool,
+    times: Times,
+    identity: Identity,
+    submodule_head: Option<String>,
+}
+
+/// When a file changed.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(unix)]
+struct Times {
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+/// Which file it is, and what kind.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(unix)]
+struct Identity {
     inode: u64,
     device: u64,
     mode: u32,
-    directory: bool,
-    submodule_head: Option<String>,
+}
+
+#[cfg(unix)]
+impl Times {
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Identity {
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            inode: metadata.ino(),
+            device: metadata.dev(),
+            mode: metadata.mode(),
+        }
+    }
+}
+
+// Windows has nothing like ctime without asking for more about every file. Size
+// and last write time are also what Git itself trusts there.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(windows)]
+struct Times {
+    modified: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(windows)]
+struct Identity {
+    attributes: u32,
+}
+
+#[cfg(windows)]
+impl Times {
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            modified: metadata.last_write_time(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Identity {
+    fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            attributes: metadata.file_attributes(),
+        }
+    }
 }
 
 impl FileStamp {
@@ -662,9 +751,7 @@ impl FileStamp {
         self == other
             || (self.directory
                 && other.directory
-                && self.inode == other.inode
-                && self.device == other.device
-                && self.mode == other.mode
+                && self.identity == other.identity
                 && self.submodule_head == other.submodule_head)
     }
 }
@@ -740,7 +827,7 @@ fn head_gitlinks(path: &Path, head: &str) -> io::Result<BTreeSet<PathBuf>> {
         if entry.starts_with(b"160000 commit") {
             if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
                 let name = &entry[tab + 1..];
-                gitlinks.insert(PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+                gitlinks.insert(from_git(name).into_owned());
             }
         }
     }
@@ -765,7 +852,7 @@ fn untracked_directories(
     head_gitlinks: &BTreeSet<PathBuf>,
     paths: &mut BTreeSet<PathBuf>,
 ) -> io::Result<()> {
-    if runner_owned(relative.as_os_str().as_bytes())
+    if runner_owned(to_git(relative).as_encoded_bytes())
         || is_untracked_repository(root, relative, head_gitlinks)
     {
         return Ok(());
@@ -818,7 +905,7 @@ fn staged_ignored_paths(path: &Path) -> io::Result<BTreeSet<PathBuf>> {
         .stdout
         .split(|&byte| byte == 0)
         .filter(|name| !name.is_empty() && !runner_owned(name))
-        .map(|name| PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+        .map(|name| from_git(name).into_owned())
         .collect())
 }
 
@@ -832,7 +919,7 @@ fn force_add_staged_ignored(
         // A staged path deleted from the working tree is left as HEAD has it;
         // `add -A` already recorded the deletion of any committed path.
         if fs::symlink_metadata(path.join(name)).is_ok() {
-            paths.extend_from_slice(name.as_os_str().as_bytes());
+            paths.extend_from_slice(to_git(name).as_encoded_bytes());
             paths.push(0);
         }
     }
@@ -905,7 +992,7 @@ fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
         }
         let is_dir = name.ends_with(b"/");
         let clean = name.strip_suffix(b"/").unwrap_or(name);
-        let relative = PathBuf::from(std::ffi::OsStr::from_bytes(clean));
+        let relative = from_git(clean).into_owned();
         if is_dir && is_untracked_repository(path, &relative, &head_gitlinks) {
             if let Some(parent) = relative.parent() {
                 paths.extend(parent.ancestors().map(Path::to_path_buf));
@@ -938,7 +1025,7 @@ fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
         .filter(|n| n.ends_with(b"/"))
     {
         let clean = name.strip_suffix(b"/").unwrap_or(name);
-        let relative = PathBuf::from(std::ffi::OsStr::from_bytes(clean));
+        let relative = from_git(clean).into_owned();
         untracked_directories(path, &relative, &head_gitlinks, &mut paths)?;
     }
     // Git reads ignore and attribute files even when their own ignore rules
@@ -964,12 +1051,9 @@ fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
         let stamp = match fs::symlink_metadata(&file) {
             Ok(m) => Some(FileStamp {
                 size: m.len(),
-                mtime: (m.mtime(), m.mtime_nsec()),
-                ctime: (m.ctime(), m.ctime_nsec()),
-                inode: m.ino(),
-                device: m.dev(),
-                mode: m.mode(),
                 directory: m.is_dir(),
+                times: Times::of(&m),
+                identity: Identity::of(&m),
                 submodule_head: if m.is_dir()
                     && !relative.as_os_str().is_empty()
                     && head_gitlinks.contains(&relative)
@@ -1098,10 +1182,10 @@ fn snapshot_with_hook_and_timeout(
                 }
                 if name.ends_with(b"/") {
                     let clean = name.strip_suffix(b"/").unwrap_or(name);
-                    let rel = Path::new(std::ffi::OsStr::from_bytes(clean));
-                    if is_untracked_repository(path, rel, &head_gitlinks) {
+                    let rel = from_git(clean);
+                    if is_untracked_repository(path, &rel, &head_gitlinks) {
                         let has_commit =
-                            git(&path.join(rel), &["rev-parse", "--verify", "HEAD"]).is_ok();
+                            git(&path.join(&rel), &["rev-parse", "--verify", "HEAD"]).is_ok();
                         if !has_commit {
                             excludes.push(clean.to_vec());
                         }
@@ -1119,7 +1203,7 @@ fn snapshot_with_hook_and_timeout(
             }
             for exclude in &excludes {
                 let mut arg = std::ffi::OsString::from(":(exclude,literal)");
-                arg.push(std::ffi::OsStr::from_bytes(exclude));
+                arg.push(from_git(exclude).as_os_str());
                 cmd.arg(arg);
             }
             output(&mut cmd)?;
@@ -1154,8 +1238,8 @@ fn snapshot_with_hook_and_timeout(
             for entry in listed.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
                 if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
                     let entry_path = &entry[tab + 1..];
-                    let rel = Path::new(std::ffi::OsStr::from_bytes(entry_path));
-                    if entry.starts_with(b"160000 ") && !head_gitlinks.contains(rel) {
+                    let rel = from_git(entry_path);
+                    if entry.starts_with(b"160000 ") && !head_gitlinks.contains(rel.as_ref()) {
                         remove_paths.extend_from_slice(entry_path);
                         remove_paths.push(0);
                     }
@@ -1179,6 +1263,7 @@ fn snapshot_with_hook_and_timeout(
                     ));
                 }
             }
+            index_modes::adopt_staged(path, &index, &listed.stdout)?;
             named_ignored::add_to_index(path, &index, &named_entries)?;
             let mut cmd = command(path);
             cmd.env("GIT_INDEX_FILE", &index.0).arg("write-tree");
@@ -1359,7 +1444,7 @@ impl Snapshots {
         }
         let mut snapshots = Vec::new();
         for (i, sibling) in siblings.iter().enumerate() {
-            let path = fs::canonicalize(sibling).map_err(|error| Failure {
+            let path = canonicalize(sibling).map_err(|error| Failure {
                 tree_hash: hash.clone(),
                 check: format!("sibling {sibling} cannot be resolved: {error}"),
             })?;
@@ -1712,9 +1797,13 @@ fn sampled_ancestry<'a>(ancestors: impl Iterator<Item = &'a str>) -> Vec<String>
 }
 
 fn cargo_home() -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = || cortexkit_paths::home().ok();
     std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+        .or_else(|| home().map(|home| home.join(".cargo")))
         .ok_or_else(|| io::Error::other("no Cargo cache home"))
 }
 
@@ -1810,8 +1899,8 @@ pub(crate) fn lockfile_sources(path: &Path, commit: &str) -> io::Result<Lockfile
         .collect();
     let mut count = usize::from(files.contains_key(b"Cargo.lock".as_slice()));
     for (lock, object) in &files {
-        let lock = Path::new(std::ffi::OsStr::from_bytes(lock));
-        if lock == Path::new("Cargo.lock")
+        let lock = from_git(lock);
+        if *lock == *Path::new("Cargo.lock")
             || lock.file_name().is_none_or(|name| name != "Cargo.lock")
         {
             continue;
@@ -1821,7 +1910,7 @@ pub(crate) fn lockfile_sources(path: &Path, commit: &str) -> io::Result<Lockfile
         // must be regular blobs in the captured snapshot, not later edits.
         if count > 128
             || files
-                .get(lock.with_file_name("Cargo.toml").as_os_str().as_bytes())
+                .get(to_git(&lock.with_file_name("Cargo.toml")).as_encoded_bytes())
                 .is_none_or(Option::is_none)
         {
             continue;
@@ -2106,7 +2195,7 @@ fn dependency_delta(
     let temporary = dependency_repository(spool, commit)?;
     // Read the cache's objects in place instead of copying the whole history.
     // Refs are written only to our own repository, never to Cargo's cache.
-    let objects = fs::canonicalize(cache)?.join("objects");
+    let objects = canonicalize(cache)?.join("objects");
     let objects = text(&objects)?;
     if objects.contains('\n') {
         return Err(io::Error::other("newline in Git object directory path"));
@@ -2650,6 +2739,7 @@ mod tests {
     fn top_level_target_file_symlink_and_repository_are_excluded() {
         for kind in [
             "file",
+            #[cfg(unix)]
             "symlink",
             "unborn repository",
             "committed repository",
@@ -2660,6 +2750,7 @@ mod tests {
                 "file" => {
                     fs::write(&target, "build output").unwrap();
                 }
+                #[cfg(unix)]
                 "symlink" => {
                     std::os::unix::fs::symlink("source.txt", &target).unwrap();
                 }
@@ -2763,8 +2854,8 @@ mod tests {
             &["worktree", "add", "--detach", linked.to_str().unwrap()],
         )
         .unwrap();
-        let root = fs::canonicalize(&checkout).unwrap();
-        let sibling = fs::canonicalize(gate.join("sibling")).unwrap();
+        let root = canonicalize(&checkout).unwrap();
+        let sibling = canonicalize(gate.join("sibling")).unwrap();
         let storage = Storage::open(&spool.join("store")).unwrap();
 
         let snapshots = Snapshots::build(
@@ -2893,6 +2984,8 @@ mod tests {
         }
     }
 
+    // Windows ignores the read-only mark of a folder.
+    #[cfg(unix)]
     #[test]
     fn dirty_snapshot_bundles_with_read_only_caller_refs() {
         use std::os::unix::fs::PermissionsExt;
@@ -3280,11 +3373,11 @@ mod tests {
         assert_eq!(serde_json::Value::from(found), vectors["sources"]);
     }
 
-    // APFS refuses file names that are not UTF-8.
-    #[cfg(not(target_os = "macos"))]
+    // APFS refuses file names that are not UTF-8, and Windows has none.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn lockfile_discovery_preserves_non_utf8_tree_paths() {
-        use std::ffi::OsStr;
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
         let (_scratch, checkout, spool, commit) = repository();
         fs::write(checkout.join(OsStr::from_bytes(b"input-\xff.txt")), "data").unwrap();
@@ -3735,6 +3828,7 @@ mod tests {
         let outside = scratch.join("outside-spool");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("keep"), "keep").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, spool.join("dependency-98.git")).unwrap();
 
         let (workspace, dependencies, upload) = snapshots
@@ -3863,9 +3957,9 @@ mod tests {
             &["clone", "-q", text(&checkout).unwrap(), "sibling"],
         )
         .unwrap();
-        let sibling = fs::canonicalize(scratch.join("sibling")).unwrap();
+        let sibling = canonicalize(scratch.join("sibling")).unwrap();
         fs::write(sibling.join("source.txt"), "sibling edit\n").unwrap();
-        let root = fs::canonicalize(&checkout).unwrap();
+        let root = canonicalize(&checkout).unwrap();
         let storage = Storage::open(&spool.join("store")).unwrap();
         let snapshots = Snapshots::build(
             &Config::default(),

@@ -9,14 +9,9 @@ use std::{
 pub(super) struct Capture(File);
 impl Capture {
     /// Creates a new file only, so an existing file or a planted link is never
-    /// written through. On Unix it is owner-only; on Windows it inherits the
-    /// folder's access rules, as the caller's own files do.
+    /// written through. Only this user can read it.
     pub(super) fn create(path: &Path) -> io::Result<Self> {
-        let mut options = File::options();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        Ok(Self(options.open(path)?))
+        crate::local_files::create_private(path).map(Self)
     }
 
     pub(super) fn record(&mut self, record: &StreamRecord) -> io::Result<()> {
@@ -37,10 +32,10 @@ impl Capture {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::local_files::test_support::{assert_private, link};
 
     #[test]
     fn capture_preserves_platform_binary_output_and_excludes_route_secrets() {
@@ -65,13 +60,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["platform"], "macos");
         assert_eq!(rows[1]["bytes"], bytes["bytes"]);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_private(&path);
         assert!(Capture::create(&path).is_err());
-        let link = scratch.join("link");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(Capture::create(&link).is_err());
+        let linked = scratch.join("link");
+        link(&path, &linked);
+        assert!(Capture::create(&linked).is_err());
     }
 }

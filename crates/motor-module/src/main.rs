@@ -142,16 +142,16 @@ async fn serve(
             id.clone(),
         )))
         .with_engram_catalog();
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    // On Windows the daemon ends the connection instead of sending a signal, and
+    // `serving` returns. Signals still arrive when a person started the module.
+    let mut signals = motor_module::stop_signals::StopSignals::listen()?;
     let result = tokio::select! {
         result = async {
             let (handle, serving) = subc_client_rs::serve_with_handle(&connection, manifest, handler.clone()).await?;
             handler.set_module_handle(handle);
             serving.await
         } => result,
-        _ = terminate.recv() => Ok(()),
-        _ = interrupt.recv() => Ok(()),
+        _ = signals.recv() => Ok(()),
     };
     // The SDK's end hook covers normal GOODBYE/EOF; this also covers wire errors.
     handler.shutdown().await;

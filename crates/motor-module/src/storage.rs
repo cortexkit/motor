@@ -2513,7 +2513,8 @@ mod verified_tip_tests {
     }
 }
 
-#[cfg(test)]
+// Only Unix copies open files into a child before it starts another program.
+#[cfg(all(test, unix))]
 mod lease_release_tests {
     use super::*;
     use std::os::fd::FromRawFd;

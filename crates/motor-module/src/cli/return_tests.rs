@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_files::test_support::link;
 use cortexkit_exec_remote_types as shared;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -125,7 +126,7 @@ async fn run(client: &FakeRunner, paths: Vec<String>, attach: bool) -> (u8, Stri
 async fn cli_return_v1_and_v2_write_files_and_reattach() {
     for (chunked, counted) in [(false, false), (true, false), (true, true)] {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-return-stream");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         let path = root.join(".cortexkit/gate/return-probe.txt");
         let paths = vec![path.to_str().unwrap().to_owned()];
         let bytes = vec![b'x'; if chunked { 700_000 } else { 8 }];
@@ -162,13 +163,15 @@ async fn cli_return_v1_and_v2_write_files_and_reattach() {
     }
 }
 
+// Windows has no executable bit.
+#[cfg(unix)]
 #[tokio::test]
 async fn cli_return_v1_and_v2_apply_the_reported_executable_bit() {
     use std::os::unix::fs::PermissionsExt;
 
     for chunked in [false, true] {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-return-executable");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         for (relative, executable, expected) in [
             (
                 "script",
@@ -207,11 +210,13 @@ async fn cli_return_v1_and_v2_apply_the_reported_executable_bit() {
     }
 }
 
+#[cfg(unix)]
 fn file_mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
+#[cfg(unix)]
 fn creation_mode(path: &Path, mode: u32) -> u32 {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
@@ -245,7 +250,7 @@ async fn cli_return_each_failure_cause_is_reported_without_changing_exit() {
             ("expired", "the runner no longer has the returned file"),
         ] {
             let scratch = cortexkit_test_support::ScratchDir::new("cli-return-failure");
-            let root = fs::canonicalize(scratch.path()).unwrap();
+            let root = canonicalize(scratch.path()).unwrap();
             let paths = vec![root.join("out").to_str().unwrap().to_owned()];
             let id = Uuid::now_v7();
             let failure = if chunked {
@@ -298,7 +303,7 @@ async fn cli_return_each_failure_cause_is_reported_without_changing_exit() {
 #[tokio::test]
 async fn cli_return_local_escape_is_refused() {
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-escape");
-    let base = fs::canonicalize(scratch.path()).unwrap();
+    let base = canonicalize(scratch.path()).unwrap();
     let root = base.join("workspace");
     fs::create_dir(&root).unwrap();
     let outside = base.join("outside");
@@ -320,12 +325,12 @@ async fn cli_return_local_escape_is_refused() {
 #[tokio::test]
 async fn cli_return_local_symlink_chain_and_destination_are_refused() {
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-symlink");
-    let root = fs::canonicalize(scratch.path()).unwrap();
+    let root = canonicalize(scratch.path()).unwrap();
     let original = root.join("original");
     fs::create_dir(&original).unwrap();
     fs::write(original.join("out"), b"keep").unwrap();
-    std::os::unix::fs::symlink(&original, root.join("parent-link")).unwrap();
-    std::os::unix::fs::symlink(original.join("out"), root.join("destination-link")).unwrap();
+    link(&original, &root.join("parent-link"));
+    link(&original.join("out"), &root.join("destination-link"));
     for path in [root.join("parent-link/out"), root.join("destination-link")] {
         let paths = vec![path.to_str().unwrap().to_owned()];
         let client = FakeRunner {
@@ -352,7 +357,7 @@ async fn cli_return_local_symlink_chain_and_destination_are_refused() {
 #[tokio::test]
 async fn cli_return_invalid_digest_never_installs_unverified_bytes() {
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-integrity");
-    let root = fs::canonicalize(scratch.path()).unwrap();
+    let root = canonicalize(scratch.path()).unwrap();
     let paths = vec![root.join("out").to_str().unwrap().to_owned()];
     let mut records = stream(Uuid::now_v7(), &paths, true, b"bad");
     records[1]["files"][0]["sha256"] = json!("0".repeat(64));
@@ -374,7 +379,7 @@ async fn cli_return_invalid_digest_never_installs_unverified_bytes() {
 async fn cli_return_miscounted_or_partial_counts_never_install_bytes() {
     for partial in [false, true] {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-return-counts");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         let mut paths = vec![root.join("out").to_str().unwrap().to_owned()];
         let mut records = stream(Uuid::now_v7(), &paths, true, b"bytes");
         if partial {
@@ -409,7 +414,7 @@ async fn cli_return_expired_replay_checks_counts_against_gap_with_or_without_out
     for last_output in [None, Some(7)] {
         for (gap, partial) in [(3, false), (4, false), (3, true)] {
             let scratch = cortexkit_test_support::ScratchDir::new("cli-return-expired-counts");
-            let root = fs::canonicalize(scratch.path()).unwrap();
+            let root = canonicalize(scratch.path()).unwrap();
             let paths = vec![
                 root.join("expired").to_str().unwrap().to_owned(),
                 root.join("read-error").to_str().unwrap().to_owned(),
@@ -477,7 +482,7 @@ async fn cli_return_expired_replay_checks_counts_against_gap_with_or_without_out
 #[test]
 fn cli_return_parse_refuses_relative_literal_variable_and_outside_paths() {
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-parse");
-    let root = fs::canonicalize(scratch.path()).unwrap();
+    let root = canonicalize(scratch.path()).unwrap();
     crate::snapshot::git(&root, &["init", "-q"]).unwrap();
     let parse = |path: &str| {
         parse_args(&[
@@ -515,11 +520,13 @@ fn cli_return_parse_refuses_relative_literal_variable_and_outside_paths() {
     assert_eq!(request.return_paths, [good.to_str().unwrap()]);
 }
 
+// Windows has no permission bits.
+#[cfg(unix)]
 #[test]
 fn cli_return_install_keeps_an_existing_mode_and_gives_new_files_the_umask_mode() {
     use std::os::unix::fs::PermissionsExt;
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-mode");
-    let root = fs::canonicalize(scratch.path()).unwrap();
+    let root = canonicalize(scratch.path()).unwrap();
     let script = root.join("run.sh");
     fs::write(&script, b"old").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();

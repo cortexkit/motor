@@ -60,6 +60,13 @@ tokio = { workspace = true, features = ["fs", "process", "signal"] }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["serde", "v7"] }
 
+[target.'cfg(windows)'.dependencies]
+# The folders every CortexKit program uses on Windows.
+cortexkit-paths = "=0.1.3"
+# Ends a program together with everything it started.
+subc-jobobject = "=0.2.6"
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
 # motor-host's helper trait returns anyhow results; the hosted relay test implements it.
 anyhow = "1"

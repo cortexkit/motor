@@ -8,7 +8,11 @@
 //! attests this process as `Principal::Direct`, which ck-motor admits only
 //! while its `admit_direct_exec` switch is on. Remote job exit codes are passed
 //! through to the caller; submission or transport failures exit unsuccessfully.
-use crate::{config::DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS, module::direct_timeout_refusal};
+use crate::{
+    config::DEFAULT_DIRECT_EXEC_MAX_TIMEOUT_SECS,
+    local_files::{canonicalize, from_git},
+    module::direct_timeout_refusal,
+};
 use motor_protocol::{
     AttachRequest, CancelRequest, JobStatusReply, Killed, Outcome, OutputStream, RunRequest,
     StreamRecord, TerminalRecord, Uuid,
@@ -18,7 +22,6 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -42,6 +45,10 @@ mod operator;
 pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
 use commands::{has_help, unknown_option, OptionKey};
 use queue_display::{linux_lease_wait, QueueDisplay};
+#[cfg(test)]
+use secret_files::{default_secret_path, sweep_default_secrets, JOB_SECRET_RETENTION};
+use secret_files::{existing_default_secret_directory, prepare_default_secret_directory};
+pub use secret_files::{prepare_default_secret_directory_under, SecretFile};
 
 mod queue_display;
 #[cfg(test)]
@@ -51,6 +58,7 @@ mod records;
 #[cfg(test)]
 mod return_tests;
 mod returned_files;
+mod secret_files;
 #[cfg(test)]
 mod wsl_tests;
 
@@ -542,176 +550,6 @@ pub fn parse_attach_args(args: &[String]) -> Result<Option<AttachArgs>, String> 
     Ok(Some(parsed))
 }
 
-#[derive(Debug)]
-pub struct SecretFile {
-    file: fs::File,
-    path: PathBuf,
-    is_default: bool,
-}
-
-impl SecretFile {
-    pub fn create(path: &Path) -> std::io::Result<Self> {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        Ok(Self {
-            file,
-            path: path.into(),
-            is_default: false,
-        })
-    }
-
-    /// The default file for `job_id` under `directory`, when one exists and is
-    /// a regular file (a symlink is refused).
-    pub fn open_default(directory: &Path, job_id: Uuid) -> Option<Self> {
-        let path = default_secret_path(directory, job_id);
-        let file = open_default_secret(&path).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        Some(Self {
-            file,
-            path,
-            is_default: true,
-        })
-    }
-
-    /// Create the default file for `job_id` under `directory`.
-    pub fn create_default(directory: &Path, job_id: Uuid) -> std::io::Result<Self> {
-        let path = default_secret_path(directory, job_id);
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
-        Ok(Self {
-            file,
-            path,
-            is_default: true,
-        })
-    }
-
-    fn save(&mut self, secret: &str) -> std::io::Result<()> {
-        writeln!(self.file, "{secret}")?;
-        self.file.sync_all()
-    }
-
-    /// Write `secret` and flush it to disk.
-    pub fn write(&mut self, secret: &str) -> std::io::Result<()> {
-        self.save(secret)
-    }
-}
-
-const JOB_SECRET_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-const DEFAULT_SECRET_DIRECTORY: &str = "direct-secrets";
-
-fn default_secret_path(directory: &Path, job_id: Uuid) -> PathBuf {
-    directory.join(job_id.to_string())
-}
-
-/// The module's data directory, named by the module id the daemon runs it under
-/// (`SUBC_MODULE_ID`, as the module itself uses), so the CLI's secret files sit
-/// beside the module's own data rather than under a legacy module name.
-fn cli_module_data_dir() -> std::io::Result<PathBuf> {
-    let module_id =
-        std::env::var("SUBC_MODULE_ID").unwrap_or_else(|_| crate::module::DEFAULT_MODULE_ID.into());
-    crate::module::module_data_dir(&module_id)
-}
-
-fn prepare_default_secret_directory() -> std::io::Result<PathBuf> {
-    let data_root = cli_module_data_dir()?;
-    prepare_default_secret_directory_under(&data_root)
-}
-
-/// Create and check the default secret directory under `data_root`.
-pub fn prepare_default_secret_directory_under(data_root: &Path) -> std::io::Result<PathBuf> {
-    fs::create_dir_all(data_root)?;
-    let directory = data_root.join(DEFAULT_SECRET_DIRECTORY);
-    match fs::DirBuilder::new().mode(0o700).create(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    // Open without following a link, then set the mode through the directory
-    // handle so an existing link cannot redirect the permission change.
-    let handle = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&directory)?;
-    handle.set_permissions(fs::Permissions::from_mode(0o700))?;
-    sweep_default_secrets(&directory)?;
-    Ok(directory)
-}
-
-fn existing_default_secret_directory() -> std::io::Result<Option<PathBuf>> {
-    let directory = cli_module_data_dir()?.join(DEFAULT_SECRET_DIRECTORY);
-    match fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            let handle = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&directory)?;
-            if metadata.permissions().mode() & 0o777 != 0o700 {
-                handle.set_permissions(fs::Permissions::from_mode(0o700))?;
-            }
-            sweep_default_secrets(&directory)?;
-            Ok(Some(directory))
-        }
-        Ok(_) => Err(std::io::Error::other(
-            "default secret path is not a directory",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn sweep_default_secrets(directory: &Path) -> std::io::Result<()> {
-    let now = SystemTime::now();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(job_id) = name.parse::<Uuid>() else {
-            continue;
-        };
-        if job_id.to_string() != name {
-            continue;
-        }
-        // Concurrent runs sweep the same directory, so another run can delete
-        // an expired file between this listing and the stat or removal below.
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if metadata.file_type().is_file()
-            && now
-                .duration_since(metadata.modified()?)
-                .is_ok_and(|age| age > JOB_SECRET_RETENTION)
-        {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(())
-}
-
-fn open_default_secret(path: &Path) -> std::io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-}
-
 fn read_secret(reader: impl Read) -> String {
     let mut bytes = Vec::new();
     let mut reader = std::io::BufReader::new(reader.take(67));
@@ -784,6 +622,13 @@ const RUNNER_OWNED_ENV: &[&str] = &[
     "PATH",
 ];
 
+/// Windows ignores upper and lower case in the names of environment variables.
+fn is_runner_owned_env(name: &str) -> bool {
+    RUNNER_OWNED_ENV
+        .iter()
+        .any(|owned| name.eq_ignore_ascii_case(owned))
+}
+
 fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<RunRequest, String> {
     // Explicit CLI flags are intentional overrides, unlike an agent's full
     // environment. Refuse ignored overrides before reading or submitting sources.
@@ -792,11 +637,7 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
             "{name} is not forwarded to remote jobs; set it inside the command instead"
         ));
     }
-    if let Some(name) = args
-        .env
-        .keys()
-        .find(|name| RUNNER_OWNED_ENV.contains(&name.as_str()))
-    {
+    if let Some(name) = args.env.keys().find(|name| is_runner_owned_env(name)) {
         if name == "CARGO_NET_OFFLINE" {
             return Err("the Linux runner controls CARGO_NET_OFFLINE: jobs without --net get true, and --net jobs leave it unset so the project's Cargo configuration applies; set it inside the command to override Cargo's setting".into());
         }
@@ -828,8 +669,6 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     let repository_root = if dir == common {
         workspace.clone()
     } else {
-        use std::os::unix::ffi::OsStrExt;
-
         let cannot_identify_main = || {
             format!(
                 "cannot identify the main checkout of this linked worktree (Git common directory {}); run from the main checkout if it uses a separate Git directory",
@@ -848,13 +687,14 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
         list.split(|&byte| byte == 0)
             .next()
             .and_then(|entry| entry.strip_prefix(b"worktree "))
-            .filter(|entry| entry.starts_with(b"/"))
-            .and_then(|entry| fs::canonicalize(std::ffi::OsStr::from_bytes(entry)).ok())
+            .map(from_git)
+            .filter(|root| root.is_absolute())
+            .and_then(|root| canonicalize(root).ok())
             .filter(|root| {
                 let resolved = |flag| {
                     git_path(root, flag)
                         .ok()
-                        .and_then(|path| fs::canonicalize(path).ok())
+                        .and_then(|path| canonicalize(path).ok())
                 };
                 resolved("--show-toplevel").as_ref() == Some(root)
                     && resolved("--git-dir").as_ref() == Some(&common)
@@ -899,7 +739,7 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
 }
 
 fn canonical(path: &Path, what: &str) -> Result<PathBuf, String> {
-    fs::canonicalize(path).map_err(|e| format!("{what} {}: {e}", path.display()))
+    canonicalize(path).map_err(|e| format!("{what} {}: {e}", path.display()))
 }
 
 fn text(path: &Path) -> Result<String, String> {
@@ -1978,7 +1818,7 @@ async fn consume<C: ExecClient + ?Sized>(
 fn retain_terminal_secret(path: &Path) -> std::io::Result<()> {
     // Completed jobs remain inspectable with the same credential. Start the
     // secret-file cleanup window at completion, not submission.
-    open_default_secret(path)?.set_times(fs::FileTimes::new().set_modified(SystemTime::now()))
+    crate::local_files::set_modified(path, SystemTime::now())
 }
 
 fn reattach_hint(
@@ -2511,7 +2351,7 @@ async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
             return EXIT_USAGE;
         }
     };
-    let mut interrupts = match interrupt_signals() {
+    let mut interrupts = match interrupts() {
         Ok(interrupts) => interrupts,
         Err(error) => {
             eprintln!("ck motor run: refused before start: signal handlers: {error}");
@@ -2746,7 +2586,7 @@ pub async fn attach_main(args: &[String]) -> u8 {
             return EXIT_USAGE;
         }
     };
-    let mut interrupts = match interrupt_signals() {
+    let mut interrupts = match interrupts() {
         Ok(interrupts) => interrupts,
         Err(_) => {
             eprintln!("ck motor attach: signal handlers unavailable");
@@ -2826,25 +2666,14 @@ pub async fn cancel_main(args: &[String]) -> u8 {
     .await
 }
 
-/// One message per SIGINT or SIGTERM. Installing the handlers replaces the
-/// default termination, so a signal cancels the job instead of abandoning it.
-fn interrupt_signals() -> std::io::Result<mpsc::Receiver<()>> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+/// One message for each signal to stop, so that it cancels the job instead of
+/// abandoning it.
+fn interrupts() -> std::io::Result<mpsc::Receiver<()>> {
+    let mut signals = crate::stop_signals::StopSignals::listen()?;
     let (tx, rx) = mpsc::channel(4);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                Some(()) = interrupt.recv() => {}
-                Some(()) = terminate.recv() => {}
-                else => return,
-            }
-            if tx.send(()).await.is_err() {
-                return;
-            }
-        }
-    });
+    tokio::spawn(
+        async move { while signals.recv().await.is_some() && tx.send(()).await.is_ok() {} },
+    );
     Ok(rx)
 }
 
@@ -2950,15 +2779,12 @@ mod tests {
 
     #[test]
     fn secret_file_is_private_new_and_never_overwrites() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::local_files::test_support::{assert_private, link};
         let scratch = cortexkit_test_support::ScratchDir::new("motor-cli-secret");
         let path = scratch.join("secret");
         let mut file = super::SecretFile::create(&path).unwrap();
         file.save(&"a".repeat(64)).unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_private(&path);
         assert_eq!(
             super::SecretFile::create(&path).err().unwrap().kind(),
             std::io::ErrorKind::AlreadyExists
@@ -2967,29 +2793,23 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             format!("{}\n", "a".repeat(64))
         );
-        let link = scratch.join("link");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(super::SecretFile::create(&link).is_err());
+        let linked = scratch.join("link");
+        link(&path, &linked);
+        assert!(super::SecretFile::create(&linked).is_err());
     }
 
     #[test]
     fn default_secret_file_is_private_and_attachable_by_job_id() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::local_files::test_support::{assert_private, link};
 
         let scratch = cortexkit_test_support::ScratchDir::new("motor-default-secret");
         let directory = super::prepare_default_secret_directory_under(scratch.path()).unwrap();
-        assert_eq!(
-            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        assert_private(&directory);
         let job_id = motor_protocol::Uuid::now_v7();
         let secret = "d".repeat(64);
         let mut file = super::SecretFile::create_default(&directory, job_id).unwrap();
         file.save(&secret).unwrap();
-        assert_eq!(
-            std::fs::metadata(&file.path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_private(&file.path);
 
         // `ck motor attach` and `ck motor cancel` without --secret-file find
         // this file by the job ID.
@@ -3001,8 +2821,8 @@ mod tests {
         assert!(found.saved_file.is_some());
 
         let linked_id = motor_protocol::Uuid::now_v7();
-        let link = super::default_secret_path(&directory, linked_id);
-        std::os::unix::fs::symlink(&file.path, &link).unwrap();
+        let linked = super::default_secret_path(&directory, linked_id);
+        link(&file.path, &linked);
         assert!(super::SecretFile::create_default(&directory, linked_id).is_err());
     }
 
@@ -3430,7 +3250,7 @@ mod tests {
     #[test]
     fn omitted_memory_keeps_legacy_request_bytes() {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-memory-omitted");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         crate::snapshot::git(&root, &["init", "--quiet"]).unwrap();
         let Ok(Invocation::Run(args)) = parse_args(&[
             "--cwd".into(),
@@ -3513,7 +3333,7 @@ mod tests {
     #[test]
     fn omitted_queue_wait_leaves_the_request_field_absent() {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-queue-wait-omitted");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         crate::snapshot::git(&root, &["init", "--quiet"]).unwrap();
         let Ok(Invocation::Run(args)) = parse_args(&[
             "--cwd".into(),
@@ -3698,7 +3518,7 @@ mod tests {
     #[test]
     fn return_paths_cli_options_are_repeatable_and_merge_into_direct_request() {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-repeatable-returns");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         crate::snapshot::git(&root, &["init", "-q"]).unwrap();
         let paths = vec![
             root.join("one").display().to_string(),
@@ -3944,7 +3764,7 @@ mod tests {
     #[test]
     fn the_workspace_is_the_checkout_containing_cwd() {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-workspace");
-        let main = fs::canonicalize(scratch.path()).unwrap().join("main");
+        let main = canonicalize(scratch.path()).unwrap().join("main");
         let nested = main.join("crates/x");
         fs::create_dir_all(&nested).unwrap();
         crate::snapshot::git(&main, &["init", "--quiet"]).unwrap();
@@ -3993,7 +3813,7 @@ mod tests {
         assert_eq!(request.workspace_key, linked.to_str().unwrap());
         assert_eq!(request.repository_root, main.to_str().unwrap());
         let outside = RunArgs {
-            cwd: Some(fs::canonicalize(scratch.path()).unwrap()),
+            cwd: Some(canonicalize(scratch.path()).unwrap()),
             ..args
         };
         // The scratch root itself may sit inside some checkout on a developer
@@ -4051,7 +3871,7 @@ mod tests {
 
     fn separate_git_checkout() -> (cortexkit_test_support::ScratchDir, PathBuf, PathBuf) {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-separate-git-dir");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         let main = root.join("main");
         let metadata = root.join("metadata/repo.git");
         fs::create_dir(metadata.parent().unwrap()).unwrap();
@@ -4186,7 +4006,7 @@ mod hosted_cli_tests {
 
     fn cancel_checkouts() -> (cortexkit_test_support::ScratchDir, PathBuf, PathBuf) {
         let scratch = cortexkit_test_support::ScratchDir::new("motor-cli-cancel-checkout");
-        let root = fs::canonicalize(scratch.path()).unwrap();
+        let root = canonicalize(scratch.path()).unwrap();
         let main = root.join("main");
         fs::create_dir(&main).unwrap();
         let git = |args: &[&str]| crate::snapshot::git(&main, args).unwrap();
@@ -4901,7 +4721,7 @@ mod hosted_cli_tests {
         let secret = "f".repeat(64);
         let target = scratch.join("target");
         std::fs::write(&target, "do not replace").unwrap();
-        std::os::unix::fs::symlink(&target, default_secret_path(&directory, job_id)).unwrap();
+        crate::local_files::test_support::link(&target, &default_secret_path(&directory, job_id));
         let terminal = TerminalRecord::new(job_id, Outcome::Exit { code: 0 }, 0, 0, 0);
         let mut record = serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap();
         record["direct_job"] = json!({ "job_id": job_id, "secret": secret });

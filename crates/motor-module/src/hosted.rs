@@ -2955,7 +2955,8 @@ mod boat_only_tests;
 pub(crate) mod boat_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod relay_close_tests;
-#[cfg(test)]
+// The endpoint inside an overflow sandbox runs only on Linux.
+#[cfg(all(test, unix))]
 mod sandbox_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tenant_heartbeat_tests;
