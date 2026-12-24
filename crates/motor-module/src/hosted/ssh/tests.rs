@@ -536,6 +536,17 @@ async fn a_missing_ssh_program_is_a_failed_connection_and_named_in_the_log() {
 }
 
 #[test]
+fn ssh_is_looked_for_in_absolute_folders_of_the_search_path_only() {
+    let scratch = ScratchDir::new("boat-find-unix-ssh");
+    let folder = scratch.join("bin");
+    fs::create_dir(&folder).unwrap();
+    let path = ["relative".into(), scratch.join("missing"), folder.clone()];
+    assert_eq!(find_unix_ssh(&path), None);
+    fs::write(folder.join("ssh"), "").unwrap();
+    assert_eq!(find_unix_ssh(&path), Some(folder.join("ssh")));
+}
+
+#[test]
 fn windows_ssh_comes_from_the_search_path_then_windows_then_git() {
     let scratch = ScratchDir::new("boat-find-ssh");
     let program = |path: &[&str]| {

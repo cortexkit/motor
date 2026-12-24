@@ -457,9 +457,11 @@ folder and is removed with the connection. Tests:
 `lease_identity_is_private_and_removed_on_drop_and_failure`.
 
 `ssh` comes from the search path. On Windows, `ck-motor` then looks in
-`%SystemRoot%\System32\OpenSSH` and beside Git for Windows. Without any `ssh`, a
-job that was given an overflow sandbox is refused before it starts with
-`hosted_connect_failed`, and the log says `ssh could not be started`. Tests:
+`%SystemRoot%\System32\OpenSSH` and beside Git for Windows. Without any `ssh`,
+new jobs ask only for registered servers (`allow_spill: false`). A `--boat-only`
+job is then refused before it starts with `hosted_connect_failed`, and the log
+says `ssh could not be started`. Tests:
+`ssh_is_looked_for_in_absolute_folders_of_the_search_path_only`,
 `windows_ssh_comes_from_the_search_path_then_windows_then_git`,
 `a_missing_ssh_program_is_a_failed_connection_and_named_in_the_log`.
 

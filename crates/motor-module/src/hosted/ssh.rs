@@ -58,20 +58,32 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 }
 
 /// The ssh program. Windows' own is optional and not always on the search path,
-/// and Git for Windows brings one that its default setup keeps off the path. If
-/// there is none, the plain name is returned and starting it fails.
-fn ssh_program() -> PathBuf {
+/// and Git for Windows brings one that its default setup keeps off the path.
+pub(super) fn find_ssh() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let folders: Vec<_> = std::env::split_paths(&path).collect();
     #[cfg(windows)]
     {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let folders: Vec<_> = std::env::split_paths(&path).collect();
         let system = std::env::var_os("SystemRoot").map(PathBuf::from);
-        find_windows_ssh(&folders, system.as_deref()).unwrap_or_else(|| "ssh.exe".into())
+        find_windows_ssh(&folders, system.as_deref())
     }
     #[cfg(not(windows))]
     {
-        "ssh".into()
+        find_unix_ssh(&folders)
     }
+}
+/// [`find_ssh`], or a plain name that fails to start if there is none.
+fn ssh_program() -> PathBuf {
+    find_ssh().unwrap_or_else(|| "ssh".into())
+}
+#[cfg(any(unix, test))]
+fn find_unix_ssh(search_path: &[PathBuf]) -> Option<PathBuf> {
+    // A relative entry would let the current folder choose the program.
+    search_path
+        .iter()
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join("ssh"))
+        .find(|ssh| ssh.is_file())
 }
 /// Looks on the search path, then in Windows' own folder, then beside a Git
 /// found on the search path.

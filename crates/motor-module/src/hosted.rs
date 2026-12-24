@@ -2153,6 +2153,9 @@ impl Client {
                 .hosted
                 .as_ref()
                 .is_some_and(|state| state.repository_routed || state.fleet_no_spill);
+        // Overflow machines are reached only through ssh. Without it the job
+        // must ask for one of the servers, which it reaches over TLS.
+        let allow_spill = allow_spill && (self.route.boat_only || ssh::find_ssh().is_some());
         let route = job.hosted.as_ref().map_or("hosted", |state| {
             if state.repository_routed {
                 "repository_routed"
