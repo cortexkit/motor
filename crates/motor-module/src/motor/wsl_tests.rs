@@ -101,51 +101,6 @@ async fn wsl_agent_exec_run_refuses_every_field_before_all_route_states() {
 }
 
 #[tokio::test]
-async fn wsl_prepare_refuses_every_field_before_hosted_route_and_snapshot() {
-    let h = Harness::new(Behavior::CompleteRun).await;
-    let (scratch, repo) = committed_repo();
-    let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
-    for hosted in [false, true] {
-        for probe in [
-            Probe::Interop,
-            Probe::InteropLate,
-            Probe::DistroName,
-            Probe::Release,
-        ] {
-            let config = h.config();
-            let state = scratch.0.join(format!("wsl-prepare-{hosted}-{probe:?}"));
-            let mut motor = Motor::with_connector(config, &state, peer.clone()).unwrap();
-            motor.wsl = Checks::test(probe).with_canonicalize(aliases);
-            for path in ["/mnt/c", "/mnt/C/x", "/home/u/link", "/mnt/c/link"] {
-                for field in ["workspace_key", "repository_root", "sibling"] {
-                    let root = repo.display().to_string();
-                    let mut request = PrepareRequest::new(&root, &root, "HEAD");
-                    match field {
-                        "workspace_key" => request.workspace_key = path.into(),
-                        "repository_root" => request.repository_root = path.into(),
-                        "sibling" => request.siblings = vec![path.into()],
-                        _ => unreachable!(),
-                    }
-                    let reply = motor.prepare(request).await.unwrap();
-                    assert_eq!(
-                        reply.outcome,
-                        PrepareOutcome::RefusedBeforeStart {
-                            reason: RefusalReason::WorkspaceKeyRejected,
-                        }
-                    );
-                    assert_eq!(reply.refusal_detail(), Some(format!("ck-motor: this checkout is on a Windows drive ({path}). Under WSL, move it into the WSL filesystem (for example under ~/) and run ck motor there.").as_str()));
-                    assert!(motor.hosted_state(reply.transfer_id).is_none());
-                    assert!(!state.join("spools").exists());
-                }
-            }
-        }
-    }
-    assert_eq!(peer.0.load(Ordering::SeqCst), 0);
-    assert!(h.requests.lock().unwrap().is_empty());
-    assert!(h.frames.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn wsl_non_drive_paths_use_normal_validation_including_fleet_path_refusals() {
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
@@ -206,23 +161,6 @@ async fn wsl_non_drive_paths_use_normal_validation_including_fleet_path_refusals
                 assert!(detail.contains("under /Users or /home"), "{detail}");
             }
             assert!(motor.hosted_state(id).is_some());
-
-            let reply = motor
-                .prepare(PrepareRequest::new(path, &root, "HEAD"))
-                .await
-                .unwrap();
-            assert!(!reply.refusal_detail().unwrap().contains("Under WSL"));
-            assert!(motor.hosted_state(reply.transfer_id).is_none());
-            assert_eq!(
-                reply.refusal_detail(),
-                Some("hosted_prepare_unsupported: hosted_no_fallback")
-            );
-            assert_eq!(
-                reply.outcome,
-                PrepareOutcome::RefusedBeforeStart {
-                    reason: RefusalReason::RequestRejected
-                }
-            );
         }
     }
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);

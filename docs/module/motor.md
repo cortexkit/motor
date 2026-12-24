@@ -16,7 +16,6 @@ Remote Builds is the CortexKit module `ck-motor`, with the module id `motor`. It
 Who uses it:
 
 - **Agent Foundational Toolkit**, the agent tools, sends jobs when an agent runs a command with `runon` set. This is the most common way jobs arrive.
-- **Agent Coordination** tells Remote Builds when an agent task workspace is prepared or removed.
 - **You, from a terminal or script**, with `ck motor run`, once you turn on [`/admit_direct_exec`](#/admit_direct_exec).
 
 No other module or program can start jobs.
@@ -235,7 +234,7 @@ A job can reach:
 
 ### Who can start jobs
 
-Only Agent Foundational Toolkit, Agent Coordination (for workspace notices only), and, if you turn on [`/admit_direct_exec`](#/admit_direct_exec), direct local callers such as `ck motor run`. Only the agent tools can follow an agent's job. A direct caller can follow only jobs it started, or jobs whose secret it holds.
+Only Agent Foundational Toolkit and, if you turn on [`/admit_direct_exec`](#/admit_direct_exec), direct local callers such as `ck motor run`. Only the agent tools can follow an agent's job. A direct caller can follow only jobs it started, or jobs whose secret it holds.
 
 A direct caller can also list this computer's waiting and running jobs, and end any of them, with [`ck motor list`](#ck-motor-list) and [`ck motor cancel --any`](#ck-motor-cancel). Neither needs a secret, and neither shows a job's command or output.
 
