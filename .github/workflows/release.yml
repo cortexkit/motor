@@ -1,8 +1,8 @@
 name: Release
 
-# Builds the packages of ck-motor for macOS arm64, Linux x64 and Linux arm64. A
-# manual run builds, signs and checks them and keeps them as this run's
-# artifacts. A tag `v<version>` does the same and then uploads them to a draft
+# Builds the packages of ck-motor for macOS arm64, and for Linux and Windows on
+# x64 and arm64. A manual run builds, signs and checks them and keeps them as this
+# run's artifacts. A tag `v<version>` does the same and then uploads them to a draft
 # release. Nothing here publishes: a person reads the draft and publishes it.
 on:
   push:
@@ -90,18 +90,6 @@ jobs:
       fail-fast: false
       # Every target builds on its own architecture, so each program is run
       # before it ships.
-      #
-      # `ck setup` also installs on Windows x64 and arm64, but ck-motor doesn't
-      # compile for Windows: its own code uses Unix sockets, signals, file
-      # permissions and file descriptors. People on Windows run the Linux
-      # package inside WSL2. The dependencies do compile for both Windows
-      # targets, and the scripts and steps below handle Windows already. Once
-      # ck-motor has a Windows version, add these entries here and their
-      # targets to TARGETS in scripts/release/assets.py:
-      #   - target: windows-x64, runner: windows-latest,
-      #     rust_target: x86_64-pc-windows-msvc
-      #   - target: windows-arm64, runner: windows-11-arm,
-      #     rust_target: aarch64-pc-windows-msvc
       matrix:
         include:
           - target: darwin-arm64
@@ -113,6 +101,12 @@ jobs:
           - target: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-musl
+          - target: windows-x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+          - target: windows-arm64
+            runner: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
     env:
       RELEASE_TARGET: ${{ matrix.target }}
       RELEASE_REVISION: ${{ needs.verify.outputs.revision }}

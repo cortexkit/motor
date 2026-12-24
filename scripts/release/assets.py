@@ -29,8 +29,7 @@ BINARY = "ck-motor"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 MODULE_ID = "motor"
 # The packages of one release, as in the matrix of .github/workflows/release.yml.
-# A comment there says why Windows is missing and how to add it.
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64")
+TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # `ck upgrade` copies the databases named here before an update that changes
 # their format number. ck-motor keeps its records in its own journal files and

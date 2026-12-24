@@ -25,7 +25,7 @@ finally:
 
 REVISION = "a" * 40
 VERSION = "0.1.0"
-TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64")
+TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 
 
 def scratch_directory(test):
@@ -106,13 +106,14 @@ else:
 
     def make_inventory(self):
         for target in TARGETS:
-            path = self.source / "ck-motor"
+            program = "ck-motor.exe" if target.startswith("windows-") else "ck-motor"
+            path = self.source / program
             path.write_text(f"stand-in for {target}\n")
             path.chmod(0o755)
             self.pack(target)
             archive = self.built / f"ck-motor-{target}.zip"
             with ZipFile(archive) as zipped:
-                self.assertEqual(zipped.namelist(), ["ck-motor", "THIRD-PARTY-NOTICES.md"])
+                self.assertEqual(zipped.namelist(), [program, "THIRD-PARTY-NOTICES.md"])
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
