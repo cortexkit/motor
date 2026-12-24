@@ -84,6 +84,9 @@ pub(super) async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+// Windows takes two seconds to refuse a connection to a closed local port, which
+// is longer than the times measured here.
+#[cfg(unix)]
 #[tokio::test]
 async fn broker_connect_outage_recovers_and_runs_with_placement_progress() {
     let h = Harness::new(Behavior::CompleteRun).await;
@@ -167,6 +170,9 @@ async fn broker_connect_outage_is_capped_by_queue_budget() {
     exhaust_outage(3, 3).await;
 }
 
+// Windows takes two seconds to refuse a connection to a closed local port, which
+// is longer than the times measured here.
+#[cfg(unix)]
 #[tokio::test]
 async fn broker_connect_outage_cancel_interrupts_backoff() {
     let logs = crate::logging::Captured::default();

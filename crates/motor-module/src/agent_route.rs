@@ -6,6 +6,7 @@
 //! `pump_direct_secret` in `module.rs`.
 use crate::{
     hosted::placement::{redact_names, FIRST_PARTY},
+    local_files::to_git,
     module::forward,
     storage::Storage,
     HostedJobState, JobStream, ReturnOptions,
@@ -16,7 +17,10 @@ use motor_protocol::{
     BytePayload, HostedUsage, JobStatusReply, Outcome, RefusalReason, RunRequest, StreamRecord,
     TerminalRecord, Uuid, RETURN_MAX_BYTES,
 };
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Component, Path},
+};
 use subc_client_rs::RequestCtx;
 
 /// Why an agent `exec.run` request's returned-file fields were refused.
@@ -75,8 +79,12 @@ pub(crate) fn take_return_request(
     let cwd = Path::new(&request.cwd);
     let mut absolute = Vec::with_capacity(paths.len());
     for path in &paths {
-        // Joining an absolute path would replace `cwd` rather than extend it.
-        if Path::new(path).is_absolute() {
+        // Joining a path from a root would replace `cwd` rather than extend it.
+        // On Windows that is also one with only a root or only a drive.
+        if matches!(
+            Path::new(path).components().next(),
+            Some(Component::RootDir | Component::Prefix(_))
+        ) {
             return Err(ReturnRequestError::Rejected("return_paths_exceeded"));
         }
         // A path may climb out of `cwd` with `..` to reach another part of the
@@ -105,7 +113,6 @@ pub(crate) fn take_return_request(
 /// if `..` would climb above the root. Symlinks are not followed here; the
 /// runner refuses linked path components when it collects the files.
 fn lexically_normal(path: &Path) -> Option<std::path::PathBuf> {
-    use std::path::Component;
     let mut normal = std::path::PathBuf::new();
     for component in path.components() {
         match component {
@@ -123,7 +130,7 @@ fn lexically_normal(path: &Path) -> Option<std::path::PathBuf> {
 
 /// `path` relative to `cwd`, climbing with `..` where `path` lies outside it.
 /// Both are absolute and already normal, as the runner echoes the paths this
-/// module resolved.
+/// module resolved. The caller reads it with `/` on every system.
 fn caller_relative(path: &Path, cwd: &Path) -> String {
     let path_parts: Vec<_> = path.components().collect();
     let cwd_parts: Vec<_> = cwd.components().collect();
@@ -139,7 +146,7 @@ fn caller_relative(path: &Path, cwd: &Path) -> String {
     for part in &path_parts[shared..] {
         relative.push(part);
     }
-    relative.to_string_lossy().into_owned()
+    to_git(&relative).to_string_lossy().into_owned()
 }
 
 /// The runner-side form of an agent's returned-file request, and what the

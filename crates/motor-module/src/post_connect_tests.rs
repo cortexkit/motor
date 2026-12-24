@@ -89,6 +89,10 @@ async fn post_connect_refusals_and_admission_failure_log_the_cause() {
             "capabilities" => ("refused_before_start", "return_paths_unsupported"),
             // The missing spool is found when the transfer clears its earlier
             // bundles, before git runs.
+            "bundles" if cfg!(windows) => (
+                "transfer_bundles",
+                "The system cannot find the path specified.",
+            ),
             "bundles" => ("transfer_bundles", "No such file or directory"),
             "have" => (
                 "have_exchange",

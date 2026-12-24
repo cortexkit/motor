@@ -170,10 +170,21 @@ pub(crate) fn create_durable(folder: &Path, name: &str) -> io::Result<File> {
             _ => {}
         }
         let file = append_options().create_new(true).open(&new)?;
-        file.sync_all()?;
-        subc_os::durable_move_to_new_name(&new, &path)?;
+        let result = file
+            .sync_all()
+            .and_then(|()| subc_os::durable_move_to_new_name(&new, &path));
+        if let Err(error) = result {
+            let _ = fs::remove_file(&new);
+            return Err(error);
+        }
         Ok(file)
     }
+}
+
+/// Whether an attempt to lock a file failed because another program holds the
+/// lock. The standard library has a name for that error only on Unix.
+pub(crate) fn is_locked(error: &io::Error) -> bool {
+    error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 /// Opens an existing file for reading and for writing at its end.

@@ -7,9 +7,14 @@ use std::{
     path::{Component, Path},
 };
 
-#[cfg_attr(unix, path = "returned_files/unix.rs")]
-#[cfg_attr(windows, path = "returned_files/windows.rs")]
-mod disk;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as disk;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as disk;
 
 const NOT_REGULAR: &str = "destination is not a regular file (symlinks are refused)";
 

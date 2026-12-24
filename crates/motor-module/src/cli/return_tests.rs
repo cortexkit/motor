@@ -542,3 +542,65 @@ fn cli_return_install_keeps_an_existing_mode_and_gives_new_files_the_umask_mode(
     super::returned_files::install(&root, &fresh, &b"x"[..], None).unwrap();
     assert_eq!(file_mode(&fresh), expected);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cli_return_reports_a_file_in_use_by_name_and_writes_the_others() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-in-use");
+    let root = canonicalize(scratch.path()).unwrap();
+    let paths: Vec<_> = ["busy.exe", "new folder/free.txt"]
+        .iter()
+        .map(|name| root.join(name).to_str().unwrap().to_owned())
+        .collect();
+    fs::write(&paths[0], b"old").unwrap();
+    // As a running program or an open document holds it.
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&paths[0])
+        .unwrap();
+    let mut records = stream(Uuid::now_v7(), &paths, false, b"new");
+    let mut second = records[0]["returned_files"][0].clone();
+    second["path"] = json!(paths[1]);
+    records[0]["returned_files"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    let client = FakeRunner {
+        root: root.clone(),
+        records,
+        submissions: AtomicUsize::new(0),
+    };
+    let (code, err) = run(&client, paths.clone(), false).await;
+    assert_eq!(code, 23, "{err}");
+    assert!(
+        err.contains(&format!(
+            "not returned {}: read_error (local write refused:",
+            paths[0]
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("run: returned {}", paths[1])),
+        "{err}"
+    );
+    drop(holder);
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"old");
+    assert_eq!(fs::read(&paths[1]).unwrap(), b"new");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn cli_return_refuses_names_that_windows_reads_as_another_file() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-names");
+    let root = canonicalize(scratch.path()).unwrap();
+    fs::write(root.join("file"), b"keep").unwrap();
+    for name in ["file:stream", "file.", "file ", "folder./file"] {
+        let path = root.join(name);
+        super::returned_files::install(&root, &path, &b"new"[..], None).unwrap_err();
+    }
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+}

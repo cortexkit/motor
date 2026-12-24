@@ -9,10 +9,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg_attr(unix, path = "named_ignored/unix.rs")]
-#[cfg_attr(windows, path = "named_ignored/windows.rs")]
-mod folder;
-use folder::Folder;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix::Folder;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Folder;
 
 pub(crate) struct NamedFile<'a> {
     name: &'a str,
@@ -237,4 +241,46 @@ pub(super) fn add_to_index(root: &Path, index: &Index, entries: &[String]) -> io
         ]))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::repository;
+    use super::*;
+    use crate::local_files::test_support::link;
+    use std::fs;
+
+    #[test]
+    fn only_a_regular_file_inside_the_checkout_is_read() {
+        let (scratch, checkout, _, _) = repository();
+        fs::write(checkout.join(".gitignore"), "ignored*\n").unwrap();
+        fs::create_dir_all(checkout.join("ignored/nested")).unwrap();
+        fs::write(checkout.join("ignored/nested/data"), "data").unwrap();
+        // Package managers give one file several names.
+        fs::hard_link(
+            checkout.join("ignored/nested/data"),
+            checkout.join("ignored/second name"),
+        )
+        .unwrap();
+        let outside = scratch.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("data"), "outside").unwrap();
+        link(&outside, &checkout.join("ignored-link"));
+
+        let names = ["ignored/nested/data".into(), "ignored/second name".into()];
+        let files = read(&checkout, &names).unwrap();
+        assert_eq!(
+            files.iter().map(|file| &file.bytes[..]).collect::<Vec<_>>(),
+            [b"data", b"data"]
+        );
+        for (name, rule) in [
+            ("ignored-link/data", "must not be symlinks"),
+            ("ignored-link", "must be a regular file"),
+            ("ignored/nested", "must be a regular file"),
+            ("ignored/missing", "cannot inspect the file"),
+        ] {
+            let error = read(&checkout, &[name.into()]).err().unwrap();
+            assert!(error.contains(rule), "{name}: {error}");
+        }
+    }
 }

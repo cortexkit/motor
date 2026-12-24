@@ -56,3 +56,57 @@ impl StopSignals {
         }
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{os::windows::process::CommandExt, time::Duration};
+    use windows_sys::Win32::System::{
+        Console::{
+            GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+        },
+        Threading::CREATE_NO_WINDOW,
+    };
+
+    #[test]
+    fn ctrl_c_and_ctrl_break_are_signals_to_stop() {
+        const CHILD: &str = "MOTOR_TEST_STOP_SIGNALS";
+        if std::env::var_os(CHILD).is_none() {
+            // The events reach every program of a console, so the test needs one
+            // of its own, which this flag gives it.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "stop_signals::tests::ctrl_c_and_ctrl_break_are_signals_to_stop",
+                ])
+                .env(CHILD, "1")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // A program inherits from its parent whether it ignores Ctrl-C.
+        // SAFETY: without a handler, the call only clears that mark.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut signals = StopSignals::listen().unwrap();
+                for event in [CTRL_C_EVENT, CTRL_BREAK_EVENT] {
+                    // SAFETY: the call takes only numbers. Group 0 is every
+                    // program of this console, which is only this one.
+                    assert_ne!(unsafe { GenerateConsoleCtrlEvent(event, 0) }, 0);
+                    let signal = tokio::time::timeout(Duration::from_secs(10), signals.recv());
+                    assert_eq!(signal.await, Ok(Some(())));
+                }
+            });
+    }
+}

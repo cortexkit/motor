@@ -110,3 +110,96 @@ impl GitGroup {
         let _ = self.child.wait();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_test_support::ScratchDir;
+    use std::{
+        fs,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn git_asks_nobody_for_a_password() {
+        let scratch = ScratchDir::new("motor-never-ask");
+        let asked = scratch.join("asked").to_str().unwrap().replace('\\', "/");
+        let program = scratch.join("askpass");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{asked}'\necho answer\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        // A program from the person's own settings must not be started either.
+        let program = program.to_str().unwrap().replace('\\', "/");
+        let fill = |quiet: bool| {
+            let mut command = low_priority_git();
+            command
+                .current_dir(&*scratch)
+                .args(["-c", "credential.helper=", "-c"])
+                .arg(format!("core.askPass={program}"))
+                .args(["credential", "fill"])
+                .env_remove("GIT_ASKPASS")
+                .env_remove("SSH_ASKPASS")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if quiet {
+                never_ask(&mut command);
+            }
+            let mut child = command.spawn().unwrap();
+            io::Write::write_all(
+                &mut child.stdin.take().unwrap(),
+                b"protocol=https\nhost=example.invalid\n\n",
+            )
+            .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let output = fill(true);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!scratch.join("asked").exists(), "{output:?}");
+        // The program does get the question otherwise.
+        let output = fill(false);
+        assert!(output.status.success(), "{output:?}");
+        assert!(scratch.join("asked").exists());
+    }
+
+    #[test]
+    fn a_stopped_git_takes_its_helpers_along() {
+        let scratch = ScratchDir::new("motor-git-group");
+        let started = scratch.join("started");
+        let survived = scratch.join("survived");
+        let shell = |path: &std::path::Path| path.to_str().unwrap().replace('\\', "/");
+        let mut command = low_priority_git();
+        command
+            .arg("-c")
+            .arg(format!(
+                "alias.hang=!(sleep 3; touch '{}') & touch '{}'; wait",
+                shell(&survived),
+                shell(&started)
+            ))
+            .arg("hang")
+            .current_dir(&*scratch)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut group = GitGroup::spawn(&mut command).unwrap();
+        let begun = Instant::now();
+        while !started.exists() {
+            assert!(begun.elapsed() < Duration::from_secs(20));
+            assert!(group.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        group.kill();
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!survived.exists(), "a helper outlived Git");
+    }
+}

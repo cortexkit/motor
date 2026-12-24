@@ -5,3 +5,7 @@
 # ck-motor writes a per-connection, create_new 0600 known_hosts pin for the
 # Windows or macOS runner into the per-user temp directory and removes it on drop.
 crates/motor-module/src/transport.rs for_endpoint 1
+# On Windows ck-motor keeps a file that a job returns under the per-user temp
+# directory while it arrives. Nobody else can open it, and Windows deletes it when
+# it is closed, also after a crash.
+crates/motor-module/src/cli/returned_files/windows.rs stage 1

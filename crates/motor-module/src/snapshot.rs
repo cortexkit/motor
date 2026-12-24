@@ -710,8 +710,9 @@ impl Identity {
     }
 }
 
-// Windows has nothing like ctime without asking for more about every file. Size
-// and last write time are also what Git itself trusts there.
+// On Windows, when a file's name or rights changed can only be found out with
+// another question about every file. Size and last write time are also what Git
+// itself trusts there.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg(windows)]
 struct Times {
@@ -1587,6 +1588,7 @@ impl Snapshots {
                 if let Some(tip) = &s.tip {
                     revisions.push(tip);
                 }
+                revisions.push("--");
                 if let Ok(ancestors) = git(s.git_dir(), &revisions) {
                     commits.extend(sampled_ancestry(ancestors.lines()));
                 }
@@ -1647,6 +1649,7 @@ impl Snapshots {
             missing.push(snapshot.commit.clone());
             missing.extend(tip.into_iter().filter(|t| !held.contains(t)).cloned());
             missing.extend(excluded.iter().map(|commit| format!("^{commit}")));
+            missing.push("--".into());
             let missing: Vec<&str> = missing.iter().map(String::as_str).collect();
             if git(snapshot.git_dir(), &missing)?.is_empty() {
                 continue;
@@ -1695,6 +1698,9 @@ impl Snapshots {
             for commit in excluded {
                 cmd.arg(format!("^{commit}"));
             }
+            // Without this Git looks for files with the names of the refs, and on
+            // Windows it gives up where such a path would be too long.
+            cmd.arg("--");
             output(&mut cmd)?;
             drop(refs);
             let mut file = File::open(path)?;
@@ -2109,16 +2115,25 @@ fn dependency_bundle(
     output(
         command(&temporary)
             .args(["bundle", "create", "bundle"])
-            .arg(&reference),
+            .args([&reference, "--"]),
     )?;
     dependency_manifest(&temporary, url, spool, index)
+}
+
+/// A number for the name of a new repository in a spool, unique in this process,
+/// which is the only one that uses the spool. The name must be short: on Windows
+/// `git bundle` ignores `core.longpaths`, and with the names of the refs below it
+/// a longer one could go beyond the limit of 260 characters.
+fn next_repository() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A new bare repository in the spool. A failed optional bundle must not leave
 /// a directory or lock at the next upload index, which a required dependency
 /// may need to reuse, so its name does not contain the index.
 fn dependency_repository(spool: &Path, commit: &str) -> io::Result<PathBuf> {
-    let temporary = spool.join(format!("dependency-{}.git", Uuid::now_v7().as_u128()));
+    let temporary = spool.join(format!("dependency-{}.git", next_repository()));
     fs::create_dir(&temporary)?;
     git(
         &temporary,
@@ -2230,7 +2245,8 @@ fn dependency_delta(
     let new = output(
         command(&temporary)
             .args(["rev-list", "--max-count=1", commit])
-            .args(&excluded),
+            .args(&excluded)
+            .arg("--"),
     )?;
     if new.is_empty() {
         return Ok(DependencyDelta::Contained);
@@ -2240,7 +2256,8 @@ fn dependency_delta(
     output(
         command(&temporary)
             .args(["bundle", "create", "bundle", &reference])
-            .args(&excluded),
+            .args(&excluded)
+            .arg("--"),
     )?;
     dependency_manifest(&temporary, url, spool, index).map(DependencyDelta::Bundle)
 }
@@ -2271,7 +2288,7 @@ struct Refs {
 impl Refs {
     fn new(spool: &Path, index: u32, snapshot: &Snapshot) -> io::Result<Self> {
         // The caller's Git commands must never see or race the bundle refs.
-        let path = spool.join(format!("bundle-repo-{index}-{}", Uuid::now_v7()));
+        let path = spool.join(format!("bundle-repo-{index}-{}", next_repository()));
         fs::create_dir(&path)?;
         let refs = Self {
             path,
@@ -2733,6 +2750,44 @@ mod tests {
             ]
         )
         .is_err());
+    }
+
+    #[test]
+    fn line_endings_follow_the_callers_git_settings() {
+        let (_scratch, checkout, spool, _) = repository();
+        git(&checkout, &["config", "core.autocrlf", "true"]).unwrap();
+        fs::write(checkout.join(".gitattributes"), "*.bat -text\n").unwrap();
+        fs::write(checkout.join("source.txt"), "one\r\ntwo\r\n").unwrap();
+        fs::write(checkout.join("run.bat"), "echo\r\n").unwrap();
+        let tree = snapshot(&checkout, "test".into(), &spool, 0, false)
+            .unwrap()
+            .tree_hash;
+        let content = |name: &str| {
+            output_bytes(command(&checkout).args(["cat-file", "blob", &format!("{tree}:{name}")]))
+                .unwrap()
+        };
+        assert_eq!(content("source.txt"), b"one\ntwo\n");
+        assert_eq!(content("run.bat"), b"echo\r\n");
+    }
+
+    #[test]
+    fn a_file_with_a_long_path_is_captured() {
+        let (_scratch, checkout, spool, _) = repository();
+        let folder: PathBuf = std::iter::repeat_n("a-folder-with-a-rather-long-name", 8).collect();
+        fs::create_dir_all(checkout.join(&folder)).unwrap();
+        let name = folder.join("file.txt");
+        fs::write(checkout.join(&name), "deep\n").unwrap();
+        let captured = snapshot(&checkout, "test".into(), &spool, 0, false).unwrap();
+        assert_eq!(
+            git(
+                &checkout,
+                &["ls-tree", "-r", "--name-only", &captured.tree_hash]
+            )
+            .unwrap()
+            .lines()
+            .next(),
+            to_git(&name).to_str()
+        );
     }
 
     #[test]
@@ -3257,10 +3312,7 @@ mod tests {
                 // There is no runner-held commit, and the second build can no
                 // longer fetch from the source. It must bundle the local copy.
                 fs::remove_dir_all(&source).unwrap();
-                File::open(&cache_repo)
-                    .unwrap()
-                    .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
-                    .unwrap();
+                crate::local_files::set_modified(&cache_repo, std::time::UNIX_EPOCH).unwrap();
             } else {
                 assert!(
                     fs::metadata(&cache_repo).unwrap().modified().unwrap() > std::time::UNIX_EPOCH
@@ -3373,7 +3425,7 @@ mod tests {
         assert_eq!(serde_json::Value::from(found), vectors["sources"]);
     }
 
-    // APFS refuses file names that are not UTF-8, and Windows has none.
+    // macOS refuses file names that are not UTF-8, and Windows has none.
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn lockfile_discovery_preserves_non_utf8_tree_paths() {

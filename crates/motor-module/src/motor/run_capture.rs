@@ -80,7 +80,8 @@ impl Motor {
         let snapshots = match snapshots {
             Ok(Ok(Some(snapshots))) => snapshots,
             Ok(Ok(None)) => {
-                let cwd = relative_cwd.display();
+                let cwd = to_git(&relative_cwd);
+                let cwd = Path::new(&cwd).display();
                 // Hosted refusals already log the detail in refused_terminal.
                 if self.hosted_state(id).is_none() {
                     tracing::warn!(job_id = %id, %cwd, "job working folder is not in the snapshot");

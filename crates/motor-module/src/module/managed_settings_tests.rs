@@ -324,10 +324,10 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
             .len(),
         8
     );
-    assert!(declaration["user_file"]
-        .as_str()
-        .unwrap()
-        .ends_with("/cortexkit/motor.jsonc"));
+    assert!(
+        std::path::Path::new(declaration["user_file"].as_str().unwrap())
+            .ends_with("cortexkit/motor.jsonc")
+    );
     daemon.reply(corr, json!({"op":"config.declare"})).await;
 
     daemon.deliver(json!({"admit_direct_exec":true}), 0).await;

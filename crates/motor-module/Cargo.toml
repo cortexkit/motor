@@ -78,3 +78,6 @@ motor-host = { path = "../motor-host" }
 cortexkit-test-support = "=0.1.10"
 rand = "0.8"
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }

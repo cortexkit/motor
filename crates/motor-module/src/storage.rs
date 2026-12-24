@@ -933,7 +933,7 @@ impl Storage {
             .write(true)
             .open(root.join("lease"))?;
         lease.try_lock_exclusive().map_err(|error| {
-            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            if crate::local_files::is_locked(&error) {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "module storage lease is held by another process",

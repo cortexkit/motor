@@ -688,6 +688,12 @@ impl Harness {
                                         )
                                         .await
                                         .unwrap();
+                                        // Closing a socket with unread data, such
+                                        // as a heartbeat, resets the connection,
+                                        // and Windows then drops the refusal too.
+                                        let _ = tls.shutdown().await;
+                                        let _ =
+                                            tokio::io::copy(&mut tls, &mut tokio::io::sink()).await;
                                         return;
                                     }
                                     if matches!(behavior, Behavior::CutUploads(cuts, _) if attempt < cuts)

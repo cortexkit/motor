@@ -1,6 +1,6 @@
 use crate::{
     child_process::{never_ask, GitGroup},
-    local_files::set_modified,
+    local_files::{is_locked, set_modified},
     snapshot::{command, git},
 };
 use fs2::FileExt;
@@ -127,7 +127,7 @@ impl Cache {
         let file = open_lock(&path)?;
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) if is_locked(&error) => {
                 #[cfg(test)]
                 if let Some(waiting) = &self.waiting {
                     waiting.send(()).unwrap();
@@ -226,7 +226,7 @@ impl Cache {
             }
             let file = open_lock(&path)?;
             match FileExt::try_lock_exclusive(&file) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if is_locked(&error) => continue,
                 result => result?,
             }
             // Another job may have used it between the first mtime check and the lock.

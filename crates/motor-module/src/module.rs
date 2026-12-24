@@ -2215,6 +2215,9 @@ mod startup_tests {
         );
     }
 
+    /// Windows has its own variables and always knows a folder for the user's
+    /// data; see the test below.
+    #[cfg(unix)]
     #[test]
     fn default_paths_require_an_absolute_data_home() {
         const EXPECTED: &str = "MOTOR_TEST_EXPECTED_DATA_HOME";
@@ -2268,6 +2271,56 @@ mod startup_tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_paths_are_in_the_users_local_data() {
+        const EXPECTED: &str = "MOTOR_TEST_EXPECTED_DATA";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            let expected = PathBuf::from(expected);
+            assert_eq!(module_data_dir("motor").unwrap(), expected.join("motor"));
+            assert_eq!(
+                Config::default().worktree_roots,
+                [expected.join("alfonso/worktrees")]
+            );
+            return;
+        }
+
+        let scratch = cortexkit_test_support::ScratchDir::new("motor-data-home");
+        let (local, roaming, xdg) = (
+            scratch.join("local"),
+            scratch.join("roaming"),
+            scratch.join("xdg"),
+        );
+        let check = |xdg_value: Option<&std::path::Path>, expected: &std::path::Path| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "module::startup_tests::default_paths_are_in_the_users_local_data",
+                ])
+                .env(EXPECTED, expected.join("cortexkit"))
+                .env("LOCALAPPDATA", &local)
+                .env("APPDATA", &roaming)
+                .env_remove("XDG_DATA_HOME");
+            if let Some(value) = xdg_value {
+                child.env("XDG_DATA_HOME", value);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        check(None, &local);
+        check(Some(&xdg), &xdg);
+        check(Some(std::path::Path::new("relative")), &local);
+        // An older installation kept its data in the roaming folder.
+        std::fs::create_dir_all(roaming.join("cortexkit/run")).unwrap();
+        check(None, &roaming);
     }
 
     #[test]

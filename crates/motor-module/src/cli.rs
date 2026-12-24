@@ -3765,7 +3765,7 @@ mod tests {
     fn the_workspace_is_the_checkout_containing_cwd() {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-workspace");
         let main = canonicalize(scratch.path()).unwrap().join("main");
-        let nested = main.join("crates/x");
+        let nested = main.join("crates").join("x");
         fs::create_dir_all(&nested).unwrap();
         crate::snapshot::git(&main, &["init", "--quiet"]).unwrap();
         let args = RunArgs {
@@ -3873,7 +3873,7 @@ mod tests {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-separate-git-dir");
         let root = canonicalize(scratch.path()).unwrap();
         let main = root.join("main");
-        let metadata = root.join("metadata/repo.git");
+        let metadata = root.join("metadata").join("repo.git");
         fs::create_dir(metadata.parent().unwrap()).unwrap();
         crate::snapshot::git(
             &root,

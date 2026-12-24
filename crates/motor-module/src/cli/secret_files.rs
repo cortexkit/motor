@@ -124,7 +124,7 @@ pub(super) fn sweep_default_secrets(directory: &Path) -> std::io::Result<()> {
         // an expired file between this listing and the stat or removal below.
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if is_being_removed(&error) => continue,
             Err(error) => return Err(error),
         };
         if metadata.file_type().is_file()
@@ -134,10 +134,18 @@ pub(super) fn sweep_default_secrets(directory: &Path) -> std::io::Result<()> {
         {
             match fs::remove_file(path) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if is_being_removed(&error) => {}
                 Err(error) => return Err(error),
             }
         }
     }
     Ok(())
+}
+
+/// Whether another run has removed a file, or is about to. Windows keeps the name
+/// of a removed file, and refuses all access, until the last program closes it.
+fn is_being_removed(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    error.kind() == ErrorKind::NotFound
+        || cfg!(windows) && error.kind() == ErrorKind::PermissionDenied
 }
