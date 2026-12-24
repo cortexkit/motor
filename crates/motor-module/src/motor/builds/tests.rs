@@ -242,11 +242,9 @@ async fn the_restart_is_the_reason_only_until_the_build_asks_for_a_server_again(
         .save_resume(resumed, Some(serde_json::json!({"capture": {}})))
         .unwrap();
     let _submission = rig.motor.restart_submission(resumed).unwrap();
-    let _seen = rig.motor.observe_health_submission(
-        resumed,
-        Platform::Linux,
-        Reporter::new(true, 4),
-    );
+    let _seen =
+        rig.motor
+            .observe_health_submission(resumed, Platform::Linux, Reporter::new(true, 4));
     for (asked, reason) in [
         (false, restart::NOTICE),
         (true, "waiting for a free Linux server"),
@@ -258,7 +256,10 @@ async fn the_restart_is_the_reason_only_until_the_build_asks_for_a_server_again(
         assert_eq!(list(&rig)[0].reason.as_deref(), Some(reason));
         let status = rig.motor.job_status(resumed).await.unwrap();
         assert_eq!(status.state, "queued");
-        assert_eq!(status.waiting_on.as_deref() == Some(restart::NOTICE), !asked);
+        assert_eq!(
+            status.waiting_on.as_deref() == Some(restart::NOTICE),
+            !asked
+        );
     }
 }
 
