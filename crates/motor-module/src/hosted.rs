@@ -778,6 +778,8 @@ impl Error {
             format!("{}: a person must run `ck account login`", self.code())
         } else if self == Self::AccountClosed {
             format!("{}: hosted account closed", self.code())
+        } else if self == Self::Budget {
+            format!("{}: this account has used up its build budget", self.code())
         } else if self == Self::BoatHostFull {
             format!("{}; spill_attempted={}", self.code(), self.code())
         } else if let Self::NoHostFits(vcpus, memory_mib, reason) = self {

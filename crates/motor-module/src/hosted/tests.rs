@@ -241,6 +241,10 @@ fn hosted_refusals_use_legacy_reason_and_distinct_codes() {
         assert_eq!(error.reason(), reason);
         assert_eq!(error.code(), code);
     }
+    assert_eq!(
+        Error::Budget.detail(),
+        "hosted_budget_exhausted: this account has used up its build budget"
+    );
     assert!(!Error::Auth.replaceable());
     assert!(!Error::Expired.replaceable());
     assert!(!Error::InternalFailure.replaceable());
