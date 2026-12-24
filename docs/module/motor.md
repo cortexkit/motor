@@ -216,7 +216,7 @@ From your computer, Remote Builds connects to:
 - **CortexKit's hosted Linux servers**, over pinned TLS to `motor-host`, to send the snapshot and command and receive output. Overflow sandboxes at a cloud provider are reached through that provider's SSH proxy.
 - **Registered Windows and macOS hosts**, over pinned TLS to `motor-host`, using the endpoint and public-key pin in the broker's grant. The host checks the signed lease and its own account allowlist before relaying the job to its local runner. Remote Builds does not use SSH for these jobs.
 - **The CortexKit credential vault and the CortexKit service** on your computer.
-- **Git** on your computer, to read the checkout it snapshots.
+- **Git 2.34 or newer** on your computer, to read the checkout it snapshots. Ubuntu 22.04 and Debian 12 have a new enough one.
 
 A job can reach:
 
@@ -442,7 +442,7 @@ Shows the jobs of this computer that wait, upload or run, whoever started them. 
 ck motor list [--platform linux|windows|macos] [--json]
 ```
 
-Jobs that have a server come first. The waiting ones follow, grouped by platform, in the order they were asked for:
+Jobs that have a server come first. The waiting ones follow, grouped by platform, in the order they were asked for, and last the ones whose files are still being copied:
 
 ```text
 JOB            STATE           PLATFORM  PROJECT  FOR     LIMIT  FOLDER         REASON
@@ -451,7 +451,7 @@ JOB            STATE           PLATFORM  PROJECT  FOR     LIMIT  FOLDER         
 ```
 
 - **JOB:** the first 13 characters of the job ID. `ck motor first` and `ck motor cancel --any` accept them.
-- **STATE:** `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its files are being copied on this computer or its checkout is being set up on the server; or `running`. A waiting job that `ck motor first` put first is marked `first`.
+- **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; or `running`. A waiting job that `ck motor first` put first is marked `first`.
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
 - **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
 - **LIMIT:** how long its command may run.

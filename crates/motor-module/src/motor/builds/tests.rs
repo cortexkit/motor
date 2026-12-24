@@ -271,7 +271,10 @@ async fn files_still_being_copied_here_are_not_a_wait_for_a_server() {
     let _submission =
         rig.motor
             .observe_health_submission(id, Platform::Linux, Reporter::new(true, 4));
-    assert_eq!(list(&rig)[0].state, State::Preparing);
+    assert_eq!(list(&rig)[0].state, State::Copying);
+    let newer = waiting(&rig, 1, "linux-x64");
+    let order: Vec<_> = list(&rig).iter().map(|build| build.job_id).collect();
+    assert_eq!(order, [newer, id]);
     rig.motor
         .storage
         .save_resume(id, Some(serde_json::json!({"request": {}, "capture": {}})))

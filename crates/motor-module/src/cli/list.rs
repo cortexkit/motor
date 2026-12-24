@@ -55,6 +55,7 @@ fn state(build: &Build) -> String {
     let name = match build.state {
         State::Waiting => "waiting",
         State::Uploading => "uploading",
+        State::Copying => "copying",
         State::Preparing => "preparing",
         State::Running => "running",
     };

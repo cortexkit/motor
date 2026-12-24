@@ -50,6 +50,7 @@ fn line(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
                     _ => "waiting for a Linux server",
                 },
                 State::Uploading => "uploading",
+                State::Copying => "copying its files",
                 State::Preparing => "preparing",
                 State::Running => "running",
             };
