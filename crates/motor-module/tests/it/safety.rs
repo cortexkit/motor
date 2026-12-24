@@ -151,7 +151,7 @@ async fn failed_bundle_deletes_temporary_refs_and_ignored_files_never_transfer()
     .ok()
     .unwrap();
     fs::create_dir(s.spool.0.join("bundle-0")).unwrap();
-    assert!(s.bundle(id, &[]).is_err());
+    assert!(s.bundle(id, &[], true).is_err());
     assert_eq!(before, state(&f.key));
     assert!(git(&f.key, &["for-each-ref", "refs/ck-motor/"]).is_empty());
     drop(s);

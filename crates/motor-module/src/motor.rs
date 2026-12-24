@@ -1521,6 +1521,7 @@ impl Motor {
             let transfer_snapshots = snapshots.clone();
             let network = request.network == Some(Network::Outbound);
             let git_dependency_cache = self.git_dependency_cache.clone();
+            let fill_tip = !hosted || channel.fill_tips;
             let bundles = tokio::task::spawn_blocking(move || {
                 transfer_snapshots.transfer_bundles(
                     id,
@@ -1528,6 +1529,7 @@ impl Motor {
                     held.1.as_deref(),
                     &git_dependency_cache,
                     network,
+                    fill_tip,
                 )
             })
             .await
@@ -1616,13 +1618,11 @@ impl Motor {
                 } else {
                     hash
                 },
-                // A hosted runner gets the fill tip only when its channel offered
-                // fill tips: a registered host's tenant runner fills its own cache
-                // with its own capacity, while Boat only reads the cache.
-                integration_tip: if hosted && !channel.fill_tips {
-                    String::new()
-                } else {
+                // The fill tip goes only to a runner that fills its own cache.
+                integration_tip: if fill_tip {
                     snapshots.main.tip.clone().unwrap_or_default()
+                } else {
+                    String::new()
                 },
                 siblings: snapshots.sibling_frames(),
                 bundles: bundles.clone(),

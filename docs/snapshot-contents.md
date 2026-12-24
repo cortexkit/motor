@@ -397,7 +397,9 @@ is requested or anything is uploaded, even when the job has network access.
 The refusal names the package and source; use an HTTPS or SSH Git URL, or a
 path dependency.
 When the runner fills its cache for the default-branch tip, it uses the Git
-dependencies locked at that tip. Tests:
+dependencies locked at that tip. A runner that doesn't fill receives neither
+that tip's history nor dependencies only the tip needs. Tests:
+`transfer_bundles_twice_with_git_dependency` (`snapshot.rs`),
 `run_lockfile_source_is_commit_not_worktree`,
 `old_runner_without_capability_receives_no_dependency_chunks`,
 `cached_tip_dependency_is_offered_without_changing_snapshot`,

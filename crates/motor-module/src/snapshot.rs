@@ -1504,20 +1504,23 @@ impl Snapshots {
             })
             .collect()
     }
+    /// `fill_tip` says whether the runner fills its cache from the default
+    /// branch. Any other runner has no use for that branch's history.
     pub fn bundle(
         &self,
         id: Uuid,
         held: &[RepositoryCandidates],
+        fill_tip: bool,
     ) -> io::Result<Vec<BundleManifest>> {
         let mut manifests = Vec::new();
         for snapshot in std::iter::once(&self.main).chain(&self.siblings) {
+            let tip = snapshot.tip.as_ref().filter(|_| fill_tip);
             let held = held
                 .iter()
                 .find(|r| r.repository == snapshot.repository)
                 .map(|r| r.commits.as_slice())
                 .unwrap_or_default();
-            let needed = !held.contains(&snapshot.commit)
-                || snapshot.tip.as_ref().is_some_and(|t| !held.contains(t));
+            let needed = !held.contains(&snapshot.commit) || tip.is_some_and(|t| !held.contains(t));
             if !needed {
                 continue;
             }
@@ -1547,7 +1550,7 @@ impl Snapshots {
             // bundle per repository, so send none for this repository.
             let mut missing = vec!["rev-list".to_owned(), "--max-count=1".to_owned()];
             missing.push(snapshot.commit.clone());
-            missing.extend(snapshot.tip.iter().filter(|t| !held.contains(t)).cloned());
+            missing.extend(tip.into_iter().filter(|t| !held.contains(t)).cloned());
             missing.extend(excluded.iter().map(|commit| format!("^{commit}")));
             let missing: Vec<&str> = missing.iter().map(String::as_str).collect();
             if git(snapshot.git_dir(), &missing)?.is_empty() {
@@ -1556,7 +1559,7 @@ impl Snapshots {
             let index = manifests.len() as u32;
             let mut refs = Refs::new(&self.spool.0, index, snapshot)?;
             refs.add(format!("refs/ck-motor/{id}/snapshot"), &snapshot.commit)?;
-            if let Some(tip) = &snapshot.tip {
+            if let Some(tip) = tip {
                 if !held.contains(tip) {
                     refs.add(format!("refs/ck-motor/{id}/tip"), tip)?;
                 }
@@ -1643,14 +1646,25 @@ impl Snapshots {
         dependency_capability: Option<&[GitDependencyCandidates]>,
         cache: &crate::git_dependency_cache::Cache,
         network: bool,
+        fill_tip: bool,
     ) -> io::Result<(Vec<BundleManifest>, Vec<GitDependency>, Vec<BundleManifest>)> {
         // Retries reuse the job's spool, but each runner can need different bundles.
         // Discard earlier bundles, dependency repositories and abandoned Git locks.
         self.spool.clear_bundles()?;
-        let workspace = self.bundle(id, held)?;
+        let workspace = self.bundle(id, held, fill_tip)?;
         let mut upload = workspace.clone();
+        let mut sources = self.git_dependencies.clone();
+        if !fill_tip {
+            for (url, commits) in &mut sources {
+                commits.retain(|commit| {
+                    !self
+                        .tip_only_dependencies
+                        .contains(&(url.clone(), commit.clone()))
+                });
+            }
+        }
         let dependencies = dependency_bundles(
-            &self.git_dependencies,
+            &sources,
             &self.tip_only_dependencies,
             dependency_capability,
             &cargo_home()?,
@@ -2241,7 +2255,7 @@ mod tests {
         assert!(offered.contains(old));
         assert!(!offered.contains(&chain[chain.len() - 1 - 99]));
         let held = [held(&snapshots.main.repository, &[old.as_str()])];
-        let manifests = snapshots.bundle(Uuid::now_v7(), &held).unwrap();
+        let manifests = snapshots.bundle(Uuid::now_v7(), &held, true).unwrap();
         assert_eq!(manifests.len(), 1);
         let mirror = scratch.join("mirror");
         fs::create_dir_all(&mirror).unwrap();
@@ -2735,7 +2749,7 @@ mod tests {
         ];
         heads.sort_unstable();
         for snapshots in [root, feature] {
-            assert_eq!(snapshots.bundle(id, &[]).unwrap().len(), 1);
+            assert_eq!(snapshots.bundle(id, &[], true).unwrap().len(), 1);
             let path = snapshots.spool.0.join("bundle-0");
             let listed = git(&checkout, &["bundle", "list-heads", text(&path).unwrap()]).unwrap();
             let mut listed: Vec<_> = listed.lines().collect();
@@ -2772,7 +2786,7 @@ mod tests {
         let snapshots = build_snapshots(&checkout, &checkout, &spool);
         assert_ne!(snapshots.main.commit, head);
         let id = Uuid::now_v7();
-        assert_eq!(snapshots.bundle(id, &[]).unwrap().len(), 1);
+        assert_eq!(snapshots.bundle(id, &[], true).unwrap().len(), 1);
         let mirror = scratch.join("mirror");
         fs::create_dir(&mirror).unwrap();
         git(&mirror, &["init", "--bare", "-q"]).unwrap();
@@ -2785,7 +2799,7 @@ mod tests {
         assert_eq!(fs::read_dir(&snapshots.spool.0).unwrap().count(), 1);
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(snapshots.bundle(id, &[]).is_err());
+        assert!(snapshots.bundle(id, &[], true).is_err());
         assert_eq!(fs::read_dir(&snapshots.spool.0).unwrap().count(), 1);
     }
 
@@ -2815,7 +2829,7 @@ mod tests {
         let snapshots = build_snapshots(&shallow, &shallow, &spool);
         assert_ne!(snapshots.main.commit, tip);
         let id = Uuid::now_v7();
-        assert_eq!(snapshots.bundle(id, &[]).unwrap().len(), 1);
+        assert_eq!(snapshots.bundle(id, &[], true).unwrap().len(), 1);
         let path = snapshots.spool.0.join("bundle-0");
         assert_eq!(
             git(
@@ -2849,7 +2863,7 @@ mod tests {
         assert!(snapshots.candidates(&BTreeMap::new())[0]
             .commits
             .contains(&reviewed));
-        let manifests = snapshots.bundle(Uuid::now_v7(), &[]).unwrap();
+        let manifests = snapshots.bundle(Uuid::now_v7(), &[], true).unwrap();
         assert_eq!(manifests.len(), 1);
         let mirror = scratch.join("mirror");
         fs::create_dir_all(&mirror).unwrap();
@@ -2877,7 +2891,7 @@ mod tests {
         }];
         assert_eq!(
             snapshots
-                .bundle(Uuid::now_v7(), &held_feature)
+                .bundle(Uuid::now_v7(), &held_feature, true)
                 .unwrap()
                 .len(),
             1
@@ -2889,7 +2903,7 @@ mod tests {
         let snapshots = build_snapshots(&checkout, &checkout, &spool);
         let held = [held(&snapshots.main.repository, &[&previous])];
         let id = Uuid::now_v7();
-        assert_eq!(snapshots.bundle(id, &held).unwrap().len(), 1);
+        assert_eq!(snapshots.bundle(id, &held, true).unwrap().len(), 1);
         let path = snapshots.spool.0.join("bundle-0");
         let path = text(&path).unwrap();
         git(
@@ -3270,7 +3284,7 @@ mod tests {
         fs::write(sibling.join("Cargo.lock"), "invalid later lockfile").unwrap();
         let motor_cache = crate::git_dependency_cache::Cache::new(&spool);
         let (_, dependencies, upload) = snapshots
-            .transfer_bundles(Uuid::now_v7(), &[], Some(&[]), &motor_cache, false)
+            .transfer_bundles(Uuid::now_v7(), &[], Some(&[]), &motor_cache, false, true)
             .unwrap();
         assert_eq!(dependencies.len(), 1, "sibling dependency was not declared");
         assert_eq!(dependencies[0].url, url);
@@ -3288,7 +3302,7 @@ mod tests {
             commits: vec![commit],
         }];
         let (_, dependencies, _) = snapshots
-            .transfer_bundles(Uuid::now_v7(), &[], Some(&held), &motor_cache, false)
+            .transfer_bundles(Uuid::now_v7(), &[], Some(&held), &motor_cache, false, true)
             .unwrap();
         assert!(dependencies[0].bundle.is_none());
     }
@@ -3414,11 +3428,11 @@ mod tests {
             ),
         )
         .unwrap();
-        let snapshots = build_snapshots(&checkout, &checkout, &spool);
+        let mut snapshots = build_snapshots(&checkout, &checkout, &spool);
         let id = Uuid::now_v7();
         let motor_cache = crate::git_dependency_cache::Cache::new(&scratch);
         let (workspace, dependencies, upload) = snapshots
-            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false)
+            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false, true)
             .unwrap();
         assert_eq!(workspace.len(), 1);
         assert_eq!(dependencies.len(), 1);
@@ -3446,14 +3460,14 @@ mod tests {
         std::os::unix::fs::symlink(&outside, spool.join("dependency-98.git")).unwrap();
 
         let (workspace, dependencies, upload) = snapshots
-            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false)
+            .transfer_bundles(id, &[], Some(&[]), &motor_cache, false, true)
             .expect("a second transfer must regenerate the job's bundles");
         assert_eq!(workspace.len(), 1);
         assert_eq!(dependencies.len(), 1);
         assert_eq!(upload.len(), 2);
         assert_eq!(workspace[0], upload[0]);
         assert_eq!(dependencies[0].url, url);
-        assert_eq!(dependencies[0].commits, vec![commit]);
+        assert_eq!(dependencies[0].commits, vec![commit.clone()]);
         assert_eq!(dependencies[0].bundle.as_ref(), Some(&upload[1]));
         for manifest in &upload {
             let bytes = fs::read(spool.join(format!("bundle-{}", manifest.index))).unwrap();
@@ -3471,6 +3485,21 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(spool.join("unrelated")).unwrap(), "keep");
         assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "keep");
+
+        // The default branch's commit, and a dependency only its lockfile names,
+        // go to a runner that fills its cache and to no other.
+        snapshots.main.tip = Some(snapshots.main.head.clone());
+        snapshots.tip_only_dependencies.insert((url.into(), commit));
+        for (fill_tip, uploads) in [(true, 2), (false, 1)] {
+            let (_, dependencies, upload) = snapshots
+                .transfer_bundles(id, &[], Some(&[]), &motor_cache, false, fill_tip)
+                .unwrap();
+            assert_eq!(upload.len(), uploads, "{fill_tip}");
+            assert_eq!(dependencies.len(), uploads - 1, "{fill_tip}");
+            let bundle = snapshots.spool.0.join("bundle-0");
+            let heads = git(&checkout, &["bundle", "list-heads", text(&bundle).unwrap()]).unwrap();
+            assert_eq!(heads.contains("/tip"), fill_tip, "{heads}");
+        }
     }
 
     #[test]
@@ -3479,7 +3508,10 @@ mod tests {
         git(&checkout, &["branch", "-m", "feature"]).unwrap();
         let snapshots = build_snapshots(&checkout, &checkout, &spool);
         assert_eq!(snapshots.main.tip, None);
-        assert_eq!(snapshots.bundle(Uuid::now_v7(), &[]).unwrap().len(), 1);
+        assert_eq!(
+            snapshots.bundle(Uuid::now_v7(), &[], true).unwrap().len(),
+            1
+        );
     }
 
     fn held(repository: &str, commits: &[&str]) -> RepositoryCandidates {
@@ -3504,10 +3536,16 @@ mod tests {
         assert_ne!(snapshots.main.commit, head);
         let repository = snapshots.main.repository.clone();
         let warm = [held(&repository, &[&snapshots.main.commit])];
-        assert!(snapshots.bundle(Uuid::now_v7(), &warm).unwrap().is_empty());
+        assert!(snapshots
+            .bundle(Uuid::now_v7(), &warm, true)
+            .unwrap()
+            .is_empty());
         // The tip alone, held without the snapshot, still needs one.
         let cold = [held(&repository, &[&head])];
-        assert_eq!(snapshots.bundle(Uuid::now_v7(), &cold).unwrap().len(), 1);
+        assert_eq!(
+            snapshots.bundle(Uuid::now_v7(), &cold, true).unwrap().len(),
+            1
+        );
     }
 
     /// The runner holds a commit that descends from both the snapshot and the
@@ -3525,8 +3563,14 @@ mod tests {
         let later = prepare_commit(&checkout, &head);
         let repository = snapshots.main.repository.clone();
         let warm = [held(&repository, &[&later])];
-        assert!(snapshots.bundle(Uuid::now_v7(), &warm).unwrap().is_empty());
-        assert_eq!(snapshots.bundle(Uuid::now_v7(), &[]).unwrap().len(), 1);
+        assert!(snapshots
+            .bundle(Uuid::now_v7(), &warm, true)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            snapshots.bundle(Uuid::now_v7(), &[], true).unwrap().len(),
+            1
+        );
     }
 
     /// Each repository is decided on its own: a sibling the runner already
@@ -3565,7 +3609,9 @@ mod tests {
         let sibling_repository = sibling_snapshot.repository.clone();
 
         let covered_sibling = [held(&sibling_repository, &[&later])];
-        let manifests = snapshots.bundle(Uuid::now_v7(), &covered_sibling).unwrap();
+        let manifests = snapshots
+            .bundle(Uuid::now_v7(), &covered_sibling, true)
+            .unwrap();
         assert_eq!(manifests.len(), 1);
         assert_eq!(
             (manifests[0].index, manifests[0].repository.as_str()),
@@ -3573,7 +3619,9 @@ mod tests {
         );
 
         let covered_main = [held(&main, &[&head])];
-        let manifests = snapshots.bundle(Uuid::now_v7(), &covered_main).unwrap();
+        let manifests = snapshots
+            .bundle(Uuid::now_v7(), &covered_main, true)
+            .unwrap();
         assert_eq!(manifests.len(), 1);
         assert_eq!(
             (manifests[0].index, manifests[0].repository.as_str()),
@@ -3581,7 +3629,10 @@ mod tests {
         );
 
         let both = [held(&main, &[&head]), held(&sibling_repository, &[&later])];
-        assert!(snapshots.bundle(Uuid::now_v7(), &both).unwrap().is_empty());
+        assert!(snapshots
+            .bundle(Uuid::now_v7(), &both, true)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

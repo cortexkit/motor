@@ -273,8 +273,8 @@ impl Channel {
     /// Exchange hello once on a TLS connection already authenticated by its lease.
     /// Preserve explicit host refusals before starting the generic frame reader;
     /// retryable transport failures need a fresh lease, never SSH's retry loop.
-    /// `fill_tips` is true for a registered host's tenant runner, which fills
-    /// its own cache from default-branch tips, and false for Boat.
+    /// `fill_tips` offers default-branch tips. Only a runner that fills its own
+    /// cache from them accepts the offer in its reply; no per-job VM does.
     pub(crate) async fn from_hosted(
         mut pipe: Box<dyn Duplex>,
         fill_tips: bool,
@@ -325,6 +325,7 @@ impl Channel {
                     return_chunked,
                     return_chunked_max_bytes,
                     sibling_paths,
+                    default_branch_tip,
                     ..
                 } => {
                     let mut channel = Self::new(pipe);
@@ -335,7 +336,7 @@ impl Channel {
                     channel.return_chunked_max_bytes = return_chunked_max_bytes
                         .unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
                     channel.sibling_paths = sibling_paths;
-                    channel.fill_tips = fill_tips;
+                    channel.fill_tips = fill_tips && default_branch_tip;
                     channel.enable_heartbeats();
                     return Ok(channel);
                 }
@@ -687,10 +688,10 @@ mod hello_tests {
 
     /// Boat only reads the cache, so its Hello offers no default-branch tips;
     /// a registered host's tenant runner fills its own cache, so its Hello
-    /// offers them.
+    /// offers them. A runner there that doesn't fill declines the offer.
     #[tokio::test]
     async fn hosted_hello_advertises_fill_support_only_to_registered_host_tenants() {
-        for fill_tips in [false, true] {
+        for (fill_tips, runner_fills) in [(false, true), (true, false), (true, true)] {
             let (client, mut peer) = tokio::io::duplex(4096);
             let server = async {
                 let hello = read_frame_async(&mut peer).await.unwrap().unwrap();
@@ -706,7 +707,7 @@ mod hello_tests {
                     &Frame::Hello {
                         protocol_version: PROTOCOL_VERSION,
                         started: true,
-                        default_branch_tip: true,
+                        default_branch_tip: runner_fills,
                         gate_jobs: true,
                         return_paths: false,
                         return_chunked_max_bytes: None,
@@ -724,7 +725,7 @@ mod hello_tests {
                 tokio::join!(Channel::from_hosted(Box::new(client), fill_tips), server);
             let channel = channel.unwrap();
             assert!(channel.sibling_paths);
-            assert_eq!(channel.fill_tips, fill_tips);
+            assert_eq!(channel.fill_tips, fill_tips && runner_fills);
         }
     }
 
