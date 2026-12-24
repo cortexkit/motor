@@ -57,18 +57,21 @@ class ReleaseAssets(unittest.TestCase):
 
     def build(self, target, *, version=VERSION, revision=REVISION, manifest_revision=REVISION, lock_digest=None):
         """A stand-in ck-motor that answers --version and --manifest as the
-        real one does, and checks it runs under its `ckdev-` name."""
-        manifest = {"module_id": "motor", "module_version": version,
+        real one does, and checks it runs under its `ckdev-` name. Like the real
+        one, it has another id unless the environment gives it one."""
+        manifest = {"module_id": "ck-motor", "module_version": version,
                     "provenance": {"build_git_sha": manifest_revision,
                                    "build_lock_digest": lock_digest or self.lock_digest}}
         binary = self.source / "ck-motor"
         binary.write_text(f'''#!{sys.executable}
-import pathlib, sys
+import json, os, pathlib, sys
 assert pathlib.Path(sys.argv[0]).name == "ckdev-motor"
 if sys.argv[1] == "--version":
     print("{version} ({revision})")
 elif sys.argv[1] == "--manifest":
-    print({json.dumps(manifest)!r})
+    manifest = {manifest!r}
+    manifest["module_id"] = os.environ.get("SUBC_MODULE_ID", manifest["module_id"])
+    print(json.dumps(manifest))
 else:
     sys.exit(2)
 ''')

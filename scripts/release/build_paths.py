@@ -19,7 +19,10 @@ import sys
 
 
 def short_name(path: str) -> str:
-    """Return the old 8.3 form of a Windows path; some build tools write that one."""
+    """Return a Windows path with its short folder names, such as `C:\\Users\\RUNNER~1`.
+
+    Windows keeps them for old programs, and some build tools write them.
+    """
     if os.name != "nt":
         return path
     import ctypes

@@ -84,7 +84,10 @@ def archive_member(archive, target):
 
 
 def probe(path, flag):
-    return subprocess.check_output([str(path), flag], text=True, timeout=15).strip()
+    # The daemon gives the module its id; without one, ck-motor uses another id
+    # that no installation has.
+    environment = {**os.environ, "SUBC_MODULE_ID": MODULE_ID}
+    return subprocess.check_output([str(path), flag], text=True, timeout=15, env=environment).strip()
 
 
 def verify_target(args):

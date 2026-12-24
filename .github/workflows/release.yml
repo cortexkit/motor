@@ -271,7 +271,8 @@ jobs:
 
       # The shared step words every module's release alike. `first-version` is
       # the first public version and stays as it is; every later one needs its
-      # file of changes. A tag stops here while the docs address doesn't answer.
+      # file of changes. A tag also stops here if the module's page isn't on
+      # docs.cortexkit.io yet, because the text links to it.
       - name: Write the release's title and text
         uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
         with:
