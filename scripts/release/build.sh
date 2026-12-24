@@ -60,7 +60,9 @@ cat target/release-build.toml
 echo "building ck-motor for $target at $commit"
 cargo build --locked --release --target "$target" --config target/release-build.toml \
   -p motor-module --bin ck-motor
-[[ "$(git rev-parse HEAD)" == "$commit" ]] && clean || die "the checkout changed during the build"
+if [[ "$(git rev-parse HEAD)" != "$commit" ]] || ! clean; then
+  die "the checkout changed during the build"
+fi
 
 built="target/$target/release/ck-motor$suffix"
 # The `ck-` names are kept for installed programs, so the same bytes run under a
