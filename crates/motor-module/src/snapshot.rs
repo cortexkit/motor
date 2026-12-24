@@ -710,9 +710,9 @@ impl Identity {
     }
 }
 
-// On Windows, when a file's name or rights changed can only be found out with
-// another question about every file. Size and last write time are also what Git
-// itself trusts there.
+// Windows tells when a file's name or permissions changed only after opening the
+// file, which is slow for a whole checkout. Git itself also trusts size and last
+// write time there.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg(windows)]
 struct Times {
