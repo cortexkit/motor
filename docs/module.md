@@ -449,7 +449,19 @@ For registered hosts, `ck-motor` verifies the broker-provided TLS pin and proves
 possession of the requester key bound to the lease.
 `motor-host` verifies the signed lease before relaying to the runner. Eligible
 Linux overflow jobs use the provider's SSH proxy with credentials from the
-lease instead.
+lease instead: `ck-motor` starts `ssh -W 127.0.0.1:<runner port>` and speaks to
+the runner over ssh's own input and output. It accepts only the host key named
+in the lease. The one-time key lies in a private folder in the system's temporary
+folder and is removed with the connection. Tests:
+`pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch`,
+`lease_identity_is_private_and_removed_on_drop_and_failure`.
+
+`ssh` comes from the search path. On Windows, `ck-motor` then looks in
+`%SystemRoot%\System32\OpenSSH` and beside Git for Windows. Without any `ssh`, a
+job that was given an overflow sandbox is refused before it starts with
+`hosted_connect_failed`, and the log says `ssh could not be started`. Tests:
+`windows_ssh_comes_from_the_search_path_then_windows_then_git`,
+`a_missing_ssh_program_is_a_failed_connection_and_named_in_the_log`.
 
 ### Retry hints on capacity refusals
 
@@ -1201,11 +1213,14 @@ A cancelled job is never queued again. Tests
 `cancel_during_a_cut_upload_never_books_again` and
 `cancel_while_waiting_to_book_again_ends_cancelled`.
 
-When the SSH tunnel to an overflow sandbox ends and ck-motor did not close it,
-ck-motor logs one `SSH tunnel ended` warning with the job ID, ssh's exit status
-and its last error line, without addresses, users or file paths. Tests:
+When the SSH tunnel to an overflow sandbox ends and neither ck-motor nor the
+runner closed it, ck-motor logs one `SSH tunnel ended` warning with the job ID,
+ssh's exit status and the last error line that names a cause, without addresses,
+users or file paths. Tests:
 `lost_tunnel_logs_its_exit_and_last_error_without_blocking_on_stderr`,
-`closing_the_tunnel_stops_ssh_without_a_log_line`.
+`closing_the_tunnel_stops_ssh_without_a_log_line`,
+`ending_the_input_keeps_the_replies_and_a_finished_connection_logs_nothing`,
+`refused_forward_ends_the_connection_at_once_and_logs_the_cause`.
 
 The route that submitted the job can still attach, check and cancel without a secret. A new
 direct route sends `direct_secret` beside `op` and `params` in ck-motor's JSON
