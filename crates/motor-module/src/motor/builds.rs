@@ -58,6 +58,8 @@ pub(crate) struct Build {
     pub(crate) first: bool,
     /// Only for a waiting build.
     pub(crate) reason: Option<String>,
+    /// When a waiting build ends without having run if no server is free until then.
+    pub(crate) gives_up_at_ms: Option<u64>,
 }
 
 /// Why a build waits, in words that say nothing about servers or other builds'
@@ -207,6 +209,8 @@ impl Motor {
             time_limit_s: time_limit_s(job),
             first: job.went_first,
             reason: (state == State::Waiting).then(|| reason(platform, label.as_deref())),
+            gives_up_at_ms: (state == State::Waiting)
+                .then(|| asked_at_ms.saturating_add(job.queue_wait_limit_s.saturating_mul(1000))),
         }
     }
 

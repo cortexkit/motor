@@ -68,6 +68,17 @@ fn state(build: &Build) -> String {
     }
 }
 
+fn reason(build: &Build, now_ms: u64) -> String {
+    let mut reason = build.reason.clone().unwrap_or_default();
+    if let Some(left) = build
+        .gives_up_at_ms
+        .and_then(|at_ms| at_ms.checked_sub(now_ms))
+    {
+        reason.push_str(&format!("; gives up in {}", build_text::span(left / 1000)));
+    }
+    reason
+}
+
 pub(crate) fn text(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
     if reply.builds.is_empty() {
         return "No builds are waiting or running.\n".into();
@@ -86,7 +97,7 @@ pub(crate) fn text(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
                 build_text::since(build.since_ms, now_ms),
                 build.time_limit_s.map_or("-".into(), build_text::span),
                 build_text::folder(build.folder.as_deref(), home),
-                build.reason.clone().unwrap_or_default(),
+                reason(build, now_ms),
             ]
         }))
         .collect();

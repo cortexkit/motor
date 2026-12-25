@@ -466,7 +466,7 @@ JOB            STATE           PLATFORM  PROJECT  FOR     LIMIT  FOLDER         
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
 - **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
 - **LIMIT:** how long its command may run.
-- **REASON:** why a waiting job waits.
+- **REASON:** why a waiting job waits, and when it gives up if no server becomes free. A job through your agent's `runon` waits as long as its `timeout`, at least one and at most six hours, and four hours without a `timeout`. For `ck motor run` it's `--queue-wait`.
 
 The list never shows a job's command, output or environment, and it says nothing about servers or how many jobs wait elsewhere. When there is nothing to show, it prints `No builds are waiting or running.`
 
@@ -532,7 +532,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`snapshot_failed`.** The snapshot couldn't be captured, most often because untracked files total more than 2 GiB. The refusal names the largest files. Add build output and other large files to `.gitignore`, or delete them.
 
-**Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there. Spaces and letters such as `ü` are fine, but a Linux job can't run in a folder whose path has a colon, a double quote or a backslash. On Windows, the checkout has to be on a drive of your computer with a drive letter, not on the network; see [Use it on Windows](#use-it-on-windows).
+**Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there. Spaces and letters such as `ü` are fine, but a Linux job can't run in a folder whose path has a colon, a quotation mark, an apostrophe or a backslash. On Windows, the checkout has to be on a drive of your computer with a drive letter, not on the network; see [Use it on Windows](#use-it-on-windows).
 
 **In WSL2: "this checkout is on a Windows drive".** Inside WSL2 the checkout must live in the WSL file system, not on a Windows drive such as `/mnt/c`. Move it under your WSL home folder (for example `~/`) and run there, or run `ck motor` in Windows itself.
 

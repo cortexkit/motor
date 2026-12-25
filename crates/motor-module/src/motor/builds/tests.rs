@@ -215,7 +215,13 @@ async fn builds_with_a_server_come_first_then_the_waiting_ones_by_platform_and_a
             time_limit_s: Some(3600),
             first: false,
             reason: None,
+            gives_up_at_ms: None,
         }
+    );
+    let limit_ms = rig.motor.storage.job(old).unwrap().queue_wait_limit_s * 1000;
+    assert_eq!(
+        builds[2].gives_up_at_ms,
+        Some(builds[2].asked_at_ms + limit_ms)
     );
     // A long wait doesn't count as a long upload.
     assert_eq!(builds[1].since_ms, builds[1].asked_at_ms + 60_000);

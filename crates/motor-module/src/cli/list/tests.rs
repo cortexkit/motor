@@ -18,6 +18,7 @@ fn builds() -> Reply {
         time_limit_s: Some(3600),
         first: false,
         reason: None,
+        gives_up_at_ms: None,
     };
     let waiting = Build {
         job_id: "01a2a1b4-0011-7000-8000-000000000002".parse().unwrap(),
@@ -28,6 +29,7 @@ fn builds() -> Reply {
         time_limit_s: None,
         first: true,
         reason: Some("waiting for a free macOS server".into()),
+        gives_up_at_ms: Some(ASKED_MS + 2 * 3_600_000),
         ..build.clone()
     };
     Reply {
@@ -42,7 +44,7 @@ fn the_table_has_one_row_per_build() {
         "\
 JOB            STATE           PLATFORM  PROJECT        FOR     LIMIT  FOLDER      REASON
 01a2a1b2-3c4d  running         linux     app            39 min  1 h    ~/work/app
-01a2a1b4-0011  waiting, first  macos     magic-context  41 min  -      ~/work/app  waiting for a free macOS server
+01a2a1b4-0011  waiting, first  macos     magic-context  41 min  -      ~/work/app  waiting for a free macOS server; gives up in 1 h 19 min
 "
     );
     assert_eq!(
@@ -68,6 +70,7 @@ fn the_json_object_keeps_its_documented_shape() {
             "time_limit_s": 3600,
             "first": false,
             "reason": null,
+            "gives_up_at_ms": null,
         })
     );
     assert_eq!(
