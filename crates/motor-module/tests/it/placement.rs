@@ -921,6 +921,21 @@ mod request_pools {
         assert!(serde_json::to_vec(&metrics).unwrap().len() < 16 * 1024);
         assert_streams_held(&rig, 81).await;
 
+        // A cancel of a job without a record says so with a code of its own, so the
+        // caller stops asking.
+        send(
+            &mut rig.daemon,
+            FrameType::Request,
+            7,
+            204,
+            json!({"op":"exec.cancel", "params":{"job_id":uuid::Uuid::now_v7()}}),
+        )
+        .await;
+        let unknown = reply_on(&mut rig, 204).await;
+        assert_eq!(unknown.header.ty, FrameType::Error);
+        let error: serde_json::Value = serde_json::from_slice(&unknown.body).unwrap();
+        assert_eq!(error["code"], "motor_job_not_found");
+
         // Cancellation is the first operation allowed to release a run slot.
         send(
             &mut rig.daemon,

@@ -3700,6 +3700,10 @@ impl Motor {
             ))),
         }
     }
+    /// Whether this client still has the job's record.
+    pub(crate) fn records(&self, id: Uuid) -> bool {
+        self.storage.job(id).is_some()
+    }
     pub(crate) fn direct_checkout(&self, id: Uuid) -> Option<String> {
         self.storage.job(id)?.workspace_key
     }

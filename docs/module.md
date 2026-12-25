@@ -193,7 +193,9 @@ no Run was sent to a runner, the job ends `cancelled` with `ran: none`. An
 in-flight lease request is allowed to reply so any booked lease can be released
 or finished; dropping its connection would not roll back the booking. Once a
 Run may have reached a runner, cancellation follows the runner's terminal
-instead of claiming the job never ran. Detaching a stream still leaves the job
+instead of claiming the job never ran. A cancel of a job that this client
+has no record of answers `motor_job_not_found`, which is final: a record outlives
+its job. Detaching a stream still leaves the job
 running.
 
 For a hosted upload blocked before VM boot, cancellation closes the upload before its sole owner reconnects, and the host returns `cancelled` with `ran: none` only while its interrupted-upload result remains unobserved and unreported (tests: `queued_full_spool_cancel_detach_uses_one_connection_and_replays_no_start`, `interrupted_upload_cancel_preserves_already_delivered_terminal`, and `interrupted_upload_cancel_preserves_usage_already_reported`).

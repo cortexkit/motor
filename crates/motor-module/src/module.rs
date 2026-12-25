@@ -1448,7 +1448,11 @@ impl ModuleHandler for Handler {
                     .and_then(Value::as_str)
                     .and_then(|id| id.parse().ok())
                 {
-                    if !motor.submission_owned(id, &principal) {
+                    // A cancel of a job without a record is final as well: every job is
+                    // recorded before it's sent, and its record outlives the job.
+                    if !motor.submission_owned(id, &principal)
+                        || (envelope.op == "exec.cancel" && !motor.records(id))
+                    {
                         return Ok(HandlerOutcome::Error {
                             code: "motor_job_not_found".into(),
                             message: "job not found".into(),
