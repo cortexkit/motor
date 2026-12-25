@@ -265,6 +265,7 @@ async fn boat_memory_outside_the_shared_range_is_refused_and_named_on_both_sides
                 error: Error::Auth,
                 step: "lease_hello",
                 host_reason: Some("auth".into()),
+                proxy_fault: None,
             }))
         );
     }
@@ -299,6 +300,7 @@ async fn a_closed_forward_is_a_connect_failure_at_the_lease_hello() {
             error: Error::Connect,
             step: "lease_hello",
             host_reason: None,
+            proxy_fault: None,
         })
     );
 }
@@ -353,6 +355,7 @@ async fn a_full_endpoint_journal_is_a_named_storage_full_refusal() {
             error: Error::StorageFull,
             step: "lease_ok",
             host_reason: Some("storage_full".into()),
+            proxy_fault: None,
         })
     );
     assert!(

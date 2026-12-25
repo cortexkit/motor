@@ -162,10 +162,12 @@ mod workspace_claim_tests {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ConnectFailure {
     pub error: Error,
-    /// One of `claims`, `tls`, `ssh`, `lease_hello`, `challenge`, `lease_ok`,
+    /// One of `claims`, `proxy`, `tls`, `ssh`, `lease_hello`, `challenge`, `lease_ok`,
     /// `runner_hello` or `timeout`.
     pub step: &'static str,
     pub host_reason: Option<String>,
+    /// What the proxy did, for people.
+    pub proxy_fault: Option<String>,
 }
 impl ConnectFailure {
     pub(super) fn at(step: &'static str, error: Error) -> Box<Self> {
@@ -173,6 +175,7 @@ impl ConnectFailure {
             error,
             step,
             host_reason: None,
+            proxy_fault: None,
         })
     }
     /// The host refused at `step` with `reason`. A reason that is not a short
@@ -192,6 +195,7 @@ impl ConnectFailure {
             error: Error::from_host(reason),
             step,
             host_reason: Some(logged.into()),
+            proxy_fault: None,
         })
     }
 }
@@ -222,15 +226,25 @@ pub(super) async fn connect(
     tokio::time::timeout(Duration::from_secs(60), async {
         let tls_failed = |error| ConnectFailure::at("tls", error);
         let config = client_config(lease.endpoint_spki_sha256.clone()).map_err(tls_failed)?;
-        let tcp = tokio::net::TcpStream::connect(&lease.endpoint)
+        let stream = super::proxy::connect(&lease.endpoint)
             .await
-            .map_err(|_| tls_failed(Error::Connect))?;
+            .map_err(|proxy_fault| {
+                let step = if proxy_fault.is_some() {
+                    "proxy"
+                } else {
+                    "tls"
+                };
+                Box::new(ConnectFailure {
+                    proxy_fault,
+                    ..*ConnectFailure::at(step, Error::Connect)
+                })
+            })?;
         // SNI is only a TLS routing hint. The verifier above uses neither names
         // nor trust roots: the lease's SPKI is the sole certificate identity.
         let name =
             ServerName::try_from("hosted.invalid").map_err(|_| tls_failed(Error::Connect))?;
         let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(name, tcp)
+            .connect(name, stream)
             .await
             .map_err(|e| {
                 tls_failed(if e.to_string().contains("hosted_spki_mismatch") {

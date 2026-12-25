@@ -6,6 +6,7 @@ pub(crate) mod fence_probe;
 mod finish;
 pub(crate) mod first;
 pub(crate) mod placement;
+pub(crate) mod proxy;
 mod ssh;
 #[cfg(test)]
 pub(crate) mod test_http;
@@ -42,7 +43,14 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     // panics without a process default. Library callers and tests can build
     // clients without running main.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    reqwest::Client::builder().use_preconfigured_tls(broker_tls_config().clone())
+    reqwest::Client::builder()
+        .use_preconfigured_tls(broker_tls_config().clone())
+        .proxy(proxy::for_reqwest())
+}
+
+/// Whether this computer can reach overflow machines at all.
+async fn ssh_reaches_overflow() -> bool {
+    ssh::find_ssh().is_some() && proxy::ssh_is_direct().await
 }
 
 fn broker_tls_config() -> &'static rustls::ClientConfig {
@@ -1477,6 +1485,8 @@ pub(crate) struct Client {
     /// was not a success, so a lease refusal can be logged with its body.
     broker_status: std::sync::Mutex<Option<u16>>,
     broker_failure: std::sync::Mutex<Option<String>>,
+    /// What the proxy did to the latest connection, if it failed because of it.
+    proxy_fault: std::sync::Mutex<Option<String>>,
     wait_answers: std::sync::Mutex<WaitAnswers>,
     probe_replies: Option<std::sync::Mutex<fence_probe::Replies>>,
     booking_open: Option<Arc<std::sync::Mutex<bool>>>,
@@ -1500,6 +1510,7 @@ impl Client {
             broker_code: std::sync::Mutex::new(None),
             broker_status: std::sync::Mutex::new(None),
             broker_failure: std::sync::Mutex::new(None),
+            proxy_fault: std::sync::Mutex::new(None),
             wait_answers: std::sync::Mutex::new(WaitAnswers::default()),
             probe_replies: None,
             booking_open: None,
@@ -1578,6 +1589,11 @@ impl Client {
     }
     pub(crate) fn refusal_detail(&self, error: Error, detail: String) -> String {
         let mut detail = self.wait_answers.lock().unwrap().detail(error, detail);
+        if let (Error::Connect | Error::BrokerTransport, Some(fault)) =
+            (error, self.proxy_fault.lock().unwrap().as_deref())
+        {
+            detail.push_str(&format!(": {fault}"));
+        }
         if !self.route.run_sent()
             && matches!(error, Error::HostFull | Error::Capacity)
             && self.broker_code().as_deref() == Some("job_finished")
@@ -1725,18 +1741,18 @@ impl Client {
     ) -> Result<reqwest::Response, Error> {
         *self.broker_failure.lock().unwrap() = Some("broker HTTP request pending".into());
         *self.broker_status.lock().unwrap() = None;
+        let url = format!("{}{path}", self.route.broker_url.trim_end_matches('/'));
+        *self.proxy_fault.lock().unwrap() = None;
         let reply = self
             .http
-            .post(format!(
-                "{}{path}",
-                self.route.broker_url.trim_end_matches('/')
-            ))
+            .post(&url)
             .bearer_auth(bearer)
             .json(body)
             .send()
             .await
             .map_err(|error| {
                 *self.broker_failure.lock().unwrap() = Some(format!("transport: {error}"));
+                *self.proxy_fault.lock().unwrap() = proxy::request_fault(&url, &error);
                 tracing::info!(
                     path,
                     connect = error.is_connect(),
@@ -2159,9 +2175,10 @@ impl Client {
                 .hosted
                 .as_ref()
                 .is_some_and(|state| state.repository_routed || state.fleet_no_spill);
-        // Overflow machines are reached only through ssh. Without it the job
-        // must ask for one of the servers, which it reaches over TLS.
-        let allow_spill = allow_spill && (self.route.boat_only || ssh::find_ssh().is_some());
+        // Overflow machines are reached only through ssh. Without it, or behind a
+        // proxy, the job must ask for one of the servers, which it reaches over TLS.
+        let allow_spill =
+            allow_spill && (self.route.boat_only || Box::pin(ssh_reaches_overflow()).await);
         let route = job.hosted.as_ref().map_or("hosted", |state| {
             if state.repository_routed {
                 "repository_routed"
@@ -2417,6 +2434,10 @@ impl Client {
                 Ok(_) => tracing::info!(job_id = %id, attempt, "hosted connect succeeded"),
                 Err(failure) => {
                     self.wait_answers.lock().unwrap().observe(failure.error);
+                    self.proxy_fault
+                        .lock()
+                        .unwrap()
+                        .clone_from(&failure.proxy_fault);
                     tracing::info!(job_id = %id, attempt, code = failure.error.code(), step = failure.step,
                         cause = failure.host_reason.as_deref().unwrap_or(failure.error.code()),
                         host_reason = failure.host_reason.as_deref().unwrap_or(""), "hosted connect failed")
@@ -2469,7 +2490,7 @@ impl Client {
                 && matches!(&connected, Err(failure) if failure.error == Error::Connect)
                 && !state.run_sent()
                 && attempt < 2
-                && ssh::find_ssh().is_some()
+                && Box::pin(ssh_reaches_overflow()).await
             {
                 // The sandbox can't be reached, and nothing was sent to it. Its
                 // finish as lost retires it, and the job goes back into the line
@@ -3003,7 +3024,9 @@ impl Client {
             .await
             .unwrap_or_else(|_| Err(tls::ConnectFailure::at("timeout", Error::Connect)))
         } else {
-            tls::connect(id, lease, key, purpose).await
+            // On the heap, because placement nests deeply around it and a test's
+            // thread has 2 MiB of stack.
+            Box::pin(tls::connect(id, lease, key, purpose)).await
         }
     }
 }

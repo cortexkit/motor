@@ -219,6 +219,8 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 
 ### What it can reach
 
+On a company network, Remote Builds goes through the proxy from `HTTPS_PROXY` or from your computer's network settings (macOS and Windows). The proxy has to allow connections to CortexKit's broker and to the build servers, whose encrypted connections it can't inspect. Overflow sandboxes are then left out.
+
 From your computer, Remote Builds connects to:
 
 - **CortexKit's broker**, over HTTPS, signed in as your CortexKit account, to place every job. When a company network or an antivirus program inspects this connection, Remote Builds accepts its certificate if your computer's own certificate list has it.
@@ -521,6 +523,8 @@ The report turns unhealthy when background checks keep failing or haven't succee
 **`hosted_platform_unsupported` or `hosted_no_host_fits`.** The broker could not place the requested platform for your account, or no eligible host fits the requested size. These refusals happen before upload. The detail retains the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or fall back to SSH.
 
 **`ck motor run` is refused straight away.** Direct runs are off by default, and the refusal says so with `motor_direct_refused`. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
+
+**`hosted_connect_failed` or `hosted_broker_unreachable`, with a sentence about the proxy.** Nothing ran. The sentence says what your company's proxy did: it didn't answer, wants a sign-in, or refused a server. If it refused one, ask its administrator to allow the server and port that the sentence names.
 
 **The job waits a long time, then is refused with `queue_wait_exceeded`.** No machine became free within the queue wait (4 hours unless the request sets its own limit). Nothing ran, so you can submit it again. If the refusal includes a retry hint, wait that long first. If another of your jobs holds the same checkout, run the new job from a separate checkout.
 

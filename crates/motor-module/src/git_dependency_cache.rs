@@ -302,6 +302,11 @@ fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::R
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Git knows the proxy from the environment, not the one from the computer's
+    // settings. Git's own setting `http.proxy` still comes first.
+    if let Some(proxy) = crate::hosted::proxy::for_repository(url) {
+        command.env("https_proxy", proxy);
+    }
     let mut group = GitGroup::spawn(&mut command)?;
     let started = Instant::now();
     let failure = loop {

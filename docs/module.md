@@ -457,6 +457,15 @@ says `ssh could not be started`. Tests:
 `windows_ssh_comes_from_the_search_path_then_windows_then_git`,
 `a_missing_ssh_program_is_a_failed_connection_and_named_in_the_log`.
 
+Connections to the broker and to registered hosts go through the proxy that
+`cortexkit-tls` finds, and a dependency fetched with Git over HTTPS gets the same
+proxy in `https_proxy`. Private and loopback addresses are always reached directly.
+If the proxy fails, there is no direct attempt: the refusal ends with a sentence
+about the proxy. `ssh` isn't given the proxy, so behind one new jobs ask only for
+registered servers, as without `ssh`. Tests:
+`connections_go_through_the_proxy_and_its_refusal_is_a_sentence`,
+`no_proxy_for_everything_leaves_ssh_alone`.
+
 ### Retry hints on capacity refusals
 
 A job the runner refuses because its queue wait ran out
