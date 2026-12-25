@@ -19,9 +19,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   # The oldest core that `ck setup` and `ck upgrade` install this module on. An
-  # older one doesn't recognise the module as CortexKit's own on a new computer.
+  # older one can't place the macOS app.
   # The value goes into release-manifest.json, which can't hold a comment.
-  MOTOR_REQUIRES_CORE: '0.25.19'
+  MOTOR_REQUIRES_CORE: '0.25.36'
 
 jobs:
   verify:
@@ -228,7 +228,7 @@ jobs:
       - name: Make, sign and notarize the macOS app
         id: app
         if: runner.os == 'macOS'
-        uses: &macos-app cortexkit/commons/.github/actions/macos-module-app@497728736088ab56c4bf6018924f2a807612e3b4
+        uses: &macos-app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
         with:
           module-id: motor
           program: ${{ env.RELEASE_DIR }}/ck-motor
