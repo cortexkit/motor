@@ -287,3 +287,51 @@ async fn boat_host_full_stops_after_three_grants_or_the_queue_budget() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_unreachable_sandbox_is_settled_and_the_job_gets_another_machine() {
+    for cuts in [1, 10] {
+        let boat = Boat::new(0, false).await;
+        boat.connect_cuts.store(cuts, Ordering::SeqCst);
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            boat.config.clone(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let stream = motor.run(Harness::request(&repo)).unwrap();
+        let id = stream.job_id;
+        let (_, terminal) = records(stream).await;
+        assert_eq!(terminal.job_id, id);
+        let bookings = if cuts == 1 {
+            assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
+            assert_eq!(boat.runs.load(Ordering::SeqCst), 1);
+            2
+        } else {
+            assert_eq!(
+                terminal.outcome,
+                Outcome::RefusedBeforeStart {
+                    reason: RefusalReason::Unreachable
+                }
+            );
+            assert_eq!(terminal.ran, Some(motor_protocol::Ran::None));
+            assert_eq!(boat.runs.load(Ordering::SeqCst), 0);
+            3
+        };
+        let calls = boat.requests.lock().unwrap().clone();
+        let grants: Vec<_> = calls.iter().filter(|(p, _)| p == "/v1/leases").collect();
+        assert_eq!(grants.len(), bookings);
+        for (n, (_, grant)) in grants.iter().enumerate() {
+            let booking = grant["job_id"].as_str().unwrap();
+            let finish: Vec<_> = calls
+                .iter()
+                .filter(|(p, _)| p == &format!("/v1/leases/{booking}/finish"))
+                .collect();
+            assert_eq!(finish.len(), 1);
+            let ran = cuts == 1 && n == 1;
+            let outcome = if ran { "exit" } else { "lost" };
+            assert_eq!(finish[0].1["outcome"], outcome);
+        }
+    }
+}

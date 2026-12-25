@@ -29,6 +29,8 @@ pub(crate) struct Boat {
     pub reattach_unavailable: Arc<AtomicBool>,
     pub run_refusal: Arc<Mutex<Option<RunRefusal>>>,
     pub connect_host_full: Arc<AtomicUsize>,
+    /// How many of the next connections the sandbox closes without an answer.
+    pub connect_cuts: Arc<AtomicUsize>,
     pub fresh_no_capacity: Arc<AtomicUsize>,
     /// Hold result replay until CancelReply arrives on the separate delivery connection.
     pub attach_gate: tokio::sync::watch::Sender<bool>,
@@ -72,6 +74,8 @@ impl Boat {
         let refusal = run_refusal.clone();
         let connect_host_full = Arc::new(AtomicUsize::new(0));
         let host_full = connect_host_full.clone();
+        let connect_cuts = Arc::new(AtomicUsize::new(0));
+        let cut_connections = connect_cuts.clone();
         let ran = Arc::new(Mutex::new(std::collections::HashSet::<Uuid>::new()));
         let run_count = runs.clone();
         let attach_count = attaches.clone();
@@ -93,6 +97,7 @@ impl Boat {
                 let strict = strict.clone();
                 let refusal = refusal.clone();
                 let host_full = host_full.clone();
+                let cut_connections = cut_connections.clone();
                 let ran = ran.clone();
                 let frames = captured.clone();
                 let mut replay_gate = replay_gate.clone();
@@ -110,6 +115,12 @@ impl Boat {
                     else {
                         return;
                     };
+                    if cut_connections
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        return;
+                    }
                     let claims: Claims = serde_json::from_slice(
                         &base64::engine::general_purpose::URL_SAFE_NO_PAD
                             .decode(token.split('.').nth(1).unwrap())
@@ -429,6 +440,7 @@ impl Boat {
             reattach_unavailable,
             run_refusal,
             connect_host_full,
+            connect_cuts,
             fresh_no_capacity,
             attach_gate,
             attach_outcome,

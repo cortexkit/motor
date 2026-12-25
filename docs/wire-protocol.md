@@ -482,6 +482,12 @@ carries one `accepted`; `placement_wait` progress can follow it, and
 `cut_upload_without_proof_is_not_resubmitted`. See
 [Direct runs](module.md#direct-runs) for the full rule.
 
+A job also goes back to the queue when its overflow sandbox can't be reached
+before `run` is sent. `ck-motor` settles that booking as `lost`, which retires
+the sandbox, and makes a new booking. After three bookings the job is refused as
+`hosted_connect_failed`. Test:
+`an_unreachable_sandbox_is_settled_and_the_job_gets_another_machine`.
+
 7.5. A caller that disconnects detaches; the job keeps running and its history
 stays retrievable for 24 hours. Test: `cancelled_request_detaches_and_the_job_keeps_running`
 (`crates/motor-module/tests/it/detach.rs`).

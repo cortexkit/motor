@@ -1451,6 +1451,8 @@ enum RebookCause<'a> {
     /// The runner proved that an upload was cut before the command started.
     CutUpload,
     ConnectCapacity(&'a str),
+    /// The booked overflow sandbox could not be reached.
+    Unreachable(&'a str),
     RunnerFull(&'a str),
 }
 
@@ -2463,6 +2465,41 @@ impl Client {
                 self.wait_rebook(*provisioning_deadline, cut_off).await?;
                 continue 'lease_requests;
             }
+            if boat
+                && matches!(&connected, Err(failure) if failure.error == Error::Connect)
+                && !state.run_sent()
+                && attempt < 2
+                && ssh::find_ssh().is_some()
+            {
+                // The sandbox can't be reached, and nothing was sent to it. Its
+                // finish as lost retires it, and the job goes back into the line
+                // for any machine.
+                let settled = tokio::time::timeout_at(
+                    *provisioning_deadline,
+                    self.finish_never_ran(id, storage),
+                )
+                .await;
+                if !matches!(settled, Ok(Ok(())))
+                    || !storage
+                        .job(id)
+                        .and_then(|j| j.hosted)
+                        .is_some_and(|s| s.finish_done)
+                {
+                    return Err(Error::Connect);
+                }
+                self.rebook(
+                    id,
+                    &mut body,
+                    storage,
+                    true,
+                    RebookCause::Unreachable(&lease.placement.host),
+                )?;
+                self.progress
+                    .phase(motor_protocol::ProgressPhase::PlacementWait);
+                cut_off = Error::Connect;
+                self.wait_rebook(*provisioning_deadline, cut_off).await?;
+                continue 'lease_requests;
+            }
             if !boat
                 && matches!(&connected, Err(failure) if matches!(failure.error, Error::HostFull | Error::Capacity))
                 && !state.run_sent()
@@ -2684,6 +2721,9 @@ impl Client {
         if let RebookCause::ConnectCapacity(host) | RebookCause::RunnerFull(host) = cause {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 host, "hosted capacity refusal; re-booking");
+        } else if let RebookCause::Unreachable(host) = cause {
+            tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
+                host, "overflow machine unreachable; re-booking");
         } else {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 cause = if matches!(cause, RebookCause::CutUpload) { "cut upload" } else { "restart" },
