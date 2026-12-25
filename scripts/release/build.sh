@@ -65,9 +65,22 @@ case "$target" in
   aarch64-pc-windows-msvc) export CFLAGS="-Xclang -fmacro-prefix-map=${CARGO_HOME:?}=" ;;
 esac
 
+# Name, version and icon that Windows shows for the program. The package is made
+# for a build script, which this repository doesn't allow (scripts/no-build-scripts.py),
+# so its example writes the object file here.
+link=()
+if [[ -n "$suffix" ]]; then
+  cargo install cortexkit-windows-program-info --version =0.1.0 --locked \
+    --example object --root target/program-info
+  package=$(cargo pkgid -p motor-module)
+  target/program-info/bin/object ck-motor "Remote Builds" "${package##*[#@]}" "${target%%-*}" \
+    target/program-info/ck-motor.obj
+  link=(-C "link-arg=$(cygpath -am target/program-info/ck-motor.obj)")
+fi
+
 echo "building ck-motor for $target at $commit"
-cargo build --locked --release --target "$target" --config target/release-build.toml \
-  -p motor-module --bin ck-motor
+cargo rustc --locked --release --target "$target" --config target/release-build.toml \
+  -p motor-module --bin ck-motor -- ${link[@]+"${link[@]}"}
 if [[ "$(git rev-parse HEAD)" != "$commit" ]] || ! clean; then
   die "the checkout changed during the build"
 fi
@@ -81,6 +94,11 @@ version=$("$probe" --version) || die "the built program does not run"
 rm -f "$probe"
 [[ "$version" == *"($commit)" ]] || die "ck-motor does not name commit $commit: $version"
 echo "ck-motor --version: $version"
+
+if [[ -n "$suffix" ]]; then
+  shown=$(powershell -NoProfile -Command "(Get-Item '$built').VersionInfo.FileDescription" | tr -d '\r')
+  [[ "$shown" == "Remote Builds" ]] || die "Windows shows '$shown' as the program's name"
+fi
 
 "$python" scripts/release/build_paths.py check "$built"
 # A Mach-O debug map names object files on the build computer. Cargo can finish

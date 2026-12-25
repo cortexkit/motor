@@ -425,9 +425,9 @@ program.chmod(0o755)
             # Cargo would take these flags instead of the release's own.
             "RUSTFLAGS": None,
         })
-        self.assertEqual(trace["args"], ["build", "--locked", "--release", "--target", self.TARGET,
+        self.assertEqual(trace["args"], ["rustc", "--locked", "--release", "--target", self.TARGET,
                                          "--config", "target/release-build.toml",
-                                         "-p", "motor-module", "--bin", "ck-motor"])
+                                         "-p", "motor-module", "--bin", "ck-motor", "--"])
         config = tomllib.loads((self.root / "target/release-build.toml").read_text())
         self.assertIn(f"--remap-path-prefix={self.root.resolve()}=/motor",
                       config["target"][self.TARGET]["rustflags"])
