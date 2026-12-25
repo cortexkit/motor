@@ -373,16 +373,20 @@ fn closed_account_removes_disks_and_replay_once_job_and_client_end() {
     runtime.host.lock().unwrap().close(run_id).unwrap();
     {
         let mut host = runtime.host.lock().unwrap();
-        assert!(host.account_busy(SUBJECT));
+        assert!(host.account_busy(SUBJECT, ended + 1));
         assert!(host.removals_due(ended + 1).unwrap().is_empty());
+        // A client that never hangs up holds the deletion back for an hour only.
+        let silent = ended + crate::closure::CLOSED_ACCOUNT_CLIENT_MS;
+        assert!(host.removals_due(silent - 1).unwrap().is_empty());
+        assert_eq!(host.removals_due(silent).unwrap(), [SUBJECT]);
         host.close(attach_id).unwrap();
-        assert!(!host.account_busy(SUBJECT));
+        assert!(!host.account_busy(SUBJECT, ended + 1));
         // A connection setup for one of the account's jobs also holds removal back.
         host.prelude(JOB3, true);
-        assert!(host.account_busy(SUBJECT));
+        assert!(host.account_busy(SUBJECT, ended + 1));
         assert!(host.removals_due(ended + 1).unwrap().is_empty());
         host.prelude(JOB3, false);
-        assert!(!host.account_busy(SUBJECT));
+        assert!(!host.account_busy(SUBJECT, ended + 1));
     }
 
     // Everything is due immediately after the last client disconnects, long
@@ -507,7 +511,11 @@ async fn closed_account_waits_for_connected_result_reader_and_deletes_after_disc
 
         // The client has its result on the wire but has not closed the socket:
         // its connection is still open on the host, so nothing may be removed.
-        assert!(runtime.host.lock().unwrap().account_busy(SUBJECT));
+        assert!(runtime
+            .host
+            .lock()
+            .unwrap()
+            .account_busy(SUBJECT, unix_ms()));
         assert!(runtime
             .host
             .lock()
@@ -526,7 +534,7 @@ async fn closed_account_waits_for_connected_result_reader_and_deletes_after_disc
         drop(client);
         server_task.await.unwrap().unwrap();
         let host = runtime.host.lock().unwrap();
-        assert!(!host.account_busy(SUBJECT));
+        assert!(!host.account_busy(SUBJECT, unix_ms()));
     })
     .await
     .expect("client disconnect released the account");

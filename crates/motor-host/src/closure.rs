@@ -38,6 +38,10 @@ pub const REMOVAL_OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
 /// 30 days of closure; the helper deletes quarantined data 7 days after
 /// removal, so removal must happen well before day 23.
 pub const TENANT_REMOVAL_OVERDUE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// How long after a closed account's job ended a client still connected to it
+/// holds back the deletion. An hour is enough to receive the largest result
+/// over a slow line.
+pub const CLOSED_ACCOUNT_CLIENT_MS: u64 = 60 * 60 * 1000;
 /// The first retry of a failed removal waits this long; each further failure
 /// doubles the wait up to `REMOVAL_RETRY_MAX_MS`.
 pub const REMOVAL_RETRY_MS: u64 = 60 * 1000;
@@ -375,7 +379,7 @@ impl Host {
                 .leases
                 .open()
                 .any(|(_, lease)| lease.claims.sub == subject)
-            || self.account_busy(subject)
+            || self.account_busy(subject, now_ms)
         {
             return false;
         }

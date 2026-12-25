@@ -1461,7 +1461,8 @@ may stay connected or reconnect while it runs. Once every lease of the account
 has ended, every execution of the account has ended, and no client connection
 or connection setup for one of its jobs is open, the host deletes the account's
 checkout disks, warm copies and retained replay output at once; nothing is kept
-for a later fetch. (For accounts that are not closed, finished job results stay
+for a later fetch. A client that stays connected holds the deletion back for at
+most an hour after its job ended. (For accounts that are not closed, finished job results stay
 fetchable for 24 hours as before.) The host stops advertising deleted disks as
 warm. Attached, queued, or recovering disks wait until idle. Quarantined disks
 are also deleted. Deleted disks do not go into quarantine. Failed deletions use

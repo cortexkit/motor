@@ -1446,23 +1446,34 @@ impl Host {
     }
     /// A client connection or a connection setup for one of `subject`'s per-job
     /// executions is still open. A finished job's client may still be reading
-    /// the result from the host, which must not be cut off. Only live entries
-    /// are consulted, never retained job history.
-    pub(crate) fn account_busy(&self, subject: &str) -> bool {
-        let belongs_to_subject = |job: &str| {
+    /// the result from the host, which must not be cut off. A client that never
+    /// asks for anything, or never hangs up, counts only until
+    /// `CLOSED_ACCOUNT_CLIENT_MS` after its job ended, so that it can't hold
+    /// back the account's deletion. Only live entries are consulted, never
+    /// retained job history.
+    pub(crate) fn account_busy(&self, subject: &str, now_ms: u64) -> bool {
+        let holds_back = |job: &str| {
             self.snapshot
                 .per_job
                 .executions
                 .get(job)
                 .is_some_and(|e| e.claims.sub == subject)
+                && self
+                    .snapshot
+                    .leases
+                    .get(job)
+                    .and_then(|lease| lease.ended_at_ms)
+                    .is_none_or(|end| {
+                        now_ms.saturating_sub(end) < crate::closure::CLOSED_ACCOUNT_CLIENT_MS
+                    })
         };
         self.connections
             .iter()
-            .any(|connection| belongs_to_subject(&connection.job))
+            .any(|connection| holds_back(&connection.job))
             || self
                 .live
                 .iter()
-                .any(|(job, live)| live.preludes > 0 && belongs_to_subject(job))
+                .any(|(job, live)| live.preludes > 0 && holds_back(job))
     }
     fn tenant_idle(&self, tenant: &str) -> bool {
         let Some(live) = self.live.get(tenant) else {
