@@ -289,9 +289,6 @@ pub struct Host {
     pub(crate) stopping: std::collections::BTreeSet<String>,
     /// When the next billing-record retention pass is due; see `retention_tick`.
     pub(crate) retention_due_ms: u64,
-    /// For a closed account, one of its jobs whose results are still kept for
-    /// reattaches; see `removals_due`.
-    pub(crate) removal_waits_on: BTreeMap<String, String>,
     storage: advertise::StorageLatch,
     /// The capacity file as last read, `None` while it is missing or invalid.
     capacity: Option<crate::capacity::Capacity>,
@@ -357,7 +354,6 @@ impl Host {
             provider_managed: false,
             stopping: Default::default(),
             retention_due_ms: 0,
-            removal_waits_on: BTreeMap::new(),
             storage: Default::default(),
             capacity: None,
             advert: BTreeMap::new(),
@@ -1447,6 +1443,26 @@ impl Host {
                     .get(&connection.job)
                     .is_some_and(|lease| lease.tenant == tenant)
             })
+    }
+    /// A client connection or a connection setup for one of `subject`'s per-job
+    /// executions is still open. A finished job's client may still be reading
+    /// the result from the host, which must not be cut off. Only live entries
+    /// are consulted, never retained job history.
+    pub(crate) fn account_busy(&self, subject: &str) -> bool {
+        let belongs_to_subject = |job: &str| {
+            self.snapshot
+                .per_job
+                .executions
+                .get(job)
+                .is_some_and(|e| e.claims.sub == subject)
+        };
+        self.connections
+            .iter()
+            .any(|connection| belongs_to_subject(&connection.job))
+            || self
+                .live
+                .iter()
+                .any(|(job, live)| live.preludes > 0 && belongs_to_subject(job))
     }
     fn tenant_idle(&self, tenant: &str) -> bool {
         let Some(live) = self.live.get(tenant) else {

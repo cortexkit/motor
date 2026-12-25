@@ -1,6 +1,8 @@
 //! Closed customer accounts: the broker lists them, the host stops admitting
-//! their jobs, and once their last job has drained it has the VM helper
-//! remove the shared tenant or delete the account's per-job checkout disks.
+//! their new jobs, and once an account's jobs and client connections have
+//! drained (for shared tenants, after also keeping the runner's retention)
+//! removes the shared tenant or deletes the account's per-job checkout disks
+//! and kept replay output.
 //!
 //! The broker's heartbeat reply lists erasure orders and other closed
 //! subjects (`acct:<ULID>` or `org:<ULID>`) in `closed_subjects`. An older
@@ -15,18 +17,27 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-/// How long after a closed tenant's last job ended the host waits before
-/// removing it: the runner keeps a finished job's record and output this long
-/// (motor-runner's `RETENTION_MS`), so a client can still fetch its result.
+/// How long after a shared tenant's last job ended the host waits before
+/// removing it: the runner inside the tenant VM keeps a finished job's record
+/// and output this long (motor-runner's `RETENTION_MS`), and the host still
+/// fetches terminals it has not observed yet from that runner after a lease
+/// ends. Per-job accounts do not wait: their replay is on the host and is
+/// erased once no job, lease or client connection of theirs is open.
 pub const RUNNER_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-/// A removal still pending this long after the account closed is logged once
-/// as an overdue error, and every failed attempt after it as an error too.
-/// The public privacy page promises the tenant disk is deleted within 30 days
-/// of closure; the helper deletes quarantined data 7 days after removal, so
-/// removal must happen well before day 23.
-pub const REMOVAL_OVERDUE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// A per-job account's removal still pending this long after closure is
+/// logged once as an overdue error, and every failed attempt after it as an
+/// error too. Removal otherwise starts as soon as jobs, leases and client
+/// connections end; 24 hours leaves room for a job that runs for hours.
+pub const REMOVAL_OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
+/// A shared tenant's removal still pending this long after closure is logged
+/// once as an overdue error, and every failed attempt after it as an error
+/// too. Shared tenants keep `RUNNER_RETENTION_MS` for their runner's own
+/// state. The public privacy page promises the tenant disk is deleted within
+/// 30 days of closure; the helper deletes quarantined data 7 days after
+/// removal, so removal must happen well before day 23.
+pub const TENANT_REMOVAL_OVERDUE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The first retry of a failed removal waits this long; each further failure
 /// doubles the wait up to `REMOVAL_RETRY_MAX_MS`.
 pub const REMOVAL_RETRY_MS: u64 = 60 * 1000;
@@ -289,33 +300,24 @@ impl Host {
             .is_some_and(|c| c.removed_ms.is_some())
     }
     /// Closures ready for removal, excluding those backing off after failure.
-    /// Also logs, once, removals still pending after `REMOVAL_OVERDUE_MS`.
+    /// Also logs, once, removals still pending past their mode's overdue limit
+    /// (`REMOVAL_OVERDUE_MS` for per-job accounts, `TENANT_REMOVAL_OVERDUE_MS`
+    /// for shared tenants).
     pub fn removals_due(&mut self, now_ms: u64) -> Result<Vec<String>, Error> {
         let mut overdue = Vec::new();
         let mut due = Vec::new();
-        let mut waits_on = BTreeMap::new();
         let per_job = matches!(self.settings, HostSettings::PerJob(_));
         for (tenant, closed) in self.snapshot.closed.open() {
             if per_job != account_closure_key(tenant) {
                 continue;
             }
-            if now_ms.saturating_sub(closed.since_ms) >= REMOVAL_OVERDUE_MS
-                && !closed.overdue_logged
-            {
+            let overdue_after = if per_job {
+                REMOVAL_OVERDUE_MS
+            } else {
+                TENANT_REMOVAL_OVERDUE_MS
+            };
+            if now_ms.saturating_sub(closed.since_ms) >= overdue_after && !closed.overdue_logged {
                 overdue.push(tenant.clone());
-            }
-            // An account waits a day after its last job. As long as the job
-            // found before still holds it back, look at no other lease: this
-            // runs on every tick, and the host keeps thousands of them.
-            if per_job {
-                let waiting = self
-                    .removal_waits_on
-                    .get(tenant)
-                    .filter(|job| self.results_kept(job, tenant, now_ms));
-                if let Some(job) = waiting {
-                    waits_on.insert(tenant.clone(), job.clone());
-                    continue;
-                }
             }
             if now_ms >= closed.retry_at_ms
                 && if per_job {
@@ -325,18 +327,8 @@ impl Host {
                 }
             {
                 due.push(tenant.clone());
-            } else if per_job {
-                if let Some(job) = self
-                    .snapshot
-                    .leases
-                    .keys()
-                    .find(|job| self.results_kept(job, tenant, now_ms))
-                {
-                    waits_on.insert(tenant.clone(), job.clone());
-                }
             }
         }
-        self.removal_waits_on = waits_on;
         if !overdue.is_empty() {
             let mut next = self.snapshot.clone();
             for tenant in &overdue {
@@ -360,17 +352,11 @@ impl Host {
         Ok(due)
     }
 
-    /// Whether this job of `subject` ended so recently that its results must
-    /// stay attachable, which alone rules out removing the account.
-    fn results_kept(&self, job: &str, subject: &str, now_ms: u64) -> bool {
-        self.snapshot.leases.get(job).is_some_and(|lease| {
-            lease.claims.sub == subject
-                && lease
-                    .ended_at_ms
-                    .is_some_and(|end| now_ms.saturating_sub(end) < RUNNER_RETENTION_MS)
-        })
-    }
-
+    /// Whether a closed per-job account's data can be removed now: no
+    /// unfinished execution, no open lease, no open client connection or
+    /// connection setup, and its pending checkout disks idle or all deleted.
+    /// Only open leases and open executions are scanned so a closed account
+    /// waiting on a long job never scans the day's retained records per tick.
     pub(crate) fn account_removal_ready(&self, subject: &str, now_ms: u64) -> bool {
         if self
             .snapshot
@@ -383,20 +369,15 @@ impl Host {
                 .executions
                 .open()
                 .any(|(_, e)| e.claims.sub == subject && !e.ended)
+            // `open` holds only leases whose state is not Ended.
+            || self
+                .snapshot
+                .leases
+                .open()
+                .any(|(_, lease)| lease.claims.sub == subject)
+            || self.account_busy(subject)
         {
             return false;
-        }
-        let mut last_end = None;
-        for lease in self
-            .snapshot
-            .leases
-            .values()
-            .filter(|l| l.claims.sub == subject)
-        {
-            if lease.state != LeaseState::Ended {
-                return false;
-            }
-            last_end = last_end.max(lease.ended_at_ms);
         }
         let disks = || {
             self.snapshot
@@ -405,15 +386,8 @@ impl Host {
                 .values()
                 .filter(|d| d.sub == subject)
         };
-        // Keep results attachable for a day; use disk recency when no lease end survives.
-        let anchor = last_end.or_else(|| {
-            disks()
-                .filter_map(|d| d.storage.as_ref().map(|s| s.last_used_ms))
-                .max()
-        });
-        anchor.is_none_or(|end| now_ms.saturating_sub(end) >= RUNNER_RETENTION_MS)
-            && (disks().any(|d| d.workspace_deletion_pending() && d.workspace_deletion_idle())
-                || !disks().any(|d| d.workspace_deletion_pending()))
+        disks().any(|d| d.workspace_deletion_pending() && d.workspace_deletion_idle())
+            || !disks().any(|d| d.workspace_deletion_pending())
     }
 
     /// The removal conditions other than backoff; rechecked under the
@@ -444,7 +418,12 @@ impl Host {
             .saturating_mul(1 << closed.attempts.saturating_sub(1).min(20))
             .min(REMOVAL_RETRY_MAX_MS);
         closed.retry_at_ms = now_ms.saturating_add(wait);
-        let overdue = now_ms.saturating_sub(closed.since_ms) >= REMOVAL_OVERDUE_MS;
+        let overdue_after = if account_closure_key(tenant) {
+            REMOVAL_OVERDUE_MS
+        } else {
+            TENANT_REMOVAL_OVERDUE_MS
+        };
+        let overdue = now_ms.saturating_sub(closed.since_ms) >= overdue_after;
         if account_closure_key(tenant) {
             if overdue {
                 tracing::error!(subject = tenant, attempts = closed.attempts, error, retry_in_ms = wait,

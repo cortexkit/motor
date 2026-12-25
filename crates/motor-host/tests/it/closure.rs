@@ -1,7 +1,7 @@
 use super::billing::{end, started, terminal};
 use super::*;
 use anyhow::{bail, Result};
-use motor_host::closure::{closed_subjects, REMOVAL_OVERDUE_MS, RUNNER_RETENTION_MS};
+use motor_host::closure::{closed_subjects, RUNNER_RETENTION_MS, TENANT_REMOVAL_OVERDUE_MS};
 use motor_host::state::{Error, Refusal};
 use motor_host::{helper::Control, server::Runtime};
 use serde_json::{json, Value};
@@ -271,6 +271,7 @@ fn cloud_closure_reply_closes_the_closed_accounts_tenant_and_not_the_open_one() 
 
 #[test]
 fn failed_removal_backs_off_retries_and_is_logged_overdue_once_after_seven_days() {
+    assert_eq!(TENANT_REMOVAL_OVERDUE_MS, 7 * 24 * 60 * 60 * 1000);
     let mut h = host();
     h.close_subjects(&[sub()], MS).unwrap();
     let helper = Arc::new(Helper::default());
@@ -287,7 +288,7 @@ fn failed_removal_backs_off_retries_and_is_logged_overdue_once_after_seven_days(
         assert_eq!(h.removals_due(MS + 60_000).unwrap(), vec!["tenant"]);
     }
     runtime.remove_closed("tenant", MS + 60_000);
-    let late = MS + REMOVAL_OVERDUE_MS;
+    let late = MS + TENANT_REMOVAL_OVERDUE_MS;
     {
         let mut h = runtime.host.lock().unwrap();
         // The second failure waits twice as long.

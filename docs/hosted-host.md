@@ -1456,14 +1456,20 @@ attempt logs `tenant_removal_failed_overdue` as an error.
 Logs: `tenant_account_closed`, `tenant_removed` (with the quarantine folder).
 
 **One VM per job.** The host records every reported closure and refuses new
-`Run` claims for the account. Matching `Attach` claims can still collect
-existing results during retention. Once all executions have ended, the host
-deletes the account's checkout disks and retained replay output 24 hours after
-its last job ended. The host stops advertising deleted disks as warm. Attached,
-queued, or recovering disks wait until idle. Quarantined disks are also
-deleted. Deleted disks do not go into quarantine. Failed deletions use the
-same retry backoff and overdue alarm as tenant removal. Ordinary low-disk
-eviction still runs independently.
+`Run` claims for the account. A running job goes on to its end, and its client
+may stay connected or reconnect while it runs. Once every lease of the account
+has ended, every execution of the account has ended, and no client connection
+or connection setup for one of its jobs is open, the host deletes the account's
+checkout disks, warm copies and retained replay output at once; nothing is kept
+for a later fetch. (For accounts that are not closed, finished job results stay
+fetchable for 24 hours as before.) The host stops advertising deleted disks as
+warm. Attached, queued, or recovering disks wait until idle. Quarantined disks
+are also deleted. Deleted disks do not go into quarantine. Failed deletions use
+the same retry backoff as tenant removal (one minute doubling to six hours).
+A removal still pending 24 hours after the closure logs `tenant_removal_overdue`
+once as an error, and each later failed attempt logs `tenant_removal_failed_overdue`
+as an error (shared tenants keep their 7-day limit). Ordinary low-disk eviction
+still runs independently.
 
 **By hand.** With both services stopped, as for `switch-image`:
 

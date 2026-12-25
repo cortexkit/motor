@@ -1,5 +1,5 @@
 use super::*;
-use crate::closure::{closed_subjects, REMOVAL_OVERDUE_MS, REMOVAL_RETRY_MS, RUNNER_RETENTION_MS};
+use crate::closure::{closed_subjects, REMOVAL_OVERDUE_MS, REMOVAL_RETRY_MS};
 use crate::state::{Admission, Refusal};
 use crate::store::SqliteJournal;
 use std::collections::BTreeSet;
@@ -26,13 +26,15 @@ fn sample_at(host: &mut Host, at_ms: u64) {
 fn park(host: &mut Host, c: Claims, at: u64, quarantined: bool) -> String {
     let job = c.jti.clone();
     sample_at(host, at);
-    host.claim(c, at).unwrap();
+    let id = host.claim(c, at).unwrap().0;
     if quarantined {
         host.begin_job_boot_at(&job, at).unwrap().unwrap();
     }
     host.job_refused(&job, refusal(&job, "cancelled", "cancelled"), at)
         .unwrap();
     host.job_stopped_at(&job, quarantined, at).unwrap();
+    // A parked job has finished and its caller has gone.
+    host.close(id).unwrap();
     host.snapshot.per_job.executions[&job].disk_id.clone()
 }
 
@@ -137,9 +139,9 @@ fn closed_account_replay_is_erased_without_broker_usage_acceptance() {
     let (runtime, _, storage) = fixture();
     let now = unix_ms();
     let listed = BTreeSet::from([SUBJECT.into()]);
-    {
+    let (disk, attach_id) = {
         let mut host = runtime.host.lock().unwrap();
-        park(&mut host, claims(JOB), now, false);
+        let disk = park(&mut host, claims(JOB), now, false);
         let mut other = claims(JOB2);
         other.sub = OTHER.into();
         park(&mut host, other, now, false);
@@ -151,7 +153,11 @@ fn closed_account_replay_is_erased_without_broker_usage_acceptance() {
             .outbox
             .iter()
             .any(|r| r.job.as_deref() == Some(JOB)));
-    }
+        let mut attach = claims(JOB);
+        attach.purpose = Purpose::Attach;
+        let (attach_id, _) = host.claim(attach, now).unwrap();
+        (disk, attach_id)
+    };
     let stream = runtime.job_stream(JOB).unwrap();
     assert!(stream.with_store(|store| Ok(store.ended())).unwrap());
     assert!(runtime
@@ -159,10 +165,17 @@ fn closed_account_replay_is_erased_without_broker_usage_acceptance() {
         .unwrap()
         .with_store(|store| Ok(store.ended()))
         .unwrap());
-    let due = now + RUNNER_RETENTION_MS;
-    runtime.remove_closed_account(SUBJECT, due - 1);
-    assert!(crate::replay::present(storage.root.path(), JOB).unwrap());
-    assert!(runtime.host.lock().unwrap().closed_gone(&listed).is_empty());
+
+    // A client still attached to the finished job holds removal back.
+    runtime.remove_closed_account(SUBJECT, now);
+    {
+        let host = runtime.host.lock().unwrap();
+        assert_eq!(host.snapshot.closed[SUBJECT].attempts, 0);
+        assert!(!host.snapshot.per_job.disks[&disk].deleted);
+        assert!(crate::replay::present(storage.root.path(), JOB).unwrap());
+        assert!(host.closed_gone(&listed).is_empty());
+    }
+    runtime.host.lock().unwrap().close(attach_id).unwrap();
 
     // An unexpected entry prevents the directory from being removed. The
     // failed cleanup must not confirm erasure even after the checkout is gone.
@@ -173,19 +186,19 @@ fn closed_account_replay_is_erased_without_broker_usage_acceptance() {
         .join(JOB)
         .join("unexpected");
     std::fs::write(&unexpected, b"retained").unwrap();
-    runtime.remove_closed_account(SUBJECT, due);
+    runtime.remove_closed_account(SUBJECT, now);
     {
         let host = runtime.host.lock().unwrap();
         assert_eq!(host.snapshot.closed[SUBJECT].attempts, 1);
         assert!(!host
-            .heartbeat_unlogged(due, 0, true)
+            .heartbeat_unlogged(now, 0, true)
             .warm
             .iter()
             .any(|w| w.tenant == SUBJECT));
         assert!(host.closed_gone(&listed).is_empty());
     }
     std::fs::remove_file(unexpected).unwrap();
-    runtime.remove_closed_account(SUBJECT, due + REMOVAL_RETRY_MS);
+    runtime.remove_closed_account(SUBJECT, now + REMOVAL_RETRY_MS);
     assert!(!crate::replay::present(storage.root.path(), JOB).unwrap());
     assert!(crate::replay::present(storage.root.path(), JOB2).unwrap());
     assert!(stream.with_store(|_| Ok(())).is_err());
@@ -202,29 +215,30 @@ fn closed_account_replay_is_erased_without_broker_usage_acceptance() {
 }
 
 #[test]
-fn tick_deletes_only_idle_checkout_disks_of_the_closed_account_after_retention() {
+fn tick_deletes_idle_checkout_disks_of_closed_account_once_jobs_end() {
     let (runtime, fake, _) = fixture();
     let now = unix_ms();
-    let (quarantined, latest, open) = {
+    let (quarantined, latest, open, run_id) = {
         let mut host = runtime.host.lock().unwrap();
-        let quarantined = park(&mut host, claims(JOB), now - RUNNER_RETENTION_MS, true);
+        let quarantined = park(&mut host, claims(JOB), now, true);
         assert!(host.snapshot.per_job.disks[&quarantined].quarantined);
         let mut other = claims(JOB2);
         other.sub = OTHER.into();
         let open = park(&mut host, other, now, false);
         let mut running = claims(JOB3);
         running.workspace_key_hash = Some(motor_lease::base64url(&[6; 32]));
-        let id = host.claim(running, now).unwrap().0;
+        sample_at(&mut host, now);
+        let run_id = host.claim(running, now).unwrap().0;
         host.begin_job_boot_at(JOB3, now).unwrap().unwrap();
         host.job_runner_hello(JOB3).unwrap();
-        host.delivered(id).unwrap();
+        host.delivered(run_id).unwrap();
         host.job_started(JOB3, now).unwrap();
         let latest = host.snapshot.per_job.executions[JOB3].disk_id.clone();
         report(&mut host, now);
         assert!(host
             .closed_gone(&BTreeSet::from([SUBJECT.into()]))
             .is_empty());
-        (quarantined, latest, open)
+        (quarantined, latest, open, run_id)
     };
     runtime.start_removals(now).unwrap();
     assert!(runtime.removal_workers.lock().unwrap().is_empty());
@@ -236,47 +250,308 @@ fn tick_deletes_only_idle_checkout_disks_of_the_closed_account_after_retention()
         host.receive_terminal(JOB3, terminal, ended).unwrap();
         host.job_stopped_at(JOB3, false, ended).unwrap();
         assert_eq!(host.snapshot.leases[JOB3].ended_at_ms, Some(ended));
+        // The job has ended, but its client connection is still open.
+        assert!(host.removals_due(ended).unwrap().is_empty());
+        host.close(run_id).unwrap();
     }
-    runtime.tick(ended + RUNNER_RETENTION_MS - 1).unwrap();
-    assert!(runtime.removal_workers.lock().unwrap().is_empty());
-    assert!(deletions(&fake).is_empty());
-    let due = ended + RUNNER_RETENTION_MS;
+    assert_eq!(
+        runtime.host.lock().unwrap().removals_due(ended).unwrap(),
+        [SUBJECT]
+    );
     assert_eq!(
         runtime
             .host
             .lock()
             .unwrap()
-            .heartbeat_unlogged(due, 0, true)
+            .heartbeat_unlogged(ended, 0, true)
             .warm
             .len(),
         3
     );
-    runtime.tick(due).unwrap();
+    runtime.tick(ended).unwrap();
     wait_for_worker(&runtime);
     let mut expected = [quarantined.clone(), latest.clone()];
     expected.sort();
     assert_eq!(deletions(&fake), expected);
     let mut host = runtime.host.lock().unwrap();
-    assert_eq!(host.snapshot.closed[SUBJECT].removed_ms, Some(due));
+    assert_eq!(host.snapshot.closed[SUBJECT].removed_ms, Some(ended));
     assert!(host.snapshot.closed[SUBJECT].quarantine.is_none());
     for disk in [&quarantined, &latest] {
         assert!(host.snapshot.per_job.disks[disk].deleted);
         assert!(!host.snapshot.per_job.disks[disk].quarantined);
     }
     assert!(!host.snapshot.per_job.disks[&open].deleted);
-    let warm = host.heartbeat_unlogged(due, 0, true).warm;
+    let warm = host.heartbeat_unlogged(ended, 0, true).warm;
     assert_eq!(warm.len(), 1);
     assert_eq!(warm[0].vm, open);
-    host.prune_retention(due + 365 * RUNNER_RETENTION_MS)
+    host.prune_retention(ended + 365 * 24 * 60 * 60 * 1000)
         .unwrap();
     assert!(host.is_closed(SUBJECT));
+}
+
+#[test]
+fn closed_account_removes_disks_and_replay_once_job_and_client_end() {
+    let (runtime, fake, storage) = fixture();
+    let now = unix_ms();
+    let listed = BTreeSet::from([SUBJECT.into()]);
+    let (warm_disk, running_disk, run_id, attach_c) = {
+        let mut host = runtime.host.lock().unwrap();
+        let warm_disk = park(&mut host, claims(JOB), now, false);
+        let mut running = claims(JOB3);
+        running.workspace_key_hash = Some(motor_lease::base64url(&[6; 32]));
+        sample_at(&mut host, now);
+        let (run_id, _) = host.claim(running.clone(), now).unwrap();
+        host.begin_job_boot_at(JOB3, now).unwrap().unwrap();
+        host.job_runner_hello(JOB3).unwrap();
+        host.delivered(run_id).unwrap();
+        host.job_started(JOB3, now).unwrap();
+        let running_disk = host.snapshot.per_job.executions[JOB3].disk_id.clone();
+        let mut attach_c = running;
+        attach_c.purpose = Purpose::Attach;
+        report(&mut host, now);
+        (warm_disk, running_disk, run_id, attach_c)
+    };
+    assert_ne!(warm_disk, running_disk);
+    let other_disk = {
+        let mut host = runtime.host.lock().unwrap();
+        let mut other = claims(JOB2);
+        other.sub = OTHER.into();
+        park(&mut host, other, now, false)
+    };
+    assert!(runtime
+        .job_stream(JOB)
+        .unwrap()
+        .with_store(|store| Ok(store.ended()))
+        .unwrap());
+    assert!(crate::replay::present(storage.root.path(), JOB).unwrap());
+
+    // A running job of a closed account goes on to its end.
+    assert!(runtime
+        .host
+        .lock()
+        .unwrap()
+        .removals_due(now + 3 * 60 * 60 * 1000)
+        .unwrap()
+        .is_empty());
+    runtime.start_removals(now).unwrap();
+    assert!(runtime.removal_workers.lock().unwrap().is_empty());
+    assert!(deletions(&fake).is_empty());
+
+    let ended = now + 5_000;
+    let attach_id = {
+        let mut host = runtime.host.lock().unwrap();
+        let terminal = json!({"type":"terminal","job_id":JOB3,"outcome":{"type":"exit","code":0},"wall_ms":5000,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,"workspace_changes":null});
+        host.receive_terminal(JOB3, terminal, ended).unwrap();
+        host.job_stopped_at(JOB3, false, ended).unwrap();
+        assert_eq!(
+            host.snapshot.leases[JOB3].state,
+            crate::state::LeaseState::Ended
+        );
+        assert!(host.snapshot.per_job.executions[JOB3].ended);
+        host.claim(attach_c, ended).unwrap().0
+    };
+    assert!(runtime
+        .job_stream(JOB3)
+        .unwrap()
+        .with_store(|store| Ok(store.ended()))
+        .unwrap());
+    assert!(crate::replay::present(storage.root.path(), JOB3).unwrap());
+
+    // The job has ended, but clients are still connected to its result.
+    assert!(runtime
+        .host
+        .lock()
+        .unwrap()
+        .removals_due(ended)
+        .unwrap()
+        .is_empty());
+    runtime.start_removals(ended).unwrap();
+    assert!(runtime.removal_workers.lock().unwrap().is_empty());
+    assert!(deletions(&fake).is_empty());
+    assert!(runtime.host.lock().unwrap().closed_gone(&listed).is_empty());
+
+    runtime.host.lock().unwrap().close(run_id).unwrap();
+    {
+        let mut host = runtime.host.lock().unwrap();
+        assert!(host.account_busy(SUBJECT));
+        assert!(host.removals_due(ended + 1).unwrap().is_empty());
+        host.close(attach_id).unwrap();
+        assert!(!host.account_busy(SUBJECT));
+        // A connection setup for one of the account's jobs also holds removal back.
+        host.prelude(JOB3, true);
+        assert!(host.account_busy(SUBJECT));
+        assert!(host.removals_due(ended + 1).unwrap().is_empty());
+        host.prelude(JOB3, false);
+        assert!(!host.account_busy(SUBJECT));
+    }
+
+    // Everything is due immediately after the last client disconnects, long
+    // before any retention period, and `closed_gone` waits for the deletion.
+    let due = ended + 1;
+    {
+        let mut host = runtime.host.lock().unwrap();
+        assert!(!host.is_removed(SUBJECT));
+        assert!(host.closed_gone(&listed).is_empty());
+        assert_eq!(host.removals_due(due).unwrap(), [SUBJECT]);
+    }
+    runtime.tick(due).unwrap();
+    wait_for_worker(&runtime);
+
+    let mut expected_disks = [warm_disk.clone(), running_disk.clone()];
+    expected_disks.sort();
+    let mut deleted = deletions(&fake);
+    deleted.sort();
+    assert_eq!(deleted, expected_disks);
+    assert!(!crate::replay::present(storage.root.path(), JOB).unwrap());
+    assert!(!crate::replay::present(storage.root.path(), JOB3).unwrap());
+    assert!(crate::replay::present(storage.root.path(), JOB2).unwrap());
+
+    let mut host = runtime.host.lock().unwrap();
+    assert!(host.is_removed(SUBJECT));
+    assert_eq!(host.snapshot.closed[SUBJECT].removed_ms, Some(due));
+    assert!(host.snapshot.closed[SUBJECT].quarantine.is_none());
+    assert!(host.snapshot.per_job.disks[&warm_disk].deleted);
+    assert!(host.snapshot.per_job.disks[&running_disk].deleted);
+    assert!(!host.snapshot.per_job.disks[&other_disk].deleted);
+    assert_eq!(host.closed_gone(&listed), [SUBJECT]);
+    assert!(host
+        .removals_due(due + 365 * 24 * 60 * 60 * 1000)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn closed_account_waits_for_connected_result_reader_and_deletes_after_disconnect() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use motor_lease::{Jwks, JwksKey, RequesterJwk};
+
+    let (runtime, fake, storage) = fixture();
+    let now = unix_ms();
+    let listed = BTreeSet::from([SUBJECT.into()]);
+    let mut job_c = claims(JOB);
+    job_c.mem_mib = 16384;
+    job_c.mem_burst_mib = Some(8192);
+    let disk = {
+        let mut host = runtime.host.lock().unwrap();
+        host.record_host_resources(HostResources {
+            at_ms: now,
+            job_vm_headroom_mib: u64::MAX,
+            available_mem_mib: 100_000,
+            vcpu_ceiling: 2,
+            permit_budget: 4,
+        });
+        let run_id = host.claim(job_c.clone(), now).unwrap().0;
+        host.begin_job_boot_at(JOB, now).unwrap().unwrap();
+        host.job_refused(JOB, refusal(JOB, "cancelled", "cancelled"), now)
+            .unwrap();
+        host.job_stopped_at(JOB, false, now).unwrap();
+        host.close(run_id).unwrap();
+        report(&mut host, now);
+        host.snapshot.per_job.executions[JOB].disk_id.clone()
+    };
+    assert!(runtime
+        .job_stream(JOB)
+        .unwrap()
+        .with_store(|store| Ok(store.ended()))
+        .unwrap());
+    assert!(crate::replay::present(storage.root.path(), JOB).unwrap());
+
+    let broker = SigningKey::from_bytes(&[7; 32]);
+    let requester = SigningKey::from_bytes(&[8; 32]);
+    runtime
+        .keys
+        .write()
+        .unwrap()
+        .refresh(Ok(Jwks {
+            keys: vec![JwksKey::from_key("key", &broker.verifying_key())],
+        }))
+        .unwrap();
+    let requester_jwk = RequesterJwk::from_key(&requester.verifying_key());
+    let mut attach_c = job_c;
+    attach_c.purpose = Purpose::Attach;
+    attach_c.cnf.jkt = requester_jwk.thumbprint().unwrap();
+    let token = motor_lease::sign_token(&attach_c, "key", &broker).unwrap();
+
+    let (mut client, server_stream) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(crate::server::serve(runtime.clone(), server_stream));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        write_frame(
+            &mut client,
+            &json!({"type":"lease_hello","v":1,"token":token,"requester_jwk":requester_jwk}),
+        )
+        .await
+        .unwrap();
+        let challenge_frame = read_frame(&mut client).await.unwrap();
+        assert_eq!(challenge_frame["type"], "challenge", "{challenge_frame}");
+        let challenge: Challenge = serde_json::from_value(challenge_frame).unwrap();
+        let sig = motor_lease::base64url(
+            &requester
+                .sign(&motor_lease::challenge_bytes(&challenge, &attach_c).unwrap())
+                .to_bytes(),
+        );
+        write_frame(&mut client, &json!({"type":"challenge_response","sig":sig}))
+            .await
+            .unwrap();
+        next_type(&mut client, "lease_ok").await;
+
+        // The client attaches and receives the finished job's stored result.
+        write_frame(&mut client, &hello()).await.unwrap();
+        next_type(&mut client, "hello").await;
+        write_frame(
+            &mut client,
+            &json!({"type":"attach","job_id":JOB,"from_seq":0}),
+        )
+        .await
+        .unwrap();
+        next_type(&mut client, "terminal").await;
+
+        // The client has its result on the wire but has not closed the socket:
+        // its connection is still open on the host, so nothing may be removed.
+        assert!(runtime.host.lock().unwrap().account_busy(SUBJECT));
+        assert!(runtime
+            .host
+            .lock()
+            .unwrap()
+            .removals_due(unix_ms())
+            .unwrap()
+            .is_empty());
+        runtime.start_removals(unix_ms()).unwrap();
+        assert!(runtime.removal_workers.lock().unwrap().is_empty());
+        assert!(deletions(&fake).is_empty());
+        assert!(crate::replay::present(storage.root.path(), JOB).unwrap());
+        assert!(runtime.host.lock().unwrap().closed_gone(&listed).is_empty());
+
+        // Disconnect: the server's own connection cleanup removes the live
+        // connection, after which removal runs without any retention wait.
+        drop(client);
+        server_task.await.unwrap().unwrap();
+        let host = runtime.host.lock().unwrap();
+        assert!(!host.account_busy(SUBJECT));
+    })
+    .await
+    .expect("client disconnect released the account");
+
+    let due = unix_ms();
+    assert_eq!(
+        runtime.host.lock().unwrap().removals_due(due).unwrap(),
+        [SUBJECT]
+    );
+    assert!(runtime.host.lock().unwrap().closed_gone(&listed).is_empty());
+    runtime.tick(due).unwrap();
+    wait_for_worker(&runtime);
+
+    assert_eq!(deletions(&fake), std::slice::from_ref(&disk));
+    assert!(!crate::replay::present(storage.root.path(), JOB).unwrap());
+    let host = runtime.host.lock().unwrap();
+    assert!(host.snapshot.per_job.disks[&disk].deleted);
+    assert!(host.is_removed(SUBJECT));
+    assert_eq!(host.closed_gone(&listed), [SUBJECT]);
 }
 
 #[test]
 fn a_prior_checkout_removal_is_not_proof_that_replay_was_erased() {
     let (runtime, fake, storage) = fixture();
     let now = unix_ms();
-    let due = now + RUNNER_RETENTION_MS;
     let listed = BTreeSet::from([SUBJECT.into()]);
     let disk = {
         let mut host = runtime.host.lock().unwrap();
@@ -298,13 +573,13 @@ fn a_prior_checkout_removal_is_not_proof_that_replay_was_erased() {
             .unwrap();
         deletion.delete(&*fake).unwrap();
         host.finish_workspace_deletion(&deletion).unwrap();
-        host.finish_account_removal(SUBJECT, due).unwrap();
+        host.finish_account_removal(SUBJECT, now).unwrap();
         assert!(host.is_removed(SUBJECT));
         assert!(host.closed_gone(&listed).is_empty());
-        report(&mut host, due);
+        report(&mut host, now);
         assert!(!host.is_removed(SUBJECT));
     }
-    runtime.remove_closed_account(SUBJECT, due);
+    runtime.remove_closed_account(SUBJECT, now);
     assert!(!crate::replay::present(storage.root.path(), JOB).unwrap());
     assert_eq!(deletions(&fake), [disk]);
     assert_eq!(runtime.host.lock().unwrap().closed_gone(&listed), [SUBJECT]);
@@ -312,6 +587,7 @@ fn a_prior_checkout_removal_is_not_proof_that_replay_was_erased() {
 
 #[test]
 fn failed_removal_backs_off_and_logs_overdue_once() {
+    assert_eq!(REMOVAL_OVERDUE_MS, 24 * 60 * 60 * 1000);
     let (runtime, fake, _) = fixture();
     let now = unix_ms();
     let disk = {
@@ -324,14 +600,13 @@ fn failed_removal_backs_off_and_logs_overdue_once() {
         .lock()
         .unwrap()
         .insert(disk.clone(), "held".into());
-    let due = now + RUNNER_RETENTION_MS;
-    runtime.remove_closed_account(SUBJECT, due);
+    runtime.remove_closed_account(SUBJECT, now);
     {
         let host = runtime.host.lock().unwrap();
         assert_eq!(host.snapshot.closed[SUBJECT].attempts, 1);
         assert_eq!(
             host.snapshot.closed[SUBJECT].retry_at_ms,
-            due + REMOVAL_RETRY_MS
+            now + REMOVAL_RETRY_MS
         );
         assert!(
             host.snapshot.per_job.disks[&disk]
@@ -341,17 +616,17 @@ fn failed_removal_backs_off_and_logs_overdue_once() {
                 .closure_deletion
         );
     }
-    runtime.start_removals(due + REMOVAL_RETRY_MS - 1).unwrap();
+    runtime.start_removals(now + REMOVAL_RETRY_MS - 1).unwrap();
     assert!(runtime.removal_workers.lock().unwrap().is_empty());
     assert_eq!(deletions(&fake), std::slice::from_ref(&disk));
-    runtime.remove_closed_account(SUBJECT, due + REMOVAL_RETRY_MS);
+    runtime.remove_closed_account(SUBJECT, now + REMOVAL_RETRY_MS);
     let overdue = now + REMOVAL_OVERDUE_MS;
     {
         let mut host = runtime.host.lock().unwrap();
         assert_eq!(host.snapshot.closed[SUBJECT].attempts, 2);
         assert_eq!(
             host.snapshot.closed[SUBJECT].retry_at_ms,
-            due + 3 * REMOVAL_RETRY_MS
+            now + 3 * REMOVAL_RETRY_MS
         );
         let logs = crate::test_logs::capture(|| {
             host.removals_due(overdue - 1).unwrap();
@@ -387,7 +662,7 @@ fn pressure_eviction_skips_a_closure_intent_in_backoff() {
         report(&mut host, now + 1);
         (closed, open)
     };
-    let due = now + RUNNER_RETENTION_MS;
+    let due = now;
     fake.disk_holders
         .lock()
         .unwrap()
@@ -434,7 +709,7 @@ fn failed_intent_in_sqlite(
         .lock()
         .unwrap()
         .insert(disk.clone(), "held".into());
-    runtime.remove_closed_account(SUBJECT, now + RUNNER_RETENTION_MS);
+    runtime.remove_closed_account(SUBJECT, now);
     disk
 }
 
@@ -460,7 +735,7 @@ fn sqlite_restart_resumes_recorded_closure() {
     host.settings = settings;
     let runtime = Runtime::with_job_resources("host".into(), host, fake.clone(), storage);
     fake.disk_holders.lock().unwrap().clear();
-    let retry = now + RUNNER_RETENTION_MS + REMOVAL_RETRY_MS;
+    let retry = now + REMOVAL_RETRY_MS;
     runtime.start_removals(retry - 1).unwrap();
     assert!(runtime.removal_workers.lock().unwrap().is_empty());
     runtime.tick(retry).unwrap();
@@ -520,7 +795,7 @@ fn old_row_shapes_read_per_job_closure_and_deletion_intent() {
             sub: SUBJECT.into(),
             since_ms: now,
             attempts: 1,
-            retry_at_ms: now + RUNNER_RETENTION_MS + REMOVAL_RETRY_MS,
+            retry_at_ms: now + REMOVAL_RETRY_MS,
             ..Default::default()
         }
     );

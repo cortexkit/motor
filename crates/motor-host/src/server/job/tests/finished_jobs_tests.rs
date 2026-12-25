@@ -39,7 +39,8 @@ fn retain(runtime: &Runtime, finished: usize, live: usize, now: u64) {
             .unwrap(),
         );
     }
-    // Its last job ended a minute ago, so its removal has a day to wait.
+    // A closed account backing off a failed removal stays pending across ticks
+    // without starting a removal worker during the measured tick.
     let closed = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
     let last = job_id(finished + live - 1);
     next.leases.get_mut(&last).unwrap().claims.sub = closed.into();
@@ -48,6 +49,7 @@ fn retain(runtime: &Runtime, finished: usize, live: usize, now: u64) {
         crate::closure::ClosedTenant {
             sub: closed.into(),
             since_ms: now,
+            retry_at_ms: now + 3_600_000,
             ..Default::default()
         },
     );
