@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(repository("ssh://git@git.example/a.git"), None);
         assert_eq!(repository("git@git.example:a.git"), None);
 
-        // Local servers never go through it, so this fails by itself.
+        // Local servers never go through the proxy, so connecting to this unused port fails directly.
         let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = unused.local_addr().unwrap().to_string();
         drop(unused);

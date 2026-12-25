@@ -290,9 +290,37 @@ jobs:
           path: target/release-assets/
           if-no-files-found: error
 
+  start-on-oldest-macos:
+    name: Start the macOS app on macOS 15
+    needs: [verify, build]
+    # The oldest macOS that CortexKit supports. The app is built on the newest.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-darwin-arm64
+          path: package
+
+      # The mark says that a browser downloaded the app, so macOS checks it with
+      # Apple before the first start, as on a person's computer.
+      - name: Start the app like a downloaded one
+        working-directory: package
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: |
+          set -euxo pipefail
+          sw_vers
+          shasum -a 256 --check ck-motor-darwin-arm64.zip.sha256
+          ditto -x -k ck-motor-darwin-arm64.zip .
+          xattr -rw com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" CortexKit.app
+          spctl --assess --type execute --verbose=2 CortexKit.app
+          CortexKit.app/Contents/MacOS/ck-motor --version | grep -F "$RELEASE_REVISION"
+          CortexKit.app/Contents/MacOS/ck-motor --manifest | python3 -m json.tool > /dev/null
+
   assemble:
     name: Verify all packages and write the release manifest
-    needs: [verify, build]
+    needs: [verify, build, start-on-oldest-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
