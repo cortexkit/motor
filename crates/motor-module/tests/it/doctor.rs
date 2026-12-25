@@ -173,7 +173,16 @@ fn contents(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
                 out.insert(relative, None);
                 walk(root, &path, out);
             } else {
-                out.insert(relative, Some(fs::read(path).unwrap()));
+                // Windows lets nobody read a file while it is locked.
+                let bytes = match fs::read(path) {
+                    Err(error)
+                        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                    {
+                        None
+                    }
+                    result => Some(result.unwrap()),
+                };
+                out.insert(relative, bytes);
             }
         }
     }

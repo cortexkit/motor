@@ -1,5 +1,6 @@
 use super::*;
-use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use crate::local_files::test_support::write_private;
+use std::time::Duration;
 use subc_client_rs::config::{ConfigGetReply, ConfigStatus};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_server, read_frame, write_frame, ConnectionInfo, Endpoint};
@@ -39,8 +40,7 @@ impl Daemon {
             pid: std::process::id(),
             daemon_ver: "motor-test".into(),
         };
-        fs::write(&path, serde_json::to_vec(&connection).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_private(&path, &serde_json::to_vec(&connection).unwrap());
         let config = Config {
             worktree_roots: vec![scratch.join("worktrees")],
             runner_instance: "test-settings".into(),
@@ -324,10 +324,10 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
             .len(),
         8
     );
-    assert!(declaration["user_file"]
-        .as_str()
-        .unwrap()
-        .ends_with("/cortexkit/motor.jsonc"));
+    assert!(
+        std::path::Path::new(declaration["user_file"].as_str().unwrap())
+            .ends_with("cortexkit/motor.jsonc")
+    );
     daemon.reply(corr, json!({"op":"config.declare"})).await;
 
     daemon.deliver(json!({"admit_direct_exec":true}), 0).await;

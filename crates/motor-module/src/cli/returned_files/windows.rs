@@ -1,0 +1,109 @@
+use crate::local_files::{self, open_folder, HeldFolders};
+use std::{
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io,
+    os::windows::fs::OpenOptionsExt,
+    path::{Component, Path},
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+};
+
+/// A file for data that is still arriving. Windows deletes it when it is closed,
+/// also when this process dies.
+pub(super) fn stage(_: &Path) -> io::Result<File> {
+    // Unlike on Unix the file keeps a name while it is open, and nobody else can
+    // read it. In the checkout it would make another build's snapshot fail.
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .attributes(FILE_ATTRIBUTE_TEMPORARY)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(
+            std::env::temp_dir().join(format!("ck-motor-stage-{}", motor_protocol::Uuid::now_v7())),
+        )
+}
+
+/// Puts `data` at `relative` below `root` in one step, and creates missing
+/// folders. Nothing outside `root` is touched, whatever happens to the folders
+/// meanwhile. Windows has no executable bit to set, and a new file takes its
+/// folder's access rules.
+pub(super) fn install(
+    root: &Path,
+    relative: &Path,
+    data: &mut dyn io::Read,
+    _reported_mode: Option<u32>,
+) -> io::Result<()> {
+    for component in relative.components() {
+        check_name(component.as_os_str())?;
+    }
+    let mut held = HeldFolders::new(root)?;
+    let mut folder = root.to_path_buf();
+    for component in relative.parent().unwrap().components() {
+        let Component::Normal(component) = component else {
+            continue;
+        };
+        folder.push(component);
+        match held.add(&folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Created relative to the open folder above, not by its path.
+                match subc_os::create_directory_nofollow_at(held.last(), component) {
+                    Err(error) => {
+                        let error = io::Error::from(error);
+                        if error.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(error);
+                        }
+                    }
+                    Ok(created) => drop(created),
+                }
+                held.add(&folder)?;
+            }
+            result => result?,
+        }
+    }
+    // Holding a folder keeps its name, but an empty folder could still be turned
+    // into a junction. This file, which only we can delete, keeps it from being
+    // empty. The second look finds a change made before the file was there.
+    let _anchor = subc_os::RetainedTempFile::create_for_publish(held.last())?;
+    open_folder(&folder)?;
+
+    let destination = root.join(relative);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if !metadata.is_file() => return Err(io::Error::other(super::NOT_REGULAR)),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let temporary = folder.join(format!(
+        ".ck-motor-return-{}",
+        motor_protocol::Uuid::now_v7()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let result = io::copy(data, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    // The move replaces the name itself, never the target of a link put there
+    // since the check above.
+    let result = result.and_then(|()| local_files::replace(&temporary, &destination));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Windows reads `a:b` as a second stream inside the file `a`, and drops a dot
+/// or a space at the end of a name. Both would write to another file.
+fn check_name(name: &OsStr) -> io::Result<()> {
+    let bytes = name.as_encoded_bytes();
+    if bytes.contains(&b':') || matches!(bytes.last(), Some(b'.' | b' ')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows cannot store a file under this name",
+        ));
+    }
+    Ok(())
+}

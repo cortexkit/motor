@@ -23,14 +23,28 @@ pub(crate) async fn reopen_motor(open: impl FnMut() -> io::Result<Motor>) -> Mot
     .expect("timed out waiting for the previous Motor's storage lease")
 }
 
-mod compatibility;
-mod detach;
-mod git_dependencies;
-mod operator_cli;
 pub(crate) mod placement;
+
+// These run whole jobs on a runner inside the test program. It is reached
+// through a Unix socket and starts its jobs as a Linux or macOS server does, so
+// they need one of those systems.
+#[cfg(unix)]
+mod compatibility;
+#[cfg(unix)]
+mod detach;
+#[cfg(unix)]
+mod git_dependencies;
+#[cfg(unix)]
+mod operator_cli;
+#[cfg(unix)]
 mod recovery;
+#[cfg(unix)]
 mod return_paths;
+#[cfg(unix)]
 mod routing;
+#[cfg(unix)]
 mod safety;
+#[cfg(unix)]
 mod started;
+#[cfg(unix)]
 mod workspace_capture;

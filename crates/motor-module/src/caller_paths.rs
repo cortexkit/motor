@@ -560,7 +560,7 @@ impl Caller {
     pub(crate) fn settle(self, request: &mut RunRequest, returns: &mut [String]) {
         if self == Self::Windows {
             settle_with(request, returns, |path| {
-                std::fs::canonicalize(path)
+                crate::local_files::canonicalize(path)
                     .ok()?
                     .to_str()
                     .map(str::to_owned)

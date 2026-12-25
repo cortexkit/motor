@@ -1,9 +1,9 @@
 use super::{placement::Lease, Error};
-use crate::transport::Duplex;
+use crate::{child_process::command, local_files::create_private, transport::Duplex};
 use ed25519_dalek::SigningKey;
 use motor_protocol::Uuid;
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
@@ -38,24 +38,6 @@ const NOT_A_REASON: [&str; 4] = [
     "Bytes per second: ",
     "stdio forwarding failed",
 ];
-
-/// Creates a new file that only this account can read. ssh refuses a key file
-/// that others may read, even inside a private folder.
-fn create_private_file(path: &Path) -> io::Result<File> {
-    #[cfg(windows)]
-    {
-        subc_os::windows_acl::create_private_file(path)
-    }
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-    }
-}
 
 /// The ssh program. Windows' own is optional and not always on the search path,
 /// and Git for Windows brings one that its default setup keeps off the path.
@@ -134,7 +116,7 @@ impl Runtime {
         Ok(runtime)
     }
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        create_private_file(&self.root.join(name))?.write_all(bytes)
+        create_private(&self.root.join(name))?.write_all(bytes)
     }
     /// The ssh option `key` with a file of the private folder as its value. ssh
     /// splits an unquoted value at spaces, which a Windows user name may
@@ -336,8 +318,17 @@ pub(super) async fn connect(
     lease: &Lease,
     key: &SigningKey,
 ) -> Result<Box<dyn Duplex>, Error> {
+    // Windows' own SSH server isn't installed everywhere, so tests of what comes
+    // after the connection reach the runner directly there.
+    #[cfg(all(test, windows))]
+    if let Some(port) = lease.runner_port {
+        return tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map(|stream| Box::new(stream) as Box<dyn Duplex>)
+            .map_err(|_| Error::Connect);
+    }
     let runtime = Runtime::new(&std::env::temp_dir(), key).map_err(|_| Error::Connect)?;
-    connect_runtime(job, lease, runtime, Command::new(ssh_program()))
+    connect_runtime(job, lease, runtime, command(ssh_program()).into())
         .await
         .map(|pipe| Box::new(pipe) as Box<dyn Duplex>)
 }
@@ -414,11 +405,6 @@ async fn connect_runtime(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     let mut child = command.spawn().map_err(|error| {
         tracing::warn!(job_id = %job, step = "tunnel", error = %error.kind(), "ssh could not be started");
         Error::Connect

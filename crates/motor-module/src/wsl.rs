@@ -12,6 +12,19 @@ pub(crate) struct Checks {
 }
 
 impl Default for Checks {
+    /// WSL is a Linux system, so ck-motor for Windows has nothing to look for.
+    /// Its environment may still name a distribution when WSL started it.
+    #[cfg(windows)]
+    fn default() -> Self {
+        Self {
+            exists: |_| false,
+            env_present: |_| false,
+            read: |_| Err(io::ErrorKind::NotFound.into()),
+            canonicalize: |path| std::fs::canonicalize(path),
+        }
+    }
+
+    #[cfg(not(windows))]
     fn default() -> Self {
         Self {
             exists: Path::exists,

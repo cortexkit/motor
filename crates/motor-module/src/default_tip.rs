@@ -1,11 +1,12 @@
 use crate::{
+    child_process::{never_ask, GitGroup},
+    local_files::{canonicalize, create_private},
     snapshot,
     storage::{Storage, VerificationKey, VerifiedTip},
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, Read},
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::Path,
     process::Stdio,
     thread,
@@ -74,7 +75,7 @@ fn verify(
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
     .map_err(|e| Failure::new("mismatch", e))?;
-    let repository = fs::canonicalize(common).map_err(|e| Failure::new("mismatch", e))?;
+    let repository = canonicalize(common).map_err(|e| Failure::new("mismatch", e))?;
     let repository = repository
         .to_str()
         .ok_or_else(|| Failure::new("mismatch", "Git common directory is not UTF-8"))?
@@ -150,33 +151,19 @@ fn remote_head(root: &Path, scratch: &Path, timeout: Duration) -> Result<String,
         snapshot::Spool::new(scratch, Uuid::now_v7()).map_err(|e| Failure::new("network", e))?;
     let stdout_path = spool.0.join("stdout");
     let stderr_path = spool.0.join("stderr");
-    let file = |path: &Path| {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-    };
-    let stdout = file(&stdout_path).map_err(|e| Failure::new("network", e))?;
-    let stderr = file(&stderr_path).map_err(|e| Failure::new("network", e))?;
+    let stdout = create_private(&stdout_path).map_err(|e| Failure::new("network", e))?;
+    let stderr = create_private(&stderr_path).map_err(|e| Failure::new("network", e))?;
     let mut command = snapshot::command(root);
-    command
+    never_ask(&mut command)
         .args(["ls-remote", "--symref", "origin", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .env("GIT_ASKPASS", "/usr/bin/false")
-        .env("SSH_ASKPASS", "/usr/bin/false")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
         .stdin(Stdio::null())
         .stdout(stdout)
-        .stderr(stderr)
-        .process_group(0);
+        .stderr(stderr);
     // Files, rather than pipes, let timeout return even if a helper keeps an output fd open.
     let started = Instant::now();
-    let mut child = command.spawn().map_err(|e| Failure::new("network", e))?;
+    let mut group = GitGroup::spawn(&mut command).map_err(|e| Failure::new("network", e))?;
     let result = loop {
-        match child.try_wait() {
+        match group.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Err(error) => break Err(Failure::new("network", error)),
             Ok(None) if started.elapsed() >= timeout => {
@@ -187,11 +174,7 @@ fn remote_head(root: &Path, scratch: &Path, timeout: Duration) -> Result<String,
     };
     if result.is_err() {
         // Kill Git and its credential/SSH helpers, not only the immediate child.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        group.kill();
     }
     let stderr = read_output(&stderr_path).unwrap_or_default();
     let first_line = stderr.lines().next().filter(|line| !line.is_empty());
@@ -226,7 +209,7 @@ fn remote_head(root: &Path, scratch: &Path, timeout: Duration) -> Result<String,
 mod tests {
     use super::*;
     use cortexkit_test_support::ScratchDir;
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::{fs, path::PathBuf};
 
     struct Fixture {
         _scratch: ScratchDir,
@@ -271,13 +254,17 @@ mod tests {
                 ),
             )
             .unwrap();
-            fs::set_permissions(&upload, fs::Permissions::from_mode(0o700)).unwrap();
+            // Git for Windows runs a script by its first line alone.
+            #[cfg(unix)]
+            fs::set_permissions(&upload, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
             git(
                 &root,
                 &[
                     "config",
                     "remote.origin.uploadpack",
-                    upload.to_str().unwrap(),
+                    // Git hands this to a shell, which would drop each `\\`.
+                    &upload.to_str().unwrap().replace('\\', "/"),
                 ],
             );
             let storage = Storage::open(&scratch.join("store")).unwrap();
@@ -562,15 +549,19 @@ mod tests {
                 "0",
                 "never",
                 "ssh -o BatchMode=yes",
-                "/usr/bin/false",
-                "/usr/bin/false",
+                if cfg!(windows) { "" } else { "/usr/bin/false" },
+                if cfg!(windows) { "" } else { "/usr/bin/false" },
                 "never"
             ]
         );
-        assert_eq!(lines[6], std::env::var("HOME").unwrap());
-        // Git may prepend its exec-path for helpers; the caller's PATH must remain intact.
-        let path = std::env::var("PATH").unwrap();
-        assert!(lines[7] == path || lines[7].ends_with(&format!(":{path}")));
+        // The shell of Git for Windows writes both in its own form, /c/Users/...
+        #[cfg(unix)]
+        {
+            assert_eq!(lines[6], std::env::var("HOME").unwrap());
+            // Git may prepend its exec-path for helpers; the caller's PATH must remain intact.
+            let path = std::env::var("PATH").unwrap();
+            assert!(lines[7] == path || lines[7].ends_with(&format!(":{path}")));
+        }
     }
 
     #[test]

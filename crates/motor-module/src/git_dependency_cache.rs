@@ -1,10 +1,13 @@
-use crate::snapshot::{command, git};
+use crate::{
+    child_process::{never_ask, GitGroup},
+    local_files::{is_locked, set_modified},
+    snapshot::{command, git},
+};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, FileTimes, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::Stdio,
     thread,
@@ -124,7 +127,7 @@ impl Cache {
         let file = open_lock(&path)?;
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(error) if is_locked(&error) => {
                 #[cfg(test)]
                 if let Some(waiting) = &self.waiting {
                     waiting.send(()).unwrap();
@@ -223,7 +226,7 @@ impl Cache {
             }
             let file = open_lock(&path)?;
             match FileExt::try_lock_exclusive(&file) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if is_locked(&error) => continue,
                 result => result?,
             }
             // Another job may have used it between the first mtime check and the lock.
@@ -251,7 +254,7 @@ fn has_commit(path: &Path, commit: &str) -> bool {
 }
 
 fn touch(path: &Path) -> io::Result<()> {
-    File::open(path)?.set_times(FileTimes::new().set_modified(SystemTime::now()))
+    set_modified(path, SystemTime::now())
 }
 
 fn open_lock(path: &Path) -> io::Result<File> {
@@ -280,7 +283,8 @@ fn expired(path: &Path, now: SystemTime) -> io::Result<bool> {
 }
 
 fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::Result<()> {
-    let mut child = command(path)
+    let mut command = command(path);
+    never_ask(&mut command)
         .args([
             "--git-dir=.",
             "fetch",
@@ -295,20 +299,13 @@ fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::R
         // Git configuration can rewrite URLs. Apply the same restriction to
         // the transport Git actually opens, not just the lockfile string.
         .env("GIT_ALLOW_PROTOCOL", protocols)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .env("GIT_ASKPASS", "/usr/bin/false")
-        .env("SSH_ASKPASS", "/usr/bin/false")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+        .stderr(Stdio::null());
+    let mut group = GitGroup::spawn(&mut command)?;
     let started = Instant::now();
     let failure = loop {
-        match child.try_wait() {
+        match group.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
                 return Err(io::Error::other(format!("git fetch failed ({status})")))
@@ -323,11 +320,9 @@ fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::R
             Err(error) => break error,
         }
     };
-    // Transport and credential helpers can outlive Git unless its whole
-    // process group is killed.
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    let _ = child.kill();
-    let _ = child.wait();
+    // Transport and credential helpers can outlive Git unless the whole group
+    // is killed.
+    group.kill();
     Err(failure)
 }
 
@@ -416,10 +411,7 @@ mod tests {
         let make = |name, modified| {
             let path = cache.repository(name);
             fs::create_dir_all(&path).unwrap();
-            File::open(&path)
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(modified))
-                .unwrap();
+            set_modified(&path, modified).unwrap();
             path
         };
         let stale = make("https://example.invalid/stale", old);

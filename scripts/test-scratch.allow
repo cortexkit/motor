@@ -6,3 +6,7 @@
 # there and removes it with the connection. The key must stay on the person's
 # computer for a moment only, and every system has such a folder.
 crates/motor-module/src/hosted/ssh.rs connect 1
+# On Windows ck-motor keeps a file that a job returns under the per-user temp
+# directory while it arrives. Nobody else can open it, and Windows deletes it when
+# it is closed, also after a crash.
+crates/motor-module/src/cli/returned_files/windows.rs stage 1

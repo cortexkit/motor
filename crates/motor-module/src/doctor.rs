@@ -4,7 +4,6 @@ use cortexkit_doctor::{
     DecodeError, Evidence, EvidenceValue, Finding, FindingId, Fix, PathCategory, Severity,
 };
 use std::{
-    env,
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
@@ -20,11 +19,9 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
     module::run(
         args,
         |_| {
-            let home = env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or(CheckError)?;
-            check(&home, |path| fs2::available_space(path))
+            check(&data_home().ok_or(CheckError)?, |path| {
+                fs2::available_space(path)
+            })
         },
         // There are no automated repairs. The helper refuses a fix before
         // preflight unless a finding offers a repair plan with a matching digest.
@@ -32,6 +29,20 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
         |_| FixOutcome::refused(FixRefusal::PlanChanged),
         MANIFEST,
     )
+}
+
+/// `ck doctor` names the folder on Unix.
+#[cfg(unix)]
+fn data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// Without a name from `ck doctor`, it is the folder the module itself uses.
+#[cfg(windows)]
+fn data_home() -> Option<PathBuf> {
+    crate::config::data_home().ok()
 }
 
 fn check(

@@ -1,9 +1,8 @@
 use crate::{module::Handler, Config};
 use cortexkit_test_support::ScratchDir;
-use motor_protocol::{Outcome, RunRequest, StreamRecord, Uuid};
+use motor_protocol::{RunRequest, Uuid};
 use serde_json::{json, Value};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, sync::Arc, time::Duration};
-use subc_client_rs::ModuleHandler;
+use std::{fs, sync::Arc, time::Duration};
 use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinHandle};
@@ -55,13 +54,7 @@ impl Rig {
         // refuses because it can contain another user's replacement. This fixture
         // only needs an owner-only file for its reader; it does not test publication.
         let bytes = serde_json::to_vec_pretty(&connection).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .and_then(|mut file| file.write_all(&bytes))
-            .unwrap();
+        crate::local_files::test_support::write_private(&path, &bytes);
         let h = handler.clone();
         let module_id = module_id.to_owned();
         let manifest_module_id = module_id.clone();
@@ -669,10 +662,14 @@ fn older_state_loads_without_attribution_and_keeps_cancel_intent() {
     assert!(job.pending_cancel);
     assert_eq!(job.attribution, None);
 }
+// Needs the runner of `recovery`.
+#[cfg(unix)]
 mod request_pools {
     use super::super::recovery::{collect, terminal, Cut, Fixture};
     use super::*;
+    use motor_protocol::{Outcome, StreamRecord};
     use std::collections::HashMap;
+    use subc_client_rs::ModuleHandler;
 
     fn pool_request(f: &Fixture) -> RunRequest {
         let mut request = f.request("echo pool-ready; sleep 600");

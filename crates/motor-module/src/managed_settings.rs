@@ -232,12 +232,15 @@ mod tests {
     use serde_json::json;
     use subc_client_rs::config::{ConfigLayer, ConfigStatus, ConfigView};
 
+    /// A path counts as absolute only in the form of the system it is read on.
+    const WORKTREES: &str = if cfg!(windows) {
+        "C:/data/agent/worktrees"
+    } else {
+        "/data/agent/worktrees"
+    };
+
     fn declaration() -> Declaration {
-        Declaration::new(
-            "/config/cortexkit/motor.jsonc".into(),
-            &["/data/agent/worktrees".into()],
-        )
-        .unwrap()
+        Declaration::new("/config/cortexkit/motor.jsonc".into(), &[WORKTREES.into()]).unwrap()
     }
 
     fn review(
@@ -352,10 +355,7 @@ mod tests {
     fn review_reports_live_settings_and_their_sources() {
         let declaration = declaration();
         let default = declaration.tuple("motor", &[]).unwrap();
-        assert_eq!(
-            default.effective["worktree_roots"],
-            json!(["/data/agent/worktrees"])
-        );
+        assert_eq!(default.effective["worktree_roots"], json!([WORKTREES]));
         let base = ConfigView::new(
             0,
             default.effective,

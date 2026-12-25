@@ -83,11 +83,15 @@ jobs:
         run: |
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo check -p motor-host --lib --bins --locked
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo check -p motor-vm-helper --lib --bins --locked
-      # Check the Windows runner without linking, so Ubuntu needs no MinGW linker.
-      - name: Windows runner Clippy
+      # Check the Windows runner and client without linking. The C code of the
+      # client's TLS and SQLite libraries still needs a compiler for Windows.
+      - name: Windows Clippy
         run: |
           rustup target add x86_64-pc-windows-gnu
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy -p motor-runner --target x86_64-pc-windows-gnu --lib --bins --locked -- -D warnings
+          env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy -p motor-module --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
       # The overflow sandbox SSH tests run against a real /usr/sbin/sshd.
       # Runner fixtures clone workspaces with FICLONE, which
       # requires native reflinks: ext4 /tmp is not a valid scratch root.
@@ -141,6 +145,59 @@ jobs:
           command -v musl-gcc >/dev/null || { echo 'musl-gcc is required; install musl-tools' >&2; exit 1; }
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo build --locked --target x86_64-unknown-linux-musl -p motor-runner
 
+  windows-client:
+    name: Windows client
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      # AWS-LC brings its assembled files for a machine without NASM.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      # Git for Windows would otherwise check the fixtures out with CRLF.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      # The machine's own temporary folder has a shortened name, RUNNER~1, which
+      # differs from the full paths that the tests compare.
+      - name: ck-motor tests (nonzero passed count)
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: cargo nextest run -p motor-module --locked --no-tests fail
+
+  # GitHub's Arm machines are slower, and the code is the same as on x64, so the
+  # tests run only there.
+  windows-client-arm64:
+    name: Windows client (Arm64)
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+      - name: ck-motor compiles
+        run: cargo check -p motor-module --all-targets --locked --target aarch64-pc-windows-msvc
+
   python-safety:
     name: Python safety
     runs-on: ubuntu-24.04
@@ -170,11 +227,13 @@ jobs:
   ci-success:
     name: CI success
     runs-on: ubuntu-24.04
-    needs: [linux-ordinary, linux-musl-runner, python-safety]
+    needs: [linux-ordinary, linux-musl-runner, windows-client, windows-client-arm64, python-safety]
     if: ${{ always() }}
     steps:
       - name: All jobs succeeded
         run: |
           test "${{ needs.linux-ordinary.result }}" = success
           test "${{ needs.linux-musl-runner.result }}" = success
+          test "${{ needs.windows-client.result }}" = success
+          test "${{ needs.windows-client-arm64.result }}" = success
           test "${{ needs.python-safety.result }}" = success

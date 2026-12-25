@@ -736,7 +736,10 @@ mod tests {
         let expected = crate::hosted::keyed_hash(
             &salt,
             "ck-ws-v1",
-            std::fs::canonicalize(&linked).unwrap().to_str().unwrap(),
+            crate::local_files::canonicalize(&linked)
+                .unwrap()
+                .to_str()
+                .unwrap(),
         );
         before.close().await;
         snapshot::git(&repo, &["worktree", "remove", "--force", path]).unwrap();

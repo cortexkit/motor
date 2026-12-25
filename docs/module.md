@@ -325,7 +325,9 @@ The data home is the absolute `$XDG_DATA_HOME`, or `$HOME/.local/share` if
 `$XDG_DATA_HOME` is unset, empty or relative (as required by the XDG
 specification). With neither variable set to an absolute path, ck-motor has
 no default worktree root and refuses to open its default storage, naming both
-variables in the error.
+variables in the error. On Windows, without `XDG_DATA_HOME`, it is `%LOCALAPPDATA%`,
+or `%APPDATA%` if only that holds CortexKit data, by the rule of the
+`cortexkit-paths` crate that the daemon uses too.
 
 Development launches may pass `--dev-config FILE`, a separate JSONC file with
 `runner_instance` (default `main`), `broker_url` (default the production broker),
@@ -500,7 +502,7 @@ At startup, ck-motor writes `engram-catalog.json` in its data directory. The
 restored copy would hold stale jobs, runner bindings and pending cancels, and
 could replay a cancel. The portable `motor/config` entry appears only when the
 config file used at launch is inside the data directory. Engram backs up settings
-under `~/.config/cortexkit/` separately.
+in the CortexKit settings folder separately.
 
 The key used to hash hosted workspace and repository identities lives in ck-motor’s
 private space in the credential vault. Losing the key only makes each checkout’s

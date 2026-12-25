@@ -1,4 +1,4 @@
-use std::{fs, os::unix::fs::OpenOptionsExt, path::Path, process::Output, time::Duration};
+use std::{path::Path, process::Output, time::Duration};
 
 use cortexkit_test_support::{ckdev_binary, ScratchDir};
 use tokio::{net::TcpListener, process::Command};
@@ -26,12 +26,19 @@ impl Cli {
             pid: std::process::id(),
             daemon_ver: "motor-cli-test".into(),
         };
-        let connection = fs::OpenOptions::new()
-            .mode(0o600)
-            .write(true)
-            .create_new(true)
-            .open(scratch.path().join("connection.json"))
-            .unwrap();
+        let path = scratch.path().join("connection.json");
+        #[cfg(unix)]
+        let connection = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .mode(0o600)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        };
+        #[cfg(windows)]
+        let connection = subc_os::windows_acl::create_private_file(&path);
+        let connection = connection.unwrap();
         serde_json::to_writer(connection, &info).unwrap();
         Self { scratch, listener }
     }

@@ -223,7 +223,7 @@ impl HealthCache {
 fn machine_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
-        std::process::Command::new("hostname")
+        crate::child_process::command("hostname")
             .output()
             .ok()
             .filter(|output| output.status.success())

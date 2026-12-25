@@ -4,6 +4,11 @@ use crate::hosted_salt::tests::{motor as test_motor, storage as test_storage};
 use motor_protocol::{Frame, ReturnFailureCause, ReturnPathsFailed, ReturnedFile};
 use sha2::{Digest, Sha256};
 
+/// Paths as the runner gets them, with the system's own separator.
+fn native<const N: usize>(paths: [&str; N]) -> [String; N] {
+    paths.map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
 fn request() -> RunRequest {
     RunRequest::new("/w/key", "/w/main", "/w/key/sub", "true")
 }
@@ -39,7 +44,7 @@ fn return_paths_join_cwd_and_the_fields_leave_the_request() {
     assert!(!returns.return_chunked);
     assert_eq!(
         returns.return_paths,
-        ["/w/key/sub/out", "/w/key/sub/nested/file.txt"]
+        native(["/w/key/sub/out", "/w/key/sub/nested/file.txt"])
     );
     assert_eq!(returns.return_max_bytes, shared::RETURN_MAX_BYTES_CAP);
     assert_eq!(cwd, "/w/key/sub");
@@ -79,7 +84,7 @@ fn chunked_request_raises_the_cap_to_ten_mib_and_keeps_the_paths_as_sent() {
     // The runner gets resolved paths; the caller's spelling is kept separately.
     assert_eq!(
         options.return_paths,
-        ["/w/key/sub/out", "/w/key/sub/nested/file.txt"]
+        native(["/w/key/sub/out", "/w/key/sub/nested/file.txt"])
     );
     assert_eq!(cwd, "/w/key/sub");
     assert_eq!(
@@ -165,7 +170,7 @@ fn return_paths_may_climb_out_of_cwd_and_come_back_relative_to_it() {
     let returns = take_return_request(&mut climbing).unwrap().unwrap();
     assert_eq!(
         returns.options.return_paths,
-        ["/w/key/.cortexkit/x/a.png", "/w/key/sub/out/b"]
+        native(["/w/key/.cortexkit/x/a.png", "/w/key/sub/out/b"])
     );
     // Leaving the workspace is refused later by the submission check, which
     // knows the workspace root; climbing above `/` can never resolve.
@@ -196,11 +201,19 @@ fn return_paths_may_climb_out_of_cwd_and_come_back_relative_to_it() {
 
 #[test]
 fn absolute_return_paths_are_rejected_before_start() {
-    let mut request = request().with_return_paths(vec!["/w/key/sub/out".into()]);
-    assert_eq!(
-        take_return_request(&mut request),
-        Err(ReturnRequestError::Rejected("return_paths_exceeded"))
-    );
+    let paths: &[&str] = if cfg!(windows) {
+        &["/w/key/sub/out", r"C:\w\key\sub\out", "C:out"]
+    } else {
+        &["/w/key/sub/out"]
+    };
+    for path in paths {
+        let mut request = request().with_return_paths(vec![(*path).into()]);
+        assert_eq!(
+            take_return_request(&mut request),
+            Err(ReturnRequestError::Rejected("return_paths_exceeded")),
+            "{path}"
+        );
+    }
 }
 
 fn stored(

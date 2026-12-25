@@ -1,6 +1,7 @@
+use crate::local_files;
 use serde::Serialize;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -44,10 +45,10 @@ fn write_catalog(module_id: &str, data_dir: &Path, storage_root: &Path) -> io::R
 }
 
 fn catalog_bytes(module_id: &str, data_dir: &Path, storage_root: &Path) -> io::Result<Vec<u8>> {
-    let data_root = fs::canonicalize(data_dir)?;
+    let data_root = local_files::canonicalize(data_dir)?;
     let mut entries = Vec::new();
 
-    let storage = match fs::canonicalize(storage_root) {
+    let storage = match local_files::canonicalize(storage_root) {
         Ok(path) if path.is_dir() => path,
         Ok(_) => return catalog_json(module_id, entries),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -122,8 +123,7 @@ fn atomic_write_with(
         temporary_file.sync_all()?;
         drop(temporary_file);
         before_rename(&temporary_path)?;
-        fs::rename(&temporary_path, path)?;
-        File::open(parent)?.sync_all()
+        local_files::replace(&temporary_path, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary_path);
@@ -139,14 +139,7 @@ fn create_temporary_file(parent: &Path) -> io::Result<(PathBuf, File)> {
             std::process::id(),
             sequence
         ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
+        match local_files::create_private(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -270,11 +263,7 @@ mod tests {
             assert_eq!(temporary.parent(), path.parent());
             assert_eq!(fs::read(&path)?, b"old bytes");
             assert_eq!(fs::read(temporary)?, b"complete new bytes");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(fs::metadata(temporary)?.permissions().mode() & 0o777, 0o600);
-            }
+            local_files::test_support::assert_private(temporary);
             Ok(())
         })
         .unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::local_files::{canonicalize, to_git};
 
 impl Motor {
     /// Capture a new submission's tree. A refused capture sends its terminal
@@ -19,8 +20,8 @@ impl Motor {
             snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)?;
             // Compare resolved paths, as validation does: a caller may spell the
             // working folder through a link (macOS /var is /private/var).
-            let key = std::fs::canonicalize(&r.workspace_key)?;
-            std::fs::canonicalize(&r.cwd)?
+            let key = canonicalize(&r.workspace_key)?;
+            canonicalize(&r.cwd)?
                 .strip_prefix(&key)
                 .map(|relative| relative.components().collect::<PathBuf>())
                 .map_err(|_| io::Error::other("cwd is outside workspace key"))
@@ -79,7 +80,8 @@ impl Motor {
         let snapshots = match snapshots {
             Ok(Ok(Some(snapshots))) => snapshots,
             Ok(Ok(None)) => {
-                let cwd = relative_cwd.display();
+                let cwd = to_git(&relative_cwd);
+                let cwd = Path::new(&cwd).display();
                 // Hosted refusals already log the detail in refused_terminal.
                 if self.hosted_state(id).is_none() {
                     tracing::warn!(job_id = %id, %cwd, "job working folder is not in the snapshot");
@@ -155,7 +157,7 @@ fn snapshot_contains_cwd(main: &snapshot::Snapshot, cwd: &Path) -> Result<bool, 
     let entry = snapshot::output_bytes(
         snapshot::command(main.git_dir())
             .args(["--literal-pathspecs", "ls-tree", "-z", &main.commit, "--"])
-            .arg(cwd),
+            .arg(to_git(cwd)),
     )
     .map_err(|_| snapshot::Failure {
         tree_hash: Some(main.tree_hash.clone()),

@@ -11,7 +11,7 @@
 #   Formatting                                       -> fast
 #   All-target workspace check, Clippy                -> linux-lint
 #   Server binaries build on their own                -> linux-lint
-#   Windows runner Clippy (cross-check, not Windows)  -> windows-clippy (Linux)
+#   Windows Clippy (cross-check, not Windows)         -> windows-clippy (Linux)
 #   Prepare SSH fixture + XFS reflink scratch         -> linux-tests (runner setup)
 #   Workspace tests, pinned client compatibility     -> linux-tests
 #   Protocol vectors                                 -> fast
@@ -22,6 +22,8 @@
 #   subc-daemon-env                                   -> fast
 #   run-script-tests.py                              -> script-tests
 #     runner/Boat/tenant source pin freshness subset  -> fast (also script-tests)
+# windows-client (tests), windows-client-arm64 (check) -> not in the gate: they
+#   need Windows; windows-clippy finds what doesn't compile there
 # ci-success / All jobs succeeded                     -> final exit status
 #
 # GitHub actions (checkout, tool installs/cache, sudo SSH/XFS setup) are not
@@ -164,6 +166,8 @@ command_for() {
     windows-clippy) printf '%s\n' '
       rustup target add x86_64-pc-windows-gnu
       cargo clippy -p motor-runner --target x86_64-pc-windows-gnu --lib --bins --locked -- -D warnings
+      # The C code of the TLS and SQLite libraries needs x86_64-w64-mingw32-gcc.
+      cargo clippy -p motor-module --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
       cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --all-targets -- -D warnings
       cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings' ;;
     musl) printf '%s\n' '

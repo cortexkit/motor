@@ -1,20 +1,22 @@
-use super::{command, head_gitlinks, output, output_bytes, runner_owned, Index};
+use super::{command, git_input, head_gitlinks, output, output_bytes, runner_owned, Index};
+use crate::local_files::{canonicalize, from_git};
 use cortexkit_exec_remote_types::{IGNORED_FILES_MAX_BYTES, IGNORED_FILES_MAX_COUNT};
 use cortexkit_worktree_include::is_credential_name;
 use std::{
     collections::BTreeSet,
-    ffi::{CStr, CString, OsStr},
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    mem::MaybeUninit,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt, fs::PermissionsExt},
-    },
+    fs::File,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    thread,
 };
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix::Folder;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Folder;
 
 pub(crate) struct NamedFile<'a> {
     name: &'a str,
@@ -26,13 +28,10 @@ pub(crate) fn read<'a>(checkout: &Path, names: &'a [String]) -> Result<Vec<Named
     let Some(first) = names.first() else {
         return Ok(Vec::new());
     };
-    let checkout = fs::canonicalize(checkout)
-        .map_err(|_| reject(first, "cannot resolve the checkout root"))?;
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(&checkout)
-        .map_err(|_| reject(first, "cannot open the checkout root"))?;
+    let checkout =
+        canonicalize(checkout).map_err(|_| reject(first, "cannot resolve the checkout root"))?;
+    let root =
+        Folder::open(&checkout).map_err(|_| reject(first, "cannot open the checkout root"))?;
     let index = output_bytes(command(&checkout).args([
         "-c",
         "core.fsmonitor=false",
@@ -49,7 +48,7 @@ pub(crate) fn read<'a>(checkout: &Path, names: &'a [String]) -> Result<Vec<Named
             let name = &entry[tab + 1..];
             tracked.insert(name);
             if entry.starts_with(b"160000 ") {
-                gitlinks.insert(OsStr::from_bytes(name).into());
+                gitlinks.insert(from_git(name).into_owned());
             }
         }
     }
@@ -135,8 +134,10 @@ fn nul_fields(data: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|field| !field.is_empty())
 }
 
+const NOT_REGULAR: &str = "the path must be a regular file, not a symlink";
+
 fn open_named(
-    root: &File,
+    root: &Folder,
     name: &str,
     tracked: &BTreeSet<&[u8]>,
     gitlinks: &BTreeSet<PathBuf>,
@@ -177,92 +178,20 @@ fn open_named(
     let mut opened = None;
     while let Some(part) = parts.next() {
         let dir = opened.as_ref().unwrap_or(root);
-        let part = CString::new(part).expect("path components were checked for NUL");
-        if parts.peek().is_some() {
-            let next = open_at(dir, &part, libc::O_DIRECTORY)
-                .map_err(|_| "directory components must exist and must not be symlinks")?;
-            match stat_at(&next, c".git") {
-                Ok(_) => return Err("the path is inside a nested checkout"),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err("cannot check the directory for a nested checkout"),
-            }
-            opened = Some(next);
-        } else {
-            let regular = "the path must be a regular file, not a symlink";
-            if stat_at(dir, &part)
-                .map_err(|_| "cannot inspect the file")?
-                .st_mode
-                & libc::S_IFMT
-                != libc::S_IFREG
-            {
-                return Err(regular);
-            }
-            // Nonblocking also avoids waiting if a FIFO replaces the file
-            // between the metadata check and open.
-            let file = open_at(dir, &part, libc::O_NONBLOCK)
-                .map_err(|_| "cannot open the file without following symlinks")?;
-            let metadata = file
-                .metadata()
-                .map_err(|_| "cannot inspect the opened file")?;
-            if !metadata.is_file() {
-                return Err(regular);
-            }
-            return Ok((file, metadata.permissions().mode() & 0o100 != 0));
+        if parts.peek().is_none() {
+            return dir.file(part);
         }
+        let next = dir
+            .folder(part)
+            .map_err(|_| "directory components must exist and must not be symlinks")?;
+        match next.contains(".git") {
+            Ok(true) => return Err("the path is inside a nested checkout"),
+            Ok(false) => {}
+            Err(_) => return Err("cannot check the directory for a nested checkout"),
+        }
+        opened = Some(next);
     }
     unreachable!("a validated path has at least one component")
-}
-
-fn open_at(dir: &File, part: &CStr, flags: libc::c_int) -> io::Result<File> {
-    // SAFETY: dir remains open, part is NUL-terminated, and O_CREAT is not set.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            part.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | flags,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a new descriptor that File now owns.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-fn stat_at(dir: &File, part: &CStr) -> io::Result<libc::stat> {
-    let mut stat = MaybeUninit::uninit();
-    // SAFETY: dir and part are live and stat points to storage of the correct size.
-    let status = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            part.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fstatat initialized stat on success.
-    Ok(unsafe { stat.assume_init() })
-}
-
-fn git_input(cmd: &mut Command, input: &[u8]) -> io::Result<Output> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("Git stdin was piped");
-    thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
-        let result = child.wait_with_output()?;
-        let written = writer.join().expect("Git input writer panicked");
-        if result.status.success() {
-            written?;
-        }
-        Ok(result)
-    })
 }
 
 pub(super) fn write_blobs(root: &Path, files: &[NamedFile<'_>]) -> io::Result<Vec<String>> {
@@ -312,4 +241,46 @@ pub(super) fn add_to_index(root: &Path, index: &Index, entries: &[String]) -> io
         ]))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::repository;
+    use super::*;
+    use crate::local_files::test_support::link;
+    use std::fs;
+
+    #[test]
+    fn only_a_regular_file_inside_the_checkout_is_read() {
+        let (scratch, checkout, _, _) = repository();
+        fs::write(checkout.join(".gitignore"), "ignored*\n").unwrap();
+        fs::create_dir_all(checkout.join("ignored/nested")).unwrap();
+        fs::write(checkout.join("ignored/nested/data"), "data").unwrap();
+        // Package managers give one file several names.
+        fs::hard_link(
+            checkout.join("ignored/nested/data"),
+            checkout.join("ignored/second name"),
+        )
+        .unwrap();
+        let outside = scratch.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("data"), "outside").unwrap();
+        link(&outside, &checkout.join("ignored-link"));
+
+        let names = ["ignored/nested/data".into(), "ignored/second name".into()];
+        let files = read(&checkout, &names).unwrap();
+        assert_eq!(
+            files.iter().map(|file| &file.bytes[..]).collect::<Vec<_>>(),
+            [b"data", b"data"]
+        );
+        for (name, rule) in [
+            ("ignored-link/data", "must not be symlinks"),
+            ("ignored-link", "must be a regular file"),
+            ("ignored/nested", "must be a regular file"),
+            ("ignored/missing", "cannot inspect the file"),
+        ] {
+            let error = read(&checkout, &[name.into()]).err().unwrap();
+            assert!(error.contains(rule), "{name}: {error}");
+        }
+    }
 }

@@ -1,10 +1,12 @@
 use super::*;
 use cortexkit_test_support::ScratchDir;
+#[cfg(unix)]
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 fn runtime(key: &SigningKey) -> Runtime {
     Runtime::new(&cortexkit_test_support::scratch_root(), key).unwrap()
 }
+#[cfg(unix)]
 async fn tunnel(lease: &Lease, key: &SigningKey) -> Pipe {
     connect_runtime(
         Uuid::nil(),
@@ -15,12 +17,14 @@ async fn tunnel(lease: &Lease, key: &SigningKey) -> Pipe {
     .await
     .unwrap()
 }
+#[cfg(unix)]
 async fn soon<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .unwrap_or_else(|_| panic!("{what}"))
 }
 
+#[cfg(unix)]
 pub(crate) struct Sshd {
     _scratch: ScratchDir,
     pub endpoint: String,
@@ -29,13 +33,14 @@ pub(crate) struct Sshd {
     authorized: PathBuf,
     _child: Child,
 }
+#[cfg(unix)]
 impl Sshd {
     pub(crate) async fn new() -> Self {
         let scratch = ScratchDir::new("boat-sshd");
         let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
             .unwrap();
         let host = scratch.join("host");
-        create_private_file(&host)
+        create_private(&host)
             .unwrap()
             .write_all(key.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes())
             .unwrap();
@@ -130,23 +135,37 @@ impl Sshd {
     }
 }
 
+/// The server that a lease names on Windows. `connect` doesn't contact it in
+/// tests there, so nothing has to run behind the address.
+#[cfg(windows)]
+pub(crate) struct Sshd {
+    pub(crate) endpoint: String,
+    pub(crate) host_key: String,
+    pub(crate) user: String,
+}
+#[cfg(windows)]
+impl Sshd {
+    pub(crate) async fn new() -> Self {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        // Tests tell the machines apart by their addresses.
+        static NEXT: AtomicU16 = AtomicU16::new(1);
+        let key = ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+            .unwrap();
+        Self {
+            endpoint: format!("127.0.0.1:{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            host_key: key.public_key().to_openssh().unwrap(),
+            user: "test".into(),
+        }
+    }
+    pub(crate) fn authorize_public(&self, _: &motor_lease::RequesterJwk, _: u16) {}
+}
+
 #[test]
 fn lease_identity_is_private_and_removed_on_drop_and_failure() {
     let runtime = runtime(&SigningKey::from_bytes(&[9; 32]));
     let root = runtime.root.clone();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&root), 0o700);
-        assert_eq!(mode(&root.join("identity")), 0o600);
-    }
-    #[cfg(windows)]
-    {
-        subc_os::windows_acl::verify_private_dir(&root).unwrap();
-        let identity = File::open(root.join("identity")).unwrap();
-        subc_os::windows_acl::verify_owner_only(&identity).unwrap();
-    }
+    crate::local_files::test_support::assert_private(&root);
+    crate::local_files::test_support::assert_private(&root.join("identity"));
     let identity = ssh_key::PrivateKey::read_openssh_file(&root.join("identity")).unwrap();
     assert_eq!(
         identity.public_key().key_data().ed25519().unwrap().as_ref(),
@@ -157,6 +176,7 @@ fn lease_identity_is_private_and_removed_on_drop_and_failure() {
     assert!(!root.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
     let server = Sshd::new().await;
@@ -199,6 +219,7 @@ async fn pinned_forward_echo_and_identity_cleanup_after_run_and_key_mismatch() {
     assert!(!root.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn private_folder_may_have_spaces_quotes_and_a_percent_sign_in_its_path() {
     let server = Sshd::new().await;
@@ -220,6 +241,7 @@ async fn private_folder_may_have_spaces_quotes_and_a_percent_sign_in_its_path() 
     .unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ending_the_input_keeps_the_replies_and_a_finished_connection_logs_nothing() {
     let logs = crate::logging::Captured::default();
@@ -258,6 +280,7 @@ async fn ending_the_input_keeps_the_replies_and_a_finished_connection_logs_nothi
     assert!(!logs.text().contains("SSH tunnel ended"), "{}", logs.text());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn refused_forward_ends_the_connection_at_once_and_logs_the_cause() {
     let logs = crate::logging::Captured::default();
@@ -278,6 +301,7 @@ async fn refused_forward_ends_the_connection_at_once_and_logs_the_cause() {
     assert!(line.contains("administratively prohibited"), "{line}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_full_upload_waits_for_the_network_and_does_not_hold_up_replies() {
     const UPLOAD: usize = 64 << 20;

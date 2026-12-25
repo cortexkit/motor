@@ -114,6 +114,7 @@ Start builds from an ordinary folder on a drive of your computer, such as `C:\Us
 - **What the job sees.** A Linux or macOS job has your folder at `/Users/win-c/Users/Ana/shop`, a Windows job at `C:\m\Users\win-c\Users\Ana\shop`. Use paths relative to the working folder in your command: the command is sent exactly as you wrote it, so `C:\Users\Ana\shop` in it leads nowhere.
 - **What you see.** Your own paths. A compiler error in a Linux or macOS job names `C:/Users/Ana/shop/src/main.rs`, with forward slashes, which Windows programs accept. Very rarely one path in long output keeps the job's form. Files the job writes, such as reports, contain the paths the job saw.
 - **What doesn't work.** A folder on the network (`\\server\share`, also when it has a drive letter), a volume without a drive letter, and names such as `aux` or names that end in a dot or a space. The build is refused before anything is uploaded, and the message says which folder is the problem.
+- **Files a build returns.** They get the access rules of the folder they are put in. Windows has no executable mark, so none is set.
 - **WSL2.** Remote Builds also works inside WSL2. There, the checkout has to be in the WSL file system, not under `/mnt/c`.
 
 ### Include another repository
@@ -243,11 +244,11 @@ When `/admit_direct_exec` is on, any program running as your user on your comput
 
 ### What it stores and where
 
-On your computer, under the CortexKit data folder (`$XDG_DATA_HOME/cortexkit/`, or `~/.local/share/cortexkit/` when `XDG_DATA_HOME` isn't set):
+On your computer, under the CortexKit data folder (`~/.local/share/cortexkit` on macOS and Linux, `%LOCALAPPDATA%\cortexkit` on Windows, or `cortexkit` in `$XDG_DATA_HOME` when that is set):
 
 - **Job records** for 24 hours: each job's state, its queue-wait limit, any pending cancellation, which session started it, whether `ck motor first` or `ck motor cancel --any` was used on it, and for direct runs a hash of the job's secret (never the secret itself).
 - **Upload bookkeeping:** which commits each remote workspace already has, so later uploads send only what is missing.
-- **Direct-run secrets:** `ck motor run` saves each job's reattach secret in its own file, readable only by you (mode `0600`, in a folder with mode `0700`), named by the job ID. Files older than 24 hours are removed the next time any `ck motor` command runs. Anyone who has a job's secret can attach to, check and cancel that job, and nothing else.
+- **Direct-run secrets:** `ck motor run` saves each job's reattach secret in its own file, readable only by you, named by the job ID. Files older than 24 hours are removed the next time any `ck motor` command runs. Anyone who has a job's secret can attach to, check and cancel that job, and nothing else.
 
 These records are marked as local to this device and are not included in CortexKit backups: a restored copy would hold stale jobs.
 
@@ -279,7 +280,7 @@ Remote Builds doesn't ask for approval per job. Instead, these widen what a job 
 
 ## Settings
 
-The CortexKit service manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit config folder: `~/.config/cortexkit/motor.jsonc` on macOS and Linux, and the same path inside your WSL2 Linux environment on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart. An invalid change is refused and the previous settings stay in effect.
+The CortexKit service manages Remote Builds settings. You can edit them on the Settings page or in `motor.jsonc` in the CortexKit settings folder: `~/.config/cortexkit` on macOS and Linux, `%APPDATA%\cortexkit` on Windows. The file is JSONC, so comments are allowed. Every setting is optional. Changes apply to new requests without a restart. An invalid change is refused and the previous settings stay in effect.
 
 An example that turns on direct runs and network jobs:
 
@@ -336,7 +337,7 @@ Turn it on if a build needs a generated or local file that your `.gitignore` exc
 
 Folders that hold your agents' short-lived task worktrees, as absolute paths. A checkout under one of these folders is treated as a task workspace: remote runners remove their copy of it after it has been idle for a while. Other checkouts, such as your main checkout, are kept longer so their jobs start warm.
 
-Default: the folder where CortexKit agents create task worktrees, under the CortexKit data folder (`$XDG_DATA_HOME/cortexkit/`, or `~/.local/share/cortexkit/`). If neither `XDG_DATA_HOME` nor `HOME` is an absolute path, there is no default.
+Default: the folder where CortexKit agents create task worktrees, under the [CortexKit data folder](#what-it-stores-and-where). If ck-motor can't find that folder, there is no default.
 
 Change it if your agents or tools create worktrees somewhere else. It doesn't change which checkout paths are allowed: Linux jobs still need checkouts under `/Users` or `/home`.
 

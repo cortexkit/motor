@@ -1,5 +1,6 @@
 //! Record-sized durable transactions with legacy-readable JSON checkpoints.
 use super::State;
+use crate::local_files;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -244,7 +245,8 @@ impl Journal {
             if self
                 .file
                 .set_len(old_len)
-                .and_then(|()| self.file.sync_all())
+                .and_then(|()| self.file.seek(SeekFrom::Start(old_len)))
+                .and_then(|_| self.file.sync_all())
                 .is_err()
             {
                 self.poisoned = true;
@@ -286,25 +288,19 @@ pub(super) fn write_snapshot(root: &Path, bytes: &[u8], metrics: &Metrics) -> io
     let mut file = File::create(&path)?;
     write(&mut file, bytes, &metrics.checkpoint_bytes)?;
     file.sync_all()?;
-    fs::rename(path, root.join("state.json"))?;
-    File::open(root)?.sync_all()?;
+    drop(file);
+    local_files::replace(&path, &root.join("state.json"))?;
     metrics.syncs.fetch_add(2, Ordering::Relaxed);
     Ok(())
 }
 
 fn create_segment(root: &Path, epoch: Uuid, first: u64) -> io::Result<(File, Segment)> {
-    let path = root.join(format!("journal-{epoch}-{first:020}.jsonl"));
-    let file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .append(true)
-        .open(&path)?;
-    file.sync_all()?;
-    File::open(root)?.sync_all()?;
+    let name = format!("journal-{epoch}-{first:020}.jsonl");
+    let file = local_files::create_durable(root, &name)?;
     Ok((
         file,
         Segment {
-            path,
+            path: root.join(name),
             first,
             bytes: 0,
         },
@@ -536,10 +532,7 @@ fn recover(root: &Path, value: &mut Value, position: Position) -> io::Result<Jou
         file.sync_all()?;
     }
     let file = if let Some(segment) = segments.last().filter(|s| s.first > checkpoint_seq) {
-        OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&segment.path)?
+        local_files::open_to_append(&segment.path)?
     } else {
         let first = position
             .seq
@@ -628,7 +621,8 @@ impl Journal {
                 }
             }
         });
-        File::open(root)?.sync_all()?;
+        // Recovery skips a covered segment that a power cut brings back.
+        local_files::sync_folder(root)?;
         error.map_or(Ok(()), Err)
     }
 }
@@ -666,5 +660,7 @@ fn remove_other_epochs(root: &Path, epoch: Uuid) -> io::Result<()> {
             fs::remove_file(entry.path())?;
         }
     }
-    File::open(root)?.sync_all()
+    // Recovery reads only the checkpoint's own epoch, so it also ignores an old
+    // one that a power cut brings back.
+    local_files::sync_folder(root)
 }

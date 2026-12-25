@@ -2,7 +2,7 @@ use crate::vault::{startup, ModuleSecrets};
 use cortexkit_claustrum_client::{CredentialErrorClass, ModuleSecret, ModuleSecretError, Secret};
 use std::{
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -37,7 +37,7 @@ pub(crate) struct HostedSalt {
 }
 
 impl HostedSalt {
-    pub(crate) fn new(root: &std::path::Path) -> Self {
+    pub(crate) fn new(root: &Path) -> Self {
         Self {
             path: root.join(NAME),
             resolver: Mutex::new(None),
@@ -146,7 +146,7 @@ impl HostedSalt {
         tokio::task::spawn_blocking(move || match fs::remove_file(&path) {
             Ok(()) => {
                 tracing::info!("removed legacy hosted-salt file; the vault is authoritative");
-                fs::File::open(path.parent().expect("salt has a store root"))?.sync_all()
+                crate::local_files::sync_folder(path.parent().expect("salt has a store root"))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -159,34 +159,44 @@ impl HostedSalt {
 }
 
 fn legacy_or_fresh(path: PathBuf) -> io::Result<Secret<[u8; 32]>> {
+    if let Some(value) = legacy(&path)? {
+        return Ok(value);
+    }
+    let mut value = [0; 32];
+    getrandom::fill(&mut value).map_err(io::Error::other)?;
+    Ok(Secret::new(value))
+}
+
+/// The value an older ck-motor kept in a file of its own, if there is one.
+#[cfg(unix)]
+fn legacy(path: &Path) -> io::Result<Option<Secret<[u8; 32]>>> {
     use std::{
         io::Read,
         os::unix::fs::{OpenOptionsExt, PermissionsExt},
     };
-    match fs::OpenOptions::new()
+    let mut file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
-        Ok(mut file) => {
-            let metadata = file.metadata()?;
-            if !metadata.is_file()
-                || metadata.permissions().mode() & 0o777 != 0o600
-                || metadata.len() != 32
-            {
-                return Err(io::Error::other("unsafe or invalid legacy hosted salt"));
-            }
-            let mut value = [0; 32];
-            file.read_exact(&mut value)?;
-            Ok(Secret::new(value))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut value = [0; 32];
-            getrandom::fill(&mut value).map_err(io::Error::other)?;
-            Ok(Secret::new(value))
-        }
-        Err(error) => Err(error),
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 || metadata.len() != 32
+    {
+        return Err(io::Error::other("unsafe or invalid legacy hosted salt"));
     }
+    let mut value = [0; 32];
+    file.read_exact(&mut value)?;
+    Ok(Some(Secret::new(value)))
+}
+
+/// No ck-motor that kept the value in a file ever ran on Windows.
+#[cfg(windows)]
+fn legacy(_: &Path) -> io::Result<Option<Secret<[u8; 32]>>> {
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -1124,6 +1124,7 @@ fn a_lease_body_stored_before_avoid_host_existed_loads_as_avoiding_none() {
 /// with fixed checkout paths builds the crate under `/w/...`, which is not
 /// under /Users or /home; the same checkout stays reachable at the caller's
 /// path, which the runner names in `MOTOR_CALLER_WORKSPACE`.
+#[cfg(unix)]
 fn crate_dir() -> std::path::PathBuf {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     match std::env::var_os("MOTOR_CALLER_WORKSPACE") {
@@ -1138,6 +1139,11 @@ fn crate_dir() -> std::path::PathBuf {
 /// workspace paths must be under /Users or /home, so the tests using it need a
 /// checkout in one of those roots, which test scratch directories are not.
 pub(crate) fn committed_repo() -> (tests::harness::Scratch, std::path::PathBuf) {
+    // A folder on any drive will do on Windows, but Git can't work in one whose
+    // path is longer than about 250 characters.
+    #[cfg(windows)]
+    let scratch = tests::harness::Scratch::new();
+    #[cfg(unix)]
     let scratch = tests::harness::Scratch(
         crate_dir()
             .join("target")
@@ -1145,6 +1151,7 @@ pub(crate) fn committed_repo() -> (tests::harness::Scratch, std::path::PathBuf) 
     );
     let repo = scratch.0.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    #[cfg(unix)]
     assert!(allowed_path(&std::fs::canonicalize(&repo).unwrap()));
     for args in [
         vec!["init", "-q"],

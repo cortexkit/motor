@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
+use crate::local_files::test_support::write_private;
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_server, read_frame, write_frame};
 
@@ -54,14 +54,7 @@ pub(crate) async fn daemon() -> (
         daemon_ver: "0.39.0".into(),
     };
     let path = root.join("connection.json");
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .unwrap()
-        .write_all(&serde_json::to_vec(&connection).unwrap())
-        .unwrap();
+    write_private(&path, &serde_json::to_vec(&connection).unwrap());
     (listener, connection, path)
 }
 
