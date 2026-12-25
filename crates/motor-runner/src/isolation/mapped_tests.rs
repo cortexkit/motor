@@ -8,7 +8,7 @@ const CALLER_WORKSPACE: &str = "/home/u/proj";
 const CALLER_SIBLING: &str = "/home/v/library";
 
 /// The destination of one systemd bind entry: `word`, `source:destination`
-/// or `-source:destination`. `word` escapes `:`, so the first one separates
+/// or `-source:destination`. `word` holds no `:`, so the first one separates
 /// the two paths.
 fn destination(entry: &str) -> &str {
     let entry = entry.strip_prefix('-').unwrap_or(entry);
@@ -130,7 +130,6 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
             &[],
         )
         .unwrap();
-        let w = |path: &Path| word(path).unwrap();
         for expected in [
             bind(&host_workspace, caller).unwrap(),
             bind(&target, &caller.join("target")).unwrap(),
@@ -182,7 +181,7 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
             )],
         );
         assert!(
-            argv.contains(&format!("--property=WorkingDirectory={}", w(&cwd))),
+            argv.contains(&format!("--property=WorkingDirectory={}", cwd.display())),
             "{argv:?}"
         );
         assert_argv_hides_h(&argv, &host_root);

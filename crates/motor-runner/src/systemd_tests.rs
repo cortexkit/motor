@@ -337,3 +337,31 @@ fn monitoring_backoff_caps_queries_and_preserves_gone_unit_detection() {
         || assert!(!alive("motor-job-test.service", |args| systemctl(args, true)).unwrap()),
     );
 }
+
+#[test]
+fn a_folder_in_a_list_is_written_as_systemd_run_reads_it() {
+    let word = |path: &str| path_word(Path::new(path)).ok();
+    assert_eq!(
+        word("/home/u/repo-1.x_y"),
+        Some("/home/u/repo-1.x_y".into())
+    );
+    assert_eq!(
+        word("/home/u/Gr\u{fc}n Shop's 100%"),
+        Some("/home/u/Gr\u{fc}n\\ Shop\\'s\\ 100\\%".into())
+    );
+    assert_eq!(
+        path_bind(Path::new("/a b"), Path::new("/c d")).unwrap(),
+        "/a\\ b:/c\\ d"
+    );
+    for refused in ["/a:b", "/a\"b", "/a\\b", "/a\nb", "a/b"] {
+        assert_eq!(word(refused), None, "{refused}");
+    }
+}
+
+#[test]
+fn a_single_folder_is_written_as_it_stands() {
+    let plain = |path: &'static str| plain_path(Path::new(path)).ok();
+    assert_eq!(plain("/a b:c%\u{fc}"), Some("/a b:c%\u{fc}"));
+    assert_eq!(plain("/a\nb"), None);
+    assert_eq!(plain("a"), None);
+}

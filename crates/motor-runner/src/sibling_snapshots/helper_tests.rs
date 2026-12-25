@@ -345,7 +345,10 @@ fn snapshot_prefetch_helper_binds_snapshots_at_sibling_paths_and_hides_neighbour
         "--property=RuntimeMaxSec=321000ms".into(),
         "--property=KillMode=control-group".into(),
         "--property=SendSIGKILL=yes".into(),
-        format!("--property=WorkingDirectory={}", w(&config.state_dir())),
+        format!(
+            "--property=WorkingDirectory={}",
+            config.state_dir().display()
+        ),
         // Both the worktree's parent and the sibling's parent are hidden, so
         // the helper sees only the declared checkouts there.
         format!(
@@ -369,7 +372,7 @@ fn snapshot_prefetch_helper_binds_snapshots_at_sibling_paths_and_hides_neighbour
         );
     }
     // A path's space cannot split it into two mount entries.
-    assert!(w(&sibling).ends_with("b\\x20b"));
+    assert!(w(&sibling).ends_with("b\\ b"));
     let separator = arguments.iter().position(|a| a == "--").unwrap();
     assert_eq!(arguments[separator + 1..], ["/bin/sh", "-c", "exit 0"]);
     // The environment travels in a file, never as unit properties.
@@ -598,7 +601,7 @@ fn snapshot_javascript_helper_runs_in_the_snapshot_at_the_sibling_path() {
         ),
         format!(
             "--property=WorkingDirectory={}",
-            word(&sibling.join("web")).unwrap()
+            sibling.join("web").display()
         ),
         format!(
             "--property=TemporaryFileSystem={}:ro",

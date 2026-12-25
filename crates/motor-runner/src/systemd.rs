@@ -1,5 +1,6 @@
 use std::{
     io,
+    path::Path,
     process::{Command, Output},
     time::Duration,
 };
@@ -7,6 +8,52 @@ use std::{
 pub(crate) use crate::JOB_MEMORY_PROPERTIES;
 
 pub(crate) use crate::job_memory_budget::{JobMemoryBudget, NO_JOB_MEMORY_BUDGET};
+
+/// `path` as one entry of a list that `systemd-run` splits at spaces and colons,
+/// such as `BindPaths=`. A backslash there stands for the character after it;
+/// codes such as `\\x20` are not understood, and `%` has no special meaning.
+pub(crate) fn path_word(path: &Path) -> io::Result<String> {
+    let path = plain_path(path)?;
+    // systemd reads these differently in `BindPaths=` and `TemporaryFileSystem=`,
+    // so no spelling works in both.
+    if let Some(refused) = path.chars().find(|c| matches!(c, ':' | '"' | '\\')) {
+        return Err(io::Error::other(format!(
+            "a job can't run in {path}: rename the folder so that its path has no {refused}"
+        )));
+    }
+    let mut word = String::with_capacity(path.len());
+    for character in path.chars() {
+        if character.is_ascii() && !character.is_ascii_alphanumeric() && !"/._-".contains(character)
+        {
+            word.push('\\');
+        }
+        word.push(character);
+    }
+    Ok(word)
+}
+
+/// A bind of `source` at `destination`, as one entry of such a list.
+pub(crate) fn path_bind(source: &Path, destination: &Path) -> io::Result<String> {
+    Ok(format!(
+        "{}:{}",
+        path_word(source)?,
+        path_word(destination)?
+    ))
+}
+
+/// `path` for a setting that takes a single path, such as `WorkingDirectory=`.
+/// `systemd-run` passes it on as it stands.
+pub(crate) fn plain_path(path: &Path) -> io::Result<&str> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("a job's folder has a name that isn't UTF-8"))?;
+    if !Path::new(path).is_absolute() || path.contains(char::is_control) {
+        return Err(io::Error::other(format!(
+            "a job can't run in {path:?}: not an absolute path without control characters"
+        )));
+    }
+    Ok(path)
+}
 
 /// Read the shared jobs slice's limits. Refuses rather than letting systemd
 /// synthesize an uncapped implicit slice when an operator has not yet

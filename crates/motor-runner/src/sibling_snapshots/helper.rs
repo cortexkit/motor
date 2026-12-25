@@ -36,7 +36,10 @@
 //! after this instance's prefix is exactly a UUID: the runner `main` never
 //! stops a helper of the runner `main-2`.
 
-use crate::engine::Config;
+use crate::{
+    engine::Config,
+    systemd::{path_bind as bind, path_word as word, plain_path},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -867,9 +870,12 @@ fn arguments(
         format!("--gid={}", unsafe { libc::getegid() }),
         format!(
             "--property=WorkingDirectory={}",
-            word(&view.inside(directory))?
+            plain_path(&view.inside(directory))?
         ),
-        format!("--property=EnvironmentFile={}", word(&files.environment)?),
+        format!(
+            "--property=EnvironmentFile={}",
+            plain_path(&files.environment)?
+        ),
         format!("--property=StandardOutput=append:{output}"),
         format!("--property=StandardError=append:{output}"),
         format!("--property=RuntimeMaxSec={}ms", limit.as_millis().max(1)),
@@ -1189,33 +1195,6 @@ fn settle(config: &Config, unit: &str) -> io::Result<Settled> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-/// A path as one word of a systemd path list: separators, whitespace,
-/// quotes and specifiers are escaped, so a repository path cannot add or
-/// change mounts.
-fn word(path: &Path) -> io::Result<String> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| io::Error::other("non-UTF-8 mount path"))?;
-    if !Path::new(path).is_absolute() {
-        return Err(io::Error::other(format!("non-absolute mount path {path}")));
-    }
-    let mut result = String::new();
-    for byte in path.bytes() {
-        match byte {
-            b'%' => result.push_str("%%"),
-            b'/' | b'.' | b'_' | b'-' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
-                result.push(byte as char)
-            }
-            _ => result.push_str(&format!("\\x{byte:02x}")),
-        }
-    }
-    Ok(result)
-}
-
-fn bind(source: &Path, destination: &Path) -> io::Result<String> {
-    Ok(format!("{}:{}", word(source)?, word(destination)?))
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! no setuid helper, job sudo grant, or new privileged service is installed.
 use crate::caller_path::JobTree;
 use crate::remote_cache::transport::{self, Transport};
+use crate::systemd::{path_bind as bind, path_word as word, plain_path};
 use crate::{platform, workspace};
 use motor_protocol::SiblingSnapshot;
 use motor_winagent::pipestatus;
@@ -1837,32 +1838,6 @@ fn is_not_loaded(output: &std::process::Output) -> bool {
     String::from_utf8_lossy(&output.stderr).contains("not loaded")
 }
 
-// BindPaths is a systemd word list, not a shell command. Escape separators,
-// whitespace, quotes and specifiers so repository paths cannot add mounts.
-fn word(path: &Path) -> io::Result<String> {
-    let path = path
-        .to_str()
-        .ok_or_else(|| io::Error::other("non-UTF8 mount path"))?;
-    if !Path::new(path).is_absolute() {
-        return Err(io::Error::other("non-absolute mount path"));
-    }
-    let mut result = String::new();
-    for byte in path.bytes() {
-        match byte {
-            b'%' => result.push_str("%%"),
-            b'/' | b'.' | b'_' | b'-' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
-                result.push(byte as char)
-            }
-            _ => result.push_str(&format!("\\x{byte:02x}")),
-        }
-    }
-    Ok(result)
-}
-
-fn bind(source: &Path, destination: &Path) -> io::Result<String> {
-    Ok(format!("{}:{}", word(source)?, word(destination)?))
-}
-
 /// A bind of `source` at `destination`, spelled as a single path when the two
 /// are the same, as every identity job's workspace, target and `.git` are.
 fn mount(source: &Path, destination: &Path) -> io::Result<String> {
@@ -3126,7 +3101,7 @@ fn sibling_mounts<'a>(
 
 /// Mirror the complete checkout mount stack, not just its root bind. Otherwise
 /// an alias could bypass a read-only overlay such as `.git`, or miss a writable
-/// writer target. Mount words escape colons, so only the bind separator is raw.
+/// writer target. Mount words contain no colon, so the first one separates source and destination.
 fn repeat_checkout_mounts(
     caller: &Path,
     fixed: &Path,
@@ -4309,8 +4284,8 @@ impl Sandbox {
             )?);
         }
         for (key, value) in [
-            ("RootDirectory", word(&self.root)?),
-            ("WorkingDirectory", word(cwd)?),
+            ("RootDirectory", plain_path(&self.root)?.to_owned()),
+            ("WorkingDirectory", plain_path(cwd)?.to_owned()),
             ("BindReadOnlyPaths", self.read_only.join(" ")),
             ("BindPaths", read_write.join(" ")),
         ] {
@@ -4811,7 +4786,7 @@ mod fixed_path_tests {
 
     #[test]
     fn repeats_every_checkout_overlay_with_its_original_mode_and_source() {
-        let caller = Path::new("/caller/repo with:escape");
+        let caller = Path::new("/caller/repo with escape");
         let fixed = Path::new("/w/acct-test/key/repository");
         let host = Path::new("/runner/private/job");
         let mut read_only = vec![
@@ -4821,7 +4796,7 @@ mod fixed_path_tests {
                 &caller.join("config/readonly"),
             )
             .unwrap(),
-            word(Path::new("/caller/repo with:escape-other")).unwrap(),
+            word(Path::new("/caller/repo with escape-other")).unwrap(),
         ];
         let mut read_write = vec![
             bind(host, caller).unwrap(),
@@ -4839,7 +4814,7 @@ mod fixed_path_tests {
             caller.join("target"),
             caller.join("config/readonly"),
             caller.join("config/writable"),
-            PathBuf::from("/caller/repo with:escape-other"),
+            PathBuf::from("/caller/repo with escape-other"),
             PathBuf::from("/motor-home"),
         ];
         let original_ro = read_only.clone();
