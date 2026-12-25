@@ -19,9 +19,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   # The oldest core that `ck setup` and `ck upgrade` install this module on. An
-  # older one can't place the macOS app.
+  # older one can't place the macOS app, or doesn't recognise it as CortexKit's own.
   # The value goes into release-manifest.json, which can't hold a comment.
-  MOTOR_REQUIRES_CORE: '0.25.36'
+  MOTOR_REQUIRES_CORE: '0.25.37'
 
 jobs:
   verify:
