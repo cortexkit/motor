@@ -629,6 +629,8 @@ job the broker then decides, in this order:
    it. This reattach reserves and settles nothing, changes no totals, writes no usage and changes
    no job field. The window is registered-host only because a Boat sandbox is reused for another
    job and its SSH keys rewritten, so an attach could reach a sandbox now serving someone else.
+   A closed account has no such window: once the broker has told its record of the closure, this
+   job is 409 `job_finished` like the ones below.
 4. Every other settled job is 409 `job_finished`: Boat jobs, jobs settled as `host_lost`,
    `released` or `deadline` (or `finished`), and any settled job whose settlement is 86400 s old or
    older or has no recorded settlement time (jobs settled before the time was recorded).
@@ -1271,10 +1273,15 @@ broker claim (including jobs in `ignored`), sorted by subject. Disk samples do n
 to that second group. The result has no duplicates and is capped at 1,024 entries; without an
 open order, the reply is unchanged. The array is empty when there is nothing to report.
 
-For each listed subject the host deletes that tenant's data (its VM disks, warm state and
-cached workspaces) after the last lease ends. Do not admit new runs for a closed subject.
-Existing runs finish and Attach still works. Closure is permanent. A valid heartbeat from a
-retired host still updates elapsed time and snapshots.
+For each listed subject the host deletes that tenant's data (its VM disks, warm state, cached
+workspaces and kept output) as soon as the subject has no open lease and no open connection. A
+connection counts for at most an hour after its job ended, so that a client that never hangs up
+can't hold the deletion back. Nothing is kept for a later fetch, because the broker gives no new
+`attach` token for a finished job of a closed account. A host treats a removal that is still open
+24 hours after it first saw the subject listed as an error; the longest run has ended long before
+that. Do not admit new runs for a closed subject. Existing runs finish, and Attach works for them
+until they end. Closure is permanent. A valid heartbeat from a retired host still updates elapsed
+time and snapshots.
 
 #### Account erasure in heartbeats
 
@@ -1289,8 +1296,7 @@ server that never held the subject can report it immediately after seeing it lis
 last reply's list in memory only, so the first heartbeat after a restart sends no `closed_gone`.
 The next heartbeat can send it. Report a subject in every heartbeat while it is still listed and
 the server holds nothing for it: the member describes a state, and the broker may not count the
-first report. Hosts still remove a closed subject's disks 24 hours after its last job and treat
-removal overdue by seven days as an error.
+first report.
 
 The broker accepts a confirmation only in a heartbeat from an active server, for an open
 order, that arrives more than 60 seconds after the subject's last run token expires. The 60
@@ -2137,7 +2143,8 @@ When a customer leaves, an operator closes the account (`close-account`, see
 - **Existing jobs run to their end.** A re-request of a job already placed or provisioning keeps
   its normal answer (201 with a fresh `run` token, or 202 while its sandbox starts, then 201), and
   reattach, release, finish, host heartbeats and host usage reports for existing jobs work as for
-  an open account, so every job settles normally. `GET /v1/tenant` keeps answering.
+  an open account, so every job settles normally. Only a finished job can't be reattached any more.
+  `GET /v1/tenant` keeps answering.
 - **Boat sandboxes are retired.** The broker's Cron tells the account's `TenantDO` it is closed.
   From then on the tenant never claims or creates a sandbox again (even for a lease read as open
   just before the closure, which is refused 403 `account_closed`). Every sandbox no lease or
