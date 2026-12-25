@@ -86,7 +86,9 @@ fn compiled(output: &str) -> BTreeSet<String> {
     output
         .lines()
         .filter_map(|line| {
-            let value: serde_json::Value = serde_json::from_str(line).ok()?;
+            // Cargo's progress on the other stream can end up before it on the line.
+            let start = line.find("{\"reason\":")?;
+            let value: serde_json::Value = serde_json::from_str(&line[start..]).ok()?;
             (value["reason"] == "compiler-artifact" && value["fresh"] == false)
                 .then(|| value["target"]["name"].as_str().unwrap().to_owned())
         })
