@@ -942,12 +942,6 @@ async fn hosted_invalid_requests_refuse_before_snapshot_lease_or_ssh() {
         assert!(state.hosted_no_fallback);
         assert_eq!(state.hosted_code.as_deref(), Some(code));
     }
-    let reply = motor
-        .prepare(PrepareRequest::new("/tmp/missing", "/tmp/missing", "base"))
-        .await
-        .unwrap();
-    assert!(reply.refusal_detail.unwrap().contains("hosted_no_fallback"));
-    assert!(motor.hosted_state(reply.transfer_id).is_none());
     motor.status().await;
     assert_eq!(h.requests.lock().unwrap().len(), 0);
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);

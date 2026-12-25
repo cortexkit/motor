@@ -3702,28 +3702,6 @@ impl Motor {
     pub(crate) fn direct_checkout(&self, id: Uuid) -> Option<String> {
         self.storage.job(id)?.workspace_key
     }
-    pub async fn drop_workspace(&self, request: DropRequest) -> io::Result<DropReply> {
-        // Linux workspaces belong to hosted tenants, which evict idle workspaces
-        // themselves. There is no single runner to forward a workspace drop to.
-        let _ = request;
-        Ok(DropReply::new(false, Vec::new()))
-    }
-    pub async fn prepare(&self, request: PrepareRequest) -> io::Result<PrepareReply> {
-        let id = Uuid::now_v7();
-        if let Some(message) = self.wsl.refusal(
-            [&request.workspace_key, &request.repository_root]
-                .into_iter()
-                .chain(request.siblings.iter())
-                .map(Path::new),
-        ) {
-            return Ok(prepare_refused(id, RefusalReason::WorkspaceKeyRejected)
-                .with_refusal_detail(message));
-        }
-        // Hosted jobs are placed when they run, so a prepare transfer cannot
-        // choose a runner in advance. A refused transfer is not a stored job.
-        Ok(prepare_refused(id, RefusalReason::RequestRejected)
-            .with_refusal_detail("hosted_prepare_unsupported: hosted_no_fallback"))
-    }
     fn connector_for_target(
         &self,
         target: crate::config::RunnerTarget,
@@ -3746,9 +3724,6 @@ impl Motor {
     }
 }
 
-fn prepare_refused(id: Uuid, reason: RefusalReason) -> PrepareReply {
-    PrepareReply::new(id, PrepareOutcome::RefusedBeforeStart { reason })
-}
 pub(crate) fn bounded_detail(mut detail: String) -> String {
     let mut end = detail.len().min(REFUSAL_DETAIL_MAX_BYTES);
     while !detail.is_char_boundary(end) {
@@ -3804,8 +3779,6 @@ mod hosted_refusal_tests;
 pub(crate) mod pinned_routing_tests;
 #[cfg(test)]
 mod vm_broker_routing_tests;
-#[cfg(test)]
-mod workspace_tests;
 #[cfg(test)]
 mod wsl_tests;
 

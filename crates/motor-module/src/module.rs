@@ -141,8 +141,6 @@ pub const OPERATIONS: &[&str] = &[
     "exec.cancel",
     "exec.status",
     ELIGIBILITY_OP,
-    "workspace.prepare",
-    "workspace.drop",
 ];
 
 pub(crate) const WINDOWS_CAPABILITY: &str = "exec-remote-windows/v1";
@@ -1422,11 +1420,10 @@ impl ModuleHandler for Handler {
                     });
                 }
             };
-            // AFT executes commands; core owns remote workspace lifecycle. Check
-            // the daemon-attested route principal before parsing any op params.
+            // AFT executes commands. Check the daemon-attested route principal
+            // before parsing any op params.
             let permitted = match envelope.op.as_str() {
                 "exec.run" | "exec.attach" | "exec.cancel" | "exec.status" => module_id == "aft",
-                "workspace.prepare" | "workspace.drop" => is_prefrontal(&module_id),
                 _ => false,
             };
             if !permitted {
@@ -1537,18 +1534,6 @@ impl ModuleHandler for Handler {
                         .await?,
                 ),
                 "exec.status" => status_reply(&motor, &envelope.params).await,
-                "workspace.prepare" => response(
-                    motor
-                        .prepare(serde_json::from_value(envelope.params).map_err(io::Error::other)?)
-                        .await?,
-                ),
-                "workspace.drop" => response(
-                    motor
-                        .drop_workspace(
-                            serde_json::from_value(envelope.params).map_err(io::Error::other)?,
-                        )
-                        .await?,
-                ),
                 _ => Err(io::Error::other("unknown operation")),
             }
         }

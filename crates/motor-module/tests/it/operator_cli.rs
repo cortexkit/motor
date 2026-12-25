@@ -1658,16 +1658,7 @@ async fn switched_on_direct_routes_reach_only_the_four_exec_operations() {
         daemon.bind(DIRECT_CHANNEL, direct()).await.header.ty,
         FrameType::Response
     );
-    let prepare = json!({
-        "workspace_key": f.key, "repository_root": f.main,
-        "base_commit": "HEAD", "siblings": []
-    });
-    for (op, params) in [
-        ("workspace.prepare", prepare),
-        ("workspace.drop", json!({"workspace_key": f.key})),
-        ("runner.health", json!({})),
-        ("unknown", json!({})),
-    ] {
+    for (op, params) in [("runner.health", json!({})), ("unknown", json!({}))] {
         let refused = error(&daemon.request(DIRECT_CHANNEL, op, params).await);
         assert_eq!(
             refused["code"], "motor_op_not_permitted_for_principal",

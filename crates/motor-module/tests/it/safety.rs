@@ -738,7 +738,7 @@ async fn hello_times_out_at_fifteen_seconds_and_ssh_connect_timeout_is_ten() {
     assert_eq!(step.label(), "timeout_15s");
 }
 #[tokio::test]
-async fn status_and_incremental_bundles_use_runner_replies_while_linux_drop_is_noop() {
+async fn status_and_incremental_bundles_use_runner_replies() {
     let f = Fixture::new(Cut::None, 28).await;
     let motor = f.motor();
     let first = collect(motor.run(f.request("true")).unwrap()).await;
@@ -751,20 +751,6 @@ async fn status_and_incremental_bundles_use_runner_replies_while_linux_drop_is_n
     let status = motor.status().await;
     assert!(status.server_reachable);
     assert!(!status.rustc_version.is_empty());
-    let drop = motor
-        .drop_workspace(DropRequest::new(f.key.to_str().unwrap()))
-        .await
-        .unwrap();
-    assert!(!drop.dropped);
-    assert!(drop.cancelled_jobs.is_empty());
-    assert!(f.remote_key.exists());
-    assert!(
-        !motor
-            .drop_workspace(DropRequest::new(f.key.to_str().unwrap()))
-            .await
-            .unwrap()
-            .dropped
-    );
 }
 
 #[tokio::test]
@@ -1269,7 +1255,12 @@ fn manifest_advertises_exact_capability_and_all_operations() {
         .unwrap()
         .iter()
         .flat_map(|role| role["operations"].as_array().into_iter().flatten())
-        .any(|op| op["name"] == "runner.health"));
+        .any(|op| {
+            matches!(
+                op["name"].as_str(),
+                Some("runner.health" | "workspace.prepare" | "workspace.drop")
+            )
+        }));
 }
 
 #[test]
@@ -1318,7 +1309,7 @@ async fn second_worktree_bytes(f: &Fixture, history: Option<&[u8]>) -> (u64, u64
     let first_branch = commit(&f.key, "unmerged first worktree");
     let first = collect(motor.run(f.request("true")).unwrap()).await;
     assert_eq!(terminal(&first).outcome, Outcome::Exit { code: 0 });
-    // Reset the fixture's remote workspace directly; Linux workspace.drop is a no-op.
+    // Drop the first workspace on the runner so its snapshot is not kept for reuse.
     assert!(
         f.runner
             .drop_workspace(f.remote_key.to_str().unwrap())

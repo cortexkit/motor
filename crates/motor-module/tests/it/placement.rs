@@ -316,7 +316,6 @@ async fn stamped_desktop_direct_route_only_reads_eligibility_when_direct_exec_is
         "hosted.first",
         "hosted.list",
         "hosted.cancel_any",
-        "workspace.prepare",
         "unknown",
     ] {
         let response = rig.request(op, json!({})).await;
@@ -377,35 +376,6 @@ async fn retired_core_id_is_refused_at_bind() {
     rig.stop().await;
 }
 #[tokio::test]
-async fn core_bind_and_workspace_prepare_are_admitted() {
-    let mut rig = Rig::new().await;
-    assert_eq!(
-        rig.bind(core(), Value::Null).await.header.ty,
-        FrameType::Response
-    );
-    let reply = rig
-        .request(
-            "workspace.prepare",
-            json!({"workspace_key":"/not-a-worktree", "repository_root":"/not-a-repository", "base_commit":"base", "siblings":[]}),
-        )
-        .await;
-    assert_eq!(reply.header.ty, FrameType::Response);
-    // A typed hosted-prepare refusal proves dispatch reached prepare,
-    // without requiring a real remote runner for the admission contract.
-    let reply: motor_protocol::PrepareReply = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(
-        reply.outcome,
-        motor_protocol::PrepareOutcome::RefusedBeforeStart {
-            reason: motor_protocol::RefusalReason::RequestRejected
-        }
-    );
-    assert_eq!(
-        reply.refusal_detail(),
-        Some("hosted_prepare_unsupported: hosted_no_fallback")
-    );
-    rig.stop().await;
-}
-#[tokio::test]
 async fn core_is_refused_exec_run() {
     let mut rig = Rig::with_module_id("motor").await;
     assert_eq!(
@@ -434,18 +404,6 @@ async fn core_is_refused_exec_run() {
     );
     rig.stop().await;
 }
-#[tokio::test]
-async fn aft_is_refused_workspace_prepare() {
-    let mut rig = Rig::with_module_id("motor").await;
-    assert_eq!(
-        rig.bind(aft(), Value::Null).await.header.ty,
-        FrameType::Response
-    );
-    let reply = rig.request("workspace.prepare", json!({"workspace_key":"/not-a-worktree", "repository_root":"/not-a-repository", "base_commit":"base", "siblings":[]})).await;
-    assert_op_refused(&reply, "motor", "aft", "workspace.prepare");
-    rig.stop().await;
-}
-
 #[tokio::test]
 async fn exec_status_empty_params_preserves_aggregate_reply_bytes() {
     let mut rig = Rig::new().await;
@@ -486,9 +444,20 @@ async fn remaining_cross_principal_and_unknown_operations_are_refused_before_par
         (
             "prefrontal",
             Value::Null,
-            vec!["exec.attach", "exec.cancel", "exec.status", "unknown"],
+            vec![
+                "exec.attach",
+                "exec.cancel",
+                "exec.status",
+                "workspace.prepare",
+                "workspace.drop",
+                "unknown",
+            ],
         ),
-        ("aft", Value::Null, vec!["workspace.drop", "unknown"]),
+        (
+            "aft",
+            Value::Null,
+            vec!["workspace.prepare", "workspace.drop", "unknown"],
+        ),
     ] {
         let mut rig = Rig::with_module_id("motor").await;
         assert_eq!(

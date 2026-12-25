@@ -1143,10 +1143,6 @@ impl Storage {
             .map(|(id, job)| (*id, job.as_ref().clone()))
             .collect()
     }
-    #[cfg(test)]
-    pub(crate) fn job_count(&self) -> usize {
-        self.state.lock().unwrap().jobs.len()
-    }
     pub(crate) fn keyed_job(&self, principal: &str, key: &str) -> io::Result<Option<(Uuid, Job)>> {
         self.update(|_| {})?;
         Ok(self

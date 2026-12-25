@@ -172,8 +172,8 @@ their own size; a symlink's target and ignored files do not count. Test:
 
 4.3. Over the cap, the job is refused before capture or upload with
 `snapshot_failed` and `ran: none`. The refusal detail names the total, the
-limit and the three largest files. Nothing is sent to the runner. `prepare`
-refuses the same way. Test: `oversized_untracked_content_is_refused_before_capture_or_upload`.
+limit and the three largest files. Nothing is sent to the runner. Test:
+`oversized_untracked_content_is_refused_before_capture_or_upload`.
 
 4.4. A total of exactly 2147483648 bytes is admitted (the comparison is
 strictly greater than). The boundary itself is not covered by a test; the test

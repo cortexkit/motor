@@ -31,8 +31,8 @@ components. They do not ship in this repository.
   vault for one thing, an account token for the audience `cortexkit-runners`, so
   a new computer needs no grant made by hand. The module's own secrets need no
   grant. Test: `every_manifest_declares_only_the_runner_account_token`.
-- Operations: `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`,
-  `workspace.prepare`, `workspace.drop` and `remote_builds.eligibility`.
+- Operations: `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`
+  and `remote_builds.eligibility`.
 - Requires SubC daemon **0.36.35 or newer**. The module uses subc-client-rs
   0.32.4 with subc-protocol 0.33.0, subc-transport 0.14.0 and subc-os 0.1.19.
   Install through the ck-motor card placed by SubC; replacing the binary does
@@ -119,8 +119,7 @@ use an explicit job ID; run mints it and registers the job before publishing
 acceptance.
 Callers learn the ID from the stream, not from submission order. Attach waits
 for submission to settle; explicit `exec.cancel` persists cancellation intent
-even while the runner is admitting the job. Linux workspace lifecycle calls do
-not prepare a runner before a dependent run; placement happens when the job runs.
+even while the runner is admitting the job.
 
 A caller that opts into progress with `progress: true` receives a progress record
 as soon as the job ID exists, before `Accepted`. That first record carries
@@ -255,16 +254,6 @@ not poll individual runners for platform capacity. The Linux aggregate
 `exec.status` placeholder is not a health sample.
 Test: `health_sampler_keeps_the_account_result_for_five_minutes`.
 
-For an admitted caller, Linux `workspace.prepare` returns `request_rejected`
-with `hosted_prepare_unsupported: hosted_no_fallback` after local WSL-path checks:
-the hosted runner is not selected until a job runs. The refused transfer creates
-no stored job and contacts no runner. Test:
-`linux_prepare_refuses_without_creating_jobs`.
-
-Linux `workspace.drop` is a typed no-op (`dropped: false`, no cancelled jobs):
-each server's tenant VM evicts its own workspaces. It does not contact a direct
-runner or create a job. Test: `linux_drop_is_a_typed_noop_without_creating_jobs`.
-
 If an authorized run or attach handler sees a long-held operation that the
 prefix classifier put in the default pool, it increments
 `request_pools.long_held_fallbacks_total` (since module start). This catches
@@ -387,7 +376,7 @@ operation separately. Binding to the module grants nothing by itself.
 | Caller | Allowed operations |
 | --- | --- |
 | AFT, the agent tool (`reserved:aft`) | `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`, `remote_builds.eligibility` |
-| The CortexKit core (`reserved:prefrontal`) | `workspace.prepare`, `workspace.drop` |
+| The CortexKit core (`reserved:prefrontal`) | None |
 | A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds; the operator checks `hosted.check` and `hosted.fence_probe`; `hosted.first` for any waiting job in the store; `hosted.list` and `hosted.cancel_any` for every job in the store |
 | A direct connection the daemon verified as the CortexKit desktop app, when `admit_direct_exec` is off | `remote_builds.eligibility` only |
 | Any other reserved principal, including the core's retired id `reserved:prefrontal-core`, and any other direct, unverified or absent principal | Nothing; refused by name |
@@ -395,8 +384,9 @@ operation separately. Binding to the module grants nothing by itself.
 Tests (`crates/motor-module/tests/it/placement.rs`): `aft_bind_is_admitted`,
 `direct_bind_is_refused_by_name_even_when_harness_claims_aft`,
 `unverified_and_absent_principals_are_refused`,
-`core_bind_and_workspace_prepare_are_admitted`, `core_is_refused_exec_run`,
-`aft_is_refused_workspace_prepare`,
+`reserved_aft_can_read_eligibility_but_reserved_core_cannot`,
+`core_is_refused_exec_run`,
+`remaining_cross_principal_and_unknown_operations_are_refused_before_params`,
 `removed_runner_health_is_refused_like_an_unknown_operation`,
 `other_reserved_principals_are_refused_at_bind`,
 `retired_core_id_is_refused_at_bind`.
@@ -1076,7 +1066,7 @@ contact, with the message
 `ck-motor: this checkout is on a Windows drive (<path>). Under WSL, move it into the WSL filesystem (for example under ~/) and run ck motor there.`
 The check covers `workspace_key`, `repository_root`, `cwd` and each sibling, at
 the supplied spelling and again after resolving symlinks, and it is applied by
-agent `exec.run`, `workspace.prepare` and `ck motor run` alike. `/mnt/data`,
+agent `exec.run` and `ck motor run` alike. `/mnt/data`,
 `/mnt/cc` and `/mnt/c2` are not Windows drives and are never refused. Drives
 under a custom `[automount]` root (for example `/c/...`) are not detected.
 Source: `crates/motor-module/src/wsl.rs`.
