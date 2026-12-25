@@ -1,5 +1,11 @@
 use super::{placement::Lease, Error};
-use crate::{child_process::command, local_files::create_private, transport::Duplex};
+#[cfg(windows)]
+use crate::child_process::windows_git_folders;
+use crate::{
+    child_process::{command, find_program, search_path},
+    local_files::create_private,
+    transport::Duplex,
+};
 use ed25519_dalek::SigningKey;
 use motor_protocol::Uuid;
 use std::{
@@ -42,45 +48,35 @@ const NOT_A_REASON: [&str; 4] = [
 /// The ssh program. Windows' own is optional and not always on the search path,
 /// and Git for Windows brings one that its default setup keeps off the path.
 pub(super) fn find_ssh() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let folders: Vec<_> = std::env::split_paths(&path).collect();
     #[cfg(windows)]
     {
-        let system = std::env::var_os("SystemRoot").map(PathBuf::from);
-        find_windows_ssh(&folders, system.as_deref())
+        let variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
+        let mut folders = search_path();
+        folders.extend(windows_git_folders(variable));
+        find_windows_ssh(&folders, variable("SystemRoot").as_deref())
     }
     #[cfg(not(windows))]
     {
-        find_unix_ssh(&folders)
+        find_program(&search_path(), "ssh")
     }
 }
 /// [`find_ssh`], or a plain name that fails to start if there is none.
 fn ssh_program() -> PathBuf {
     find_ssh().unwrap_or_else(|| "ssh".into())
 }
-#[cfg(any(unix, test))]
-fn find_unix_ssh(search_path: &[PathBuf]) -> Option<PathBuf> {
-    // A relative entry would let the current folder choose the program.
-    search_path
-        .iter()
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join("ssh"))
-        .find(|ssh| ssh.is_file())
-}
-/// Looks on the search path, then in Windows' own folder, then beside a Git
-/// found on the search path.
+/// Looks in `folders`, then in Windows' own folder, then beside a Git found in
+/// `folders`.
 #[cfg(any(windows, test))]
-fn find_windows_ssh(search_path: &[PathBuf], system_root: Option<&Path>) -> Option<PathBuf> {
-    // A relative entry would let the current folder choose the program.
-    let folders = || search_path.iter().filter(|folder| folder.is_absolute());
-    let on_path = folders().map(|folder| folder.join("ssh.exe"));
+fn find_windows_ssh(folders: &[PathBuf], system_root: Option<&Path>) -> Option<PathBuf> {
     let windows = system_root.map(|root| root.join("System32").join("OpenSSH").join("ssh.exe"));
     // git.exe lies in `cmd`, `bin` or `mingw64\bin` of Git's folder.
-    let git = folders()
+    let git = folders
+        .iter()
         .filter(|folder| folder.join("git.exe").is_file())
         .flat_map(|folder| folder.ancestors().skip(1).take(2))
         .map(|root| root.join("usr").join("bin").join("ssh.exe"));
-    on_path.chain(windows).chain(git).find(|ssh| ssh.is_file())
+    find_program(folders, "ssh.exe")
+        .or_else(|| windows.into_iter().chain(git).find(|ssh| ssh.is_file()))
 }
 
 struct Runtime {

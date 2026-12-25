@@ -3,6 +3,7 @@
 use std::{
     ffi::OsStr,
     io,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
 };
 
@@ -17,6 +18,55 @@ pub(crate) fn command(program: impl AsRef<OsStr>) -> Command {
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     command
+}
+
+/// The folders where this process looks for programs.
+pub(crate) fn search_path() -> Vec<PathBuf> {
+    absolute_folders(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// A relative folder on the search path is left out, because it would let the
+/// current folder choose the program.
+fn absolute_folders(path: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|folder| folder.is_absolute())
+        .collect()
+}
+
+/// The folders where Git for Windows puts `git.exe`, for all users and for one.
+/// ck-motor keeps the search path from the start of the CortexKit service, so a
+/// Git that was installed later isn't on it.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_git_folders(variable: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let everyone = variable("ProgramFiles");
+    let one_person = variable("LOCALAPPDATA").map(|folder| folder.join("Programs"));
+    everyone
+        .into_iter()
+        .chain(one_person)
+        .map(|folder| folder.join("Git").join("cmd"))
+        .collect()
+}
+
+/// The Git program, or nothing if this computer has none that ck-motor can find.
+pub(crate) fn find_git() -> Option<PathBuf> {
+    #[cfg(unix)]
+    let (folders, name) = (search_path(), "git");
+    #[cfg(windows)]
+    let (folders, name) = {
+        let mut folders = search_path();
+        folders.extend(windows_git_folders(|name| {
+            std::env::var_os(name).map(PathBuf::from)
+        }));
+        (folders, "git.exe")
+    };
+    find_program(&folders, name)
+}
+
+pub(crate) fn find_program(folders: &[PathBuf], name: impl AsRef<Path>) -> Option<PathBuf> {
+    folders
+        .iter()
+        .map(|folder| folder.join(name.as_ref()))
+        .find(|program| program.is_file())
 }
 
 /// Git at a low priority. Packing a large checkout can use every core for
@@ -36,7 +86,7 @@ pub(crate) fn low_priority_git() -> Command {
             BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
         };
         // Programs that Git starts inherit this priority.
-        let mut command = Command::new("git");
+        let mut command = Command::new(find_git().unwrap_or_else(|| "git".into()));
         command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         command
     }
@@ -120,6 +170,32 @@ mod tests {
         process::Stdio,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn programs_are_looked_for_in_absolute_folders_only() {
+        let scratch = ScratchDir::new("motor-find-program");
+        let folder = scratch.join("bin");
+        let path = std::env::join_paths([Path::new("bin"), &scratch, &folder]).unwrap();
+        let folders = absolute_folders(&path);
+        assert_eq!(folders, [scratch.to_path_buf(), folder.clone()]);
+        assert_eq!(find_program(&folders, "tool"), None);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("tool"), "").unwrap();
+        assert_eq!(find_program(&folders, "tool"), Some(folder.join("tool")));
+    }
+
+    #[test]
+    fn git_for_windows_is_looked_for_where_its_setup_puts_it() {
+        let folders = windows_git_folders(|name| Some(Path::new("/base").join(name)));
+        assert_eq!(
+            folders,
+            [
+                Path::new("/base/ProgramFiles/Git/cmd"),
+                Path::new("/base/LOCALAPPDATA/Programs/Git/cmd"),
+            ]
+        );
+        assert!(windows_git_folders(|_| None).is_empty());
+    }
 
     #[test]
     fn git_asks_nobody_for_a_password() {

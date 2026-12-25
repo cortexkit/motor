@@ -453,7 +453,7 @@ folder and is removed with the connection. Tests:
 new jobs ask only for registered servers (`allow_spill: false`). A `--boat-only`
 job is then refused before it starts with `hosted_connect_failed`, and the log
 says `ssh could not be started`. Tests:
-`ssh_is_looked_for_in_absolute_folders_of_the_search_path_only`,
+`programs_are_looked_for_in_absolute_folders_only`,
 `windows_ssh_comes_from_the_search_path_then_windows_then_git`,
 `a_missing_ssh_program_is_a_failed_connection_and_named_in_the_log`.
 

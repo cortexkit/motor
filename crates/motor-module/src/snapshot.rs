@@ -115,6 +115,11 @@ pub(crate) fn validate(_config: &Config, key: &str, root: &str, cwd: &str) -> io
     if !cwd.starts_with(&key) {
         return Err(io::Error::other("cwd is outside workspace key"));
     }
+    if crate::child_process::find_git().is_none() {
+        return Err(io::Error::other(
+            "Git isn't installed on this computer, or ck-motor can't find it",
+        ));
+    }
     let canonical_git_path = |path: &Path, flag: &str, check: &str| {
         git(path, &["rev-parse", "--path-format=absolute", flag])
             .and_then(canonicalize)
