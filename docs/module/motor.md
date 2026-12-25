@@ -528,7 +528,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`snapshot_failed`.** The snapshot couldn't be captured, most often because untracked files total more than 2 GiB. The refusal names the largest files. Add build output and other large files to `.gitignore`, or delete them.
 
-**Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there. On Windows, the checkout has to be on a drive of your computer with a drive letter, not on the network; see [Use it on Windows](#use-it-on-windows).
+**Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there. Spaces and letters such as `ü` are fine, but a Linux job can't run in a folder whose path has a colon, a double quote or a backslash. On Windows, the checkout has to be on a drive of your computer with a drive letter, not on the network; see [Use it on Windows](#use-it-on-windows).
 
 **In WSL2: "this checkout is on a Windows drive".** Inside WSL2 the checkout must live in the WSL file system, not on a Windows drive such as `/mnt/c`. Move it under your WSL home folder (for example `~/`) and run there, or run `ck motor` in Windows itself.
 
