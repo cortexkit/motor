@@ -5,7 +5,24 @@ use motor_module::{
 };
 use std::{io, path::PathBuf, process::ExitCode, sync::Arc};
 
+#[cfg(not(windows))]
 fn main() -> ExitCode {
+    start()
+}
+
+/// Windows gives a program's first thread 1 MiB of stack, macOS and Linux 8 MiB.
+/// Following a job through a retry nests deeply enough to need more than 1 MiB.
+#[cfg(windows)]
+fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(start)
+        .expect("start the main thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn start() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|arg| arg == "doctor").is_some() {
         return motor_module::doctor::run(&args.collect::<Vec<_>>());
