@@ -21,7 +21,14 @@ pub(super) fn folder(folder: Option<&str>, home: Option<&Path>) -> String {
         .and_then(|home| Path::new(folder).strip_prefix(home).ok());
     plain(&match below_home {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        Some(rest) => {
+            let separator = if cfg!(windows) && folder.contains('\\') {
+                '\\'
+            } else {
+                '/'
+            };
+            format!("~{separator}{}", rest.display())
+        }
         None => folder.to_owned(),
     })
 }
@@ -80,13 +87,17 @@ mod tests {
             (Some("/srv/a\nb\u{1b}[2J"), "/srv/a?b?[2J"),
             (None, "unknown folder"),
         ] {
-            let expected = match cfg!(windows) {
-                true => expected.replacen("~/", "~\\", 1),
-                false => expected.into(),
-            };
             assert_eq!(folder(path, home), expected);
         }
         assert_eq!(folder(Some("/srv/app"), Some(Path::new("/"))), "/srv/app");
         assert_eq!(folder(Some("/srv/app"), None), "/srv/app");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_folder_keeps_its_backslashes() {
+        let home = Some(Path::new(r"C:\Users\me"));
+        assert_eq!(folder(Some(r"C:\Users\me\work\app"), home), r"~\work\app");
+        assert_eq!(folder(Some(r"D:\work"), home), r"D:\work");
     }
 }
