@@ -25,7 +25,7 @@ async fn boat_only_is_one_job_only_and_rejects_ineligible_jobs_without_submissio
     ineligible.push((untimed, "timeout"));
     let mut gate = request(&repo);
     gate.queue_wait_limit_s = Some(1);
-    ineligible.push((gate, "gate"));
+    ineligible.push((gate, "--queue-wait"));
     for (request, reason) in ineligible {
         let error = motor
             .run_direct_boat_only_authorized(request, None, Default::default(), [7; 32])
