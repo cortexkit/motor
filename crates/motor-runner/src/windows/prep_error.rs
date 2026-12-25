@@ -24,6 +24,9 @@ pub(super) fn step<T>(
     run: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     run().map_err(|error| {
+        if crate::setup_control::is_stopped(&error) {
+            return error;
+        }
         // The local service log keeps full paths for host diagnosis. The peer
         // still receives the bounded, staging-relative diagnostic below.
         #[cfg(windows)]

@@ -277,7 +277,7 @@ pub(crate) fn command(config: &Config, program: &str, args: &[String]) -> io::Re
         return run(program, args);
     }
     let _ = config;
-    Command::new(program).args(args).output()
+    crate::setup_control::output(Command::new(program).args(args))
 }
 
 /// Converts one member of the stored Windows collection to the form the Linux

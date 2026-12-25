@@ -173,6 +173,7 @@ fn check_download_deadline(
     path: &str,
     phase: &str,
 ) -> Result<(), FetchError> {
+    crate::setup_control::check()?;
     if Instant::now() >= deadline {
         return Err(FetchError::Transient(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -203,7 +204,7 @@ fn download_allowlisted(
     }
     retry_fetch(
         || download_https_once(host, path, size_limit, None, &mut phase),
-        std::thread::sleep,
+        crate::setup_control::pause,
     )
 }
 
@@ -466,6 +467,7 @@ fn verify_locked_index_records(
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
     {
+        crate::setup_control::check()?;
         let record: Value = serde_json::from_slice(line).map_err(invalid)?;
         if record["name"].as_str() != Some(name) {
             return Err(invalid(format!(
@@ -490,6 +492,7 @@ fn verify_locked_index_records(
         }
     }
     for package in packages {
+        crate::setup_control::check()?;
         match records.get(&package.version) {
             Some(checksum) if checksum == &package.checksum => {}
             Some(_) => {
@@ -623,6 +626,7 @@ fn job_gitconfig_pins_symlinks_off() {
 fn write_git_rewrites(cargo_home: &Path, routes: &BTreeMap<String, PathBuf>) -> io::Result<()> {
     let mut mappings = Vec::new();
     for (url, mirror) in routes {
+        crate::setup_control::check()?;
         super::super::prep::validate_git_source_url(url)?;
         let relative = mirror.strip_prefix(cargo_home).map_err(|_| {
             invalid(format!(
@@ -848,6 +852,7 @@ fn fill_registry_cache(
     stats: &mut FetchStats,
     phase: &mut impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
+    crate::setup_control::check()?;
     if !packages.is_empty() {
         let config_relative = PathBuf::from("index/config.json");
         let config_path = cache_root.join(&config_relative);
@@ -880,16 +885,20 @@ fn fill_registry_cache(
         }
 
         for (name, locked) in packages {
+            crate::setup_control::check()?;
             let index_relative =
                 PathBuf::from("index").join(crates_io_index_path(name)?.trim_start_matches('/'));
             let index_path = cache_root.join(&index_relative);
             reject_reparse_under(cache_root, &index_path)?;
             let cached_index = match fs::read(&index_path) {
-                Ok(bytes) if verify_locked_index_records(&bytes, name, locked).unwrap_or(false) => {
-                    phase(&format!("reuse cached crates.io index entry for {name}"))?;
-                    true
-                }
-                Ok(_) => false,
+                Ok(bytes) => match verify_locked_index_records(&bytes, name, locked) {
+                    Ok(true) => {
+                        phase(&format!("reuse cached crates.io index entry for {name}"))?;
+                        true
+                    }
+                    Err(error) if crate::setup_control::is_stopped(&error) => return Err(error),
+                    _ => false,
+                },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error),
             };
@@ -924,6 +933,7 @@ fn fill_registry_cache(
             }
 
             for package in locked {
+                crate::setup_control::check()?;
                 let filename = format!("{}-{}.crate", package.name, package.version);
                 let archive_relative = PathBuf::from(&filename);
                 let archive_path = cache_root.join(&archive_relative);
@@ -1018,6 +1028,7 @@ fn stage_registry(
     routes: &BTreeMap<String, PathBuf>,
     phase: &mut impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
+    crate::setup_control::check()?;
     let local_registry = (!packages.is_empty()).then(|| cargo_home.join("local-registry"));
     if let Some(job_registry) = local_registry.as_deref() {
         reject_reparse_under(cargo_home, job_registry)?;
@@ -1026,6 +1037,7 @@ fn stage_registry(
         let config = Path::new("index/config.json");
         copy_cache_file(cache_root, config, job_registry, config)?;
         for (name, locked) in packages {
+            crate::setup_control::check()?;
             let index =
                 PathBuf::from("index").join(crates_io_index_path(name)?.trim_start_matches('/'));
             phase(&format!(
@@ -1033,6 +1045,7 @@ fn stage_registry(
             ))?;
             copy_cache_file(cache_root, &index, job_registry, &index)?;
             for package in locked {
+                crate::setup_control::check()?;
                 let filename = format!("{}-{}.crate", package.name, package.version);
                 phase(&format!("copy locked crate {filename} into job registry"))?;
                 let path = Path::new(&filename);

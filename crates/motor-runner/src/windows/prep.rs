@@ -1,4 +1,5 @@
 use super::*;
+use crate::setup_control;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,6 +44,9 @@ pub(crate) fn mapped(path: &str) -> io::Result<PathBuf> {
 
 /// Keep the failed operation and path when an OS error leaves preparation.
 pub(crate) fn error_at_path(operation: &str, path: &Path, error: io::Error) -> io::Error {
+    if setup_control::is_stopped(&error) {
+        return error;
+    }
     io::Error::new(
         error.kind(),
         format!("{operation} {}: {error}", path.display()),
@@ -77,6 +81,7 @@ pub(super) fn prepare(
     setup: &Setup,
     staging: &Path,
 ) -> io::Result<PreparedTree> {
+    setup_control::check()?;
     #[cfg(windows)]
     super::ensure_parent_guard(config)?;
     let request = &setup.request;
@@ -126,7 +131,9 @@ pub(super) fn prepare(
             &["show", &format!("{}:Cargo.lock", request.snapshot_commit)],
         )?
     };
-    let (routes, missing) = trees.dependency_fetch_routes(&request.git_dependencies, &lockfile)?;
+    let routes = trees.dependency_fetch_routes(&request.git_dependencies, &lockfile);
+    setup_control::check()?;
+    let (routes, missing) = routes?;
     if !missing.is_empty() {
         return Err(invalid(missing.join("; ")));
     }
@@ -135,8 +142,13 @@ pub(super) fn prepare(
         .values()
         .map(|path| trees.dependency_lock(path))
         .collect();
-    let _guards: Vec<_> = locks.iter().map(|lock| lock.lock().unwrap()).collect();
-    trees.refresh_dependency_aliases(&lockfile, &routes)?;
+    let _guards = locks
+        .iter()
+        .map(|lock| setup_control::lock(lock))
+        .collect::<io::Result<Vec<_>>>()?;
+    let refreshed = trees.refresh_dependency_aliases(&lockfile, &routes);
+    setup_control::check()?;
+    refreshed?;
     let mut snapshots = vec![Snapshot {
         mirror: trees.mirror(
             crate::caller_path::request(request)
@@ -150,6 +162,7 @@ pub(super) fn prepare(
             .clone(),
     }];
     for sibling in &request.siblings {
+        setup_control::check()?;
         mapped(crate::caller_path::sibling(sibling).caller.text())?;
         snapshots.push(Snapshot {
             mirror: trees.mirror(crate::caller_path::sibling(sibling).caller.text()),
@@ -265,7 +278,10 @@ pub(super) fn prepare(
     let checkouts = plan
         .snapshots
         .iter()
-        .map(|snapshot| mapped(&snapshot.destination).map(|path| staging.join(path)))
+        .map(|snapshot| {
+            setup_control::check()?;
+            mapped(&snapshot.destination).map(|path| staging.join(path))
+        })
         .collect::<io::Result<Vec<_>>>()?;
     let lease = super::bun::prepare(
         config,
@@ -284,12 +300,11 @@ pub(super) fn prepare(
     let concurrent_jobs = config.windows.as_ref().unwrap().concurrent_jobs;
     #[cfg(not(windows))]
     let concurrent_jobs = 1;
-    let sealed = selection
-        .plan
-        .files
-        .iter()
-        .map(|path| format!("m/{path}"))
-        .collect();
+    let mut sealed = BTreeSet::new();
+    for path in &selection.plan.files {
+        setup_control::check()?;
+        sealed.insert(format!("m/{path}"));
+    }
     let (mtimes, times) = super::source_mtimes::prepare(
         &mtime_trees(&plan.snapshots)?,
         staging,
@@ -299,7 +314,10 @@ pub(super) fn prepare(
             exported: &members,
             sealed: &sealed,
             concurrent_jobs,
-            validate_path: motor_winagent::validate_archive_path,
+            validate_path: |path| {
+                setup_control::check()?;
+                motor_winagent::validate_archive_path(path)
+            },
         },
         std::time::SystemTime::now(),
     )?;
@@ -307,7 +325,7 @@ pub(super) fn prepare(
     let tar = staging.join("tree.tar");
     let mut file = File::open(&tar)
         .map_err(|error| super::vm::path_error("open trusted preparation tree", &tar, error))?;
-    motor_winagent::validate_tree(&mut file)
+    validate_tree(&mut file)
         .map_err(|error| super::vm::path_error("validate trusted preparation tree", &tar, error))?;
     if selection.unprotected_count > 0 {
         tracing::warn!(job_id = %setup.id, unprotected_count = selection.unprotected_count,
@@ -351,6 +369,7 @@ pub(crate) fn source_plan(
     let mut unprotected_count = 0;
     let mut unprotected_examples = Vec::new();
     for path in regular_files {
+        setup_control::check()?;
         if exemptions.contains(&path.to_lowercase()) {
             continue;
         }
@@ -436,6 +455,7 @@ fn run_preparation(config: &Config, id: Uuid, args: &[String]) -> io::Result<Out
     {
         crate::systemd::read_job_memory_budget()?;
         use std::{io::Read, process::Stdio, time::Duration};
+        setup_control::check()?;
         let mut child = Command::new("/usr/bin/sudo")
             .args(args)
             .env_clear()
@@ -460,14 +480,22 @@ fn run_preparation(config: &Config, id: Uuid, args: &[String]) -> io::Result<Out
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            if config.windows_runtime.setup_aborted(id) {
+            let waiting = if config.windows_runtime.setup_aborted(id) {
+                setup_control::check()
+                    .and_then(|()| Err(invalid("Windows trusted preparation cancelled")))
+            } else {
+                setup_control::pause(Duration::from_millis(10))
+            };
+            if let Err(error) = waiting {
                 let unit = format!("motor-windows-{}-prep-{id}.service", config.instance);
-                let _ = systemctl(config, &["kill", "--kill-whom=all", "--signal=KILL", &unit]);
-                let _ = systemctl(config, &["stop", &unit]);
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(invalid("Windows trusted preparation cancelled"));
+                setup_control::cleanup(|| {
+                    let _ = systemctl(config, &["kill", "--kill-whom=all", "--signal=KILL", &unit]);
+                    let _ = systemctl(config, &["stop", &unit]);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                });
+                return Err(error);
             }
             std::thread::park_timeout(Duration::from_millis(10));
         };
@@ -526,6 +554,7 @@ pub(super) fn local_registry_source_config(
 
 fn validate_lock(lock: &str, routes: &BTreeMap<String, PathBuf>) -> io::Result<()> {
     for url in routes.keys() {
+        setup_control::check()?;
         validate_git_source_url(url)?;
     }
     let value: toml::Value = toml::from_str(lock).map_err(invalid)?;
@@ -535,6 +564,7 @@ fn validate_lock(lock: &str, routes: &BTreeMap<String, PathBuf>) -> io::Result<(
         .into_iter()
         .flatten()
     {
+        setup_control::check()?;
         if let Some(source) = package.get("source").and_then(toml::Value::as_str) {
             if source == "registry+https://github.com/rust-lang/crates.io-index"
                 || source == "sparse+https://index.crates.io/"
@@ -601,7 +631,7 @@ pub(crate) fn git(snapshot: &Snapshot, args: &[&str]) -> io::Result<std::process
         .args(args);
     #[cfg(windows)]
     command.env("SYSTEMROOT", "C:\\Windows");
-    let output = command.output()?;
+    let output = setup_control::output(&mut command)?;
     if !output.status.success() {
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
@@ -613,7 +643,7 @@ pub(crate) fn git(snapshot: &Snapshot, args: &[&str]) -> io::Result<std::process
 #[cfg(any(unix, test))]
 pub(crate) fn execute(plan_path: &Path) -> io::Result<()> {
     execute_with_fetch(plan_path, |cmd| {
-        let output = cmd.output()?;
+        let output = setup_control::output(cmd)?;
         if !output.status.success() {
             return Err(invalid(String::from_utf8_lossy(&output.stderr)));
         }
@@ -653,6 +683,7 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
     let mut members = BTreeSet::new();
     let mut regular_files = BTreeSet::new();
     for (index, snapshot) in plan.snapshots.iter().enumerate() {
+        setup_control::check()?;
         let root = plan.staging.join(mapped(&snapshot.destination)?);
         if roots
             .iter()
@@ -688,6 +719,7 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
             ],
         )?;
         for entry in tar::Archive::new(io::Cursor::new(archive.stdout)).entries()? {
+            setup_control::check()?;
             let mut entry = entry?;
             let name = entry
                 .path()?
@@ -762,7 +794,9 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
                     .map_err(|error| {
                         snapshot_error(snapshot, &name, "create file", &path, error)
                     })?;
-                io::copy(&mut entry, &mut file)
+                let copied = io::copy(&mut CheckedReader(&mut entry), &mut file);
+                setup_control::check()?;
+                copied
                     .map_err(|error| snapshot_error(snapshot, &name, "write file", &path, error))?;
                 let modified = std::time::UNIX_EPOCH
                     .checked_add(std::time::Duration::from_secs(entry.header().mtime()?))
@@ -811,15 +845,20 @@ pub(crate) fn execute_with_fetch(
     let selection = cargo_selection::select(&plan, &roots, &members, &regular_files, true)?;
     let mut accepted = Vec::new();
     for lock in selection.strict {
+        setup_control::check()?;
         super::prep_error::step("fetch dependencies", &plan.staging, || {
             fetch_manifest(&plan, &plan.staging.join(&lock.manifest), &mut fetch)
         })?;
         accepted.push(lock.manifest);
     }
     for lock in selection.optional {
+        setup_control::check()?;
         let manifest = plan.staging.join(&lock.manifest);
-        match fetch_manifest(&plan, &manifest, &mut fetch) {
+        let fetched = fetch_manifest(&plan, &manifest, &mut fetch);
+        setup_control::check()?;
+        match fetched {
             Ok(()) => accepted.push(lock.manifest),
+            Err(error) if setup_control::is_stopped(&error) => return Err(error),
             // Cargo stderr can include credentials and must not go into the warning.
             Err(_) => eprintln!(
                 "{}",
@@ -857,6 +896,7 @@ fn fetch_manifest(
     )?;
     let mut count = plan.routes.len();
     for mirror in plan.routes.values() {
+        setup_control::check()?;
         command
             .env(format!("GIT_CONFIG_KEY_{count}"), "safe.directory")
             .env(format!("GIT_CONFIG_VALUE_{count}"), mirror);
@@ -898,6 +938,7 @@ pub(crate) fn execute_with_registry(
                 &plan.routes,
             )?);
         }
+        setup_control::check()?;
         write_prepared_manifests(&plan.staging, &accepted)?;
         build_tar(&plan.staging)
     })
@@ -938,6 +979,7 @@ fn validate_dependencies(
 ) -> io::Result<()> {
     if let Some(table) = value.as_table() {
         for (key, value) in table {
+            setup_control::check()?;
             if matches!(
                 key.as_str(),
                 "dependencies" | "dev-dependencies" | "build-dependencies" | "patch" | "replace"
@@ -979,6 +1021,7 @@ fn check_sources(
             }
         }
         for value in table.values() {
+            setup_control::check()?;
             paths.extend(check_sources(value, manifest, roots, git_routes, files)?);
         }
     }
@@ -1067,6 +1110,7 @@ fn stage_links_as_text(staging: &Path) -> io::Result<()> {
 #[cfg(any(unix, test))]
 fn replace_links(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
+        setup_control::check()?;
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
@@ -1090,12 +1134,40 @@ pub(super) fn build_tar(staging: &Path) -> io::Result<()> {
     build_tar_with_times(staging, &BTreeMap::new())
 }
 
+struct CheckedReader<R>(R);
+
+fn check_archive_io() -> io::Result<()> {
+    // Archive readers retry Interrupted, so let the stop escape their I/O loops.
+    setup_control::check().map_err(|error| io::Error::other(error.into_inner().unwrap()))
+}
+
+impl<R: io::Read> io::Read for CheckedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_archive_io()?;
+        self.0.read(buf)
+    }
+}
+
+impl<R: io::Seek> io::Seek for CheckedReader<R> {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        check_archive_io()?;
+        self.0.seek(position)
+    }
+}
+
+fn validate_tree(file: &mut File) -> io::Result<()> {
+    let validated = motor_winagent::validate_tree(&mut CheckedReader(file));
+    setup_control::check()?;
+    validated
+}
+
 /// Build the transfer archive. A file named in `times` (archive name to Unix
 /// milliseconds) carries that time; every other file carries its staged time.
 pub(crate) fn build_tar_with_times(
     staging: &Path,
     times: &BTreeMap<String, u64>,
 ) -> io::Result<()> {
+    setup_control::check()?;
     let archive = staging.join("tree.tar");
     let temporary = staging.join(format!(".tree-{}.tar", Uuid::now_v7()));
     let mut options = OpenOptions::new();
@@ -1142,7 +1214,7 @@ pub(crate) fn build_tar_with_times(
         .finish()
         .map_err(|error| error_at_path("finish writing transfer archive", &archive, error))?;
     drop(builder);
-    motor_winagent::validate_tree(&mut verification)?;
+    validate_tree(&mut verification)?;
     // Replacing a name never truncates a prep-owned symlink or hard-link target.
     fs::rename(&temporary, &archive)
 }
@@ -1153,6 +1225,7 @@ fn append(
     seen: &mut BTreeSet<String>,
     times: &BTreeMap<String, u64>,
 ) -> io::Result<()> {
+    setup_control::check()?;
     let relative = path.strip_prefix(staging).map_err(invalid)?;
     let name = relative
         .to_str()
@@ -1180,7 +1253,10 @@ fn append(
         })?;
         let mut entries = fs::read_dir(path)
             .map_err(|error| error_at_path("open staged directory", path, error))?
-            .map(|e| e.map(|e| e.path()))
+            .map(|e| {
+                setup_control::check()?;
+                e.map(|e| e.path())
+            })
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| error_at_path("read staged directory entry", path, error))?;
         entries.sort();
@@ -1188,7 +1264,7 @@ fn append(
             append(builder, staging, &entry, seen, times)?;
         }
     } else if metadata.is_file() {
-        let mut file = File::open(path)
+        let file = File::open(path)
             .map_err(|error| error_at_path("open staged file for transfer", path, error))?;
         let modified = match times.get(name) {
             Some(ms) => std::time::Duration::from_millis(*ms),
@@ -1204,8 +1280,9 @@ fn append(
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&metadata);
         header.set_mtime(modified.as_secs());
-        builder
-            .append_data(&mut header, relative, &mut file)
+        let appended = builder.append_data(&mut header, relative, CheckedReader(file));
+        setup_control::check()?;
+        appended
             .map_err(|error| error_at_path("append file to transfer archive from", path, error))?;
     } else {
         return Err(invalid(format!("special file: {name}")));

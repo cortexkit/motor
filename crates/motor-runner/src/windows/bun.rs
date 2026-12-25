@@ -380,13 +380,17 @@ fn verified_blob(
 }
 
 fn discover(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    crate::setup_control::check()?;
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(io::Error::other("link in Bun snapshot"));
     }
     if metadata.is_dir() {
         let mut entries = fs::read_dir(path)?
-            .map(|e| e.map(|e| e.path()))
+            .map(|e| {
+                crate::setup_control::check()?;
+                e.map(|e| e.path())
+            })
             .collect::<io::Result<Vec<_>>>()?;
         entries.sort();
         for entry in entries {
@@ -417,6 +421,7 @@ fn parse_lock(project: &str, bytes: &[u8]) -> io::Result<ParsedLock> {
     let value = bun::text_json(text).map_err(|_| invalid())?;
     let mut locals = Vec::new();
     for row in value["packages"].as_object().ok_or_else(invalid)?.values() {
+        crate::setup_control::check()?;
         let resolution = row[0].as_str().ok_or_else(invalid)?;
         let at = resolution[usize::from(resolution.starts_with('@'))..]
             .find('@')
@@ -446,13 +451,17 @@ pub(super) fn write_parsed_locks(staging: &Path) -> io::Result<()> {
         250_000,
         Instant::now() + Duration::from_secs(600),
     );
-    let projects = bun::source_projects(&staging.join("m"), &budget)?;
+    crate::setup_control::check()?;
+    let projects = bun::source_projects(&staging.join("m"), &budget);
+    crate::setup_control::check()?;
+    let projects = projects?;
     let mut parsed = BTreeMap::new();
     let mut input_bytes = 0usize;
     for lock in files
         .iter()
         .filter(|path| path.file_name().is_some_and(|n| n == "bun.lock"))
     {
+        crate::setup_control::check()?;
         if projects[&lock_project(lock, staging)].is_some() {
             continue;
         }
@@ -483,13 +492,14 @@ fn validate_local(
     checkout: &Path,
     locals: &[String],
     files: &[PathBuf],
-) -> Result<(), Refusal> {
+) -> io::Result<()> {
     let fail = || bun::refuse(RefusalKind::BunSourceUnsupported, project, "", "");
     for local in locals {
+        crate::setup_control::check()?;
         let target = super::local_path::resolve(directory, &[checkout.to_path_buf()], local)
             .map_err(|_| fail())?;
         if !files.contains(&target.join("package.json")) {
-            return Err(fail());
+            return Err(fail().into());
         }
     }
     Ok(())
@@ -539,7 +549,7 @@ fn validate_registry_inputs(
     project: &str,
     directory: &Path,
     registries: &RegistryConfig,
-) -> Result<(), Refusal> {
+) -> io::Result<()> {
     let invalid = || bun::refuse(RefusalKind::BunRegistryUnauthorized, project, "", "");
     let config_path = directory.join("bunfig.toml");
     if config_path.exists() {
@@ -551,11 +561,12 @@ fn validate_registry_inputs(
         if let Some(install) = config.get("install") {
             if let Some(default) = install.get("registry") {
                 if default.as_str() != Some("https://registry.npmjs.org/") {
-                    return Err(invalid());
+                    return Err(invalid().into());
                 }
             }
             if let Some(scopes) = install.get("scopes") {
                 for (scope, value) in scopes.as_table().ok_or_else(invalid)? {
+                    crate::setup_control::check()?;
                     let scope = format!("@{}", scope.trim_start_matches('@'));
                     let Some(policy) = registries.scopes.get(&scope) else {
                         return Err(bun::refuse(
@@ -563,7 +574,8 @@ fn validate_registry_inputs(
                             project,
                             &scope,
                             "",
-                        ));
+                        )
+                        .into());
                     };
                     // URL-only mappings may be committed, but credentials belong
                     // exclusively to host configuration and the fetcher's file.
@@ -577,7 +589,7 @@ fn validate_registry_inputs(
                         })
                         .ok_or_else(invalid)?;
                     if registry_url(url) != registry_url(&policy.registry) {
-                        return Err(invalid());
+                        return Err(invalid().into());
                     }
                 }
             }
@@ -592,6 +604,7 @@ fn validate_registry_inputs(
             .map(str::trim)
             .filter(|s| !s.starts_with(['#', ';']))
         {
+            crate::setup_control::check()?;
             if let Some((key, value)) = line.split_once('=') {
                 let key = key.trim();
                 if key == "registry" && value.trim() == "https://registry.npmjs.org/" {
@@ -602,7 +615,7 @@ fn validate_registry_inputs(
                     || key.contains("password")
                     || key.contains("username")
                 {
-                    return Err(invalid());
+                    return Err(invalid().into());
                 }
             }
         }
@@ -664,6 +677,9 @@ fn prepare_impl(
     mut download: impl FnMut(&FetchTarget<'_>) -> Result<Vec<u8>, RefusalKind>,
     parsed: Option<&BTreeMap<String, ParsedLock>>,
 ) -> io::Result<Lease> {
+    use crate::setup_control::check;
+
+    let _step = crate::setup_control::enter("prepare javascript dependencies");
     let mut lease = job_id.map_or_else(Lease::default, Lease::for_job);
     let registries = &config.windows.as_ref().unwrap().bun;
     let cache = config.state_dir().join("bun-cas");
@@ -671,10 +687,13 @@ fn prepare_impl(
     discover(&staging.join("m"), &mut files)?;
     let mut locks = std::collections::BTreeSet::new();
     for checkout in checkouts {
-        let paths = files
-            .iter()
-            .filter_map(|path| path.strip_prefix(checkout).ok().map(Path::to_path_buf))
-            .collect::<Vec<_>>();
+        let mut paths = Vec::new();
+        for path in &files {
+            check()?;
+            if let Ok(path) = path.strip_prefix(checkout) {
+                paths.push(path.to_path_buf());
+            }
+        }
         let project = checkout
             .strip_prefix(staging)
             .unwrap()
@@ -689,6 +708,7 @@ fn prepare_impl(
         for install in crate::javascript::discover_javascript_installs(&paths)
             .map_err(|_| bun::refuse(RefusalKind::BunLockInvalid, &project, "", ""))?
         {
+            check()?;
             if install.lockfile == "bun.lock" {
                 locks.insert(checkout.join(install.directory).join("bun.lock"));
             }
@@ -704,12 +724,18 @@ fn prepare_impl(
         250_000,
         Instant::now() + Duration::from_secs(600),
     );
-    let projects = bun::source_projects(&staging.join("m"), &budget)?;
-    locks.retain(|lock| projects[&lock_project(lock, staging)].is_none());
+    check()?;
+    let ownership = bun::source_projects(&staging.join("m"), &budget);
+    check()?;
+    let ownership = ownership?;
     let mut projects = Vec::new();
     let mut input_bytes = 0usize;
     let mut tracked = None;
     for lock in &locks {
+        check()?;
+        if ownership[&lock_project(lock, staging)].is_some() {
+            continue;
+        }
         let directory = lock.parent().unwrap();
         let project = directory
             .strip_prefix(staging)
@@ -748,6 +774,7 @@ fn prepare_impl(
         // optional/disabled rows and rows whose integrity-keyed cached blob is already present.
         let mut skipped = None;
         for row in &rows {
+            check()?;
             if let Some(path) = row.package.local_tarball() {
                 validate_local_archive(
                     &project,
@@ -794,6 +821,7 @@ fn prepare_impl(
             skipped,
         ));
     }
+    check()?;
     if projects.is_empty() {
         return Ok(lease);
     }
@@ -809,16 +837,22 @@ fn prepare_impl(
     let deadline = Instant::now() + Duration::from_secs(600);
     let mut seed_bytes = 0u64;
     for (project, lock_sha256, manifest_sha256, name, version, rows, mut skipped) in projects {
-        let packages = rows.iter().map(|row| row.package.clone()).collect();
+        check()?;
+        let mut packages = Vec::with_capacity(rows.len());
+        for row in &rows {
+            check()?;
+            packages.push(row.package.clone());
+        }
         // Authorize all rows above, but only acquire packages Bun can install on
         // Windows. Foreign optional archives must not consume its fetch budget
         // or prevent a later Windows transitive dependency from being seeded.
-        for row in rows
-            .iter()
-            .filter(|row| row.package.windows && row.package.local_tarball().is_none())
-        {
+        for row in &rows {
+            check()?;
             if skipped.is_some() {
                 break;
+            }
+            if !row.package.windows || row.package.local_tarball().is_some() {
+                continue;
             }
             let target = resolve(registries, repository, &project, row)?;
             if let Some(scope) = row
@@ -875,8 +909,10 @@ fn prepare_impl(
                 || download(&target),
             ) {
                 Ok(bytes) => bytes,
-                Err((kind, check)) => {
-                    let refusal = fail(kind, &project, &row.package, &target.origin).at(check);
+                Err(store::GetError::Stopped(error)) => return Err(error),
+                Err(store::GetError::Refused(kind, failed_check)) => {
+                    let refusal =
+                        fail(kind, &project, &row.package, &target.origin).at(failed_check);
                     if kind.is_security() {
                         return Err(refusal.into());
                     }
@@ -916,6 +952,7 @@ fn prepare_impl(
                 }
             }
         }
+        check()?;
         if let Some(refusal) = skipped.take() {
             skipped = Some(
                 refusal.missing_packages(
@@ -932,6 +969,7 @@ fn prepare_impl(
                 ),
             );
         }
+        check()?;
         manifest.projects.push(Project {
             path: project,
             lock_sha256,
@@ -944,20 +982,19 @@ fn prepare_impl(
     }
     // Keep verified host blobs for a retry, but never publish a partial set of
     // a project's package blobs as an installable guest cache.
-    let needed: std::collections::BTreeSet<_> = manifest
-        .projects
-        .iter()
-        .filter(|p| p.skipped.is_none())
-        .flat_map(|p| {
-            p.packages
-                .iter()
-                .filter(|p| p.windows && p.local_tarball().is_none())
-                .map(|p| p.integrity.blob_path())
-        })
-        .collect();
+    let mut needed = BTreeSet::new();
+    for project in manifest.projects.iter().filter(|p| p.skipped.is_none()) {
+        for package in &project.packages {
+            check()?;
+            if package.windows && package.local_tarball().is_none() {
+                needed.insert(package.integrity.blob_path());
+            }
+        }
+    }
     if seed.join("blobs").exists() {
         for algorithm in fs::read_dir(seed.join("blobs"))? {
             for blob in fs::read_dir(algorithm?.path())? {
+                check()?;
                 let path = blob?.path();
                 let relative = path
                     .strip_prefix(&seed)
@@ -970,6 +1007,7 @@ fn prepare_impl(
             }
         }
     }
+    check()?;
     fs::write(seed.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
     Ok(lease)
 }

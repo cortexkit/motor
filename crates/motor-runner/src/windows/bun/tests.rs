@@ -343,6 +343,71 @@ fn quota_evicts_lru_not_recent_verified_hit() {
 }
 
 #[test]
+fn one_lease_reuses_store_scan_until_quota_pressure() {
+    let scratch = ScratchDir::new("bun-quota-scans");
+    let root = scratch.path();
+    let source = public_source();
+    let quota = 16;
+    let old = integrity(b"old!");
+    store::get(root, &source, &old, quota, &mut Lease::default(), || {
+        Ok(b"old!".to_vec())
+    })
+    .unwrap();
+    store::SCANS.set(0);
+    let mut lease = Lease::default();
+    for byte in 0..12 {
+        let hash = integrity(&[byte]);
+        store::get(root, &source, &hash, quota, &mut lease, || Ok(vec![byte])).unwrap();
+        store::get(root, &source, &hash, quota, &mut lease, || {
+            panic!("a verified hit must not fetch")
+        })
+        .unwrap();
+    }
+    assert_eq!(store::SCANS.get(), 1);
+    assert!(blob(root, &source, &old).exists());
+    let new = integrity(b"new!");
+    store::get(root, &source, &new, quota, &mut lease, || {
+        Ok(b"new!".to_vec())
+    })
+    .unwrap();
+    assert_eq!(store::SCANS.get(), 2);
+    assert!(!blob(root, &source, &old).exists());
+    assert!(blob(root, &source, &new).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stopped_bun_preparation_does_not_fetch_next_package_or_write_skips() {
+    let scratch = ScratchDir::new("bun-stop");
+    let config = config(scratch.path());
+    let staging = scratch.join("staging");
+    let checkout = staging.join("m/project");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(checkout.join("package.json"), "{}").unwrap();
+    fs::write(checkout.join("bun.lock"), r#"{"lockfileVersion":1,"workspaces":{"":{"dependencies":{"a":"1.0.0","b":"1.0.0"}}},"packages":{"a":["a@1.0.0","",{},"sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="],"b":["b@1.0.0","",{},"sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="]}}"#).unwrap();
+    let control = Arc::new(crate::setup_control::SetupControl::new());
+    let mut fetched = 0;
+    let result = crate::setup_control::scope(control.clone(), || {
+        prepare_with_fetch(&config, &staging, "/repo", &[checkout], |_| {
+            fetched += 1;
+            if fetched == 1 {
+                control.stop(crate::setup_control::StopReason::JobEnded);
+                Ok(b"hello".to_vec())
+            } else {
+                Err(RefusalKind::BunFetchUnavailable)
+            }
+        })
+    });
+    assert_eq!(fetched, 1);
+    let error = result.unwrap_err();
+    assert!(error
+        .get_ref()
+        .unwrap()
+        .is::<crate::setup_control::Stopped>());
+    assert!(!staging.join("bun-seed/manifest.json").exists());
+}
+
+#[test]
 fn registry_missing_and_unauthorized_are_indistinguishable() {
     assert_eq!(fetch_status(401), Err(RefusalKind::BunRegistryUnauthorized));
     assert_eq!(fetch_status(403), fetch_status(401));

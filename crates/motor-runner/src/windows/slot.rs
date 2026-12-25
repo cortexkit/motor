@@ -19,6 +19,7 @@ impl Slot {
         #[cfg(not(windows))]
         let concurrent_jobs = 1;
         for index in 0..concurrent_jobs {
+            crate::setup_control::check()?;
             let file = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)

@@ -1,5 +1,4 @@
 use super::*;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -137,7 +136,7 @@ impl CacheDisks {
         let lock = options
             .open(&path)
             .map_err(|error| super::vm::path_error("open cache lock", &path, error))?;
-        lock.lock_exclusive()
+        crate::setup_control::lock_file(&lock)
             .map_err(|error| super::vm::path_error("lock cache disk", &path, error))?;
         Ok(lock)
     }

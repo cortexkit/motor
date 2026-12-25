@@ -1,6 +1,7 @@
 //! Windows job preparation fetches lockfile-selected registry artifacts as SYSTEM.
 //! Cargo runs only in the offline guest or in explicitly selected diagnostics.
 use super::*;
+use crate::setup_control;
 use std::collections::BTreeMap;
 mod local_registry;
 mod system;
@@ -49,6 +50,7 @@ fn lock_exclusive_bounded(lock: &fs::File, operation: &str) -> io::Result<()> {
     let timeout = std::time::Duration::from_secs(30);
     let started = std::time::Instant::now();
     loop {
+        setup_control::check()?;
         match FileExt::try_lock_exclusive(lock) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -58,7 +60,7 @@ fn lock_exclusive_bounded(lock: &fs::File, operation: &str) -> io::Result<()> {
                         format!("timed out waiting 30 seconds for {operation}"),
                     ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                setup_control::pause(std::time::Duration::from_millis(100))?;
             }
             Err(error) => return Err(error),
         }
@@ -75,6 +77,7 @@ pub(super) fn remove_staging(_config: &Config, path: &Path) -> io::Result<()> {
 
 fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
+    setup_control::check()?;
     let metadata = fs::symlink_metadata(source).map_err(|error| {
         super::prep::error_at_path("read Git-mirror source metadata", source, error)
     })?;
@@ -436,6 +439,8 @@ pub(super) fn prepare_local_registry(
     optional: &[super::prep::cargo_selection::Lock],
     routes: &BTreeMap<String, PathBuf>,
 ) -> io::Result<Vec<String>> {
+    let _step = setup_control::enter("Cargo prefetch");
+    setup_control::check()?;
     system::require_system()?;
     let vm = config.windows.as_ref().unwrap();
     let lock = fs::OpenOptions::new()

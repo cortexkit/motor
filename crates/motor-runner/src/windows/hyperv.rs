@@ -1,13 +1,11 @@
 //! Native Hyper-V VM ownership. Framing, cancellation and collection live in agent.rs.
 use super::*;
 use crate::native_process::Child;
-use std::process::{ExitStatus, Stdio};
+use crate::setup_control;
+use std::process::{ExitStatus, Output, Stdio};
 
 pub(crate) fn path_error(operation: &str, path: &Path, error: io::Error) -> io::Error {
-    io::Error::new(
-        error.kind(),
-        format!("{operation} {}: {error}", path.display()),
-    )
+    super::prep::error_at_path(operation, path, error)
 }
 
 pub(super) fn control(
@@ -53,6 +51,7 @@ pub(super) fn checked_validation(command: Command) -> io::Result<std::process::O
     Ok(output)
 }
 fn checked_setup(config: &Config, command: Command, id: Uuid) -> io::Result<std::process::Output> {
+    setup_control::check()?;
     // Killing Prepare between New-VM and disk attachment leaves an incomplete
     // VM. Let Prepare finish within its 120-second timeout, then honor cancel
     // before starting the VM.
@@ -61,10 +60,19 @@ fn checked_setup(config: &Config, command: Command, id: Uuid) -> io::Result<std:
         .finish_prepare(id, || checked_control(command, None, || false))
 }
 fn checked_control(
-    mut command: Command,
+    command: Command,
     timeout: Option<std::time::Duration>,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<std::process::Output> {
+    run_control(command, |command| match timeout {
+        Some(timeout) => crate::native_process::output_with_timeout(command, timeout, cancelled),
+        None => crate::native_process::output(command, cancelled),
+    })
+}
+fn run_control(
+    mut command: Command,
+    run: impl FnOnce(&mut Command) -> io::Result<Output>,
+) -> io::Result<Output> {
     let operation = command
         .get_args()
         .skip_while(|arg| *arg != std::ffi::OsStr::new("-Operation"))
@@ -72,18 +80,15 @@ fn checked_control(
         .map(|arg| arg.to_string_lossy().into_owned())
         .unwrap_or_else(|| "unknown".into());
     let started = std::time::Instant::now();
-    let output = match timeout {
-        Some(timeout) => {
-            crate::native_process::output_with_timeout(&mut command, timeout, cancelled)
+    let output = run(&mut command).and_then(check_output).map_err(|error| {
+        if setup_control::is_stopped(&error) {
+            error
+        } else {
+            invalid(format!(
+                "Hyper-V {operation} control failed after {:.1}s: {error}",
+                started.elapsed().as_secs_f64()
+            ))
         }
-        None => crate::native_process::output(&mut command, cancelled),
-    }
-    .and_then(check_output)
-    .map_err(|error| {
-        invalid(format!(
-            "Hyper-V {operation} control failed after {:.1}s: {error}",
-            started.elapsed().as_secs_f64()
-        ))
     })?;
     tracing::info!(%operation, elapsed_ms = started.elapsed().as_millis() as u64, "Hyper-V control completed");
     Ok(output)
@@ -306,6 +311,7 @@ impl Resources {
         id: Uuid,
         workspace: &str,
     ) -> io::Result<Self> {
+        setup_control::check()?;
         let slot = super::slot::Slot::acquire(config, id)?;
         fs::create_dir(&staging)?;
         let resources = Self {
@@ -328,6 +334,7 @@ impl Resources {
         PathBuf::from(format!("hvsock:{}", self.id))
     }
     pub(super) fn boot(&mut self, config: &Config, nonce: &str) -> io::Result<()> {
+        setup_control::check()?;
         super::ensure_parent_guard(config)?;
         let vm = config.windows.as_ref().unwrap();
         let cache = vm.caches().disk(&self.workspace);
@@ -351,7 +358,9 @@ impl Resources {
         )?;
         vm.caches().attach(&self.workspace, (config.clock)())?;
         self.attached = true;
-        let output = checked(control(config, "Id", Some(self.id), &[])?)?;
+        let output = run_control(control(config, "Id", Some(self.id), &[])?, |command| {
+            setup_control::output_within(command, std::time::Duration::from_secs(120))
+        })?;
         self.vm_id = Some(
             String::from_utf8_lossy(&output.stdout)
                 .trim()
@@ -359,6 +368,7 @@ impl Resources {
                 .map_err(invalid)?,
         );
         super::ensure_parent_guard(config)?;
+        setup_control::check()?;
         self.child.0 = Some(Child::spawn(
             control(config, "Run", Some(self.id), &[])?
                 .stdout(Stdio::null())
@@ -373,6 +383,10 @@ impl Resources {
         )
     }
     fn cleanup(&mut self, known: bool) -> io::Result<()> {
+        setup_control::cleanup(|| self.cleanup_inner(known))
+    }
+
+    fn cleanup_inner(&mut self, known: bool) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
         }

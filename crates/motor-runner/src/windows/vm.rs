@@ -83,6 +83,9 @@ impl std::error::Error for PathIoError {
     }
 }
 pub(super) fn path_error(operation: &'static str, path: &Path, source: io::Error) -> io::Error {
+    if crate::setup_control::is_stopped(&source) {
+        return source;
+    }
     io::Error::new(
         source.kind(),
         PathIoError {
@@ -254,6 +257,7 @@ impl Resources {
         Ok(Some(listener))
     }
     pub(super) fn boot(&mut self, config: &Config, nonce: &str) -> io::Result<()> {
+        crate::setup_control::check()?;
         let args = qemu_args(
             config,
             self.id,
@@ -332,6 +336,10 @@ impl Resources {
             .insert(self.id, timings);
     }
     fn cleanup(&mut self) -> io::Result<()> {
+        crate::setup_control::cleanup(|| self.cleanup_inner())
+    }
+
+    fn cleanup_inner(&mut self) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
         }

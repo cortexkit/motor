@@ -51,12 +51,21 @@ fn select_with_warning(
     if !cwd.starts_with(&root) {
         return Err(invalid("cwd outside Cargo checkout"));
     }
+    let absolute = |names: &BTreeSet<String>| {
+        names
+            .iter()
+            .map(|name| {
+                setup_control::check()?;
+                Ok(plan.staging.join(name))
+            })
+            .collect::<io::Result<_>>()
+    };
     let files = SnapshotFiles {
         plan,
         job_root: &root,
         roots,
-        members: members.iter().map(|name| plan.staging.join(name)).collect(),
-        regular: regular.iter().map(|name| plan.staging.join(name)).collect(),
+        members: absolute(members)?,
+        regular: absolute(regular)?,
     };
     let (strict, strict_roots) =
         super::super::prep_error::step("validate manifests", &plan.staging, || {
@@ -88,10 +97,11 @@ fn select_with_warning(
         })?;
 
     let mut optional = Vec::new();
-    for (name, dir) in members
-        .iter()
-        .filter_map(|name| name.strip_suffix("/Cargo.lock").map(|dir| (name, dir)))
-    {
+    for name in members {
+        setup_control::check()?;
+        let Some(dir) = name.strip_suffix("/Cargo.lock") else {
+            continue;
+        };
         let dir = plan.staging.join(dir);
         if !dir.starts_with(&root)
             || strict_roots.contains(&dir)
@@ -116,8 +126,10 @@ fn select_with_warning(
                 .lock(&dir, true)?
                 .ok_or_else(|| invalid("nested Cargo.lock is missing"))
         })();
+        setup_control::check()?;
         match candidate {
             Ok(lock) => optional.push(lock),
+            Err(error) if setup_control::is_stopped(&error) => return Err(error),
             Err(error) => skip(&plan.staging.join(name), error),
         }
     }
@@ -148,6 +160,7 @@ pub(in crate::windows) fn warn_skipped(staging: &Path, lockfile: &Path, error: i
 
 impl SnapshotFiles<'_> {
     fn manifest(&self, dir: &Path) -> io::Result<Option<toml::Value>> {
+        setup_control::check()?;
         let path = dir.join("Cargo.toml");
         if !self.members.contains(&path) {
             return Ok(None);
@@ -254,6 +267,7 @@ impl SnapshotFiles<'_> {
             let include = patterns(&workspace, "members")?;
             let exclude = patterns(&workspace, "exclude")?;
             for path in self.regular.iter().filter(|_| !include.is_empty()) {
+                setup_control::check()?;
                 if path.file_name().is_none_or(|name| name != "Cargo.toml") {
                     continue;
                 }
@@ -268,6 +282,7 @@ impl SnapshotFiles<'_> {
         }
         let mut seen = BTreeSet::new();
         while let Some(dir) = pending.pop() {
+            setup_control::check()?;
             if !seen.insert(dir.clone()) {
                 continue;
             }
@@ -306,6 +321,7 @@ fn patterns(table: &toml::Table, key: &str) -> io::Result<Vec<glob::Pattern>> {
         .into_iter()
         .flatten()
         .map(|value| {
+            setup_control::check()?;
             let value = value
                 .as_str()
                 .ok_or_else(|| invalid(format!("invalid workspace {key}")))?;
@@ -335,6 +351,7 @@ fn excluded(patterns: &[glob::Pattern], relative: &Path) -> bool {
 
 pub(super) fn validate_configs(root: &Path, dir: &Path) -> io::Result<()> {
     for dir in checkout_ancestors(root, dir) {
+        setup_control::check()?;
         let cargo = dir.join(".cargo");
         match fs::symlink_metadata(&cargo) {
             Ok(metadata) if metadata.is_dir() => {

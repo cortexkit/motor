@@ -36,6 +36,7 @@ pub(in crate::windows) fn locked_registry_packages(
         .into_iter()
         .flatten()
     {
+        setup_control::check()?;
         let Some(source) = package.get("source").and_then(toml::Value::as_str) else {
             continue;
         };
@@ -105,21 +106,26 @@ pub(in crate::windows) fn prepare_packages(
 ) -> io::Result<(PackagesByName, Vec<String>)> {
     let mut accepted = PackagesByName::new();
     for lock in strict {
+        setup_control::check()?;
         accepted.extend(package_updates(&accepted, &lock.packages)?);
     }
+    setup_control::check()?;
     populate(&accepted)?;
 
     let mut manifests = Vec::new();
     for lock in optional {
+        setup_control::check()?;
         let result = package_updates(&accepted, &lock.packages).and_then(|updates| {
             populate(&updates)?;
             Ok(updates)
         });
+        setup_control::check()?;
         match result {
             Ok(updates) => {
                 accepted.extend(updates);
                 manifests.push(lock.manifest.clone());
             }
+            Err(error) if setup_control::is_stopped(&error) => return Err(error),
             Err(error) => skip(&lock.manifest, error),
         }
     }
@@ -133,6 +139,7 @@ fn package_updates(
 ) -> io::Result<PackagesByName> {
     let mut updates = PackagesByName::new();
     for package in packages {
+        setup_control::check()?;
         let existing = accepted.get(&package.name);
         if let Some(prior) =
             existing.and_then(|versions| versions.iter().find(|p| p.version == package.version))

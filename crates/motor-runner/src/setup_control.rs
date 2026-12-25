@@ -116,6 +116,10 @@ impl From<Stopped> for io::Error {
     }
 }
 
+pub(crate) fn is_stopped(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<Stopped>())
+}
+
 enum Event {
     #[cfg(unix)]
     Exited,
@@ -233,7 +237,6 @@ fn current() -> Option<Arc<SetupControl>> {
 
 /// Runs work that a stop must not end: giving back what the preparation took,
 /// such as stopping a helper unit or reclaiming a private directory.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn cleanup<T>(work: impl FnOnce() -> T) -> T {
     struct Reset(bool);
     impl Drop for Reset {
@@ -353,7 +356,7 @@ pub(crate) fn output_with_input(command: &mut Command, input: &[u8]) -> io::Resu
 }
 
 /// [`output`] with a limit of its own, which holds outside a preparation too.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn output_within(command: &mut Command, limit: Duration) -> io::Result<Output> {
     run(current().as_deref(), command, None, Some(limit))
 }
@@ -621,6 +624,8 @@ impl Process {
     }
 
     fn end(&mut self, _received: &mpsc::Receiver<Event>) {
+        // Terminate the whole job, and wait only on the leader's process handle,
+        // not on EOF from pipes a descendant may have inherited.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

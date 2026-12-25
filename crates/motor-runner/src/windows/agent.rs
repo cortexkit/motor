@@ -2,6 +2,7 @@
 use super::hvsock::Stream as UnixStream;
 use super::*;
 use crate::backend;
+use crate::setup_control;
 use motor_winagent::{Bounds, Frame, Peer, Phase, Protocol, Stream};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -47,7 +48,9 @@ impl Runtime {
         id: Uuid,
         prepare: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
-        let prepared = prepare()?;
+        let prepared = prepare();
+        setup_control::check()?;
+        let prepared = prepared?;
         if self.setup_aborted(id) {
             return Err(invalid("Windows setup cancelled after Hyper-V Prepare"));
         }
@@ -865,6 +868,7 @@ fn materialize_attempt(
     setup: &Setup,
     control: Arc<Control>,
 ) -> io::Result<PreparedVm> {
+    setup_control::check()?;
     if control.cancel.load(Ordering::Acquire) > 0 {
         return Err(invalid("Windows setup cancelled"));
     }
@@ -883,7 +887,7 @@ fn materialize_attempt(
     )
     .map_err(|error| super::vm::path_error("prepare job staging", &staging, error))?;
     let prepared_tree = super::prep::prepare(config, trees, setup, &resources.staging).map_err(|error| {
-        if super::prep_error::is_reported(&error) {
+        if super::prep_error::is_reported(&error) || setup_control::is_stopped(&error) {
             error
         } else {
             #[cfg(windows)]
@@ -895,6 +899,7 @@ fn materialize_attempt(
     let source_plan = prepared_tree.source_plan;
     let source_read_only = prepared_tree.source_read_only;
     resources.bun_lease = Some(prepared_tree.lease);
+    setup_control::check()?;
     if control.cancel.load(Ordering::Acquire) > 0 {
         return Err(invalid("Windows setup cancelled"));
     }

@@ -243,3 +243,39 @@ fn optional_registry_population_failure_does_not_stage_that_workspace() {
     );
     assert_eq!(result.unwrap_err().to_string(), "archive checksum mismatch");
 }
+
+#[test]
+fn stopped_optional_registry_population_is_not_a_skip() {
+    let optional = ["first", "second"].map(|name| Lock {
+        manifest: format!("m/repository/{name}/Cargo.toml"),
+        packages: vec![RegistryPackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            checksum: "a".repeat(64),
+        }],
+    });
+    let control = std::sync::Arc::new(crate::setup_control::SetupControl::new());
+    let mut attempted = Vec::new();
+    let mut skipped = Vec::new();
+    let result = crate::setup_control::scope(control.clone(), || {
+        prepare_packages(
+            &[],
+            &optional,
+            |packages| {
+                attempted.extend(packages.keys().cloned());
+                if packages.contains_key("first") {
+                    control.stop(crate::setup_control::StopReason::JobEnded);
+                }
+                crate::setup_control::check()
+            },
+            |manifest, _| skipped.push(manifest.to_owned()),
+        )
+    });
+    assert_eq!(attempted, ["first"]);
+    assert!(skipped.is_empty());
+    assert!(result
+        .unwrap_err()
+        .get_ref()
+        .unwrap()
+        .is::<crate::setup_control::Stopped>());
+}

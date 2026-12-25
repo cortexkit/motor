@@ -73,15 +73,18 @@ pub(in crate::windows) fn check_body_length(
 
 pub(in crate::windows) fn retry_fetch(
     mut fetch: impl FnMut() -> Result<Vec<u8>, FetchError>,
-    mut sleep: impl FnMut(Duration),
+    mut pause: impl FnMut(Duration) -> io::Result<()>,
 ) -> io::Result<Vec<u8>> {
     let mut delays = RETRY_DELAYS.into_iter();
     loop {
-        match fetch() {
+        crate::setup_control::check()?;
+        let fetched = fetch();
+        crate::setup_control::check()?;
+        match fetched {
             Ok(bytes) => return Ok(bytes),
             Err(FetchError::Permanent(error)) => return Err(error),
             Err(FetchError::Transient(error)) => match delays.next() {
-                Some(delay) => sleep(delay),
+                Some(delay) => pause(delay)?,
                 None => {
                     let attempts = RETRY_DELAYS.len() + 1;
                     return Err(io::Error::new(
@@ -118,7 +121,10 @@ mod tests {
                         Ok(b"complete response".to_vec())
                     }
                 },
-                |delay| delays.push(delay),
+                |delay| {
+                    delays.push(delay);
+                    Ok(())
+                },
             )
             .unwrap();
 
@@ -140,7 +146,10 @@ mod tests {
                     format!("fetch deadline exceeded on attempt {attempts}"),
                 )))
             },
-            |delay| delays.push(delay),
+            |delay| {
+                delays.push(delay);
+                Ok(())
+            },
         )
         .unwrap_err();
 
