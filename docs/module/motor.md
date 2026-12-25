@@ -460,7 +460,7 @@ JOB            STATE           PLATFORM  PROJECT  FOR     LIMIT  FOLDER         
 ```
 
 - **JOB:** the first 13 characters of the job ID. `ck motor first` and `ck motor cancel --any` accept them.
-- **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; or `running`. A waiting job that `ck motor first` put first is marked `first`.
+- **STATE:** `copying`, when its files are being copied on this computer and it isn't in the line yet; `waiting`; `uploading`, when it has a server and its files are being sent; `preparing`, when its checkout is being set up on the server; `running`; or `returning`, when its command has ended and the files it returns are on their way. A waiting job that `ck motor first` put first is marked `first`.
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
 - **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
 - **LIMIT:** how long its command may run.

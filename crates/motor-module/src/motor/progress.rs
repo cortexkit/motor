@@ -121,6 +121,8 @@ pub(crate) struct Reporter {
     hosted_lease_wait_target: &'static str,
     /// The advice to run `ck motor first`, set at most once per job.
     first_offer: watch::Sender<Option<String>>,
+    /// When the first part of a returned file arrived.
+    returning_since: watch::Sender<Option<u64>>,
     enabled: bool,
     vcpus: u32,
     memory_mib: Option<u64>,
@@ -145,6 +147,19 @@ enum QueueState {
 }
 
 impl Reporter {
+    /// A part of a returned file arrived, so the command has ended.
+    pub(super) fn file_part_arrived(&self) {
+        self.returning_since.send_if_modified(|since| {
+            let first = since.is_none();
+            since.get_or_insert_with(crate::storage::now_ms);
+            first
+        });
+    }
+
+    pub(super) fn returning_since(&self) -> Option<u64> {
+        *self.returning_since.borrow()
+    }
+
     pub(crate) fn new(enabled: bool, vcpus: u32) -> Self {
         let (phase, _) = watch::channel(None);
         let (queue, _) = watch::channel(QueueState::Unreported);
@@ -154,6 +169,7 @@ impl Reporter {
             hosted_lease_wait: watch::Sender::new(None),
             hosted_lease_wait_target: crate::hosted::LEASE_WAIT_LABEL,
             first_offer: watch::Sender::new(None),
+            returning_since: watch::Sender::new(None),
             enabled,
             vcpus,
             memory_mib: None,

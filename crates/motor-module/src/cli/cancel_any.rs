@@ -53,6 +53,7 @@ fn line(reply: &Reply, home: Option<&Path>, now_ms: u64) -> String {
                 State::Copying => "copying its files",
                 State::Preparing => "preparing",
                 State::Running => "running",
+                State::Returning => "bringing back its files",
             };
             let time = build_text::since(*since_ms, now_ms);
             format!("cancelled: {project} ({folder}), was {doing} for {time}")

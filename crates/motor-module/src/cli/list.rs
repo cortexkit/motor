@@ -58,6 +58,7 @@ fn state(build: &Build) -> String {
         State::Copying => "copying",
         State::Preparing => "preparing",
         State::Running => "running",
+        State::Returning => "returning",
     };
     // Going first only matters until the build has its server.
     if build.first && build.state == State::Waiting {

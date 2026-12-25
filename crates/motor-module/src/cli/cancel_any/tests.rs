@@ -51,6 +51,7 @@ fn the_line_names_project_folder_and_what_happened() {
         ("linux", State::Copying, "copying its files"),
         ("linux", State::Preparing, "preparing"),
         ("linux", State::Running, "running"),
+        ("linux", State::Returning, "bringing back its files"),
     ] {
         assert_eq!(
             line(platform, open(state)),

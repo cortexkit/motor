@@ -3095,6 +3095,7 @@ impl Motor {
                     }
                     cursor = chunk.seq.saturating_add(1);
                     chunk.job_id = id;
+                    self.report_file_part(id);
                     delivery_cursor = delivery_cursor.max(chunk.seq.saturating_add(1));
                     hosted_result::emit_follow_record(
                         owner.as_deref(),

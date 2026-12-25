@@ -117,6 +117,13 @@ impl Motor {
         }
     }
 
+    /// Tells the live submission that a part of a returned file arrived.
+    pub(super) fn report_file_part(&self, id: Uuid) {
+        if let Some((_, reporter)) = self.health_progress.lock().unwrap().get(&id) {
+            reporter.file_part_arrived();
+        }
+    }
+
     pub(crate) async fn machine_jobs_health(&self) -> Value {
         self.machine_jobs_health_at(crate::hosted::now_s().saturating_mul(1000))
             .await

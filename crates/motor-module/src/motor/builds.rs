@@ -40,6 +40,8 @@ pub(crate) enum State {
     /// Its checkout is being set up on the server.
     Preparing,
     Running,
+    /// Its command has ended, and the files it returns are on their way.
+    Returning,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -138,7 +140,7 @@ impl Motor {
             let place = match build.state {
                 State::Waiting => 1,
                 State::Copying => 2,
-                State::Uploading | State::Preparing | State::Running => 0,
+                State::Uploading | State::Preparing | State::Running | State::Returning => 0,
             };
             (
                 place,
@@ -165,7 +167,12 @@ impl Motor {
             .unwrap()
             .get(&id)
             .map(|(_, reporter)| reporter.clone());
-        let (state, label) = if started_at_ms.is_some() {
+        let returning_since = reporter
+            .as_ref()
+            .and_then(|reporter| reporter.returning_since());
+        let (state, label) = if returning_since.is_some() {
+            (State::Returning, None)
+        } else if started_at_ms.is_some() {
             (State::Running, None)
         } else {
             self.state_before_start(id, job, reporter.as_ref())
@@ -174,6 +181,7 @@ impl Motor {
         let since_ms = match state {
             State::Waiting => asked_at_ms,
             State::Running => started_at_ms.unwrap_or(asked_at_ms),
+            State::Returning => returning_since.unwrap_or(asked_at_ms),
             State::Copying | State::Uploading | State::Preparing => reporter
                 .and_then(|reporter| reporter.step_age())
                 .map(|age| {

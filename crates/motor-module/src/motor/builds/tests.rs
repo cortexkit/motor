@@ -282,6 +282,27 @@ async fn files_still_being_copied_here_are_not_a_wait_for_a_server() {
     assert_eq!(list(&rig)[0].state, State::Waiting);
 }
 
+#[tokio::test]
+async fn a_build_whose_files_are_on_their_way_is_no_longer_running() {
+    let rig = Rig::new().await;
+    let id = waiting(&rig, 0, "linux-x64");
+    place(&rig, id);
+    rig.update(id, |route| {
+        route.run_delivery = RunDelivery::Sent;
+        route.started_at_ms = Some(ASKED_MS);
+    });
+    let _submission =
+        rig.motor
+            .observe_health_submission(id, Platform::Linux, Reporter::new(true, 4));
+    assert_eq!(list(&rig)[0].state, State::Running);
+    rig.motor.report_file_part(id);
+    let first = list(&rig).remove(0);
+    assert_eq!(first.state, State::Returning);
+    assert!(first.since_ms > ASKED_MS);
+    rig.motor.report_file_part(id);
+    assert_eq!(list(&rig), [first]);
+}
+
 #[test]
 fn an_unknown_wait_text_is_never_copied() {
     for (platform, server) in [
