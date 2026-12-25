@@ -517,6 +517,8 @@ fn cli_return_parse_refuses_relative_literal_variable_and_outside_paths() {
         request.return_max_bytes,
         Some(shared::RETURN_CHUNKED_MAX_BYTES_CAP)
     );
+    // On Windows the path gets backslashes throughout.
+    let good: std::path::PathBuf = good.components().collect();
     assert_eq!(request.return_paths, [good.to_str().unwrap()]);
 }
 

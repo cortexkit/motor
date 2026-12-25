@@ -174,7 +174,7 @@ jobs:
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
-        run: cargo nextest run -p motor-module --locked --no-tests fail
+        run: cargo nextest run -p motor-module --locked --no-tests fail --no-fail-fast
 
   # GitHub's Arm machines are slower, and the code is the same as on x64, so the
   # tests run only there.
