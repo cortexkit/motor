@@ -134,6 +134,8 @@ async fn attach_after_started_does_not_repeat_it() {
     assert!(matches!(&records[1], StreamRecord::Terminal(_)));
 }
 
+// A caller on Windows gets its own paths back instead of a mapping.
+#[cfg(unix)]
 #[tokio::test]
 async fn windows_mapping_and_full_width_outcome_forward_unchanged() {
     let id = Uuid::now_v7();

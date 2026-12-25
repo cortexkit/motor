@@ -58,6 +58,8 @@ fn wsl_checks_both_alias_directions_but_reports_supplied_spelling() {
     assert_eq!(checks.refusal([Path::new("/mnt/c")]), None);
 }
 
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[test]
 fn home_jobs_are_valid_hosted_requests_like_users_jobs() {
     for prefix in ["/Users", "/home"] {

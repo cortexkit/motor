@@ -499,6 +499,8 @@ async fn macos_broker_rounds_up_lease_claims_and_run_weight() {
     motor.close().await;
 }
 
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[tokio::test]
 async fn macos_broker_refuses_invalid_size_timeout_and_path_before_contact() {
     let h = Harness::new(Behavior::CompleteRun).await;

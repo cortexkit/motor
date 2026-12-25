@@ -158,6 +158,8 @@ async fn fleet_jobs_from_the_same_checkout_request_different_copies() {
 }
 
 // These missing checkout paths check routing before snapshotting; executing /home checkouts needs a tenant VM test.
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[tokio::test]
 async fn home_and_users_requests_select_hosted_routes_without_direct_contact() {
     let h = Harness::new(Behavior::CompleteRun).await;
@@ -308,6 +310,8 @@ async fn fleet_gate_allow_spill_keeps_gate_priority_and_respects_network_veto() 
     assert_eq!(peer.0.load(Ordering::SeqCst), 0);
 }
 
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[tokio::test]
 async fn fleet_invalid_linux_requests_are_refused_without_direct_fallback() {
     let h = Harness::new(Behavior::CompleteRun).await;

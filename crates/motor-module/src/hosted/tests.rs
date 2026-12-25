@@ -975,6 +975,8 @@ async fn hosted_invalid_memory_refuses_before_snapshot_lease_or_ssh() {
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
 }
 
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[tokio::test]
 async fn memory_switch_refuses_explicit_sizes_before_any_contact() {
     let h = Harness::new(Behavior::Normal).await;
@@ -1076,6 +1078,8 @@ async fn hosted_home_requests_refuse_escaping_symlinks_before_snapshot_or_contac
 }
 
 // This test sends leases for a real checkout and literal siblings; executing /home checkouts needs a tenant VM test.
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[tokio::test]
 async fn hosted_home_and_mixed_siblings_preserve_lease_body_and_spill_policy() {
     let h = Harness::new(Behavior::Normal).await;
@@ -1145,6 +1149,8 @@ async fn hosted_home_and_mixed_siblings_preserve_lease_body_and_spill_policy() {
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
 }
 
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[tokio::test]
 async fn return_paths_hosted_limits_refuse_before_lease_and_keep_no_fallback() {
     let h = Harness::new(Behavior::Normal).await;
@@ -1367,6 +1373,8 @@ fn lease_platform_is_architecture_qualified() {
     assert_eq!(lease_platform(Some(&Platform::Windows)), Ok("windows-x64"));
 }
 
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[test]
 fn cloud_hmac_and_client_request_bodies_match_canonical_lease_vector() {
     let v: serde_json::Value = serde_json::from_str(include_str!(
@@ -2541,6 +2549,8 @@ fn invalid_lease_field_names_each_member_the_broker_refuses() {
 
 /// macOS and Windows jobs run on the machine's fixed VM, so a larger vCPU
 /// request is accepted and the lease asks for the VM's size.
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[test]
 fn fixed_vm_platforms_accept_any_vcpu_count_and_lease_the_vm_size() {
     for platform in [Platform::Macos, Platform::Windows] {
@@ -2559,6 +2569,8 @@ fn fixed_vm_platforms_accept_any_vcpu_count_and_lease_the_vm_size() {
 /// A run request whose timeout or vCPU count no lease body can carry is
 /// refused before any lease, naming the member; a missing timeout keeps its
 /// own refusal.
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[test]
 fn validate_refuses_requests_no_valid_lease_body_can_carry() {
     let request = |timeout: Option<u64>, weight: Option<u32>| {

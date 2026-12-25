@@ -100,6 +100,8 @@ async fn wsl_agent_exec_run_refuses_every_field_before_all_route_states() {
     assert!(h.frames.lock().unwrap().is_empty());
 }
 
+// Uses the checkout paths of macOS and Linux.
+#[cfg(unix)]
 #[tokio::test]
 async fn wsl_non_drive_paths_use_normal_validation_including_fleet_path_refusals() {
     let h = Harness::new(Behavior::CompleteRun).await;

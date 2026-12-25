@@ -618,9 +618,14 @@ mod tests {
         assert_eq!(bodies[0]["queue_key"], id.to_string());
         assert_eq!(bodies[1]["queue_key"], bodies[0]["queue_key"]);
         assert_ne!(bodies[1]["job_id"], old.job_id);
+        let siblings: Vec<_> = request
+            .siblings
+            .iter()
+            .map(|path| CALLER.wire_path(path).unwrap())
+            .collect();
         assert!(h.frames.lock().unwrap().iter().any(|frame| {
             matches!(frame, Frame::Run(run) if run.snapshot_commit == snapshot
-                && run.siblings.iter().map(|s| &s.canonical_path).eq(&request.siblings))
+                && run.siblings.iter().map(|s| &s.canonical_path).eq(&siblings))
         }));
         super::super::pinned_routing_tests::until("release old restart booking", || {
             h.requests
@@ -733,14 +738,9 @@ mod tests {
         let (id, _) = hosted_job(&before, 120);
         save_request(&before, id, request, crate::storage::now_ms());
         let salt = before.storage.hosted_salt.get().await.unwrap();
-        let expected = crate::hosted::keyed_hash(
-            &salt,
-            "ck-ws-v1",
-            crate::local_files::canonicalize(&linked)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-        );
+        let canonical = crate::local_files::canonicalize(&linked).unwrap();
+        let known_to_runners = CALLER.wire_path(canonical.to_str().unwrap()).unwrap();
+        let expected = crate::hosted::keyed_hash(&salt, "ck-ws-v1", &known_to_runners);
         before.close().await;
         snapshot::git(&repo, &["worktree", "remove", "--force", path]).unwrap();
 
