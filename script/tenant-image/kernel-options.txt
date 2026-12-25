@@ -84,6 +84,9 @@ SECURITY_PATH=y
 SECURITY_NETWORK=y
 SECURITY_LANDLOCK=y
 UNIX=y
+# Programs and `ss -x` ask the kernel which local sockets exist. A distribution
+# loads this as a module, which this kernel can't.
+UNIX_DIAG=y
 INET=y
 # Inet nftables needs IPv6 code even when guest IPv6 networking is disabled.
 IPV6=y
