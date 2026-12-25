@@ -263,12 +263,24 @@ async fn flowing_bundle_reports_growing_upload_bytes_then_queue_wait() {
             motor.report_heartbeat(id, Some(&status), None);
         }
     }
-    let update = tokio::time::timeout(Duration::from_secs(5), caller.recv())
-        .await
-        .expect("queue status must be visible again after upload");
-    assert!(matches!(update, Some(Ok(StreamRecord::Progress(p)))
+    // On a slow computer the rest of the upload takes long enough for more byte
+    // counts to be reported before the queue status.
+    let update = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match caller.recv().await {
+                Some(Ok(StreamRecord::Progress(p))) if p.phase() == &ProgressPhase::Upload => {}
+                update => return update,
+            }
+        }
+    })
+    .await
+    .expect("queue status must be visible again after upload");
+    assert!(
+        matches!(&update, Some(Ok(StreamRecord::Progress(p)))
         if p.phase() == &ProgressPhase::QueueWait
-            && p.waiting_on() == Some(&ProgressWaitingOn::CheckoutDisk)));
+            && p.waiting_on() == Some(&ProgressWaitingOn::CheckoutDisk)),
+        "{update:?}"
+    );
     host.await.unwrap();
     reporting.abort();
     let _ = reporting.await;
