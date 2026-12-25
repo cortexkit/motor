@@ -343,6 +343,30 @@ async fn blackholed_replay_write_times_out_without_ending_job() {
     assert!(host.snapshot.leases[JOB].delivered);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_caller_that_keeps_reading_gets_its_whole_frame() {
+    let frame = json!({"type":"started","job_id":JOB,"seq":0});
+    let length = serde_json::to_vec(&frame).unwrap().len() + 4;
+    let (runtime, _, _) = fixture();
+    let c = claims(JOB);
+    claim(&runtime, &c);
+    append(&runtime, frame.clone()).await;
+    let (mut client, mut server) = tokio::io::duplex(8);
+    let server = tokio::spawn(async move {
+        serve_stream(&runtime, &c, &mut server, false, Reader::default(), true).await
+    });
+    let started = tokio::time::Instant::now();
+    let mut bytes = vec![0; length];
+    for part in bytes.chunks_mut(8) {
+        // Longer than a 30-second limit for the whole frame would allow.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        client.read_exact(part).await.unwrap();
+    }
+    assert!(started.elapsed() > Duration::from_secs(60));
+    assert_eq!(crate::replay::decode(&bytes).unwrap(), frame);
+    server.abort();
+}
+
 #[test]
 fn replay_timeout_logs_frame_progress() {
     let frame = json!({"type":"started","job_id":JOB,"seq":0});

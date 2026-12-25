@@ -4,6 +4,7 @@ use super::*;
 use crate::replay::Store;
 use crate::state::jobs::storage::ReplayCompletion;
 use std::cell::Cell;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::sync::mpsc;
@@ -20,7 +21,11 @@ pub(super) const CLIENT_HEARTBEAT: Duration = Duration::from_secs(10);
 
 // Replay writers hold a job-wide lock. A lost client must not hold that lock
 // indefinitely and prevent other connections from replaying or sending heartbeats.
-const REPLAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+// It counts as lost when it takes no byte for this long. A slow one may finish its
+// frame: after a reconnect the frame starts over, and would never get through.
+const REPLAY_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for one frame to a client that keeps taking bytes.
+const REPLAY_FRAME_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Report a stalled spool handover before the runner's 60-second timeout.
 const LIVE_UPLOAD_NOTICE: Duration = Duration::from_secs(10);
@@ -999,13 +1004,6 @@ fn publish_to_store(runtime: &Runtime, job: &str, store: &mut Store) -> Result<(
     Ok(())
 }
 
-async fn replay_write(write: impl std::future::Future<Output = Result<()>>) -> Result<bool> {
-    match tokio::time::timeout(REPLAY_WRITE_TIMEOUT, write).await {
-        Ok(result) => result.map(|()| true),
-        Err(_) => Ok(false),
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ReplayProgress {
     pub attached: bool,
@@ -1014,33 +1012,83 @@ pub(super) struct ReplayProgress {
     pub timeout_bytes: Option<(usize, usize)>,
 }
 
-struct CountedWrite<'a, W> {
+/// Counts the bytes that the client takes, and ends a write with an error when it
+/// takes none for `REPLAY_STALL_TIMEOUT`.
+struct ReplayWrite<'a, W> {
     inner: &'a mut W,
     accepted: usize,
+    stall: Pin<Box<tokio::time::Sleep>>,
+    stalled: bool,
 }
 
-impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWrite<'_, W> {
+impl<'a, W: AsyncWrite + Unpin> ReplayWrite<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            accepted: 0,
+            stall: Box::pin(tokio::time::sleep(REPLAY_STALL_TIMEOUT)),
+            stalled: false,
+        }
+    }
+
+    /// What `result` of writing `length` bytes here says: false if the client was
+    /// too slow.
+    fn finished(
+        &self,
+        result: Result<Result<()>, tokio::time::error::Elapsed>,
+        length: usize,
+        progress: &mut ReplayProgress,
+    ) -> Result<bool> {
+        match result {
+            Ok(Ok(())) => return Ok(true),
+            Ok(Err(error)) if !self.stalled => return Err(error),
+            Ok(Err(_)) | Err(_) => {}
+        }
+        progress.timeout_bytes = Some((length, self.accepted));
+        Ok(false)
+    }
+
+    fn watched<T>(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        poll: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if poll.is_ready() {
+            self.stall
+                .as_mut()
+                .reset(tokio::time::Instant::now() + REPLAY_STALL_TIMEOUT);
+            return poll;
+        }
+        if self.stall.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.stalled = true;
+        Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ReplayWrite<'_, W> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match Pin::new(&mut *self.inner).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                self.accepted += n;
-                Poll::Ready(Ok(n))
-            }
-            other => other,
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll {
+            self.accepted += n;
         }
+        self.watched(cx, poll)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_flush(cx)
+        let poll = Pin::new(&mut *self.inner).poll_flush(cx);
+        self.watched(cx, poll)
     }
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut *self.inner).poll_shutdown(cx)
+        let poll = Pin::new(&mut *self.inner).poll_shutdown(cx);
+        self.watched(cx, poll)
     }
 }
 
@@ -1049,22 +1097,16 @@ async fn replay_frame<W: AsyncWrite + Unpin>(
     bytes: &[u8],
     progress: &mut ReplayProgress,
 ) -> Result<bool> {
-    let mut counted = CountedWrite {
-        inner: write,
-        accepted: 0,
-    };
-    let completed = replay_write(async {
-        counted
+    let mut write = ReplayWrite::new(write);
+    let result = tokio::time::timeout(REPLAY_FRAME_TIMEOUT, async {
+        write
             .write_all(bytes)
             .await
             .map_err(anyhow::Error::from)
             .map_err(client_io)
     })
-    .await?;
-    if !completed {
-        progress.timeout_bytes = Some((bytes.len(), counted.accepted));
-    }
-    Ok(completed)
+    .await;
+    write.finished(result, bytes.len(), progress)
 }
 
 async fn replay_json_frame<W: AsyncWrite + Unpin>(
@@ -1072,15 +1114,10 @@ async fn replay_json_frame<W: AsyncWrite + Unpin>(
     frame: &Value,
     progress: &mut ReplayProgress,
 ) -> Result<bool> {
-    let mut counted = CountedWrite {
-        inner: write,
-        accepted: 0,
-    };
-    let completed = replay_write(write_frame(&mut counted, frame)).await?;
-    if !completed {
-        progress.timeout_bytes = Some((serde_json::to_vec(frame)?.len() + 4, counted.accepted));
-    }
-    Ok(completed)
+    let length = serde_json::to_vec(frame)?.len() + 4;
+    let mut write = ReplayWrite::new(write);
+    let result = tokio::time::timeout(REPLAY_FRAME_TIMEOUT, write_frame(&mut write, frame)).await;
+    write.finished(result, length, progress)
 }
 
 async fn replay_before_ordered<W: AsyncWrite + Unpin>(
@@ -1088,11 +1125,13 @@ async fn replay_before_ordered<W: AsyncWrite + Unpin>(
     write: &mut W,
     progress: &mut ReplayProgress,
 ) -> Result<bool> {
-    let completed = replay_write(liveness.before_ordered(write)).await?;
-    if !completed {
-        progress.timeout_bytes = Some((liveness.bytes.len(), liveness.written));
+    match tokio::time::timeout(REPLAY_STALL_TIMEOUT, liveness.before_ordered(write)).await {
+        Ok(result) => result.map(|()| true),
+        Err(_) => {
+            progress.timeout_bytes = Some((liveness.bytes.len(), liveness.written));
+            Ok(false)
+        }
     }
-    Ok(completed)
 }
 
 #[cfg(test)]
