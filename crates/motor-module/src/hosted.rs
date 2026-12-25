@@ -1589,7 +1589,7 @@ impl Client {
     }
     pub(crate) fn refusal_detail(&self, error: Error, detail: String) -> String {
         let mut detail = self.wait_answers.lock().unwrap().detail(error, detail);
-        if let (Error::Connect | Error::BrokerTransport, Some(fault)) =
+        if let (Error::Connect | Error::BrokerTransport | Error::Spki, Some(fault)) =
             (error, self.proxy_fault.lock().unwrap().as_deref())
         {
             detail.push_str(&format!(": {fault}"));

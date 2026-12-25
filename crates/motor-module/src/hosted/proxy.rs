@@ -39,7 +39,35 @@ pub(super) async fn connect(endpoint: &str) -> Result<ProxyStream, Option<String
         .proxy_tls(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .connect("https", host, port.parse().map_err(|_| None)?)
         .await
-        .map_err(|error| error.proxy().map(|_| sentence(&error, endpoint)))
+        .map_err(|error| {
+            let servers = format!("the build servers, such as {endpoint}");
+            error.proxy().map(|_| sentence(&error, &servers))
+        })
+}
+
+/// For people, when the server at `endpoint` showed a certificate that isn't the
+/// build server's. That's what a proxy or a firewall does that opens encrypted
+/// connections to look inside.
+pub(super) async fn not_the_server(endpoint: &str) -> String {
+    let target = endpoint.rsplit_once(':');
+    let target = target.and_then(|(host, port)| Some((host.to_owned(), port.parse().ok()?)));
+    // Reading the computer's settings can take seconds.
+    let proxy = tokio::task::spawn_blocking(move || {
+        let (host, port) = target?;
+        proxy::for_target("https", &host, port)
+    })
+    .await
+    .ok()
+    .flatten();
+    let who = match proxy {
+        Some(proxy) => format!("The proxy {} probably inspects", proxy.address()),
+        None => "A company's firewall may inspect".into(),
+    };
+    format!(
+        "What answered there isn't the build server. {who} encrypted connections. Its \
+         administrator has to let connections to the build servers, such as {endpoint}, \
+         through without inspecting them."
+    )
 }
 
 /// Whether ssh may go straight to a server on the internet. It isn't told of the
@@ -52,10 +80,10 @@ pub(super) async fn ssh_is_direct() -> bool {
         .unwrap_or(true)
 }
 
-fn sentence(error: &ProxyError, endpoint: &str) -> String {
+fn sentence(error: &ProxyError, target: &str) -> String {
     match error.code() {
         ProxyErrorCode::Refused => {
-            format!("{error} Its administrator has to allow connections to {endpoint}.")
+            format!("{error} Its administrator has to allow connections to {target}.")
         }
         _ => error.to_string(),
     }
@@ -148,10 +176,17 @@ mod tests {
         assert!(refused.contains(&proxy), "{refused}");
         assert!(
             refused.ends_with(
-                "(403). Its administrator has to allow connections to other.example:7443."
+                "(403). Its administrator has to allow connections to the build servers, such as other.example:7443."
             ),
             "{refused}"
         );
+
+        let inspected = not_the_server(SERVER).await;
+        assert!(
+            inspected.contains(&format!("The proxy {proxy} probably inspects")),
+            "{inspected}"
+        );
+        assert!(inspected.contains(SERVER), "{inspected}");
 
         let url = "https://broker.example/v1/leases";
         let error = crate::hosted::http_client_builder()
@@ -187,6 +222,11 @@ mod tests {
             return run_child(test, "*").await;
         }
         assert!(ssh_is_direct().await);
+        let inspected = not_the_server(SERVER).await;
+        assert!(
+            inspected.contains("A company's firewall may inspect"),
+            "{inspected}"
+        );
         assert_eq!(for_repository("https://git.example/a.git"), None);
     }
 }

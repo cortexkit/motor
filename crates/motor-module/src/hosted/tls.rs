@@ -166,7 +166,7 @@ pub(super) struct ConnectFailure {
     /// `runner_hello` or `timeout`.
     pub step: &'static str,
     pub host_reason: Option<String>,
-    /// What the proxy did, for people.
+    /// What the proxy did, or a firewall that inspects connections, for people.
     pub proxy_fault: Option<String>,
 }
 impl ConnectFailure {
@@ -243,16 +243,19 @@ pub(super) async fn connect(
         // nor trust roots: the lease's SPKI is the sole certificate identity.
         let name =
             ServerName::try_from("hosted.invalid").map_err(|_| tls_failed(Error::Connect))?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        let connected = tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, stream)
-            .await
-            .map_err(|e| {
-                tls_failed(if e.to_string().contains("hosted_spki_mismatch") {
-                    Error::Spki
-                } else {
-                    Error::Connect
-                })
-            })?;
+            .await;
+        let tls = match connected {
+            Ok(tls) => tls,
+            Err(e) if e.to_string().contains("hosted_spki_mismatch") => {
+                return Err(Box::new(ConnectFailure {
+                    proxy_fault: Some(super::proxy::not_the_server(&lease.endpoint).await),
+                    ..*tls_failed(Error::Spki)
+                }))
+            }
+            Err(_) => return Err(tls_failed(Error::Connect)),
+        };
         authenticate(Box::new(tls), lease, key, &claims).await
     })
     .await

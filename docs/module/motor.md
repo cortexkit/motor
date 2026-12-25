@@ -526,6 +526,8 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`hosted_connect_failed` or `hosted_broker_unreachable`, with a sentence about the proxy.** Nothing ran. The sentence says what your company's proxy did: it didn't answer, wants a sign-in, or refused a server. If it refused one, ask its administrator to allow the server and port that the sentence names.
 
+**`hosted_spki_mismatch`.** Nothing ran. Remote Builds knows each build server by its key, and what answered had another one. Usually a proxy or a firewall of your company opens encrypted connections to look inside. Ask its administrator to let the server and port that the sentence names through without inspecting them; there is more than one build server, so connections to port 8443 are the simplest rule.
+
 **The job waits a long time, then is refused with `queue_wait_exceeded`.** No machine became free within the queue wait (4 hours unless the request sets its own limit). Nothing ran, so you can submit it again. If the refusal includes a retry hint, wait that long first. If another of your jobs holds the same checkout, run the new job from a separate checkout.
 
 **Exit status 201, or the outcome is "unknown".** The command may have run. Don't rerun it blindly: run `ck motor attach JOB_ID --status` to see what happened, or `ck motor attach JOB_ID` to follow it.
