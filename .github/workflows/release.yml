@@ -136,6 +136,15 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q musl-tools
 
+      # AWS-LC's build on Windows shortens its folder to the old 8.3 form, such as
+      # `CARGO~1`, which the flag in build.sh wouldn't match. This name is the
+      # same in both forms. It must also differ from `/cargo`, the name that
+      # build_paths.py gives the folder: strings lie side by side in a program,
+      # so one ending in `C:` before `/cargo` would look like the build folder.
+      - name: Give Cargo's folder a short name on Windows
+        if: runner.os == 'Windows'
+        run: echo 'CARGO_HOME=C:\ckhome' >> "$GITHUB_ENV"
+
       # On an ARM Windows runner the C code of the TLS libraries needs clang-cl,
       # which the runner's image has.
       - name: Build ck-motor, name its commit and check the program for build folders

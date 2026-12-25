@@ -57,6 +57,14 @@ mkdir -p target
 "$python" scripts/release/build_paths.py config "$target" > target/release-build.toml
 cat target/release-build.toml
 
+# rustc's flags don't reach C code. AWS-LC keeps its folder out of its own C
+# code, except on Windows. A leading slash would be rewritten by Git Bash.
+case "$target" in
+  x86_64-pc-windows-msvc) export CFLAGS="-d1trimfile:${CARGO_HOME:?}" ;;
+  # On ARM, both clang-cl and clang compile C code, and share only this spelling.
+  aarch64-pc-windows-msvc) export CFLAGS="-Xclang -fmacro-prefix-map=${CARGO_HOME:?}=" ;;
+esac
+
 echo "building ck-motor for $target at $commit"
 cargo build --locked --release --target "$target" --config target/release-build.toml \
   -p motor-module --bin ck-motor
