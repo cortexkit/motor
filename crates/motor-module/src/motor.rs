@@ -372,7 +372,7 @@ impl Motor {
         } else if self.effective_network(request).is_some() {
             Some("--boat-only requires a network-free job; --net is not spill-eligible")
         } else if request.queue_wait_limit_s.is_some() {
-            Some("--boat-only cannot submit a gate job")
+            Some("--boat-only can't be combined with --queue-wait")
         } else if request.timeout.is_none() {
             Some("--boat-only requires a timeout")
         } else if request
