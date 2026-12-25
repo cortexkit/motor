@@ -178,10 +178,9 @@ jobs:
       - name: Check the notices for build folders
         run: python scripts/release/build_paths.py check "$RELEASE_DIR/THIRD-PARTY-NOTICES.md"
 
-      # Signing comes before packing, and the checksum after both: signing
-      # changes the program, and notarizing may change the ZIP. A missing secret
-      # stops the build, because macOS doesn't open an unsigned program that
-      # someone downloaded with a browser.
+      # The checksum comes last: signing changes the program, and notarizing
+      # changes the ZIP. A missing secret stops the build, because macOS doesn't
+      # open an unsigned program that someone downloaded with a browser.
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'
         env:
@@ -203,19 +202,33 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Sign, package and notarize the macOS archive
+      - name: Write the notarization key
         if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
-          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
           umask 077
-          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
-          unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh "$RELEASE_DIR" target/release-assets "$RELEASE_TARGET"
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
+
+      # macOS shows the name of an app when a program asks for a folder, so
+      # ck-motor ships inside one. The shared step signs it with the hardened
+      # runtime. Without that, any program of the same user could attach to
+      # ck-motor and read the one-time secret with which it proves its identity
+      # to the CortexKit service.
+      - name: Make, sign and notarize the macOS app
+        id: app
+        if: runner.os == 'macOS'
+        uses: &macos-app cortexkit/commons/.github/actions/macos-module-app@497728736088ab56c4bf6018924f2a807612e3b4
+        with:
+          module-id: motor
+          program: ${{ env.RELEASE_DIR }}/ck-motor
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+          output: target/macos-app
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -225,6 +238,25 @@ jobs:
           if [[ -f "$keychain" ]]; then
             security delete-keychain "$keychain"
           fi
+
+      - name: Check the finished macOS archive
+        if: runner.os == 'macOS'
+        uses: *macos-app
+        with:
+          mode: check
+          module-id: motor
+          archive: ${{ steps.app.outputs.archive }}
+          version: ${{ env.RELEASE_VERSION }}
+          notices: ${{ env.RELEASE_DIR }}/THIRD-PARTY-NOTICES.md
+          team-id: 5R5846NBPW
+
+      - name: Take the macOS archive into the release
+        if: runner.os == 'macOS'
+        env:
+          ARCHIVE: ${{ steps.app.outputs.archive }}
+        run: |
+          mkdir -p target/release-assets
+          cp "$ARCHIVE" target/release-assets/
 
       - name: Package the Linux or Windows archive
         if: runner.os != 'macOS'

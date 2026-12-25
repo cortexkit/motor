@@ -1,7 +1,8 @@
 """Packs and verifies ck-motor's release files on the release runners.
 
 Each target's file is a ZIP holding only the program and the license texts of
-everything in it (`THIRD-PARTY-NOTICES.md`), with a `.zip.sha256` sidecar.
+everything in it (`THIRD-PARTY-NOTICES.md`), with a `.zip.sha256` sidecar. On
+macOS both are inside an app, which the release workflow makes.
 `ck setup` installs from them and reads `release-manifest.json` for the oldest
 core and the databases. The release also carries the module's documentation
 page, `module-motor.md`, with its own `.sha256` sidecar: the documentation site
@@ -27,6 +28,9 @@ BINARY = "ck-motor"
 # file of the same name at the root of this repository, which lists what was
 # copied into the source tree.
 NOTICES = "THIRD-PARTY-NOTICES.md"
+# The macOS app around the program. Its name is the one that the shared
+# macos-module-app step gives it.
+MACOS_APP = "CortexKit.app/Contents"
 MODULE_ID = "motor"
 # The packages of one release, as in the matrix of .github/workflows/release.yml.
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
@@ -51,12 +55,15 @@ def archive_path(directory, target):
     return directory / f"{BINARY}-{target}.zip"
 
 
-def member_name(target):
-    return f"{BINARY}.exe" if target.startswith("windows-") else BINARY
+def member_names(target):
+    """Where a target's ZIP has the program and the license texts."""
+    if target.startswith("darwin-"):
+        return f"{MACOS_APP}/MacOS/{BINARY}", f"{MACOS_APP}/Resources/{NOTICES}"
+    return f"{BINARY}.exe" if target.startswith("windows-") else BINARY, NOTICES
 
 
 def pack(args):
-    name = member_name(args.target)
+    name, _ = member_names(args.target)
     args.directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(archive_path(args.directory, args.target), "x", ZIP_DEFLATED) as archive:
         archive.write(args.source / name, arcname=name)
@@ -73,15 +80,40 @@ def checksum(path, name=None):
 
 
 def archive_member(archive, target):
-    expected = member_name(target)
-    entries = archive.infolist()
-    if [entry.filename for entry in entries] != [expected, NOTICES] or not all(entry.file_size for entry in entries):
-        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} and {NOTICES} at the ZIP root")
+    names = member_names(target)
+    entries = {entry.filename: entry for entry in archive.infolist()}
+    if target.startswith("darwin-"):
+        # The shared step's check mode already refused anything else in the app.
+        inventory = all(name in entries for name in names) and all(
+            name.startswith(f"{MACOS_APP.split('/')[0]}/") for name in entries
+        )
+    else:
+        inventory = tuple(entry.filename for entry in archive.infolist()) == names
+    if not inventory or not all(entries[name].file_size for name in names):
+        raise ValueError(f"{archive.filename}: expected only a nonempty {' and '.join(names)}")
+    member = entries[names[0]]
     if not target.startswith("windows-"):
-        mode = entries[0].external_attr >> 16
+        mode = member.external_attr >> 16
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
-            raise ValueError(f"{archive.filename}: {expected} must be a regular executable")
-    return entries[0]
+            raise ValueError(f"{archive.filename}: {names[0]} must be a regular executable")
+    return member
+
+
+def unpack_program(archive, member, target, scratch):
+    """Unpacks what is needed to run the program, and returns its path. The `ck-`
+    names are kept for installed programs, so it runs under a `ckdev-` name."""
+    if target.startswith("darwin-"):
+        # macOS ends a program that was copied out of its signed app.
+        archive.extractall(scratch)
+        app = scratch / f"ckdev-{MODULE_ID}.app"
+        (scratch / MACOS_APP.split("/")[0]).rename(app)
+        executable = app / Path(member.filename).relative_to(MACOS_APP.split("/")[0])
+    else:
+        executable = scratch / f"ckdev-{member.filename.removeprefix('ck-')}"
+        with archive.open(member) as source, executable.open("xb") as destination:
+            shutil.copyfileobj(source, destination)
+    executable.chmod(0o755)
+    return executable
 
 
 def probe(path, flag):
@@ -98,12 +130,7 @@ def verify_target(args):
     path = archive_path(args.directory, args.target)
     with tempfile.TemporaryDirectory() as scratch, ZipFile(path) as archive:
         member = archive_member(archive, args.target)
-        # The `ck-` names are kept for installed programs, so the archived
-        # bytes run under a `ckdev-` name.
-        executable = Path(scratch) / f"ckdev-{member.filename.removeprefix('ck-')}"
-        with archive.open(member) as source, executable.open("xb") as destination:
-            shutil.copyfileobj(source, destination)
-        executable.chmod(0o755)
+        executable = unpack_program(archive, member, args.target, Path(scratch))
         version = probe(executable, "--version")
         if version != f"{args.version} ({args.revision})":
             raise ValueError(f"{path}: unexpected --version for {args.version} at {args.revision}: {version!r}")
@@ -273,7 +300,7 @@ def main():
     packing = commands.add_parser("pack")
     packing.add_argument("source", type=Path)
     packing.add_argument("directory", type=Path)
-    packing.add_argument("target", choices=TARGETS)
+    packing.add_argument("target", choices=[target for target in TARGETS if not target.startswith("darwin-")])
     verification = commands.add_parser("verify-target")
     verification.add_argument("directory", type=Path)
     verification.add_argument("target", choices=TARGETS)

@@ -50,6 +50,15 @@ class ReleaseAssets(unittest.TestCase):
         self.lock_digest = hashlib.sha256(b"lock fixture\n").hexdigest()
 
     def pack(self, target):
+        if target == "darwin-arm64":
+            # The release workflow's shared step makes this ZIP, on a Mac.
+            self.built.mkdir(exist_ok=True)
+            with ZipFile(self.built / f"ck-motor-{target}.zip", "w") as archive:
+                archive.writestr("CortexKit.app/Contents/Info.plist", "stand-in")
+                archive.write(self.source / "ck-motor", "CortexKit.app/Contents/MacOS/ck-motor")
+                archive.write(self.source / "THIRD-PARTY-NOTICES.md",
+                              "CortexKit.app/Contents/Resources/THIRD-PARTY-NOTICES.md")
+            return
         assets.pack(argparse.Namespace(source=self.source, directory=self.built, target=target))
 
     def verify(self, target):
@@ -61,14 +70,14 @@ class ReleaseAssets(unittest.TestCase):
         real one does. Like the real one, its manifest declares the module id
         `ck-motor` unless SUBC_MODULE_ID names another. Test programs may not
         run under a `ck-` name, which belongs to installed programs, so it
-        insists on `ckdev-motor`."""
+        insists on `ckdev-motor`, or on an app of that name around it."""
         manifest = {"module_id": "ck-motor", "module_version": version,
                     "provenance": {"build_git_sha": manifest_revision,
                                    "build_lock_digest": lock_digest or self.lock_digest}}
         binary = self.source / "ck-motor"
         binary.write_text(f'''#!{sys.executable}
 import json, os, pathlib, sys
-assert pathlib.Path(sys.argv[0]).name == "ckdev-motor"
+assert {{"ckdev-motor", "ckdev-motor.app"}} & set(pathlib.Path(sys.argv[0]).parts)
 if sys.argv[1] == "--version":
     print("{version} ({revision})")
 elif sys.argv[1] == "--manifest":
@@ -82,11 +91,20 @@ else:
         self.pack(target)
 
     def test_a_verified_archive_gets_its_checksum(self):
-        self.build("linux-x64")
-        self.verify("linux-x64")
-        archive = self.built / "ck-motor-linux-x64.zip"
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), f"{digest}  {archive.name}\n")
+        for target in ("linux-x64", "darwin-arm64"):
+            with self.subTest(target):
+                self.build(target)
+                self.verify(target)
+                archive = self.built / f"ck-motor-{target}.zip"
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), f"{digest}  {archive.name}\n")
+
+    def test_a_macos_package_holds_only_the_app(self):
+        self.build("darwin-arm64")
+        with ZipFile(self.built / "ck-motor-darwin-arm64.zip", "a") as archive:
+            archive.writestr("ck-motor", "beside the app")
+        with self.assertRaisesRegex(ValueError, "expected only a nonempty CortexKit.app"):
+            self.verify("darwin-arm64")
 
     def test_a_binary_reporting_another_build_gets_no_checksum(self):
         cases = {
@@ -112,8 +130,9 @@ else:
             path.chmod(0o755)
             self.pack(target)
             archive = self.built / f"ck-motor-{target}.zip"
-            with ZipFile(archive) as zipped:
-                self.assertEqual(zipped.namelist(), [program, "THIRD-PARTY-NOTICES.md"])
+            if target != "darwin-arm64":
+                with ZipFile(archive) as zipped:
+                    self.assertEqual(zipped.namelist(), [program, "THIRD-PARTY-NOTICES.md"])
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
