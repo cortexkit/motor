@@ -346,14 +346,14 @@ fn a_folder_in_a_list_is_written_as_systemd_run_reads_it() {
         Some("/home/u/repo-1.x_y".into())
     );
     assert_eq!(
-        word("/home/u/Gr\u{fc}n Shop's 100%"),
-        Some("/home/u/Gr\u{fc}n\\ Shop\\'s\\ 100\\%".into())
+        word("/home/u/Gr\u{fc}n Shop 100%"),
+        Some("/home/u/Gr\u{fc}n\\ Shop\\ 100\\%".into())
     );
     assert_eq!(
         path_bind(Path::new("/a b"), Path::new("/c d")).unwrap(),
         "/a\\ b:/c\\ d"
     );
-    for refused in ["/a:b", "/a\"b", "/a\\b", "/a\nb", "a/b"] {
+    for refused in ["/a:b", "/a'b", "/a\"b", "/a\\b", "/a\nb", "a/b"] {
         assert_eq!(word(refused), None, "{refused}");
     }
 }

@@ -593,7 +593,7 @@ async fn isolated_job_runs_in_a_folder_with_unusual_characters() {
     )
     .unwrap();
     commit(&f.main, "first\n");
-    let folder = "Gr\u{fc}n Shop's 100%+x@y (1) & $HOME, #2;";
+    let folder = "Gr\u{fc}n Shop 100%+x@y (1) & $HOME, #2;";
     let repository = format!("/home/{USER}/Meine Projekte/{folder}");
     for (workspace, fixed) in [
         (repository.clone(), false),

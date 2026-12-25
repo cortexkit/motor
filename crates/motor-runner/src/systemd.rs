@@ -14,9 +14,11 @@ pub(crate) use crate::job_memory_budget::{JobMemoryBudget, NO_JOB_MEMORY_BUDGET}
 /// codes such as `\\x20` are not understood, and `%` has no special meaning.
 pub(crate) fn path_word(path: &Path) -> io::Result<String> {
     let path = plain_path(path)?;
-    // systemd reads these differently in `BindPaths=` and `TemporaryFileSystem=`,
-    // so no spelling works in both.
-    if let Some(refused) = path.chars().find(|c| matches!(c, ':' | '"' | '\\')) {
+    // systemd reads the first three differently in `BindPaths=` and
+    // `TemporaryFileSystem=`, so no spelling works in both. A bind with an
+    // apostrophe can't start under systemd 257, which the job image has: systemd
+    // hands it to its own helper program unescaped ("Failed to deserialize").
+    if let Some(refused) = path.chars().find(|c| matches!(c, ':' | '"' | '\\' | '\'')) {
         return Err(io::Error::other(format!(
             "a job can't run in {path}: rename the folder so that its path has no {refused}"
         )));
