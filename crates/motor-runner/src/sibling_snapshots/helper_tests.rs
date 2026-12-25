@@ -553,6 +553,26 @@ fn snapshot_helper_mount_parent_failure_names_the_step_and_path() {
 }
 
 #[test]
+fn mapped_snapshot_helper_hides_the_nearest_existing_folder_of_a_missing_parent() {
+    let scratch = ScratchDir::new("mapped-helper-nearest-parent");
+    let caller = scratch.join("home");
+    fs::create_dir_all(caller.join("known")).unwrap();
+    let roots = [CallerRoot {
+        caller_prefix: caller.to_string_lossy().into_owned(),
+        host_root: scratch.join("host"),
+    }];
+    let hidden = |checkout: &str| {
+        View::default()
+            .read_only(&scratch.join("host"), &caller.join(checkout))
+            .hidden(&roots)
+    };
+    assert_eq!(hidden("known/repo"), [caller.join("known")].into());
+    assert_eq!(hidden("known/a/b/repo"), [caller.join("known")].into());
+    assert_eq!(hidden("new/a/repo"), [caller.clone()].into());
+    assert!(!caller.join("new").exists());
+}
+
+#[test]
 fn mapped_snapshot_helper_never_creates_missing_caller_parents() {
     let scratch = ScratchDir::new("mapped-helper-missing-parent");
     let mut config = Config::new(scratch.join("runner"), "main");

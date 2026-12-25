@@ -602,7 +602,7 @@ async fn isolated_job_runs_in_a_folder_with_unusual_characters() {
         let mut config = isolated_mapped_config(&f);
         if fixed {
             config.account_subject = Some("acct:01ARZ3NDEKTSV4RRFFQ69G5FAV".into());
-            config.fixed_path_repositories = vec![repository.clone()];
+            config.fixed_path_repositories = vec!["*".into()];
         }
         let runner = Runner::open(config).unwrap();
         let (mut request, bytes) = mapped_run(

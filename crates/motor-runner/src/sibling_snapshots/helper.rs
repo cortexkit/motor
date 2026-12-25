@@ -37,6 +37,7 @@
 //! stops a helper of the runner `main-2`.
 
 use crate::{
+    caller_path::CallerRoot,
     engine::Config,
     systemd::{path_bind as bind, path_word as word, plain_path},
 };
@@ -199,13 +200,31 @@ impl View {
 
     /// The parent directories replaced by an empty tmpfs. A directory inside
     /// another hidden one is already hidden by it.
-    fn hidden(&self) -> BTreeSet<PathBuf> {
+    ///
+    /// The runner never creates folders at mapped caller paths. If such a parent
+    /// doesn't exist, the nearest existing folder above it is hidden instead, and
+    /// systemd creates the missing ones inside that tmpfs.
+    fn hidden(&self, caller_roots: &[CallerRoot]) -> BTreeSet<PathBuf> {
         let parents: BTreeSet<PathBuf> = self
             .read_only
             .iter()
             .chain(&self.read_write)
             .filter_map(|(_, destination)| destination.parent().map(Path::to_path_buf))
             .filter(|parent| parent.parent().is_some())
+            .map(|parent| {
+                let nearest = caller_roots
+                    .iter()
+                    .map(|root| Path::new(&root.caller_prefix))
+                    .find(|prefix| parent.starts_with(prefix))
+                    .and_then(|prefix| {
+                        parent
+                            .ancestors()
+                            .take_while(|folder| folder.starts_with(prefix))
+                            .find(|folder| folder.is_dir())
+                            .map(Path::to_path_buf)
+                    });
+                nearest.unwrap_or(parent)
+            })
             .collect();
         parents
             .iter()
@@ -219,7 +238,7 @@ impl View {
     }
 
     fn prepare_mount_points(&self, config: &Config) -> io::Result<()> {
-        for directory in self.hidden() {
+        for directory in self.hidden(&config.caller_roots) {
             // systemd sets up mounts as root, before switching to the helper's
             // user. Create the tmpfs parents as the runner so systemd cannot
             // leave root-owned directories in the caller tree. Bind destinations
@@ -276,8 +295,12 @@ impl View {
     /// The `systemd-run` properties that build this view. `tenant_resolver`
     /// says whether the tenant attachment installed the daemon's private
     /// resolver, as [`TenantResolver`] works out.
-    fn properties(&self, tenant_resolver: &TenantResolver) -> io::Result<Vec<String>> {
-        let hidden = self.hidden();
+    fn properties(
+        &self,
+        caller_roots: &[CallerRoot],
+        tenant_resolver: &TenantResolver,
+    ) -> io::Result<Vec<String>> {
+        let hidden = self.hidden(caller_roots);
         let mut read_only = Vec::new();
         let mut read_write = Vec::new();
         if let Some(resolver) = tenant_resolver.resolver()? {
@@ -885,7 +908,7 @@ fn arguments(
         "--property=UMask=0022".into(),
     ];
     arguments.extend(crate::systemd::JOB_MEMORY_PROPERTIES.map(str::to_owned));
-    arguments.extend(view.properties(&tenant_resolver)?);
+    arguments.extend(view.properties(&config.caller_roots, &tenant_resolver)?);
     arguments.push("--".into());
     arguments.push(
         program

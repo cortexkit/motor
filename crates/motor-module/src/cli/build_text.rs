@@ -21,7 +21,7 @@ pub(super) fn folder(folder: Option<&str>, home: Option<&Path>) -> String {
         .and_then(|home| Path::new(folder).strip_prefix(home).ok());
     plain(&match below_home {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
         None => folder.to_owned(),
     })
 }
@@ -80,6 +80,10 @@ mod tests {
             (Some("/srv/a\nb\u{1b}[2J"), "/srv/a?b?[2J"),
             (None, "unknown folder"),
         ] {
+            let expected = match cfg!(windows) {
+                true => expected.replacen("~/", "~\\", 1),
+                false => expected.into(),
+            };
             assert_eq!(folder(path, home), expected);
         }
         assert_eq!(folder(Some("/srv/app"), Some(Path::new("/"))), "/srv/app");
