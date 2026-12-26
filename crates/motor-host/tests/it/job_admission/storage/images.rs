@@ -106,7 +106,16 @@ fn generations_pin_at_claim_across_publication_gc_attachment_and_restart() {
     assert!(h.snapshot.per_job.images["gen-1"].deleting);
     h.finish_image_gc("gen-1").unwrap();
     assert!(h.snapshot.per_job.images["gen-1"].removed);
-    assert!(h.begin_image_publication("gen-1", manifest(), AT).is_err());
+    // The name stays bound to its content. The same content may come back; an
+    // attempt that fails leaves everything as it was.
+    let removed = h.snapshot.clone();
+    let mut other = manifest();
+    other.kernel.sha256 = "b".repeat(64);
+    assert!(h.begin_image_publication("gen-1", other, AT).is_err());
+    h.begin_image_publication("gen-1", manifest(), AT).unwrap();
+    assert!(h.begin_image_gc("gen-1").is_err());
+    h.abort_image_publication("gen-1").unwrap();
+    assert_eq!(h.snapshot, removed);
     enable(&mut h, &storage);
     h.claim(job(JOB3), AT).unwrap();
     assert_eq!(

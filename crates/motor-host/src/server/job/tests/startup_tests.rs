@@ -272,8 +272,100 @@ fn the_tick_deletes_an_unused_image_although_no_job_ends() {
     assert!(removed());
 }
 
+fn image_calls(fake: &Fake, kind: &str) -> Vec<String> {
+    let calls = fake.calls.lock().unwrap();
+    calls
+        .iter()
+        .filter_map(|call| call.strip_prefix(kind)?.strip_prefix(':'))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
-fn the_originals_of_an_image_go_after_the_last_account_has_its_copy() {
+fn the_previous_image_can_be_published_again_until_a_third_one_replaces_it() {
+    let (runtime, fake, _storage) = managed();
+    runtime
+        .select_initial_job_images("gen-1", unix_ms())
+        .unwrap();
+    let current = || {
+        let host = runtime.host.lock().unwrap();
+        let images = &host.snapshot.per_job.images;
+        assert_eq!(images.values().filter(|image| image.current).count(), 1);
+        let (id, _) = images.iter().find(|(_, image)| image.current).unwrap();
+        id.clone()
+    };
+    let removed = |id: &str| {
+        let host = runtime.host.lock().unwrap();
+        host.snapshot.per_job.images[id].removed
+    };
+    // No job holds the replaced image, so its published files go at once.
+    runtime.publish_job_images("gen-2", unix_ms()).unwrap();
+    assert!(removed("gen-1"));
+    assert_eq!(image_calls(&fake, "originals"), [""; 0]);
+
+    // Another content under the same name is no way back.
+    fake.changed_images.lock().unwrap().insert("gen-1".into());
+    let before = runtime.host.lock().unwrap().snapshot.clone();
+    let error = runtime.publish_job_images("gen-1", unix_ms()).unwrap_err();
+    assert!(error.to_string().contains("another content"), "{error}");
+    assert!(runtime.host.lock().unwrap().snapshot == before);
+    fake.changed_images.lock().unwrap().clear();
+
+    runtime.publish_job_images("gen-1", unix_ms()).unwrap();
+    assert_eq!(current(), "gen-1");
+    assert!(!removed("gen-1"));
+    assert!(removed("gen-2"));
+    assert_eq!(image_calls(&fake, "originals"), [""; 0]);
+
+    runtime.publish_job_images("gen-3", unix_ms()).unwrap();
+    assert_eq!(current(), "gen-3");
+    assert_eq!(image_calls(&fake, "originals"), ["gen-2"]);
+
+    // Without its staged files an image can't come back. The current one stays,
+    // and the name stays bound to its content.
+    assert!(runtime.publish_job_images("gen-2", unix_ms()).is_err());
+    assert_eq!(current(), "gen-3");
+    assert!(removed("gen-2"));
+    runtime.publish_job_images("gen-1", unix_ms()).unwrap();
+    assert_eq!(current(), "gen-1");
+}
+
+#[test]
+fn going_back_to_an_image_that_jobs_still_use_leaves_it_to_them() {
+    let (runtime, fake, _storage) = managed();
+    runtime
+        .select_initial_job_images("gen-1", unix_ms())
+        .unwrap();
+    runtime.prepare_job_startup().unwrap();
+    runtime.recover().unwrap();
+    runtime.tick(unix_ms()).unwrap();
+    claim(&runtime, &claims(JOB));
+    let execution = runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].clone();
+    runtime.job_resources.prepare(&execution).unwrap();
+    runtime.publish_job_images("gen-2", unix_ms()).unwrap();
+    // This account came after the first image had been replaced.
+    let mut newcomer = claims(JOB2);
+    newcomer.sub = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+    claim(&runtime, &newcomer);
+
+    fake.fail_image_prepare.store(true, Ordering::SeqCst);
+    assert!(runtime.publish_job_images("gen-1", unix_ms()).is_err());
+    assert_eq!(image_calls(&fake, "remove"), [""; 0]);
+    assert!(runtime.host.lock().unwrap().snapshot.per_job.images["gen-2"].current);
+    runtime.job_resources.acquire(&execution).unwrap();
+
+    fake.fail_image_prepare.store(false, Ordering::SeqCst);
+    runtime.publish_job_images("gen-1", unix_ms()).unwrap();
+    assert_eq!(image_calls(&fake, "remove"), [""; 0]);
+    runtime.job_resources.acquire(&execution).unwrap();
+    let host = runtime.host.lock().unwrap();
+    let image = &host.snapshot.per_job.images["gen-1"];
+    assert!(image.current);
+    assert_eq!(image.accounts.values().collect::<Vec<_>>(), [&true, &true]);
+}
+
+#[test]
+fn the_originals_of_an_image_go_with_the_second_publication_after_it() {
     for old_helper in [false, true] {
         let (runtime, fake, _storage) = managed();
         fake.old_helper.store(old_helper, Ordering::SeqCst);
@@ -289,11 +381,17 @@ fn the_originals_of_an_image_go_after_the_last_account_has_its_copy() {
         runtime.publish_job_images("gen-2", unix_ms()).unwrap();
         assert_eq!(
             *fake.calls.lock().unwrap(),
+            ["publish:gen-2", "prepare:gen-2"]
+        );
+        fake.calls.lock().unwrap().clear();
+        runtime.publish_job_images("gen-3", unix_ms()).unwrap();
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
             [
-                "publish:gen-2",
-                "prepare:gen-2",
+                "publish:gen-3",
+                "prepare:gen-3",
                 "originals:gen-1",
-                "originals:gen-2"
+                "remove:gen-2"
             ]
         );
     }
@@ -302,12 +400,20 @@ fn the_originals_of_an_image_go_after_the_last_account_has_its_copy() {
 #[test]
 fn a_new_accounts_first_job_waits_while_the_staged_files_of_its_image_go() {
     let (runtime, fake, _storage) = managed();
+    runtime
+        .select_initial_job_images("gen-1", unix_ms())
+        .unwrap();
+    runtime.prepare_job_startup().unwrap();
+    runtime.recover().unwrap();
+    runtime.tick(unix_ms()).unwrap();
+    // This job keeps the image it was admitted with, and its account's copy of
+    // it is still to be made after two more publications.
+    claim(&runtime, &claims(JOB));
+    runtime.publish_job_images("gen-2", unix_ms()).unwrap();
     *fake.hang.lock().unwrap() = "originals";
-    let selecting = runtime.clone();
+    let publishing = runtime.clone();
     let publication = std::thread::spawn(move || {
-        selecting
-            .select_initial_job_images("gen-1", unix_ms())
-            .unwrap()
+        publishing.publish_job_images("gen-3", unix_ms()).unwrap();
     });
     let deadline = std::time::Instant::now() + STUCK;
     while !fake
@@ -320,11 +426,7 @@ fn a_new_accounts_first_job_waits_while_the_staged_files_of_its_image_go() {
         assert!(std::time::Instant::now() < deadline, "publication stuck");
         std::thread::yield_now();
     }
-    // The image is current already, and the helper holds its lock.
-    runtime.prepare_job_startup().unwrap();
-    runtime.recover().unwrap();
-    runtime.tick(unix_ms()).unwrap();
-    claim(&runtime, &claims(JOB));
+    // The helper holds the image's lock now.
     let execution = runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].clone();
     let preparing = runtime.clone();
     let (sent, prepared) = std::sync::mpsc::channel();

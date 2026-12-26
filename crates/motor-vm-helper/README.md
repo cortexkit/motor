@@ -97,6 +97,12 @@ lock file that its copies hold, and a removal is refused while they do. Tests:
 and `isolated_a_removal_leaves_an_image_that_is_being_copied`
 (`src/linux/images/tests.rs`).
 
+A removed image can be published again under its name from the same staged
+files. The helper deletes staged files only for an image that is published, or
+that it removed after a complete publication; `pins/<generation>.removed` records
+the latter. Test:
+`isolated_a_removed_image_comes_back_only_from_its_own_staged_files`.
+
 ## Stopping the service
 
 The unit uses `KillMode=mixed`, so SIGTERM reaches only the helper. It takes

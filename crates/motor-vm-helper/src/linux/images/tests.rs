@@ -360,6 +360,38 @@ mod root {
     }
 
     #[test]
+    fn isolated_a_removed_image_comes_back_only_from_its_own_staged_files() {
+        let scratch = root_scratch("motor-image-back");
+        let (staging, root) = small_stage(scratch.path());
+        let originals = staging.join("gen-1");
+        let ask = |op: Operation| handle_in(&staging, &root, op).map(|_| ());
+        let publish = || publish(&staging, &root, "gen-1", |_, _| Ok(()));
+        let remove = || {
+            ask(Operation::Remove("gen-1".into())).unwrap();
+            // The service deletes these files right after its answer.
+            std::fs::remove_dir_all(root.join(".gen-1.deleted")).unwrap();
+        };
+        publish().unwrap();
+        remove();
+        let rootfs = originals.join("rootfs.ext4");
+        std::fs::write(&rootfs, b"rootfs.ext5").unwrap();
+        assert!(publish().unwrap_err().0.contains("hash mismatch"));
+        assert!(!root.join("gen-1").exists());
+        std::fs::write(&rootfs, b"rootfs.ext4").unwrap();
+        publish().unwrap();
+        assert_eq!(published_generations(&root).unwrap(), ["gen-1"]);
+        remove();
+        // The host now gives it up for good.
+        ask(Operation::RemoveOriginals("gen-1".into())).unwrap();
+        assert!(!originals.exists());
+        let error = publish().unwrap_err().0;
+        assert!(
+            error.contains("staged files of image gen-1 are gone"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn isolated_readiness_lists_only_published_verified_generations() {
         let scratch = root_scratch("motor-image-readiness");
         let (staging, root) = small_stage(scratch.path());

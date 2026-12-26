@@ -26,8 +26,14 @@ pub struct Generation {
     pub artifacts_ready: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting: bool,
+    /// The published files are gone. While `pending` is set as well, they are
+    /// being made again from the staged files.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// The image that was current before the current one. Its staged files are
+    /// kept, so that it can be published again if the current one is bad.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previous: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -90,6 +96,10 @@ fn held(ledger: &Ledger, id: &str) -> bool {
 impl Host {
     /// Reserve the entire publication before the helper performs any image work.
     /// An interrupted publication remains pending and cannot be assigned.
+    ///
+    /// An image that was current before can be published again under its name if
+    /// its content is the same. One whose files are still there does not become
+    /// pending, because jobs may be using it.
     #[cfg(unix)]
     pub fn begin_image_publication(
         &mut self,
@@ -104,16 +114,25 @@ impl Host {
             "image publication requires per-job mode"
         );
         if let Some(previous) = self.snapshot.per_job.images.get(id) {
+            anyhow::ensure!(!previous.current, "generation is already current");
             anyhow::ensure!(
-                previous.pending && previous.manifest == manifest && !previous.deleting,
-                "generation identity already used"
+                !previous.deleting,
+                "generation is being deleted; retry in a few seconds"
             );
-        } else {
             anyhow::ensure!(
-                !self.snapshot.per_job.images.values().any(|g| g.pending),
-                "another image publication is pending"
+                previous.manifest == manifest,
+                "generation identity already used for another content"
             );
         }
+        anyhow::ensure!(
+            !self
+                .snapshot
+                .per_job
+                .images
+                .iter()
+                .any(|(other, g)| other != id && g.pending),
+            "another image publication is pending"
+        );
         let mut next = self.snapshot.clone();
         let generation = next.per_job.images.entry(id.into()).or_insert(Generation {
             manifest,
@@ -122,9 +141,14 @@ impl Host {
             artifacts_ready: false,
             deleting: false,
             removed: false,
+            previous: false,
             accounts: BTreeMap::new(),
             recovery_holders: BTreeMap::new(),
         });
+        if generation.removed && !generation.pending {
+            generation.pending = true;
+            generation.artifacts_ready = false;
+        }
         for disk in next.per_job.disks.values().filter(|d| !d.deleted) {
             generation.accounts.entry(disk.sub.clone()).or_insert(false);
         }
@@ -147,6 +171,21 @@ impl Host {
             .get_mut(account)
             .ok_or_else(|| anyhow::anyhow!("account copy has no reservation"))?;
         *ready = true;
+        self.save(next)?;
+        Ok(())
+    }
+
+    /// Notes an account's copy made by a publication. A job that ended during
+    /// the copy can have dropped its reservation; the copy is there all the same.
+    pub fn image_account_published(&mut self, id: &str, account: &str) -> anyhow::Result<()> {
+        let mut next = self.snapshot.clone();
+        let generation = next
+            .per_job
+            .images
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown generation"))?;
+        anyhow::ensure!(!generation.deleting, "generation being deleted");
+        generation.accounts.insert(account.into(), true);
         self.save(next)?;
         Ok(())
     }
@@ -175,7 +214,7 @@ impl Host {
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("unknown generation"))?;
         anyhow::ensure!(
-            generation.pending
+            (generation.pending || !(generation.removed || generation.current))
                 && generation.artifacts_ready
                 && !generation.deleting
                 && generation.accounts.values().all(|ready| *ready),
@@ -192,9 +231,11 @@ impl Host {
         );
         let mut next = self.snapshot.clone();
         for (key, generation) in next.per_job.images.iter_mut() {
+            generation.previous = generation.current && key != id;
             generation.current = key == id;
             if key == id {
                 generation.pending = false;
+                generation.removed = false;
             }
         }
         self.save(next)?;
@@ -254,7 +295,15 @@ impl Host {
             "publication is referenced"
         );
         let mut next = self.snapshot.clone();
-        next.per_job.images.remove(id);
+        let generation = next.per_job.images.get_mut(id).unwrap();
+        if generation.removed {
+            // It was published before: its name stays bound to its content.
+            generation.pending = false;
+            generation.artifacts_ready = true;
+            generation.accounts.clear();
+        } else {
+            next.per_job.images.remove(id);
+        }
         self.save(next)?;
         Ok(())
     }

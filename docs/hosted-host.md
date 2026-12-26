@@ -432,8 +432,35 @@ and tool prerequisites. No drain is needed. From the repository root:
    Publishing takes minutes, because the helper copies the image and then once
    more for each account. Builds start and end as usual meanwhile, on the
    previous image. The host deletes that image within seconds of its last use.
-   Once every account has its copy, the staged files of the generation under
-   `job-image-staging` are deleted too; nothing reads them again.
+   The staged files under `job-image-staging` stay for the current image and for
+   the one before it, several gigabytes each. Each publication deletes those of
+   older images.
+
+### Going back to the previous job image
+
+Publish the previous generation again with the command of step 4 above:
+
+```sh
+sudo env PYTHONPATH="$PWD/script/hosted-host" python3 - PREVIOUS_GENERATION <<'EOF'
+import sys
+from hosted_host import admin_exchange, render_json
+reply = admin_exchange({"op": "publish_job_images", "generation": sys.argv[1]}, timeout=3600)
+print(render_json(reply), end="")
+sys.exit(0 if reply.get("ok") is True else 1)
+EOF
+```
+
+No drain is needed. The replaced image becomes the previous one, so the same
+command also leads forward again. Running jobs keep the image they started with.
+
+This needs the staged files of that generation, unchanged. The host refuses a
+name whose content differs from what was published under it. The files of an
+image older than the previous one are deleted; put them back from a copy first:
+`sudo ls /var/lib/motor-vm/job-image-staging` shows what is there. `motor-host`
+and `motor-vm-helper` both need this version. With an older `motor-host`, a
+removed generation can't be published again under its name. Tests: `the_previous_image_can_be_published_again_until_a_third_one_replaces_it`
+and `going_back_to_an_image_that_jobs_still_use_leaves_it_to_them`
+(`crates/motor-host/src/server/job/tests/startup_tests.rs`).
 
 ### New per-job worktrees
 

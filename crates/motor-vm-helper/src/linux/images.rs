@@ -75,11 +75,17 @@ fn pinned(root: &Path, id: &str) -> Result<Manifest> {
         .map_err(|e| Error(e.to_string()))
 }
 
+/// Exists once this image was published completely and then removed. It proves
+/// afterwards that the staged files had served their purpose.
+fn removal_mark(root: &Path, id: &str) -> PathBuf {
+    root.join("pins").join(format!("{id}.removed"))
+}
+
 fn pin(staging: &Path, root: &Path, id: &str) -> Result<Manifest> {
     let pins = root.join("pins");
     directory(&pins)?;
     let path = pins.join(format!("{id}.json"));
-    // The staged files of a published image are deleted; its pin stays.
+    // The staged files of an older image are deleted; its pin stays.
     if path.try_exists()? && !staging.join(id).join("manifest.json").try_exists()? {
         return pinned(root, id);
     }
@@ -275,6 +281,10 @@ fn handle_in(staging: &Path, root: &Path, op: Operation) -> Result<Response> {
             account,
         } => prepare(root, generation, account)?,
         Operation::Remove(id) => {
+            // Before the image goes: a crash in between leaves it published.
+            if published(root, id).is_ok() {
+                super::vmm::durable_write(&removal_mark(root, id), b"")?;
+            }
             for (path, suffix) in [
                 (root.join(id), "deleted"),
                 (root.join(format!(".{id}.partial")), "aborted"),
@@ -340,9 +350,10 @@ fn published(root: &Path, id: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// Deletes the staged files of a published image. Nothing reads them again:
-/// an account's copy is made from the published image. A missing folder is a
-/// success, because an operator may have deleted it.
+/// Deletes the staged files of an image that is or was published. An account's
+/// copy is made from the published image, so only publishing it again would need
+/// them; the host asks only for images it no longer goes back to. A missing
+/// folder is a success, because an operator may have deleted it.
 fn remove_originals(staging: &Path, root: &Path, id: &str) -> Result<()> {
     let originals = staging.join(id);
     match std::fs::symlink_metadata(&originals) {
@@ -352,8 +363,11 @@ fn remove_originals(staging: &Path, root: &Path, id: &str) -> Result<()> {
     }
     // This also proves that no part of the path is a link.
     directory(&originals)?;
-    published(root, id)
-        .map_err(|error| Error(format!("originals of an unpublished image stay: {error}")))?;
+    let removed = !root.join(id).try_exists()? && removal_mark(root, id).try_exists()?;
+    if !removed {
+        published(root, id)
+            .map_err(|error| Error(format!("originals of an unpublished image stay: {error}")))?;
+    }
     let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
     if mounts
         .lines()
@@ -436,6 +450,12 @@ fn publish(
             return Err(Error("generation identities cannot be reused".into()));
         }
         return Ok(());
+    }
+    if !source.join("manifest.json").try_exists()? {
+        return Err(Error(format!(
+            "the staged files of image {id} are gone; put them back into {}",
+            source.display()
+        )));
     }
     // Verify every source before writing any destination. Provisioning changes
     // only the private toolchain copy; the source pins remain the rollout input.

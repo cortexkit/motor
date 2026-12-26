@@ -98,7 +98,8 @@ pub enum Operation {
         account: String,
     },
     Remove(String),
-    /// Deletes the staged files a published image was made from.
+    /// Deletes the staged files that a published or since removed image was made
+    /// from.
     RemoveOriginals(String),
 }
 

@@ -93,20 +93,27 @@ impl Images {
         Ok(())
     }
 
+    /// Makes an image current. An image that was current before goes through the
+    /// same steps, so going back to it is a publication too.
     pub fn publish(&self, id: &str, now_ms: u64) -> Result<()> {
         let operation = self.operation(id);
         let _operation = operation.lock().expect("image operation");
         let manifest = self.control.inspect_job_images(id)?;
-        self.host
-            .lock()
-            .expect("host lock")
-            .begin_image_publication(id, manifest.clone(), now_ms)?;
+        // Jobs may still run on an earlier image whose files were never deleted.
+        // It only gets the account copies it lacks.
+        let in_use = {
+            let mut host = self.host.lock().expect("host lock");
+            host.begin_image_publication(id, manifest.clone(), now_ms)?;
+            !host.snapshot.per_job.images[id].pending
+        };
         let result = (|| -> Result<()> {
             self.control.publish_job_images(id)?;
-            self.host
-                .lock()
-                .expect("host lock")
-                .image_artifacts_ready(id)?;
+            if !in_use {
+                self.host
+                    .lock()
+                    .expect("host lock")
+                    .image_artifacts_ready(id)?;
+            }
             loop {
                 let missing = {
                     let mut host = self.host.lock().expect("host lock");
@@ -123,7 +130,7 @@ impl Images {
                     self.host
                         .lock()
                         .expect("host lock")
-                        .image_account_ready(id, &account)?;
+                        .image_account_published(id, &account)?;
                 }
                 let mut host = self.host.lock().expect("host lock");
                 if host
@@ -148,7 +155,8 @@ impl Images {
             // A timed-out helper may still be copying. Its image lock refuses
             // removal until that work ends. Whenever removal fails, retain the
             // reservation so claims cannot reuse space still needed by cleanup.
-            if self.control.remove_job_images(id).is_ok() {
+            // An image that jobs may be using is never removed here.
+            if !in_use && self.control.remove_job_images(id).is_ok() {
                 self.host
                     .lock()
                     .expect("host lock")
@@ -162,12 +170,13 @@ impl Images {
         Ok(())
     }
 
-    /// Asks the helper to delete the staged files of every image that is
-    /// published completely; a publication leaves gigabytes there. They are
-    /// only leftovers, so a failure is logged and the next publication tries
-    /// again. A helper too old to know the request refuses it.
+    /// Asks the helper to delete the staged files of images older than the
+    /// current and the previous one; each image leaves gigabytes there. Those of
+    /// the last two stay, because going back to an image needs them. A failure
+    /// is logged and the next publication tries again. A helper too old to know
+    /// the request refuses it.
     fn remove_originals(&self) {
-        let published: Vec<_> = self
+        let outdated: Vec<_> = self
             .host
             .lock()
             .expect("host lock")
@@ -175,10 +184,10 @@ impl Images {
             .per_job
             .images
             .iter()
-            .filter(|(_, image)| !image.pending && !image.deleting && !image.removed)
+            .filter(|(_, image)| !image.pending && !image.current && !image.previous)
             .map(|(id, _)| id.clone())
             .collect();
-        for id in published {
+        for id in outdated {
             // The helper refuses a second operation on an image instead of
             // waiting, and a new account's first job may ask for its copy now.
             let operation = self.operation(&id);

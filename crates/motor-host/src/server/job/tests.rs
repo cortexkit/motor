@@ -85,6 +85,11 @@ struct Fake {
     workspace_free: Mutex<Option<u64>>,
     slice_headroom_mib: Mutex<Option<u64>>,
     fail_ensure: AtomicBool,
+    fail_image_prepare: AtomicBool,
+    /// Images whose staged files now have another content.
+    changed_images: Mutex<BTreeSet<String>>,
+    published_images: Mutex<BTreeSet<String>>,
+    deleted_originals: Mutex<BTreeSet<String>>,
     ensured_caps: Mutex<Vec<u64>>,
     workspace_grant_selectors: Mutex<Vec<Option<String>>>,
     job_starts: Mutex<Vec<motor_vm_helper::job::Start>>,
@@ -210,13 +215,17 @@ impl Control for Fake {
             .clone()
             .context("helper does not support per-job readiness")
     }
-    fn inspect_job_images(&self, _: &str) -> Result<motor_vm_helper::images::Manifest> {
+    fn inspect_job_images(&self, generation: &str) -> Result<motor_vm_helper::images::Manifest> {
         let artifact = motor_vm_helper::images::Artifact {
             bytes: 4096,
             sha256: "a".repeat(64),
         };
+        let mut kernel = artifact.clone();
+        if self.changed_images.lock().unwrap().contains(generation) {
+            kernel.sha256 = "b".repeat(64);
+        }
         Ok(motor_vm_helper::images::Manifest {
-            kernel: artifact.clone(),
+            kernel,
             rootfs: artifact.clone(),
             toolchain: artifact,
             hello: hello(),
@@ -230,6 +239,13 @@ impl Control for Fake {
             .unwrap()
             .push(format!("publish:{generation}"));
         self.wait("publish");
+        let mut published = self.published_images.lock().unwrap();
+        ensure!(
+            published.contains(generation)
+                || !self.deleted_originals.lock().unwrap().contains(generation),
+            "the staged files of image {generation} are gone"
+        );
+        published.insert(generation.into());
         Ok(())
     }
     fn prepare_job_images(&self, generation: &str, _: &str) -> Result<()> {
@@ -238,6 +254,10 @@ impl Control for Fake {
             .lock()
             .unwrap()
             .push(format!("prepare:{generation}"));
+        ensure!(
+            !self.fail_image_prepare.load(Ordering::SeqCst),
+            "image copy failed"
+        );
         Ok(())
     }
     fn remove_job_images(&self, generation: &str) -> Result<()> {
@@ -250,6 +270,7 @@ impl Control for Fake {
             !self.fail_image_removal.load(Ordering::SeqCst),
             "image removal failed"
         );
+        self.published_images.lock().unwrap().remove(generation);
         Ok(())
     }
     fn remove_job_image_originals(&self, generation: &str) -> Result<()> {
@@ -263,6 +284,10 @@ impl Control for Fake {
             !self.old_helper.load(Ordering::SeqCst),
             "unknown variant `remove_job_image_originals`"
         );
+        self.deleted_originals
+            .lock()
+            .unwrap()
+            .insert(generation.into());
         Ok(())
     }
     fn host_available_mib(&self) -> anyhow::Result<u64> {
@@ -1956,6 +1981,7 @@ async fn slow_first_account_copy_is_outside_boot_clock_and_not_adoptable() {
             artifacts_ready: true,
             deleting: false,
             removed: false,
+            previous: false,
             accounts: BTreeMap::new(),
             recovery_holders: BTreeMap::new(),
         },
