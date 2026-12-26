@@ -413,7 +413,10 @@ fn an_account_that_is_not_enabled_is_not_called_available() {
         let mut cache = HealthCache::default();
         cache.update(Some(true), now);
         cache.account = Some(account_health(check, enabled));
-        cache.report(now).detail.unwrap()
+        let report = cache.report(now);
+        // Only the words change. An update is taken back if the status does.
+        assert_eq!(report.status, HealthStatus::Ok);
+        report.detail.unwrap()
     };
     let detail = report(Some(false));
     let reason = "linux: unavailable (this account isn't enabled for Remote Builds; \
@@ -439,6 +442,8 @@ fn a_locked_vault_asks_for_the_password_and_not_for_a_sign_in() {
     };
     cache.account = Some(account_health(check, None));
     let report = cache.report(now);
+    // An update that nobody watches is taken back if the module isn't ok after it.
+    assert_eq!(report.status, HealthStatus::Ok);
     let (detail, summary) = (report.detail.unwrap(), report.summary.unwrap());
     for text in [&detail, &summary] {
         assert!(
