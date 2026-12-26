@@ -458,22 +458,16 @@ async fn delayed_start_still_refuses_never_started_or_revoked_lease() {
         let mut host = runtime.host.lock().unwrap();
         host.event_observed(JOB, &event(JOB, 3, TenantEventKind::Terminal), 300, true)
             .unwrap();
+        drop(host);
         if started {
-            assert!(host
-                .finish_request_at(
-                    &crate::billing::Request {
-                        path: "/v1/hosts/test/heartbeat".into(),
-                        body: vec![],
-                        created_ms: 310,
-                        job: None,
-                    },
-                    200,
-                    &json!({"ignored":[JOB]}),
-                    320,
-                )
-                .unwrap());
-            assert_eq!(host.snapshot.leases[JOB].refusal, Some(Refusal::Auth));
+            withdraw(&runtime, true, 320);
         }
+        let mut host = runtime.host.lock().unwrap();
+        assert_eq!(
+            host.snapshot.leases[JOB].refusal,
+            started.then_some(Refusal::Auth)
+        );
+        assert!(!host.snapshot.leases[JOB].ignored);
         let error = host.job_started(JOB, 330).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<crate::state::Error>(),
@@ -1806,7 +1800,7 @@ fn a_withdrawn_job_gets_no_vm_and_no_run_connection() {
 /// long. The server had stored its output and result by then.
 #[tokio::test]
 async fn the_output_and_result_of_a_finished_job_survive_that_the_broker_ignores_it() {
-    for revoked in [false, true] {
+    for (revoked, lifecycle_first) in [(false, false), (true, false), (false, true)] {
         let (runtime, fake, _) = fixture();
         let c = claims(JOB);
         let id = claim(&runtime, &c);
@@ -1816,6 +1810,25 @@ async fn the_output_and_result_of_a_finished_job_survive_that_the_broker_ignores
             host.begin_job_boot_at(JOB, now).unwrap().unwrap();
             host.job_runner_hello(JOB).unwrap();
             host.delivered(id).unwrap();
+        }
+        if lifecycle_first {
+            // While the output stream was cut off, the lifecycle channel
+            // reported the whole run and the broker stopped counting it.
+            let mut host = runtime.host.lock().unwrap();
+            for (seq, kind) in [
+                TenantEventKind::Admitted,
+                TenantEventKind::Started,
+                TenantEventKind::Terminal,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                host.event_observed(JOB, &event(JOB, seq as u64 + 1, kind), now, true)
+                    .unwrap();
+            }
+            assert_eq!(host.snapshot.leases[JOB].state, LeaseState::Ended);
+            drop(host);
+            withdraw(&runtime, false, now);
         }
         let output = [("aGVsbG8K", 1), ("AP8AZG9uZQ==", 2)]
             .map(|(bytes, seq)| json!({"type":"output","seq":seq,"stream":"stdout","bytes":bytes}));

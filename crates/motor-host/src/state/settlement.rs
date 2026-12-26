@@ -190,8 +190,9 @@ impl Host {
             // Lifecycle events and replay frames use separate connections. A
             // lifecycle terminal can end the lease before replay delivers the
             // Started we already observed. Keep it in replay without reopening
-            // the lease or changing the lifecycle's billing observation.
-            if lease.refusal.is_none()
+            // the lease or changing the lifecycle's billing observation. A
+            // decision to ignore the run doesn't revoke access to its output.
+            if (lease.refusal.is_none() || lease.ignored)
                 && lease.started_at_ms.is_some()
                 && next.billing.get(job).is_some_and(|b| {
                     b.ended_observed_ms.is_some() && b.terminal.is_none() && !b.host_settled
