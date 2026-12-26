@@ -214,8 +214,8 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   lease body and queue key, so the job keeps its age. The queue-wait clock runs
   during the outage, also if it stood still for a busy checkout before, and the end
   of the limit ends the job as `unreachable`. Meanwhile the wait text is
-  `CortexKit (can't be reached since HH:MM UTC)`, and the final detail names the
-  same time. If the broker had booked a server and its reply was lost, it gives the
+  `CortexKit (can't be reached since HH:MM UTC)`, which `ck motor run` prints too,
+  and the final detail names the same time. If the broker had booked a server and its reply was lost, it gives the
   booking up after a while, because the server heard nothing of the job. The job
   then gets a new booking under the same queue key, and that doesn't count as a
   failed attempt at a server. Tests:
@@ -223,7 +223,9 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   `a_job_in_line_outlasts_a_booking_that_the_broker_gave_up`,
   `an_outage_ends_a_job_in_line_only_with_its_queue_limit`,
   `broker_500_outage_exhausts_sixty_second_bound`
-  (`crates/motor-module/src/hosted/tests/broker_outage.rs`).
+  (`crates/motor-module/src/hosted/tests/broker_outage.rs`),
+  `run_shows_an_outage_and_afterwards_the_wait_for_a_server_again`
+  (`crates/motor-module/src/cli/queue_tests.rs`).
 - A granted server that can't be reached, for example because its agent restarts,
   is tried again under the same lease after 1, 2 and then every 4 seconds. The
   queue-wait clock runs meanwhile. Nothing has been sent to the server then, not

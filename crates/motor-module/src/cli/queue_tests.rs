@@ -502,3 +502,92 @@ async fn a_job_that_finishes_promptly_reads_no_status_and_prints_nothing_new() {
     assert!(!err.contains("queued:"), "{err}");
     assert!(!err.contains("started"), "{err}");
 }
+
+type Records = mpsc::UnboundedReceiver<Result<Vec<u8>, StreamFailure>>;
+
+/// A ck-motor whose job waits for one thing after the other.
+struct WaitingClient {
+    records: std::sync::Mutex<Option<Records>>,
+    waits: std::sync::Mutex<std::collections::VecDeque<String>>,
+}
+
+#[async_trait]
+impl ExecClient for WaitingClient {
+    async fn run(&self, _: &RunRequest) -> Result<Box<dyn RecordStream>, SubmitError> {
+        let records = self.records.lock().unwrap().take().unwrap();
+        Ok(Box::new(QueuedStream(records)))
+    }
+    async fn attach(&self, _: Uuid, _: &str) -> Result<Box<dyn RecordStream>, SubmitError> {
+        unreachable!()
+    }
+    async fn status(&self, id: Uuid, _: &str) -> Result<JobStatusReply, SubmitError> {
+        let mut waits = self.waits.lock().unwrap();
+        let waiting = match waits.len() {
+            1 => waits[0].clone(),
+            _ => waits.pop_front().unwrap(),
+        };
+        let mut reply = queued(id, id);
+        reply.blocker = None;
+        reply.waiting_on = Some(waiting);
+        Ok(reply)
+    }
+    async fn cancel(&self, _: Uuid, _: Option<&str>) -> Result<(), String> {
+        unreachable!()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_shows_an_outage_and_afterwards_the_wait_for_a_server_again() {
+    let free_server = crate::hosted::LEASE_WAIT_LABEL.to_owned();
+    let outage = format!(
+        "{} since 12:00 UTC)",
+        crate::hosted::outage::UNREACHABLE_LABEL
+    );
+    let (tx, records) = mpsc::unbounded_channel();
+    let client = WaitingClient {
+        records: std::sync::Mutex::new(Some(records)),
+        waits: std::sync::Mutex::new(
+            [&free_server, &outage, &outage, &free_server]
+                .map(Clone::clone)
+                .into(),
+        ),
+    };
+    let id = Uuid::now_v7();
+    tokio::spawn(async move {
+        let send = |value| tx.send(Ok(serde_json::to_vec(&value).unwrap())).unwrap();
+        let waiting = Progress::new(ProgressPhase::PlacementWait, 0, None).unwrap();
+        let mut first = serde_json::json!(StreamRecord::Progress(waiting.with_job_id(id)));
+        first["hosted"] = serde_json::json!(crate::HostedJobState::default());
+        first["direct_job"] = serde_json::json!({"job_id":id,"secret":"private"});
+        send(first);
+        // Status is read after 5, 7, 9 and 11 seconds.
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        send(serde_json::json!(StreamRecord::Terminal(
+            TerminalRecord::new(id, Outcome::Exit { code: 0 }, 0, 0, 0),
+        )));
+    });
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-outage-line");
+    let directory = prepare_default_secret_directory_under(scratch.path()).unwrap();
+    let request = RunRequest::new("/nowhere", "/nowhere", "/nowhere", "true");
+    let (_tx, mut interrupts) = mpsc::channel(1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = drive_run_with_secret_directory(
+        &client,
+        &request,
+        (None, None),
+        Some(directory),
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    )
+    .await;
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, 0, "{err}");
+    let shown: Vec<_> = err
+        .lines()
+        .filter(|line| line.contains("queued:"))
+        .collect();
+    let wait = format!("ck motor run: queued: waiting for {free_server}");
+    let unreachable = format!("ck motor run: queued: waiting for {outage}");
+    assert_eq!(shown, [&wait, &unreachable, &wait]);
+}
