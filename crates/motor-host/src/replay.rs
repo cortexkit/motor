@@ -315,8 +315,8 @@ struct Costs {
     index_encodings: std::cell::Cell<usize>,
     file_scans: std::cell::Cell<usize>,
     cursor_reads: std::cell::Cell<usize>,
-    /// Waits for the disk while storing frames.
-    syncs: std::cell::Cell<usize>,
+    /// What storing frames did to the disk, in order, such as `sync index`.
+    disk_steps: std::cell::RefCell<Vec<String>>,
 }
 
 fn name(value: &str) -> Result<CString> {
@@ -787,14 +787,16 @@ impl Store {
     }
     #[cfg(test)]
     pub(crate) fn syncs(&self) -> usize {
-        self.costs.syncs.get()
+        let steps = self.costs.disk_steps.borrow();
+        steps.iter().filter(|s| s.starts_with("sync ")).count()
     }
     #[cfg(test)]
-    fn count_sync(&self) {
-        self.costs.syncs.set(self.costs.syncs.get() + 1);
+    fn note_step(&self, step: &str, file: &str) {
+        let step = format!("{step} {file}");
+        self.costs.disk_steps.borrow_mut().push(step);
     }
     #[cfg(not(test))]
-    fn count_sync(&self) {}
+    fn note_step(&self, _step: &str, _file: &str) {}
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
@@ -995,9 +997,9 @@ impl Store {
     /// Waits until the batch's files are safe, then publishes them.
     fn commit_batch(&mut self) -> Result<()> {
         let batch = self.batch.replace(Batch::default()).unwrap_or_default();
-        for file in batch.files.values() {
+        for (name, file) in &batch.files {
             file.sync_all()?;
-            self.count_sync();
+            self.note_step("sync", name);
         }
         if let Some(index) = batch.index {
             self.write_index(&index)?;
@@ -1500,19 +1502,21 @@ impl Store {
         Ok((encoded, evicted))
     }
     fn write_piece(&mut self, piece: &Piece, bytes: &[u8]) -> Result<()> {
-        let mut file = open(&self.directory, &piece.name(), libc::O_RDWR | libc::O_CREAT)?;
+        let name = piece.name();
+        let mut file = open(&self.directory, &name, libc::O_RDWR | libc::O_CREAT)?;
         file.set_len(piece.offset)?;
         file.seek(SeekFrom::Start(piece.offset))?;
         file.write_all(bytes)?;
         // XFS can reserve speculative extents past EOF while appending. Trim
         // those too: admission promises allocated blocks, not just file lengths.
         file.set_len(piece.offset + piece.len)?;
+        self.note_step("write", &name);
         if let Some(batch) = &mut self.batch {
-            batch.files.entry(piece.name()).or_insert(file);
+            batch.files.entry(name).or_insert(file);
             return Ok(());
         }
         file.sync_all()?;
-        self.count_sync();
+        self.note_step("sync", &name);
         Ok(())
     }
     fn commit(&self, next: &Index) -> Result<()> {
@@ -1528,7 +1532,7 @@ impl Store {
         file.write_all(encoded)?;
         file.set_len(encoded.len() as u64)?;
         file.sync_all()?;
-        self.count_sync();
+        self.note_step("sync", "index");
         #[cfg(test)]
         if self.crash_before_index {
             unsafe {
@@ -1542,8 +1546,9 @@ impl Store {
         if unsafe { libc::renameat(fd, temporary.as_ptr(), fd, target.as_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        self.note_step("publish", "index");
         self.directory.sync_all()?;
-        self.count_sync();
+        self.note_step("sync", "directory");
         Ok(())
     }
 }
@@ -1808,6 +1813,40 @@ mod tests {
         frame(json!({"type":"return_chunk","seq":seq,"path_index":path,"data":data}))
     }
 
+    const FIRST: &str = "chunk-0000000000000000";
+    const SECOND: &str = "chunk-0000000000000001";
+    /// The steps that make an index the current one.
+    const COMMIT: [&str; 3] = ["sync index", "publish index", "sync directory"];
+
+    /// The steps since the last call.
+    fn disk_steps(store: &Store) -> Vec<String> {
+        store.costs.disk_steps.take()
+    }
+
+    // A kill cannot show this order: it loses nothing that a process wrote, so
+    // an index published before its chunks were synced would look the same.
+    #[test]
+    fn every_file_of_the_chunks_is_synced_before_the_one_index_that_names_them() {
+        let root = scratch();
+        let mut store = Store::open(root.path(), JOB).unwrap();
+        // The second chunk goes on into a second file.
+        let data = "YWJj".repeat(700_000 / 3);
+        let frames = [chunk(1, 0, &data), chunk(2, 0, &data)];
+        disk_steps(&store);
+        store
+            .append_chunks(frames.iter().map(Vec::as_slice))
+            .unwrap();
+        let mut expected = vec![
+            format!("write {FIRST}"),
+            format!("write {FIRST}"),
+            format!("write {SECOND}"),
+            format!("sync {FIRST}"),
+            format!("sync {SECOND}"),
+        ];
+        expected.extend(COMMIT.map(str::to_owned));
+        assert_eq!(disk_steps(&store), expected);
+    }
+
     #[test]
     fn chunks_stored_together_wait_for_the_disk_once_and_leave_the_same_replay() {
         let roots = [scratch(), scratch()];
@@ -1855,9 +1894,19 @@ mod tests {
             let mut store = Store::open(root.path(), JOB).unwrap();
             store.set_return_limit(8).unwrap();
             if together {
+                disk_steps(&store);
                 store
                     .append_chunks(frames.iter().map(Vec::as_slice))
                     .unwrap();
+                // The index without the dropped chunk is safe before the last
+                // chunk overwrites that chunk's bytes.
+                let mut expected = vec![format!("write {FIRST}"); 2];
+                expected.push(format!("sync {FIRST}"));
+                expected.extend(COMMIT.map(str::to_owned));
+                expected.push(format!("write {FIRST}"));
+                expected.push(format!("sync {FIRST}"));
+                expected.extend(COMMIT.map(str::to_owned));
+                assert_eq!(disk_steps(&store), expected);
             } else {
                 for bytes in &frames {
                     store.append(bytes).unwrap();
