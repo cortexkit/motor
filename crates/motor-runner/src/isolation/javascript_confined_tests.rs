@@ -427,7 +427,12 @@ fn a_mapped_checkout_is_installed_at_the_callers_path_behind_the_walls() {
             .iter()
             .filter_map(|argument| argument.strip_prefix("--property=TemporaryFileSystem="))
             .collect();
-        for folder in [state.to_str().unwrap(), "/run", "/root"] {
+        for folder in [
+            state.to_str().unwrap(),
+            "/run",
+            "/root",
+            "/var/lib/motor-boat",
+        ] {
             if Path::new(folder).is_dir() {
                 assert!(
                     hidden.contains(&&*format!("{folder}:ro")),
@@ -603,6 +608,38 @@ fn not_roots(path: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[test]
+#[ignore = "requires root and motor-setup in a job VM; see motor-runner README"]
+fn hosted_confined_installer_leaves_no_shared_memory() {
+    let segments = || {
+        let text = fs::read_to_string("/proc/sysvipc/shm").unwrap();
+        text.lines().count()
+    };
+    let f = Fixture::new();
+    let config = machine_config(&f);
+    let bin = f.scratch.join("memory-bin");
+    fs::create_dir(&bin).unwrap();
+    let probe = r#"#!/usr/bin/python3
+import ctypes, sys
+if sys.argv[1:] == ["--version"]:
+    print("memory-v1")
+    sys.exit()
+# A new private segment of one page, which nobody removes.
+segment = ctypes.CDLL(None, use_errno=True).shmget(0, 4096, 0o1600)
+open("node_modules/segment", "w").write(str(segment))
+"#;
+    crate::test_helpers::write_test_executable(&bin.join("bun"), probe.as_bytes()).unwrap();
+    write(&f, "package.json", "{}");
+    write(&f, "bun.lock", "lock");
+    let tree = tracked_tree(&f.workspace);
+    let tools = JavascriptTools::at(ToolchainRole::Tenant, &bin, &bin);
+    let before = segments();
+    assert_eq!(install(&f, &config, &tools, &tree), [] as [String; 0]);
+    let segment = fs::read_to_string(f.workspace.join("node_modules/segment")).unwrap();
+    assert_ne!(segment, "-1", "the installer got its segment");
+    assert_eq!(segments(), before);
 }
 
 /// Takes the place of a package manager that a repository talked into running

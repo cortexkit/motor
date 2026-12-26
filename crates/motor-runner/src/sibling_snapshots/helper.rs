@@ -158,7 +158,7 @@ pub(crate) struct Confinement {
 
 /// What a confined unit may not do, whichever command it runs. `AF_VSOCK` is
 /// missing from the address families, because the server listens there.
-const CONFINED_PROPERTIES: [&str; 14] = [
+const CONFINED_PROPERTIES: [&str; 15] = [
     "--property=NoNewPrivileges=yes",
     "--property=CapabilityBoundingSet=",
     "--property=RestrictSUIDSGID=yes",
@@ -175,6 +175,8 @@ const CONFINED_PROPERTIES: [&str; 14] = [
     "--property=ProtectProc=invisible",
     "--property=PrivateTmp=yes",
     "--property=PrivateDevices=yes",
+    // System V shared memory would outlive the unit.
+    "--property=PrivateIPC=yes",
     // PrivateDevices keeps the machine's own /dev/shm, which jobs' units and
     // the runner use too.
     "--property=TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=64m",

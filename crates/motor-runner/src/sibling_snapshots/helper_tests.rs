@@ -322,6 +322,7 @@ fn confined_helper_gets_its_account_its_walls_and_only_named_variables() {
         "--property=NoNewPrivileges=yes".into(),
         "--property=CapabilityBoundingSet=".into(),
         "--property=ProtectSystem=strict".into(),
+        "--property=PrivateIPC=yes".into(),
         "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK".into(),
         "--property=UnsetEnvironment=PROVIDER_TOKEN PROVIDER_ID".into(),
         format!(
