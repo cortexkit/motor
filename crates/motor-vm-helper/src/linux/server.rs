@@ -293,6 +293,9 @@ pub(crate) fn connection_loop<M: crate::Machine>(
                         super::images::finish_remove(&generation)?;
                         return Ok(response);
                     }
+                    Request::RemoveJobImageOriginals { generation } => {
+                        crate::images::Operation::RemoveOriginals(generation)
+                    }
                     Request::PublishJobImages { generation } => {
                         crate::images::Operation::Publish(generation)
                     }

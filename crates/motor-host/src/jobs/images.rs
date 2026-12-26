@@ -157,8 +157,32 @@ impl Images {
             return Err(error);
         }
         drop(_operation);
+        self.remove_originals();
         self.gc()?;
         Ok(())
+    }
+
+    /// Asks the helper to delete the staged files of every image that is
+    /// published completely; a publication leaves gigabytes there. They are
+    /// only leftovers, so a failure is logged and the next publication tries
+    /// again. A helper too old to know the request refuses it.
+    fn remove_originals(&self) {
+        let published: Vec<_> = self
+            .host
+            .lock()
+            .expect("host lock")
+            .snapshot
+            .per_job
+            .images
+            .iter()
+            .filter(|(_, image)| !image.pending && !image.deleting && !image.removed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in published {
+            if let Err(error) = self.control.remove_job_image_originals(&id) {
+                tracing::warn!(generation = id, detail = %format!("{error:#}"), "job_image_originals_kept");
+            }
+        }
     }
 
     /// Deletes every image that is neither current nor held by a job. It skips

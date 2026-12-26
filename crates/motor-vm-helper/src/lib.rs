@@ -53,6 +53,9 @@ pub enum Request {
     RemoveJobImages {
         generation: String,
     },
+    RemoveJobImageOriginals {
+        generation: String,
+    },
     StartJob {
         #[serde(default)]
         kind: job::VmKind,
@@ -260,6 +263,9 @@ impl<M: Machine> Helper<M> {
             Request::RemoveJobImages { generation } => {
                 self.machine.images(images::Operation::Remove(generation))
             }
+            Request::RemoveJobImageOriginals { generation } => self
+                .machine
+                .images(images::Operation::RemoveOriginals(generation)),
             Request::StartJob {
                 kind,
                 job_id,

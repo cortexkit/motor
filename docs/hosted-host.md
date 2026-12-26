@@ -432,6 +432,8 @@ and tool prerequisites. No drain is needed. From the repository root:
    Publishing takes minutes, because the helper copies the image and then once
    more for each account. Builds start and end as usual meanwhile, on the
    previous image. The host deletes that image within seconds of its last use.
+   Once every account has its copy, the staged files of the generation under
+   `job-image-staging` are deleted too; nothing reads them again.
 
 ### New per-job worktrees
 

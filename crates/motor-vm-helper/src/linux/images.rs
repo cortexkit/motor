@@ -69,14 +69,23 @@ fn manifest(root: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
+fn pinned(root: &Path, id: &str) -> Result<Manifest> {
+    let path = root.join("pins").join(format!("{id}.json"));
+    serde_json::from_reader(BufReader::new(fs::trusted_file(&path)?))
+        .map_err(|e| Error(e.to_string()))
+}
+
 fn pin(staging: &Path, root: &Path, id: &str) -> Result<Manifest> {
-    let staged = manifest(&staging.join(id))?;
     let pins = root.join("pins");
     directory(&pins)?;
     let path = pins.join(format!("{id}.json"));
+    // The staged files of a published image are deleted; its pin stays.
+    if path.try_exists()? && !staging.join(id).join("manifest.json").try_exists()? {
+        return pinned(root, id);
+    }
+    let staged = manifest(&staging.join(id))?;
     if path.try_exists()? {
-        let previous: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(&path)?))
-            .map_err(|e| Error(e.to_string()))?;
+        let previous = pinned(root, id)?;
         if previous != staged {
             return Err(Error("pinned generation manifest changed".into()));
         }
@@ -246,7 +255,10 @@ pub fn handle(op: Operation) -> Result<Response> {
 
 fn handle_in(staging: &Path, root: &Path, op: Operation) -> Result<Response> {
     let id = match &op {
-        Operation::Inspect(id) | Operation::Publish(id) | Operation::Remove(id) => id,
+        Operation::Inspect(id)
+        | Operation::Publish(id)
+        | Operation::Remove(id)
+        | Operation::RemoveOriginals(id) => id,
         Operation::Prepare { generation, .. } => generation,
         Operation::Readiness { .. } => unreachable!(),
     };
@@ -282,9 +294,77 @@ fn handle_in(staging: &Path, root: &Path, op: Operation) -> Result<Response> {
             }
             File::open(root)?.sync_all()?;
         }
+        Operation::RemoveOriginals(id) => remove_originals(staging, root, id)?,
         Operation::Inspect(_) | Operation::Readiness { .. } => unreachable!(),
     }
     Ok(Response::new(Reply::Ok))
+}
+
+fn artifacts(manifest: &Manifest) -> [(&'static str, &Artifact); 3] {
+    [
+        ("kernel", &manifest.kernel),
+        ("rootfs.ext4", &manifest.rootfs),
+        ("toolchain.ext4", &manifest.toolchain),
+    ]
+}
+
+/// The manifest of a published image, once every check short of reading its
+/// files in full has passed.
+fn published(root: &Path, id: &str) -> Result<Manifest> {
+    let image = root.join(id);
+    let manifest = manifest(&image)?;
+    let source: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(
+        &image.join("source.json"),
+    )?))
+    .map_err(|e| Error(e.to_string()))?;
+    source.validate()?;
+    if source != pinned(root, id)?
+        || source.kernel != manifest.kernel
+        || source.rootfs != manifest.rootfs
+        || source.hello != manifest.hello
+        || source.guest_init != manifest.guest_init
+    {
+        return Err(Error("published generation does not match its pins".into()));
+    }
+    for (name, artifact) in artifacts(&manifest) {
+        let metadata = fs::trusted_file(&image.join(name))?.metadata()?;
+        if metadata.mode() & 0o222 != 0 || metadata.mode() & 0o004 == 0 {
+            return Err(Error(
+                "published image is not sealed for jailed VMMs".into(),
+            ));
+        }
+        if metadata.len() != artifact.bytes {
+            return Err(Error("published image has the wrong size".into()));
+        }
+    }
+    Ok(manifest)
+}
+
+/// Deletes the staged files of a published image. Nothing reads them again:
+/// an account's copy is made from the published image. A missing folder is a
+/// success, because an operator may have deleted it.
+fn remove_originals(staging: &Path, root: &Path, id: &str) -> Result<()> {
+    let originals = staging.join(id);
+    match std::fs::symlink_metadata(&originals) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    // This also proves that no part of the path is a link.
+    directory(&originals)?;
+    published(root, id)
+        .map_err(|error| Error(format!("originals of an unpublished image stay: {error}")))?;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    if mounts
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(4))
+        .any(|p| Path::new(p).starts_with(&originals))
+    {
+        return Err(Error("image originals are still mounted".into()));
+    }
+    std::fs::remove_dir_all(&originals)?;
+    File::open(staging)?.sync_all()?;
+    Ok(())
 }
 
 fn published_generations(root: &Path) -> Result<Vec<String>> {
@@ -303,35 +383,9 @@ fn published_generations(root: &Path) -> Result<Vec<String>> {
         }
         let verified = (|| -> Result<()> {
             let _lock = lock(root, &id)?;
-            let manifest = manifest(&entry.path())?;
-            let source: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(
-                &entry.path().join("source.json"),
-            )?))
-            .map_err(|e| Error(e.to_string()))?;
-            let pinned: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(
-                &root.join("pins").join(format!("{id}.json")),
-            )?))
-            .map_err(|e| Error(e.to_string()))?;
-            source.validate()?;
-            if source != pinned
-                || source.kernel != manifest.kernel
-                || source.rootfs != manifest.rootfs
-                || source.hello != manifest.hello
-                || source.guest_init != manifest.guest_init
-            {
-                return Err(Error("published generation does not match its pins".into()));
-            }
-            for (name, artifact) in [
-                ("kernel", &manifest.kernel),
-                ("rootfs.ext4", &manifest.rootfs),
-                ("toolchain.ext4", &manifest.toolchain),
-            ] {
-                let file = verify(&entry.path().join(name), artifact)?;
-                if file.metadata()?.mode() & 0o222 != 0 || file.metadata()?.mode() & 0o004 == 0 {
-                    return Err(Error(
-                        "published image is not sealed for jailed VMMs".into(),
-                    ));
-                }
+            let manifest = published(root, &id)?;
+            for (name, artifact) in artifacts(&manifest) {
+                verify(&entry.path().join(name), artifact)?;
             }
             Ok(())
         })();

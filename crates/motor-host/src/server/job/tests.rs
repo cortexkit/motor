@@ -109,6 +109,7 @@ struct Fake {
     fail_poll: AtomicBool,
     fail_adopt: AtomicBool,
     fail_image_removal: AtomicBool,
+    old_helper: AtomicBool,
     exit_polls: std::sync::atomic::AtomicU64,
     disconnect_on_run: AtomicBool,
     terminal_after_run: Mutex<Option<Value>>,
@@ -227,6 +228,17 @@ impl Control for Fake {
         ensure!(
             !self.fail_image_removal.load(Ordering::SeqCst),
             "image removal failed"
+        );
+        Ok(())
+    }
+    fn remove_job_image_originals(&self, generation: &str) -> Result<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("originals:{generation}"));
+        ensure!(
+            !self.old_helper.load(Ordering::SeqCst),
+            "unknown variant `remove_job_image_originals`"
         );
         Ok(())
     }

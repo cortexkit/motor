@@ -98,13 +98,18 @@ pub enum Operation {
         account: String,
     },
     Remove(String),
+    /// Deletes the staged files a published image was made from.
+    RemoveOriginals(String),
 }
 
 impl Operation {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Readiness { .. } => Ok(()),
-            Self::Inspect(id) | Self::Publish(id) | Self::Remove(id) => validate_generation(id),
+            Self::Inspect(id)
+            | Self::Publish(id)
+            | Self::Remove(id)
+            | Self::RemoveOriginals(id) => validate_generation(id),
             Self::Prepare {
                 generation,
                 account,

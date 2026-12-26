@@ -194,6 +194,7 @@ fn image_requests_are_identity_only_and_reject_paths_and_unknown_fields() {
         "publish_job_images",
         "prepare_job_images",
         "remove_job_images",
+        "remove_job_image_originals",
     ] {
         let mut value = serde_json::json!({"op":op,"generation":"gen-1"});
         if op == "prepare_job_images" {
@@ -205,6 +206,7 @@ fn image_requests_are_identity_only_and_reject_paths_and_unknown_fields() {
     }
     for id in ["../gen", "/gen", "", "gen.name"] {
         assert!(Operation::Publish(id.into()).validate().is_err());
+        assert!(Operation::RemoveOriginals(id.into()).validate().is_err());
         assert!(Operation::Prepare {
             generation: "gen".into(),
             account: id.into()
@@ -305,6 +307,56 @@ mod root {
         drop(copying);
         remove().unwrap();
         assert!(!root.join("gen-1").exists());
+    }
+
+    #[test]
+    fn isolated_originals_go_only_once_their_image_is_published() {
+        let scratch = root_scratch("motor-image-originals");
+        let (staging, root) = small_stage(scratch.path());
+        let originals = staging.join("gen-1");
+        let ask = |op: Operation| handle_in(&staging, &root, op).map(|_| ());
+        let remove = || ask(Operation::RemoveOriginals("gen-1".into()));
+        ask(Operation::Inspect("gen-1".into())).unwrap();
+        directory(&root.join(".gen-1.partial")).unwrap();
+        assert!(remove().unwrap_err().0.contains("unpublished"));
+        publish(&staging, &root, "gen-1", |_, _| Ok(())).unwrap();
+        // An image with a file cut short is not complete either.
+        let kernel = root.join("gen-1/kernel");
+        std::fs::remove_file(&kernel).unwrap();
+        std::fs::write(&kernel, b"kern").unwrap();
+        seal(&kernel).unwrap();
+        assert!(remove().unwrap_err().0.contains("unpublished"));
+        assert!(originals.join("toolchain.ext4").exists());
+        std::fs::remove_file(&kernel).unwrap();
+        std::fs::copy(originals.join("kernel"), &kernel).unwrap();
+        seal(&kernel).unwrap();
+
+        // A link in place of the folder leads nowhere.
+        let aside = scratch.join("aside");
+        std::fs::rename(&originals, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &originals).unwrap();
+        assert!(remove().is_err());
+        assert!(aside.join("kernel").exists());
+        std::fs::remove_file(&originals).unwrap();
+        remove().unwrap();
+        std::fs::rename(&aside, &originals).unwrap();
+
+        // A link inside the folder is deleted, not followed.
+        let kept = scratch.join("kept");
+        std::fs::write(&kept, b"kept").unwrap();
+        std::os::unix::fs::symlink(&kept, originals.join("link")).unwrap();
+        directory(&staging.join("gen-2")).unwrap();
+        remove().unwrap();
+        assert!(!originals.exists());
+        assert!(kept.exists());
+        assert!(staging.join("gen-2").exists());
+        remove().unwrap();
+
+        // A later account and a repeated publication need no originals.
+        prepare(&root, "gen-1", "account-late").unwrap();
+        ask(Operation::Inspect("gen-1".into())).unwrap();
+        publish(&staging, &root, "gen-1", |_, _| Ok(())).unwrap();
+        assert_eq!(published_generations(&root).unwrap(), ["gen-1"]);
     }
 
     #[test]

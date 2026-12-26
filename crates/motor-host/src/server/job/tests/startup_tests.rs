@@ -272,6 +272,33 @@ fn the_tick_deletes_an_unused_image_although_no_job_ends() {
     assert!(removed());
 }
 
+#[test]
+fn the_originals_of_an_image_go_after_the_last_account_has_its_copy() {
+    for old_helper in [false, true] {
+        let (runtime, fake, _storage) = managed();
+        fake.old_helper.store(old_helper, Ordering::SeqCst);
+        runtime
+            .select_initial_job_images("gen-1", unix_ms())
+            .unwrap();
+        runtime.prepare_job_startup().unwrap();
+        runtime.recover().unwrap();
+        runtime.tick(unix_ms()).unwrap();
+        // This job's checkout disk makes its account known to the host.
+        claim(&runtime, &claims(JOB));
+        fake.calls.lock().unwrap().clear();
+        runtime.publish_job_images("gen-2", unix_ms()).unwrap();
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            [
+                "publish:gen-2",
+                "prepare:gen-2",
+                "originals:gen-1",
+                "originals:gen-2"
+            ]
+        );
+    }
+}
+
 #[tokio::test]
 async fn image_managed_runtime_starts_and_serves_a_job() {
     let (runtime, fake, _storage) = managed();

@@ -43,6 +43,10 @@ pub trait Control<S: ControlStream = RelayStream>: Send + Sync {
     fn remove_job_images(&self, _generation: &str) -> Result<()> {
         anyhow::bail!("image GC unavailable")
     }
+    /// Deletes the files a published image was made from.
+    fn remove_job_image_originals(&self, _generation: &str) -> Result<()> {
+        anyhow::bail!("image originals unavailable")
+    }
     /// Exclusive extents only; unavailable measurements must not become zero.
     fn workspace_usage(&self, _account: &str, _disk_id: &str) -> Result<Option<u64>> {
         Ok(None)
@@ -363,6 +367,12 @@ impl Control for Helper {
         let (reply, _) =
             self.request(json!({"op":"remove_job_images", "generation":generation}))?;
         ensure!(reply["result"] == "ok", "image removal refused");
+        Ok(())
+    }
+    fn remove_job_image_originals(&self, generation: &str) -> Result<()> {
+        let (reply, _) =
+            self.request(json!({"op":"remove_job_image_originals", "generation":generation}))?;
+        ensure!(reply["result"] == "ok", "image original removal refused");
         Ok(())
     }
     fn workspace_usage(&self, account: &str, disk_id: &str) -> Result<Option<u64>> {
