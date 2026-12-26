@@ -14,13 +14,13 @@
 use super::tls;
 use crate::transport::{Channel, Incoming};
 use ed25519_dalek::SigningKey;
+use motor_host::config::HostSettings;
 use motor_host::server::{serve, unix_ms, Runtime};
-use motor_host::state::{Host, Snapshot, Tenant};
+use motor_host::state::{Host, Snapshot};
 use motor_lease::{Claims, Confirmation, Jwks, JwksKey, LeaseResponse, Placement, RequesterJwk};
 use motor_protocol::*;
 use sha2::Digest;
 use std::{
-    collections::BTreeMap,
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
@@ -39,15 +39,6 @@ struct TenantVm {
     streams: Mutex<Vec<tokio::task::JoinHandle<std::io::Result<()>>>>,
 }
 impl motor_host::helper::Control for TenantVm {
-    fn adopt(&self, _: &str) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> anyhow::Result<u64> {
-        Ok(1)
-    }
-    fn quota(&self, _: &str, _: u32) -> anyhow::Result<()> {
-        Ok(())
-    }
     fn relay(&self, _: &str, port: u32) -> anyhow::Result<std::os::unix::net::UnixStream> {
         // Lifecycle events (port 53) are recorded by the test itself.
         anyhow::ensure!(port == 52, "no lifecycle stream in this test");
@@ -66,9 +57,6 @@ impl motor_host::helper::Control for TenantVm {
     }
     fn admin(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         Ok(serde_json::json!({"ok": true}))
-    }
-    fn suspend(&self, _: &str) -> anyhow::Result<()> {
-        Ok(())
     }
     fn available_bytes(&self) -> anyhow::Result<u64> {
         Ok(u64::MAX)
@@ -192,18 +180,7 @@ async fn hosted_relay(scratch: &Path) -> HostedRelay {
 
     let sub = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let host = Host::new(
-        BTreeMap::from([(
-            "vm".into(),
-            Tenant {
-                tenant: "tenant".into(),
-                sub: sub.into(),
-                vcpu_ceiling: 2,
-                max_weight: None,
-                guest_ram_mib: 18432,
-                idle_suspend_s: 600,
-                host_floor_bytes: 0,
-            },
-        )]),
+        HostSettings::Sandbox { vcpu_ceiling: 2 },
         Snapshot::default(),
         Box::new(MemoryJournal),
     );
@@ -396,7 +373,7 @@ async fn accepted_hosted_job_queued_past_read_inactivity_keeps_heartbeats_and_de
         .lock()
         .unwrap()
         .event(
-            "tenant",
+            "sandbox",
             &lifecycle(1, TenantEventKind::Admitted, id),
             unix_ms(),
         )
@@ -453,21 +430,13 @@ async fn accepted_hosted_job_queued_past_read_inactivity_keeps_heartbeats_and_de
     {
         let mut host = runtime.host.lock().unwrap();
         host.event(
-            "tenant",
+            "sandbox",
             &lifecycle(2, TenantEventKind::Started, id),
             unix_ms(),
         )
         .unwrap();
-        host.sample(
-            "tenant",
-            motor_host::billing::Metrics {
-                memory_bytes: 1 << 20,
-                egress_bytes: 0,
-            },
-        )
-        .unwrap();
         host.event(
-            "tenant",
+            "sandbox",
             &lifecycle(3, TenantEventKind::Terminal, id),
             unix_ms(),
         )
@@ -547,23 +516,15 @@ async fn a_slow_hosted_client_receives_every_frame_after_the_tenant_runner_close
     {
         let mut h = runtime.host.lock().unwrap();
         h.event(
-            "tenant",
+            "sandbox",
             &lifecycle(1, TenantEventKind::Admitted, id),
             started_ms,
         )
         .unwrap();
         h.event(
-            "tenant",
+            "sandbox",
             &lifecycle(2, TenantEventKind::Started, id),
             started_ms,
-        )
-        .unwrap();
-        h.sample(
-            "tenant",
-            motor_host::billing::Metrics {
-                memory_bytes: 1 << 20,
-                egress_bytes: 0,
-            },
         )
         .unwrap();
     }
@@ -615,7 +576,7 @@ async fn a_slow_hosted_client_receives_every_frame_after_the_tenant_runner_close
     {
         let mut h = runtime.host.lock().unwrap();
         h.event(
-            "tenant",
+            "sandbox",
             &lifecycle(3, TenantEventKind::Terminal, id),
             unix_ms(),
         )

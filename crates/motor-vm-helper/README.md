@@ -2,7 +2,8 @@
 
 `motor-vm-helper` is a Linux root service that owns Firecracker job VMs, their
 disks and their network, and hands the unprivileged host agent relay descriptors.
-Every job VM cold-boots with its own vCPUs and RAM. Each VM runs in a Firecracker virtual machine monitor (VMM) process.
+Every job VM cold-boots with its own vCPUs and RAM. Each VM runs in a Firecracker
+virtual machine monitor (VMM) process.
 
 [docs/linux-microvm.md](../../docs/linux-microvm.md#motor-vm-helper) describes
 its host prerequisites, installation, protocol, restart behavior and tests.
@@ -94,8 +95,8 @@ survive. Tests:
 
 ## Network policy
 
-The host's `motor_tenant` nftables table holds one set of rules per job VM. On a shared build server it also cooperates with the host's
-`motor_net`: only an exact helper-maintained `tenant_taps` set escapes that
+The host's `motor_tenant` nftables table holds one set of rules per job VM. On a
+shared build server it also cooperates with the host's `motor_net`: only an exact helper-maintained `tenant_taps` set escapes that
 table's unrelated-forwarding drop. The versioned set is persisted empty; the
 helper and installed loader serialize runtime delegation with a private network
 lock. No wildcard TAP allowance bypasses the build-server job rules.
@@ -124,9 +125,7 @@ socket: status, stop and cleanup keep working, and a job start is refused.
 Trust refusals name the exact offending input or ancestor, numeric uid/gid,
 permission mode and symlink status. Root ownership alone does not exempt a
 symlink: provision regular files in protected directories rather than relaxing
-the no-symlink policy. In particular a system utility reached through an
-alternatives/uutils symlink is not a suitable loader input without a regular,
-root-owned staged copy.
+the no-symlink policy.
 
 ## What older versions left
 

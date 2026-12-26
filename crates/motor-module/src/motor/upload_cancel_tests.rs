@@ -8,7 +8,6 @@ use motor_lease::{
     Claims, Confirmation, Jwks, JwksKey, Placement, Prelude, Purpose, RequesterJwk, Version1,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,22 +17,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 struct NoVm;
 impl motor_host::helper::Control for NoVm {
-    fn adopt(&self, _: &str) -> anyhow::Result<bool> {
-        unreachable!("no VM may be used")
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> anyhow::Result<u64> {
-        unreachable!("no VM may boot")
-    }
-    fn quota(&self, _: &str, _: u32) -> anyhow::Result<()> {
-        unreachable!()
-    }
     fn relay(&self, _: &str, _: u32) -> anyhow::Result<std::os::unix::net::UnixStream> {
         unreachable!("no runner exists")
     }
     fn admin(&self, _: &str, _: &Value) -> anyhow::Result<Value> {
-        unreachable!()
-    }
-    fn suspend(&self, _: &str) -> anyhow::Result<()> {
         unreachable!()
     }
     fn available_bytes(&self) -> anyhow::Result<u64> {
@@ -223,8 +210,7 @@ async fn queued_upload(length: u64) -> (QueuedUpload, Motor, Channel, Accepted) 
     let root = scratch.join("host");
     std::fs::create_dir_all(&root).unwrap();
     let (journal, snapshot) = motor_host::journal::FileJournal::open(&root).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = motor_host::config::HostSettings::PerJob(motor_host::config::PerJobSettings {
+    let settings = motor_host::config::HostSettings::PerJob(motor_host::config::PerJobSettings {
         fork_checkouts: true,
         vcpu_ceiling: 8,
         permit_budget: 8,
@@ -242,6 +228,7 @@ async fn queued_upload(length: u64) -> (QueuedUpload, Motor, Channel, Accepted) 
         exit_evidence_bound_ms: 1000,
         teardown_timeout_ms: 1000,
     });
+    let mut host = Host::new(settings, snapshot, Box::new(journal));
     host.record_host_resources(motor_host::state::jobs::HostResources {
         at_ms: unix_ms(),
         job_vm_headroom_mib: 100_000,
