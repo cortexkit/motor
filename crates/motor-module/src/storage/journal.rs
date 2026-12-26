@@ -77,12 +77,6 @@ impl Delta {
             &before.snapshot_used_at_ms,
             &after.snapshot_used_at_ms,
         )?;
-        Self::map_changes(
-            &mut delta,
-            "verified_tips",
-            &before.verified_tips,
-            &after.verified_tips,
-        )?;
         Ok(Self(delta))
     }
 
@@ -124,6 +118,7 @@ impl Delta {
     }
     fn apply(self, state: &mut Value) -> io::Result<()> {
         for (name, changes) in self.0 {
+            // Older versions also saved "verified_tips", which this one doesn't read.
             if !["jobs", "snapshots", "snapshot_used_at_ms", "verified_tips"]
                 .contains(&name.as_str())
             {

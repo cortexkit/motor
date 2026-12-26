@@ -1,7 +1,10 @@
 use super::*;
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 fn copy_store(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -245,15 +248,6 @@ fn journal_replays_atomic_upserts_and_deletions_without_shutdown() {
                 BTreeMap::from([("repo".into(), "commit".into())]),
             );
             s.snapshots.insert("removed".into(), BTreeMap::new());
-            s.verified_tips.insert(
-                "repo".into(),
-                VerifiedTip {
-                    remote_url: "origin".into(),
-                    branch: "main".into(),
-                    commit: "sha".into(),
-                    verified_at_ms: now_ms(),
-                },
-            );
         })
         .unwrap();
     storage
@@ -262,7 +256,6 @@ fn journal_replays_atomic_upserts_and_deletions_without_shutdown() {
             s.jobs.remove(&deleted);
             s.snapshots.remove("removed");
             s.snapshot_used_at_ms.remove("removed");
-            s.verified_tips.remove("repo");
         })
         .unwrap();
     copy_store(&root, &crash);
@@ -278,7 +271,34 @@ fn journal_replays_atomic_upserts_and_deletions_without_shutdown() {
     assert!(recovered.job(deleted).is_none());
     assert_eq!(recovered.previous("kept")["repo"], "commit");
     assert!(recovered.previous("removed").is_empty());
-    assert!(recovered.verified_tip("repo").is_none());
+}
+
+/// The files a version that still checked default branches left behind.
+#[test]
+fn store_with_verified_default_branches_still_loads() {
+    const CHECKPOINT: &str = r#"{"jobs":{},"snapshots":{},"snapshot_used_at_ms":{},"verified_tips":{"/work/repo/.git":{"remote_url":"https://example.invalid/repo.git","branch":"refs/heads/main","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verified_at_ms":1798243200000}},"_journal":{"version":1,"epoch":"019b5a1c-0000-7000-8000-000000000001","seq":0,"checkpoint_at_ms":1798243200000}}"#;
+    const CHECKSUM: &str = "eae9642c3f5979fdced225d03524ba0b16c60f4a86bc6da1ab3f1857c0109648";
+    const FRAME: &str = r#"{"epoch":"019b5a1c-0000-7000-8000-000000000001","seq":1,"delta":{"jobs":{"019b5a1c-0000-7000-8000-000000000002":{"resume":{"capture":{"main":{"tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}},"queue_wait_limit_s":60,"pending_cancel":true,"local_terminal":null,"retain_until_ms":1798329600000,"workspace_key":"/work/repo"}},"verified_tips":{"/work/other/.git":{"remote_url":"https://example.invalid/repo.git","branch":"refs/heads/main","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","verified_at_ms":1798243200000},"/work/repo/.git":null}}}"#;
+    let root = ScratchDir::new("motor-journal-verified-tips");
+    fs::write(root.join("state.json"), CHECKPOINT).unwrap();
+    let segment = "journal-019b5a1c-0000-7000-8000-000000000001-00000000000000000001.jsonl";
+    fs::write(root.join(segment), format!("{CHECKSUM}\t{FRAME}\n")).unwrap();
+    assert_eq!(verify_store(&root).unwrap(), None);
+
+    let storage = Storage::open(&root).unwrap();
+    let id = Uuid::parse_str("019b5a1c-0000-7000-8000-000000000002").unwrap();
+    let job = storage.job(id).unwrap();
+    assert!(job.pending_cancel);
+    assert_eq!(
+        job.resume.unwrap()["capture"]["main"]["tip"],
+        "a".repeat(40)
+    );
+    storage.shutdown().unwrap();
+    drop(storage);
+
+    let saved: Value = serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved["jobs"][id.to_string()]["pending_cancel"], true);
+    assert!(saved.get("verified_tips").is_none(), "{saved}");
 }
 
 #[test]
@@ -840,17 +860,6 @@ fn rollback_fixture(root: &Path) -> (Storage, Uuid, Value) {
         )
         .unwrap();
     storage
-        .verify_tip(
-            "repo".into(),
-            VerifiedTip {
-                remote_url: "origin".into(),
-                branch: "main".into(),
-                commit: "sha".into(),
-                verified_at_ms: now_ms(),
-            },
-        )
-        .unwrap();
-    storage
         .update(|s| {
             let job = Arc::make_mut(s.jobs.get_mut(&id).unwrap());
             // Completed jobs refuse new cancels; seed legacy intent to check older readers preserve it.
@@ -1053,7 +1062,7 @@ fn assert_old_client(root: &Path, id: Uuid, expected: &Value) {
         actual_job, expected_job,
         "old reader/writer must retain every job transition"
     );
-    for map in ["snapshots", "snapshot_used_at_ms", "verified_tips"] {
+    for map in ["snapshots", "snapshot_used_at_ms"] {
         assert_eq!(actual[map], expected[map]);
     }
     let reopened = Storage::open(root).unwrap();

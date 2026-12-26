@@ -25,7 +25,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// How often one job may return to the queue after its upload was cut while
@@ -42,9 +42,6 @@ const STALE_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 // and queue_wait_limit_s use this migration horizon. Agent jobs can run without
 // a timeout, so mint time alone cannot expire current job records.
 const LEGACY_RETENTION_MS: u64 = 49 * 60 * 60 * 1000;
-const MAX_VERIFIED_TIPS: usize = 256;
-const MAX_FAILED_TIPS: usize = 256;
-const FAILED_TIP_TTL: Duration = Duration::from_secs(60);
 /// The stored `routed_direct_reason` of a job the broker answered `no_host_fits`.
 const NO_HOST_FITS: &str = "no_host_fits";
 
@@ -516,8 +513,6 @@ struct State {
     snapshots: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     snapshot_used_at_ms: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    verified_tips: BTreeMap<String, VerifiedTip>,
     #[serde(skip)]
     active_jobs: BTreeMap<Uuid, usize>,
 }
@@ -561,46 +556,13 @@ fn deserialize_jobs<'de, D: serde::Deserializer<'de>>(
     })
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct VerifiedTip {
-    pub remote_url: String,
-    pub branch: String,
-    pub commit: String,
-    pub verified_at_ms: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct VerificationKey {
-    pub repository: String,
-    pub remote_url: String,
-    pub branch: String,
-    pub commit: String,
-}
-
-impl VerifiedTip {
-    fn fresh(&self, now: u64) -> bool {
-        now >= self.verified_at_ms && now - self.verified_at_ms < RETENTION_MS
-    }
-}
-
 impl State {
     fn prune(&mut self, now: u64) -> bool {
         let before = (
             self.jobs.len(),
             self.snapshots.len(),
             self.snapshot_used_at_ms.len(),
-            self.verified_tips.len(),
         );
-        self.verified_tips.retain(|_, tip| tip.fresh(now));
-        while self.verified_tips.len() > MAX_VERIFIED_TIPS {
-            let oldest = self
-                .verified_tips
-                .iter()
-                .min_by_key(|(_, tip)| tip.verified_at_ms)
-                .map(|(key, _)| key.clone())
-                .unwrap();
-            self.verified_tips.remove(&oldest);
-        }
         self.jobs.retain(|id, job| {
             self.active_jobs.contains_key(id)
                 || job.pending_cancel
@@ -624,7 +586,6 @@ impl State {
                 self.jobs.len(),
                 self.snapshots.len(),
                 self.snapshot_used_at_ms.len(),
-                self.verified_tips.len(),
             )
     }
 }
@@ -640,8 +601,6 @@ pub(crate) struct Storage {
     history: Arc<Mutex<history::History>>,
     persistence: Arc<compaction::Persistence>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    tip_checks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
-    failed_tips: Mutex<BTreeMap<VerificationKey, Instant>>,
     finish_locks: SettlementLocks,
     // Fields drop after `Drop for Storage` returns, so the lease is released
     // only once the compactor is joined and the final checkpoint is written.
@@ -956,8 +915,6 @@ impl Storage {
             history,
             persistence,
             worker: Mutex::new(Some(worker)),
-            tip_checks: Mutex::new(BTreeMap::new()),
-            failed_tips: Mutex::new(BTreeMap::new()),
             finish_locks: Mutex::new(BTreeMap::new()),
             _lease: lease,
             #[cfg(test)]
@@ -1079,51 +1036,6 @@ impl Storage {
             .lock()
             .unwrap()
             .lease(id, placement, memory_mib);
-    }
-    pub fn tip_check(&self, repository: &str) -> Arc<Mutex<()>> {
-        let mut checks = self.tip_checks.lock().unwrap();
-        checks.retain(|_, check| check.strong_count() > 0);
-        if let Some(check) = checks.get(repository).and_then(Weak::upgrade) {
-            return check;
-        }
-        let check = Arc::new(Mutex::new(()));
-        checks.insert(repository.into(), Arc::downgrade(&check));
-        check
-    }
-    pub fn verified_tip(&self, repository: &str) -> Option<VerifiedTip> {
-        self.state
-            .lock()
-            .unwrap()
-            .verified_tips
-            .get(repository)
-            .filter(|tip| tip.fresh(now_ms()))
-            .cloned()
-    }
-    pub fn tip_failed_recently(&self, key: &VerificationKey, now: Instant) -> bool {
-        let mut failed = self.failed_tips.lock().unwrap();
-        failed.retain(|_, at| {
-            now.checked_duration_since(*at)
-                .is_some_and(|age| age < FAILED_TIP_TTL)
-        });
-        failed.contains_key(key)
-    }
-    pub fn tip_failed(&self, key: VerificationKey, now: Instant) {
-        let mut failed = self.failed_tips.lock().unwrap();
-        failed.insert(key, now);
-        while failed.len() > MAX_FAILED_TIPS {
-            let oldest = failed
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(key, _)| key.clone())
-                .unwrap();
-            failed.remove(&oldest);
-        }
-    }
-    pub fn verify_tip(&self, repository: String, mut tip: VerifiedTip) -> io::Result<()> {
-        tip.verified_at_ms = now_ms();
-        self.update(|state| {
-            state.verified_tips.insert(repository, tip);
-        })
     }
     pub fn job(&self, id: Uuid) -> Option<Job> {
         self.state
@@ -2452,93 +2364,6 @@ mod retention_renewal_tests {
         drop(storage);
         let reopened = Storage::open(&scratch).unwrap();
         assert_eq!(reopened.job(id).unwrap().retain_until_ms, Some(u64::MAX));
-    }
-}
-
-#[cfg(test)]
-mod verified_tip_tests {
-    use super::*;
-    use cortexkit_test_support::ScratchDir;
-
-    fn record(at: u64) -> VerifiedTip {
-        VerifiedTip {
-            remote_url: "https://example.invalid/repo.git".into(),
-            branch: "refs/heads/main".into(),
-            commit: "a".repeat(40),
-            verified_at_ms: at,
-        }
-    }
-
-    #[test]
-    fn verified_tip_age_is_bounded_and_future_timestamps_are_refused() {
-        let tip = record(100);
-        assert!(!tip.fresh(99));
-        assert!(tip.fresh(100));
-        assert!(tip.fresh(100 + RETENTION_MS - 1));
-        assert!(!tip.fresh(100 + RETENTION_MS));
-        let mut state = State::default();
-        state.verified_tips.insert("expired".into(), record(100));
-        assert!(state.prune(100 + RETENTION_MS));
-        assert!(state.verified_tips.is_empty());
-    }
-
-    #[test]
-    fn verified_tips_keep_only_256_repositories_and_one_tip_each() {
-        let mut state = State::default();
-        for n in 0..258 {
-            state.verified_tips.insert(n.to_string(), record(n + 1));
-        }
-        assert!(state.prune(300));
-        assert_eq!(state.verified_tips.len(), MAX_VERIFIED_TIPS);
-        assert!(!state.verified_tips.contains_key("0"));
-        assert!(!state.verified_tips.contains_key("1"));
-        assert!(state.verified_tips.contains_key("257"));
-
-        let scratch = ScratchDir::new("motor-verified-tip-state");
-        let storage = Storage::open(&scratch).unwrap();
-        storage.verify_tip("repo".into(), record(0)).unwrap();
-        let mut next = record(0);
-        next.commit = "b".repeat(40);
-        storage.verify_tip("repo".into(), next).unwrap();
-        assert_eq!(storage.state.lock().unwrap().verified_tips.len(), 1);
-        let verified = storage.verified_tip("repo").unwrap();
-        assert_eq!(verified.commit, "b".repeat(40));
-        assert_eq!(
-            storage.verified_tip("repo").unwrap().verified_at_ms,
-            verified.verified_at_ms
-        );
-    }
-
-    #[test]
-    fn negative_cache_keys_all_verification_inputs_and_is_bounded() {
-        let scratch = ScratchDir::new("motor-failed-tip-state");
-        let storage = Storage::open(&scratch).unwrap();
-        let now = Instant::now();
-        let key = VerificationKey {
-            repository: "repo".into(),
-            remote_url: "origin".into(),
-            branch: "refs/heads/main".into(),
-            commit: "a".repeat(40),
-        };
-        storage.tip_failed(key.clone(), now);
-        assert!(storage.tip_failed_recently(&key, now));
-        for field in 0..4 {
-            let mut changed = key.clone();
-            match field {
-                0 => changed.repository.push_str("-other"),
-                1 => changed.remote_url.push_str("-other"),
-                2 => changed.branch.push_str("-other"),
-                _ => changed.commit = "b".repeat(40),
-            }
-            assert!(!storage.tip_failed_recently(&changed, now));
-        }
-        for n in 0..MAX_FAILED_TIPS {
-            let mut next = key.clone();
-            next.repository = n.to_string();
-            storage.tip_failed(next, now + Duration::from_millis(n as u64 + 1));
-        }
-        assert_eq!(storage.failed_tips.lock().unwrap().len(), MAX_FAILED_TIPS);
-        assert!(!storage.tip_failed_recently(&key, now + Duration::from_secs(1)));
     }
 }
 

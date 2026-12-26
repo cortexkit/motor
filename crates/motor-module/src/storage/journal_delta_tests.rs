@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::{Job, JobAttribution, VerifiedTip, RETENTION_MS};
+use crate::storage::{Job, JobAttribution, RETENTION_MS};
 use cortexkit_test_support::ScratchDir;
 use motor_protocol::{Outcome, Ran, RefusalReason, ReturnResult, TerminalRecord};
 use serde_json::json;
@@ -13,8 +13,6 @@ fn owned_checkpoint(state: &State, position: Option<&Position>) -> Vec<u8> {
         jobs: BTreeMap<Uuid, Job>,
         snapshots: &'a BTreeMap<String, BTreeMap<String, String>>,
         snapshot_used_at_ms: &'a BTreeMap<String, u64>,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        verified_tips: &'a BTreeMap<String, VerifiedTip>,
     }
     #[derive(Serialize)]
     struct Checkpoint<'a> {
@@ -32,7 +30,6 @@ fn owned_checkpoint(state: &State, position: Option<&Position>) -> Vec<u8> {
                 .collect(),
             snapshots: &state.snapshots,
             snapshot_used_at_ms: &state.snapshot_used_at_ms,
-            verified_tips: &state.verified_tips,
         },
         position,
     })
@@ -46,7 +43,7 @@ fn whole_state_delta(before: &State, after: &State) -> io::Result<Delta> {
     let after: Value =
         serde_json::from_slice(&owned_checkpoint(after, None)).map_err(io::Error::other)?;
     let mut delta = BTreeMap::new();
-    for name in ["jobs", "snapshots", "snapshot_used_at_ms", "verified_tips"] {
+    for name in ["jobs", "snapshots", "snapshot_used_at_ms"] {
         let empty = serde_json::Map::new();
         let old = before[name].as_object().unwrap_or(&empty);
         let new = after[name].as_object().unwrap_or(&empty);
@@ -196,26 +193,6 @@ fn typed_delta_matches_whole_state_reference() {
     after.snapshots.remove("workspace");
     after.snapshot_used_at_ms.remove("workspace");
     assert_equivalent("snapshot remove", &before, &after);
-
-    before = after.clone();
-    after.verified_tips.insert(
-        "repo".into(),
-        VerifiedTip {
-            remote_url: "https://example.com/repo.git".into(),
-            branch: "main".into(),
-            commit: "c".repeat(40),
-            verified_at_ms: now,
-        },
-    );
-    assert_equivalent("first verified tip", &before, &after);
-
-    before = after.clone();
-    after.verified_tips.get_mut("repo").unwrap().commit = "d".repeat(40);
-    assert_equivalent("verified tip update", &before, &after);
-
-    before = after.clone();
-    after.verified_tips.clear();
-    assert_equivalent("last verified tip removed", &before, &after);
 
     before = after.clone();
     let expired = Uuid::now_v7();
@@ -380,17 +357,6 @@ fn fleet_state() -> State {
         );
         state.snapshot_used_at_ms.insert(key, now);
     }
-    for n in 0..30 {
-        state.verified_tips.insert(
-            format!("repo-{n}"),
-            VerifiedTip {
-                remote_url: format!("https://example.com/repo-{n}.git"),
-                branch: "main".into(),
-                commit: "b".repeat(40),
-                verified_at_ms: now,
-            },
-        );
-    }
     state
 }
 
@@ -467,7 +433,7 @@ fn append_timings_with_8000_jobs() {
         );
         let old_us = old_elapsed.as_secs_f64() * 1_000_000.0 / f64::from(ITERATIONS);
         let new_us = new_elapsed.as_secs_f64() * 1_000_000.0 / f64::from(ITERATIONS);
-        eprintln!("8000 jobs, 607 snapshots, 607 timestamps, 30 tips; noop={noop}; {ITERATIONS} appends: whole_state_us={old_us:.2}, typed_us={new_us:.2}, speedup={:.2}x", old_us / new_us);
+        eprintln!("8000 jobs, 607 snapshots, 607 timestamps; noop={noop}; {ITERATIONS} appends: whole_state_us={old_us:.2}, typed_us={new_us:.2}, speedup={:.2}x", old_us / new_us);
     }
     let start = Instant::now();
     for _ in 0..ITERATIONS {
