@@ -33,6 +33,29 @@ fn pause(jobs: &LinuxJobs, step: ExitStep) -> (mpsc::Receiver<()>, mpsc::Sender<
 }
 
 #[test]
+fn the_version_check_of_one_start_does_not_delay_another_reservation() {
+    let base = cortexkit_test_support::ScratchDir::new("version-check-admission");
+    let jobs = Arc::new(fixture(&base));
+    let (checking, finish_check) = pause(&jobs, ExitStep::Versions);
+    let slow = jobs.clone();
+    let starting = std::thread::spawn(move || slow.start(start(), peer()).map(|_| ()));
+    checking.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (reserved, reservation) = mpsc::channel();
+    let other = jobs.clone();
+    std::thread::spawn(move || {
+        let _ = reserved.send(admit(&other, other_record(2), || Ok(())).map(|_| ()));
+    });
+    reservation
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a reservation waits for another start's version check")
+        .unwrap();
+    assert!(jobs.view(&job::test_id(2)).is_some());
+    finish_check.send(()).unwrap();
+    // This fixture has no checkout disk for the first start.
+    assert!(starting.join().unwrap().is_err());
+}
+
+#[test]
 fn launch_does_not_hold_admission_or_delay_other_job_requests() {
     let vmm = Vmm::new();
     let jobs = Arc::new(fixture(&vmm.base));

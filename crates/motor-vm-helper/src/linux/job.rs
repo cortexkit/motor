@@ -1,5 +1,5 @@
 //! Job VMs cold-boot with ordinary guest RAM.
-use super::{cache, cgroup, fs, process, vmm};
+use super::{binaries::VmBinaries, cache, cgroup, fs, process, vmm};
 use crate::lock_order::{Lock, Mutex};
 use crate::{
     config::{Config, JobVms},
@@ -126,6 +126,8 @@ impl Record {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExitStep {
+    #[cfg(test)]
+    Versions,
     Launch,
     #[cfg(test)]
     Api,
@@ -169,6 +171,7 @@ enum NetworkLock {
 pub struct LinuxJobs {
     pub(super) cache_write_grants: crate::cache_write::Authority,
     settings: Option<JobVms>,
+    binaries: VmBinaries,
     groups: PathBuf,
     records_path: PathBuf,
     jail: PathBuf,
@@ -269,6 +272,7 @@ impl LinuxJobs {
         Self {
             cache_write_grants: std::sync::Arc::new(crate::cache_write::Grants::new(config)),
             settings: config.job_vms.clone(),
+            binaries: VmBinaries::pinned(),
             groups: cgroup::JOB_SLICE.into(),
             records_path: job::RECORDS.into(),
             jail: Path::new(super::BUILD_ROOT).join("jail/jobs"),
@@ -1070,13 +1074,25 @@ impl LinuxJobs {
         Err(Error("job VMM uid capacity exhausted".into()))
     }
 
+    fn verify_binaries(&self) -> Result<super::binaries::Pair> {
+        #[cfg(test)]
+        self.exit_checkpoint(ExitStep::Versions)?;
+        self.binaries.verify()
+    }
+
     fn start(&self, start: Start, peer: Peer) -> Result<Response> {
-        let admission = self.admission.lock();
         start.validate_fresh_at(SystemTime::now())?;
         let settings = self
             .settings
             .clone()
             .ok_or_else(|| Error("job VM settings are required".into()))?;
+        // This can run two programs, so do it before taking admission, which
+        // every other start and disk change needs. A failure is reported only
+        // once this start has passed the checks that concern the job itself.
+        let verified = self.verify_binaries();
+        let admission = self.admission.lock();
+        // Time has passed since the first check.
+        start.validate_fresh_at(SystemTime::now())?;
         // Keep a start for an already attached identity out of all filesystem
         // preparation, including opening a disk owned by its running VMM.
         self.start_available(&start, 0, 0)?;
@@ -1144,20 +1160,7 @@ impl LinuxJobs {
             }
         }
         eprintln!("job_backing_files job_id={} generation={} kernel_sha256={} rootfs_sha256={} toolchain_sha256={}", start.job_id, start.image_generation_id, hashes.kernel.sha256, hashes.rootfs.sha256, hashes.toolchain.sha256);
-        let binaries = Path::new("/usr/local/lib/firecracker/1.17.0");
-        for name in ["jailer", "firecracker"] {
-            fs::trusted_file(&binaries.join(name))?;
-            let output = Command::new(binaries.join(name))
-                .arg("--version")
-                .output()?;
-            if !output.status.success()
-                || !String::from_utf8_lossy(&output.stdout).contains("1.17.0")
-            {
-                return Err(Error(
-                    "job VMs require Firecracker and jailer 1.17.0".into(),
-                ));
-            }
-        }
+        self.binaries.require_unchanged(&verified?)?;
         let uid = self.allocate_uid(&settings)?;
         let tenants = self.network.tenants()?;
         network::check_capacity(settings.uid_count, tenants.len())?;
@@ -1232,7 +1235,7 @@ impl LinuxJobs {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_APPEND)
                 .open(boundary.join(CONSOLE_LOG))?;
-            let mut command = jailer_command(binaries, &boundary, &netns, id, uid);
+            let mut command = jailer_command(self.binaries.directory(), &boundary, &netns, id, uid);
             command.stdout(console);
             // v1.17.0 keeps inherited membership with its default cgroup-version
             // 1 and no --cgroup arguments (jailer/src/env.rs:213-270, 658-661).

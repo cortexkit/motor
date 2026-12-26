@@ -23,8 +23,8 @@
       "io_max": null
     }
   ],
-  "jailer": "/usr/local/libexec/jailer",
-  "firecracker": "/usr/local/libexec/firecracker",
+  "jailer": "/usr/local/lib/firecracker/1.17.0/jailer",
+  "firecracker": "/usr/local/lib/firecracker/1.17.0/firecracker",
   "loader": "/usr/local/libexec/motor-vm-loader",
   "job_snapshot": {
     "vmstate": "/var/lib/motor-vm/images/job.vmstate",

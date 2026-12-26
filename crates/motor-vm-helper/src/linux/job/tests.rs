@@ -301,6 +301,7 @@ pub(super) fn machine_with_config(base: &Path, config: &Config) -> LinuxJobs {
     LinuxJobs {
         cache_write_grants: std::sync::Arc::new(crate::cache_write::Grants::new(config)),
         settings: None,
+        binaries: VmBinaries::pinned(),
         groups: base.join("groups"),
         records_path: base.join("records"),
         jail: base.join("jail"),

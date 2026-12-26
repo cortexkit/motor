@@ -1,25 +1,23 @@
 //! Read-only prerequisites shared by service startup and the operator preflight.
-use super::{fs, job::network, BUILD_ROOT};
-use crate::{config::Config, Error, Result};
+use super::{binaries::VmBinaries, fs, job::network, BUILD_ROOT};
+use crate::{config::Config, Result};
 use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path};
 
 /// Check inputs without creating jails, changing cgroups, or adopting job VMs.
 /// Existing job records are parsed, but startup must still validate their
 /// compatibility with the configured UID pool while adopting them.
+///
+/// This does not run Firecracker or its jailer: a helper with a wrong version
+/// must still start, to look after running VMs. Every VM start checks that.
 pub fn check(config: &Config) -> Result<()> {
+    let binaries = VmBinaries::pinned();
+    binaries.require_configured(config)?;
     check_settings(
         config,
         Path::new(network::REGISTRATIONS),
         Path::new(crate::job::RECORDS),
     )?;
-    for path in [&config.jailer, &config.firecracker] {
-        fs::trusted_file(path)?;
-    }
-    if config.firecracker.file_name().and_then(|n| n.to_str()) != Some("firecracker") {
-        return Err(Error(
-            "configured Firecracker executable must be named firecracker".into(),
-        ));
-    }
+    binaries.trusted()?;
     let base = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)

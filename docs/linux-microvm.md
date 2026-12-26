@@ -29,8 +29,7 @@ environment or argv.
 ### Host prerequisites
 
 The paths below are fixed by this build. `/var/lib/motor-vm` is the helper's
-storage root and has no override; executable paths come from the
-JSON configuration. It is a bind mount of the root-owned `/srv/build/vm`
+storage root and has no override. It is a bind mount of the root-owned `/srv/build/vm`
 directory on a reflink-capable XFS filesystem. All ancestors of the mounted
 view are root-owned;
 `/srv/build` itself may remain owned by the unprivileged build account. Root VM
@@ -44,8 +43,11 @@ chroot mounts back into the source alias. The helper requires that companion.
   and XFS with reflink support backing `/srv/build/vm`.
 - systemd 254 or newer. The helper is a root system service. It puts job VMs in
   `motorvm.slice`, which needs the cpu, cpuset, memory and io controllers.
-- The official Firecracker 1.17.0 jailer and Firecracker executable. The
-  executable's basename must stay `firecracker`.
+- The official Firecracker 1.17.0 `jailer` and `firecracker` executables in
+  `/usr/local/lib/firecracker/1.17.0/`. The `jailer` and `firecracker` fields of
+  the helper's config must name exactly these two files; `check-config` and the
+  service start refuse any other path. The helper checks both versions before
+  the first VM start and again whenever one of the files has changed.
 - All binaries, config and image files and their ancestors root-owned, not
   group- or other-writable, and not symlinks.
 - An unused `job_vms.uid_base` / `job_vms.uid_count` range with no passwd or
