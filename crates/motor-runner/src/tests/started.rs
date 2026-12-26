@@ -551,7 +551,7 @@ async fn change_collection_failure_still_persists_terminal_and_releases_owner() 
     let f = Fixture::new();
     let config = f.config();
     let runner = Runner::open_with_backend(
-        config,
+        config.clone(),
         Box::new(FaultBackend {
             stage: "collect",
             launched: Arc::new(AtomicBool::new(false)),
@@ -563,12 +563,17 @@ async fn change_collection_failure_still_persists_terminal_and_releases_owner() 
     f.submit(&runner, &request, &bytes);
     let result = terminal(&runner, request.job_id).await;
     assert_eq!(result.outcome, Outcome::Exit { code: 0 });
-    assert_eq!(result.workspace_changes, Some(vec![]));
+    // An empty list would claim that the job changed nothing.
+    assert_eq!(result.workspace_changes, None);
     let saved: Job = read_json(&runner.record_path(request.job_id)).unwrap();
-    assert_eq!(saved.terminal, Some(result));
+    assert_eq!(saved.terminal.as_ref(), Some(&result));
     let inner = runner.core.inner.lock().unwrap();
     assert!(!Runner::occupied(&inner, &f.key));
     assert!(!inner.finalizing.contains(&request.job_id));
+    drop(inner);
+    drop(runner);
+    let replay = reopen(config).replay(request.job_id, 0).unwrap();
+    assert_eq!(replay.last(), Some(&Frame::Terminal(result)));
 }
 
 #[cfg(target_os = "linux")]

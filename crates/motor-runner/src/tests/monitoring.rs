@@ -109,6 +109,8 @@ fn execution_ended_wire_restart_lost() {
     let runner = Runner::open(config).unwrap();
     let disk: Job = read_json(&record).unwrap();
     assert_eq!(disk.state, JobState::Lost);
+    // Nothing looked at the lost job's workspace, so its changes are unknown.
+    assert_eq!(disk.terminal.as_ref().unwrap().workspace_changes, None);
     assert_execution_ended_wire(disk.terminal.as_ref().unwrap(), false);
     assert_execution_ended_wire(
         runner.core.inner.lock().unwrap().jobs[&job.id]

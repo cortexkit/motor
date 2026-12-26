@@ -156,8 +156,13 @@ The record also carries:
   (`crates/motor-runner/src/tests/return_paths.rs`).
 - `tree_hash` (null before hashing or after expiry) and `workspace_changes`
   (an array only when `ran` is `"remote"`; an empty array means no changes).
-  Both are always present, explicitly null when unavailable. Test:
-  `outcome_vectors_pin_before_start_proofs_and_nullability`.
+  Both are always present, explicitly null when unavailable. `workspace_changes`
+  is null when the runner could not look, for example because the scan failed,
+  the guest stopped before sending its list, or a restart lost the job. A
+  Windows job that asks for returned files sends no list, so its value is null.
+  Tests: `outcome_vectors_pin_before_start_proofs_and_nullability`,
+  `change_collection_failure_still_persists_terminal_and_releases_owner`
+  (`crates/motor-runner/src/tests/started.rs`).
   On both Linux and Windows, each `workspace_changes` entry is a path relative
   to the job's checkout root (the workspace key), with `/` separators and no
   leading `/`, for example `sub/b.txt`. Paths outside the checkout root, such

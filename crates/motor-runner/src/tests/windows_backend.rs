@@ -1522,6 +1522,17 @@ async fn windows_backend_missing_exit_is_unknown_but_post_exit_failures_preserve
             matches!(fault, Fault::RejectStart | Fault::Start),
             "{fault:?}"
         );
+        // A guest that stops before it has sent its whole list leaves the
+        // changes unknown. An empty list would claim there were none.
+        let collected = !matches!(
+            fault,
+            Fault::RejectStart | Fault::Start | Fault::Collect | Fault::CollectOversized
+        );
+        assert_eq!(
+            terminal.workspace_changes,
+            collected.then(|| vec!["changed.rs".to_owned(), "deleted.rs".to_owned()]),
+            "{fault:?}"
+        );
         if matches!(fault, Fault::RejectStart | Fault::Start) {
             let text = runner
                 .replay(r.job_id, 0)

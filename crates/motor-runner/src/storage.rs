@@ -472,11 +472,9 @@ impl Job {
         if let Some(tree_hash) = self.request.as_ref().map(|r| &r.tree_hash) {
             terminal = terminal.with_tree_hash(tree_hash.clone());
         }
-        if remote
-            && self.request.as_ref().and_then(|r| r.platform.as_ref()) != Some(&Platform::Macos)
-        {
-            terminal = terminal.with_workspace_changes(Vec::new());
-        }
+        // `workspace_changes` stays unavailable here. Only a completed scan of
+        // the workspace may report a list, since an empty one means the job
+        // changed nothing.
         self.terminal = Some(terminal);
         self.finished_ms = Some(now);
         self.state = JobState::Terminal;
