@@ -11,7 +11,6 @@ use motor_lease::fake::{FakeBroker, FakeConfig};
 use motor_lease::{base64url, sign_token, Claims, Purpose, RequesterJwk};
 use motor_protocol::{Frame, Outcome, PathMapping, TenantEventKind};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,18 +44,6 @@ impl Control for Runner {
             .unwrap()
             .clone()
             .map_err(anyhow::Error::msg)
-    }
-    fn adopt(&self, _: &str) -> Result<bool> {
-        panic!("local runner is not adopted by the helper")
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        panic!("local runner is not woken by the helper")
-    }
-    fn quota(&self, _: &str, _: u32) -> Result<()> {
-        panic!("local runner owns slot sizing")
-    }
-    fn suspend(&self, _: &str) -> Result<()> {
-        panic!("local runner is not suspended by the helper")
     }
     fn online_cpus(&self) -> Result<u32> {
         panic!("local runner owns CPU sizing")
@@ -118,8 +105,7 @@ impl Fixture {
         )
         .unwrap();
         let (journal, snapshot) = SqliteJournal::open(scratch.path()).unwrap();
-        let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-        host.settings = HostSettings::LocalRunner(LocalRunnerSettings {
+        let settings = HostSettings::LocalRunner(LocalRunnerSettings {
             platform,
             accounts: vec![claims.sub.clone(), claims.sub.replace("acct:", "org:")],
             job_channel: scratch.path().join("jobs"),
@@ -127,6 +113,7 @@ impl Fixture {
             admin_channel: scratch.path().join("admin"),
             report_reservation: false,
         });
+        let mut host = Host::new(settings, snapshot, Box::new(journal));
         // Even when the host storage latch is set, local admission must not
         // probe storage or refuse the job on storage grounds.
         host.enforce_storage();
@@ -597,8 +584,11 @@ async fn operator_macos_tls_job_through_local_runner_channels() {
     settings.validate().unwrap();
     let (journal, snapshot) =
         SqliteJournal::open(&f._scratch.path().join("native-journal")).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = HostSettings::LocalRunner(settings.clone());
+    let host = Host::new(
+        HostSettings::LocalRunner(settings.clone()),
+        snapshot,
+        Box::new(journal),
+    );
     let runtime = Runtime::new(
         "host".into(),
         host,
