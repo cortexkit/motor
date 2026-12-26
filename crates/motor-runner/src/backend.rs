@@ -886,7 +886,6 @@ impl Backend for HostBackend {
                 workspace::resolve_caller_commit(
                     &trees.mirror(paths::request(r).caller_repository_root.text()),
                     &r.snapshot_commit,
-                    &r.tree_hash,
                 )
             });
             setup_step(

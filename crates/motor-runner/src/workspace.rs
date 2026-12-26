@@ -1239,7 +1239,7 @@ fn caller_commit_in_mirror(mirror: &Path, commit: &str) -> io::Result<String> {
     }
 }
 
-pub(crate) fn resolve_caller_commit(mirror: &Path, commit: &str, _tree_hash: &str) -> String {
+pub(crate) fn resolve_caller_commit(mirror: &Path, commit: &str) -> String {
     caller_commit_in_mirror(mirror, commit).unwrap_or_else(|_| commit.to_string())
 }
 
@@ -1744,11 +1744,7 @@ impl Trees {
         for s in siblings {
             let path = paths::sibling(s).host.as_path();
             let caller_commit = s.base_commit.clone().unwrap_or_else(|| {
-                resolve_caller_commit(
-                    &self.mirror(paths::sibling(s).caller.text()),
-                    &s.commit,
-                    &s.tree_hash,
-                )
+                resolve_caller_commit(&self.mirror(paths::sibling(s).caller.text()), &s.commit)
             });
             // Catalog entries survive harness teardown and external deletion.
             // A recorded commit is not proof that its checkout still exists or
@@ -2036,9 +2032,10 @@ impl Trees {
     ) -> io::Result<Vec<String>> {
         let baseline = request.map(|request| {
             let mirror = self.mirror(paths::request(request).caller_repository_root.text());
-            let caller_commit = request.base_commit.clone().unwrap_or_else(|| {
-                resolve_caller_commit(&mirror, &request.snapshot_commit, &request.tree_hash)
-            });
+            let caller_commit = request
+                .base_commit
+                .clone()
+                .unwrap_or_else(|| resolve_caller_commit(&mirror, &request.snapshot_commit));
             (mirror, caller_commit, request.tree_hash.as_str())
         });
         self.changes(

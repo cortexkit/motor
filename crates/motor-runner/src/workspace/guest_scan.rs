@@ -70,9 +70,10 @@ pub(super) fn changes(
     request: &Run,
 ) -> io::Result<Vec<String>> {
     let mirror = trees.mirror(paths::request(request).caller_repository_root.text());
-    let caller_commit = request.base_commit.clone().unwrap_or_else(|| {
-        resolve_caller_commit(&mirror, &request.snapshot_commit, &request.tree_hash)
-    });
+    let caller_commit = request
+        .base_commit
+        .clone()
+        .unwrap_or_else(|| resolve_caller_commit(&mirror, &request.snapshot_commit));
     let parent = trees.state.join("jobs").join(request.job_id.to_string());
     let repository = Repository::new(&parent, mirror.join("objects"))?;
     let scan = ChangeScan {

@@ -257,7 +257,6 @@ pub(crate) fn prepare_siblings(
                 workspace::resolve_caller_commit(
                     &trees.mirror(crate::caller_path::sibling(sibling).caller.text()),
                     &sibling.commit,
-                    &sibling.tree_hash,
                 )
             });
             let key = SnapshotKey::new(
