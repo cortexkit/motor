@@ -210,31 +210,11 @@ pub(crate) fn is_workspace_member(
     directory: &Path,
     ignore_case: bool,
 ) -> bool {
-    let names = |path: &Path| {
-        path.components()
-            .map(|part| part.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-    };
-    let (base, directory) = (names(base), names(directory));
+    let (base, directory) = (component_names(base), component_names(directory));
     let mut member = false;
     for pattern in patterns {
-        // An even number of `!` cancels out. pnpm reads `!(` as the start of a
-        // name pattern, not as an exclusion.
-        let marks = pattern.len() - pattern.trim_start_matches('!').len();
-        let pattern = &pattern[marks..];
-        let negated = marks % 2 == 1 && !pattern.starts_with('(');
-        let mut parts: Vec<&str> = base.iter().map(String::as_str).collect();
-        let mut literal = parts.len();
-        for part in pattern.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                    literal = literal.min(parts.len());
-                }
-                part => parts.push(part),
-            }
-        }
+        let (negated, pattern) = exclusion(pattern);
+        let (parts, literal) = pattern_parts(&base, pattern);
         if pattern_matches(
             &parts,
             literal,
@@ -249,6 +229,56 @@ pub(crate) fn is_workspace_member(
         }
     }
     member
+}
+
+/// Whether `path` is a member that workspace `patterns` declared in `base` name,
+/// or a folder on the way to one. Exclusions are left out of account.
+#[cfg(target_os = "linux")]
+pub(crate) fn leads_to_workspace_member(patterns: &[String], base: &Path, path: &Path) -> bool {
+    let (base, path) = (component_names(base), component_names(path));
+    patterns.iter().any(|pattern| {
+        let (negated, pattern) = exclusion(pattern);
+        let (parts, literal) = pattern_parts(&base, pattern);
+        !negated
+            && (1..=parts.len())
+                .any(|end| pattern_matches(&parts[..end], literal.min(end), &path, false, false))
+    })
+}
+
+#[cfg(unix)]
+fn component_names(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Whether a workspace pattern excludes what it names, and what it names. An
+/// even number of `!` cancels out. pnpm reads `!(` as the start of a name
+/// pattern, not as an exclusion.
+#[cfg(unix)]
+fn exclusion(pattern: &str) -> (bool, &str) {
+    let marks = pattern.len() - pattern.trim_start_matches('!').len();
+    let pattern = &pattern[marks..];
+    (marks % 2 == 1 && !pattern.starts_with('('), pattern)
+}
+
+/// The components of `pattern` below `base`, and how many of the first ones are
+/// plain names from `base`.
+#[cfg(unix)]
+fn pattern_parts<'a>(base: &'a [String], pattern: &'a str) -> (Vec<&'a str>, usize) {
+    let mut parts: Vec<&str> = base.iter().map(String::as_str).collect();
+    let mut literal = parts.len();
+    for part in pattern.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+                literal = literal.min(parts.len());
+            }
+            part => parts.push(part),
+        }
+    }
+    (parts, literal)
 }
 
 /// Matches path components against a pattern whose first `literal` components
@@ -428,6 +458,23 @@ mod tests {
         assert!(!member(&["*"], "WEB/a", true));
         // The package manager compares an exclusion by the exact name.
         assert!(member(&["*/sub", "!*/SUB"], "web/a/sub", true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_on_the_way_to_a_member_lead_to_it() {
+        let leads = |pattern: &str, base: &str, path: &str| {
+            leads_to_workspace_member(&[pattern.to_owned()], Path::new(base), Path::new(path))
+        };
+        for path in ["packages", "packages/a"] {
+            assert!(leads("packages/*", "", path), "{path}");
+            assert!(!leads("!packages/*", "", path), "{path}");
+        }
+        assert!(!leads("packages/*", "", "packages/a/docs"));
+        assert!(!leads("packages/*", "", "docs"));
+        assert!(leads("packages/*/lib", "web", "web/packages/a"));
+        assert!(leads("**", "", "docs/deep"));
+        assert!(leads("packages/{a,b}", "", "packages/a"));
     }
 
     #[cfg(target_os = "linux")]

@@ -578,6 +578,79 @@ fn javascript_participating_manifest_symlink_still_refuses() {
     assert_eq!(manager.count(), 0);
 }
 
+/// `packages` declares the members; each link leads to a folder whose manifest
+/// names a dependency outside the checkout, which must not reach the manager.
+#[test]
+fn javascript_linked_workspace_members_skip_the_install_or_refuse_the_job() {
+    for sibling in [false, true] {
+        for (link, target, refused) in [
+            ("packages/evil", "../fixtures/evil", false),
+            ("packages", "fixtures", false),
+            ("packages/evil", "../chain", false),
+            ("packages/evil", "../../outside", true),
+        ] {
+            let f = Fixture::new();
+            let checkout = f.scratch.join("checkout");
+            write_js_pair(&checkout, "", "bun.lock");
+            fs::write(
+                checkout.join("package.json"),
+                r#"{"workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+            for folder in [checkout.join("fixtures/evil"), f.scratch.join("outside")] {
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(
+                    folder.join("package.json"),
+                    r#"{"dependencies":{"x":"file:/outside"}}"#,
+                )
+                .unwrap();
+            }
+            std::os::unix::fs::symlink("fixtures/evil", checkout.join("chain")).unwrap();
+            fs::create_dir_all(checkout.join(link).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, checkout.join(link)).unwrap();
+            let mut tracked = javascript_tracked_tree(&checkout, &tracked_tree(&checkout)).unwrap();
+            if sibling {
+                tracked.logical_root = Some("/seen/at/another/path".into());
+            }
+            let install = &discover_javascript_installs(&tracked.paths).installs[0];
+            let error = javascript_cache_inputs(&checkout, &tracked, install).unwrap_err();
+            assert_eq!(!is_javascript_install_failure(&error), refused, "{error}");
+            assert!(
+                error.to_string().contains(&format!("the link {link},")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn javascript_links_without_packages_or_away_from_members_do_not_matter() {
+    let f = Fixture::new();
+    write_js_pair(&f.workspace, "", "package-lock.json");
+    fs::write(
+        f.workspace.join("package.json"),
+        r#"{"workspaces":["packages/**"]}"#,
+    )
+    .unwrap();
+    write_js_pair(&f.workspace, "packages/app", "README");
+    write_js_pair(&f.workspace, "fixtures/broken", "README");
+    fs::create_dir_all(f.workspace.join("docs")).unwrap();
+    fs::write(f.workspace.join("docs/README"), "text").unwrap();
+    for (link, target) in [
+        ("packages/app/docs", "../../docs"),
+        ("packages/app/LICENSE", "../../docs/README"),
+        ("packages/app/gone", "../../missing"),
+        ("latest", "fixtures/broken"),
+    ] {
+        std::os::unix::fs::symlink(target, f.workspace.join(link)).unwrap();
+    }
+    let tree = tracked_tree(&f.workspace);
+    let manager = FakeJavascriptManager::new(&f);
+    let prepared = manager.prepare_checkout(&f, &f.workspace, &tree).unwrap();
+    assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+    assert_eq!(manager.count(), 1);
+}
+
 #[test]
 fn javascript_enclosing_workspace_takes_part_only_when_it_lists_the_project() {
     let f = Fixture::new();

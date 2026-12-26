@@ -309,7 +309,8 @@ fn optional_regular_file(path: &Path) -> io::Result<bool> {
 
 use crate::javascript::{
     discover_javascript_installs, install_failure_warning, install_skipped_warning,
-    is_workspace_member, package_workspaces, pnpm_workspaces, JavascriptInstall,
+    is_workspace_member, leads_to_workspace_member, package_workspaces, pnpm_workspaces,
+    JavascriptInstall,
 };
 
 fn javascript_git(workspace: &Path, args: &[&std::ffi::OsStr]) -> io::Result<Vec<u8>> {
@@ -1185,11 +1186,97 @@ fn javascript_manifest_error(path: &Path, error: &io::Error) -> io::Error {
     }
 }
 
+/// Where a tracked link leads, for anything that follows it.
+enum LinkedFolder {
+    /// To a file or to nothing.
+    None,
+    /// To this folder of the checkout.
+    Inside(PathBuf),
+    Outside,
+}
+
+fn linked_folder(
+    workspace: &Path,
+    tracked: &JavascriptTree,
+    link: &Path,
+) -> io::Result<LinkedFolder> {
+    let resolved = if let Some(logical) = &tracked.logical_root {
+        // A link out of the checkout is never looked at here, because the
+        // install sees other files at that place.
+        match resolve_within(workspace, logical, link) {
+            Ok(resolved) => resolved,
+            Err(_) => return Ok(LinkedFolder::None),
+        }
+    } else {
+        match workspace.join(link).canonicalize() {
+            Ok(target) if target.is_dir() => target
+                .strip_prefix(workspace.canonicalize()?)
+                .ok()
+                .map(Path::to_path_buf),
+            _ => return Ok(LinkedFolder::None),
+        }
+    };
+    Ok(match resolved {
+        None => LinkedFolder::Outside,
+        Some(folder) if workspace.join(&folder).is_dir() => LinkedFolder::Inside(folder),
+        Some(_) => LinkedFolder::None,
+    })
+}
+
+/// Package managers follow links when they look for workspace members, but a
+/// manifest is tracked at the place the link leads to, so its checks would be
+/// missed. A link there to a folder with packages skips the install, and one
+/// that leaves the checkout refuses the job.
+fn check_member_links(
+    workspace: &Path,
+    tracked: &JavascriptTree,
+    base: &Path,
+    members: &[String],
+) -> io::Result<()> {
+    let is_link = |object: &JavascriptObject| object.mode == "120000";
+    for (link, object) in &tracked.objects {
+        if !is_link(object) || !leads_to_workspace_member(members, base, link) {
+            continue;
+        }
+        let folder = match linked_folder(workspace, tracked, link)? {
+            LinkedFolder::None => continue,
+            LinkedFolder::Outside => {
+                return Err(io::Error::other(format!(
+                    "JavaScript workspace members are looked for behind the link {}, which leads out of the checkout",
+                    link.display()
+                )))
+            }
+            LinkedFolder::Inside(folder) => folder,
+        };
+        // What isn't listed, such as tracked node_modules, can hold anything.
+        let mut has_packages = !tracked.objects.contains_key(&folder);
+        for (path, object) in tracked
+            .objects
+            .range(folder.clone()..)
+            .take_while(|(path, _)| path.starts_with(&folder))
+        {
+            has_packages |= matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("package.json" | "package.yaml" | "package.json5")
+            ) || (is_link(object)
+                && !matches!(linked_folder(workspace, tracked, path)?, LinkedFolder::None));
+        }
+        if has_packages {
+            return Err(javascript_install_failure(io::Error::other(format!(
+                "workspace members are looked for behind the link {}, which Motor doesn't follow; list the folder it leads to instead",
+                link.display()
+            ))));
+        }
+    }
+    Ok(())
+}
+
 /// The tracked `package.json` files that take part in an install before local
 /// dependencies are followed: the project's own, its workspace members', and
 /// that of an enclosing workspace that lists the project. The rest of the
 /// checkout, such as test fixtures, can hold manifests no package manager reads.
 fn javascript_participants(
+    workspace: &Path,
     tracked: &JavascriptTree,
     install: &JavascriptInstall,
 ) -> io::Result<Vec<PathBuf>> {
@@ -1214,6 +1301,7 @@ fn javascript_participants(
     };
     let mut participants = vec![install.directory.join("package.json")];
     let members = patterns(&install.directory)?;
+    check_member_links(workspace, tracked, &install.directory, &members)?;
     for manifest in tracked.manifests.keys() {
         let directory = manifest.parent().unwrap_or(Path::new(""));
         if is_workspace_member(&members, &install.directory, directory, false) {
@@ -1245,7 +1333,7 @@ fn javascript_cache_inputs(
         .filter(|path| javascript_key_input(path, install))
         .cloned()
         .collect();
-    let mut pending = javascript_participants(tracked, install)?;
+    let mut pending = javascript_participants(workspace, tracked, install)?;
     inputs.extend(pending.iter().cloned());
     let mut visited = std::collections::BTreeSet::new();
     // Local packages can refer to siblings outside their own subtree. Follow

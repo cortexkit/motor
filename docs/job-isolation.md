@@ -322,6 +322,11 @@ can't be read, the install is skipped with a warning that names it. The same
 happens if a manifest in a folder above the project can't be read, because it
 could declare such a workspace.
 
+A tracked link in the place of a workspace member, or of a folder on the way to
+one, is not followed. If it leads to a folder of the checkout that holds
+packages, the install is skipped with a warning that names the link. If it leads
+out of the checkout, the job is refused.
+
 Tests: `javascript_project_without_a_usable_lockfile_warns_and_the_job_runs`,
 `javascript_install_ignores_manifests_that_take_no_part`,
 `javascript_unreadable_participating_manifest_skips_the_install` and
