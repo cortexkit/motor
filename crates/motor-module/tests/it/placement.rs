@@ -646,6 +646,16 @@ mod request_pools {
         request
     }
 
+    // The run captures two real Git repositories before connecting. Check
+    // which pool holds the request at that boundary, then start the reply
+    // watchdog. Otherwise it measures Git and disk contention on the host.
+    async fn release_captured_run(f: &Fixture, rig: &Rig, pool: &str) {
+        f.proxy.cut_seen.notified().await;
+        let metrics = rig.handler.health().await.metrics.unwrap();
+        assert!(metrics["request_pools"][pool]["in_use"].as_u64().unwrap() > 0);
+        f.proxy.connect_release.notify_one();
+    }
+
     fn aft_body(method: &str, params: impl serde::Serialize) -> Vec<u8> {
         serde_json::to_vec(&json!({"method":method, "params":params})).unwrap()
     }
@@ -679,7 +689,7 @@ mod request_pools {
 
     #[tokio::test]
     async fn keyed_aft_resubmits_keep_both_streams_in_long_held_pool() {
-        let f = Fixture::new(Cut::None, 1).await;
+        let f = Fixture::new(Cut::HoldConnect, 1).await;
         let motor = f.motor();
         let handler = Handler::new(f.config.clone()).with_motor(motor.clone());
         let mut rig = Rig::start(handler, "ck-motor").await;
@@ -693,6 +703,7 @@ mod request_pools {
         assert!(body.starts_with(br#"{"method":"exec.run","params":{"#));
         send_body(&mut rig.daemon, 100, body.clone()).await;
         send_body(&mut rig.daemon, 101, body).await;
+        release_captured_run(&f, &rig, "long_held").await;
         let mut accepted = HashMap::new();
         while accepted.len() < 2 {
             let frame = receive(&mut rig.daemon).await;
@@ -732,7 +743,7 @@ mod request_pools {
     async fn reordered_stream_envelopes_increment_health_counter_and_warn_once() {
         let logs = crate::logging::Captured::default();
         let _guard = crate::logging::scoped(logs.clone());
-        let f = Fixture::new(Cut::None, 1).await;
+        let f = Fixture::new(Cut::HoldConnect, 1).await;
         let motor = f.motor();
         let handler = Handler::new(f.config.clone()).with_motor(motor.clone());
         let mut rig = Rig::start(handler, "ck-motor").await;
@@ -747,6 +758,7 @@ mod request_pools {
         )
         .into_bytes();
         send_body(&mut rig.daemon, 100, body).await;
+        release_captured_run(&f, &rig, "default").await;
         let first = reply_on(&mut rig, 100).await;
         let StreamRecord::Accepted(accepted) = serde_json::from_slice(&first.body).unwrap() else {
             panic!("expected acceptance: {first:?}")
@@ -977,7 +989,12 @@ mod request_pools {
     #[tokio::test]
     async fn same_route_stream_cancel_and_immediate_followup_do_not_cancel_jobs() {
         for learn_id in [false, true] {
-            let f = Fixture::new(Cut::None, 1).await;
+            let cut = if learn_id {
+                Cut::HoldConnect
+            } else {
+                Cut::None
+            };
+            let f = Fixture::new(cut, 1).await;
             let motor = f.motor();
             let handler = Handler::new(f.config.clone()).with_motor(motor.clone());
             let mut rig = Rig::start(handler, "ck-motor").await;
@@ -987,6 +1004,7 @@ mod request_pools {
             );
             send_body(&mut rig.daemon, 100, aft_body("exec.run", pool_request(&f))).await;
             let id = if learn_id {
+                release_captured_run(&f, &rig, "long_held").await;
                 let frame = reply_on(&mut rig, 100).await;
                 let StreamRecord::Accepted(accepted) = serde_json::from_slice(&frame.body).unwrap()
                 else {
