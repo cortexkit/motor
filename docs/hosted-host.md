@@ -274,14 +274,15 @@ the gap's tick even if helper cleanup fails. The execution remains unended and
 the disk stays attached until the helper stop succeeds; result delivery does
 not authorize workspace recovery or disk reuse.
 
-Recovery deletes a disk at once only if its guest has looked and can't repair it.
-Other outcomes say nothing about the disk:
+Recovery deletes a disk at once only if its guest reports that even the last resort,
+reformatting it, has failed. Other outcomes don't prove that the disk is broken:
 
-- **Nobody could look:** the helper refuses the start, the VM is gone, for example
-  because the server went down, the connection is lost, or the guest doesn't know the
-  request. The check starts again in a new VM after 10, 30 and 90 seconds.
-- **The time ran out:** the check starts once more with twice `recovery_timeout_ms`,
-  and not while other disks are being checked.
+- **The check failed otherwise:** the helper refuses the start, the VM is gone, for
+  example because the server went down, the connection is lost, or another command in
+  the guest fails. The check starts again in a new VM after 10, 30 and 90 seconds.
+- **The time ran out:** the check starts once more with twice `recovery_timeout_ms`.
+  This second try runs alone: it waits for the checks of other disks, and no other
+  check starts until its VM is gone.
 
 If the last of these tries gives no result either, the disk is deleted and the next
 build of that checkout starts cold. After a restart, `motor-host` first asks a

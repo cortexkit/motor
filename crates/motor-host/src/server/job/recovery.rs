@@ -15,8 +15,10 @@ pub(in crate::server) struct Worker {
 }
 
 /// What the guest's reply says about the disk. Its texts are the only sign of what
-/// went wrong: motor-runner's `recovery_command` writes both of them. Any other
-/// error means that the guest didn't get to look at the disk.
+/// went wrong; motor-runner's `recovery_command` writes both of them. The guest
+/// repairs what it can and reformats the disk as its last resort. Only if that
+/// fails, too, is the disk beyond repair. Any other failed command, such as `sync`
+/// or `umount`, can work the next time.
 fn guest_verdict(reply: &Value) -> std::result::Result<String, (Unchecked, anyhow::Error)> {
     if reply["ok"] == true {
         return reply["recovery"]
@@ -29,9 +31,9 @@ fn guest_verdict(reply: &Value) -> std::result::Result<String, (Unchecked, anyho
             });
     }
     let error = reply["error"].as_str().unwrap_or("guest recovery refused");
-    let why = if error.contains("recovery budget exhausted") {
+    let why = if error == "recovery budget exhausted" {
         Unchecked::TimedOut
-    } else if error.contains(": status=") {
+    } else if error.starts_with("mkfs.xfs: status=") {
         Unchecked::Broken
     } else {
         Unchecked::Failed

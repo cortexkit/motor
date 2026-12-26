@@ -105,10 +105,7 @@ impl Host {
         if !disk.quarantined
             || disk.recovery.is_some()
             || disk.attached_job.is_some()
-            || disk
-                .recovery_retries
-                .as_ref()
-                .is_some_and(|retries| self.recovery_must_wait(disk_id, retries, now_ms))
+            || self.recovery_must_wait(disk_id, disk, now_ms)
             || self.is_closed(&disk.sub)
         {
             return Ok(());
@@ -147,18 +144,32 @@ impl Host {
     }
 
     #[cfg(unix)]
-    fn recovery_must_wait(&self, disk_id: &str, retries: &Retries, now_ms: u64) -> bool {
+    fn recovery_must_wait(&self, disk_id: &str, disk: &WorkspaceDisk, now_ms: u64) -> bool {
         // A clock that was set back must not hold the disk for long.
         let longest = FAILED_CHECK_PAUSE_MS * 3u64.pow(FAILED_CHECK_RETRIES);
-        let pausing = retries
-            .not_before_ms
-            .is_some_and(|at| at > now_ms && at - now_ms <= longest);
-        // A check that ran out of time once gets its second try without the load
-        // of others. After a crash of the server many disks are checked at once.
-        let mut disks = self.snapshot.per_job.disks.open();
-        pausing
-            || (retries.timed_out > 0
-                && disks.any(|(id, disk)| id != disk_id && disk.recovery.is_some()))
+        let retries = disk.recovery_retries.as_ref();
+        if retries
+            .and_then(|retries| retries.not_before_ms)
+            .is_some_and(|at| at > now_ms && at - now_ms <= longest)
+        {
+            return true;
+        }
+        // A check that ran out of time once gets its second try without the load of
+        // others. After a crash of the server many disks are checked at once. So it
+        // waits for the others, and the others wait for it. A check whose VM is gone
+        // puts no load on the server, however long its disk still takes to go.
+        let mut others = self.snapshot.per_job.disks.open().filter(|(id, other)| {
+            *id != disk_id
+                && other
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.memory_debit_mib != 0)
+        });
+        if disk.second_try() {
+            others.next().is_some()
+        } else {
+            others.any(|(_, other)| other.second_try())
+        }
     }
 
     /// Records that a check ended without a usable disk, and decides whether to
@@ -343,6 +354,16 @@ impl Host {
             next.per_job.disks.insert(fresh_id, fresh);
         }
         self.save(next)
+    }
+}
+
+impl WorkspaceDisk {
+    /// Whether this disk's check has run out of time once.
+    #[cfg(unix)]
+    fn second_try(&self) -> bool {
+        self.recovery_retries
+            .as_ref()
+            .is_some_and(|retries| retries.timed_out > 0)
     }
 }
 
