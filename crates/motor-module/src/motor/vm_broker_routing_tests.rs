@@ -130,10 +130,28 @@ async fn broker_placement_hides_native_host_names_but_preserves_linux() {
                 )
                 .unwrap();
         } else {
-            assert_eq!(
-                serde_json::to_vec(&sidecar).unwrap(),
-                serde_json::to_vec(&serde_json::to_value(&state).unwrap()).unwrap()
-            );
+            // A Linux job shows its server. The record has only what the terminal
+            // reads: the stored route also has the job's result and its lease.
+            let stored = serde_json::to_value(&state).unwrap();
+            assert_eq!(sidecar["placement"]["host"], HOST);
+            assert_eq!(sidecar["placement"]["vm"], VM);
+            assert_eq!(sidecar["billed_vcpu_ms"], 6001);
+            for (member, value) in sidecar.as_object().unwrap() {
+                let stored = stored.get(member).unwrap_or(&serde_json::Value::Null);
+                assert_eq!(value, stored, "{member}");
+                assert!(
+                    [
+                        "run_sent",
+                        "placement",
+                        "workspace_slot",
+                        "max_runtime_s",
+                        "billed_vcpu_ms",
+                        "billing"
+                    ]
+                    .contains(&member.as_str()),
+                    "{member} isn't for the terminal"
+                );
+            }
         }
 
         motor.close().await;
