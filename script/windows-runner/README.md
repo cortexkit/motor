@@ -383,7 +383,7 @@ The evidence directory must not exist yet, even as an empty directory. This is
 a direct SYSTEM invocation; `run-system.ps1` still runs the full qualification.
 The default qualification also runs both cases, before the five cache-reuse jobs.
 
-After a change of the guest image or the guest agent, also run `qualify-guest-rules.py --evidence <new folder>` by hand, as SYSTEM, from the release's `script\windows-runner` folder: it checks network isolation, cancellation, cache separation, symlink collection, persistence between VMs and exit codes in real job VMs, prints PASS or FAIL per rule, and gates no install or update.
+After a change of the guest image or the guest agent, also run `qualify-guest-rules.py --evidence <new folder>` by hand, as SYSTEM, from the release's `script\windows-runner` folder: it checks network isolation, cancellation, cache separation, symlink collection, persistence between VMs and exit codes in real job VMs, prints PASS or FAIL per rule, and gates no install or update. Before a new image is used, add `--checkout PATH` for each real repository that will build on it; a checkout whose preparation is refused fails.
 
 ## Diagnose an agent connection failure
 

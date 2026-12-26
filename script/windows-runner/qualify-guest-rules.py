@@ -11,6 +11,10 @@ MotorRunner service is running and has no other job:
 The evidence folder must not exist yet. The script prints one PASS or FAIL line per
 rule, runs every rule even after a failure, and exits with 1 if a rule failed. Each
 run uses new workspace names, so the cache disks of earlier runs don't affect it.
+
+Add --checkout PATH, as often as you like, to also prepare real checkouts. Before
+a new guest image is used, name the repositories that will build on it: small test
+projects don't show every lockfile that the preparation refuses.
 """
 import argparse
 import base64
@@ -18,6 +22,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 import time
 import uuid
@@ -27,6 +32,8 @@ _SPEC = importlib.util.spec_from_file_location("windows_qualification_jobs", Pat
 assert _SPEC is not None and _SPEC.loader is not None
 JOBS = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(JOBS)
+
+GIT = r"C:\Program Files\Git\cmd\git.exe"
 
 # Booting the VM and preparing the workspace happen before the first output.
 READY_TIMEOUT_S = 600
@@ -209,8 +216,41 @@ def powershell(script):
     return "powershell.exe -NoProfile -EncodedCommand " + base64.b64encode(script.encode("utf-16le")).decode("ascii")
 
 
+class Source:
+    """The commit a job checks out, with the bundle that carries it."""
+
+    def __init__(self, repo, commit, tree):
+        self.commit = commit
+        self.tree = tree
+        bundle = repo.with_suffix(".bundle")
+        JOBS.fixture_bundle(repo, bundle, commit)
+        self.bundle = bundle.read_bytes()
+
+    @classmethod
+    def of_checkout(cls, checkout, repo):
+        """Copy the files of the checkout's last commit, without its history.
+
+        Only reads the checkout: uncommitted and ignored files never reach the job.
+        """
+        def read(*args, data=None):
+            # SYSTEM doesn't own the checkout, and Git refuses to read one it doesn't own.
+            result = subprocess.run([GIT, "-c", "safe.directory=*", "-C", str(checkout), *args], input=data, capture_output=True)
+            if result.returncode:
+                raise RuntimeError(f"cannot read checkout {checkout}: {result.stderr.decode(errors='replace').strip()}")
+            return result.stdout
+
+        tree = read("rev-parse", "--verify", "HEAD^{tree}").decode().strip()
+        listed = read("rev-list", "--objects", "--no-object-names", tree)
+        pack = read("pack-objects", "--stdout", "-q", data=listed)
+        repo.mkdir()
+        JOBS.git(repo, "init", "-b", "main")
+        subprocess.run([GIT, "-C", str(repo), "index-pack", "--stdin"], input=pack, check=True, capture_output=True)
+        commit = JOBS.git(repo, "-c", "user.name=Qualification", "-c", "user.email=qualification@invalid", "commit-tree", tree, "-m", "checkout")
+        return cls(repo, commit, tree)
+
+
 class Rules:
-    def __init__(self, root, runner, evidence):
+    def __init__(self, root, runner, evidence, checkouts=()):
         self.root = root
         self.runner = runner
         self.evidence = evidence
@@ -223,27 +263,26 @@ class Rules:
         # Too long for the guest's command line, so jobs run these from the checkout.
         (repo / "symlinks.ps1").write_text(SYMLINK_SCRIPT, encoding="ascii")
         (repo / "persistence.ps1").write_text(PERSISTENCE_SCRIPT, encoding="ascii")
-        self.commit, self.tree = JOBS.commit_fixture(repo)
-        bundle = evidence / "fixture.bundle"
-        JOBS.fixture_bundle(repo, bundle, self.commit)
-        self.bundle = bundle.read_bytes()
+        self.fixture = Source(repo, *JOBS.commit_fixture(repo))
+        self.checkouts = checkouts
 
     def workspace(self, name):
         return f"/qualification/guest-rules-{self.run_id}/{name}"
 
-    def job(self, name, workspace, command, cancel_after=None):
+    def job(self, name, workspace, command, cancel_after=None, source=None):
         """Run one job and return its id, terminal and output.
 
         With cancel_after, cancel the job once its output holds that line.
         """
+        source = source or self.fixture
         job = str(uuid.uuid4())
         channel = JOBS.Channel(self.runner, self.root, self.evidence / f"bridge-{name}.log")
         output = bytearray()
         try:
-            channel.send(dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key=workspace, repository_root=workspace, cwd=workspace, command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=self.commit, tree_hash=self.tree, integration_tip=self.commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository=workspace, length=len(self.bundle), sha256=hashlib.sha256(self.bundle).hexdigest())]))
+            channel.send(dict(type="run", job_id=job, gate_job=True, platform="windows", workspace_key=workspace, repository_root=workspace, cwd=workspace, command=command, env={}, weight_hint=4, timeout=600, queue_wait_limit_s=60, snapshot_commit=source.commit, tree_hash=source.tree, integration_tip=source.commit, siblings=[], git_dependencies=[], bundles=[dict(index=0, repository=workspace, length=len(source.bundle), sha256=hashlib.sha256(source.bundle).hexdigest())]))
             channel.until("accepted")
-            for offset in range(0, len(self.bundle), 65536):
-                channel.send(dict(type="bundle_chunk", index=0, offset=offset, data=base64.b64encode(self.bundle[offset:offset+65536]).decode()))
+            for offset in range(0, len(source.bundle), 65536):
+                channel.send(dict(type="bundle_chunk", index=0, offset=offset, data=base64.b64encode(source.bundle[offset:offset+65536]).decode()))
             if cancel_after is not None:
                 self.wait_for_line(channel, output, cancel_after)
                 channel.send(dict(type="cancel", job_id=job))
@@ -358,6 +397,19 @@ class Rules:
             if terminal.get("outcome") != {"type": "windows_exit", "code": code}:
                 raise RuntimeError(f"job {job} should end with {code}: {terminal.get('outcome')}")
 
+    def checkout_prepares(self, index, checkout):
+        name = f"checkout-{index}"
+        source = Source.of_checkout(checkout, self.evidence / name)
+        job, terminal, output = self.job(name, self.workspace(name), "echo preparation-not-refused", source=source)
+        outcome = terminal.get("outcome")
+        if outcome.get("type") == "refused_before_start":
+            raise RuntimeError(f"job {job} was refused ({outcome.get('reason')}): {terminal.get('refusal_detail')}")
+        if outcome != {"type": "windows_exit", "code": 0} or b"preparation-not-refused" not in output:
+            raise RuntimeError(f"job {job} did not run its command: {outcome}; see output-{name}.bin")
+        # The runner may start a job without its packages; that isn't a prepared checkout.
+        if b"bun install skipped" in output:
+            raise RuntimeError(f"job {job} ran without its Bun packages; see output-{name}.bin")
+
     ALL = (
         ("no-network-but-loopback", no_network_but_loopback),
         ("cancel-kills-detached-child", cancel_kills_detached_child),
@@ -369,9 +421,12 @@ class Rules:
 
     def check_all(self):
         failed = False
-        for name, check in self.ALL:
+        checks = [(name, check, ()) for name, check in self.ALL]
+        checks += [(f"checkout-prepares {checkout}", Rules.checkout_prepares, (index, checkout))
+                   for index, checkout in enumerate(self.checkouts)]
+        for name, check, arguments in checks:
             try:
-                check(self)
+                check(self, *arguments)
             except Exception as error:
                 failed = True
                 print(f"FAIL {name}: " + " ".join(f"{type(error).__name__}: {error}".split()), flush=True)
@@ -384,9 +439,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path(r"C:\ProgramData\MotorRunner"))
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--checkout", type=Path, action="append", default=[], metavar="PATH",
+                        help="Also prepare the last commit of this checkout in a small job; repeatable. Only the checkout itself is sent, so one that needs sibling checkouts or Git dependencies is refused")
     args = parser.parse_args(argv)
     args.evidence.mkdir(parents=True, exist_ok=False)
-    return 0 if Rules(args.root, args.root / "bin/motor-runner.exe", args.evidence).check_all() else 1
+    return 0 if Rules(args.root, args.root / "bin/motor-runner.exe", args.evidence, args.checkout).check_all() else 1
 
 
 if __name__ == "__main__":
