@@ -67,6 +67,25 @@ pub(super) fn adopt_staged_renames(path: &Path, head: &str, index: &Index) -> io
 /// How the notice about files that share one place on the disk begins.
 pub(crate) const SHARED_FILES_LABEL: &str = "one file on this disk: ";
 
+/// A false positive only costs another look at Git's index. Keep a short
+/// hash per path rather than a second copy of every file name.
+pub(super) fn may_share<'a>(mut names: impl Iterator<Item = &'a std::path::PathBuf>) -> bool {
+    let mut seen = HashSet::with_capacity(names.size_hint().0);
+    names.any(|name| {
+        let mut hash = DefaultHasher::new();
+        name.to_string_lossy().to_lowercase().hash(&mut hash);
+        !seen.insert(hash.finish())
+    })
+}
+
+#[test]
+fn only_possible_aliases_need_another_index_check() {
+    let paths =
+        ["src/Öne.rs", "other/öne.rs", "src/two.rs", "SRC/öne.rs"].map(std::path::PathBuf::from);
+    assert!(!may_share(paths[..3].iter()));
+    assert!(may_share(paths.iter()));
+}
+
 /// Two or more committed files whose names differ only in upper and lower case, on a
 /// disk that has room for one of them.
 #[derive(Clone, Debug, PartialEq, Eq)]

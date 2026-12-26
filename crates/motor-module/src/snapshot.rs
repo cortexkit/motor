@@ -1428,7 +1428,13 @@ fn snapshot_with_hook_and_timeout(
                 }
             }
             index_modes::adopt_staged(path, &index, &listed.stdout)?;
-            let shared_files = letter_case::separate(path, &head, &index)?;
+            // The inventory before `git add` still has every tracked name,
+            // even those that Git for Windows dropped from the temporary index.
+            let shared_files = if letter_case::may_share(before.files.keys()) {
+                letter_case::separate(path, &head, &index)?
+            } else {
+                Vec::new()
+            };
             let write_tree = || {
                 output(
                     command(path)
