@@ -114,15 +114,16 @@ mod tests {
         assert!(!asked.has(Uuid::nil(), 1) && !asked.has(Uuid::nil(), 2));
         assert_eq!(logs.text().matches("didn't ask for").count(), before + 1);
 
+        let root = Path::new(if cfg!(windows) { r"C:\work" } else { "/work" });
+        let cwd = root.join("crate");
         let agent = Job {
             return_requested: Some(vec!["./out/../report".into(), "../a".into()]),
-            return_cwd: Some("/work/crate".into()),
+            return_cwd: Some(cwd.to_str().unwrap().into()),
             ..Job::default()
         };
         assert_eq!(
-            kept(&agent, &["/work/crate/report", "/work/a"]).unwrap(),
-            [Path::new("/work/crate/report"), Path::new("/work/a")]
-                .map(|path| path.to_string_lossy().into_owned())
+            kept(&agent, &strange).unwrap(),
+            [cwd.join("report"), root.join("a")].map(|path| path.to_string_lossy().into_owned())
         );
     }
 

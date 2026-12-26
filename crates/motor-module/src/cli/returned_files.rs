@@ -608,11 +608,15 @@ mod tests {
     #[test]
     fn a_local_file_is_read_once_before_and_once_after_the_job() {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-return-reads");
-        let root = scratch.path().canonicalize().unwrap();
+        // Use the same spelling as the CLI. A Windows verbatim path treats
+        // the slashes in `./returned` as file name characters.
+        let root = crate::local_files::canonicalize(scratch.path()).unwrap();
         let destination = root.join("returned");
         std::fs::write(&destination, b"old").unwrap();
         let path = destination.to_str().unwrap().to_owned();
         let spelled = format!("{}/./returned", root.to_str().unwrap());
+        assert_ne!(path, spelled);
+        assert_eq!(destination, Path::new(&spelled));
         let paths = vec![path.clone(), path.clone(), spelled.clone()];
         READS.set(0);
         let before = before(&root, &paths);
