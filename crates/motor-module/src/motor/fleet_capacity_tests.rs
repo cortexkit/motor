@@ -374,6 +374,11 @@ async fn fleet_workspace_busy_outlasts_queue_limit_and_still_places() {
             status.waiting_on.as_deref(),
             Some("an earlier job on this checkout")
         );
+        assert_eq!(
+            motor.machine_jobs_health().await["linux"]["waiting_for_capacity"],
+            0,
+            "a wait for the job's own checkout doesn't make the platform busy"
+        );
         no_request_until(&h, 10_000).await;
     }
     assert_eq!(

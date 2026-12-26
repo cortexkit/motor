@@ -413,7 +413,7 @@ async fn macos_runner_full_resumes_waiting_after_restart() {
     until("the restarted placement wait", || {
         restarted
             .hosted_lease_wait_status(id, restarted.storage.job(id).as_ref())
-            .and_then(|status| status.waiting_on)
+            .and_then(|(status, _)| status.waiting_on)
             .is_some_and(|text| text.contains("the server is full"))
     })
     .await;

@@ -6,7 +6,7 @@
 //! so a reason is never copied from one. [`reason`] picks one of a few fixed
 //! sentences instead.
 
-use super::{health::platform_name, restart, Motor};
+use super::{health::platform_name, restart, wait_cause::WaitCause, Motor};
 use crate::storage::Job;
 use motor_protocol::{Platform, ProgressPhase, Uuid};
 use serde::{Deserialize, Serialize};
@@ -63,30 +63,19 @@ pub(crate) struct Build {
 }
 
 /// Why a build waits, in words that say nothing about servers or other builds'
-/// numbers. `label` is the wait text its own caller sees.
-fn reason(platform: &str, label: Option<&str>) -> String {
+/// numbers.
+fn reason(platform: &str, cause: Option<WaitCause>) -> String {
     use crate::hosted::{
         CUT_UPLOAD_LABEL, PROJECT_FIRST_LABEL, RECONNECTING_LABEL, WORKSPACE_BUSY_LABEL,
     };
-    let label = label.unwrap_or_default();
-    if let Some(known) = [
-        PROJECT_FIRST_LABEL,
-        RECONNECTING_LABEL,
-        CUT_UPLOAD_LABEL,
-        restart::NOTICE,
-    ]
-    .into_iter()
-    .find(|known| label.starts_with(known))
-    {
-        return known.into();
-    }
-    let target = match label {
-        "sibling user of this checkout" | "sibling checkout owner" => {
-            "an earlier job on a sibling checkout"
-        }
-        "workspace owner" | "checkout disk" => WORKSPACE_BUSY_LABEL,
-        _ if label.starts_with(WORKSPACE_BUSY_LABEL) => WORKSPACE_BUSY_LABEL,
-        _ => match platform {
+    let target = match cause {
+        Some(WaitCause::ProjectFirst) => return PROJECT_FIRST_LABEL.into(),
+        Some(WaitCause::Reconnecting) => return RECONNECTING_LABEL.into(),
+        Some(WaitCause::CutUpload) => return CUT_UPLOAD_LABEL.into(),
+        Some(WaitCause::Restart) => return restart::NOTICE.into(),
+        Some(WaitCause::SiblingCheckout) => "an earlier job on a sibling checkout",
+        Some(WaitCause::Checkout | WaitCause::CheckoutDisk) => WORKSPACE_BUSY_LABEL,
+        Some(WaitCause::Capacity | WaitCause::Memory | WaitCause::Other) | None => match platform {
             "macos" => crate::hosted::MACOS_LEASE_WAIT_LABEL,
             "windows" => crate::hosted::WINDOWS_LEASE_WAIT_LABEL,
             _ => crate::hosted::LEASE_WAIT_LABEL,
@@ -172,7 +161,7 @@ impl Motor {
         let returning_since = reporter
             .as_ref()
             .and_then(|reporter| reporter.returning_since());
-        let (state, label) = if returning_since.is_some() {
+        let (state, cause) = if returning_since.is_some() {
             (State::Returning, None)
         } else if started_at_ms.is_some() {
             (State::Running, None)
@@ -208,20 +197,20 @@ impl Motor {
             since_ms,
             time_limit_s: time_limit_s(job),
             first: job.went_first,
-            reason: (state == State::Waiting).then(|| reason(platform, label.as_deref())),
+            reason: (state == State::Waiting).then(|| reason(platform, cause)),
             gives_up_at_ms: (state == State::Waiting)
                 .then(|| asked_at_ms.saturating_add(job.queue_wait_limit_s.saturating_mul(1000))),
         }
     }
 
     /// The state of a job whose command hasn't started and, while it waits,
-    /// the wait text its caller sees.
+    /// what for, as its caller is told.
     fn state_before_start(
         &self,
         id: Uuid,
         job: &Job,
         reporter: Option<&super::progress::Reporter>,
-    ) -> (State, Option<String>) {
+    ) -> (State, Option<WaitCause>) {
         let phase = reporter.and_then(|reporter| reporter.current_phase());
         let sent = job
             .hosted_route_ref()
@@ -245,16 +234,13 @@ impl Motor {
             }
             // The same choice as in the caller's own status: after a restart or
             // a cut upload only these two waits say more than the notice.
-            let notice = self.wait_notice(id, job).map(str::to_owned);
-            let label = reporter
+            let notice = self.wait_notice(id, job).map(WaitCause::from_text);
+            let cause = reporter
                 .and_then(|reporter| reporter.hosted_lease_wait())
-                .filter(|label| {
-                    notice.is_none()
-                        || label.starts_with(crate::hosted::WORKSPACE_BUSY_LABEL)
-                        || label.starts_with(crate::hosted::PROJECT_FIRST_LABEL)
-                })
+                .map(|wait| wait.cause)
+                .filter(|cause| notice.is_none() || cause.outweighs_notice())
                 .or(notice);
-            return (State::Waiting, label);
+            return (State::Waiting, cause);
         }
         if reporter.is_some_and(|reporter| reporter.is_preparing()) {
             return (State::Preparing, None);
@@ -268,7 +254,7 @@ impl Motor {
         match (reply.state.as_str(), reply.waiting_on.as_deref()) {
             ("running", _) => (State::Running, None),
             ("starting", _) | ("queued", Some("workspace setup")) => (State::Preparing, None),
-            ("queued", _) => (State::Waiting, reply.waiting_on),
+            ("queued", waiting) => (State::Waiting, waiting.map(WaitCause::from_text)),
             // The upload of a caller that asked for progress is a phase of its
             // own. Once that ended, the server sets up the checkout.
             ("uploading", _) if reporter.is_some_and(|r| r.enabled()) && phase.is_none() => {

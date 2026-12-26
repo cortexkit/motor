@@ -1,4 +1,5 @@
 use super::pinned_routing_tests::{request, until, HeldClock};
+use super::wait_cause::WaitCause;
 use super::*;
 use crate::hosted::{
     boat_tests::committed_repo,
@@ -839,7 +840,7 @@ fn queue_wait_maps_runner_and_host_labels() {
         ("", None),
         ("a label from a newer runner", None),
     ] {
-        assert_eq!(progress::waiting_on(label), expected, "{label}");
+        assert_eq!(WaitCause::from_text(label).progress(), expected, "{label}");
     }
     let holder = Uuid::now_v7();
     assert_eq!(

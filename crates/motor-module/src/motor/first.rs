@@ -2,7 +2,7 @@
 //! its project. The broker keeps the order; this side finds the job and
 //! explains refusals from what the store knows about it.
 
-use super::Motor;
+use super::{wait_cause::WaitCause, Motor};
 use crate::{hosted::first::FirstError, storage::Job};
 use motor_protocol::Uuid;
 use serde::{Deserialize, Serialize};
@@ -218,7 +218,7 @@ impl Motor {
             .unwrap()
             .get(&id)
             .and_then(|(_, reporter)| reporter.hosted_lease_wait())
-            .is_some_and(|wait| wait.starts_with(crate::hosted::WORKSPACE_BUSY_LABEL));
+            .is_some_and(|wait| wait.cause == WaitCause::Checkout);
         if busy_checkout {
             return refusal(
                 "motor_job_not_waiting",

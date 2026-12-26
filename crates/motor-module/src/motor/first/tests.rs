@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     hosted::tests::harness::{Behavior, Harness, NoSsh, Scratch},
+    motor::wait_cause::LeaseWait,
     HostedJobState,
 };
 use motor_protocol::{Outcome, Platform, TerminalRecord};
@@ -142,10 +143,11 @@ async fn a_job_behind_its_own_checkout_is_not_called_gone() {
     let rig = Rig::new().await;
     let id = rig.waiting(ID);
     let reporter = crate::motor::progress::Reporter::new(false, 2);
-    reporter.report_hosted_lease_wait(Some(format!(
-        "{}; at most 2 vCPUs can start sooner",
-        crate::hosted::WORKSPACE_BUSY_LABEL
-    )));
+    let wait = |cause| LeaseWait {
+        cause,
+        text: "any text".into(),
+    };
+    reporter.report_hosted_lease_wait(Some(wait(WaitCause::Checkout)));
     let _submission = rig
         .motor
         .observe_health_submission(id, Platform::Linux, reporter.clone());
@@ -154,7 +156,7 @@ async fn a_job_behind_its_own_checkout_is_not_called_gone() {
         rig.refused().await,
         format!("{ID} waits for its own checkout, not for a server; it can go first once another build of that checkout ends")
     );
-    reporter.report_hosted_lease_wait(Some(crate::hosted::LEASE_WAIT_LABEL.into()));
+    reporter.report_hosted_lease_wait(Some(wait(WaitCause::Capacity)));
     rig.answer(404, json!({"error":"not_waiting"}));
     assert_eq!(
         rig.refused().await,

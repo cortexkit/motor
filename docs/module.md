@@ -236,14 +236,17 @@ the platform or that capacity is guaranteed. A current placement or capacity
 wait from this machine makes that platform busy.
 
 The `machine.jobs` metric counts only jobs retained by this installation, per
-platform, as `running`, `waiting_for_capacity` or `unknown`. Workspace, upload
-and setup waits are not capacity waits. Unconfirmed job states are counted as
+platform, as `running`, `waiting_for_capacity` or `unknown`. A job that already
+has its server and waits there for free memory counts as waiting for capacity too.
+Workspace, upload and setup waits are not capacity waits. Unconfirmed job states are counted as
 unknown rather than silently reported as idle; an unsampled or expired job
 snapshot is null. No host names, slot counts, VM state, host memory, host disk,
 repository usage or historical queue percentiles enter module health, including
 its machine-readable metrics. Tests:
 `health_hides_retained_host_leases_from_text_and_metrics`,
-`machine_counts_only_its_jobs_per_platform_and_live_capacity_waits`.
+`machine_counts_only_its_jobs_per_platform_and_live_capacity_waits`,
+`job_counts_distinguish_capacity_from_workspace_and_historical_waits`,
+`fleet_workspace_busy_outlasts_queue_limit_and_still_places`.
 
 Until the first account check after a start has answered, for at most 40 seconds,
 the sign-in reads `not confirmed yet; checking`, and no text asks to sign in. Test:

@@ -1,3 +1,4 @@
+use super::wait_cause::{LeaseWait, WaitCause};
 use super::*;
 use std::{
     collections::{HashMap, VecDeque},
@@ -989,7 +990,7 @@ impl Motor {
         &self,
         id: Uuid,
         job: Option<&crate::storage::Job>,
-    ) -> Option<JobStatusReply> {
+    ) -> Option<(JobStatusReply, WaitCause)> {
         let job = job?;
         let state = job.hosted_route()?;
         // A fresh booking clears the attempt flag and the granted placement,
@@ -1006,14 +1007,16 @@ impl Motor {
         // After a restart there is no placement owner to receive a grant.
         let active = self.health_progress.lock().unwrap();
         let (_, reporter) = active.get(&id)?;
-        let waiting_on = reporter
-            .hosted_lease_wait()
-            .unwrap_or_else(|| reporter.hosted_lease_wait_target().into());
-        Some(JobStatusReply {
+        let wait = reporter.hosted_lease_wait().unwrap_or_else(|| LeaseWait {
+            cause: WaitCause::Capacity,
+            text: reporter.hosted_lease_wait_target().into(),
+        });
+        let reply = JobStatusReply {
             state: "queued".into(),
-            waiting_on: Some(waiting_on),
+            waiting_on: Some(wait.text),
             ..empty_status(id)
-        })
+        };
+        Some((reply, wait.cause))
     }
 
     /// What this process last heard about a job sent to a server, without

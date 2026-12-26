@@ -56,7 +56,9 @@ fn cloud_project_first_refusals_carry_the_order_of_the_project() {
             order,
             ..WaitHint::default()
         };
-        Error::NoCapacity(5_000).lease_wait_label(LEASE_WAIT_LABEL, hint)
+        Error::NoCapacity(5_000)
+            .lease_wait(LEASE_WAIT_LABEL, hint)
+            .map(|wait| wait.text)
     };
     // The broker names the build by its queue key, which ck-motor sets to the
     // job ID. A key from another client leaves an ordinary wait for capacity.
@@ -84,7 +86,11 @@ fn a_wait_for_the_accounts_own_limit_says_so() {
         account_limit: AccountLimit::from_refusal(body),
         ..WaitHint::default()
     };
-    let label = |hint| Error::NoCapacity(5_000).lease_wait_label(LEASE_WAIT_LABEL, hint);
+    let label = |hint| {
+        Error::NoCapacity(5_000)
+            .lease_wait(LEASE_WAIT_LABEL, hint)
+            .map(|wait| wait.text)
+    };
     let limited = hint(&body);
     assert_eq!(
         label(limited).as_deref(),
@@ -147,7 +153,8 @@ fn cloud_overflow_workspace_busy_and_malformed_limits_are_advisory() {
     };
     assert_eq!(
         Error::WorkspaceBusy(10_000)
-            .lease_wait_label(LEASE_WAIT_LABEL, hint(&busy))
+            .lease_wait(LEASE_WAIT_LABEL, hint(&busy))
+            .map(|wait| wait.text)
             .as_deref(),
         Some("an earlier job on this checkout; a time limit of 1 hour or less can start sooner"),
     );

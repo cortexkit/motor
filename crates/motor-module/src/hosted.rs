@@ -17,6 +17,7 @@ mod wait_hint;
 use crate::{
     caller_paths::{Caller, CALLER},
     config::BrokerTokenSource,
+    motor::wait_cause::{LeaseWait, WaitCause},
     storage::Storage,
     transport::Channel,
     Config,
@@ -862,21 +863,22 @@ impl Error {
         }
     }
 
-    fn lease_wait_label(self, target: &str, hint: WaitHint) -> Option<String> {
+    fn lease_wait(self, target: &str, hint: WaitHint) -> Option<LeaseWait> {
+        let wait = |cause, mut text: String| {
+            hint.append_wait(&mut text, usize::MAX);
+            Some(LeaseWait { cause, text })
+        };
         let reason: String = match self {
             Self::WorkspaceBusy(_) => {
-                let mut label = WORKSPACE_BUSY_LABEL.to_owned();
-                hint.append_wait(&mut label, usize::MAX);
-                return Some(label);
+                return wait(WaitCause::Checkout, WORKSPACE_BUSY_LABEL.to_owned());
             }
             Self::NoHostFits(vcpus, memory_mib, reason) => {
                 no_host_fits_limits(vcpus, memory_mib, reason)
                     .unwrap_or_else(|| "no server can fit this job".into())
             }
             Self::Capacity | Self::NoCapacity(_) => {
-                if let Some(mut label) = hint.project_first() {
-                    hint.append_wait(&mut label, usize::MAX);
-                    return Some(label);
+                if let Some(text) = hint.project_first() {
+                    return wait(WaitCause::ProjectFirst, text);
                 }
                 hint.account_limit.map_or_else(
                     || "the broker has no free capacity".into(),
@@ -887,9 +889,7 @@ impl Error {
             Self::StorageFull => "the server's disk is full".into(),
             _ => return None,
         };
-        let mut label = format!("{target} ({reason})");
-        hint.append_wait(&mut label, usize::MAX);
-        Some(label)
+        wait(WaitCause::Capacity, format!("{target} ({reason})"))
     }
     fn request_field(&self) -> Option<&str> {
         match self {
@@ -2774,12 +2774,12 @@ impl Client {
         deadline: tokio::time::Instant,
         refusal: Error,
     ) -> Result<(), Error> {
-        let label = refusal.lease_wait_label(
+        let wait = refusal.lease_wait(
             self.progress.hosted_lease_wait_target(),
             WaitHint::default(),
         );
         let hint = self.wait_answers.lock().unwrap().hint.unwrap_or_default();
-        self.progress.hosted_rebook_wait(label, hint);
+        self.progress.hosted_rebook_wait(wait, hint);
         let retry_at = tokio::time::Instant::now() + Duration::from_millis(HOST_FULL_RETRY_MS);
         self.while_placing(tokio::time::sleep_until(retry_at.min(deadline)))
             .await?;
@@ -2879,17 +2879,16 @@ impl Client {
                     answers.observe(*error);
                     answers.hint.unwrap_or_default()
                 };
-                let mut label =
-                    error.lease_wait_label(self.progress.hosted_lease_wait_target(), hint);
-                let offer = self.first_offer().filter(|_| label.is_some());
-                if let (Some(label), Some(id)) = (&mut label, offer) {
-                    wait_hint::append_first_offer(label, id);
+                let mut wait = error.lease_wait(self.progress.hosted_lease_wait_target(), hint);
+                let offer = self.first_offer().filter(|_| wait.is_some());
+                if let (Some(wait), Some(id)) = (&mut wait, offer) {
+                    wait_hint::append_first_offer(&mut wait.text, id);
                 }
                 // An answer that gives no wait of its own can still end the one
                 // shown: the checkout is free, or the broker's queue is unknown.
                 let queue_withdrawn = queue_known && hint.queue.is_none();
-                if label.is_some() || queue_withdrawn || (was_busy && busy_since.is_none()) {
-                    self.progress.report_hosted_lease_wait(label);
+                if wait.is_some() || queue_withdrawn || (was_busy && busy_since.is_none()) {
+                    self.progress.report_hosted_lease_wait(wait);
                     self.progress.report_placement_hint(hint);
                 }
                 if let Some(id) = offer {

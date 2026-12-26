@@ -4,7 +4,7 @@ use crate::hosted::{
     BillingStatus, Client, HOST_LOST_GRACE_S,
 };
 use crate::hosted_salt::tests::motor as test_motor;
-use motor_protocol::{AttachRequest, Outcome, Ran, StreamRecord};
+use motor_protocol::{AttachRequest, Outcome, ProgressPhase, Ran, StreamRecord};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,

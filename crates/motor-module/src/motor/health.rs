@@ -1,5 +1,5 @@
-use super::{progress, Motor};
-use motor_protocol::{Frame, JobStatusReply, Platform, ProgressPhase};
+use super::{progress, wait_cause::WaitCause, Motor};
+use motor_protocol::{Frame, JobStatusReply, Platform};
 use serde_json::{json, Value};
 use std::time::Duration;
 use uuid::Uuid;
@@ -57,15 +57,11 @@ fn job_state(reply: &JobStatusReply) -> Option<&'static str> {
         None
     } else if reply.state == "running" {
         Some("running")
-    } else if reply.waiting_on.as_deref().is_some_and(|waiting| {
-        matches!(
-            waiting,
-            "permits"
-                | "gate job ahead"
-                | "cache fill ahead needs more free permits"
-                | "older job ahead needs more free permits"
-        )
-    }) {
+    } else if reply
+        .waiting_on
+        .as_deref()
+        .is_some_and(|waiting| WaitCause::from_text(waiting).is_capacity())
+    {
         Some("waiting_for_capacity")
     } else if matches!(reply.state.as_str(), "queued" | "uploading" | "starting") {
         // Workspace, upload and setup waits are not waits for remote capacity.
@@ -139,7 +135,13 @@ impl Motor {
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, (platform, reporter))| (*id, (platform.clone(), reporter.current_phase())))
+            .map(|(id, (platform, reporter))| {
+                // None once the job has its server: then only the server knows.
+                let waits_here = reporter
+                    .current_phase()
+                    .map(|_| reporter.waits_for_capacity());
+                (*id, (platform.clone(), waits_here))
+            })
             .collect();
         let mut probes = tokio::task::JoinSet::new();
         let candidates = self.storage.health_jobs();
@@ -156,8 +158,8 @@ impl Motor {
                 if job.retired_direct_windows() {
                     continue;
                 }
-                if let Some((_, Some(phase))) = active.get(id) {
-                    if *phase == ProgressPhase::PlacementWait {
+                if let Some((_, Some(waits_for_capacity))) = active.get(id) {
+                    if *waits_for_capacity {
                         let count = jobs[platform]["waiting_for_capacity"].as_u64().unwrap();
                         jobs[platform]["waiting_for_capacity"] = json!(count + 1);
                     }
@@ -323,7 +325,8 @@ impl Motor {
 mod tests {
     use super::*;
     use motor_protocol::{
-        read_frame_async, write_frame_async, Outcome, Ran, TerminalRecord, PROTOCOL_VERSION,
+        read_frame_async, write_frame_async, Outcome, ProgressPhase, Ran, TerminalRecord,
+        PROTOCOL_VERSION,
     };
     use std::{
         collections::HashMap,
@@ -572,8 +575,18 @@ mod tests {
     fn job_counts_distinguish_capacity_from_workspace_and_historical_waits() {
         let mut reply = reply(Uuid::nil(), "queued", Some("permits"));
         assert_eq!(job_state(&reply), Some("waiting_for_capacity"));
-        reply.waiting_on = Some("workspace".into());
-        assert_eq!(job_state(&reply), None);
+        for waiting in [
+            "memory",
+            "returned bytes budget (needs 10 bytes; 5 of 12 bytes reserved)",
+            "demand exceeds capacity",
+        ] {
+            reply.waiting_on = Some(waiting.into());
+            assert_eq!(job_state(&reply), Some("waiting_for_capacity"), "{waiting}");
+        }
+        for waiting in ["workspace owner", "checkout disk", "workspace setup"] {
+            reply.waiting_on = Some(waiting.into());
+            assert_eq!(job_state(&reply), None, "{waiting}");
+        }
         reply.state = "running".into();
         reply.waiting_on = None;
         assert_eq!(job_state(&reply), Some("running"));

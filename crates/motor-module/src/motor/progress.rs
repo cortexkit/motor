@@ -1,3 +1,4 @@
+use super::wait_cause::{LeaseWait, WaitCause};
 use motor_protocol::{
     Progress, ProgressPhase, ProgressWaitingOn, QueueStatus, SetupProgress, StreamRecord, Uuid,
 };
@@ -80,7 +81,10 @@ impl QueueWait {
             return None;
         }
         Some(Self {
-            waiting_on: status.waiting_on.as_deref().and_then(waiting_on),
+            waiting_on: status
+                .waiting_on
+                .as_deref()
+                .and_then(|text| WaitCause::from_text(text).progress()),
             // The runner and the per-job host name a blocker only from the
             // waiting job's own account, never another account's job, so it
             // can be passed on as is.
@@ -90,34 +94,12 @@ impl QueueWait {
     }
 }
 
-/// Maps a runner or host `waiting_on` label onto the caller's wait reason.
-/// Labels with no matching reason, such as workspace setup or a queued
-/// workspace job, report no reason rather than a guessed one.
-pub(crate) fn waiting_on(label: &str) -> Option<ProgressWaitingOn> {
-    match label {
-        "workspace owner" => Some(ProgressWaitingOn::Checkout),
-        "sibling user of this checkout" | "sibling checkout owner" => {
-            Some(ProgressWaitingOn::SiblingCheckout)
-        }
-        "permits"
-        | "gate job ahead"
-        | "cache fill ahead needs more free permits"
-        | "older job ahead needs more free permits"
-        | "demand exceeds capacity" => Some(ProgressWaitingOn::Capacity),
-        // The runner appends the byte counts to this label.
-        label if label.starts_with("returned bytes budget") => Some(ProgressWaitingOn::Capacity),
-        "memory" => Some(ProgressWaitingOn::Memory),
-        "checkout disk" => Some(ProgressWaitingOn::CheckoutDisk),
-        _ => None,
-    }
-}
-
 /// Lives only on the original submission stream, never in durable job state.
 #[derive(Clone)]
 pub(crate) struct Reporter {
     phase: watch::Sender<Option<Phase>>,
     queue: watch::Sender<QueueState>,
-    hosted_lease_wait: watch::Sender<Option<String>>,
+    hosted_lease_wait: watch::Sender<Option<LeaseWait>>,
     hosted_lease_wait_target: &'static str,
     /// The advice to run `ck motor first`, set at most once per job.
     first_offer: watch::Sender<Option<String>>,
@@ -282,16 +264,20 @@ impl Reporter {
         self.set_phase(ProgressPhase::Connect, checkout_copy, None);
     }
 
-    pub(crate) fn hosted_rebook_wait(&self, label: Option<String>, hint: crate::hosted::WaitHint) {
-        self.report_hosted_lease_wait(label.clone().map(|mut label| {
-            hint.append(&mut label, usize::MAX);
-            label
+    pub(crate) fn hosted_rebook_wait(
+        &self,
+        wait: Option<LeaseWait>,
+        hint: crate::hosted::WaitHint,
+    ) {
+        self.report_hosted_lease_wait(wait.clone().map(|mut wait| {
+            hint.append(&mut wait.text, usize::MAX);
+            wait
         }));
         self.set_phase(
             ProgressPhase::PlacementWait,
             None,
-            label.map(|label| {
-                let mut detail = format!("waiting for {label}");
+            wait.map(|wait| {
+                let mut detail = format!("waiting for {}", wait.text);
                 hint.append(&mut detail, PLACEMENT_DETAIL_MAX_BYTES);
                 detail
             }),
@@ -334,12 +320,21 @@ impl Reporter {
         ))
     }
 
-    pub(crate) fn report_hosted_lease_wait(&self, label: Option<String>) {
-        self.hosted_lease_wait.send_replace(label);
+    pub(crate) fn report_hosted_lease_wait(&self, wait: Option<LeaseWait>) {
+        self.hosted_lease_wait.send_replace(wait);
     }
 
-    pub(super) fn hosted_lease_wait(&self) -> Option<String> {
+    pub(super) fn hosted_lease_wait(&self) -> Option<LeaseWait> {
         self.hosted_lease_wait.borrow().clone()
+    }
+
+    /// Whether the job has no server because none has room. Until the broker
+    /// gives a reason, a job that asks for one counts as waiting for room.
+    pub(super) fn waits_for_capacity(&self) -> bool {
+        self.current_phase() == Some(ProgressPhase::PlacementWait)
+            && self
+                .hosted_lease_wait()
+                .is_none_or(|wait| wait.cause.is_capacity())
     }
 
     fn set_phase(&self, kind: ProgressPhase, checkout_copy: Option<u8>, detail: Option<String>) {

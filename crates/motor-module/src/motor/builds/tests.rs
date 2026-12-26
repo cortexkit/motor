@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     cli::list::text,
     hosted::{RunDelivery, PROJECT_FIRST_LABEL, WORKSPACE_BUSY_LABEL},
-    motor::{first::tests::Rig, progress::Reporter},
+    motor::{first::tests::Rig, progress::Reporter, wait_cause::LeaseWait},
     storage::history::Pending,
 };
 use motor_protocol::{Outcome, RunRequest, TerminalRecord};
@@ -78,7 +78,10 @@ async fn neither_the_text_nor_the_json_says_anything_about_servers_or_other_buil
     let mut submissions = Vec::new();
     let mut wait = |id: Uuid, label: &str| {
         let reporter = Reporter::new(true, 4);
-        reporter.report_hosted_lease_wait(Some(label.into()));
+        reporter.report_hosted_lease_wait(Some(LeaseWait {
+            cause: WaitCause::from_text(label),
+            text: label.into(),
+        }));
         submissions.push(
             rig.motor
                 .observe_health_submission(id, Platform::Linux, reporter),
@@ -318,21 +321,27 @@ fn an_unknown_wait_text_is_never_copied() {
     ] {
         for label in [None, Some("host rack7 is full"), Some("permits")] {
             assert_eq!(
-                reason(platform, label),
+                reason(platform, label.map(WaitCause::from_text)),
                 format!("waiting for a free {server} server")
             );
         }
     }
     assert_eq!(
-        reason("linux", Some("workspace owner")),
+        reason("linux", Some(WaitCause::from_text("workspace owner"))),
         "waiting for an earlier job on this checkout"
     );
     assert_eq!(
-        reason("linux", Some("sibling checkout owner")),
+        reason(
+            "linux",
+            Some(WaitCause::from_text("sibling checkout owner"))
+        ),
         "waiting for an earlier job on a sibling checkout"
     );
     assert_eq!(
-        reason("linux", Some(crate::hosted::CUT_UPLOAD_LABEL)),
+        reason(
+            "linux",
+            Some(WaitCause::from_text(crate::hosted::CUT_UPLOAD_LABEL))
+        ),
         crate::hosted::CUT_UPLOAD_LABEL
     );
 }

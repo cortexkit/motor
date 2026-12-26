@@ -101,6 +101,7 @@ pub(crate) mod submission_key;
 mod upload_activity_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod upload_cancel_tests;
+pub(crate) mod wait_cause;
 
 struct Submission {
     motor: Motor,
@@ -3577,12 +3578,7 @@ impl Motor {
         if notice.is_some()
             && !lease_wait
                 .as_ref()
-                .and_then(|reply| reply.waiting_on.as_deref())
-                // Advice on the job's limits can follow the label.
-                .is_some_and(|waiting| {
-                    waiting.starts_with(crate::hosted::WORKSPACE_BUSY_LABEL)
-                        || waiting.starts_with(crate::hosted::PROJECT_FIRST_LABEL)
-                })
+                .is_some_and(|(_, cause)| cause.outweighs_notice())
             && job.as_ref().is_some_and(|job| {
                 job.local_terminal.is_none()
                     && job.hosted_route().is_some_and(|route| {
@@ -3596,7 +3592,7 @@ impl Motor {
                 ..hosted_result::empty_status(id)
             });
         }
-        if let Some(reply) = lease_wait {
+        if let Some((reply, _)) = lease_wait {
             return Ok(reply);
         }
         if self.hosted_state(id).is_some_and(|state| {
