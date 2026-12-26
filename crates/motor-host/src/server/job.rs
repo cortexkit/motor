@@ -1376,10 +1376,66 @@ impl Drop for Spool {
     }
 }
 
+/// A frame as it travels to the job's runner, into the spool and into the
+/// replay: length-prefixed JSON.
 #[derive(Clone)]
 struct Raw {
     bytes: Vec<u8>,
     value: Value,
+    /// Set for a chunk that the client sent as a payload record.
+    chunk: Option<UploadChunk>,
+}
+
+/// Where an uploaded chunk belongs, and how many file bytes it has. Known from
+/// the payload record, so that nobody has to decode the chunk's base64 for it.
+#[derive(Clone, Copy)]
+struct UploadChunk {
+    index: u32,
+    offset: u64,
+    length: u64,
+}
+
+impl Raw {
+    /// A frame that a client sent, with its length prefix. A payload record
+    /// becomes the JSON frame it stands for, because the job's runner and the
+    /// spool know only that one.
+    fn from_client(bytes: Vec<u8>) -> Result<Self> {
+        let record = motor_protocol::decode_payload_record(&bytes[4..])
+            // An I/O error would say that the connection broke. This client is
+            // still there and sent a malformed frame.
+            .map_err(|error| anyhow::anyhow!("malformed payload record: {error}"))?;
+        let Some(frame) = record else {
+            let value = serde_json::from_slice(&bytes[4..])?;
+            return Ok(Self {
+                bytes,
+                value,
+                chunk: None,
+            });
+        };
+        let motor_protocol::Frame::BundleChunk {
+            index,
+            offset,
+            data,
+        } = &frame
+        else {
+            anyhow::bail!("a client uploads only bundle chunks as payload records");
+        };
+        let chunk = UploadChunk {
+            index: *index,
+            offset: *offset,
+            length: data.0.len() as u64,
+        };
+        let value = serde_json::to_value(&frame)?;
+        let body = serde_json::to_vec(&value)?;
+        // The record can be within the limit and its JSON over it. The runner
+        // would refuse such a frame, and the spool has no room set aside for it.
+        ensure!(body.len() <= FRAME_LIMIT, "bundle chunk too large");
+        Ok(Self {
+            bytes: [(body.len() as u32).to_be_bytes().as_slice(), &body].concat(),
+            value,
+            chunk: Some(chunk),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -1415,9 +1471,14 @@ fn client_io(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// Reads one client connection.
 #[derive(Default)]
 struct Reader {
     buffered: Vec<u8>,
+    /// This client's Hello said that it reads payload records. False until its
+    /// Hello was read, and never taken over from another connection of the job:
+    /// a client that doesn't know the record would drop the connection.
+    payload_records: bool,
 }
 
 #[derive(Debug)]
@@ -1430,6 +1491,10 @@ impl std::fmt::Display for CleanClientEof {
 impl std::error::Error for CleanClientEof {}
 
 impl Reader {
+    fn note_hello(&mut self, hello: &Value) {
+        self.payload_records = hello["payload_records"] == true;
+    }
+
     // `read` is cancellation-safe; already consumed bytes stay here when a
     // heartbeat or the boot future wins a select while a frame is fragmented.
     async fn next<S: AsyncRead + Unpin>(&mut self, stream: &mut S) -> Result<Raw> {
@@ -1439,8 +1504,7 @@ impl Reader {
                 ensure!(len > 0 && len <= FRAME_LIMIT, "invalid frame length");
                 if self.buffered.len() >= len + 4 {
                     let bytes: Vec<_> = self.buffered.drain(..len + 4).collect();
-                    let value = serde_json::from_slice(&bytes[4..])?;
-                    return Ok(Raw { bytes, value });
+                    return Raw::from_client(bytes);
                 }
             }
             let mut buffer = [0; 8192];
@@ -1468,7 +1532,11 @@ async fn raw<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Raw> {
     bytes[..4].copy_from_slice(&header);
     stream.read_exact(&mut bytes[4..]).await?;
     let value = serde_json::from_slice(&bytes[4..])?;
-    Ok(Raw { bytes, value })
+    Ok(Raw {
+        bytes,
+        value,
+        chunk: None,
+    })
 }
 
 fn refusal(job: &str, reason: &str, detail: &str) -> Value {
@@ -1984,7 +2052,7 @@ async fn boot(
     let mut lease = verified_lease(&execution.claims, true);
     lease["mirror_reports"] = json!(true);
     write_frame(&mut stream, &lease).await?;
-    stream.write_all(&hello.bytes).await?;
+    write_frame(&mut stream, &guest_hello(&hello.value)).await?;
     let actual = loop {
         let actual = read_frame(&mut stream).await?;
         if actual["type"] != "heartbeat" {
@@ -2180,10 +2248,13 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         .await?
         .map_err(client_io)?;
     ensure!(hello.value["type"] == "hello", "expected hello");
+    reader.note_hello(&hello.value);
     spool.append(&hello).await?;
-    write_frame(client, &promised_hello(&assignment, &hello.value))
-        .await
-        .map_err(client_io)?;
+    let mut answer = promised_hello(&assignment, &hello.value);
+    // The host offers this itself, whatever the job's image can do: it turns the
+    // records into JSON frames before they reach the job.
+    answer["payload_records"] = json!(true);
+    write_frame(client, &answer).await.map_err(client_io)?;
     let launch = Arc::new(Launch::default());
     launch.pending.store(true, Ordering::SeqCst);
     let preparation_limit = {
@@ -2450,9 +2521,20 @@ async fn replay<S: AsyncRead + AsyncWrite + Unpin + Send>(
 ) -> Result<ConnectionEnd> {
     let reader = Reader {
         buffered: prelude.reader.buffered.clone(),
+        payload_records: prelude.reader.payload_records,
     };
     runtime.launch_job_stream(claims.clone(), guest.into_std()?, Some((id, prelude)))?;
     serve_stream(runtime, claims, client, false, reader, true).await
+}
+
+/// The client's Hello as the job's runner gets it. The connection to the runner
+/// is another one, and only JSON frames travel on it.
+fn guest_hello(client: &Value) -> Value {
+    let mut hello = client.clone();
+    if let Some(fields) = hello.as_object_mut() {
+        fields.remove("payload_records");
+    }
+    hello
 }
 
 fn promised_hello(assignment: &Assignment, client: &Value) -> Value {

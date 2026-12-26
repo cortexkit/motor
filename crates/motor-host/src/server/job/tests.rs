@@ -1316,7 +1316,8 @@ async fn spool_is_bounded_and_drop_cleans_it() {
     assert!(spool
         .append(&Raw {
             bytes: vec![1],
-            value: Value::Null
+            value: Value::Null,
+            chunk: None,
         })
         .await
         .is_err());

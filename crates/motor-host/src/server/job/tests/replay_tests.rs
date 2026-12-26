@@ -1,5 +1,7 @@
 use super::*;
 
+mod payload_record_tests;
+
 #[tokio::test]
 async fn incomplete_spooled_upload_disconnects_and_sixty_second_reattaches_do_not_replay_run() {
     let (runtime, fake, storage) = fixture();

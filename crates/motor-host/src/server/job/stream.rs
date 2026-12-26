@@ -243,6 +243,7 @@ impl Stream {
         let frame = Raw {
             bytes,
             value: value.clone(),
+            chunk: None,
         };
         sender.send(Input { frame, reply: None }).await.unwrap();
     }
@@ -784,14 +785,17 @@ async fn collect(
             }
             tokio::select! {
                 biased;
-                Some(Input { frame: Raw { bytes, value: frame }, reply }) = commands.recv() => {
+                Some(Input { frame: Raw { bytes, value: frame, chunk }, reply }) = commands.recv() => {
                     if frame["type"] == "run" {
                         if let Ok(motor_protocol::Frame::Run(run)) = motor_protocol::Frame::deserialize(&frame) {
                             let mut host = runtime.host.lock().expect("host lock");
                             host.note_job_repository(&claims.jti, &run.repository_root)?;
                         }
                     }
-                    let moved = upload.observe(&frame)?;
+                    let moved = match chunk {
+                        Some(chunk) => upload.chunk(chunk),
+                        None => upload.observe(&frame)?,
+                    };
                     if let Some(reply) = reply {
                         let kind = format!("{}_reply", frame["type"].as_str().context("control type")?);
                         pending.lock().expect("pending replies").entry(kind).or_default().push_back(reply);
@@ -923,6 +927,7 @@ async fn collect(
                         frame = Raw {
                             bytes: [(data.len() as u32).to_be_bytes().as_slice(), &data].concat(),
                             value: terminal,
+                            chunk: None,
                         };
                         refused_before_start = true;
                     }
@@ -1391,6 +1396,19 @@ async fn replay_frame<W: AsyncWrite + Unpin>(
     write.finished(result, bytes.len(), progress)
 }
 
+/// A stored `return_chunk` frame as a payload record, for a client that asked for
+/// them. The replay itself keeps the JSON frame, so another client, or an
+/// earlier version of this host, reads it as before. A stored frame that is no
+/// valid chunk is sent as it is, and the client judges it.
+fn returned_chunk_record(stored: Vec<u8>) -> Vec<u8> {
+    match motor_protocol::decode_frame(&stored[4..]) {
+        Ok(motor_protocol::DecodedFrame::Frame(frame)) => {
+            motor_protocol::encode_payload_record(&frame).unwrap_or(stored)
+        }
+        _ => stored,
+    }
+}
+
 async fn replay_json_frame<W: AsyncWrite + Unpin>(
     write: &mut W,
     frame: &Value,
@@ -1472,13 +1490,12 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
     progress.attached = attached;
     progress.position = position;
     if hello {
-        ensure!(
-            reader.next(client).await?.value["type"] == "hello",
-            "expected reconnect hello"
-        );
+        let hello = reader.next(client).await?.value;
+        ensure!(hello["type"] == "hello", "expected reconnect hello");
+        reader.note_hello(&hello);
         write_frame(
             client,
-            &json!({"type":"hello","protocol_version":1,"started":true}),
+            &json!({"type":"hello","protocol_version":1,"started":true,"payload_records":true}),
         )
         .await?;
     }
@@ -1533,8 +1550,9 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
         let reading_returns = returns_reader.is_some();
         // Requests that came during the last write go before the next frame.
         let requested = !intake.requests.is_empty();
+        let payload_records = reader.payload_records;
         let frame = tokio::task::spawn_blocking(move || {
-            s.with_store(|store| {
+            let (frame, begun, expired) = s.with_store(|store| {
                 if reading_returns && store.returns_expired() {
                     return Ok((None, None, true));
                 }
@@ -1545,7 +1563,15 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                 let begun = (frame.is_some() && !reading_returns && store.returns_readable())
                     .then(|| ReturnsReader::begin(&s));
                 Ok((frame, begun, false))
-            })
+            })?;
+            let frame = frame.map(|(next, bytes, value)| {
+                if payload_records && value["type"] == "return_chunk" {
+                    (next, returned_chunk_record(bytes), value)
+                } else {
+                    (next, bytes, value)
+                }
+            });
+            Ok::<_, anyhow::Error>((frame, begun, expired))
         })
         .await?;
         let frame = match frame {
@@ -1885,7 +1911,6 @@ impl Upload {
                 self.received = vec![0; self.expected.len()];
             }
             Some("bundle_chunk") => {
-                self.chunk_frames += 1;
                 let motor_protocol::Frame::BundleChunk {
                     index,
                     offset,
@@ -1894,17 +1919,27 @@ impl Upload {
                 else {
                     unreachable!()
                 };
-                let index = index as usize;
-                if let Some(received) = self.received.get_mut(index) {
-                    if *received == offset {
-                        let missing = *received < self.expected[index];
-                        *received = received.saturating_add(data.0.len() as u64);
-                        return Ok(missing && !data.0.is_empty());
-                    }
-                }
+                return Ok(self.chunk(UploadChunk {
+                    index,
+                    offset,
+                    length: data.0.len() as u64,
+                }));
             }
             _ => {}
         }
         Ok(false)
+    }
+    /// `observe` for a chunk whose length is known.
+    fn chunk(&mut self, chunk: UploadChunk) -> bool {
+        self.chunk_frames += 1;
+        let index = chunk.index as usize;
+        match self.received.get_mut(index) {
+            Some(received) if *received == chunk.offset => {
+                let missing = *received < self.expected[index];
+                *received = received.saturating_add(chunk.length);
+                missing && chunk.length > 0
+            }
+            _ => false,
+        }
     }
 }

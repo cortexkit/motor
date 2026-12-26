@@ -279,7 +279,14 @@ async fn billing_window_rechecked_before_spooled_run_reaches_guest() {
     let value = run(JOB);
     let mut bytes = Vec::new();
     write_frame(&mut bytes, &value).await.unwrap();
-    spool.append(&Raw { bytes, value }).await.unwrap();
+    spool
+        .append(&Raw {
+            bytes,
+            value,
+            chunk: None,
+        })
+        .await
+        .unwrap();
     let prelude = Replay {
         spool,
         reader: Reader::default(),
@@ -588,7 +595,14 @@ async fn an_upload_that_moves_does_not_spend_the_time_to_prepare() {
     ] {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &value).await.unwrap();
-        spool.append(&Raw { bytes, value }).await.unwrap();
+        spool
+            .append(&Raw {
+                bytes,
+                value,
+                chunk: None,
+            })
+            .await
+            .unwrap();
     }
     let prelude = Replay {
         spool,
