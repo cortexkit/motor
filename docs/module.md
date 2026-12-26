@@ -960,6 +960,16 @@ checkout. When all four are busy, `ck motor run` says
 and `ck motor attach --status` shows the same wait in `waiting_on`. A Windows
 or macOS runner serializes jobs using the same checkout.
 
+A waiting job isn't tied to one copy. After each `no_capacity` it checks whether
+fewer jobs hold another copy than its own, and if so asks for that one. That
+request is a new booking under the same `queue_key`, so the job keeps its place
+in the line and every booking keeps one body. If the broker calls the copy busy
+three times in a row, the job counts it as held even when no local record shows
+who holds it. A restart chooses the copy again too. Tests:
+`a_fifth_build_takes_the_copy_that_becomes_free_first`,
+`a_copy_that_stays_in_use_is_left_after_three_answers`,
+`a_build_resumed_after_a_restart_takes_a_free_copy`.
+
 `ck motor first` works for Linux, macOS and Windows builds, each within its
 platform's line (test: `macos_and_windows_builds_go_first_too`).
 While the broker keeps room for a build put first that way, the

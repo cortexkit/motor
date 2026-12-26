@@ -153,8 +153,8 @@ Explicit repository routes still take precedence. Gates have a 4-hour
 queue budget; `no_host_fits` returns a typed refusal rather than sending the job
 to a direct runner.
 Hosted Linux jobs from one checkout run on up to four server-side copies of the
-checkout and wait for a checkout copy only when all four are busy. macOS and
-Windows jobs of the same checkout don't count, because their machines keep only
+checkout and wait for a checkout copy only when all four are busy. Until a job
+has a server it can change to a copy that became free. macOS and Windows jobs of the same checkout don't count, because their machines keep only
 one copy. Waiting for
 the broker to report that a busy checkout copy is free again does not spend the
 job's queue-wait budget, whether the limit is explicit or the 4-hour default.

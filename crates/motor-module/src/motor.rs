@@ -99,6 +99,8 @@ const _: () = assert!(UPLOAD_CHUNK_BYTES.div_ceil(3) * 4 + 1024 <= motor_protoco
 mod agent_run;
 pub(crate) mod builds;
 pub(crate) mod cancel_any;
+#[cfg(test)]
+mod copy_choice_tests;
 mod direct_placement;
 pub(crate) mod first;
 mod health;

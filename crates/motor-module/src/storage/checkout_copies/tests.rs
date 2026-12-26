@@ -38,7 +38,7 @@ fn assign_on(storage: &Storage, platform: &str, checkout: &str, expected: Option
     let mut body = lease_body(id);
     body.platform = platform.into();
     storage
-        .assign_checkout_copy(id, checkout, hashes.clone(), &mut body)
+        .assign_checkout_copy(id, checkout, &hashes, &mut body)
         .unwrap();
     let state = storage.job(id).unwrap().hosted.unwrap();
     assert_eq!(state.workspace_slot, expected);
@@ -169,4 +169,81 @@ fn checkout_copy_assignment_logs_alt_copy_and_total_in_flight_once() {
     );
     assert!(assignment.contains("checkout_copy=2"), "{assignment}");
     assert!(assignment.contains("in_flight=2"), "{assignment}");
+}
+
+#[test]
+fn a_waiting_build_changes_its_copy_only_for_one_that_fewer_builds_hold() {
+    let scratch = ScratchDir::new("checkout-copy-again");
+    let root = scratch.join("state");
+    let storage = Storage::open(&root).unwrap();
+    let checkout = scratch.path().to_str().unwrap();
+    let hashes = workspace_hashes(&[4; 32], checkout);
+    let on = |id, host: &str| {
+        storage
+            .hosted_update(id, |route| {
+                route.placement = Some(motor_lease::Placement {
+                    host: host.into(),
+                    vm: None,
+                });
+            })
+            .unwrap();
+    };
+    let first = assign(&storage, checkout, None);
+    let others = [2, 3, 4].map(|copy| assign(&storage, checkout, Some(copy)));
+    for id in [first, others[0], others[1], others[2]] {
+        on(id, "server");
+    }
+    let fifth = assign(&storage, checkout, None);
+    let sixth = assign(&storage, checkout, Some(2));
+    assert!(!storage.better_checkout_copy(fifth, false));
+    assert!(!storage.better_checkout_copy(fifth, true));
+    // A build that has a server keeps its copy whatever becomes free.
+    assert!(!storage.better_checkout_copy(first, true));
+
+    // An overflow machine leaves the copies on the servers free.
+    on(others[2], "boat:1");
+    assert!(storage.better_checkout_copy(fifth, false));
+    let mut body = storage
+        .job(fifth)
+        .unwrap()
+        .hosted
+        .unwrap()
+        .lease_request
+        .unwrap();
+    // A booking that was asked for keeps the copy it named.
+    storage
+        .hosted_update(fifth, |route| route.lease_attempted = true)
+        .unwrap();
+    let asked = body.clone();
+    storage
+        .choose_checkout_copy_again(fifth, &hashes, false, &mut body)
+        .unwrap();
+    assert_eq!(body, asked);
+    storage
+        .hosted_update(fifth, |route| route.lease_attempted = false)
+        .unwrap();
+    storage
+        .choose_checkout_copy_again(fifth, &hashes, false, &mut body)
+        .unwrap();
+    assert_eq!(body.workspace_key_hash, hashes[3]);
+    storage.shutdown().unwrap();
+    drop(storage);
+
+    let storage = Storage::open(&root).unwrap();
+    let saved = storage.job(fifth).unwrap().hosted.unwrap();
+    assert_eq!(saved.workspace_slot, Some(4));
+    assert_eq!(
+        saved.lease_request.unwrap().workspace_key_hash,
+        body.workspace_key_hash
+    );
+    // The fourth copy counts as taken once the fifth build has it.
+    storage
+        .hosted_update(fifth, |route| {
+            route.placement = Some(motor_lease::Placement {
+                host: "server".into(),
+                vm: None,
+            });
+        })
+        .unwrap();
+    assert!(!storage.better_checkout_copy(sixth, false));
 }

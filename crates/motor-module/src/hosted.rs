@@ -1511,6 +1511,24 @@ enum RebookCause<'a> {
     RunnerFull(&'a str),
     /// The broker gave the booking up before anything was sent to its server.
     GivenUp,
+    /// The broker had no server for the job, and another copy of its checkout is
+    /// free by now.
+    OtherCopy,
+}
+
+/// How often in a row the broker says that a job's copy of its checkout is in
+/// use before the job asks for another copy, although no build in this
+/// computer's records holds the first. Just after a build ends the broker can be
+/// some seconds behind, and then the copy with the latest results is free soon.
+const BUSY_ANSWERS: u32 = 3;
+
+/// The job whose copy of its checkout may be chosen again between two bookings.
+struct CopyChoice {
+    job: Uuid,
+    storage: std::sync::Weak<Storage>,
+    /// Set when the wait at the broker ended because another copy is free, to
+    /// whether the broker had found the job's own copy in use.
+    leaves_busy: Option<bool>,
 }
 
 impl LeaseDeadline<'_> {
@@ -1585,6 +1603,7 @@ pub(crate) struct Client {
     cancellation: Option<(Uuid, Arc<Storage>, tokio::sync::watch::Receiver<bool>)>,
     progress: crate::motor::progress::Reporter,
     captured_paths: Option<crate::snapshot::CapturedPaths>,
+    copy_choice: std::sync::Mutex<Option<CopyChoice>>,
     #[cfg(test)]
     connector: Option<Arc<dyn crate::transport::Connector>>,
 }
@@ -1610,6 +1629,7 @@ impl Client {
             cancellation: None,
             progress: crate::motor::progress::Reporter::new(false, 2),
             captured_paths: None,
+            copy_choice: std::sync::Mutex::new(None),
             #[cfg(test)]
             connector: None,
         }
@@ -2307,28 +2327,41 @@ impl Client {
             .hosted
             .as_ref()
             .and_then(|state| state.repository_placement_hint.clone());
+        let paths = self.captured_paths.clone().or_else(|| {
+            crate::snapshot::CapturedPaths::resolve(
+                &request.workspace_key,
+                &request.repository_root,
+            )
+        });
+        let slot = job.hosted.as_ref().and_then(|state| state.workspace_slot);
         let stored_request = job.hosted.and_then(|state| {
             state.lease_request.map(|mut body| {
                 body.queue_key = state.lease_queue_key;
                 body
             })
         });
-        let (mut body, first_hashes) = match stored_request {
+        let (mut body, first, hashes) = match stored_request {
             // The broker hashes fields including allow_spill and placement_hint.
             // Replay them unchanged even if the current policy would differ.
-            Some(request) => (request, None),
+            Some(body) => {
+                // Without the checkout's path the job keeps its copy.
+                let hashes = paths
+                    .and_then(|paths| {
+                        let path = broker_path(&paths.workspace, CALLER).ok()?;
+                        Some(crate::storage::checkout_copies::workspace_hashes(
+                            &salt, &path,
+                        ))
+                    })
+                    .filter(|hashes| {
+                        crate::storage::checkout_copies::can_choose_again(&body, slot, hashes)
+                    });
+                (body, false, hashes)
+            }
             None => {
                 // Only configured hints may opt into an explicit-only host.
                 // Workspace affinity belongs to the broker's current warm inventory,
                 // matched by workspace_key_hash, not a previous job's placement.
-                let paths = match &self.captured_paths {
-                    Some(paths) => paths.clone(),
-                    None => crate::snapshot::CapturedPaths::resolve(
-                        &request.workspace_key,
-                        &request.repository_root,
-                    )
-                    .ok_or(Error::Path)?,
-                };
+                let paths = paths.ok_or(Error::Path)?;
                 let hashes = crate::storage::checkout_copies::workspace_hashes(
                     &salt,
                     &broker_path(&paths.workspace, CALLER)?,
@@ -2352,7 +2385,7 @@ impl Client {
                 // The caller's UUID is 36 ASCII hex digits and hyphens. Unlike
                 // the lease job ID, it does not change on a capacity re-book.
                 body.queue_key = Some(id.to_string());
-                (body, Some(hashes))
+                (body, true, Some(hashes))
             }
         };
         // Older clients cannot decode placement in a stored lease body. Restore
@@ -2371,7 +2404,7 @@ impl Client {
         // Restart recovery rotates the booking ID before entering this loop.
         let key = requester()?;
         body.requester_jwk = RequesterJwk::from_key(&key.verifying_key());
-        if let Some(hashes) = first_hashes {
+        if let Some(hashes) = hashes.as_ref().filter(|_| first) {
             storage.assign_checkout_copy(id, &request.workspace_key, hashes, &mut body)
         } else {
             storage.hosted_update(id, |state| {
@@ -2380,6 +2413,14 @@ impl Client {
             })
         }
         .map_err(|_| Error::Broker)?;
+        // An overflow machine uses none of the servers' copies.
+        let hashes = hashes.filter(|_| !fixed_vm && !self.route.boat_only);
+        *self.copy_choice.lock().unwrap() = hashes.is_some().then(|| CopyChoice {
+            job: id,
+            storage: Arc::downgrade(storage),
+            leaves_busy: None,
+        });
+        let mut copy_busy = false;
         'lease_requests: loop {
             if self.cancel_pending() {
                 return Err(Error::Cancelled);
@@ -2388,6 +2429,13 @@ impl Client {
             budget.run();
             self.progress
                 .phase(motor_protocol::ProgressPhase::PlacementWait);
+            // Changes nothing once this booking was asked for.
+            if let Some(hashes) = &hashes {
+                storage
+                    .choose_checkout_copy_again(id, hashes, copy_busy, &mut body)
+                    .map_err(|_| Error::Broker)?;
+            }
+            copy_busy = false;
             let state = storage
                 .job(id)
                 .and_then(|j| j.hosted)
@@ -2485,6 +2533,27 @@ impl Client {
                             self.broker_code().as_deref(),
                             error.request_field(),
                         );
+                    }
+                    if let Some(busy) = self.leaves_copy() {
+                        // The broker booked nothing, so the job can ask for the
+                        // other copy, with a new booking under its old queue key.
+                        // The old one is released all the same: a request whose
+                        // reply was lost may still have reached the broker.
+                        self.rebook(
+                            id,
+                            &mut body,
+                            storage,
+                            false,
+                            Some(budget.saved()),
+                            RebookCause::OtherCopy,
+                        )?;
+                        cut_off = if boat_host_full {
+                            Error::BoatHostFull
+                        } else {
+                            error
+                        };
+                        copy_busy = busy;
+                        continue 'lease_requests;
                     }
                     match error {
                         error if recovery_probe => {
@@ -2991,11 +3060,34 @@ impl Client {
                 cause = match cause {
                     RebookCause::CutUpload => "cut upload",
                     RebookCause::GivenUp => "the broker gave up the booking",
+                    RebookCause::OtherCopy => "another copy of the checkout is free",
                     _ => "restart",
                 },
                 "re-booking hosted job that never started");
         }
         Ok(())
+    }
+    /// Whether the job of this client should ask for another copy of its checkout
+    /// now. If so, the wait at the broker ends and `leaves_copy` says why.
+    fn finds_better_copy(&self, busy: bool) -> bool {
+        let mut choice = self.copy_choice.lock().unwrap();
+        let Some(choice) = choice.as_mut() else {
+            return false;
+        };
+        let better = choice
+            .storage
+            .upgrade()
+            .is_some_and(|storage| storage.better_checkout_copy(choice.job, busy));
+        choice.leaves_busy = better.then_some(busy);
+        better
+    }
+    fn leaves_copy(&self) -> Option<bool> {
+        self.copy_choice
+            .lock()
+            .unwrap()
+            .as_mut()?
+            .leaves_busy
+            .take()
     }
     async fn wait_rebook(
         &self,
@@ -3052,6 +3144,7 @@ impl Client {
         let mut transport_backoff = Duration::from_secs(1);
         // Whether an earlier job holds the checkout, by the broker's last answer.
         let mut busy = false;
+        let mut busy_answers = 0;
         let recovery_probe = matches!(limit, LeaseDeadline::RecoveryProbe);
         let mut boat_deadline = None;
         loop {
@@ -3239,6 +3332,17 @@ impl Client {
                     self.while_placing(tokio::time::sleep_until(retry_at))
                         .await?;
                     if path == "/v1/leases" && matches!(error, Error::ReplacePending(_)) {
+                        return Err(pending);
+                    }
+                    // A clear no: this booking has no server, and none is on its way.
+                    busy_answers = match error {
+                        Error::WorkspaceBusy(_) => busy_answers + 1,
+                        _ => 0,
+                    };
+                    if path == "/v1/leases"
+                        && matches!(error, Error::NoCapacity(_) | Error::WorkspaceBusy(_))
+                        && self.finds_better_copy(busy_answers >= BUSY_ANSWERS)
+                    {
                         return Err(pending);
                     }
                     if matches!(limit, LeaseDeadline::Queue { .. }) {
