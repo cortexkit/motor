@@ -7,6 +7,7 @@ use motor_lease::{memory_limit_mib, Claims, Purpose};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 pub(crate) mod billing_window;
 pub(crate) mod forks;
 pub(crate) mod have;

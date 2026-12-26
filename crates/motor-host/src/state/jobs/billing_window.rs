@@ -27,7 +27,6 @@ pub(crate) fn last_finish_ms(lease: &Lease) -> u64 {
 }
 
 /// After this moment a job can't start and still have its full time limit.
-#[cfg(unix)]
 pub(crate) fn last_full_start_ms(lease: &Lease) -> u64 {
     last_finish_ms(lease).saturating_sub(full_run_ms(lease))
 }
@@ -36,7 +35,6 @@ pub(crate) fn last_full_start_ms(lease: &Lease) -> u64 {
 /// its time limit should be left. This only says when to give up a job that
 /// certainly hasn't started. The time proves nothing about a start: the runner
 /// doesn't wait for the host before it lets the command go.
-#[cfg(unix)]
 pub(crate) fn last_start_ms(lease: &Lease) -> u64 {
     let full = full_run_ms(lease);
     last_finish_ms(lease).saturating_sub((full / 10).max(60_000).min(full))
