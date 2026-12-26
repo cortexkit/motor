@@ -618,7 +618,7 @@ fn vm_config_rejects_job_vm_counts_outside_one_or_two() {
 fn four_jobs_hold_at_most_two_vm_slots() {
     let scratch = ScratchDir::new("macos-two-vms");
     let path = scratch.join("vm.toml");
-    std::fs::write(&path, vm_config_text("")).unwrap();
+    std::fs::write(&path, vm_config_text("job_vms = 2")).unwrap();
     let limit = VmConfig::load(&path).unwrap().job_vms;
     let root = scratch.join("state");
     let host = Arc::new(Fake::default());

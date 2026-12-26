@@ -76,11 +76,20 @@ impl backend::Execution for HoldExecution {
     fn reap(&self) {}
 }
 
+/// Two job VMs, so that jobs can run side by side.
 fn config(f: &Fixture) -> Config {
+    config_with(f, "job_vms = 2")
+}
+
+fn config_with(f: &Fixture, setting: &str) -> Config {
     let mut config = platform_config(f, BackendKind::MacosVm);
     let path = config.vm_config.as_ref().unwrap();
     let text = fs::read_to_string(path).unwrap();
-    fs::write(path, format!("hold_window = '03:00-05:00'\n{text}")).unwrap();
+    fs::write(
+        path,
+        format!("hold_window = '03:00-05:00'\n{setting}\n{text}"),
+    )
+    .unwrap();
     let hold = f.scratch.join("hold");
     let grant = f.scratch.join("grant");
     fs::create_dir_all(&hold).unwrap();
@@ -242,17 +251,12 @@ fn pending_hold_refuses_job_ending_less_than_30_minutes_before_expiry() {
 #[cfg(target_os = "linux")]
 #[test]
 fn vm_tenant_capacity_tracks_running_and_reserved_macos_slots() {
-    for (job_vms, slots) in [(Some(1), 1), (None, 2)] {
+    for (setting, slots) in [("", 1), ("job_vms = 2", 2)] {
         let f = Fixture::new();
         let request = macos_request(&f);
         let (finish, receive) = mpsc::channel();
         let backend = HoldBackend(Mutex::new(BTreeMap::from([(request.job_id, receive)])));
-        let mut config = config(&f);
-        if let Some(job_vms) = job_vms {
-            let path = config.vm_config.as_ref().unwrap();
-            let text = fs::read_to_string(path).unwrap();
-            fs::write(path, format!("job_vms = {job_vms}\n{text}")).unwrap();
-        }
+        let mut config = config_with(&f, setting);
         // The VM config, not the command-line permit limit, determines capacity.
         config.max_weight = 4;
         config.macos_runtime = crate::macos::Runtime::for_test_slots();

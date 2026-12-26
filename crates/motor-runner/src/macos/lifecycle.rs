@@ -32,8 +32,9 @@ pub(crate) fn eviction_target(free_slots: u32) -> u64 {
     DISK_FLOOR_BYTES + u64::from(free_slots) * BUILD_DISK_SIZE
 }
 
+/// One job at a time gets the whole machine. The setting can raise it.
 fn default_job_vms() -> u32 {
-    MAX_JOB_VMS
+    1
 }
 
 #[derive(Deserialize)]

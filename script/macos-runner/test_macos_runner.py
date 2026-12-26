@@ -777,15 +777,16 @@ class InstallerTests(unittest.TestCase):
         config = self.config / "vm.toml"
         record = self.config / "install.json"
         self.install_for_metrics()
-        self.assertIn("job_vms = 2\n", config.read_text())
-        self.assertEqual(json.loads(record.read_text())["job_vms"], 2)
-
-        self.install_for_metrics(job_vms=1)
-        self.install_for_metrics()
         self.assertIn("job_vms = 1\n", config.read_text())
         self.assertEqual(json.loads(record.read_text())["job_vms"], 1)
+
+        # An update without the option keeps the recorded value.
+        self.install_for_metrics(job_vms=2)
+        self.install_for_metrics()
+        self.assertIn("job_vms = 2\n", config.read_text())
+        self.assertEqual(json.loads(record.read_text())["job_vms"], 2)
         self.assertNotIn("VM configuration differs from installed pins", self.check())
-        config.write_text(config.read_text().replace("job_vms = 1\n", "job_vms = 2\n"))
+        config.write_text(config.read_text().replace("job_vms = 2\n", "job_vms = 1\n"))
         self.assertIn("VM configuration differs from installed pins", self.check())
 
     def test_check_accepts_old_record_even_without_ssh_state(self):

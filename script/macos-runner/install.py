@@ -41,7 +41,7 @@ SSH_ROOT = Path("/etc/ssh/motor")
 BEGIN = "# BEGIN motor macos runner"
 END = "# END motor macos runner"
 FLOOR = 20 * 1024 ** 3
-DEFAULT_JOB_VMS = 2
+DEFAULT_JOB_VMS = 1
 ENTITLEMENT = "com.apple.security.virtualization"
 PROGRAMS = ("motor-runner", "motor-macvm")
 HOLD_DIRECTORY = Path("/Users/Shared/motor-macos-hold")
@@ -881,7 +881,7 @@ def main():
                         help="require the runner and helper to be signed by this team and keep that signature (recorded for updates)")
     parser.add_argument("--instance", default="macos")
     parser.add_argument("--job-vms", type=int, choices=(1, 2),
-                        help="concurrent macOS job VMs; defaults to 2 on first install, updates preserve the installed value")
+                        help="concurrent macOS job VMs; defaults to 1 on first install, updates preserve the installed value")
     parser.add_argument("--hold-window", help="always or UTC HH:MM-HH:MM; first install defaults to 03:00-05:00, updates preserve the installed window")
     parser.add_argument("--runner", type=Path)
     parser.add_argument("--motor-host", type=Path, help="motor-host binary for macOS arm64")
