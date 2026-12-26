@@ -355,11 +355,7 @@ async fn run_host(
             tracing::error!("host_sender_failed");
         }
     });
-    let refresher = runtime.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(600));
-        refresher.refresh_keys(0);
-    });
+    runtime.keep_keys_fresh();
     #[cfg(unix)]
     if config.mode == HostMode::PerJob {
         let sampler = runtime.clone();

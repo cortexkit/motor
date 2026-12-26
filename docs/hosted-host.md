@@ -787,11 +787,16 @@ Tests (`crates/motor-vm-helper/src/cache_write_tests.rs`):
 ## The broker's signing keys
 
 `motor-host` fetches the keys that sign job tokens at its start and every 10
-minutes. If the last good fetch is more than one hour old, it accepts no new jobs:
+minutes. After a failed fetch it tries again after 2 seconds, then 4, 8 and so on, up
+to once a minute, until one succeeds. If the last good fetch is more than one hour old, it accepts no new jobs:
 one of its keys may have been withdrawn since. It first tries once more, at most
 once a minute, and then answers `lease_refused` / `capacity`, so that ck-motor asks
-for another server. In the log the check is named `signing_keys_stale`. Attaching to
-a job that is already here still works.
+for another server. In the log the check is named `signing_keys_stale`. Meanwhile its
+heartbeat says `healthy: false`, so the broker places no jobs here. The same holds
+from the start until the first good fetch.
+
+Attaching to a job that is already here works as long as its token can be checked with
+the keys at hand. If not, it gets the same answer, and ck-motor asks again later.
 
 A reply without a usable key counts as a failed fetch. An outage is logged once, as
 `signing_keys_fetch_failed` with the reason, and its end as

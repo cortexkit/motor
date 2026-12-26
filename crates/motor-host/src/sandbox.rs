@@ -538,11 +538,7 @@ pub async fn run(config: Config) -> Result<()> {
         startup.recover()
     })
     .await??;
-    let refresher = runtime.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(600));
-        refresher.refresh_keys(0);
-    });
+    runtime.keep_keys_fresh();
     let ticker = runtime.clone();
     let tick_gate = gate.clone();
     std::thread::spawn(move || loop {

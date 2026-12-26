@@ -238,8 +238,18 @@ const KEYS_STALE: &str = "signing_keys_stale";
 #[derive(Default)]
 struct KeyFetches {
     good_at_s: Option<u64>,
-    /// The last fetch failed, and the log says so.
-    failing: bool,
+    /// Fetches that failed since then. The log names only the first.
+    failures: u32,
+}
+
+impl KeyFetches {
+    /// How long to wait after a fetch before the next one.
+    fn pause_s(&self) -> u64 {
+        match self.failures {
+            0 => 600,
+            failures => (2 << (failures - 1).min(5)).min(60),
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -625,13 +635,30 @@ impl Runtime {
     fn per_job(&self) -> bool {
         false
     }
+    /// Fetches the signing keys again every ten minutes, from a thread of its
+    /// own. After a failed fetch it tries again within seconds, with growing
+    /// pauses: until it succeeds, this host may be unable to take any job.
+    pub fn keep_keys_fresh(self: &Arc<Self>) {
+        let runtime = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            runtime.refresh_keys(runtime.key_fetch_pause_s());
+        });
+    }
+
+    pub(crate) fn key_fetch_pause_s(&self) -> u64 {
+        let fetches = self.key_fetches.lock().expect("key fetches lock");
+        fetches.pause_s()
+    }
+
     pub fn refresh_keys(&self, minimum_interval_s: u64) {
         if !self.fetch_keys.load(Ordering::Relaxed) {
             return;
         }
         let mut last = self.last_key_refresh.lock().expect("key refresh lock");
         let now = unix_ms() / 1000;
-        if now.saturating_sub(*last) < minimum_interval_s {
+        // A clock that was set back must not put the next fetch off.
+        if now.abs_diff(*last) < minimum_interval_s {
             return;
         }
         *last = now;
@@ -664,12 +691,13 @@ impl Runtime {
         match result {
             Ok(()) => {
                 fetches.good_at_s = Some(now_s);
-                if std::mem::take(&mut fetches.failing) {
+                if std::mem::take(&mut fetches.failures) > 0 {
                     tracing::info!("signing_keys_fetched_again");
                 }
             }
             Err(error) => {
-                if !std::mem::replace(&mut fetches.failing, true) {
+                fetches.failures = fetches.failures.saturating_add(1);
+                if fetches.failures == 1 {
                     tracing::warn!(
                         error = format!("{error:#}"),
                         last_good_s = fetches.good_at_s,
@@ -682,7 +710,7 @@ impl Runtime {
 
     /// Whether the signing keys are too old to start new work with. A key that
     /// was withdrawn since the last good fetch would still count here.
-    fn keys_stale(&self, now_s: u64) -> bool {
+    pub(crate) fn keys_stale(&self, now_s: u64) -> bool {
         // Without fetching, somebody supplied the keys by hand.
         self.fetch_keys.load(Ordering::Relaxed)
             && self

@@ -603,7 +603,9 @@ impl Heartbeats {
             .settings
             .local_runner()
             .is_some();
-        let mut healthy = self.last_state.as_ref().is_none_or(|h| h.healthy);
+        // Without current signing keys this host refuses every new job, so the
+        // broker must not place any here.
+        let has_keys = !self.runtime.keys_stale(now_ms / 1000);
         let due = now_ms.saturating_sub(self.last_heartbeat) >= 15_000;
         // A failed probe latches the storage refusal; the heartbeat is still
         // sent, advertising no free vCPUs.
@@ -611,16 +613,12 @@ impl Heartbeats {
         let changed = {
             let host = self.runtime.host.lock().expect("host lock");
             // Free memory is not lifecycle state, so any value compares equal.
-            self.last_state.as_ref()
-                != Some(&lifecycle_state(
-                    host.heartbeat_unlogged(now_ms, 0, healthy),
-                ))
+            let mut state = lifecycle_state(host.heartbeat_unlogged(now_ms, 0, true));
+            state.healthy &= has_keys;
+            self.last_state.as_ref() != Some(&state)
         };
-        if due || changed {
-            healthy = true;
-            if local {
-                self.runtime.sample_local_runner();
-            }
+        if (due || changed) && local {
+            self.runtime.sample_local_runner();
         }
         let mut host = self.runtime.host.lock().expect("host lock");
         let per_job = matches!(host.settings, crate::config::HostSettings::PerJob(_));
@@ -630,7 +628,9 @@ impl Heartbeats {
         } else {
             0
         };
-        let heartbeat = host.heartbeat(now_ms, memory, healthy);
+        let mut heartbeat = host.heartbeat(now_ms, memory, true);
+        // Also for a local runner, whose own status sets the rest.
+        heartbeat.healthy &= has_keys;
         // A memory refusal can mean the broker is still placing against an
         // older sample. Skip the refresh if we've already queued a low enough one.
         let memory_stale = per_job
