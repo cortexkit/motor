@@ -14,6 +14,12 @@ use std::{
 // indefinitely growing file. Larger inputs are conservatively reported changed.
 const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
+/// How many regular files make it worth starting the Git processes that a
+/// comparison of many files at once needs.
+const MIN_BATCH_FILES: usize = 4;
+/// How many bytes of snapshot content one Git process returns at most.
+const MAX_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(super) enum Lookup {
     Missing,
     Blocked,
@@ -132,10 +138,158 @@ impl Entry {
     }
 }
 
+/// Whether each entry's path still has the snapshot's content, type and mode.
+///
+/// Git stores a file as it is unless the path's attributes name a conversion or
+/// its line endings are converted. Files for which neither can happen are
+/// compared with the snapshot's content, read for many files at once. Every
+/// other path is hashed by a Git process of its own, which applies the
+/// conversions.
+pub(super) fn matches_snapshots(
+    scan: &ChangeScan<'_>,
+    objects: &Path,
+    entries: &[(PathBuf, SnapshotEntry)],
+) -> io::Result<Vec<bool>> {
+    let mut compared: Vec<Option<bool>> = vec![None; entries.len()];
+    let unconverted = unconverted_files(scan, objects, entries)?;
+    let mut rest = &unconverted[..];
+    while !rest.is_empty() {
+        let mut bytes = 0u64;
+        let count = rest
+            .iter()
+            .take_while(|(_, size)| {
+                bytes += size;
+                bytes <= MAX_BATCH_BYTES
+            })
+            .count();
+        let (batch, later) = rest.split_at(count);
+        rest = later;
+        let blobs: Vec<_> = batch
+            .iter()
+            .map(|&(index, size)| (entries[index].1.blob.as_str(), size))
+            .collect();
+        let contents = snapshot_contents(objects, &blobs)?;
+        let mut contents = contents.as_slice();
+        for (&(index, _), (blob, size)) in batch.iter().zip(blobs) {
+            let content = take_content(&mut contents, blob, size)
+                .ok_or_else(|| invalid("cat-file --batch answered another object"))?;
+            let (name, entry) = &entries[index];
+            compared[index] = Some(matches_snapshot(scan, name, entry, Some(content))?);
+        }
+    }
+    entries
+        .iter()
+        .zip(compared)
+        .map(|((name, entry), compared)| match compared {
+            Some(matches) => Ok(matches),
+            None => matches_snapshot(scan, name, entry, None),
+        })
+        .collect()
+}
+
+/// The entries that are regular files without an attribute that makes Git
+/// convert their content, each with the size of its snapshot content. Line
+/// endings are not judged here: only a file with a carriage return can be
+/// affected by them. An empty answer means every entry is compared by itself.
+pub(super) fn unconverted_files(
+    scan: &ChangeScan<'_>,
+    objects: &Path,
+    entries: &[(PathBuf, SnapshotEntry)],
+) -> io::Result<Vec<(usize, u64)>> {
+    const ATTRIBUTES: [&str; 3] = ["filter", "ident", "working-tree-encoding"];
+    let mut files = Vec::new();
+    for (index, (name, entry)) in entries.iter().enumerate() {
+        // Git opens attribute files by name and would follow a link among a
+        // file's parent folders, so it is given only names without one.
+        if matches!(entry.mode.as_str(), "100644" | "100755")
+            && matches!(lookup(scan.path, name)?, Lookup::Entry(found) if found.kind() == libc::S_IFREG)
+        {
+            files.push(index);
+        }
+    }
+    if files.len() < MIN_BATCH_FILES {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    let mut blobs = Vec::new();
+    for &index in &files {
+        let (name, entry) = &entries[index];
+        names.extend_from_slice(name.as_os_str().as_encoded_bytes());
+        names.push(0);
+        blobs.extend_from_slice(entry.blob.as_bytes());
+        blobs.push(b'\n');
+    }
+    // The same command settings as for hashing one file, so that Git reads the
+    // same attribute files.
+    let mut command = scan.command();
+    command
+        .args(["check-attr", "-z", "--stdin"])
+        .args(ATTRIBUTES);
+    let attributes = git_input(command, &names)?;
+    let mut command = change_scan_command(objects);
+    command.args(["cat-file", "--batch-check=%(objecttype) %(objectsize)"]);
+    let sizes = git_input(command, &blobs)?;
+    if !attributes.status.success() || !sizes.status.success() {
+        return Ok(Vec::new());
+    }
+    // One name, attribute and value for each attribute of each file.
+    let fields: Vec<&[u8]> = attributes.stdout.split(|byte| *byte == 0).collect();
+    let sizes = String::from_utf8_lossy(&sizes.stdout);
+    let sizes: Vec<&str> = sizes.lines().collect();
+    if fields.len() != files.len() * ATTRIBUTES.len() * 3 + 1 || sizes.len() != files.len() {
+        return Ok(Vec::new());
+    }
+    Ok(files
+        .into_iter()
+        .zip(fields.chunks_exact(ATTRIBUTES.len() * 3))
+        .zip(sizes)
+        .filter(|((index, fields), _)| {
+            fields.chunks_exact(3).all(|field| {
+                field[0] == entries[*index].0.as_os_str().as_encoded_bytes()
+                    && matches!(field[2], b"unspecified" | b"unset")
+            })
+        })
+        .filter_map(|((index, _), size)| {
+            // A missing object is answered with its name instead.
+            let size: u64 = size.strip_prefix("blob ")?.parse().ok()?;
+            (size <= MAX_BATCH_BYTES).then_some((index, size))
+        })
+        .collect())
+}
+
+/// Each blob's name and size on one line, followed by its content and a newline.
+fn snapshot_contents(objects: &Path, blobs: &[(&str, u64)]) -> io::Result<Vec<u8>> {
+    let mut input = String::new();
+    for (blob, _) in blobs {
+        input.push_str(blob);
+        input.push('\n');
+    }
+    let mut command = change_scan_command(objects);
+    command.args(["cat-file", "--batch=%(objectname) %(objectsize)"]);
+    let output = git_input(command, input.as_bytes())?;
+    if !output.status.success() {
+        return Err(invalid(String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(output.stdout)
+}
+
+/// Take the first blob off the output of [`snapshot_contents`], if it is `blob`.
+fn take_content<'a>(contents: &mut &'a [u8], blob: &str, size: u64) -> Option<&'a [u8]> {
+    let size = usize::try_from(size).ok()?;
+    let all: &'a [u8] = *contents;
+    let rest = all.strip_prefix(format!("{blob} {size}\n").as_bytes())?;
+    let content = rest.get(..size)?;
+    *contents = rest[size..].strip_prefix(b"\n")?;
+    Some(content)
+}
+
+/// `unconverted` is the snapshot's content for a file that no attribute makes
+/// Git convert.
 pub(super) fn matches_snapshot(
     scan: &ChangeScan<'_>,
     name: &Path,
     snapshot: &SnapshotEntry,
+    unconverted: Option<&[u8]>,
 ) -> io::Result<bool> {
     let entry = match lookup(scan.path, name)? {
         Lookup::Entry(entry) => entry,
@@ -172,6 +326,11 @@ pub(super) fn matches_snapshot(
             file.take(MAX_HASH_BYTES + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 > MAX_HASH_BYTES {
                 return Ok(false);
+            }
+            // Line ending conversion, whichever setting asks for it, only
+            // removes carriage returns.
+            if let Some(content) = unconverted.filter(|_| !bytes.contains(&b'\r')) {
+                return Ok(bytes == content);
             }
             // --stdin supplies only confined bytes; --path still selects Git's
             // clean filters and attributes for the original repository name.

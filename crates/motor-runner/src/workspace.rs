@@ -24,7 +24,7 @@ mod guest_scan;
 #[cfg(unix)]
 mod scan_path;
 #[cfg(unix)]
-use scan_path::matches_snapshot;
+use scan_path::matches_snapshots;
 mod reset;
 #[cfg(all(test, unix))]
 pub(crate) mod source_env_tests;
@@ -436,6 +436,18 @@ fn change_path(name: &[u8]) -> PathBuf {
     }
     #[cfg(not(unix))]
     PathBuf::from(String::from_utf8_lossy(name).into_owned())
+}
+
+#[cfg(not(unix))]
+fn matches_snapshots(
+    scan: &ChangeScan<'_>,
+    _objects: &Path,
+    entries: &[(PathBuf, SnapshotEntry)],
+) -> io::Result<Vec<bool>> {
+    entries
+        .iter()
+        .map(|(name, entry)| matches_snapshot(scan, name, entry))
+        .collect()
 }
 
 #[cfg(not(unix))]
@@ -2119,11 +2131,21 @@ impl Trees {
         // A deleted snapshot-only file, or a caller edit reverted to HEAD, has
         // no status record. Compare every caller-dirty path, not just the ones
         // still returned by status, without hashing the rest of the workspace.
+        let Some(baseline) = baseline else {
+            return Ok(changes);
+        };
+        let mut names = Vec::new();
+        let mut entries = Vec::new();
         for (name, entry) in snapshot {
             let relative = change_path(&name);
-            if !excluded(&relative) && !matches_snapshot(&scan, &relative, &entry)? {
-                changes.push(String::from_utf8_lossy(&name).into_owned());
+            if !excluded(&relative) {
+                names.push(name);
+                entries.push((relative, entry));
             }
+        }
+        let matches = matches_snapshots(&scan, baseline.objects, &entries)?;
+        for (name, _) in names.iter().zip(matches).filter(|(_, matches)| !matches) {
+            changes.push(String::from_utf8_lossy(name).into_owned());
         }
         Ok(changes)
     }
