@@ -169,7 +169,9 @@ fn crashes_after_each_phase_keep_old_keys_and_identity_wins_dual_keys() {
                     after
                         .workspaces
                         .insert("/home/u/new".into(), workspace(false));
-                    after.repositories.insert("/Users/u/new-repo".into(), ());
+                    after
+                        .workspaces
+                        .insert("/Users/u/new".into(), workspace(false));
                 }
                 1 => {
                     after
@@ -223,7 +225,7 @@ fn crashes_after_each_phase_keep_old_keys_and_identity_wins_dual_keys() {
             }
             if case == 0 && crash_after == 1 {
                 assert!(!loaded.workspaces.contains_key("/home/u/new"));
-                assert!(loaded.repositories.contains_key("/Users/u/new-repo"));
+                assert!(loaded.workspaces.contains_key("/Users/u/new"));
             }
             // A subsequent setup/save can record any unpublished new key.
             save(&scratch, &after);
