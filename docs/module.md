@@ -1277,7 +1277,10 @@ the job or read the saved request or snapshot, it ends `lost_to_restart` and
 can be resubmitted safely. A job that may have started is never sent again.
 If `ck motor run` loses its connection because
 ck-motor restarted, it waits up to 10 minutes for ck-motor to return and
-reattaches. If that fails, it prints the attach command.
+reattaches. It then asks only for the records after the last output it has
+printed; returned files come after all output, so they arrive again whole (test:
+`a_reconnected_run_asks_only_for_what_it_has_not_printed`). If that fails, it
+prints the attach command.
 
 A hosted job on any platform also goes back to the queue when its upload is cut
 while ck-motor keeps running. The runner must prove that nothing started: its

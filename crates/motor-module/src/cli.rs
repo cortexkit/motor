@@ -844,6 +844,16 @@ pub trait ExecClient: Send + Sync {
         job_id: Uuid,
         secret: &str,
     ) -> Result<Box<dyn RecordStream>, SubmitError>;
+    /// [`Self::attach`] without the records below `from_seq`, which the caller has
+    /// had already. A client that can't ask for less starts from the beginning.
+    async fn attach_from(
+        &self,
+        job_id: Uuid,
+        secret: &str,
+        _from_seq: u64,
+    ) -> Result<Box<dyn RecordStream>, SubmitError> {
+        self.attach(job_id, secret).await
+    }
     async fn status(&self, job_id: Uuid, secret: &str) -> Result<JobStatusReply, SubmitError>;
     /// Keep additive status members when displaying the module's JSON reply.
     async fn status_json(
@@ -1490,13 +1500,16 @@ async fn consume<C: ExecClient + ?Sized>(
                         Duration::ZERO
                     };
                 let wait = recovery.get_or_insert_with(reattach::Wait::new);
+                // Returned files and the terminal come after all output, so they
+                // arrive again in full.
+                let from_seq = last_output_seq.map_or(0, |seq| seq.saturating_add(1));
                 loop {
                     let result = tokio::select! {
                         biased;
                         Some(()) = interrupts.recv() => None,
                         result = async {
                             tokio::time::sleep_until(retry_at.min(wait.deadline)).await;
-                            wait.retry(|| client.attach(id, secret), name, err).await
+                            wait.retry(|| client.attach_from(id, secret, from_seq), name, err).await
                         } => Some(result),
                     };
                     match result {
@@ -1775,7 +1788,7 @@ async fn consume<C: ExecClient + ?Sized>(
                 if name == "run" {
                     queue_display.started(err);
                 }
-                // Attach replays from the beginning; a sequence is shared by
+                // Older records can come again; a sequence is shared by
                 // stdout and stderr, so one high-water mark covers both.
                 if last_output_seq.is_some_and(|seq| output.seq <= seq) {
                     continue;
@@ -2243,6 +2256,15 @@ impl ExecClient for SubcClient {
         job_id: Uuid,
         secret: &str,
     ) -> Result<Box<dyn RecordStream>, SubmitError> {
+        self.attach_from(job_id, secret, 0).await
+    }
+
+    async fn attach_from(
+        &self,
+        job_id: Uuid,
+        secret: &str,
+        from_seq: u64,
+    ) -> Result<Box<dyn RecordStream>, SubmitError> {
         self.open_route(|error| {
             if reattach::transient_call_error(&error) {
                 SubmitError::CapabilityUnavailable(error.to_string())
@@ -2251,8 +2273,8 @@ impl ExecClient for SubcClient {
             }
         })
         .await?;
-        self.subscribe("exec.attach", AttachRequest::new(job_id, 0), Some(secret))
-            .await
+        let request = AttachRequest::new(job_id, from_seq);
+        self.subscribe("exec.attach", request, Some(secret)).await
     }
 
     async fn status(&self, job_id: Uuid, secret: &str) -> Result<JobStatusReply, SubmitError> {

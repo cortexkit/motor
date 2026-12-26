@@ -140,3 +140,103 @@ async fn an_interrupt_before_the_job_id_cancels_a_job_that_still_waits() {
         [(id, Some("private".to_owned()))]
     );
 }
+
+#[tokio::test]
+async fn a_reconnected_run_asks_only_for_what_it_has_not_printed() {
+    use cortexkit_exec_remote_types as shared;
+    use motor_protocol::{BytePayload, Output, OutputStream};
+    use sha2::{Digest, Sha256};
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-resume");
+    let root = canonicalize(scratch.path()).unwrap();
+    let directory = prepare_default_secret_directory_under(&root).unwrap();
+    let returned = root.join("returned");
+    let path = returned.to_str().unwrap().to_owned();
+    let id = Uuid::now_v7();
+    let bytes = vec![b'x'; shared::RETURN_CHUNK_MAX_BYTES + 3];
+    let output = |seq, text: &str| {
+        let bytes = BytePayload(text.as_bytes().to_vec());
+        json!(StreamRecord::Output(Output::new(
+            seq,
+            OutputStream::Stdout,
+            bytes
+        )))
+    };
+    let chunks: Vec<_> = bytes
+        .chunks(shared::RETURN_CHUNK_MAX_BYTES)
+        .enumerate()
+        .map(|(index, data)| {
+            json!(StreamRecord::ReturnChunk(shared::ReturnChunk::new(
+                id,
+                3 + index as u64,
+                0,
+                (index * shared::RETURN_CHUNK_MAX_BYTES) as u64,
+                shared::BytePayload(data.to_vec()),
+            )))
+        })
+        .collect();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let manifest = json!(StreamRecord::ReturnManifest(shared::ReturnManifest::new(
+        id,
+        5,
+        vec![
+            shared::ReturnManifestEntry::returned(&path, bytes.len() as u64, digest).with_chunks(2)
+        ],
+        bytes.len() as u64,
+        shared::RETURN_CHUNKED_MAX_BYTES_CAP,
+    )));
+    let terminal = json!(StreamRecord::Terminal(TerminalRecord::new(
+        id,
+        Outcome::Exit { code: 23 },
+        0,
+        0,
+        0
+    )));
+    let stream = |records: Vec<serde_json::Value>, lost: bool| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        for record in records {
+            tx.send(Ok(serde_json::to_vec(&record).unwrap())).unwrap();
+        }
+        if lost {
+            let _ = tx.send(Err(StreamFailure {
+                code: Some("route_closed".into()),
+                message: "ck-motor restarted".into(),
+            }));
+        }
+        StdMutex::new(Some(rx))
+    };
+    let mut first = output(1, "one\n");
+    first["direct_job"] = json!({"job_id": id, "secret": "private"});
+    let client = Motor {
+        root: root.clone(),
+        run: stream(vec![first, output(2, "two\n"), chunks[0].clone()], true),
+        // The connection broke in the middle of the file, which comes again whole.
+        attach: stream(
+            vec![chunks[0].clone(), chunks[1].clone(), manifest, terminal],
+            false,
+        ),
+        ..Motor::default()
+    };
+    let folder = root.to_str().unwrap();
+    let request = RunRequest::new(folder, folder, folder, "true")
+        .with_return_paths(vec![path])
+        .with_return_chunked(true)
+        .with_return_max_bytes(shared::RETURN_CHUNKED_MAX_BYTES_CAP);
+    let (_interrupt, mut interrupts) = mpsc::channel(1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = drive_run_with_secret_directory(
+        &client,
+        &request,
+        (None, None),
+        Some(directory),
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    )
+    .await;
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, 23, "{err}");
+    assert_eq!(*client.asked.lock().unwrap(), [3]);
+    assert_eq!(String::from_utf8(out).unwrap(), "one\ntwo\n");
+    assert!(!err.contains("output is missing"), "{err}");
+    assert_eq!(fs::read(returned).unwrap(), bytes);
+}

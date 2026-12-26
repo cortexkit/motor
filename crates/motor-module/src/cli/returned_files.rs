@@ -110,7 +110,7 @@ impl Returns {
     }
 
     pub(super) fn restart(&mut self) {
-        // Reattachment replays from sequence zero. Discard incomplete assembly,
+        // A reattachment replays all pieces of the files. Discard incomplete assembly,
         // and install only after the terminal so a replay never writes twice.
         self.assembler = None;
         self.chunks.clear();
