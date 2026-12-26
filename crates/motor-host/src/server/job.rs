@@ -308,6 +308,32 @@ impl Runtime {
                 // Never issue start_job for a boot-marked execution, including
                 // one whose host died before the helper's reply arrived.
                 let running = self.control.adopt_job(job)?;
+                // The host saves `delivered` before it sends the first byte of
+                // the Run. Only the connection that uploaded the Run can send
+                // it, and that ended with the previous process. So a job
+                // without the mark never started and never will: end it now,
+                // rather than hold its VM and checkout for its whole time limit.
+                let undelivered = self
+                    .host
+                    .lock()
+                    .expect("host lock")
+                    .snapshot
+                    .leases
+                    .get(job)
+                    .is_some_and(|lease| !lease.delivered && lease.started_at_ms.is_none());
+                if undelivered {
+                    if running {
+                        // Like a cancel before delivery, this stop leaves the
+                        // disk clean: no command ever wrote to it.
+                        self.stop_job(job, true, false)?;
+                    } else {
+                        let mut host = self.host.lock().expect("host lock");
+                        let now_ms = unix_ms();
+                        host.job_boot_failed(job, now_ms)?;
+                        host.job_vmm_gone(job, now_ms)?;
+                    }
+                    continue;
+                }
                 let cancelled = self
                     .host
                     .lock()

@@ -853,6 +853,61 @@ async fn detached_caller_retains_raw_output_returns_terminal_and_one_usage_acros
 }
 
 #[tokio::test]
+async fn a_restart_ends_a_booted_job_whose_run_was_never_sent_and_spares_a_delivered_one() {
+    for (runner_hello, delivered) in [(false, false), (true, false), (true, true)] {
+        let (runtime, fake, storage) = fixture();
+        let id = claim(&runtime, &claims(JOB));
+        let disk = {
+            let mut host = runtime.host.lock().unwrap();
+            let execution = host.begin_job_boot_at(JOB, unix_ms()).unwrap().unwrap();
+            if runner_hello {
+                host.job_runner_hello(JOB).unwrap();
+            }
+            if delivered {
+                host.delivered(id).unwrap();
+            }
+            execution.disk_id
+        };
+        let restarted = reopen(&runtime, fake.clone(), storage.clone());
+        drop(runtime);
+        restarted.recover().unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(!calls.iter().any(|call| call.starts_with("start:")));
+        if delivered {
+            assert!(!calls.contains(&format!("stop:{JOB}")), "{calls:?}");
+            assert!(!restarted.host.lock().unwrap().snapshot.per_job.executions[JOB].ended);
+            restarted.stop_job(JOB, true, true).unwrap();
+            continue;
+        }
+        assert!(calls.contains(&format!("stop:{JOB}")), "{calls:?}");
+        {
+            let host = restarted.host.lock().unwrap();
+            assert!(host.snapshot.per_job.executions[JOB].ended);
+            let disk = &host.snapshot.per_job.disks[&disk];
+            assert_eq!(disk.attached_job, None);
+            assert!(!disk.quarantined, "no command wrote to this disk");
+        }
+        assert_eq!(storage.releases.lock().unwrap()[JOB], 1);
+        let frames = replayed(&restarted).await;
+        let terminal = crate::replay::decode(frames.last().unwrap()).unwrap();
+        assert_eq!(terminal["outcome"]["type"], "refused_before_start");
+        assert_eq!(terminal["ran"], "none");
+        // Another job in the same workspace gets the same disk and boots.
+        let mut host = restarted.host.lock().unwrap();
+        host.record_host_resources(HostResources {
+            at_ms: unix_ms(),
+            job_vm_headroom_mib: u64::MAX,
+            available_mem_mib: 1000,
+            vcpu_ceiling: 2,
+            permit_budget: 4,
+        });
+        host.claim(claims(JOB2), unix_ms()).unwrap();
+        let next = host.begin_job_boot_at(JOB2, unix_ms()).unwrap().unwrap();
+        assert_eq!(next.disk_id, disk);
+    }
+}
+
+#[tokio::test]
 async fn host_down_while_command_finishes_resumes_last_sequence_and_drops_duplicate_output() {
     let (runtime, fake, storage) = fixture();
     let (mut client, task, mut guest) = launched(&runtime, &fake).await;

@@ -1197,7 +1197,7 @@ fn timeout_after_delivery_keeps_delivery_and_lost_usage_and_releases_once() {
 fn restart_adopts_by_job_id_never_reboots_and_old_boot_timestamp_is_expired() {
     let (runtime, fake, storage) = fixture();
     let c = claims(JOB);
-    claim(&runtime, &c);
+    let id = claim(&runtime, &c);
     runtime
         .host
         .lock()
@@ -1206,6 +1206,7 @@ fn restart_adopts_by_job_id_never_reboots_and_old_boot_timestamp_is_expired() {
         .unwrap()
         .unwrap();
     runtime.host.lock().unwrap().job_runner_hello(JOB).unwrap();
+    runtime.host.lock().unwrap().delivered(id).unwrap();
     std::fs::write(storage.spool(JOB), b"abandoned upload").unwrap();
     runtime.recover().unwrap();
     assert_eq!(
