@@ -1682,7 +1682,7 @@ impl Motor {
             };
             let committed = self
                 .storage
-                .commit_run(id, hosted, cancel_wins)
+                .commit_run(id, hosted, cancel_wins, run.return_chunked)
                 .inspect_err(|error| self.log_hosted_failure(id, "persist_run", error))?;
             drop(booking_open);
             if !committed {

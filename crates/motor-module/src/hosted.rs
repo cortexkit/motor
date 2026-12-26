@@ -250,6 +250,11 @@ pub struct HostedJobState {
         serialize_with = "RunDelivery::serialize"
     )]
     pub(crate) run_delivery: RunDelivery,
+    /// Run asked for the returned files in pieces, as today's callers do. The server
+    /// keeps those for whoever attaches. A server that sends them whole in one
+    /// record sends them for ck-motor to store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) returns_in_pieces: bool,
     /// Preserve the first runner timestamp across detach and restart so a
     /// synthesized terminal can report elapsed time without guessing from Run.
     #[serde(default, skip_serializing_if = "Option::is_none")]

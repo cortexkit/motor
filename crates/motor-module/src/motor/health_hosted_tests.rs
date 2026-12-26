@@ -1142,6 +1142,48 @@ async fn hosted_restart_collects_terminal_without_replaying_until_subscriber_arr
     motor.close().await;
 }
 
+#[tokio::test]
+async fn hosted_restart_leaves_returned_files_on_the_server_until_someone_asks() {
+    for in_pieces in [true, false] {
+        let h = Harness::new(Behavior::OwnerReplay).await;
+        let scratch = cortexkit_test_support::ScratchDir::new("hosted-owner-restart-files");
+        let (motor, id) = detached_job(&h, &scratch).await;
+        motor
+            .storage
+            .return_requested(id, vec!["/work/artifact".into()])
+            .unwrap();
+        motor
+            .storage
+            .commit_run(id, true, false, in_pieces)
+            .unwrap();
+        motor.storage.shutdown().unwrap();
+        drop(motor);
+        let motor = test_motor(h.config(), &scratch, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();
+        motor.resume_finishes().await;
+        owner_settled(&motor, id).await;
+        // Without pieces, the files come in a record that ck-motor has to store.
+        let first = if in_pieces { u64::MAX } else { 0 };
+        assert_eq!(owner_replay_cursors(&h), vec![first]);
+        // A caller that comes later still gets every record.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while motor.hosted_results.lock().unwrap().contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the owner without a caller must retire");
+        let mut caller = motor.attach(AttachRequest::new(id, 0)).unwrap();
+        owner_outputs(&motor, id, &mut caller, 0).await;
+        assert!(matches!(
+            result_record(&mut caller).await,
+            StreamRecord::Terminal(_)
+        ));
+        assert_eq!(owner_replay_cursors(&h), vec![first, 0]);
+        drop(caller);
+        motor.close().await;
+    }
+}
+
 impl Motor {
     pub(crate) fn expire_hosted_result_for_test(&self, id: Uuid) {
         self.storage

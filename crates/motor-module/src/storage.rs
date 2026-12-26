@@ -1272,9 +1272,15 @@ impl Storage {
     /// hosted settlement treat the build-server run as a hosted one.
     #[cfg(test)]
     pub(crate) fn run_sent(&self, id: Uuid, hosted: bool) -> io::Result<()> {
-        self.commit_run(id, hosted, false).map(|_| ())
+        self.commit_run(id, hosted, false, false).map(|_| ())
     }
-    pub(crate) fn commit_run(&self, id: Uuid, hosted: bool, cancel_wins: bool) -> io::Result<bool> {
+    pub(crate) fn commit_run(
+        &self,
+        id: Uuid,
+        hosted: bool,
+        cancel_wins: bool,
+        returns_in_pieces: bool,
+    ) -> io::Result<bool> {
         let mut committed = false;
         self.update_when(
             |state| !cancel_wins || state.jobs.get(&id).is_some_and(|job| !job.pending_cancel),
@@ -1282,6 +1288,7 @@ impl Storage {
                 let job = Arc::make_mut(state.jobs.entry(id).or_default());
                 if let Some(route) = job.hosted.as_mut().filter(|_| hosted) {
                     route.mark_run_sent();
+                    route.returns_in_pieces = returns_in_pieces;
                 }
                 if let Some(record) = job.submission.as_mut() {
                     record.run_sent = true;

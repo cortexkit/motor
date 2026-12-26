@@ -907,7 +907,18 @@ impl Motor {
         }
         let cursor = cursor.unwrap_or_else(|| {
             self.storage.job(id).map_or(u64::MAX, |job| {
-                if job.return_result.is_none()
+                // Nobody waits for the output. Files in pieces stay on the server
+                // for a later caller; there is no use in fetching them now. Boat
+                // machines end with their job, so theirs are fetched while they can.
+                let server_keeps_files = job.hosted_route_ref().is_some_and(|route| {
+                    route.returns_in_pieces
+                        && route
+                            .placement
+                            .as_ref()
+                            .is_some_and(|placement| !placement.host.starts_with("boat:"))
+                });
+                if !server_keeps_files
+                    && job.return_result.is_none()
                     && (job.return_requested.is_some()
                         || job.return_cap_bytes.is_some()
                         || job.return_cwd.is_some())

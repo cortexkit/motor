@@ -869,6 +869,12 @@ the manifest at its original seq, with each returned entry turned into
 before the manifest; callers that set `return_chunked` accept it. The job
 record itself still lives for the usual 24 hours.
 
+When ck-motor starts and a job has ended meanwhile, it fetches only the job's result
+from the server. The output and the files returned in pieces stay there until a
+caller attaches. A file record of an older server, which ck-motor has to store, and
+the files of an overflow machine, which ends with its job, are still fetched at once.
+Test: `hosted_restart_leaves_returned_files_on_the_server_until_someone_asks`.
+
 The runner's `--return-budget-bytes` disk budget covers chunked returned files
 only, including reservation overhead. A job whose returned files need disk
 budget waits in the queue for it and is never cut down to a smaller limit.
