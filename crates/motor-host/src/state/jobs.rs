@@ -2,7 +2,7 @@
 //! only after its transaction commits; reconnects never issue a second one.
 use super::{finish_connection, Admission, Connection, ConnectionState, Error, Host, Refusal};
 use crate::claim_log::{ClaimError, RefusalCause};
-use crate::config::HostSettings;
+use crate::config::{HostMode, HostSettings};
 use motor_lease::{memory_limit_mib, Claims, Purpose};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,22 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    /// Refuses to start a host in `mode` when another one would misread these
+    /// records: tenant mode takes them for leftovers of a finished switch,
+    /// stops the job VMs and deletes the checkout disks. It is also the default,
+    /// so without this check a missing line in the configuration would do that.
+    pub fn check_mode(&self, mode: HostMode) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            mode == HostMode::PerJob
+                || (self.executions.is_empty() && self.disks.is_empty() && self.images.is_empty()),
+            "this host's journal holds the state of per-job VMs ({} jobs, {} checkout disks, {} image generations), but its configuration selects {} mode, which cannot use it and may delete it; set \"mode\": \"per_job\" in the host configuration",
+            self.executions.len(),
+            self.disks.len(),
+            self.images.len(),
+            mode.as_str(),
+        );
+        Ok(())
+    }
     /// Folds every table's changes into its base; see `Snapshot::commit`.
     pub(super) fn commit(&mut self) {
         let Self {

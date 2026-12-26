@@ -34,6 +34,35 @@ fn publish(h: &mut Host, id: &str) {
 }
 
 #[test]
+fn jobs_disks_and_image_generations_each_bind_the_host_to_per_job_mode() {
+    use motor_host::config::HostMode;
+    let mut h = memory_host(10_000);
+    enable(&mut h, &Storage::new(FLOOR + 20 * CAP));
+    let empty = h.snapshot.per_job.clone();
+    publish(&mut h, "gen-1");
+    h.claim(job(JOB), AT).unwrap();
+    let mut jobs = h.snapshot.per_job.clone();
+    jobs.disks.clear();
+    jobs.images.clear();
+    let mut disks = h.snapshot.per_job.clone();
+    disks.executions.clear();
+    disks.images.clear();
+    let mut images = h.snapshot.per_job.clone();
+    images.executions.clear();
+    images.disks.clear();
+    for mode in [HostMode::Tenant, HostMode::LocalRunner] {
+        empty.check_mode(mode).unwrap();
+        for ledger in [&jobs, &disks, &images] {
+            let error = ledger.check_mode(mode).unwrap_err().to_string();
+            assert!(error.contains(mode.as_str()), "{error}");
+        }
+    }
+    for ledger in [&empty, &jobs, &disks, &images] {
+        ledger.check_mode(HostMode::PerJob).unwrap();
+    }
+}
+
+#[test]
 fn generations_pin_at_claim_across_publication_gc_attachment_and_restart() {
     let root = scratch();
     let storage = Storage::new(FLOOR + 20 * CAP);

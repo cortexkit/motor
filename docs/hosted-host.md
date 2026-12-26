@@ -653,7 +653,18 @@ canary succeeds:
 sudo python3 script/hosted-host/hosted_host.py undrain-host
 ```
 
-To return to tenant mode, drain again and run:
+A host whose journal holds per-job state (jobs, checkout disks or image
+generations) starts only with `mode: "per_job"`. With another mode, or without
+`mode`, `motor-host` stops at once with an error that names the setting, before it
+stops a VM or deletes a disk: tenant mode is the default, so one missing line
+would otherwise delete every checkout disk. Tests:
+`a_journal_with_per_job_state_opens_only_in_per_job_mode`,
+`jobs_disks_and_image_generations_each_bind_the_host_to_per_job_mode`.
+
+For the same reason the switch back to tenant mode below no longer completes on
+such a host: `motor-host` refuses to start with the tenant configuration, and the
+host stays drained until `per_job` is selected again. To return to tenant mode,
+drain again and run:
 
 ```sh
 sudo python3 script/hosted-host/switch_mode.py tenant
@@ -1319,6 +1330,10 @@ part of a rollback.
 To return to service, run `--check`, then `--start`.
 
 ### Per-job mode rollback
+
+`motor-host` refuses to start in tenant mode while its journal holds per-job
+state, so the return to tenant mode described here does not start on such a host.
+A binary rollback within per-job mode is not affected.
 
 Before rolling `motor-host` back to a version without the durable workspace
 `forked` marker, ensure no disk still has `forked` set without a finished job.

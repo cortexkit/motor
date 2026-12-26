@@ -109,7 +109,8 @@ settings; see [Installing the runner](../../docs/runner-install.md#macos-and-win
 
 ## Per-job mode
 
-The host config defaults to `mode: "tenant"`. `mode: "per_job"` requires the
+The host config defaults to `mode: "tenant"`, but a host whose journal holds
+per-job state refuses to start in any mode other than `per_job`. `mode: "per_job"` requires the
 complete `per_job` object documented in
 [hosted-host.md](../../docs/hosted-host.md#per-job-mode-settings). The executable
 currently refuses per-job startup. The image recipe does not yet produce the

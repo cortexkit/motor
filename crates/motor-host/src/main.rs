@@ -8,9 +8,9 @@ use motor_host::local_runner::LocalRunner;
 #[cfg(unix)]
 use motor_host::server::admin_socket;
 use motor_host::server::{serve_with_slot, unix_ms, Runtime};
-use motor_host::state::Host;
 #[cfg(unix)]
 use motor_host::state::Tenant;
+use motor_host::state::{Host, Snapshot};
 use motor_host::store::SqliteJournal;
 #[cfg(unix)]
 use motor_vm_helper::tenant::{validate_name, Registry};
@@ -141,6 +141,14 @@ impl Config {
             .context("local_runner settings are required")?;
         let runner = LocalRunner::new(settings);
         Ok((self.startup_settings(&runner)?, runner))
+    }
+
+    /// Opens the host's state for the server to start with, before anything
+    /// acts on it. The mode applies as configured or, without one, by default.
+    fn open_journal(&self) -> Result<(SqliteJournal, Snapshot)> {
+        let (journal, snapshot) = SqliteJournal::open(&self.journal_dir)?;
+        snapshot.per_job.check_mode(self.mode)?;
+        Ok((journal, snapshot))
     }
 
     fn startup_settings(&self, control: &dyn Control) -> Result<HostSettings> {
@@ -325,7 +333,7 @@ async fn run_host(
         !config.host_id.is_empty(),
         "host identity and resolvers are required"
     );
-    let (journal, snapshot) = SqliteJournal::open(&config.journal_dir)?;
+    let (journal, snapshot) = config.open_journal()?;
     #[cfg(windows)]
     ensure!(
         snapshot.per_job == Default::default(),
@@ -860,6 +868,40 @@ mod config_tests {
                 HostSettings::Tenant
             );
         }
+    }
+
+    #[test]
+    fn a_journal_with_per_job_state_opens_only_in_per_job_mode() {
+        use motor_host::journal::Journal;
+        let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
+        let mut value = config();
+        value["journal_dir"] = json!(dir.path());
+        let open = |value: &serde_json::Value| {
+            let config: Config = serde_json::from_value(value.clone()).unwrap();
+            config.open_journal()
+        };
+        // An installation that never ran job VMs keeps its default mode.
+        let (mut journal, mut snapshot) = open(&value).unwrap();
+        let disk = serde_json::from_value(json!({
+            "sub": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV", "workspace_key_hash": "hash",
+            "queue": [], "attached_job": null, "quarantined": false
+        }))
+        .unwrap();
+        snapshot.per_job.disks.insert("disk-1".into(), disk);
+        journal.store(&snapshot).unwrap();
+        drop(journal);
+
+        for mode in [None, Some("tenant"), Some("local_runner")] {
+            if let Some(mode) = mode {
+                value["mode"] = json!(mode);
+            }
+            let error = open(&value).err().unwrap().to_string();
+            assert!(error.contains("1 checkout disks"), "{error}");
+            assert!(error.contains(r#"set "mode": "per_job""#), "{error}");
+        }
+        value["mode"] = json!("per_job");
+        let (_, kept) = open(&value).unwrap();
+        assert!(!kept.per_job.disks["disk-1"].deleted);
     }
 
     #[test]
