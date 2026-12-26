@@ -60,7 +60,14 @@ const CHMOD_SCRIPT_NAME: &str = "read-only-chmod.cjs";
 
 /// Folders of any machine that package managers have no business in, besides
 /// those that [`hidden_folders`] takes from the runner's configuration.
-const HIDDEN: [&str; 5] = ["/run", "/home", "/root", "/Users", "/tenant"];
+const HIDDEN: [&str; 6] = [
+    "/run",
+    "/home",
+    "/root",
+    "/Users",
+    "/tenant",
+    "/var/lib/motor-boat",
+];
 
 /// The daemon's variables that a package manager gets besides those that select
 /// dependencies: how to reach a registry, and the language of its messages.
@@ -79,8 +86,9 @@ const PASSED_ON: [&str; 11] = [
 ];
 
 /// More nesting and longer names than any package manager makes. The programs
-/// that work on the checkout afterwards use whole paths, which end at 4096 bytes.
-const MAX_DEPTH: usize = 256;
+/// that work on the checkout afterwards use whole paths, which end at 4096 bytes,
+/// and Boat's disk quota looks at most 128 folders deep, counted from the checkout.
+const MAX_DEPTH: usize = 120;
 const MAX_PATH_BYTES: usize = 3000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

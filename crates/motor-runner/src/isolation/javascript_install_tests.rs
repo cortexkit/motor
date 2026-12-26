@@ -78,6 +78,18 @@ fn a_second_name_a_pipe_and_endless_nesting_refuse_an_install() {
     remove_tree(&owner::directory(&scratch).unwrap(), c"deep").unwrap();
 }
 
+#[test]
+fn an_accepted_install_fits_into_boats_quota_walk() {
+    let scratch = ScratchDir::new("js-depth");
+    let tree = scratch.join("node_modules");
+    fs::create_dir(&tree).unwrap();
+    // `nest` adds a last folder, and node_modules itself counts as well.
+    nest(&tree, MAX_DEPTH - 2);
+    own_tree(&owner::directory(&tree).unwrap(), Account::runner()).unwrap();
+    // The walk's own limit, with room for the folders above node_modules.
+    const _: () = assert!(MAX_DEPTH + 8 <= 128);
+}
+
 /// Makes `depth` folders inside each other, which a path couldn't name.
 fn nest(root: &Path, depth: usize) {
     let mut folder = owner::directory(root).unwrap();
