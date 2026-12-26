@@ -2008,6 +2008,8 @@ impl Runner {
             compacting: Arc::default(),
         };
         fs::create_dir_all(&trees.mirrors)?;
+        // Before anything below runs Git: job recovery and maintenance do.
+        trees.clear_interrupted_writes();
         #[cfg(target_os = "linux")]
         config.source_seals.load(&state)?;
         if config.windows_instance() {

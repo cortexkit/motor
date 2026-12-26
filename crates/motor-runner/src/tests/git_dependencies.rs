@@ -279,6 +279,67 @@ fn a_dependency_mirror_left_half_created_accepts_the_next_upload() {
     }
 }
 
+/// A stop in the middle of a Git write leaves lock files in complete mirrors.
+#[tokio::test]
+async fn uploads_work_again_after_a_stop_during_a_git_write() {
+    let f = Fixture::new();
+    let config = f.config();
+    let runner = Runner::open(config.clone()).unwrap();
+    let commit = git(&f.main, &["rev-parse", "HEAD"]);
+    let (dependency, bytes) = dep_bundle(&f, &f.main, &commit, 0, &[]);
+    let directory = stage(&f, &dependency, &bytes);
+    import(&runner, &directory, std::slice::from_ref(&dependency));
+    let (first, bundles) = f.run("true");
+    f.submit(&runner, &first, &bundles);
+    assert_eq!(
+        terminal(&runner, first.job_id).await.outcome,
+        Outcome::Exit { code: 0 }
+    );
+    let repository = runner.core.trees.mirror(&first.repository_root);
+    let packages = runner.core.trees.dependency_mirror(URL);
+    drop(runner);
+
+    let mut left = Vec::new();
+    for (mirror, reference) in [
+        (
+            &repository,
+            format!("refs/snapshots/{}", first.snapshot_commit),
+        ),
+        (&packages, format!("refs/ck-motor/dep/{commit}")),
+    ] {
+        for file in [
+            "config.lock",
+            "HEAD.lock",
+            "packed-refs.lock",
+            "packed-refs.new",
+            "shallow.lock",
+            &format!("{reference}.lock"),
+        ] {
+            left.push(mirror.join(file));
+        }
+    }
+    for file in &left {
+        fs::write(file, "").unwrap();
+    }
+    // The checkout is the job's, whose own Git may be writing in it.
+    let checkout = Path::new(&f.key).join(".git/config.lock");
+    fs::write(&checkout, "").unwrap();
+
+    let runner = reopen(config);
+    for file in &left {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    assert!(checkout.exists());
+    fs::remove_file(&checkout).unwrap();
+    import(&runner, &directory, std::slice::from_ref(&dependency));
+    let (second, bundles) = f.run("true");
+    f.submit(&runner, &second, &bundles);
+    assert_eq!(
+        terminal(&runner, second.job_id).await.outcome,
+        Outcome::Exit { code: 0 }
+    );
+}
+
 #[test]
 fn a_dependency_reply_names_only_refs_whose_commits_are_there() {
     let f = Fixture::new();

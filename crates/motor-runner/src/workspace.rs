@@ -954,6 +954,46 @@ fn valid_loose_ref(content: &[u8]) -> bool {
         || (matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The directories directly under `path`. Links are not followed.
+fn directories(path: &Path) -> Vec<PathBuf> {
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The lock files in a bare mirror: `config.lock`, `HEAD.lock`, `shallow.lock`
+/// and `packed-refs.lock` beside the files they protect, and one beside each
+/// ref being written. Git lets no ref name end in `.lock`. `packed-refs.new`
+/// holds the new content while `packed-refs` is replaced, and Git refuses to
+/// overwrite it too.
+fn interrupted_writes(mirror: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut refs = vec![mirror.join("refs")];
+    let mut next = Some(mirror.to_path_buf());
+    while let Some(directory) = next {
+        for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_file())
+                && (path
+                    .extension()
+                    .is_some_and(|extension| extension == "lock")
+                    || path == mirror.join("packed-refs.new"))
+            {
+                found.push(path);
+            }
+        }
+        next = refs.pop();
+        if let Some(directory) = &next {
+            refs.extend(directories(directory));
+        }
+    }
+    found
+}
+
 /// Remove the refs of a mirror that git cannot use, and return each removed
 /// ref with the reason. A ref is unusable when its file is unreadable, its
 /// commit or that commit's root tree is missing, or it points at one of
@@ -1177,6 +1217,32 @@ impl Trees {
             .entry(mirror.to_path_buf())
             .or_default()
             .clone()
+    }
+
+    /// Remove the files that keep others from writing, which a Git killed in the
+    /// middle of a write leaves in a mirror. Git never removes them itself, and
+    /// every later write of the same file fails on them: a leftover
+    /// `config.lock` refuses each upload into that mirror for good.
+    ///
+    /// Call this only at startup, with the instance lock held and before this
+    /// runner starts any Git in a mirror. The mirrors belong to the runner
+    /// alone, and the service manager ends an earlier run with everything it
+    /// started, so no writer can be left. Checkouts are never looked at.
+    pub(crate) fn clear_interrupted_writes(&self) {
+        for store in [self.mirrors.clone(), self.state.join("git-deps")] {
+            for mirror in directories(&store) {
+                for file in interrupted_writes(&mirror) {
+                    match fs::remove_file(&file) {
+                        Ok(()) => {
+                            tracing::warn!(file = %file.display(), "removed the lock file of an interrupted Git write")
+                        }
+                        Err(error) => {
+                            tracing::error!(file = %file.display(), %error, "cannot remove the lock file of an interrupted Git write")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn mirror(&self, repository: &str) -> PathBuf {
