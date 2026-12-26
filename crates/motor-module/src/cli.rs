@@ -1864,13 +1864,13 @@ async fn consume<C: ExecClient + ?Sized>(
                 }
             }
             StreamRecord::Progress(progress)
-                if progress.detail() == Some(crate::motor::OUT_OF_REACH_NOTICE) =>
+                if progress.detail().is_some_and(|detail| {
+                    detail == crate::motor::OUT_OF_REACH_NOTICE
+                        || detail.starts_with(crate::snapshot::letter_case::SHARED_FILES_LABEL)
+                }) =>
             {
-                let _ = writeln!(
-                    err,
-                    "ck motor {name}: {}",
-                    crate::motor::OUT_OF_REACH_NOTICE
-                );
+                let notice = progress.detail().unwrap_or_default();
+                let _ = writeln!(err, "ck motor {name}: {notice}");
             }
             StreamRecord::Progress(progress) if name == "run" => {
                 if progress.inputs_captured_at_ms().is_some() {

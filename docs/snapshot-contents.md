@@ -76,6 +76,15 @@ ignores case, as a commit would. Test:
 `a_folder_renamed_only_in_case_keeps_its_new_name_and_new_files`
 (`snapshot/letter_case.rs`).
 
+2.1.2. Two committed files can have names that differ only in upper and lower case.
+A disk that ignores case, the usual one on macOS and Windows, has room for only one of
+them, and Git reads that file under both names. `ck-motor` sends both as they are
+committed. If the file on the disk has a content that is committed under none of the
+names, the name it has on the disk gets that content, and the others stay as committed.
+The caller reads one line about it. A Windows job refuses such a project. Test:
+`two_files_that_share_one_place_on_the_disk_keep_their_own_contents`
+(`crates/motor-module/src/snapshot/letter_case.rs`), which shows this only on such a disk.
+
 2.2. Every untracked file that no ignore rule excludes, as Git's standard
 exclude rules decide (`.gitignore` files, `.git/info/exclude` and the user's
 `core.excludesFile`).

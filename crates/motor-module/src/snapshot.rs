@@ -18,7 +18,7 @@ use std::{
 };
 
 mod index_modes;
-mod letter_case;
+pub(crate) mod letter_case;
 pub(crate) mod named_ignored;
 
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
@@ -303,6 +303,9 @@ pub(crate) struct Snapshot {
     /// The untracked files in the snapshot. Checked once, when it is new.
     #[serde(skip)]
     untracked: Untracked,
+    /// Committed files that have only one place on the caller's disk.
+    #[serde(skip)]
+    pub(crate) shared_files: Vec<letter_case::SharedFiles>,
 }
 
 impl Snapshot {
@@ -1425,6 +1428,7 @@ fn snapshot_with_hook_and_timeout(
                 }
             }
             index_modes::adopt_staged(path, &index, &listed.stdout)?;
+            let shared_files = letter_case::separate(path, &head, &index)?;
             let write_tree = || {
                 output(
                     command(path)
@@ -1503,6 +1507,7 @@ fn snapshot_with_hook_and_timeout(
                 tree_hash: tree,
                 common_git_dir: Some(common_git_dir),
                 untracked,
+                shared_files,
             });
         }
         Err(io::Error::other(CHECKOUT_CHANGED))

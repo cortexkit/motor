@@ -144,6 +144,15 @@ impl Motor {
             None => tracing::info!(job_id = %id,
                 "the job still needs the checkout after the copy, so its caller is not told that it is free"),
         }
+        let files = std::iter::once(&snapshots.main).chain(&snapshots.siblings);
+        let shared: Vec<_> = files.flat_map(|s| s.shared_files.clone()).collect();
+        if let Some(notice) = snapshot::letter_case::notice(&shared).filter(|_| request.progress())
+        {
+            let notice = Progress::new(ProgressPhase::PlacementWait, 0, Some(notice))
+                .map_err(io::Error::other)?
+                .with_job_id(id);
+            emit(tx, StreamRecord::Progress(notice)).await?;
+        }
         Ok(Some(snapshots))
     }
 }
