@@ -466,31 +466,29 @@ pub fn run_service(
 }
 
 fn start_metrics_sampler(
-    sampler_runtime: Arc<Runtime>,
+    host_id: String,
     storage: std::path::PathBuf,
 ) -> std::sync::mpsc::Receiver<Request> {
     let (metrics_tx, metrics_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut sampler = crate::metrics::Sampler::default();
         // Prime CPU counters so busy_pct describes an interval, not uptime.
-        let _ = sampler.sample(&sampler_runtime, &storage, unix_ms());
+        let _ = sampler.sample(&storage, unix_ms());
         // Offset the minute timer from heartbeat boundaries: otherwise an idle
         // host could drop every sample behind the heartbeat due at that instant.
         let mut next = std::time::Instant::now() + Duration::from_millis(RETRY_MS / 2);
         loop {
             std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
             next = std::time::Instant::now() + Duration::from_secs(60);
-            let result = sampler
-                .sample(&sampler_runtime, &storage, unix_ms())
-                .and_then(|sample| {
-                    let body = sample.encode(unix_ms()).map_err(anyhow::Error::msg)?;
-                    Ok(Request {
-                        path: format!("/v1/hosts/{}/metrics", sampler_runtime.host_id),
-                        body,
-                        job: None,
-                        created_ms: sample.at_ms,
-                    })
-                });
+            let result = sampler.sample(&storage, unix_ms()).and_then(|sample| {
+                let body = sample.encode(unix_ms()).map_err(anyhow::Error::msg)?;
+                Ok(Request {
+                    path: format!("/v1/hosts/{host_id}/metrics"),
+                    body,
+                    job: None,
+                    created_ms: sample.at_ms,
+                })
+            });
             match result {
                 Ok(request) => {
                     // The sender takes a sample only after pending heartbeats
@@ -526,7 +524,7 @@ fn run_sender(
         std::thread::sleep(Duration::from_millis(250));
     });
     let metrics = crate::metrics::start_on(std::env::consts::OS, || {
-        start_metrics_sampler(runtime.clone(), storage)
+        start_metrics_sampler(runtime.host_id.clone(), storage)
     });
     let mut sender = Sender::new(runtime, key)?;
     sender.metrics = metrics;
@@ -597,17 +595,14 @@ impl Heartbeats {
         }
     }
     pub fn step(&mut self, now_ms: u64) -> Result<()> {
-        let (tenants, local): (Vec<_>, _) = {
-            let host = self.runtime.host.lock().expect("host lock");
-            let local = host.settings.local_runner().is_some();
-            let tenants =
-                if local || matches!(&host.settings, crate::config::HostSettings::PerJob(_)) {
-                    Vec::new()
-                } else {
-                    host.tenants.values().map(|t| t.tenant.clone()).collect()
-                };
-            (tenants, local)
-        };
+        let local = self
+            .runtime
+            .host
+            .lock()
+            .expect("host lock")
+            .settings
+            .local_runner()
+            .is_some();
         let mut healthy = self.last_state.as_ref().is_none_or(|h| h.healthy);
         let due = now_ms.saturating_sub(self.last_heartbeat) >= 15_000;
         // A failed probe latches the storage refusal; the heartbeat is still
@@ -622,71 +617,18 @@ impl Heartbeats {
                 ))
         };
         if due || changed {
+            healthy = true;
             if local {
                 self.runtime.sample_local_runner();
             }
-            let previous_health = healthy;
-            healthy = true;
-            // The memory probe below needs the list again.
-            for tenant in tenants.clone() {
-                // Snapshot I/O can exceed an ordinary helper RPC deadline.
-                // Publish lifecycle state without queueing a stale adopt behind
-                // the same tenant's suspend/wake/administrative operation.
-                let operations = self.runtime.tenant_operations(&tenant)?;
-                let _operation = match operations.try_lock() {
-                    Ok(operation) => operation,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        healthy &= previous_health;
-                        continue;
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        anyhow::bail!("tenant operations lock poisoned")
-                    }
-                };
-                let ready = {
-                    let host = self.runtime.host.lock().expect("host lock");
-                    if host.is_suspending(&tenant) {
-                        healthy &= previous_health;
-                        continue;
-                    }
-                    host.is_ready(&tenant)
-                };
-                match self.runtime.control.adopt(&tenant) {
-                    Ok(false) if ready => self
-                        .runtime
-                        .host
-                        .lock()
-                        .expect("host lock")
-                        .lose_tenant(&tenant, now_ms)?,
-                    Ok(true) if ready => match self.runtime.control.metrics(&tenant) {
-                        Ok(sample) => self
-                            .runtime
-                            .host
-                            .lock()
-                            .expect("host lock")
-                            .sample(&tenant, sample)?,
-                        Err(_) => {
-                            healthy = false;
-                            tracing::warn!(tenant, "usage_metrics_unavailable");
-                        }
-                    },
-                    Err(_) => healthy = false,
-                    _ => {}
-                }
-            }
         }
-        if !local && (due || changed) {
-            self.runtime.host.lock().expect("host lock").clear_warm();
-        }
-        self.probe_memory(&tenants, now_ms, due || changed)?;
         let mut host = self.runtime.host.lock().expect("host lock");
         let per_job = matches!(host.settings, crate::config::HostSettings::PerJob(_));
-        let memory = if local {
-            0 // The local runner's snapshot supplies both capacity figures.
-        } else if per_job {
+        // A local runner's own status supplies both of its capacity figures.
+        let memory = if per_job {
             host.job_placeable_mem_mib(now_ms)
         } else {
-            host.free_mem_mib(now_ms)
+            0
         };
         let heartbeat = host.heartbeat(now_ms, memory, healthy);
         // A memory refusal can mean the broker is still placing against an
@@ -717,77 +659,6 @@ impl Heartbeats {
         Ok(())
     }
 }
-impl Heartbeats {
-    /// Asks each running tenant's runner for its guest's memory and disk report
-    /// when its last sample is due for renewal. A tenant busy with a wake,
-    /// suspend or other operation is skipped; its sample ages, and a sample
-    /// older than the freshness bound advertises no free memory.
-    fn probe_memory(&self, tenants: &[String], now_ms: u64, heartbeat: bool) -> Result<()> {
-        for tenant in tenants {
-            if !self
-                .runtime
-                .host
-                .lock()
-                .expect("host lock")
-                .memory_probe_due(tenant, now_ms, heartbeat)
-            {
-                continue;
-            }
-            let operations = self.runtime.tenant_operations(tenant)?;
-            let _operation = match operations.try_lock() {
-                Ok(operation) => operation,
-                Err(std::sync::TryLockError::WouldBlock) => continue,
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    anyhow::bail!("tenant operations lock poisoned")
-                }
-            };
-            if !self
-                .runtime
-                .host
-                .lock()
-                .expect("host lock")
-                .memory_probe_due(tenant, now_ms, heartbeat)
-            {
-                continue;
-            }
-            let sample = self
-                .runtime
-                .control
-                .runner_sample(tenant)
-                .map_err(|error| format!("{error:#}"));
-            // Reuse the status probe's disk report and the metrics clamp;
-            // heartbeat placement must not trust a guest's disk size.
-            let disk = sample.as_ref().ok().and_then(|sample| {
-                let disk = sample.guest_disk.as_ref()?;
-                let quota = self.runtime.control.disk_quota_bytes(tenant).ok()?;
-                let (free, total) = crate::metrics::clamp_guest_disk(disk, quota)?;
-                Some((disk.age_ms, free, total))
-            });
-            let mut host = self.runtime.host.lock().expect("host lock");
-            if let Some((age_ms, free, total)) = disk {
-                host.record_disk(tenant, now_ms, age_ms, free, total);
-            }
-            host.record_memory(
-                tenant,
-                now_ms,
-                sample
-                    .as_ref()
-                    .map(|s| s.mem_available_bytes)
-                    .map_err(Clone::clone),
-            );
-            // A failed probe leaves the previous fill sample to go stale, so
-            // it stops counting rather than lingering.
-            if let Ok(sample) = sample {
-                host.record_fill(tenant, now_ms, sample.fill_permits);
-                if heartbeat {
-                    host.record_warm(tenant, now_ms, sample.held_workspaces);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod qualification_tests {
     use super::*;

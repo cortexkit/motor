@@ -131,8 +131,7 @@ impl Host {
 
     /// A job VM's record only says which lifecycle events the host has seen,
     /// so that a reconnect does not count them twice. Its events end with the
-    /// VM. Shared tenants' records live in the same table, under tenant names,
-    /// and stay for a return to shared-tenant mode.
+    /// VM.
     fn forgettable_vms(
         &self,
         snapshot: &crate::state::Snapshot,
@@ -143,8 +142,7 @@ impl Host {
             .vms
             .iter()
             .filter(|(id, vm)| {
-                !vm.stop_pending
-                    && vm.initialized_generation.is_none()
+                vm.initialized_generation.is_none()
                     && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == **id)
                     && !snapshot.leases.contains_key(id)
                     && snapshot
@@ -153,7 +151,6 @@ impl Host {
                         .get(id)
                         .is_none_or(|execution| execution.ended)
                     && !reading_events.contains(*id)
-                    && !self.tenants.values().any(|tenant| tenant.tenant == **id)
             })
             .map(|(id, _)| id.clone())
             .take(limit)
@@ -197,8 +194,7 @@ impl Host {
             .collect()
     }
 
-    /// Drops the in-memory activity state of ended jobs' VMs. Only shared
-    /// tenants' VMs are suspended or woken by it.
+    /// Drops the in-memory activity state of ended jobs' VMs.
     pub(crate) fn unload_finished_vms(&mut self) {
         let executions = &self.snapshot.per_job.executions;
         let connections = &self.connections;

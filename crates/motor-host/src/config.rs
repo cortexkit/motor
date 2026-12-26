@@ -2,11 +2,8 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostMode {
-    #[default]
-    Tenant,
     PerJob,
     LocalRunner,
 }
@@ -14,10 +11,28 @@ pub enum HostMode {
 impl HostMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Tenant => "tenant",
             Self::PerJob => "per_job",
             Self::LocalRunner => "local_runner",
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for HostMode {
+    /// Serde also calls this for a configuration without the field, where the
+    /// optional string is `None`, so both refusals say what to set.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mode = Option::<String>::deserialize(deserializer)?;
+        let problem = match mode.as_deref() {
+            Some("per_job") => return Ok(Self::PerJob),
+            Some("local_runner") => return Ok(Self::LocalRunner),
+            Some(other) => {
+                format!("the setting \"mode\" is {other:?}, which motor-host cannot run")
+            }
+            None => "the setting \"mode\" is missing".to_owned(),
+        };
+        Err(serde::de::Error::custom(format!(
+            "{problem}; set it to \"per_job\" on a Linux server or to \"local_runner\" on a machine that runs its own build VM"
+        )))
     }
 }
 
@@ -143,10 +158,13 @@ impl PerJobSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostSettings {
-    #[default]
-    Tenant,
+    /// One runner that is already running inside this machine, a provider's
+    /// sandbox. Never selected by a configuration file's `mode`.
+    Sandbox {
+        vcpu_ceiling: u32,
+    },
     PerJob(PerJobSettings),
     LocalRunner(LocalRunnerSettings),
 }
@@ -164,7 +182,6 @@ impl HostSettings {
             "Windows motor-host requires local_runner mode"
         );
         Ok(match mode {
-            HostMode::Tenant => Self::Tenant,
             HostMode::PerJob => {
                 let settings = per_job.context("per_job settings are required")?;
                 ensure!(
@@ -188,11 +205,12 @@ impl HostSettings {
         })
     }
 
-    pub fn mode(&self) -> HostMode {
+    /// The name used in logs.
+    pub fn name(&self) -> &'static str {
         match self {
-            Self::Tenant => HostMode::Tenant,
-            Self::PerJob(_) => HostMode::PerJob,
-            Self::LocalRunner(_) => HostMode::LocalRunner,
+            Self::Sandbox { .. } => "sandbox",
+            Self::PerJob(_) => HostMode::PerJob.as_str(),
+            Self::LocalRunner(_) => HostMode::LocalRunner.as_str(),
         }
     }
 

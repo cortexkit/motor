@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const MAX_JOBS: usize = 3;
+const MAX_JOBS: usize = 3;
 const FETCH_BUDGET: Duration = Duration::from_secs(30);
 
-/// Capture evidence while the lost job's VM may still be running. Neither the
-/// collector nor its blocking guest queries hold a host or tenant-operation lock;
-/// stopping the VM never waits for diagnostics, even if a query does not return.
+/// Capture evidence about lost jobs from their runner. Neither the collector nor
+/// its blocking queries hold the host lock, and nothing waits for them, even if
+/// a query does not return.
 pub(crate) fn spawn(control: Arc<dyn Control>, tenant: String, jobs: Vec<(String, u64)>) {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let log_tenant = tenant.clone();

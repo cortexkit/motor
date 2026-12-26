@@ -8,15 +8,9 @@ use motor_host::local_runner::LocalRunner;
 #[cfg(unix)]
 use motor_host::server::admin_socket;
 use motor_host::server::{serve_with_slot, unix_ms, Runtime};
-#[cfg(unix)]
-use motor_host::state::Tenant;
 use motor_host::state::{Host, Snapshot};
 use motor_host::store::SqliteJournal;
-#[cfg(unix)]
-use motor_vm_helper::tenant::{validate_name, Registry};
 use serde::Deserialize;
-#[cfg(unix)]
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -32,7 +26,6 @@ mod service_logging;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
-    #[serde(default)]
     mode: HostMode,
     per_job: Option<motor_host::config::PerJobSettings>,
     local_runner: Option<LocalRunnerSettings>,
@@ -44,10 +37,12 @@ struct Config {
     journal_dir: PathBuf,
     #[serde(default, deserialize_with = "present")]
     helper_socket: Option<PathBuf>,
+    /// Configurations written for VMs shared by an account still name these
+    /// two. Nothing reads them.
     #[serde(default, deserialize_with = "present")]
-    registry_dir: Option<PathBuf>,
+    registry_dir: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "present")]
-    bindings: Option<PathBuf>,
+    bindings: Option<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "present")]
     resolvers: Option<Vec<std::net::Ipv4Addr>>,
     #[cfg(unix)]
@@ -75,9 +70,6 @@ impl Config {
                 .context("missing field `helper_socket`")?,
             storage: self.storage.clone(),
             capacity: motor_host::capacity::CONFIG.into(),
-            vcpu_ceiling: BTreeMap::new(),
-            guest_init: BTreeMap::new(),
-            pressure_cgroups: BTreeMap::new(),
         })
     }
 
@@ -118,10 +110,6 @@ impl Config {
             self.helper_socket
                 .as_ref()
                 .context("missing field `helper_socket`")?;
-            self.registry_dir
-                .as_ref()
-                .context("missing field `registry_dir`")?;
-            self.bindings.as_ref().context("missing field `bindings`")?;
             self.resolvers
                 .as_ref()
                 .context("missing field `resolvers`")?;
@@ -144,7 +132,7 @@ impl Config {
     }
 
     /// Opens the host's state for the server to start with, before anything
-    /// acts on it. The mode applies as configured or, without one, by default.
+    /// acts on it.
     fn open_journal(&self) -> Result<(SqliteJournal, Snapshot)> {
         let (journal, snapshot) = SqliteJournal::open(&self.journal_dir)?;
         snapshot.per_job.check_mode(self.mode)?;
@@ -155,14 +143,6 @@ impl Config {
         self.checked_settings(control)
     }
 }
-#[cfg(unix)]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Binding {
-    tenant: String,
-    sub: String,
-}
-
 fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if let Some(version) = version_output(std::env::args_os().skip(1)) {
@@ -202,16 +182,10 @@ fn main() -> Result<()> {
         }
         #[cfg(unix)]
         Some("select-job-images") => {
-            let mut args: Vec<_> = std::env::args_os().skip(2).collect();
-            // `--replace-idle` is only for switching a host from tenant mode back
-            // into per-job mode; see `Runtime::select_job_images_replacing_idle`.
-            let replace_idle = args.len() == 3 && args[2] == "--replace-idle";
-            if replace_idle {
-                args.pop();
-            }
+            let args: Vec<_> = std::env::args_os().skip(2).collect();
             ensure!(
                 args.len() == 2,
-                "usage: motor-host select-job-images <config.json> <generation> [--replace-idle]"
+                "usage: motor-host select-job-images <config.json> <generation>"
             );
             let config: Config = serde_json::from_reader(BufReader::new(File::open(&args[0])?))?;
             ensure!(
@@ -222,15 +196,10 @@ fn main() -> Result<()> {
             let settings = config.checked_settings(&helper)?;
             // Opening the journal takes the same exclusive lock as the server.
             let (journal, snapshot) = SqliteJournal::open(&config.journal_dir)?;
-            let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-            host.settings = settings;
+            let host = Host::new(settings, snapshot, Box::new(journal));
             let runtime = Runtime::with_image_generations(config.host_id, host, Arc::new(helper));
             let generation = args[1].to_str().context("generation must be UTF-8")?;
-            if replace_idle {
-                runtime.select_job_images_replacing_idle(generation, unix_ms())?;
-            } else {
-                runtime.select_initial_job_images(generation, unix_ms())?;
-            }
+            runtime.select_initial_job_images(generation, unix_ms())?;
             println!("initial job image generation selected");
             return Ok(());
         }
@@ -297,21 +266,18 @@ async fn run_host(
     validate_windows_keys(&protected, &config, true)?;
     #[cfg(windows)]
     protected.validate_journal(&config.journal_dir, false)?;
-    let (settings, tenants, control): (_, _, Arc<dyn Control>) =
-        if config.mode == HostMode::LocalRunner {
-            let (settings, runner) = config.local_settings()?;
-            (settings, BTreeMap::new(), Arc::new(runner))
-        } else {
-            #[cfg(windows)]
-            bail!("Windows motor-host requires local_runner mode");
-            #[cfg(unix)]
-            {
-                let mut helper = config.helper()?;
-                let settings = config.startup_settings(&helper)?;
-                let tenants = configure_tenant_helper(&config, &mut helper)?;
-                (settings, tenants, Arc::new(helper))
-            }
-        };
+    let (settings, control): (_, Arc<dyn Control>) = if config.mode == HostMode::LocalRunner {
+        let (settings, runner) = config.local_settings()?;
+        (settings, Arc::new(runner))
+    } else {
+        #[cfg(windows)]
+        bail!("Windows motor-host requires local_runner mode");
+        #[cfg(unix)]
+        {
+            let helper = config.helper()?;
+            (config.startup_settings(&helper)?, Arc::new(helper))
+        }
+    };
     #[cfg(windows)]
     let (broker_endpoint, jwks_url) = (motor_lease::ISSUER.into(), motor_lease::JWKS_URL.into());
     #[cfg(unix)]
@@ -329,22 +295,25 @@ async fn run_host(
     } else {
         (motor_lease::ISSUER.into(), motor_lease::JWKS_URL.into())
     };
-    ensure!(
-        !config.host_id.is_empty(),
-        "host identity and resolvers are required"
-    );
+    ensure!(!config.host_id.is_empty(), "host_id is empty");
     let (journal, snapshot) = config.open_journal()?;
     #[cfg(windows)]
     ensure!(
         snapshot.per_job == Default::default(),
         "Windows cannot open a helper-backed host ledger"
     );
-    let mut host = Host::new(tenants, snapshot, Box::new(journal));
-    host.settings = settings;
+    let mut host = Host::new(settings, snapshot, Box::new(journal));
     // Starts latched: no lease is admitted until a probe finds the capacity
     // file valid and enough host storage free.
     if config.mode != HostMode::LocalRunner {
         host.enforce_storage();
+        // An unusable file is reported by the first probe.
+        if let Ok(capacity) = control.capacity() {
+            tracing::info!(
+                floor_bytes = capacity.storage_margin_bytes,
+                "host_storage_floor"
+            );
+        }
     }
     let runtime = configured_runtime(config.host_id, host, control, broker_endpoint, jwks_url);
     #[cfg(unix)]
@@ -477,76 +446,6 @@ async fn run_host(
     }
 }
 
-#[cfg(unix)]
-fn configure_tenant_helper(
-    config: &Config,
-    helper: &mut Helper,
-) -> Result<BTreeMap<String, Tenant>> {
-    let resolvers = config
-        .resolvers
-        .as_ref()
-        .context("missing field `resolvers`")?;
-    ensure!(
-        !config.host_id.is_empty() && !resolvers.is_empty(),
-        "host identity and resolvers are required"
-    );
-    let registry_dir = config
-        .registry_dir
-        .as_ref()
-        .context("missing field `registry_dir`")?;
-    let bindings = config
-        .bindings
-        .as_ref()
-        .context("missing field `bindings`")?;
-    let bindings: BTreeMap<String, Binding> =
-        serde_json::from_reader(BufReader::new(File::open(bindings)?))?;
-    let mut tenants = BTreeMap::new();
-    for (vm, binding) in bindings {
-        ensure!(
-            !vm.is_empty() && !helper.guest_init.contains_key(&binding.tenant),
-            "duplicate tenant or empty VM binding"
-        );
-        validate_name(&binding.tenant)?;
-        let registry: Registry = serde_json::from_reader(BufReader::new(File::open(
-            registry_dir.join(format!("{}.json", binding.tenant)),
-        )?))?;
-        registry.validate(&binding.tenant)?;
-        helper.pressure_cgroups.insert(
-            binding.tenant.clone(),
-            motor_host::metrics::tenant_pressure_cgroup(registry.tap_index),
-        );
-        let identity = motor_lease::sha256_hex(
-            format!("{}\n{}\n{}", config.host_id, binding.sub, vm).as_bytes(),
-        );
-        helper.guest_init.insert(
-            binding.tenant.clone(),
-            json!({
-                "address":format!("10.200.{}.2/30", registry.tap_index),
-                "gateway":format!("10.200.{}.1", registry.tap_index),
-                "resolvers":resolvers,
-                "hostname":format!("motor-{}", registry.tap_index),
-                "machine_id":&identity[..32],
-            }),
-        );
-        helper
-            .vcpu_ceiling
-            .insert(binding.tenant.clone(), registry.vcpu_ceiling);
-        tenants.insert(
-            vm,
-            Tenant {
-                tenant: binding.tenant,
-                sub: binding.sub,
-                vcpu_ceiling: registry.vcpu_ceiling,
-                max_weight: registry.max_weight,
-                guest_ram_mib: registry.guest_ram_mib,
-                idle_suspend_s: registry.idle_suspend_s,
-                host_floor_bytes: registry.host_floor_bytes,
-            },
-        );
-    }
-    Ok(tenants)
-}
-
 fn version_output(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<String> {
     if args.next().as_deref() != Some(std::ffi::OsStr::new("--version")) || args.next().is_some() {
         return None;
@@ -566,7 +465,7 @@ fn configured_runtime(
     jwks_url: String,
 ) -> Arc<Runtime> {
     #[cfg(unix)]
-    if host.settings.mode() == motor_host::config::HostMode::PerJob {
+    if matches!(host.settings, HostSettings::PerJob(_)) {
         return Runtime::with_broker_and_image_generations(
             host_id,
             host,
@@ -797,28 +696,10 @@ mod version_tests {
 #[cfg(unix)]
 mod config_tests {
     use super::*;
-    use motor_host::config::{HostMode, HostSettings};
+    use serde_json::json;
 
     struct Control;
     impl motor_host::helper::Control for Control {
-        fn adopt(&self, _: &str) -> Result<bool> {
-            unreachable!()
-        }
-        fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-            unreachable!()
-        }
-        fn quota(&self, _: &str, _: u32) -> Result<()> {
-            unreachable!()
-        }
-        fn relay(&self, _: &str, _: u32) -> Result<std::os::unix::net::UnixStream> {
-            unreachable!()
-        }
-        fn admin(&self, _: &str, _: &serde_json::Value) -> Result<serde_json::Value> {
-            unreachable!()
-        }
-        fn suspend(&self, _: &str) -> Result<()> {
-            unreachable!()
-        }
         fn available_bytes(&self) -> Result<u64> {
             unreachable!()
         }
@@ -834,8 +715,7 @@ mod config_tests {
         json!({
             "host_id": "host", "listen": "127.0.0.1:443",
             "certificate": "cert", "private_key": "key", "host_signing_key": "seed",
-            "journal_dir": "journal", "helper_socket": "helper.sock",
-            "registry_dir": "registry", "bindings": "bindings.json",
+            "journal_dir": "journal", "helper_socket": "helper.sock", "mode": "per_job",
             "resolvers": ["1.1.1.1"], "admin_socket": "admin.sock", "storage": "storage"
         })
     }
@@ -855,19 +735,35 @@ mod config_tests {
     }
 
     #[test]
-    fn existing_configs_and_explicit_tenant_mode_keep_tenant_settings() {
+    fn a_missing_or_retired_mode_is_refused_with_the_name_of_the_setting() {
         let mut value = config();
-        for explicit in [false, true] {
-            if explicit {
-                value["mode"] = json!("tenant");
+        for (mode, problem) in [
+            (None, r#"the setting "mode" is missing"#),
+            (Some("tenant"), r#"the setting "mode" is "tenant""#),
+            (Some("sandbox"), r#"the setting "mode" is "sandbox""#),
+        ] {
+            match mode {
+                Some(mode) => value["mode"] = json!(mode),
+                None => drop(value.as_object_mut().unwrap().remove("mode")),
             }
-            let config: Config = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(config.mode, HostMode::Tenant);
-            assert_eq!(
-                config.startup_settings(&Control).unwrap(),
-                HostSettings::Tenant
-            );
+            // Read it as the server does: from JSON text.
+            let error = serde_json::from_str::<Config>(&value.to_string())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(problem), "{error}");
+            assert!(error.contains(r#"set it to "per_job""#), "{error}");
         }
+    }
+
+    #[test]
+    fn settings_only_shared_vms_used_are_accepted_and_ignored() {
+        let mut value = config();
+        value["per_job"] = per_job();
+        value["registry_dir"] = json!("missing-registry");
+        value["bindings"] = json!("missing-bindings.json");
+        let config: Config = serde_json::from_value(value).unwrap();
+        config.startup_settings(&Control).unwrap();
     }
 
     #[test]
@@ -880,7 +776,6 @@ mod config_tests {
             let config: Config = serde_json::from_value(value.clone()).unwrap();
             config.open_journal()
         };
-        // An installation that never ran job VMs keeps its default mode.
         let (mut journal, mut snapshot) = open(&value).unwrap();
         let disk = serde_json::from_value(json!({
             "sub": "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV", "workspace_key_hash": "hash",
@@ -891,14 +786,10 @@ mod config_tests {
         journal.store(&snapshot).unwrap();
         drop(journal);
 
-        for mode in [None, Some("tenant"), Some("local_runner")] {
-            if let Some(mode) = mode {
-                value["mode"] = json!(mode);
-            }
-            let error = open(&value).err().unwrap().to_string();
-            assert!(error.contains("1 checkout disks"), "{error}");
-            assert!(error.contains(r#"set "mode": "per_job""#), "{error}");
-        }
+        value["mode"] = json!("local_runner");
+        let error = open(&value).err().unwrap().to_string();
+        assert!(error.contains("1 checkout disks"), "{error}");
+        assert!(error.contains(r#"set "mode": "per_job""#), "{error}");
         value["mode"] = json!("per_job");
         let (_, kept) = open(&value).unwrap();
         assert!(!kept.per_job.disks["disk-1"].deleted);
@@ -907,7 +798,6 @@ mod config_tests {
     #[test]
     fn per_job_mode_requires_its_settings_object() {
         let mut value = config();
-        value["mode"] = json!("per_job");
         for settings in [None, Some(serde_json::Value::Null)] {
             if let Some(settings) = settings {
                 value["per_job"] = settings;
@@ -923,7 +813,6 @@ mod config_tests {
     #[test]
     fn per_job_mode_refuses_each_unset_setting_without_defaults() {
         let mut value = config();
-        value["mode"] = json!("per_job");
         for field in per_job().as_object().unwrap().keys() {
             for unset in [None, Some(serde_json::Value::Null)] {
                 let mut settings = per_job();
@@ -950,11 +839,9 @@ mod config_tests {
     #[test]
     fn complete_per_job_config_selects_image_managed_runtime() {
         let mut value = config();
-        value["mode"] = json!("per_job");
         value["per_job"] = per_job();
         let config: Config = serde_json::from_value(value).unwrap();
         let settings = config.startup_settings(&Control).unwrap();
-        assert_eq!(settings.mode(), HostMode::PerJob);
         let HostSettings::PerJob(ref per_job) = settings else {
             panic!("per-job settings lost")
         };
@@ -966,8 +853,7 @@ mod config_tests {
         assert_eq!(per_job.workspace_growth_reservation_bytes, 2147483648);
         let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
         let (journal, snapshot) = motor_host::journal::FileJournal::open(dir.path()).unwrap();
-        let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-        host.settings = settings;
+        let host = Host::new(settings, snapshot, Box::new(journal));
         let runtime = configured_runtime(
             "host".into(),
             host,
@@ -1004,7 +890,6 @@ mod config_tests {
     #[test]
     fn per_job_startup_validates_the_controls_online_cpu_count() {
         let mut value = config();
-        value["mode"] = json!("per_job");
         value["per_job"] = per_job();
         value["per_job"]["vcpu_ceiling"] = json!(3);
         let config: Config = serde_json::from_value(value).unwrap();
@@ -1024,9 +909,6 @@ mod config_tests {
         let write = |value: &serde_json::Value| {
             std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
         };
-        write(&value);
-        check_config(&path).unwrap();
-        value["mode"] = json!("per_job");
         write(&value);
         assert_eq!(
             check_config(&path).unwrap_err().to_string(),
@@ -1083,7 +965,6 @@ mod config_tests {
         let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
         let path = dir.path().join("host.json");
         let mut value = config();
-        value["mode"] = json!("per_job");
         value["per_job"] = per_job();
         for critical in [0, 1024, 1025] {
             value["per_job"]["critical_free_mib"] = json!(critical);
@@ -1105,7 +986,6 @@ mod config_tests {
         let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
         let path = dir.path().join("host.json");
         let mut value = config();
-        value["mode"] = json!("per_job");
         value["per_job"] = per_job();
         for bytes in [0, 10737418240_u64 + 4096, 4097] {
             value["per_job"]["workspace_growth_reservation_bytes"] = json!(bytes);
@@ -1140,7 +1020,7 @@ mod config_tests {
 
     fn local_config() -> serde_json::Value {
         let mut value = config();
-        for field in ["helper_socket", "registry_dir", "bindings", "resolvers"] {
+        for field in ["helper_socket", "resolvers"] {
             value.as_object_mut().unwrap().remove(field);
         }
         value["mode"] = json!("local_runner");
@@ -1203,7 +1083,7 @@ mod config_tests {
             assert_eq!(show(endpoint).unwrap().endpoint.to_string(), endpoint);
         }
 
-        settings["mode"] = json!("tenant");
+        settings["mode"] = json!("per_job");
         settings.as_object_mut().unwrap().remove("local_runner");
         write_config(&settings);
         assert!(run_keygen("10.0.0.2:8443").is_err());
@@ -1249,7 +1129,7 @@ mod config_tests {
         let value = local_config();
         let parsed: Config = serde_json::from_value(value.clone()).unwrap();
         let (settings, _) = parsed.local_settings().unwrap();
-        assert_eq!(settings.mode(), HostMode::LocalRunner);
+        assert!(settings.local_runner().is_some());
 
         let mut missing = value.clone();
         missing.as_object_mut().unwrap().remove("local_runner");
@@ -1271,23 +1151,21 @@ mod config_tests {
         }
         for field in ["helper_socket", "registry_dir", "bindings", "resolvers"] {
             let mut with_helper = value.clone();
-            with_helper[field] = config()[field].clone();
+            with_helper[field] = config().get(field).cloned().unwrap_or(json!("path"));
             let parsed: Config = serde_json::from_value(with_helper).unwrap();
             assert_eq!(
                 parsed.checked_settings(&Control).unwrap_err().to_string(),
                 format!("{field} is not allowed in local_runner mode")
             );
-
-            for mode in ["tenant", "per_job"] {
-                let mut legacy = config();
-                legacy["mode"] = json!(mode);
-                legacy.as_object_mut().unwrap().remove(field);
-                let parsed: Config = serde_json::from_value(legacy).unwrap();
-                assert_eq!(
-                    parsed.checked_settings(&Control).unwrap_err().to_string(),
-                    format!("missing field `{field}`")
-                );
-            }
+        }
+        for field in ["helper_socket", "resolvers"] {
+            let mut missing = config();
+            missing.as_object_mut().unwrap().remove(field);
+            let parsed: Config = serde_json::from_value(missing).unwrap();
+            assert_eq!(
+                parsed.checked_settings(&Control).unwrap_err().to_string(),
+                format!("missing field `{field}`")
+            );
         }
     }
 

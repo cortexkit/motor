@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::{
-    collections::BTreeMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::net::UnixStream,
     path::PathBuf,
@@ -21,12 +20,6 @@ pub trait Control<S: ControlStream = RelayStream>: Send + Sync {
     #[cfg(unix)]
     fn per_job_readiness(&self) -> Result<motor_vm_helper::images::Readiness> {
         anyhow::bail!("helper does not support per-job readiness")
-    }
-    fn discard_tenant_snapshot(&self, _tenant: &str) -> Result<()> {
-        anyhow::bail!("tenant snapshot discard unavailable")
-    }
-    fn install_tenant_cache(&self, _tenant: &str, _account: &str) -> Result<()> {
-        anyhow::bail!("tenant cache install unavailable")
     }
     #[cfg(unix)]
     fn fork_workspace(
@@ -115,32 +108,14 @@ pub trait Control<S: ControlStream = RelayStream>: Send + Sync {
     fn job_admin_after_start(&self, job: &str, request: &Value, _wait: Duration) -> Result<Value> {
         self.job_admin(job, request)
     }
-    fn metrics(&self, _tenant: &str) -> Result<crate::billing::Metrics> {
-        anyhow::bail!("tenant metrics unavailable")
+    /// Opens a channel to the runner of a machine that has one: port 52 for
+    /// jobs, 53 for its lifecycle events and 54 for its admin requests.
+    fn relay(&self, _runner: &str, _port: u32) -> Result<S> {
+        anyhow::bail!("runner relay unavailable")
     }
-    /// The tenant VM's Linux control group (cgroup) directory, read only to
-    /// sample its pressure figures for display.
-    fn pressure_cgroup(&self, _tenant: &str) -> Option<&Path> {
-        None
+    fn admin(&self, _runner: &str, _request: &Value) -> Result<Value> {
+        anyhow::bail!("runner admin unavailable")
     }
-    /// Host-recorded VM disk size bounding guest disk reports for metrics and placement.
-    fn disk_quota_bytes(&self, _tenant: &str) -> Result<u64> {
-        anyhow::bail!("tenant disk quota unavailable")
-    }
-    fn stop(&self, _tenant: &str) -> Result<()> {
-        anyhow::bail!("tenant stop unavailable")
-    }
-    /// Asks the helper to remove a stopped tenant; returns its quarantine
-    /// folder. The helper derives everything it deletes from the name.
-    fn remove(&self, _tenant: &str) -> Result<String> {
-        anyhow::bail!("tenant removal unavailable")
-    }
-    fn adopt(&self, tenant: &str) -> Result<bool>;
-    fn wake(&self, tenant: &str, initialized_generation: Option<u64>) -> Result<u64>;
-    fn quota(&self, tenant: &str, vcpus: u32) -> Result<()>;
-    fn relay(&self, tenant: &str, port: u32) -> Result<S>;
-    fn admin(&self, tenant: &str, request: &Value) -> Result<Value>;
-    fn suspend(&self, tenant: &str) -> Result<()>;
     fn available_bytes(&self) -> Result<u64>;
     fn host_available_mib(&self) -> Result<u64>;
     fn job_vm_headroom_mib(&self) -> Result<u64> {
@@ -157,15 +132,6 @@ pub trait Control<S: ControlStream = RelayStream>: Send + Sync {
     /// latched and free memory is advertised as 0.
     fn capacity(&self) -> Result<crate::capacity::Capacity> {
         anyhow::bail!("host capacity file unavailable")
-    }
-    /// The running guest's memory, workspace disk sample, and the permits its cache
-    /// fill holds, all from the tenant runner's `status` health. A runner
-    /// whose health lacks `mem_available_bytes` gives `None` there; one
-    /// without `fill_permits` (an older runner, or one not filling) gives 0.
-    fn runner_sample(&self, tenant: &str) -> Result<RunnerSample> {
-        let reply = self.admin(tenant, &json!({"op":"status"}))?;
-        ensure!(reply["ok"] == true, "tenant runner status refused");
-        Ok(RunnerSample::from_health(&reply["health"]))
     }
 }
 
@@ -197,79 +163,12 @@ fn balloon_reply(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-impl RunnerSample {
-    fn from_health(health: &Value) -> Self {
-        Self {
-            mem_available_bytes: health["mem_available_bytes"].as_u64(),
-            guest_disk: health
-                .get("guest_disk")
-                .and_then(|value| serde_json::from_value(value.clone()).ok()),
-            fill_permits: health["fill_permits"]
-                .as_u64()
-                .map_or(0, |permits| u32::try_from(permits).unwrap_or(u32::MAX)),
-            held_workspaces: health
-                .get("held_workspaces")
-                .and_then(|value| serde_json::from_value(value.clone()).ok())
-                .unwrap_or_default(),
-        }
-    }
-}
-
-/// One probe of a running tenant's runner.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RunnerSample {
-    pub mem_available_bytes: Option<u64>,
-    pub guest_disk: Option<motor_protocol::GuestDisk>,
-    /// Permits held by the tenant's own cache fill. Guest-reported, so they
-    /// only lower that tenant's advertised capacity.
-    pub fill_permits: u32,
-    pub held_workspaces: Vec<motor_protocol::HeldWorkspace>,
-}
-
-/// The helper refused to start a tenant VM for a host policy reason, such as
-/// an invalid capacity file, a memory misfit or a failed resize activation.
-/// The lease that asked for the start is refused as `host_full`, which the
-/// requester retries, and the tenant advertises no capacity until a start
-/// succeeds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartRefused {
-    /// The helper's refusal case, such as `capacity_json` or `fit`.
-    pub case: String,
-    pub message: String,
-}
-impl std::fmt::Display for StartRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "helper start_refused {}: {}", self.case, self.message)
-    }
-}
-impl std::error::Error for StartRefused {}
-
-/// A recovery exhausted its shared disk-check budget before the guest was ready.
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
-pub struct RecoveryTimeout {
-    pub step: String,
-    pub elapsed_ms: u64,
-}
-impl std::fmt::Display for RecoveryTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "tenant recovery timed out step={} elapsed_ms={}",
-            self.step, self.elapsed_ms
-        )
-    }
-}
-impl std::error::Error for RecoveryTimeout {}
-
 #[cfg(unix)]
 pub struct Helper {
     pub socket: PathBuf,
     pub storage: PathBuf,
     /// The capacity file; production uses [`crate::capacity::CONFIG`].
     pub capacity: PathBuf,
-    pub guest_init: BTreeMap<String, Value>,
-    pub vcpu_ceiling: BTreeMap<String, u32>,
-    pub pressure_cgroups: BTreeMap<String, PathBuf>,
 }
 #[cfg(unix)]
 impl Helper {
@@ -298,34 +197,34 @@ impl Helper {
                 )
             );
         if routine {
-            tracing::debug!(op = %request["op"], tenant = %request["tenant"], vcpus = %request["vcpus"], port = %request["port"], reply_timeout_ms = deadline.as_millis() as u64, "helper_request");
+            tracing::debug!(op = %request["op"], job_id = %request["job_id"], port = %request["port"], reply_timeout_ms = deadline.as_millis() as u64, "helper_request");
         } else {
-            tracing::info!(op = %request["op"], tenant = %request["tenant"], vcpus = %request["vcpus"], port = %request["port"], reply_timeout_ms = deadline.as_millis() as u64, "helper_request");
+            tracing::info!(op = %request["op"], job_id = %request["job_id"], port = %request["port"], reply_timeout_ms = deadline.as_millis() as u64, "helper_request");
         }
         let result = UnixStream::connect(&self.socket)
             .with_context(|| format!("connect helper socket {}", self.socket.display()))
             .and_then(|stream| exchange_helper(stream, &request))
             .with_context(|| {
                 format!(
-                    "helper {} tenant {} reply timeout={}ms elapsed={}ms",
+                    "helper {} job {} reply timeout={}ms elapsed={}ms",
                     request["op"],
-                    request["tenant"],
+                    request["job_id"],
                     deadline.as_millis(),
                     started.elapsed().as_millis()
                 )
             });
         match &result {
             Ok((reply, _)) if routine => {
-                tracing::debug!(op = %request["op"], tenant = %request["tenant"], result = %reply["result"], running = %reply["running"], restored = %reply["restored"], generation = %reply["generation"], elapsed_ms = started.elapsed().as_millis() as u64, "helper_reply")
+                tracing::debug!(op = %request["op"], job_id = %request["job_id"], result = %reply["result"], running = %reply["running"], elapsed_ms = started.elapsed().as_millis() as u64, "helper_reply")
             }
             Ok((reply, _)) => {
-                tracing::info!(op = %request["op"], tenant = %request["tenant"], result = %reply["result"], running = %reply["running"], restored = %reply["restored"], generation = %reply["generation"], elapsed_ms = started.elapsed().as_millis() as u64, "helper_reply")
+                tracing::info!(op = %request["op"], job_id = %request["job_id"], result = %reply["result"], running = %reply["running"], elapsed_ms = started.elapsed().as_millis() as u64, "helper_reply")
             }
             Err(error) if expected_failure => {
-                tracing::debug!(op = %request["op"], tenant = %request["tenant"], detail = %format!("{error:#}"), "helper_request_expected_failure")
+                tracing::debug!(op = %request["op"], job_id = %request["job_id"], detail = %format!("{error:#}"), "helper_request_expected_failure")
             }
             Err(error) => {
-                tracing::warn!(op = %request["op"], tenant = %request["tenant"], detail = %format!("{error:#}"), "helper_request_failed")
+                tracing::warn!(op = %request["op"], job_id = %request["job_id"], detail = %format!("{error:#}"), "helper_request_failed")
             }
         }
         result
@@ -346,27 +245,12 @@ impl Helper {
 
 #[cfg(unix)]
 const ORDINARY_HELPER_TIMEOUT: Duration = Duration::from_secs(60);
-/// Both stop and suspend flush the guest's dirty pages before freezing. The
-/// guest's 300 s sync limit fits inside the helper's 400 s prepare budget, which
-/// must in turn fit inside this 600 s reply deadline. Stop now matches suspend
-/// so a large dirty cache does not make the host abandon a still-cleaning guest.
-/// Suspend also writes memory within that budget; control writes stay short.
-#[cfg(unix)]
-const SNAPSHOT_HELPER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
-
 #[cfg(unix)]
 fn helper_reply_deadline(request: &Value) -> Duration {
     if request["op"] == "per_job_readiness" {
         Duration::from_secs(300)
-    } else if request["op"] == "install_tenant_cache" {
-        motor_protocol::TENANT_ATTACH_READ_DEADLINE + Duration::from_secs(150)
     } else if request["op"] == "publish_job_images" || request["op"] == "prepare_job_images" {
         Duration::from_secs(3600)
-    } else if matches!(
-        request["op"].as_str(),
-        Some("suspend" | "stop_tenant" | "discard_tenant_snapshot")
-    ) {
-        SNAPSHOT_HELPER_REPLY_TIMEOUT
     } else {
         ORDINARY_HELPER_TIMEOUT
     }
@@ -437,17 +321,6 @@ impl Control for Helper {
         );
         ensure!(fds.is_empty(), "unexpected per-job readiness descriptors");
         Ok(serde_json::from_value(reply)?)
-    }
-    fn discard_tenant_snapshot(&self, tenant: &str) -> Result<()> {
-        let (reply, _) = self.request(json!({"op":"discard_tenant_snapshot", "tenant":tenant}))?;
-        ensure!(reply["result"] == "ok", "tenant snapshot discard failed");
-        Ok(())
-    }
-    fn install_tenant_cache(&self, tenant: &str, account: &str) -> Result<()> {
-        let (reply, _) =
-            self.request(json!({"op":"install_tenant_cache", "tenant":tenant, "account":account}))?;
-        ensure!(reply["result"] == "ok", "tenant cache install failed");
-        Ok(())
     }
     fn fork_workspace(
         &self,
@@ -598,221 +471,6 @@ impl Control for Helper {
             })?;
         exchange_control(stream, job, request, control_read_deadline(request))
     }
-    fn pressure_cgroup(&self, tenant: &str) -> Option<&Path> {
-        self.pressure_cgroups.get(tenant).map(PathBuf::as_path)
-    }
-    fn disk_quota_bytes(&self, tenant: &str) -> Result<u64> {
-        let (reply, _) = self.request(json!({"op":"tenant_metrics", "tenant":tenant}))?;
-        reply["disk_quota_bytes"]
-            .as_u64()
-            .context("tenant disk quota")
-    }
-    fn metrics(&self, tenant: &str) -> Result<crate::billing::Metrics> {
-        let (reply, _) = self.request(json!({"op":"tenant_metrics", "tenant":tenant}))?;
-        Ok(crate::billing::Metrics {
-            memory_bytes: reply["memory_bytes"]
-                .as_u64()
-                .context("tenant memory sample")?,
-            egress_bytes: reply["egress_bytes"]
-                .as_u64()
-                .context("tenant egress sample")?,
-        })
-    }
-    fn stop(&self, tenant: &str) -> Result<()> {
-        self.request(json!({"op":"stop_tenant", "tenant":tenant}))?;
-        Ok(())
-    }
-    fn remove(&self, tenant: &str) -> Result<String> {
-        let (reply, _) = self.request(json!({"op":"remove_tenant", "tenant":tenant}))?;
-        ensure!(
-            reply["result"] == "removed",
-            "unexpected helper removal reply"
-        );
-        Ok(reply["quarantine"]
-            .as_str()
-            .context("helper quarantine folder")?
-            .to_owned())
-    }
-    fn adopt(&self, tenant: &str) -> Result<bool> {
-        let (reply, _) = self.request(json!({"op":"adopt", "tenant":tenant}))?;
-        check_start_reply(&reply)?;
-        Ok(reply["running"] == true)
-    }
-    fn wake(&self, tenant: &str, initialized_generation: Option<u64>) -> Result<u64> {
-        let (adopted, _) = self
-            .request(json!({"op":"adopt", "tenant":tenant}))
-            .map_err(|error| self.activation_refused(tenant, error))?;
-        let activation_pending = adopted["result"] == "start_refused";
-        let running = adopted["running"] == true;
-        if running
-            && adopted["recovery_required"] == true
-            && self
-                .request(json!({"op":"recovery_complete","tenant":tenant}))
-                .is_ok()
-        {
-            self.activate(tenant)?;
-            return adopted["generation"].as_u64().context("helper generation");
-        }
-        let (reply, _) = if running && adopted["recovery_required"] != true {
-            (adopted, vec![])
-        } else {
-            self.request(json!({"op":"prepare_start", "tenant":tenant}))
-                .map_err(|error| {
-                    if activation_pending {
-                        self.activation_refused(tenant, error)
-                    } else {
-                        error
-                    }
-                })?
-        };
-        check_start_reply(&reply).map_err(|error| {
-            if activation_pending {
-                self.activation_refused(tenant, error)
-            } else {
-                error
-            }
-        })?;
-        let generation = reply["generation"]
-            .as_u64()
-            .context("helper generation")
-            .map_err(|error| {
-                if activation_pending {
-                    self.activation_refused(tenant, error)
-                } else {
-                    error
-                }
-            })?;
-        let recovery = reply["recovery_required"] == true;
-        if recovery || !running || initialized_generation != Some(generation) {
-            // Recovery checks run before any lease can start. Large disks need
-            // the configured VM capacity rather than the idle one-vCPU quota.
-            let vcpus = if recovery {
-                *self
-                    .vcpu_ceiling
-                    .get(tenant)
-                    .context("tenant vCPU ceiling")?
-            } else {
-                1
-            };
-            self.quota(tenant, vcpus).map_err(|error| {
-                if activation_pending {
-                    self.activation_refused(tenant, error)
-                } else {
-                    error
-                }
-            })?;
-            let mut request = if reply["restored"] == true {
-                json!({"op":"post_restore"})
-            } else {
-                let mut request = self
-                    .guest_init
-                    .get(tenant)
-                    .context("tenant guest configuration")
-                    .map_err(|error| {
-                        if activation_pending {
-                            self.activation_refused(tenant, error)
-                        } else {
-                            error
-                        }
-                    })?
-                    .clone();
-                request["op"] = json!("attach_tenant");
-                request["generation"] = json!(generation);
-                if recovery {
-                    request["recovery_required"] = json!(true);
-                    request["recovery_budget_ms"] = json!((control_read_deadline(&request)
-                        - motor_protocol::TENANT_ATTACH_READ_DEADLINE
-                        - motor_protocol::TENANT_RECOVERY_REPLY_MARGIN)
-                        .as_millis()
-                        as u64);
-                }
-                request
-            };
-            request["unix_ms"] = json!(crate::server::unix_ms());
-            request["seed"] = json!(motor_lease::base64url(&rand::random::<[u8; 32]>()));
-            let started = Instant::now();
-            let initialized = self.admin(tenant, &request);
-            if recovery {
-                if let Ok(reply) = &initialized {
-                    if reply["ok"] != true && reply["timed_out"] == true {
-                        return Err(RecoveryTimeout {
-                            step: reply["step"].as_str().unwrap_or("unknown").into(),
-                            elapsed_ms: reply["elapsed_ms"]
-                                .as_u64()
-                                .unwrap_or(started.elapsed().as_millis() as u64),
-                        }
-                        .into());
-                    }
-                } else if initialized.as_ref().unwrap_err().chain().any(|cause| {
-                    cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                        matches!(
-                            e.kind(),
-                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                        )
-                    })
-                }) {
-                    return Err(RecoveryTimeout {
-                        step: "attach_reply".into(),
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                    }
-                    .into());
-                }
-            }
-            match initialized {
-                Ok(reply) if reply["ok"] == true => {}
-                result => {
-                    let detail: String = format!("{result:?}").chars().take(4096).collect();
-                    tracing::error!(tenant, detail, "tenant_recovery_or_initialization_failed");
-                    if activation_pending {
-                        return Err(self.activation_refused(
-                            tenant,
-                            anyhow::anyhow!("guest tenant initialization failed: {detail}"),
-                        ));
-                    }
-                    return Err(crate::state::Error::Refused(
-                        crate::state::Refusal::InternalFailure,
-                    ))
-                    .context(format!("guest tenant initialization failed: {detail}"));
-                }
-            }
-            if recovery {
-                self.request(json!({"op":"recovery_complete", "tenant":tenant}))
-                    .map_err(|error| {
-                        if activation_pending {
-                            self.activation_refused(tenant, error)
-                        } else {
-                            error
-                        }
-                    })?;
-            }
-        }
-        self.activate(tenant)?;
-        Ok(generation)
-    }
-    fn quota(&self, tenant: &str, vcpus: u32) -> Result<()> {
-        self.request(json!({"op":"set_cpu_max", "tenant":tenant, "vcpus":vcpus}))?;
-        Ok(())
-    }
-    fn relay(&self, tenant: &str, port: u32) -> Result<UnixStream> {
-        ensure!((52..=54).contains(&port), "invalid relay port");
-        let (reply, mut fds) =
-            self.request(json!({"op":"open_relay", "tenant":tenant, "port":port}))?;
-        ensure!(
-            reply["result"] == "relay" && reply["fd_count"] == 1 && fds.len() == 1,
-            "helper relay descriptor count"
-        );
-        Ok(UnixStream::from(fds.remove(0)))
-    }
-    fn admin(&self, tenant: &str, request: &Value) -> Result<Value> {
-        let stream = self
-            .relay(tenant, 54)
-            .with_context(|| format!("tenant {tenant} control port54 open relay"))?;
-        exchange_control(stream, tenant, request, control_read_deadline(request))
-    }
-    fn suspend(&self, tenant: &str) -> Result<()> {
-        self.request(json!({"op":"suspend", "tenant":tenant}))?;
-        Ok(())
-    }
     fn available_bytes(&self) -> Result<u64> {
         available_bytes(&self.storage)
     }
@@ -843,53 +501,9 @@ impl Control for Helper {
     }
 }
 
-#[cfg(unix)]
-impl Helper {
-    fn activate(&self, tenant: &str) -> Result<()> {
-        let result = (|| {
-            let (reply, _) = self.request(json!({"op":"activate", "tenant":tenant}))?;
-            check_start_reply(&reply)?;
-            ensure!(
-                reply["result"] == "tenant" && reply["running"] == true,
-                "unexpected helper activation reply"
-            );
-            Ok(())
-        })();
-        result.map_err(|error| self.activation_refused(tenant, error))
-    }
-
-    fn activation_refused(&self, tenant: &str, error: anyhow::Error) -> anyhow::Error {
-        let mut refusal = error
-            .downcast_ref::<StartRefused>()
-            .cloned()
-            .unwrap_or_else(|| StartRefused {
-                case: "activation".into(),
-                message: format!("{error:#}"),
-            });
-        if let Err(stop) = self.stop(tenant) {
-            refusal
-                .message
-                .push_str(&format!("; clean stop failed: {stop:#}"));
-        }
-        refusal.into()
-    }
-}
-
-#[cfg(unix)]
-fn check_start_reply(reply: &Value) -> Result<()> {
-    if reply["result"] == "start_refused" {
-        return Err(StartRefused {
-            case: reply["case"].as_str().unwrap_or("unknown").to_owned(),
-            message: reply["message"].as_str().unwrap_or("").to_owned(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
 /// How long the host waits for the guest's reply to a control request. A
 /// fresh attach starts the tenant runner, so its deadline is derived from the
-/// guest's runner-readiness wait; recovery also checks the tenant disk.
+/// guest's runner-readiness wait; recovery also checks the checkout disk.
 pub fn control_read_deadline(request: &Value) -> Duration {
     if request["op"] == "job_status" {
         Duration::from_millis(crate::billing::LOST_GUEST_CHECK_MS)
@@ -899,12 +513,6 @@ pub fn control_read_deadline(request: &Value) -> Duration {
             + motor_protocol::TENANT_RECOVERY_REPLY_MARGIN
     } else if request["recovery_required"] == true {
         motor_protocol::TENANT_ATTACH_READ_DEADLINE + motor_protocol::TENANT_RECOVERY_ALLOWANCE
-    } else if request["op"] == "remote_cache_create_only_probe" {
-        Duration::from_secs(60)
-    } else if request["op"] == "set_remote_cache" {
-        // Stop plus restart can use the full runner readiness budget. Do not
-        // abandon a credential swap after the ordinary 30-second query window.
-        motor_protocol::TENANT_ATTACH_READ_DEADLINE + Duration::from_secs(120)
     } else if request["op"] == "attach_tenant" {
         motor_protocol::TENANT_ATTACH_READ_DEADLINE
     } else {
@@ -969,14 +577,7 @@ pub(crate) fn exchange_control(
     );
     write_json(&mut stream, request)
         .with_context(|| format!("tenant {tenant} control {operation} port54 write request"))?;
-    let result = read_json(&mut stream).map_err(|error| {
-        if operation == "set_remote_cache" {
-            anyhow!("remote_cache_invalid_reply")
-        } else {
-            error
-        }
-    });
-    match result {
+    match read_json(&mut stream) {
         Ok(reply) => {
             tracing::info!(
                 tenant,
@@ -1154,8 +755,7 @@ mod helper_deadline_tests {
     use super::*;
     use std::io::{BufRead, BufReader};
 
-    const REPLY: &[u8] =
-        b"{\"result\":\"tenant\",\"running\":false,\"restored\":false,\"generation\":7}\n";
+    const REPLY: &[u8] = b"{\"result\":\"job\",\"running\":false}\n";
 
     #[test]
     fn routine_helper_logs_are_debug_but_failures_and_state_changes_remain_visible() {
@@ -1166,9 +766,6 @@ mod helper_deadline_tests {
             socket: root.path().join("helper.sock"),
             storage: root.path().into(),
             capacity: root.path().join("capacity.json"),
-            guest_init: BTreeMap::new(),
-            vcpu_ceiling: BTreeMap::new(),
-            pressure_cgroups: BTreeMap::new(),
         };
         let operations = [
             ("adopt_job", false, "DEBUG"),
@@ -1214,39 +811,20 @@ mod helper_deadline_tests {
     }
 
     #[test]
-    fn runner_samples_from_old_guests_have_no_warm_workspaces() {
-        for health in [
-            Value::Null,
-            json!({}),
-            json!({"fill_permits": 2}),
-            json!({"held_workspaces": "invalid"}),
-        ] {
-            assert!(RunnerSample::from_health(&health)
-                .held_workspaces
-                .is_empty());
-        }
-        let sample = RunnerSample::from_health(
-            &json!({"held_workspaces": [{"job_id": "00000000-0000-7000-8000-000000000001", "used_ms": 42}]}),
-        );
-        assert_eq!(sample.held_workspaces.len(), 1);
-        assert_eq!(sample.held_workspaces[0].used_ms, 42);
-    }
-
-    #[test]
-    fn snapshot_reply_budget_is_applied_to_the_actual_helper_socket_only() {
+    fn the_reply_budget_of_each_operation_is_applied_to_the_helper_socket() {
         for (op, expected) in [
-            ("suspend", 600),
-            ("stop_tenant", 600),
-            ("adopt", 60),
-            ("tenant_metrics", 60),
-            ("ensure", 60),
+            ("publish_job_images", 3600),
+            ("prepare_job_images", 3600),
+            ("per_job_readiness", 300),
+            ("stop_job", 60),
+            ("ensure_workspace", 60),
         ] {
             let (client, mut server) = UnixStream::pair().unwrap();
             let observer = client.try_clone().unwrap();
             server
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            let request = json!({"op":op,"tenant":"tenant-a"});
+            let request = json!({"op":op});
             let worker = std::thread::spawn(move || exchange_helper(client, &request));
             let mut line = String::new();
             BufReader::new(server.try_clone().unwrap())
@@ -1262,13 +840,13 @@ mod helper_deadline_tests {
                 Some(Duration::from_secs(60)),
                 "control writes remain bounded"
             );
-            assert_eq!(reply["generation"], 7);
+            assert_eq!(reply["result"], "job");
             assert!(fds.is_empty());
         }
     }
 
     #[test]
-    fn delayed_suspend_reply_survives_a_scaled_ordinary_request_budget() {
+    fn a_delayed_reply_survives_a_scaled_ordinary_request_budget() {
         let ordinary = Duration::from_millis(20);
         let (client, mut server) = UnixStream::pair().unwrap();
         server
@@ -1285,13 +863,13 @@ mod helper_deadline_tests {
         let started = std::time::Instant::now();
         let (reply, fds) = exchange_helper_with_deadline(
             client,
-            &json!({"op":"suspend","tenant":"tenant-a"}),
+            &json!({"op":"publish_job_images"}),
             Duration::from_secs(3),
         )
         .unwrap();
         worker.join().unwrap();
         assert!(started.elapsed() > ordinary);
-        assert_eq!(reply["result"], "tenant");
+        assert_eq!(reply["result"], "job");
         assert_eq!(reply["running"], false);
         assert!(fds.is_empty());
     }

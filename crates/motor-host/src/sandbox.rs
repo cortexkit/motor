@@ -274,8 +274,8 @@ impl AdmissionGate {
 
     /// Why the sandbox cannot admit a job now, or `None` when it can.
     fn withholding(&self, runtime: &Runtime) -> Option<String> {
-        if let Some(tenant) = runtime.recovery_pending().first() {
-            return Some(format!("tenant_recovery_pending tenant={tenant}"));
+        if runtime.recovery_pending() {
+            return Some("tenant_recovery_pending tenant=sandbox".into());
         }
         if runtime.has_overdue_setup(unix_ms()) {
             return Some("setup_overdue".into());
@@ -325,7 +325,7 @@ impl AdmissionGate {
 /// Retries a pending tenant recovery, logging a failure with its cause once
 /// per distinct cause.
 fn retry_recovery(runtime: &Arc<Runtime>, last: &mut Option<String>) {
-    if runtime.recovery_pending().is_empty() {
+    if !runtime.recovery_pending() {
         return;
     }
     match runtime.retry_recovery() {

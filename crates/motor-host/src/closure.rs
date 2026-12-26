@@ -1,16 +1,12 @@
 //! Closed customer accounts: the broker lists them, the host stops admitting
 //! their new jobs, and once an account's jobs and client connections have
-//! drained (for shared tenants, after also keeping the runner's retention)
-//! removes the shared tenant or deletes the account's per-job checkout disks
-//! and kept replay output.
+//! drained deletes its checkout disks and kept replay output.
 //!
 //! The broker's heartbeat reply lists erasure orders and other closed
 //! subjects (`acct:<ULID>` or `org:<ULID>`) in `closed_subjects`. An older
 //! broker may omit the member. Closure is permanent, even after the broker
 //! stops listing a subject. The sender only confirms erasure for subjects in
 //! its last reply.
-//! In shared-tenant mode only the provisioning bindings map subjects to
-//! tenants. In per-job mode the host checks its checkout disks and executions.
 use crate::{
     config::HostSettings,
     state::{Error, Host, LeaseState},
@@ -19,25 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// How long after a shared tenant's last job ended the host waits before
-/// removing it: the runner inside the tenant VM keeps a finished job's record
-/// and output this long (motor-runner's `RETENTION_MS`), and the host still
-/// fetches terminals it has not observed yet from that runner after a lease
-/// ends. Per-job accounts do not wait: their replay is on the host and is
-/// erased once no job, lease or client connection of theirs is open.
-pub const RUNNER_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 /// A per-job account's removal still pending this long after closure is
 /// logged once as an overdue error, and every failed attempt after it as an
 /// error too. Removal otherwise starts as soon as jobs, leases and client
 /// connections end; 24 hours leaves room for a job that runs for hours.
 pub const REMOVAL_OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
-/// A shared tenant's removal still pending this long after closure is logged
-/// once as an overdue error, and every failed attempt after it as an error
-/// too. Shared tenants keep `RUNNER_RETENTION_MS` for their runner's own
-/// state. The public privacy page promises the tenant disk is deleted within
-/// 30 days of closure; the helper deletes quarantined data 7 days after
-/// removal, so removal must happen well before day 23.
-pub const TENANT_REMOVAL_OVERDUE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// How long after a closed account's job ended a client still connected to it
 /// holds back the deletion. An hour is enough to receive the largest result
 /// over a slow line.
@@ -47,7 +29,9 @@ pub const CLOSED_ACCOUNT_CLIENT_MS: u64 = 60 * 60 * 1000;
 pub const REMOVAL_RETRY_MS: u64 = 60 * 1000;
 pub const REMOVAL_RETRY_MAX_MS: u64 = 6 * 60 * 60 * 1000;
 
-/// A closure reported by the broker, for a shared tenant or a per-job account.
+/// A closure reported by the broker, keyed by the account's subject. Entries
+/// under a name without a colon are from hosts that once ran VMs shared by an
+/// account; they stay because that VM's data may still be on the disk.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ClosedTenant {
@@ -60,7 +44,7 @@ pub struct ClosedTenant {
     pub retry_at_ms: u64,
     /// When removal completed; `None` while removal is pending.
     pub removed_ms: Option<u64>,
-    /// The helper's quarantine folder for the removed data.
+    /// Where an earlier version moved a shared VM's data. Never set now.
     pub quarantine: Option<String>,
     /// Whether the once-only overdue error has been logged.
     pub overdue_logged: bool,
@@ -89,14 +73,14 @@ pub fn closed_subjects(reply: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A subject contains a colon, which cannot occur in a provisioned tenant name.
+/// A subject contains a colon, which the name of a shared VM could not.
 pub(crate) fn account_closure_key(key: &str) -> bool {
     motor_lease::valid_erasure_subject(key)
 }
 
 impl Host {
-    /// Records closures durably and returns the newly closed tenants or
-    /// per-job subjects. Provider-managed sandbox hosts ignore the list.
+    /// Records closures durably and returns the newly closed subjects of a
+    /// per-job host. Provider-managed sandbox hosts ignore the list.
     pub fn close_subjects(
         &mut self,
         subjects: &[String],
@@ -134,25 +118,6 @@ impl Host {
                     tracing::info!(subject, "tenant_account_closed");
                     closed.push(subject.clone());
                 }
-            }
-            if per_job {
-                continue;
-            }
-            for tenant in self.tenants.values().filter(|t| &t.sub == subject) {
-                if next.closed.contains_key(&tenant.tenant) {
-                    continue;
-                }
-                next.closed.insert(
-                    tenant.tenant.clone(),
-                    ClosedTenant {
-                        sub: subject.clone(),
-                        since_ms: now_ms,
-                        ..ClosedTenant::default()
-                    },
-                );
-                changed = true;
-                tracing::warn!(tenant = tenant.tenant, "tenant_account_closed");
-                closed.push(tenant.tenant.clone());
             }
         }
         // Most deletion orders can name a subject this server never held.
@@ -239,8 +204,7 @@ impl Host {
     }
 
     pub(crate) fn closed_gone(&self, listed: &BTreeSet<String>) -> Vec<String> {
-        // A shared-tenant host cannot verify the helper's purge or reconstruct
-        // its historical inventory. Its operator must record disk wipes instead.
+        // Only a per-job host can tell from its own records what it holds.
         if listed.is_empty()
             || self.provider_managed
             || !matches!(self.settings, HostSettings::PerJob(_))
@@ -276,14 +240,11 @@ impl Host {
                 candidates.remove(e.claims.sub.as_str());
             }
         }
-        // A host can retain shared-tenant quarantine records after switching modes.
+        // The host cannot tell whether a removed shared VM's data is gone.
         for (key, tenant) in &self.snapshot.closed {
             if !account_closure_key(key) {
                 candidates.remove(tenant.sub.as_str());
             }
-        }
-        for tenant in self.tenants.values() {
-            candidates.remove(tenant.sub.as_str());
         }
         for sub in self.subjects_with_replay(&candidates) {
             candidates.remove(sub);
@@ -304,51 +265,30 @@ impl Host {
             .is_some_and(|c| c.removed_ms.is_some())
     }
     /// Closures ready for removal, excluding those backing off after failure.
-    /// Also logs, once, removals still pending past their mode's overdue limit
-    /// (`REMOVAL_OVERDUE_MS` for per-job accounts, `TENANT_REMOVAL_OVERDUE_MS`
-    /// for shared tenants).
+    /// Also logs, once, removals still pending past `REMOVAL_OVERDUE_MS`.
     pub fn removals_due(&mut self, now_ms: u64) -> Result<Vec<String>, Error> {
         let mut overdue = Vec::new();
         let mut due = Vec::new();
-        let per_job = matches!(self.settings, HostSettings::PerJob(_));
-        for (tenant, closed) in self.snapshot.closed.open() {
-            if per_job != account_closure_key(tenant) {
+        for (subject, closed) in self.snapshot.closed.open() {
+            if !account_closure_key(subject) {
                 continue;
             }
-            let overdue_after = if per_job {
-                REMOVAL_OVERDUE_MS
-            } else {
-                TENANT_REMOVAL_OVERDUE_MS
-            };
-            if now_ms.saturating_sub(closed.since_ms) >= overdue_after && !closed.overdue_logged {
-                overdue.push(tenant.clone());
-            }
-            if now_ms >= closed.retry_at_ms
-                && if per_job {
-                    self.account_removal_ready(tenant, now_ms)
-                } else {
-                    self.removal_ready(tenant, now_ms)
-                }
+            if now_ms.saturating_sub(closed.since_ms) >= REMOVAL_OVERDUE_MS
+                && !closed.overdue_logged
             {
-                due.push(tenant.clone());
+                overdue.push(subject.clone());
+            }
+            if now_ms >= closed.retry_at_ms && self.account_removal_ready(subject, now_ms) {
+                due.push(subject.clone());
             }
         }
         if !overdue.is_empty() {
             let mut next = self.snapshot.clone();
-            for tenant in &overdue {
-                let closed = next.closed.get_mut(tenant).expect("closed tenant");
-                if per_job {
-                    tracing::error!(subject = tenant, since_ms = closed.since_ms,
-                        attempts = closed.attempts,
-                        "tenant_removal_overdue: a closed account's checkout or replay removal is still pending");
-                } else {
-                    tracing::error!(
-                        tenant,
-                        since_ms = closed.since_ms,
-                        attempts = closed.attempts,
-                        "tenant_removal_overdue: a closed account's tenant disk is still on this host"
-                    );
-                }
+            for subject in &overdue {
+                let closed = next.closed.get_mut(subject).expect("closed account");
+                tracing::error!(subject, since_ms = closed.since_ms,
+                    attempts = closed.attempts,
+                    "tenant_removal_overdue: a closed account's checkout or replay removal is still pending");
                 closed.overdue_logged = true;
             }
             self.save(next)?;
@@ -394,27 +334,10 @@ impl Host {
             || !disks().any(|d| d.workspace_deletion_pending())
     }
 
-    /// The removal conditions other than backoff; rechecked under the
-    /// tenant's operation lock just before the helper is asked.
-    pub fn removal_ready(&self, tenant: &str, now_ms: u64) -> bool {
-        if !self.is_closed(tenant) || self.is_removed(tenant) || self.is_suspending(tenant) {
-            return false;
-        }
-        let leases: Vec<_> = self
-            .snapshot
-            .leases
-            .values()
-            .filter(|l| l.tenant == tenant)
-            .collect();
-        let open = leases.iter().any(|l| l.state != LeaseState::Ended);
-        let last_end = leases.iter().filter_map(|l| l.ended_at_ms).max();
-        let drained = last_end.is_none_or(|end| now_ms.saturating_sub(end) >= RUNNER_RETENTION_MS);
-        !open && drained && !self.tenant_busy(tenant)
-    }
     /// Records a failed removal attempt and when to retry it.
-    pub fn removal_failed(&mut self, tenant: &str, now_ms: u64, error: &str) -> Result<(), Error> {
+    pub fn removal_failed(&mut self, subject: &str, now_ms: u64, error: &str) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
-        let Some(closed) = next.closed.get_mut(tenant) else {
+        let Some(closed) = next.closed.get_mut(subject) else {
             return Ok(());
         };
         closed.attempts = closed.attempts.saturating_add(1);
@@ -422,31 +345,12 @@ impl Host {
             .saturating_mul(1 << closed.attempts.saturating_sub(1).min(20))
             .min(REMOVAL_RETRY_MAX_MS);
         closed.retry_at_ms = now_ms.saturating_add(wait);
-        let overdue_after = if account_closure_key(tenant) {
-            REMOVAL_OVERDUE_MS
-        } else {
-            TENANT_REMOVAL_OVERDUE_MS
-        };
-        let overdue = now_ms.saturating_sub(closed.since_ms) >= overdue_after;
-        if account_closure_key(tenant) {
-            if overdue {
-                tracing::error!(subject = tenant, attempts = closed.attempts, error, retry_in_ms = wait,
-                    "tenant_removal_failed_overdue: a closed account's checkout or replay removal is still pending");
-            } else {
-                tracing::warn!(
-                    subject = tenant,
-                    attempts = closed.attempts,
-                    error,
-                    retry_in_ms = wait,
-                    "tenant_removal_failed"
-                );
-            }
-        } else if overdue {
-            tracing::error!(tenant, attempts = closed.attempts, error, retry_in_ms = wait,
-                "tenant_removal_failed_overdue: a closed account's tenant disk is still on this host");
+        if now_ms.saturating_sub(closed.since_ms) >= REMOVAL_OVERDUE_MS {
+            tracing::error!(subject, attempts = closed.attempts, error, retry_in_ms = wait,
+                "tenant_removal_failed_overdue: a closed account's checkout or replay removal is still pending");
         } else {
             tracing::warn!(
-                tenant,
+                subject,
                 attempts = closed.attempts,
                 error,
                 retry_in_ms = wait,
@@ -456,6 +360,7 @@ impl Host {
         self.save(next)
     }
 
+    #[cfg(unix)]
     pub(crate) fn finish_account_removal(
         &mut self,
         subject: &str,
@@ -477,27 +382,6 @@ impl Host {
         closed.removed_ms = Some(now_ms);
         self.save(next)?;
         tracing::info!(subject, "tenant_removed");
-        Ok(())
-    }
-    /// Records a completed removal and forgets the tenant: its binding is
-    /// gone, so no token can be admitted for it again.
-    pub fn tenant_removed(
-        &mut self,
-        tenant: &str,
-        quarantine: &str,
-        now_ms: u64,
-    ) -> Result<(), Error> {
-        let mut next = self.snapshot.clone();
-        let Some(closed) = next.closed.get_mut(tenant) else {
-            return Ok(());
-        };
-        closed.removed_ms = Some(now_ms);
-        closed.quarantine = Some(quarantine.to_owned());
-        next.vms.remove(tenant);
-        self.save(next)?;
-        self.tenants.retain(|_, t| t.tenant != tenant);
-        self.guest_unready(tenant);
-        tracing::info!(tenant, quarantine, "tenant_removed");
         Ok(())
     }
 }

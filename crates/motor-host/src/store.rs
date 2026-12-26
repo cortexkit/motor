@@ -135,7 +135,6 @@ struct TableSync {
 #[derive(Clone, Default, PartialEq)]
 struct Values {
     remote_cache_write_blocked: bool,
-    tenant_rollback_pending: bool,
     outbox: Vec<crate::billing::Request>,
     expired_outbox: Vec<crate::billing::Request>,
     rejected_outbox: Vec<crate::billing::Request>,
@@ -149,7 +148,6 @@ impl Values {
     fn of(snapshot: &Snapshot) -> Self {
         Self {
             remote_cache_write_blocked: snapshot.remote_cache_write_blocked,
-            tenant_rollback_pending: snapshot.per_job.tenant_rollback_pending,
             outbox: snapshot.outbox.clone(),
             expired_outbox: snapshot.expired_outbox.clone(),
             rejected_outbox: snapshot.rejected_outbox.clone(),
@@ -215,16 +213,27 @@ impl SqliteJournal {
                 outcome.chain_max
             )));
         }
-        // Remove retired per-job fill state before decoding any job VM rows.
-        // The job VM table is lazy; leave it absent on a tenant-only store.
+        // Remove rows of retired modes before decoding any others: cache fills,
+        // the marker of an unfinished switch to VMs shared by an account, and
+        // the event cursors of those VMs. A cursor's key is a job id or, on a
+        // machine with its own runner, a name with a colon; a shared VM's name
+        // was neither. The job VM table is created with the first job VM.
         store.with_conn_fenced(|tx| {
             let has_jobs: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_vm_entries')",
                 [], |row| row.get(0),
             )?;
             if has_jobs {
-                tx.execute("DELETE FROM job_vm_entries WHERE kind IN ('base', 'fill')", [])?;
+                tx.execute(
+                    "DELETE FROM job_vm_entries WHERE kind IN ('base', 'fill', 'tenant_rollback_pending')",
+                    [],
+                )?;
             }
+            tx.execute(
+                "DELETE FROM host_entries WHERE kind = ?1 AND instr(key, ':') = 0
+                 AND key NOT GLOB '????????-????-????-????-????????????'",
+                [VM],
+            )?;
             tx.execute_batch("DROP TABLE IF EXISTS fill_source_entries")
         }).map_err(other)?;
         let legacy = directory.join("journal.json");
@@ -584,7 +593,6 @@ fn diff_values(writes: &mut Vec<Write>, old: &Values, new: &Values) -> rusqlite:
     }
     let Values {
         remote_cache_write_blocked,
-        tenant_rollback_pending,
         outbox,
         expired_outbox,
         rejected_outbox,
@@ -623,14 +631,6 @@ fn diff_values(writes: &mut Vec<Write>, old: &Values, new: &Values) -> rusqlite:
         &old.accept_until_ms,
         accept_until_ms,
     )?;
-    if old.tenant_rollback_pending != *tenant_rollback_pending {
-        writes.push(Write::Entry {
-            rows: Rows::JobVm,
-            kind: "tenant_rollback_pending",
-            key: String::new(),
-            value: tenant_rollback_pending.then(|| "true".to_owned()),
-        });
-    }
     Ok(())
 }
 
@@ -776,9 +776,6 @@ fn load_snapshot(conn: &Connection) -> rusqlite::Result<Snapshot> {
             let (kind, key, value): (String, String, String) =
                 (row.get(0)?, row.get(1)?, row.get(2)?);
             match kind.as_str() {
-                "tenant_rollback_pending" if key.is_empty() => {
-                    snapshot.per_job.tenant_rollback_pending = from_json(&value)?;
-                }
                 "disk" => drop(snapshot.per_job.disks.insert(key, from_json(&value)?)),
                 "image" => drop(snapshot.per_job.images.insert(key, from_json(&value)?)),
                 "execution" => drop(snapshot.per_job.executions.insert(key, from_json(&value)?)),
@@ -907,25 +904,6 @@ mod rollback_tests {
         // It still rejects unknown legacy kinds, but never visits the new table.
         assert_eq!(load(&conn).unwrap(), legacy);
         assert_eq!(load_snapshot(&conn).unwrap(), snapshot);
-    }
-
-    #[test]
-    fn tenant_rollback_pending_round_trips_without_changing_legacy_rows() {
-        let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
-        let (mut journal, mut snapshot) = SqliteJournal::open(dir.path()).unwrap();
-        let legacy = snapshot.clone();
-        snapshot.per_job.tenant_rollback_pending = true;
-        journal.store(&snapshot).unwrap();
-        drop(journal);
-        let conn = Connection::open(dir.path().join("store.db")).unwrap();
-        assert_eq!(load(&conn).unwrap(), legacy);
-        drop(conn);
-        let (mut journal, mut reopened) = SqliteJournal::open(dir.path()).unwrap();
-        assert_eq!(reopened, snapshot);
-        reopened.per_job.tenant_rollback_pending = false;
-        journal.store(&reopened).unwrap();
-        drop(journal);
-        assert_eq!(SqliteJournal::open(dir.path()).unwrap().1, legacy);
     }
 
     #[test]
@@ -1137,17 +1115,22 @@ fn legacy_loader_opens_job_claim_lease_and_ignores_boot_timestamp() {
 }
 #[cfg(test)]
 #[test]
-fn open_purges_retired_per_job_fill_state_idempotently() {
+fn open_purges_rows_of_retired_modes_idempotently() {
     let root = cortexkit_test_support::scratch_root();
     fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(root).unwrap();
     let (mut journal, mut expected) = SqliteJournal::open(dir.path()).unwrap();
-    expected.per_job.tenant_rollback_pending = true;
+    for key in ["00000000-0000-7000-8000-000000000001", "local:runner"] {
+        expected.vms.insert(key.into(), Default::default());
+    }
     journal.store(&expected).unwrap();
     drop(journal);
     let conn = Connection::open(dir.path().join("store.db")).unwrap();
     conn.execute_batch(
-        "INSERT INTO job_vm_entries VALUES ('fill', 'old-fill', '{}'), ('base', 'old-base', '{}');
+        "INSERT INTO job_vm_entries VALUES ('fill', 'old-fill', '{}'), ('base', 'old-base', '{}'),
+                                          ('tenant_rollback_pending', '', 'true');
+         INSERT INTO host_entries VALUES ('vm', 'tenant-1',
+             '{\"initialized_generation\":7,\"stop_pending\":true,\"event_seq\":3}');
          CREATE TABLE fill_source_entries(kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
                                           PRIMARY KEY(kind, key)) WITHOUT ROWID;
          INSERT INTO fill_source_entries VALUES ('slot', 'old-slot', '{}');",
@@ -1157,7 +1140,7 @@ fn open_purges_retired_per_job_fill_state_idempotently() {
         assert_eq!(restored, expected);
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM job_vm_entries WHERE kind IN ('fill', 'base')",
+                "SELECT COUNT(*) FROM job_vm_entries WHERE kind NOT IN ('disk', 'image', 'execution')",
                 [],
                 |row| row.get(0),
             )
@@ -1200,7 +1183,11 @@ mod incremental_tests {
     fn host_saves_write_changes_and_deletions_across_commits() {
         let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
         let (journal, snapshot) = SqliteJournal::open(dir.path()).unwrap();
-        let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
+        let mut host = Host::new(
+            crate::config::HostSettings::Sandbox { vcpu_ceiling: 2 },
+            snapshot,
+            Box::new(journal),
+        );
         let mut next = host.snapshot.clone();
         next.nonces.insert("a".into(), 1);
         next.nonces.insert("b".into(), 2);
@@ -1257,7 +1244,11 @@ mod incremental_tests {
     fn host_save_of_an_outdated_copy_or_a_new_snapshot_rewrites_the_table() {
         let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
         let (journal, snapshot) = SqliteJournal::open(dir.path()).unwrap();
-        let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
+        let mut host = Host::new(
+            crate::config::HostSettings::Sandbox { vcpu_ceiling: 2 },
+            snapshot,
+            Box::new(journal),
+        );
         let mut next = host.snapshot.clone();
         next.nonces.insert("a".into(), 1);
         host.save(next).unwrap();

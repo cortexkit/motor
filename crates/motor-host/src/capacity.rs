@@ -1,10 +1,11 @@
 //! The host capacity file, `/etc/motor-host/capacity.json`.
 //!
-//! The operator writes it once per host; provisioning, the VM helper and
-//! motor-host all read the same six byte values. Beyond validating the file, motor-host uses two of them:
-//! `storage_margin_bytes`, which sets the storage refusal threshold and its
-//! release point, and `tenant_memory_reserve_bytes`, which is subtracted from
-//! every tenant's advertised free memory. A file that is missing, unreadable,
+//! The operator writes it once per host; the VM helper and motor-host read the
+//! same six byte values. Beyond validating the file, motor-host uses one of
+//! them: `storage_margin_bytes`, the free space below which it takes no new
+//! work; twice that must be free before it takes work again. The other values
+//! are the helper's.
+//! A file that is missing, unreadable,
 //! malformed, or not protected from other users is never used: a host that
 //! enforces the storage refusal treats it like a failed free-space probe and
 //! refuses new leases.

@@ -1,4 +1,3 @@
-use crate::config::HostMode;
 use crate::state::{Admission, Error, Refusal};
 use motor_lease::{Claims, Purpose};
 
@@ -10,11 +9,7 @@ pub enum RefusalCause {
     Memory,
     Storage,
     WorkspaceDisks,
-    RunnerWaking,
-    RunnerStartRefused,
     LeaseEntries,
-    Suspending,
-    StopPending,
     BoundedDrain,
     QuarantinedWorkspace,
     DaxRequired,
@@ -24,7 +19,7 @@ impl RefusalCause {
     pub fn reason(self) -> Refusal {
         match self {
             Self::Lease(reason) => reason,
-            Self::Suspending | Self::StopPending | Self::BoundedDrain => Refusal::Capacity,
+            Self::BoundedDrain => Refusal::Capacity,
             _ => Refusal::HostFull,
         }
     }
@@ -36,11 +31,7 @@ impl RefusalCause {
             Self::Memory => "memory",
             Self::Storage => "storage",
             Self::WorkspaceDisks => "workspace_disks",
-            Self::RunnerWaking => "runner_waking",
-            Self::RunnerStartRefused => "runner_start_refused",
             Self::LeaseEntries => "lease_entries",
-            Self::Suspending => "suspending",
-            Self::StopPending => "stop_pending",
             Self::BoundedDrain => "bounded_drain",
             Self::QuarantinedWorkspace => "quarantined_workspace",
             Self::DaxRequired => "dax_required",
@@ -79,14 +70,14 @@ impl From<RefusalCause> for ClaimError {
 
 /// One record per Run admission attempt, not per Attach or per guest Run frame.
 /// Only the job id is logged from the claims; tokens and account data stay out.
-pub fn record(mode: HostMode, claims: &Claims, result: Result<Admission, RefusalCause>) {
+pub fn record(mode: &str, claims: &Claims, result: Result<Admission, RefusalCause>) {
     if claims.purpose != Purpose::Run {
         return;
     }
     match result {
         Ok(admission) => tracing::info!(
             jti = %claims.jti,
-            mode = mode.as_str(),
+            mode,
             result = match admission {
                 Admission::Ready => "admitted",
                 Admission::Waiting => "waiting",
@@ -95,7 +86,7 @@ pub fn record(mode: HostMode, claims: &Claims, result: Result<Admission, Refusal
         ),
         Err(cause) => tracing::info!(
             jti = %claims.jti,
-            mode = mode.as_str(),
+            mode,
             result = "refused",
             reason = cause.reason().wire(),
             cause = cause.as_str(),

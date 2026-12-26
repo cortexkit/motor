@@ -32,10 +32,6 @@ pub(super) struct MemoryWaiterHold {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Ledger {
-    /// The helper's store may rotate while the kept tenant disk is unused.
-    /// Tenant startup must install the current sets before clearing this fence.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tenant_rollback_pending: bool,
     /// A DAX-less boot requires operator intervention, not an automatic retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dax_failed: bool,
@@ -47,15 +43,13 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    /// Refuses to start a host in `mode` when another one would misread these
-    /// records: tenant mode takes them for leftovers of a finished switch,
-    /// stops the job VMs and deletes the checkout disks. It is also the default,
-    /// so without this check a missing line in the configuration would do that.
+    /// Refuses to start a host in another mode while it holds these records.
+    /// That mode would neither stop the job VMs nor use the checkout disks.
     pub fn check_mode(&self, mode: HostMode) -> anyhow::Result<()> {
         anyhow::ensure!(
             mode == HostMode::PerJob
                 || (self.executions.is_empty() && self.disks.is_empty() && self.images.is_empty()),
-            "this host's journal holds the state of per-job VMs ({} jobs, {} checkout disks, {} image generations), but its configuration selects {} mode, which cannot use it and may delete it; set \"mode\": \"per_job\" in the host configuration",
+            "this host's journal holds the state of per-job VMs ({} jobs, {} checkout disks, {} image generations), but its configuration selects {} mode, which cannot use it; set \"mode\": \"per_job\" in the host configuration",
             self.executions.len(),
             self.disks.len(),
             self.images.len(),
@@ -66,7 +60,6 @@ impl Ledger {
     /// Folds every table's changes into its base; see `Snapshot::commit`.
     pub(super) fn commit(&mut self) {
         let Self {
-            tenant_rollback_pending: _,
             dax_failed: _,
             disks,
             executions,
@@ -77,8 +70,7 @@ impl Ledger {
         images.commit();
     }
     pub fn is_empty(&self) -> bool {
-        !self.tenant_rollback_pending
-            && !self.dax_failed
+        !self.dax_failed
             && self.disks.is_empty()
             && self.executions.is_empty()
             && self.images.is_empty()

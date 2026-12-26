@@ -423,7 +423,6 @@ impl Host {
             b.hosted_terminal = None;
             b.host_settled = false;
             b.synthesized_output = None;
-            b.restart_pending = None;
         }
         // A guest can report its own job limit, but cannot attest a host stop.
         if matches!(
@@ -631,7 +630,6 @@ pub(crate) fn settle_failure(next: &mut Snapshot, job: &str, now_ms: u64) {
     }
     let b = next.billing.entry(job.into()).or_default();
     crate::billing::settle_lost(lease, b, now_ms, now_ms);
-    b.restart_pending = Some(false);
     // A lost job is billed for the time it was observed running, up to when
     // the host gave it up, exactly as tenant mode bills one: never for its
     // whole requested runtime, which charged callers for our own failures

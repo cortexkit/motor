@@ -116,26 +116,16 @@ pub struct JobBilling {
     pub terminal: Option<Value>,
     pub cancelled_at_cap: bool,
     pub host_settled: bool,
-    /// A lost result requires a restart until the runner proves the job ended.
-    /// For older records without this field, keep the restart requirement while a stop is pending.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub restart_pending: Option<bool>,
     pub synthesized_output: Option<Value>,
     pub hosted_terminal: Option<Value>,
     pub usage: Option<Usage>,
     pub enqueued: bool,
     pub delivered: bool,
-    pub overlapping: bool,
-    /// Legacy VM samples retained for snapshot rollback, never job settlement.
-    pub memory_peak_bytes: u64,
     pub mem_peak_mib: Option<u64>,
     /// Untrusted guest telemetry, reported for display only. Never used for
     /// billing, admission or placement calculations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_working_peak_mib: Option<u64>,
-    pub metrics_observed: bool,
-    pub egress_start: Option<u64>,
-    pub egress_end: u64,
 }
 impl crate::state::Record for JobBilling {
     const TRACKS_OPEN: bool = true;
@@ -151,12 +141,6 @@ pub struct Request {
     pub body: Vec<u8>,
     pub created_ms: u64,
     pub job: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Metrics {
-    pub memory_bytes: u64,
-    pub egress_bytes: u64,
 }
 
 /// No live end and no live start means the guest ran wholly outside observation.
@@ -202,16 +186,6 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
             continue;
         }
         let observed_end = *b.ended_observed_ms.get_or_insert(now_ms);
-        let local = lease.tenant == crate::local_runner::RUNNER_KEY;
-        if lease.started_at_ms.is_some()
-            && !local
-            && !next.per_job.executions.contains_key(job)
-            && !b.overlapping
-            && !b.metrics_observed
-            && (b.started_live || b.terminal_live)
-        {
-            continue;
-        }
         let start = lease.started_at_ms.unwrap_or(observed_end);
         let mut end = lease
             .ended_at_ms
@@ -249,13 +223,8 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
             vcpus: lease.claims.vcpus,
             started_at_ms: start,
             ended_at_ms: end,
-            // VM samples include the runner and cache fills, not just this job.
             mem_peak_mib: lease.started_at_ms.and(b.mem_peak_mib),
-            egress_bytes: (!local && !b.overlapping && !next.per_job.executions.contains_key(job))
-                .then_some(
-                    b.egress_end
-                        .saturating_sub(b.egress_start.unwrap_or(b.egress_end)),
-                ),
+            egress_bytes: None,
             outcome,
             mem_working_peak_mib: if next.per_job.executions.contains_key(job) {
                 Some(b.mem_working_peak_mib)
@@ -296,32 +265,6 @@ pub(crate) fn finalize_ready(next: &mut Snapshot, now_ms: u64) {
     }
 }
 
-/// Marks every started lease that shares its tenant with another reserved,
-/// admitted or started lease. Only unended leases can be either, so this
-/// never reads the finished history.
-pub(crate) fn mark_overlap(next: &mut Snapshot) {
-    let active: Vec<(&String, &crate::state::Lease)> = next.leases.open().collect();
-    let overlapping: Vec<String> = active
-        .iter()
-        .filter(|(job, lease)| {
-            lease.state == LeaseState::Started
-                && active.iter().any(|(other, l)| {
-                    other != job
-                        && l.tenant == lease.tenant
-                        && matches!(
-                            l.state,
-                            LeaseState::Reserved | LeaseState::Admitted | LeaseState::Started
-                        )
-                })
-                && next.billing.get(job).is_none_or(|b| !b.overlapping)
-        })
-        .map(|(job, _)| (*job).clone())
-        .collect();
-    for job in overlapping {
-        next.billing.entry(job).or_default().overlapping = true;
-    }
-}
-
 impl Host {
     pub fn start_billing(&mut self, now_ms: u64) -> Result<(), Error> {
         self.restart_ms = now_ms;
@@ -350,23 +293,6 @@ impl Host {
         self.save(next)?;
         Ok(counter)
     }
-    pub fn sample(&mut self, tenant: &str, metrics: Metrics) -> Result<(), Error> {
-        let mut next = self.snapshot.clone();
-        for (job, lease) in &next.leases {
-            if lease.tenant == tenant
-                && (lease.state == LeaseState::Started
-                    || (lease.state == LeaseState::Ended
-                        && next.billing.get(job).is_some_and(|b| b.usage.is_none())))
-            {
-                let b = next.billing.entry(job.clone()).or_default();
-                b.metrics_observed = true;
-                b.memory_peak_bytes = b.memory_peak_bytes.max(metrics.memory_bytes);
-                b.egress_start.get_or_insert(metrics.egress_bytes);
-                b.egress_end = metrics.egress_bytes;
-            }
-        }
-        self.save(next)
-    }
     pub fn receive_terminal(&mut self, job: &str, frame: Value, now_ms: u64) -> Result<(), Error> {
         self.receive_terminal_observed(job, frame, now_ms, true)
     }
@@ -385,12 +311,8 @@ impl Host {
         }
         let mut next = self.snapshot.clone();
         if next.billing.get(job).is_some_and(|b| b.host_settled) {
-            let stopping = next
-                .leases
-                .get(job)
-                .is_some_and(|lease| self.stopping.contains(&lease.tenant));
-            observe_settled_terminal(&mut next, job, now_ms, stopping);
-            return self.save(next);
+            log_settled_terminal(&next, job, now_ms);
+            return Ok(());
         }
         let b = next.billing.entry(job.to_owned()).or_default();
         if b.terminal.is_some() {
@@ -510,17 +432,6 @@ impl Host {
                             reason,
                         ));
                         settle_lost(lease, b, cap, now_ms);
-                        if lease.tenant == crate::local_runner::RUNNER_KEY || ended.is_some() {
-                            // Guest input frees only this lease inside its tenant VM's
-                            // allocation. A local runner owns its own slots, and a
-                            // lost job must not schedule a stop of the shared runner.
-                            b.restart_pending = Some(false);
-                        } else {
-                            next.vms
-                                .entry(lease.tenant.clone())
-                                .or_default()
-                                .stop_pending = true;
-                        }
                     }
                 }
             }
@@ -558,7 +469,7 @@ impl Host {
                     max_s,
                     cap_ms,
                     reason,
-                    "lease_settled_lost_stop_pending"
+                    "lease_settled_lost_guest_unconfirmed"
                 );
             }
         }
@@ -595,99 +506,7 @@ impl Host {
             check.next_poll_ms = now_ms.saturating_add(LOST_GUEST_POLL_MS);
         }
     }
-    pub fn lose_tenant(&mut self, tenant: &str, now_ms: u64) -> Result<(), Error> {
-        let mut next = self.snapshot.clone();
-        let jobs: Vec<String> = next
-            .leases
-            .iter()
-            .filter(|(_, lease)| lease.tenant == tenant && lease.state != LeaseState::Ended)
-            .map(|(job, _)| job.clone())
-            .collect();
-        for job in &jobs {
-            let lease = next.leases.get_mut(job).expect("listed lease");
-            let billing = next.billing.entry(job.clone()).or_default();
-            settle_lost(lease, billing, now_ms, now_ms);
-            // The VM is already gone, so this loss cannot require another stop.
-            billing.restart_pending = Some(false);
-        }
-        finalize_ready(&mut next, now_ms);
-        self.save(next)?;
-        self.guest_unready(tenant);
-        Ok(())
-    }
-    pub fn stops_due(&self) -> Vec<String> {
-        self.snapshot
-            .vms
-            .iter()
-            .filter(|(tenant, vm)| {
-                vm.stop_pending
-                    && !self.snapshot.leases.iter().any(|(job, l)| {
-                        &l.tenant == *tenant
-                            && (l.state != LeaseState::Ended
-                                || (!self.snapshot.zero_usage.contains_key(job)
-                                    && self
-                                        .snapshot
-                                        .billing
-                                        .get(job)
-                                        .is_none_or(|b| b.terminal.is_none())))
-                    })
-            })
-            .map(|(tenant, _)| tenant.clone())
-            .collect()
-    }
-    pub fn stopped(&mut self, tenant: &str) -> Result<(), Error> {
-        let pending = self
-            .snapshot
-            .vms
-            .get(tenant)
-            .is_some_and(|vm| vm.stop_pending);
-        let mut next = self.snapshot.clone();
-        let vm = next.vms.entry(tenant.to_owned()).or_default();
-        vm.stop_pending = false;
-        vm.initialized_generation = None;
-        next.pending_cancels.retain(|_, t| t != tenant);
-        let settled: Vec<String> = next
-            .billing
-            .iter()
-            .filter(|(job, billing)| {
-                billing.host_settled
-                    && next
-                        .leases
-                        .get(job)
-                        .is_some_and(|lease| lease.tenant == tenant)
-            })
-            .map(|(job, _)| job.clone())
-            .collect();
-        for job in &settled {
-            next.billing
-                .get_mut(job)
-                .expect("listed billing")
-                .restart_pending = Some(false);
-        }
-        self.save(next)?;
-        self.stopping.remove(tenant);
-        if pending {
-            tracing::info!(tenant, "tenant_stop_pending_cleared");
-        }
-        self.guest_unready(tenant);
-        Ok(())
-    }
 
-    /// Order the start of a stop with incoming terminal proof under the Host mutex.
-    pub(crate) fn begin_pending_stop(&mut self, tenant: &str) -> bool {
-        if self.stopping.contains(tenant) || !self.stops_due().iter().any(|due| due == tenant) {
-            return false;
-        }
-        self.stopping.insert(tenant.to_owned());
-        true
-    }
-
-    pub(crate) fn stop_attempt_failed(&mut self, tenant: &str) -> Result<(), Error> {
-        self.stopping.remove(tenant);
-        let mut next = self.snapshot.clone();
-        clear_proven_restart(&mut next, tenant);
-        self.save(next)
-    }
     pub fn terminal_delivered(&mut self, job: &str, now_ms: u64) -> Result<(), Error> {
         if self.provider_managed {
             return Ok(());
@@ -791,11 +610,7 @@ impl Host {
                 } else if matches!(self.settings, crate::config::HostSettings::PerJob(_)) {
                     self.job_free_vcpus(now_ms)
                 } else {
-                    self.tenants
-                        .values()
-                        .map(|t| self.tenant_free_vcpus(t, now_ms))
-                        .max()
-                        .unwrap_or(0)
+                    0
                 };
                 (
                     free_vcpus,
@@ -814,7 +629,7 @@ impl Host {
                 .open()
                 .filter(|(_, l)| l.state == LeaseState::Reserved && !l.delivered)
                 .count() as u64,
-            warm: self.warm_workspaces(now_ms),
+            warm: self.warm_workspaces(),
             running: self
                 .snapshot
                 .leases
@@ -838,7 +653,7 @@ impl Host {
             accept_until_ms,
             reservation_active: self.reservation_active(),
             reservation_until_ms: self.reservation_until_ms(),
-            tenant_disk: self.tenant_disk(now_ms),
+            tenant_disk: Vec::new(),
             closed_gone: Vec::new(),
             revoked_ack: self
                 .snapshot
@@ -1201,8 +1016,9 @@ impl Host {
             accept_until_ms: snapshot.accept_until_ms,
         };
         next.nonces.retain(|_, until| *until >= now_s);
-        // A subject stays closed even if none of its bindings or jobs survive.
-        // Keep shared-tenant quarantine records too: removal did not prove purge.
+        // A subject stays closed even if none of its jobs survive. Records of
+        // removed VMs that an account shared stay too: removal only moved the
+        // VM's data aside, and did not prove that it was deleted.
         next.closed.retain(|key, c| {
             crate::closure::account_closure_key(key)
                 || c.quarantine.is_some()
@@ -1255,55 +1071,22 @@ impl Host {
     }
 }
 
-fn clear_proven_restart(next: &mut Snapshot, tenant: &str) {
-    let unproven = next.billing.iter().any(|(job, billing)| {
-        billing.host_settled
-            && billing.restart_pending != Some(false)
-            && next
-                .leases
-                .get(job)
-                .is_some_and(|lease| lease.tenant == tenant)
-    });
-    if !unproven {
-        if let Some(vm) = next.vms.get_mut(tenant) {
-            vm.stop_pending = false;
-        }
-    }
-}
-
-pub(crate) fn observe_settled_terminal(
-    next: &mut Snapshot,
-    job: &str,
-    now_ms: u64,
-    stopping: bool,
-) {
-    let Some(lease) = next.leases.get(job) else {
+/// Notes that the runner did report the end of a job this host had already
+/// settled as lost. The settled result stays.
+pub(crate) fn log_settled_terminal(snapshot: &Snapshot, job: &str, now_ms: u64) {
+    let Some(lease) = snapshot.leases.get(job) else {
         return;
     };
-    let tenant = lease.tenant.clone();
     let cap = lease
         .started_at_ms
         .unwrap_or(now_ms)
         .saturating_add(lease.claims.max_s.saturating_mul(1000));
-    let Some(billing) = next
-        .billing
-        .get_mut(job)
-        .filter(|billing| billing.host_settled)
-    else {
-        return;
-    };
-    let had_restart_claim = billing.restart_pending != Some(false);
-    billing.restart_pending = Some(false);
     tracing::warn!(
         job_id = job,
-        tenant,
+        tenant = lease.tenant,
         delay_since_cap_ms = now_ms.saturating_sub(cap),
-        stopping,
         "host_settled_runner_terminal_observed"
     );
-    if had_restart_claim && !stopping {
-        clear_proven_restart(next, &tenant);
-    }
 }
 
 pub(crate) fn settle_lost(
@@ -1317,7 +1100,6 @@ pub(crate) fn settle_lost(
     b.ended_observed_ms = Some(observed);
     b.terminal_live = true;
     b.host_settled = true;
-    b.restart_pending = Some(true);
     let seq = lease.highest_seq.saturating_add(1);
     b.synthesized_output = Some(
         json!({"type":"output", "seq":seq, "stream":"stdout", "bytes":"", "truncated_before_seq":seq}),

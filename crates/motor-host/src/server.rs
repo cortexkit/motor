@@ -1,6 +1,6 @@
 use crate::helper::{read_json, write_json, Control, FRAME_LIMIT};
 use crate::local_runner::{ControlStream, RelayStream};
-use crate::state::{ConnectionState, Error, Host, LeaseState, QuotaUpdate, Refusal};
+use crate::state::{ConnectionState, Error, Host, LeaseState, Refusal, SANDBOX_KEY};
 use anyhow::{bail, ensure, Context, Result};
 use motor_lease::{
     bind_requester, check_token, AuthError, Challenge, Claims, KeySet, Nonces, Prelude, Purpose,
@@ -74,6 +74,7 @@ fn read_local_lifecycle_start(stream: &mut RelayStream) -> Result<Value> {
 /// Leases that can still put a job in the guest. Ended and Released leases
 /// stay in the store for about an hour as usage evidence, so counting every
 /// stored lease made a drained host look busy long after its last job.
+#[cfg(unix)]
 fn active_leases(host: &Host) -> usize {
     host.snapshot
         .leases
@@ -261,13 +262,9 @@ pub struct Runtime {
     last_key_refresh: Mutex<u64>,
     event_workers: Mutex<BTreeSet<String>>,
     terminal_workers: Mutex<BTreeSet<String>>,
-    withdrawal_workers: Mutex<BTreeSet<String>>,
-    lost_diagnostic_jobs: Mutex<BTreeMap<String, BTreeSet<String>>>,
-    tenant_operations: BTreeMap<String, Arc<Mutex<()>>>,
-    /// Closed tenants whose removal is running on its own thread.
+    /// Closed accounts whose removal is running on its own thread.
+    #[cfg(unix)]
     removal_workers: Mutex<BTreeSet<String>>,
-    /// Start-refused tenants whose start retry is running on its own thread.
-    start_retry_workers: Mutex<BTreeSet<String>>,
     #[cfg(unix)]
     pub(crate) sandbox_identity: Option<crate::sandbox::IdentityFile>,
 }
@@ -410,22 +407,6 @@ impl Runtime {
     /// a stale offline command must not change an established active generation.
     #[cfg(unix)]
     pub fn select_initial_job_images(&self, generation: &str, now_ms: u64) -> Result<()> {
-        self.select_job_images(generation, false, now_ms)
-    }
-
-    /// Bootstrap after an earlier per-job period on this host. A host switched
-    /// back to tenant mode keeps the generation it last ran as current, but
-    /// nothing uses it while the host is in tenant mode, so switching into
-    /// per-job mode again may name a newer one. The old generation is replaced
-    /// only while no unfinished job or recovery holds it; the image manager
-    /// collects it afterwards like any superseded generation.
-    #[cfg(unix)]
-    pub fn select_job_images_replacing_idle(&self, generation: &str, now_ms: u64) -> Result<()> {
-        self.select_job_images(generation, true, now_ms)
-    }
-
-    #[cfg(unix)]
-    fn select_job_images(&self, generation: &str, replace_idle: bool, now_ms: u64) -> Result<()> {
         ensure!(self.per_job(), "select-job-images requires per_job mode");
         motor_vm_helper::images::validate_generation(generation)?;
         let published = self.ready_job_images()?;
@@ -445,11 +426,7 @@ impl Runtime {
                 if active == generation {
                     return Ok(());
                 }
-                ensure!(replace_idle, "an active job image generation already exists; use the running publish_job_images admin command for rollouts");
-                ensure!(
-                    !host.job_image_generation_held(active),
-                    "active job image generation {active} is still held by an unfinished job or recovery"
-                );
+                bail!("an active job image generation already exists; use the running publish_job_images admin command for rollouts");
             }
         }
         self.publish_job_images(generation, now_ms)
@@ -524,11 +501,6 @@ impl Runtime {
         #[cfg(unix)] sandbox_identity: Option<crate::sandbox::IdentityFile>,
     ) -> Arc<Self> {
         host.set_job_storage(control.clone());
-        let tenant_operations = host
-            .tenants
-            .values()
-            .map(|tenant| (tenant.tenant.clone(), Arc::new(Mutex::new(()))))
-            .collect();
         let host = Arc::new(HostMutex::new(host));
         Arc::new(Self {
             write_block_operation: Mutex::new(()),
@@ -566,11 +538,8 @@ impl Runtime {
             control,
             event_workers: Mutex::new(BTreeSet::new()),
             terminal_workers: Mutex::new(BTreeSet::new()),
-            withdrawal_workers: Mutex::new(BTreeSet::new()),
-            lost_diagnostic_jobs: Mutex::new(BTreeMap::new()),
-            tenant_operations,
+            #[cfg(unix)]
             removal_workers: Mutex::new(BTreeSet::new()),
-            start_retry_workers: Mutex::new(BTreeSet::new()),
             last_key_refresh: Mutex::new(0),
             fetch_keys: AtomicBool::new(false),
             #[cfg(unix)]
@@ -649,81 +618,19 @@ impl Runtime {
         bail!("Windows motor-host requires local_runner mode");
         #[cfg(unix)]
         {
-            self.recover_helper()
-        }
-    }
-    #[cfg(unix)]
-    fn recover_helper(self: &Arc<Self>) -> Result<()> {
-        let per_job = self.per_job();
-        if !per_job {
-            let mut host = self.host.lock().expect("host lock");
-            if host.snapshot.per_job.tenant_rollback_pending
-                || host
-                    .snapshot
-                    .per_job
-                    .disks
-                    .values()
-                    .any(|disk| !disk.deleted)
-            {
-                let mut next = host.snapshot.clone();
-                next.per_job.tenant_rollback_pending = true;
-                next.draining = true;
-                host.save(next)?;
-            }
-        }
-        if !self.sandboxed() {
-            self.host
-                .lock()
-                .expect("host lock")
-                .start_billing(unix_ms())?;
-        }
-        if per_job {
-            return self.recover_jobs();
-        }
-        if self
-            .host
-            .lock()
-            .expect("host lock")
-            .snapshot
-            .per_job
-            .tenant_rollback_pending
-        {
-            return self.rollback_tenants();
-        }
-        let tenants: Vec<_> = self
-            .host
-            .lock()
-            .expect("host lock")
-            .tenants
-            .values()
-            .map(|t| t.tenant.clone())
-            .collect();
-        for tenant in tenants {
-            let needs_start = match self.control.adopt(&tenant) {
-                Ok(running) => running,
-                // Pending intent deliberately hides the interim VM from adopt.
-                // Finish its cold-start handshake before startup advertises it.
-                Err(error)
-                    if error
-                        .downcast_ref::<crate::helper::StartRefused>()
-                        .is_some() =>
-                {
-                    true
-                }
-                Err(error) => return Err(error),
-            };
-            if needs_start {
-                if let Err(error) = self.ensure(&tenant) {
-                    tracing::error!(tenant, detail = %format!("{error:#}"), "tenant_recovery_pending");
-                }
-            } else {
+            if self.per_job() {
                 self.host
                     .lock()
                     .expect("host lock")
-                    .lose_tenant(&tenant, unix_ms())?;
+                    .start_billing(unix_ms())?;
+                return self.recover_jobs();
             }
+            // A sandbox that fails here is not offered until a retry succeeds.
+            if let Err(error) = self.ensure_sandbox() {
+                tracing::error!(tenant = SANDBOX_KEY, detail = %format!("{error:#}"), "tenant_recovery_pending");
+            }
+            Ok(())
         }
-        Ok(())
     }
     pub fn authenticate(
         &self,
@@ -835,35 +742,27 @@ impl Runtime {
             }
             return Ok(claims);
         }
-        self.probe_storage();
-        let host = self.host.lock().expect("host lock");
-        let tenant = host.binding(&claims).map_err(|error| AuthRefusal {
-            error,
-            ..refuse("binding")
-        })?;
-        // Accept broker formulas even before a capacity probe. Other sizes
-        // require the placed tenant's ceiling, and a known ceiling bounds all sizes.
-        let retained = claims.mem_mib == motor_lease::job_memory_mib(claims.vcpus)
-            || claims.mem_mib == motor_lease::memory_max_mib(claims.vcpus)
-            || claims.mem_mib == motor_lease::first_party_default_mem_mib(claims.vcpus);
-        if !self.sandboxed()
-            && host
-                .stated_memory_ceiling_mib(tenant)
-                .map_or(!retained, |ceiling| claims.mem_mib > ceiling)
-        {
-            return Err(refuse("mem_mib"));
-        }
+        self.host
+            .lock()
+            .expect("host lock")
+            .runner_key(&claims)
+            .map_err(|error| AuthRefusal {
+                error,
+                ..refuse("binding")
+            })?;
         Ok(claims)
     }
+    /// Lets jobs into the sandbox: stores that its runner is in use, which
+    /// fails while the disk is full, and starts reading the runner's events.
     #[cfg(unix)]
-    fn ensure(self: &Arc<Self>, tenant: &str) -> Result<()> {
-        self.ensure_at(tenant, unix_ms())
-    }
-    fn ensure_at(self: &Arc<Self>, tenant: &str, now_ms: u64) -> Result<()> {
-        let operations = self.tenant_operations(tenant)?;
-        let _operation = operations.lock().expect("tenant operations lock");
-        self.ensure_locked(tenant, now_ms)?;
-        self.start_events(tenant.to_owned());
+    fn ensure_sandbox(self: &Arc<Self>) -> Result<()> {
+        {
+            let mut host = self.host.lock().expect("host lock");
+            if !host.is_ready(SANDBOX_KEY) {
+                host.guest_ready(SANDBOX_KEY, 1)?;
+            }
+        }
+        self.start_events(SANDBOX_KEY.to_owned());
         Ok(())
     }
     /// Measures the capacity file and free bytes on the host storage
@@ -950,234 +849,20 @@ impl Runtime {
             .expect("host lock")
             .observe_storage(capacity, free);
     }
-    /// Starts every start-refused tenant whose retry is due, one at a time,
-    /// and returns the first failure. The tick runs the same retries on their
-    /// own threads.
-    pub fn retry_refused_starts(self: &Arc<Self>, now_ms: u64) -> Result<()> {
-        let due = self
-            .host
-            .lock()
-            .expect("host lock")
-            .start_retries_due(now_ms);
-        let mut failure = None;
-        for tenant in due {
-            if let Err(error) = self.ensure_at(&tenant, now_ms) {
-                failure.get_or_insert(error.context(format!("retry start of tenant {tenant}")));
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
-    /// Tenants that are neither ready nor removed. In a sandbox, where the
-    /// broker owns the VM and nothing suspends it, such a tenant is one whose
-    /// recovery failed: until it is ready, no job can be admitted.
+    /// Whether startup recovery failed. Until it succeeds, the sandbox can
+    /// admit no job.
     #[cfg(unix)]
-    pub(crate) fn recovery_pending(&self) -> Vec<String> {
-        let host = self.host.lock().expect("host lock");
-        self.tenant_operations
-            .keys()
-            .filter(|tenant| !host.is_removed(tenant) && !host.is_ready(tenant))
-            .cloned()
-            .collect()
+    pub(crate) fn recovery_pending(&self) -> bool {
+        !self.host.lock().expect("host lock").is_ready(SANDBOX_KEY)
     }
-    /// Repeats startup recovery for every tenant [`Self::recovery_pending`]
-    /// names, returning the first failure. Startup recovers only once, and in
-    /// a sandbox whose readiness is withdrawn no admission arrives to retry.
+    /// Repeats startup recovery while it is pending. Startup recovers only
+    /// once, and while readiness is withdrawn no admission arrives to retry.
     #[cfg(unix)]
     pub(crate) fn retry_recovery(self: &Arc<Self>) -> Result<()> {
-        let mut failure = None;
-        for tenant in self.recovery_pending() {
-            if let Err(error) = self.ensure(&tenant) {
-                failure.get_or_insert(error.context(format!("recover tenant {tenant}")));
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
-    pub(crate) fn tenant_operations(&self, tenant: &str) -> Result<Arc<Mutex<()>>> {
-        self.tenant_operations
-            .get(tenant)
-            .cloned()
-            .context("unknown tenant operations")
-    }
-    fn ensure_locked(&self, tenant: &str, now_ms: u64) -> Result<()> {
-        let (ready, generation) = {
-            let host = self.host.lock().expect("host lock");
-            ensure!(
-                !host.is_suspending(tenant),
-                Error::Refused(Refusal::Capacity)
-            );
-            // Two exhausted recovery budgets need operator attention, not
-            // another identical check on every automatic wake.
-            ensure!(
-                !host.recovery_stuck(tenant),
-                Error::Refused(Refusal::HostFull)
-            );
-            // A start the helper refused is not asked for again before its
-            // retry time, whoever asks: at most one start attempt a minute.
-            if host
-                .start_retry_at(tenant)
-                .is_some_and(|retry_at| now_ms < retry_at)
-            {
-                return Err(Error::Refused(Refusal::HostFull).into());
-            }
-            (
-                host.is_ready(tenant),
-                host.snapshot
-                    .vms
-                    .get(tenant)
-                    .and_then(|v| v.initialized_generation),
-            )
-        };
-        if !ready {
-            self.host.lock().expect("host lock").start_pending(tenant);
-            tracing::info!(tenant, initialized_generation = ?generation, "tenant_wake_started");
-            let generation = self.control.wake(tenant, generation).map_err(|error| {
-                {
-                    let mut host = self.host.lock().expect("host lock");
-                    if let Some(timeout) = error.downcast_ref::<crate::helper::RecoveryTimeout>() {
-                        host.recovery_timed_out(tenant, timeout.clone(), unix_ms());
-                        let failure = host.recovery_failure(tenant).expect("recorded timeout");
-                        let stuck = failure.stuck;
-                        tracing::error!(
-                            tenant,
-                            step = timeout.step,
-                            elapsed_ms = timeout.elapsed_ms,
-                            attempts = failure.attempts,
-                            stuck,
-                            "tenant_recovery_timeout"
-                        );
-                        if stuck {
-                            tracing::error!(
-                                tenant,
-                                step = timeout.step,
-                                elapsed_ms = timeout.elapsed_ms,
-                                attempts = failure.attempts,
-                                "tenant_recovery_stuck"
-                            );
-                        }
-                        host.start_refused(
-                            tenant,
-                            if stuck {
-                                "tenant_recovery_stuck"
-                            } else {
-                                "tenant_recovery_timeout"
-                            },
-                            now_ms,
-                        );
-                        host.start_attempt_failed(tenant);
-                        return Error::Refused(Refusal::HostFull);
-                    }
-                    host.clear_recovery_timeouts(tenant);
-                }
-                if let Some(refused) = error.downcast_ref::<crate::helper::StartRefused>() {
-                    // A policy refusal is host capacity, not a fault: the
-                    // lease ends before Run as retryable host_full, and the
-                    // tenant advertises nothing until a start succeeds.
-                    tracing::error!(
-                        tenant,
-                        case = refused.case,
-                        detail = refused.message,
-                        retry_in_ms = crate::state::START_RETRY_MS,
-                        "tenant_start_refused"
-                    );
-                    let mut host = self.host.lock().expect("host lock");
-                    host.start_refused(tenant, &refused.case, now_ms);
-                    host.start_attempt_failed(tenant);
-                    return Error::Refused(Refusal::HostFull);
-                }
-                {
-                    // A failed or unreadable handshake cannot establish that
-                    // activation finished. Keep capacity withdrawn and retry
-                    // even when the failure was not a typed helper refusal.
-                    let mut host = self.host.lock().expect("host lock");
-                    host.start_refused(tenant, "initialization", now_ms);
-                    host.start_attempt_failed(tenant);
-                }
-                tracing::error!(tenant, detail=%error, "tenant_recovery_or_initialization_failed");
-                error
-                    .downcast_ref::<Error>()
-                    .and_then(|error| match error {
-                        Error::Refused(reason) => Some(Error::Refused(*reason)),
-                        _ => None,
-                    })
-                    .unwrap_or(Error::Refused(Refusal::InternalFailure))
-            })?;
-            tracing::info!(tenant, generation, "tenant_wake_ready");
-            let mut host = self.host.lock().expect("host lock");
-            host.clear_recovery_timeouts(tenant);
-            host.guest_ready(tenant, generation)?;
-        }
-        let update = self
-            .host
-            .lock()
-            .expect("host lock")
-            .quota_update(tenant, unix_ms())?;
-        if let Some(update) = update {
-            self.apply_quota_locked(&update)?;
+        if self.recovery_pending() {
+            self.ensure_sandbox().context("recover sandbox")?;
         }
         Ok(())
-    }
-    /// Re-attaches the guest even when it is running, which also lowers the
-    /// VM's CPU quota to the idle one vCPU. The host state is then told the
-    /// guest is ready again, which clears its applied quota, so the
-    /// lease-derived quota is written back at once. Without that the VM stays
-    /// at one vCPU until the lease count changes: on 11 Nov 2026 a busy ovh-1
-    /// ran at one vCPU for 26 minutes. The caller owns the tenant operation
-    /// lock.
-    fn reinitialize_locked(&self, tenant: &str) -> Result<()> {
-        let generation = self.control.wake(tenant, None)?;
-        self.host
-            .lock()
-            .expect("host lock")
-            .guest_ready(tenant, generation)?;
-        let update = self
-            .host
-            .lock()
-            .expect("host lock")
-            .quota_update(tenant, unix_ms())?;
-        if let Some(update) = update {
-            self.apply_quota_locked(&update)?;
-        }
-        Ok(())
-    }
-    pub(crate) fn apply_quota(&self, requested: QuotaUpdate) -> Result<()> {
-        let operations = self.tenant_operations(&requested.tenant)?;
-        let _operation = operations.lock().expect("tenant operations lock");
-        self.apply_quota_locked(&requested)
-    }
-    // The caller owns this tenant's operation lock. Generation numbers order
-    // host-side work, not disk generations or extra privileged RPC arguments.
-    fn apply_quota_locked(&self, requested: &QuotaUpdate) -> Result<()> {
-        loop {
-            let update = self
-                .host
-                .lock()
-                .expect("host lock")
-                .quota_update(&requested.tenant, unix_ms())?;
-            let Some(update) = update else {
-                return Ok(());
-            };
-            ensure!(
-                update.generation >= requested.generation,
-                "quota generation regressed"
-            );
-            tracing::info!(
-                tenant = update.tenant,
-                vcpus = update.vcpus,
-                generation = update.generation,
-                "tenant_quota_requested"
-            );
-            self.control.quota(&update.tenant, update.vcpus).map_err(|error| {
-                tracing::error!(tenant = update.tenant, vcpus = update.vcpus, detail = %error, "tenant_quota_failed");
-                Error::Refused(Refusal::InternalFailure)
-            })?;
-            tracing::info!(
-                tenant = update.tenant,
-                vcpus = update.vcpus,
-                generation = update.generation,
-                "tenant_quota_applied"
-            );
-            self.host.lock().expect("host lock").quota_applied(&update);
-        }
     }
     fn start_events(self: &Arc<Self>, tenant: String) {
         if !self
@@ -1195,36 +880,9 @@ impl Runtime {
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
             let mut failed = false;
             loop {
-                if !local && !runtime.host.lock().expect("host lock").is_ready(&tenant) {
-                    let operations = runtime
-                        .tenant_operations(&tenant)
-                        .expect("registered tenant");
-                    let _operation = operations.lock().expect("tenant operations lock");
-                    // Retire under the wake operation's lock so a concurrent
-                    // wake cannot miss starting its lifecycle reader.
-                    if !runtime.host.lock().expect("host lock").is_ready(&tenant) {
-                        runtime
-                            .event_workers
-                            .lock()
-                            .expect("workers lock")
-                            .remove(&tenant);
-                        return;
-                    }
-                }
                 let mut step = "connect";
                 let result = (|| -> Result<()> {
-                    let mut stream = if local {
-                        runtime.control.relay(&tenant, 53)?
-                    } else {
-                        let operations = runtime.tenant_operations(&tenant)?;
-                        let _operation = operations.lock().expect("tenant operations lock");
-                        let available = {
-                            let host = runtime.host.lock().expect("host lock");
-                            host.is_ready(&tenant) && !host.is_suspending(&tenant)
-                        };
-                        ensure!(available, "tenant stopped or suspending");
-                        runtime.control.relay(&tenant, 53)?
-                    };
+                    let mut stream = runtime.control.relay(&tenant, 53)?;
                     runtime
                         .host
                         .lock()
@@ -1265,10 +923,7 @@ impl Runtime {
                         }
                         #[cfg(unix)]
                         runtime.observe_overdue_setup(&tenant, &event, unix_ms());
-                        let metrics = (!local)
-                            .then(|| runtime.control.metrics(&tenant).ok())
-                            .flatten();
-                        let update = {
+                        {
                             let mut host = runtime.host.lock().expect("host lock");
                             host.event_observed(
                                 &tenant,
@@ -1276,18 +931,7 @@ impl Runtime {
                                 unix_ms(),
                                 observation.is_live(event.event_seq),
                             )?;
-                            if let Some(metrics) = metrics {
-                                host.sample(&tenant, metrics)?;
-                            }
                             host.billing_tick(unix_ms())?;
-                            if local {
-                                None
-                            } else {
-                                host.quota_update(&tenant, unix_ms())?
-                            }
-                        };
-                        if let Some(update) = update {
-                            runtime.apply_quota(update)?;
                         }
                         step = "ack";
                         write_json(
@@ -1329,11 +973,10 @@ impl Runtime {
         if self.per_job() {
             return self.tick_jobs(now_ms);
         }
-        let local = self.local_runner();
         if !self.sandboxed() {
             self.fetch_detached_terminals();
         }
-        let (cancels, quotas, candidates, diagnostics) = {
+        let (cancels, diagnostics) = {
             let mut host = self.host.lock().expect("host lock");
             let unsettled: Vec<_> = host
                 .snapshot
@@ -1343,28 +986,6 @@ impl Runtime {
                 .map(|(job, _)| job.clone())
                 .collect();
             host.billing_tick(now_ms)?;
-            self.withdrawal_workers
-                .lock()
-                .expect("withdrawal workers")
-                .retain(|job| {
-                    host.snapshot.leases.get(job).is_some_and(|lease| {
-                        lease.state == LeaseState::Admitted
-                            && host
-                                .snapshot
-                                .vms
-                                .get(&lease.tenant)
-                                .is_some_and(|vm| vm.stop_pending)
-                    })
-                });
-            self.lost_diagnostic_jobs
-                .lock()
-                .expect("lost diagnostic jobs")
-                .retain(|tenant, _| {
-                    host.snapshot
-                        .vms
-                        .get(tenant)
-                        .is_some_and(|vm| vm.stop_pending)
-                });
             let mut diagnostics: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
             for job in unsettled {
                 if host
@@ -1382,60 +1003,13 @@ impl Runtime {
             }
             let cancels = host.expire(now_ms)?;
             host.retention_tick(now_ms)?;
-            let mut quotas = Vec::new();
-            let mut candidates = Vec::new();
-            for tenant in self.tenant_operations.keys().filter(|_| !local) {
-                if host.is_removed(tenant) {
-                    continue;
-                }
-                if let Some(update) = host.quota_update(tenant, now_ms)? {
-                    quotas.push(update);
-                }
-                if !self.sandboxed() && host.suspend_candidate(tenant, now_ms) {
-                    candidates.push(tenant.clone());
-                }
-            }
-            (cancels, quotas, candidates, diagnostics)
+            (cancels, diagnostics)
         };
         for (tenant, jobs) in diagnostics {
-            let jobs = {
-                let mut selected = self
-                    .lost_diagnostic_jobs
-                    .lock()
-                    .expect("lost diagnostic jobs");
-                let selected = selected.entry(tenant.clone()).or_default();
-                jobs.into_iter()
-                    .filter(|(job, _)| {
-                        selected.len() < crate::lost_diagnostics::MAX_JOBS
-                            && selected.insert(job.clone())
-                    })
-                    .collect::<Vec<_>>()
-            };
-            if !jobs.is_empty() {
-                crate::lost_diagnostics::spawn(self.control.clone(), tenant, jobs);
-            }
+            crate::lost_diagnostics::spawn(self.control.clone(), tenant, jobs);
         }
         let mut failure = None;
         for (tenant, job) in cancels {
-            let withdrawal = {
-                let host = self.host.lock().expect("host lock");
-                host.snapshot
-                    .leases
-                    .get(&job)
-                    .filter(|lease| {
-                        lease.state == LeaseState::Admitted
-                            && host
-                                .snapshot
-                                .vms
-                                .get(&lease.tenant)
-                                .is_some_and(|vm| vm.stop_pending)
-                    })
-                    .cloned()
-            };
-            if let Some(lease) = withdrawal {
-                self.withdraw_for_restart(job, lease);
-                continue;
-            }
             let result = (|| -> Result<()> {
                 let reply = self.admin(&tenant, &json!({"op":"cancel", "job_id":job}))?;
                 ensure!(reply["ok"] == true, "guest cancel refused");
@@ -1449,17 +1023,12 @@ impl Runtime {
                 failure.get_or_insert(error);
             }
         }
-        for update in quotas {
-            if let Err(error) = self.apply_quota(update) {
-                failure.get_or_insert(error);
-            }
-        }
         let checks = self.host.lock().expect("host lock").lost_checks_due(now_ms);
         for (tenant, job) in checks {
             let runtime = self.clone();
             std::thread::spawn(move || {
-                // Read-only inspection uses the existing guest agent channel without
-                // holding admission or tenant-operation locks while the guest replies.
+                // Read-only inspection uses the existing runner admin channel without
+                // holding the host lock while the runner replies.
                 let reply = runtime
                     .control
                     .admin(&tenant, &json!({"op":"job_status", "job_id":job}));
@@ -1478,92 +1047,13 @@ impl Runtime {
                     .lost_check_reply(&job, reply, unix_ms());
             });
         }
-        if local {
-            return failure.map_or(Ok(()), Err);
-        }
-        let stops = self.host.lock().expect("host lock").stops_due();
-        for tenant in stops {
-            let operations = self.tenant_operations(&tenant)?;
-            let _operation = operations.lock().expect("tenant operations lock");
-            if self
-                .host
-                .lock()
-                .expect("host lock")
-                .begin_pending_stop(&tenant)
-            {
-                tracing::info!(tenant, "tenant_pending_stop_released");
-                let result = self.control.stop(&tenant).and_then(|()| {
-                    self.host
-                        .lock()
-                        .expect("host lock")
-                        .stopped(&tenant)
-                        .map_err(Into::into)
-                });
-                if let Err(error) = result {
-                    self.host
-                        .lock()
-                        .expect("host lock")
-                        .stop_attempt_failed(&tenant)?;
-                    return Err(error);
-                }
-                self.lost_diagnostic_jobs
-                    .lock()
-                    .expect("lost diagnostic jobs")
-                    .remove(&tenant);
-            }
-        }
-        // A start can take minutes, so each due retry of a start-refused
-        // tenant runs on its own thread, at most one per tenant at a time.
-        let retries = self
-            .host
-            .lock()
-            .expect("host lock")
-            .start_retries_due(now_ms);
-        for tenant in retries {
-            if !self
-                .start_retry_workers
-                .lock()
-                .expect("start retry workers")
-                .insert(tenant.clone())
-            {
-                continue;
-            }
-            let runtime = self.clone();
-            std::thread::spawn(move || {
-                if let Err(error) = runtime.ensure_at(&tenant, now_ms) {
-                    tracing::warn!(tenant, detail = %format!("{error:#}"), "tenant_start_retry_failed");
-                }
-                runtime
-                    .start_retry_workers
-                    .lock()
-                    .expect("start retry workers")
-                    .remove(&tenant);
-            });
-        }
-        self.start_removals(now_ms)?;
-        if !candidates.is_empty() {
-            match self.control.available_bytes() {
-                Ok(available) => {
-                    for tenant in candidates {
-                        if let Err(error) = self.suspend_tenant(&tenant, now_ms, available) {
-                            failure.get_or_insert(error);
-                        }
-                    }
-                }
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        failure.map_or(Ok(()), Err)
     }
 
+    #[cfg(unix)]
     fn start_removals(self: &Arc<Self>, now_ms: u64) -> Result<()> {
-        // The helper may be slow. Give each tenant or account one worker so
-        // removals cannot hold up admission or this tick's other work.
+        // The helper may be slow. Give each account one worker so removals
+        // cannot hold up admission or this tick's other work.
         let due = self.host.lock().expect("host lock").removals_due(now_ms)?;
         for key in due {
             if !self
@@ -1576,11 +1066,7 @@ impl Runtime {
             }
             let runtime = self.clone();
             std::thread::spawn(move || {
-                if crate::closure::account_closure_key(&key) {
-                    runtime.remove_closed_account(&key, now_ms);
-                } else {
-                    runtime.remove_closed(&key, now_ms);
-                }
+                runtime.remove_closed_account(&key, now_ms);
                 runtime
                     .removal_workers
                     .lock()
@@ -1591,8 +1077,9 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn remove_closed_account(&self, subject: &str, now_ms: u64) {
-        let (disks, _jobs): (Vec<_>, Vec<_>) = {
+        let (disks, jobs): (Vec<_>, Vec<_>) = {
             let host = self.host.lock().expect("host lock");
             if !host.account_removal_ready(subject, now_ms) {
                 return;
@@ -1641,8 +1128,7 @@ impl Runtime {
                     .expect("host lock")
                     .finish_workspace_deletion(&deletion)?;
             }
-            #[cfg(unix)]
-            for job in _jobs {
+            for job in jobs {
                 if let Err(error) = self.erase_closed_job_replay(&job) {
                     failed.get_or_insert_with(|| error.context(format!("delete job replay {job}")));
                 }
@@ -1657,106 +1143,6 @@ impl Runtime {
         if let Err(error) = recorded {
             tracing::error!(subject, %error, "tenant_removal_record_failed");
         }
-    }
-
-    /// Removes a closed tenant once it is ready: under the tenant's operation
-    /// lock (so no wake, suspend or relay setup runs meanwhile) it rechecks
-    /// that no lease or connection is open, stops the VM cleanly, and has the
-    /// helper quarantine its data and drop its records and network setup.
-    /// A failure is recorded with a retry time; see `Host::removal_failed`.
-    pub fn remove_closed(&self, tenant: &str, now_ms: u64) {
-        let result = (|| -> Result<Option<String>> {
-            let operations = self.tenant_operations(tenant)?;
-            let _operation = operations.lock().expect("tenant operations lock");
-            if !self
-                .host
-                .lock()
-                .expect("host lock")
-                .removal_ready(tenant, now_ms)
-            {
-                return Ok(None);
-            }
-            self.control.stop(tenant)?;
-            self.host.lock().expect("host lock").stopped(tenant)?;
-            Ok(Some(self.control.remove(tenant)?))
-        })();
-        let mut host = self.host.lock().expect("host lock");
-        let recorded = match result {
-            Ok(Some(quarantine)) => host.tenant_removed(tenant, &quarantine, now_ms),
-            Ok(None) => Ok(()),
-            Err(error) => host.removal_failed(tenant, now_ms, &format!("{error:#}")),
-        };
-        if let Err(error) = recorded {
-            tracing::error!(tenant, %error, "tenant_removal_record_failed");
-        }
-    }
-    fn withdraw_for_restart(self: &Arc<Self>, job: String, lease: crate::state::Lease) {
-        // One attempt per admitted lease; unanswered/ineligible withdrawals keep
-        // the original admission deadline rather than treating the job as never started.
-        if !self
-            .withdrawal_workers
-            .lock()
-            .expect("withdrawal workers")
-            .insert(job.clone())
-        {
-            return;
-        }
-        let runtime = self.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> Result<()> {
-                let mut stream = runtime.control.relay(&lease.tenant, 52)?;
-                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-                let claims = &lease.claims;
-                write_json(
-                    &mut stream,
-                    &json!({"type":"verified_lease", "jti":job,
-                    "purpose":"attach", "sub":claims.sub, "vcpus":claims.vcpus,
-                    "mem_mib":claims.mem_mib, "platform":claims.platform, "net":claims.net,
-                    "max_s":claims.max_s, "exp":unix_ms() / 1000 + 30}),
-                )?;
-                write_json(
-                    &mut stream,
-                    &json!({"type":"hello", "protocol_version":1, "started":true}),
-                )?;
-                loop {
-                    let reply = read_json(&mut stream)?;
-                    if reply["type"] == "heartbeat" {
-                        continue;
-                    }
-                    ensure!(reply["type"] == "hello", "withdrawal hello refused");
-                    break;
-                }
-                write_json(&mut stream, &json!({"type":"withdraw", "job_id":job}))?;
-                loop {
-                    let reply = read_json(&mut stream)?;
-                    if reply["type"] == "heartbeat" {
-                        continue;
-                    }
-                    ensure!(
-                        reply["type"] == "withdraw_reply",
-                        "unexpected withdrawal reply"
-                    );
-                    match reply["outcome"].as_str() {
-                        Some("withdrawn") => {
-                            runtime
-                                .host
-                                .lock()
-                                .expect("host lock")
-                                .restart_withdrawn(&job, unix_ms())?;
-                        }
-                        Some("started") => {
-                            tracing::info!(job_id = job, "restart_withdrawal_ineligible");
-                        }
-                        _ => anyhow::bail!("unknown withdrawal outcome"),
-                    }
-                    return Ok(());
-                }
-            })();
-            if let Err(error) = result {
-                tracing::warn!(job_id = job, error = %error, "restart_withdrawal_failed");
-            }
-        });
     }
 
     fn fetch_detached_terminals(self: &Arc<Self>) {
@@ -1809,12 +1195,11 @@ impl Runtime {
                     loop {
                         let frame = read_json(&mut stream)?;
                         if frame["type"] == "terminal" {
-                            let metrics = runtime.control.metrics(&lease.tenant).ok();
-                            let mut host = runtime.host.lock().expect("host lock");
-                            if let Some(metrics) = metrics {
-                                host.sample(&lease.tenant, metrics)?;
-                            }
-                            host.receive_terminal_observed(&job, frame, unix_ms(), false)?;
+                            runtime
+                                .host
+                                .lock()
+                                .expect("host lock")
+                                .receive_terminal_observed(&job, frame, unix_ms(), false)?;
                             return Ok(());
                         }
                     }
@@ -1830,45 +1215,7 @@ impl Runtime {
             });
         }
     }
-    fn suspend_tenant(&self, tenant: &str, now_ms: u64, available_bytes: u64) -> Result<()> {
-        let operations = self.tenant_operations(tenant)?;
-        if !self
-            .host
-            .lock()
-            .expect("host lock")
-            .begin_suspend(tenant, now_ms, available_bytes)
-        {
-            return Ok(());
-        }
-        let _operation = operations.lock().expect("tenant operations lock");
-        {
-            let mut host = self.host.lock().expect("host lock");
-            if !host.suspend_still_idle(tenant) {
-                host.finish_suspend(tenant, false);
-                return Ok(());
-            }
-        }
-        let result = self.control.suspend(tenant);
-        let mut host = self.host.lock().expect("host lock");
-        let still_idle = host.finish_suspend(tenant, result.is_ok());
-        if let Err(error) = &result {
-            // A failed create may have required killing the VMM. Reconcile via
-            // the helper on the next lease instead of trusting stale readiness.
-            host.guest_unready(tenant);
-            host.suspend_failed(tenant, unix_ms());
-            tracing::warn!(tenant, detail = %format!("{error:#}"), "tenant_suspend_failed");
-        }
-        drop(host);
-        if result.is_ok() && !still_idle {
-            tracing::info!(tenant, "suspended_with_new_activity");
-        }
-        result
-    }
-    fn close_connection(&self, id: u64, tenant: &str, _purpose: Purpose) -> Result<()> {
-        if self.local_runner() {
-            self.host.lock().expect("host lock").close(id)?;
-            return Ok(());
-        }
+    fn close_connection(&self, id: u64, _job: &str, _purpose: Purpose) -> Result<()> {
         #[cfg(unix)]
         if self.per_job() {
             {
@@ -1886,21 +1233,14 @@ impl Runtime {
                 .expect("host lock")
                 .snapshot
                 .leases
-                .get(tenant)
+                .get(_job)
                 .is_some_and(|lease| !lease.delivered);
             if before_delivery {
-                self.stop_job(tenant, true, false)?;
+                self.stop_job(_job, true, false)?;
             }
             return Ok(());
         }
-        let update = {
-            let mut host = self.host.lock().expect("host lock");
-            host.close(id)?;
-            host.quota_update(tenant, unix_ms())?
-        };
-        if let Some(update) = update {
-            self.apply_quota(update)?;
-        }
+        self.host.lock().expect("host lock").close(id)?;
         Ok(())
     }
     #[cfg(unix)]
@@ -1980,7 +1320,7 @@ impl Runtime {
             "accept_until_ms":host.snapshot.accept_until_ms,"no_op":no_op,
             "bounded_drain_started":bounded_drain_started,
             "bounded_drain_cancelled":bounded_drain_cancelled});
-        if op == "host_status" && host.settings.mode() == crate::config::HostMode::PerJob {
+        if op == "host_status" && matches!(host.settings, crate::config::HostSettings::PerJob(_)) {
             reply["storage_reservations"] = json!(host.operator_storage_reservations(unix_ms()));
             reply["active_recoveries"] = json!(host
                 .snapshot
@@ -2059,54 +1399,12 @@ impl Runtime {
         if self.per_job() {
             return self.job_admin(tenant, request);
         }
-        let local = self.local_runner();
-        ensure!(
-            if local {
-                tenant == crate::local_runner::RUNNER_KEY
-            } else {
-                self.host
-                    .lock()
-                    .expect("host lock")
-                    .tenants
-                    .values()
-                    .any(|t| t.tenant == tenant)
-            },
-            "unknown tenant"
-        );
-        if !local
-            && matches!(
-                request["op"].as_str(),
-                Some(
-                    "remote_cache_probe"
-                        | "remote_cache_create_only_probe"
-                        | "set_remote_cache"
-                        | "activate_runner_args"
-                )
-            )
-        {
-            let operations = self.tenant_operations(tenant)?;
-            let _operation = operations.lock().expect("tenant operations lock");
-            if request["op"] == "remote_cache_create_only_probe"
-                && self.remote_cache_write_blocked()
-            {
-                return Ok(serde_json::to_value(
-                    motor_protocol::CreateOnlyProbeReport::refused(
-                        motor_protocol::CreateOnlyProbeDetail::RemoteCacheWriteBlocked,
-                    ),
-                )?);
-            }
-            // The store probe has its own object namespace and does not replace
-            // the gateway's store configuration or keys, so serving jobs need
-            // not stop. The tenant operations lock still excludes provisioning
-            // while the probe runs.
-            if request["op"] != "remote_cache_create_only_probe" {
-                let host = self.host.lock().expect("host lock");
-                if !host.snapshot.draining || active_leases(&host) != 0 {
-                    return Ok(json!({"ok":false,"error":"remote_cache_host_not_idle"}));
-                }
-            }
-            return self.remote_cache_admin(tenant, request);
-        }
+        let runner = if self.local_runner() {
+            crate::local_runner::RUNNER_KEY
+        } else {
+            SANDBOX_KEY
+        };
+        ensure!(tenant == runner, "unknown tenant");
         ensure!(
             matches!(
                 request["op"].as_str(),
@@ -2117,173 +1415,9 @@ impl Runtime {
         // Decode the closed guest schema so the local socket cannot become an
         // alternate route to disk attachment or clock/identity mutation.
         let request: motor_protocol::TenantAgentRequest = serde_json::from_value(request.clone())?;
-        if local {
-            return self.control.admin(tenant, &serde_json::to_value(request)?);
-        }
-        if matches!(request, motor_protocol::TenantAgentRequest::Status) {
-            let host = self.host.lock().expect("host lock");
-            if let Some(failure) = host
-                .recovery_failure(tenant)
-                .filter(|failure| failure.stuck)
-            {
-                return Ok(json!({"ok":false,"error":"tenant_recovery_stuck",
-                    "health":{"tenant_recovery_stuck":failure}}));
-            }
-        }
-        let operations = self.tenant_operations(tenant)?;
-        let _operation = operations.lock().expect("tenant operations lock");
         self.control.admin(tenant, &serde_json::to_value(request)?)
     }
 
-    fn remote_cache_admin(&self, tenant: &str, request: &Value) -> Result<Value> {
-        let op = request["op"].as_str().unwrap_or("");
-        if op == "remote_cache_create_only_probe" {
-            // The gateway names its cache by the tenant's account subject (its
-            // key's store prefix), not by the VM's tenant name, and refuses any
-            // other account itself; this check only keeps an operator typo from
-            // reaching the guest.
-            let subject = self
-                .host
-                .lock()
-                .expect("host lock")
-                .tenants
-                .values()
-                .find(|t| t.tenant == tenant)
-                .map(|t| t.sub.clone());
-            if subject.is_none_or(|sub| request != &json!({"op":op,"account":sub})) {
-                return Ok(
-                    json!({"ok":false,"exit_code":1,"cases":[],"error":"remote_cache_invalid_request"}),
-                );
-            }
-            if self.remote_cache_write_blocked() {
-                return Ok(serde_json::to_value(
-                    motor_protocol::CreateOnlyProbeReport::refused(
-                        motor_protocol::CreateOnlyProbeDetail::RemoteCacheWriteBlocked,
-                    ),
-                )?);
-            }
-            // The probe runs on a serving host, so wake only a tenant that is
-            // not ready. A forced re-initialization would cap a busy VM at the
-            // idle one-vCPU quota (see `reinitialize_locked`).
-            if self.ensure_locked(tenant, unix_ms()).is_err() {
-                return Ok(
-                    json!({"ok":false,"exit_code":1,"cases":[],"error":"remote_cache_agent_unavailable"}),
-                );
-            }
-            // Decode a closed diagnostic vocabulary instead of echoing an old
-            // or faulty agent's arbitrary error text to the operator.
-            let report = self
-                .control
-                .admin(tenant, request)
-                .ok()
-                .and_then(|value| {
-                    serde_json::from_value::<motor_protocol::CreateOnlyProbeReport>(value).ok()
-                })
-                .filter(motor_protocol::CreateOnlyProbeReport::valid);
-            return Ok(match report {
-                Some(report) => serde_json::to_value(report)?,
-                None => {
-                    json!({"ok":false,"exit_code":1,"cases":[],"error":"remote_cache_create_only_probe_failed"})
-                }
-            });
-        }
-        let _credentials = if op == "set_remote_cache" {
-            // Never format serde errors: unknown fields and invalid values can
-            // contain credentials, even when decoding fails.
-            let credentials = motor_protocol::RemoteCacheRequest::parse(request);
-            if !credentials.as_ref().is_some_and(|request| request.valid()) {
-                return Ok(json!({"ok":false,"error":"remote_cache_invalid_request"}));
-            }
-            credentials
-        } else if request != &json!({"op":op}) {
-            return Ok(json!({"ok":false,"error":"remote_cache_invalid_request"}));
-        } else {
-            None
-        };
-        // Wake errors come from the helper and the guest agent, never from the
-        // request, so they are safe to log. The admin reply keeps a fixed name;
-        // the operator reads the cause from this host's journal.
-        if op == "activate_runner_args" {
-            return Ok(match self.reinitialize_locked(tenant) {
-                Ok(_) => json!({"ok":true}),
-                Err(error) => {
-                    tracing::error!(tenant, detail = %format!("{error:#}"), "remote_cache_activation_failed");
-                    json!({"ok":false,"error":"remote_cache_activation_failed"})
-                }
-            });
-        }
-        if op == "remote_cache_probe" {
-            if let Err(error) = self.reinitialize_locked(tenant) {
-                tracing::error!(tenant, detail = %format!("{error:#}"), "remote_cache_agent_unavailable");
-                return Ok(json!({"ok":false,"error":"remote_cache_agent_unavailable"}));
-            }
-        }
-        let reply = self.control.admin(tenant, request);
-        // Even an old or failing agent must not echo request material to the
-        // operator. Only fixed error names cross the admin boundary.
-        Ok(match reply {
-            Ok(reply)
-                if op == "remote_cache_probe"
-                    && reply["ok"] == true
-                    && reply["remote_cache_provisioning"] == 1 =>
-            {
-                json!({"ok":true,"remote_cache_provisioning":1})
-            }
-            _ if op == "remote_cache_probe" => {
-                json!({"ok":false,"error":"remote_cache_unsupported"})
-            }
-            Ok(reply) if reply["ok"] == true => json!({"ok":true}),
-            Ok(reply)
-                if matches!(
-                    reply["error"].as_str(),
-                    Some(
-                        "remote_cache_installed_cleanup_failed"
-                            | "remote_cache_debris_cleanup_failed"
-                            | "remote_cache_debris_refused"
-                    )
-                ) =>
-            {
-                let directory = reply["directory"]
-                    .as_str()
-                    .filter(|name| {
-                        name.strip_prefix(".cache-provisioning-")
-                            .is_some_and(|suffix| motor_protocol::Uuid::parse_str(suffix).is_ok())
-                    })
-                    .unwrap_or("unrecognized .cache-provisioning-* entry");
-                json!({"ok":false,"error":reply["error"].as_str().unwrap(),"directory":directory,
-                    "installed":reply["error"] == "remote_cache_installed_cleanup_failed",
-                    "runner_healthy":reply["runner_healthy"].as_bool().unwrap_or(false),
-                    "runner_drained":reply["runner_drained"].as_bool().unwrap_or(true)})
-            }
-            Ok(reply) if reply["error"] == "remote_cache_busy" => {
-                let cause = reply["cause"]
-                    .as_str()
-                    .filter(|cause| {
-                        matches!(
-                            *cause,
-                            "queued"
-                                | "running"
-                                | "fill"
-                                | "starting"
-                                | "reserved"
-                                | "preparing"
-                                | "admitting"
-                                | "admission_save"
-                                | "base_finish"
-                                | "base_settle"
-                                | "finalizing"
-                                | "writer"
-                        )
-                    })
-                    .unwrap_or("status_unavailable");
-                json!({"ok":false,"error":"remote_cache_busy","cause":cause,"count":reply["count"].as_u64().unwrap_or(0)})
-            }
-            Ok(reply) if reply["error"] == "remote_cache_apply_failed" => {
-                json!({"ok":false,"error":"remote_cache_apply_failed","runner_drained":reply["runner_drained"].as_bool().unwrap_or(true)})
-            }
-            _ => json!({"ok":false,"error":"remote_cache_busy_or_failed","runner_drained":true}),
-        })
-    }
     fn deliver(
         self: &Arc<Self>,
         claims: &Claims,
@@ -2295,39 +1429,14 @@ impl Runtime {
             .host
             .lock()
             .expect("host lock")
-            .relay_tenant(claims)?
+            .runner_key(claims)?
             .to_owned();
-        let operations = (!local)
-            .then(|| self.tenant_operations(&tenant))
-            .transpose()?;
-        let _operation = if let Some(operations) = operations.as_ref() {
-            Some(match operations.try_lock() {
-                Ok(operation) => operation,
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    // A lease may have been admitted just before another lease
-                    // began waking the tenant. Refuse rather than queue it behind
-                    // a potentially minutes-long readiness wait.
-                    ensure!(
-                        !self.host.lock().expect("host lock").is_waking(&tenant),
-                        Error::Refused(Refusal::HostFull)
-                    );
-                    operations.lock().expect("tenant operations lock")
-                }
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    panic!("tenant operations lock poisoned")
-                }
-            })
-        } else {
-            None
-        };
+        #[cfg(unix)]
         if !local {
-            self.ensure_locked(&tenant, unix_ms())?;
+            self.ensure_sandbox()?;
         }
         self.sync_remote_cache_write_block(&tenant, false)
             .map_err(|_| Error::Refused(Refusal::InternalFailure))?;
-        if !local {
-            self.start_events(tenant.clone());
-        }
         let mut stream = self.control.relay(&tenant, 52).map_err(|error| {
             tracing::error!(tenant, port = 52, detail = %error, "tenant_job_relay_failed");
             Error::Refused(Refusal::InternalFailure)
@@ -2356,8 +1465,6 @@ impl Runtime {
 mod job;
 #[cfg(unix)]
 mod overdue_setup;
-#[cfg(unix)]
-mod rollback;
 mod write_block;
 #[cfg(unix)]
 pub(crate) use job::host_available_mib;
@@ -2553,7 +1660,7 @@ where
             .host
             .lock()
             .expect("host lock")
-            .relay_tenant(&claims)
+            .runner_key(&claims)
             .at(Side::Host, "binding")?
             .to_owned()
     };
@@ -3001,12 +2108,8 @@ where
                         terminal_written.store(true, Ordering::Release);
                         return Ok::<(),anyhow::Error>(());
                     }
-                    let control = runtime.control.clone();
-                    let tenant = relay_state(&runtime, &claims.jti, |host, jti| host.snapshot.leases[jti].tenant.clone()).await?;
-                    let sample = tokio::task::spawn_blocking(move || control.metrics(&tenant).map(|s|(tenant,s))).await.at(Side::Host, "relay")?;
                     let terminal = frame.clone();
                     relay_state(&runtime, &claims.jti, move |host, jti| {
-                        if let Ok((tenant,sample)) = sample { host.sample(&tenant,sample).at(Side::Host, "relay")?; }
                         host.receive_terminal(jti, terminal, unix_ms()).at(Side::Host, "relay")
                     }).await??;
                     let hosted = loop {

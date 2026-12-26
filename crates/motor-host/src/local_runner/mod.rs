@@ -209,16 +209,6 @@ impl LocalRunner {
 }
 
 impl Control for LocalRunner {
-    fn adopt(&self, _: &str) -> Result<bool> {
-        Ok(true)
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        // The sandbox runner is already running; there is no VM to wake here.
-        Ok(1)
-    }
-    fn quota(&self, _: &str, _: u32) -> Result<()> {
-        Ok(())
-    }
     fn relay(&self, _: &str, port: u32) -> Result<RelayStream> {
         let path = match port {
             52 => &self.jobs,
@@ -250,9 +240,6 @@ impl Control for LocalRunner {
         socket.set_write_timeout(Some(Duration::from_secs(30)))?;
         write_json(&mut socket, request)?;
         read_json(&mut socket)
-    }
-    fn suspend(&self, _: &str) -> Result<()> {
-        bail!("local runner owns VM lifecycle")
     }
     fn available_bytes(&self) -> Result<u64> {
         bail!("local runner has no host storage probe")

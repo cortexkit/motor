@@ -47,19 +47,15 @@ impl Runtime {
             .write_block_operation
             .lock()
             .expect("write block operation");
-        let (tenants, jobs) = {
+        let (runner, jobs) = {
             let mut host = self.host.lock().expect("host lock");
             host.set_remote_cache_write_block(blocked)?;
-            // Per-job hosts retain tenant bindings for rollback, but run no tenant VMs.
-            let tenants = if host.settings.local_runner().is_some() {
-                BTreeSet::from([crate::local_runner::RUNNER_KEY.to_owned()])
-            } else if host.settings.mode() == crate::config::HostMode::PerJob {
-                BTreeSet::new()
-            } else {
-                host.tenants
-                    .values()
-                    .map(|t| t.tenant.clone())
-                    .collect::<BTreeSet<_>>()
+            let runner = match &host.settings {
+                crate::config::HostSettings::LocalRunner(_) => {
+                    Some(crate::local_runner::RUNNER_KEY.to_owned())
+                }
+                crate::config::HostSettings::Sandbox { .. } => Some(SANDBOX_KEY.to_owned()),
+                crate::config::HostSettings::PerJob(_) => None,
             };
             let mut jobs = host
                 .snapshot
@@ -77,20 +73,18 @@ impl Runtime {
                     .filter_map(|disk| disk.recovery.as_ref())
                     .map(|recovery| recovery.id.clone()),
             );
-            (tenants, jobs)
+            (runner, jobs)
         };
         let mut not_acknowledged = Vec::new();
-        for (id, job) in tenants
+        for (id, job) in runner
             .into_iter()
             .map(|id| (id, false))
             .chain(jobs.into_iter().map(|id| (id, true)))
         {
-            let running = if id == crate::local_runner::RUNNER_KEY {
-                Ok(true)
-            } else if job {
+            let running = if job {
                 self.control.adopt_job(&id)
             } else {
-                self.control.adopt(&id)
+                Ok(true)
             };
             if matches!(running, Ok(false)) {
                 continue;

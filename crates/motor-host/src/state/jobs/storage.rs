@@ -62,11 +62,13 @@ impl WorkspaceDisk {
     }
 }
 
+#[cfg(unix)]
 pub(crate) struct WorkspaceDeletion {
     account: String,
     disk_id: String,
 }
 
+#[cfg(unix)]
 impl WorkspaceDeletion {
     pub(crate) fn delete(&self, control: &dyn crate::helper::Control) -> anyhow::Result<()> {
         control.delete_workspace(&self.account, &self.disk_id)
@@ -352,9 +354,7 @@ impl Host {
             // Measure allocations before free space. Growth between probes then
             // only over-reserves; reversing the order could credit it twice.
             let capacity = control.capacity().map_err(|_| RefusalCause::Storage)?;
-            let threshold = self
-                .storage_threshold(&capacity)
-                .ok_or(RefusalCause::Storage)?;
+            let threshold = capacity.storage_margin_bytes;
             let free = control
                 .available_bytes()
                 .map_err(|_| RefusalCause::Storage)?;
@@ -464,6 +464,7 @@ impl Host {
         Ok(true)
     }
 
+    #[cfg(unix)]
     pub(crate) fn begin_closed_workspace_deletion(
         &mut self,
         account: &str,
@@ -477,6 +478,7 @@ impl Host {
         self.begin_workspace_deletion(id, true).map(Some)
     }
 
+    #[cfg(unix)]
     fn begin_workspace_deletion(
         &mut self,
         id: &str,
@@ -502,6 +504,7 @@ impl Host {
         Ok(deletion)
     }
 
+    #[cfg(unix)]
     pub(crate) fn finish_workspace_deletion(
         &mut self,
         deletion: &WorkspaceDeletion,

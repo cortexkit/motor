@@ -12,26 +12,12 @@ mod cache_write_tests;
 pub mod jobs;
 pub mod settlement;
 pub mod table;
-pub use advertise::{MemoryCase, MEMORY_FRESH_MS, MEMORY_PROBE_MS, START_RETRY_MS};
+pub use advertise::MEMORY_FRESH_MS;
 pub use table::{Record, Table};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tenant {
-    pub tenant: String,
-    pub sub: String,
-    pub vcpu_ceiling: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_weight: Option<u32>,
-    pub guest_ram_mib: u64,
-    pub idle_suspend_s: u64,
-    pub host_floor_bytes: u64,
-}
-impl Tenant {
-    pub fn budget(&self) -> u32 {
-        self.max_weight.unwrap_or(self.vcpu_ceiling)
-    }
-}
+/// Groups the leases and lifecycle events of a sandbox's one runner. Existing
+/// sandbox journals hold this name.
+pub(crate) const SANDBOX_KEY: &str = "sandbox";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum LeaseState {
@@ -73,6 +59,9 @@ impl Record for Lease {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Vm {
     pub initialized_generation: Option<u64>,
+    /// Always false. Kept because earlier versions cannot read a record
+    /// without it.
+    #[serde(default)]
     pub stop_pending: bool,
     pub event_seq: u64,
 }
@@ -109,7 +98,8 @@ pub struct Snapshot {
     pub counter: u64,
     #[serde(default)]
     pub last_alive: u64,
-    /// Broker-reported closures, by tenant name or by subject in per-job mode.
+    /// Broker-reported closures by subject. A host that once ran VMs shared by
+    /// an account can still hold entries under those VMs' names.
     #[serde(default)]
     pub closed: Table<crate::closure::ClosedTenant>,
     /// Keep fleet placement paused across host and helper restarts during an update.
@@ -250,23 +240,7 @@ struct Connection {
 struct LiveVm {
     preludes: u32,
     ready: bool,
-    suspending: bool,
-    quota_generation: u64,
-    quota_target: Option<u32>,
-    applied_quota_generation: u64,
-    runner_idle: bool,
-    space_logged: bool,
-    idle_since_ms: Option<u64>,
-    suspend_failures: u32,
-    suspend_retry_after_ms: u64,
     events_since_ms: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct QuotaUpdate {
-    pub tenant: String,
-    pub generation: u64,
-    pub vcpus: u32,
 }
 
 /// All callers serialize this owner. Persisting a candidate before publishing it
@@ -276,7 +250,6 @@ pub struct Host {
     pub(crate) service_draining: bool,
     pub settings: crate::config::HostSettings,
     pub(crate) local_runner_status: Option<crate::local_runner::Status>,
-    pub tenants: BTreeMap<String, Tenant>,
     pub snapshot: Snapshot,
     journal: Box<dyn Journal>,
     connections: Vec<Connection>,
@@ -286,13 +259,9 @@ pub struct Host {
     pub(crate) restart_ms: u64,
     pub(crate) prior_alive_ms: u64,
     pub(crate) provider_managed: bool,
-    pub(crate) stopping: std::collections::BTreeSet<String>,
     /// When the next billing-record retention pass is due; see `retention_tick`.
     pub(crate) retention_due_ms: u64,
     storage: advertise::StorageLatch,
-    /// The capacity file as last read, `None` while it is missing or invalid.
-    capacity: Option<crate::capacity::Capacity>,
-    advert: BTreeMap<String, advertise::TenantAdvert>,
     pub(crate) broker_draining: bool,
     pub(crate) broker_heartbeat_at_ms: Option<u64>,
     // Only terminals committed by this process can make an attached disk idle.
@@ -334,15 +303,14 @@ impl Host {
         self.journal.directory()
     }
     pub fn new(
-        tenants: BTreeMap<String, Tenant>,
+        settings: crate::config::HostSettings,
         snapshot: Snapshot,
         journal: Box<dyn Journal>,
     ) -> Self {
         Self {
             service_draining: false,
-            settings: Default::default(),
+            settings,
             local_runner_status: None,
-            tenants,
             snapshot,
             journal,
             connections: Vec::new(),
@@ -352,11 +320,8 @@ impl Host {
             restart_ms: 0,
             prior_alive_ms: 0,
             provider_managed: false,
-            stopping: Default::default(),
             retention_due_ms: 0,
             storage: Default::default(),
-            capacity: None,
-            advert: BTreeMap::new(),
             broker_draining: false,
             broker_heartbeat_at_ms: None,
             job_terminal_stored_at: BTreeMap::new(),
@@ -389,23 +354,13 @@ impl Host {
         self.journal = journal;
     }
     #[cfg(unix)]
-    pub(crate) fn sandbox(ceiling: u32, snapshot: Snapshot, journal: Box<dyn Journal>) -> Self {
-        let mut host = Self::new(
-            BTreeMap::from([(
-                "sandbox".into(),
-                Tenant {
-                    tenant: "sandbox".into(),
-                    sub: String::new(),
-                    vcpu_ceiling: ceiling,
-                    max_weight: None,
-                    guest_ram_mib: 0,
-                    idle_suspend_s: u64::MAX,
-                    host_floor_bytes: 0,
-                },
-            )]),
-            snapshot,
-            journal,
-        );
+    pub(crate) fn sandbox(
+        vcpu_ceiling: u32,
+        snapshot: Snapshot,
+        journal: Box<dyn Journal>,
+    ) -> Self {
+        let settings = crate::config::HostSettings::Sandbox { vcpu_ceiling };
+        let mut host = Self::new(settings, snapshot, journal);
         host.provider_managed = true;
         host
     }
@@ -420,9 +375,6 @@ impl Host {
             // Clearing the bound restores the existing full-drain canary admission.
             next.accept_until_ms = None;
             next.draining = true;
-        }
-        if !self.provider_managed {
-            crate::billing::mark_overlap(&mut next);
         }
         let unbilled = if next.leases.version() == self.snapshot.leases.version() {
             // Every key changed since the current base is a changed key of
@@ -467,12 +419,6 @@ impl Host {
         Ok(())
     }
     pub fn set_draining(&mut self, draining: bool) -> Result<(), Error> {
-        if !draining
-            && matches!(self.settings, crate::config::HostSettings::Tenant)
-            && self.snapshot.per_job.tenant_rollback_pending
-        {
-            return Err(Error::Refused(Refusal::HostFull));
-        }
         let mut next = self.snapshot.clone();
         next.draining = draining;
         next.accept_until_ms = None;
@@ -522,7 +468,7 @@ impl Host {
     }
     fn publish_connections(&self) {
         // Job-VM relays are driven by their own durable execution records, not
-        // by the tenant lease state machine. Their lifecycle is wired separately.
+        // by the lease states below. Their lifecycle is wired separately.
         if matches!(self.settings, crate::config::HostSettings::PerJob(_)) {
             return;
         }
@@ -573,62 +519,22 @@ impl Host {
             .map(|c| c.updates.subscribe())
             .ok_or(Error::Refused(Refusal::Auth))
     }
-    pub fn set_stop_pending(&mut self, tenant: &str, pending: bool) -> Result<(), Error> {
-        let mut next = self.snapshot.clone();
-        next.vms.entry(tenant.to_owned()).or_default().stop_pending = pending;
-        self.save(next)
-    }
-    pub fn binding(&self, claims: &Claims) -> Result<&Tenant, Error> {
-        // Sandbox placement is authenticated against its freshly read identity
-        // before this shared reservation state is reached. The broker, not a
-        // second local tenant registry, binds the subject to that sandbox.
-        let entry = if self.provider_managed {
-            self.tenants.get("sandbox")
-        } else {
-            match claims.placement.vm.as_deref() {
-                Some(vm) => self.tenants.get(vm),
-                // A cold placement names no VM: the broker picked this host,
-                // not one of its VMs. The subject then selects the tenant, and
-                // only when exactly one VM on this host belongs to it, so a
-                // token can never pick between two tenants' VMs.
-                None => {
-                    let mut owned = self.tenants.values().filter(|t| t.sub == claims.sub);
-                    match (owned.next(), owned.next()) {
-                        (Some(only), None) => Some(only),
-                        _ => None,
-                    }
-                }
-            }
-        }
-        .ok_or(Error::Refused(Refusal::Auth))?;
-        if !self.provider_managed && entry.sub != claims.sub {
-            return refuse(Refusal::Auth);
-        }
-        if let Some(lease) = self.snapshot.leases.get(&claims.jti) {
-            if lease.tenant != entry.tenant
+    /// The key that groups this host's leases with its one runner's events.
+    /// Per-job hosts have no such runner: each job VM is its own group.
+    pub(crate) fn runner_key(&self, claims: &Claims) -> Result<&'static str, Error> {
+        let key = match &self.settings {
+            crate::config::HostSettings::Sandbox { .. } => SANDBOX_KEY,
+            crate::config::HostSettings::LocalRunner(_) => crate::local_runner::RUNNER_KEY,
+            crate::config::HostSettings::PerJob(_) => return refuse(Refusal::Auth),
+        };
+        if self.snapshot.leases.get(&claims.jti).is_some_and(|lease| {
+            lease.tenant != key
                 || lease.claims.sub != claims.sub
                 || lease.claims.placement != claims.placement
-            {
-                return refuse(Refusal::Auth);
-            }
+        }) {
+            return refuse(Refusal::Auth);
         }
-        Ok(entry)
-    }
-
-    pub(crate) fn relay_tenant(&self, claims: &Claims) -> Result<&str, Error> {
-        if self.settings.local_runner().is_some() {
-            let runner = crate::local_runner::RUNNER_KEY;
-            if self.snapshot.leases.get(&claims.jti).is_some_and(|lease| {
-                lease.tenant != runner
-                    || lease.claims.sub != claims.sub
-                    || lease.claims.placement != claims.placement
-            }) {
-                return refuse(Refusal::Auth);
-            }
-            Ok(runner)
-        } else {
-            Ok(&self.binding(claims)?.tenant)
-        }
+        Ok(key)
     }
     pub fn consume_nonce(&mut self, nonce: String, ts: u64, now_s: u64) -> Result<(), Error> {
         if now_s.abs_diff(ts) > 60 || self.snapshot.nonces.contains_key(&nonce) {
@@ -638,9 +544,6 @@ impl Host {
         next.nonces.retain(|_, until| *until >= now_s);
         next.nonces.insert(nonce, ts.saturating_add(60));
         self.save(next)
-    }
-    pub fn share(&self, tenant: &str, now_ms: u64) -> u32 {
-        self.checked_share(tenant, now_ms).unwrap_or(u32::MAX)
     }
 
     /// The local runner counts a job only after it arrives. Count the host's
@@ -690,55 +593,8 @@ impl Host {
             _ => false,
         }
     }
-    /// The VM's CPU quota in vCPUs, from its counted lease claims, capped at
-    /// the tenant's ceiling and never below one. A guest's fill report does
-    /// not affect it.
-    pub fn quota(&self, tenant: &str, now_ms: u64) -> u32 {
-        if !self.live.get(tenant).is_some_and(|v| v.ready) {
-            1
-        } else {
-            let ceiling = self
-                .tenants
-                .values()
-                .find(|t| t.tenant == tenant)
-                .map_or(1, |t| t.vcpu_ceiling);
-            self.share(tenant, now_ms).min(ceiling).max(1)
-        }
-    }
     pub fn is_ready(&self, tenant: &str) -> bool {
         self.live.get(tenant).is_some_and(|v| v.ready)
-    }
-    pub(crate) fn is_suspending(&self, tenant: &str) -> bool {
-        self.live.get(tenant).is_some_and(|v| v.suspending)
-    }
-    pub(crate) fn quota_update(
-        &mut self,
-        tenant: &str,
-        now_ms: u64,
-    ) -> Result<Option<QuotaUpdate>, Error> {
-        if !self.is_ready(tenant) || self.is_suspending(tenant) {
-            return Ok(None);
-        }
-        let vcpus = self.quota(tenant, now_ms);
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        if live.quota_target != Some(vcpus) {
-            live.quota_generation = live
-                .quota_generation
-                .checked_add(1)
-                .ok_or(Error::Refused(Refusal::Capacity))?;
-            live.quota_target = Some(vcpus);
-        }
-        Ok(
-            (live.applied_quota_generation < live.quota_generation).then(|| QuotaUpdate {
-                tenant: tenant.to_owned(),
-                generation: live.quota_generation,
-                vcpus,
-            }),
-        )
-    }
-    pub(crate) fn quota_applied(&mut self, update: &QuotaUpdate) {
-        let live = self.live.entry(update.tenant.clone()).or_default();
-        live.applied_quota_generation = live.applied_quota_generation.max(update.generation);
     }
     pub fn guest_ready(&mut self, tenant: &str, generation: u64) -> Result<(), Error> {
         let mut next = self.snapshot.clone();
@@ -747,18 +603,8 @@ impl Host {
             .or_default()
             .initialized_generation = Some(generation);
         self.save(next)?;
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        live.ready = true;
-        live.quota_target = None;
-        self.start_succeeded(tenant);
-        self.reset_memory(tenant);
+        self.live.entry(tenant.to_owned()).or_default().ready = true;
         Ok(())
-    }
-    pub fn guest_unready(&mut self, tenant: &str) {
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        live.ready = false;
-        live.quota_target = None;
-        self.reset_memory(tenant);
     }
     pub fn events_connected(&mut self, tenant: &str, now_ms: Option<u64>) {
         self.live
@@ -772,7 +618,7 @@ impl Host {
     pub fn claim(&mut self, claims: Claims, now_ms: u64) -> Result<(u64, Admission), Error> {
         let result = self.claim_inner(&claims, now_ms);
         crate::claim_log::record(
-            self.settings.mode(),
+            self.settings.name(),
             &claims,
             result
                 .as_ref()
@@ -815,32 +661,13 @@ impl Host {
             return Err(Refusal::Auth.into());
         }
         let local = self.settings.local_runner().is_some();
-        let (tenant, limits) = if local {
-            (self.relay_tenant(claims)?.to_owned(), None)
-        } else {
-            let binding = self.binding(claims)?;
-            (
-                binding.tenant.clone(),
-                Some((binding.vcpu_ceiling, binding.budget())),
-            )
+        let key = self.runner_key(claims)?;
+        let ceiling = match &self.settings {
+            crate::config::HostSettings::Sandbox { vcpu_ceiling } => Some(*vcpu_ceiling),
+            _ => None,
         };
         if now_ms / 1000 >= claims.exp {
             return Err(Refusal::Expired.into());
-        }
-        if !local && self.snapshot.per_job.tenant_rollback_pending && claims.purpose == Purpose::Run
-        {
-            return Err(Refusal::HostFull.into());
-        }
-        if !local && self.is_suspending(&tenant) {
-            // The current first-party TLS connector budgets 60 seconds for admission and
-            // runner hello. A memory snapshot can outlast that entire budget;
-            // retain a typed retryable refusal instead of a silent client timeout.
-            return Err(RefusalCause::Suspending.into());
-        }
-        // A runner cleaning old state can take minutes to listen. Do not
-        // admit another lease that would wait behind that startup handshake.
-        if !local && self.is_waking(&tenant) {
-            return Err(RefusalCause::RunnerWaking.into());
         }
         let old = self.snapshot.leases.get(&claims.jti).cloned();
         // A heartbeat can revoke this host's placement while the old run token
@@ -872,9 +699,7 @@ impl Host {
             .any(|c| c.job == claims.jti && c.purpose == claims.purpose);
         let mut next = self.snapshot.clone();
         let mut admission = Admission::Ready;
-        if claims.purpose == Purpose::Run
-            && (self.is_closed(&claims.sub) || self.is_closed(&tenant))
-        {
+        if claims.purpose == Purpose::Run && self.is_closed(&claims.sub) {
             // A closed account starts no new job. Attach stays open so a
             // client can still collect a result already running or finished.
             return Err(Refusal::Auth.into());
@@ -887,19 +712,8 @@ impl Host {
             if local && self.snapshot.draining {
                 return Err(Refusal::Capacity.into());
             }
-            if limits.is_some_and(|(ceiling, _)| claims.vcpus > ceiling) {
+            if ceiling.is_some_and(|ceiling| claims.vcpus > ceiling) {
                 return Err(RefusalCause::Permits.into());
-            }
-            // Low host storage stops new work. A lease already delivered to
-            // the runner may be replaced, because its job can already be in
-            // the guest.
-            if !local && self.storage_refusing() && !old.as_ref().is_some_and(|l| l.delivered) {
-                return Err(RefusalCause::Storage.into());
-            }
-            // A tenant the helper refused to start gets no lease until a
-            // start succeeds; motor-host retries the start on its own.
-            if !local && self.start_retry_at(&tenant).is_some() {
-                return Err(RefusalCause::RunnerStartRefused.into());
             }
             // Released leases still appear in heartbeats, even though they no
             // longer consume weight. Reusing a job id needs no additional entry.
@@ -913,9 +727,6 @@ impl Host {
                     >= crate::wire::MAX_ENTRIES
             {
                 return Err(RefusalCause::LeaseEntries.into());
-            }
-            if !local && next.vms.get(&tenant).is_some_and(|v| v.stop_pending) {
-                return Err(RefusalCause::StopPending.into());
             }
             let mut replacing = false;
             let mut delivered = false;
@@ -937,16 +748,16 @@ impl Host {
                 delivered = lease.delivered;
                 replacing = delivered;
             }
-            if let Some((_, budget)) = limits {
+            if let Some(ceiling) = ceiling {
                 let previous_share = old
                     .as_ref()
                     .filter(|l| self.counted(l, now_ms))
                     .map_or(0, |l| l.claims.vcpus);
                 let share = self
-                    .checked_share(&tenant, now_ms)
+                    .checked_share(key, now_ms)
                     .and_then(|share| share.checked_sub(previous_share))
                     .and_then(|share| share.checked_add(claims.vcpus));
-                if share.is_none_or(|share| share > budget) {
+                if share.is_none_or(|share| share > ceiling) {
                     return Err(RefusalCause::Permits.into());
                 }
             }
@@ -965,7 +776,7 @@ impl Host {
                         },
                         |lease| lease.cache_write,
                     ),
-                    tenant: tenant.clone(),
+                    tenant: key.to_owned(),
                     state: LeaseState::Reserved,
                     delivered,
                     replacing,
@@ -999,7 +810,6 @@ impl Host {
             })
             .0,
         });
-        self.live.entry(tenant).or_default().idle_since_ms = None;
         Ok((id, admission))
     }
     pub fn pending(&self, job: &str) -> Result<Admission, Error> {
@@ -1018,31 +828,13 @@ impl Host {
             }
             LeaseState::Reserved => {}
         }
-        if self.settings.local_runner().is_some() {
-            return Ok(if lease.replacing {
-                Admission::Waiting
-            } else {
-                Admission::Ready
-            });
-        }
-        let tenant = self.binding(&lease.claims)?;
-        if self.is_suspending(&tenant.tenant) {
-            return refuse(Refusal::Capacity);
-        }
-        if self
-            .snapshot
-            .vms
-            .get(&lease.tenant)
-            .is_some_and(|v| v.stop_pending)
-        {
-            return refuse(Refusal::Capacity);
-        }
-        if lease.claims.vcpus > tenant.vcpu_ceiling
-            || self
+        if let crate::config::HostSettings::Sandbox { vcpu_ceiling } = &self.settings {
+            if self
                 .checked_share(&lease.tenant, self.observed_at_ms)
-                .is_none_or(|share| share > tenant.budget())
-        {
-            return refuse(Refusal::HostFull);
+                .is_none_or(|share| share > *vcpu_ceiling)
+            {
+                return refuse(Refusal::HostFull);
+            }
         }
         Ok(if lease.replacing {
             Admission::Waiting
@@ -1191,12 +983,7 @@ impl Host {
                     .get(&job)
                     .is_some_and(|billing| billing.host_settled)
             {
-                crate::billing::observe_settled_terminal(
-                    &mut next,
-                    &job,
-                    now_ms,
-                    self.stopping.contains(tenant),
-                );
+                crate::billing::log_settled_terminal(&next, &job, now_ms);
                 return self.save(next);
             }
             if let Some(lease) = next.leases.get_mut(&job).filter(|l| l.tenant == tenant) {
@@ -1308,13 +1095,7 @@ impl Host {
         } else {
             return refuse(Refusal::Auth);
         }
-        self.save(next)?;
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        live.runner_idle = event.event == TenantEventKind::Idle;
-        if !live.runner_idle {
-            live.idle_since_ms = None;
-        }
-        Ok(())
+        self.save(next)
     }
     /// Expiry is not a no-start proof for a delivered connection. Wait another
     /// 60 seconds with port 53 continuously connected before settling zero, so
@@ -1327,19 +1108,6 @@ impl Host {
         for (job, lease) in &self.snapshot.leases {
             if matches!(lease.state, LeaseState::Started | LeaseState::Ended) {
                 continue;
-            }
-            if lease.state == LeaseState::Admitted
-                && self
-                    .snapshot
-                    .vms
-                    .get(&lease.tenant)
-                    .is_some_and(|vm| vm.stop_pending)
-            {
-                // The runner must confirm withdrawal before this becomes a no-start
-                // result: a Started lifecycle event can still be in transit.
-                next.pending_cancels
-                    .insert(job.clone(), lease.tenant.clone());
-                cancel.push((lease.tenant.clone(), job.clone()));
             }
             let exp_ms = lease.claims.exp.saturating_mul(1000);
             // Accepted jobs can queue behind other work in the guest. Keep them
@@ -1406,43 +1174,13 @@ impl Host {
         self.save(next)
     }
 
-    pub fn restart_withdrawn(&mut self, job: &str, now_ms: u64) -> Result<(), Error> {
-        let mut next = self.snapshot.clone();
-        let lease = next.leases.get(job).ok_or(Error::Refused(Refusal::Auth))?;
-        if lease.state != LeaseState::Admitted || lease.started_at_ms.is_some() {
-            return Ok(());
-        }
-        end_zero(&mut next, job, now_ms, Some(Refusal::Capacity))?;
-        next.pending_cancels.remove(job);
-        let billing = next.billing.entry(job.to_owned()).or_default();
-        billing.terminal_received_ms = Some(now_ms);
-        billing.terminal_live = true;
-        billing.ended_observed_ms = Some(now_ms);
-        billing.terminal = Some(serde_json::json!({"type":"terminal", "job_id":job,
-            "outcome":{"type":"refused_before_start", "reason":"queue_wait_exceeded"},
-            "wall_ms":0, "queue_wait_ms":0, "bundle_bytes":0, "ran":"none",
-            "tree_hash":null, "workspace_changes":null, "execution_ended":true}));
-        crate::billing::finalize_ready(&mut next, now_ms);
-        self.save(next)
-    }
     pub fn prelude(&mut self, tenant: &str, begin: bool) {
         let live = self.live.entry(tenant.to_owned()).or_default();
         if begin {
             live.preludes += 1;
-            live.idle_since_ms = None;
         } else {
             live.preludes = live.preludes.saturating_sub(1);
         }
-    }
-    /// A relay or a connection setup for one of the tenant's jobs is open.
-    pub(crate) fn tenant_busy(&self, tenant: &str) -> bool {
-        self.live.get(tenant).is_some_and(|v| v.preludes > 0)
-            || self.connections.iter().any(|connection| {
-                self.snapshot
-                    .leases
-                    .get(&connection.job)
-                    .is_some_and(|lease| lease.tenant == tenant)
-            })
     }
     /// A client connection or a connection setup for one of `subject`'s per-job
     /// executions is still open. A finished job's client may still be reading
@@ -1474,119 +1212,6 @@ impl Host {
                 .live
                 .iter()
                 .any(|(job, live)| live.preludes > 0 && holds_back(job))
-    }
-    fn tenant_idle(&self, tenant: &str) -> bool {
-        let Some(live) = self.live.get(tenant) else {
-            return false;
-        };
-        let busy = self.snapshot.leases.values().any(|lease| {
-            lease.tenant == tenant
-                && matches!(
-                    lease.state,
-                    LeaseState::Reserved | LeaseState::Admitted | LeaseState::Started
-                )
-        });
-        let relay = self.connections.iter().any(|connection| {
-            self.snapshot
-                .leases
-                .get(&connection.job)
-                .is_some_and(|lease| lease.tenant == tenant)
-        });
-        live.runner_idle && live.preludes == 0 && !busy && !relay
-    }
-    pub(crate) fn suspend_candidate(&mut self, tenant: &str, now_ms: u64) -> bool {
-        let Some(idle_suspend_s) = self
-            .tenants
-            .values()
-            .find(|t| t.tenant == tenant)
-            .map(|t| t.idle_suspend_s)
-        else {
-            return false;
-        };
-        let idle = self.is_ready(tenant) && !self.is_suspending(tenant) && self.tenant_idle(tenant);
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        if idle_suspend_s == 0 || now_ms < live.suspend_retry_after_ms {
-            return false;
-        }
-        if !idle {
-            live.idle_since_ms = None;
-            live.space_logged = false;
-            return false;
-        }
-        let since = *live.idle_since_ms.get_or_insert(now_ms);
-        now_ms.saturating_sub(since) >= idle_suspend_s.saturating_mul(1000)
-    }
-    pub fn suspend_due(&mut self, tenant: &str, now_ms: u64, available_bytes: u64) -> bool {
-        if !self.suspend_candidate(tenant, now_ms) {
-            return false;
-        }
-        let Some(config) = self.tenants.values().find(|t| t.tenant == tenant) else {
-            return false;
-        };
-        let required = config
-            .guest_ram_mib
-            .checked_mul(1_048_576)
-            .and_then(|ram| ram.checked_add(config.host_floor_bytes));
-        let space = required.is_some_and(|bytes| available_bytes >= bytes);
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        if !space && !live.space_logged {
-            tracing::warn!(tenant, "suspend_skipped_space");
-            live.space_logged = true;
-        }
-        if space {
-            live.space_logged = false;
-        }
-        space
-    }
-    pub(crate) fn begin_suspend(
-        &mut self,
-        tenant: &str,
-        now_ms: u64,
-        available_bytes: u64,
-    ) -> bool {
-        if !self.suspend_due(tenant, now_ms, available_bytes) {
-            return false;
-        }
-        self.live.entry(tenant.to_owned()).or_default().suspending = true;
-        self.publish_connections();
-        true
-    }
-    pub(crate) fn suspend_still_idle(&self, tenant: &str) -> bool {
-        self.is_suspending(tenant) && self.is_ready(tenant) && self.tenant_idle(tenant)
-    }
-    pub(crate) fn finish_suspend(&mut self, tenant: &str, succeeded: bool) -> bool {
-        let still_idle = self.tenant_idle(tenant);
-        // A successful snapshot stopped the VM even if a new prelude arrived.
-        // Preserve that activity; the next admitted connection must restore it.
-        if succeeded {
-            self.guest_unready(tenant);
-        }
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        if succeeded {
-            live.suspend_failures = 0;
-            live.suspend_retry_after_ms = 0;
-        }
-        live.suspending = false;
-        live.idle_since_ms = None;
-        self.publish_connections();
-        still_idle
-    }
-    pub(crate) fn suspend_failed(&mut self, tenant: &str, now_ms: u64) {
-        let live = self.live.entry(tenant.to_owned()).or_default();
-        live.suspend_failures = live.suspend_failures.saturating_add(1);
-        // Snapshot failures can saturate shared storage. Activity does not erase
-        // this cooldown: a busy/idle cycle must not trigger another large write.
-        let delay_ms = (30 * 60 * 1000u64)
-            .saturating_mul(1 << live.suspend_failures.saturating_sub(1).min(4))
-            .min(6 * 60 * 60 * 1000);
-        live.suspend_retry_after_ms = now_ms.saturating_add(delay_ms);
-        tracing::info!(
-            tenant,
-            failures = live.suspend_failures,
-            retry_after_ms = live.suspend_retry_after_ms,
-            delay_ms,
-            "suspend_backoff"
-        );
     }
 }
 fn is_unbilled(snapshot: &Snapshot, job: &str) -> bool {
