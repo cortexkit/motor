@@ -116,6 +116,7 @@ async fn account_change_rechecks_immediately_and_discards_the_in_flight_reply() 
     let new = tokens.bearer().await.unwrap();
     assert_ne!(old, new);
     until(|| handler.eligibility.lock().unwrap().eligible == Some(false)).await;
+    assert!(tokens.not_enabled());
     release_first.add_permits(1);
     time::timeout(Duration::from_secs(5), first_released.acquire())
         .await
@@ -137,6 +138,8 @@ async fn account_change_rechecks_immediately_and_discards_the_in_flight_reply() 
         tokens.bearer().await,
         Err(crate::hosted::Error::AccountAuthRequired)
     ));
+    // That answer was about another account.
+    assert!(!tokens.not_enabled());
     until(|| handler.eligibility.lock().unwrap().account_ref.is_none()).await;
     assert_eq!(handler.eligibility.lock().unwrap().eligible, None);
     assert_eq!(

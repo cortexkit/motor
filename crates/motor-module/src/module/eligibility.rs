@@ -1,7 +1,10 @@
 use super::{capabilities, manifest, Managed};
 use crate::{
     health_cache::{account_health, HealthCache, ACCOUNT_REFRESH_INTERVAL, SAMPLE_TIMEOUT},
-    hosted::{account::AccountIdentity, check},
+    hosted::{
+        account::{self, AccountIdentity},
+        check,
+    },
     storage::now_ms,
     vault::startup,
     AccountTokens, Config, Motor,
@@ -16,7 +19,7 @@ use tokio::{
 };
 
 pub(super) const OPERATION: &str = "remote_builds.eligibility";
-const VALIDITY_MS: u64 = 660_000;
+const VALIDITY_MS: u64 = account::ENABLED_VALIDITY.as_millis() as u64;
 
 #[derive(Default)]
 pub(super) struct Eligibility {
@@ -134,9 +137,13 @@ impl AccountSampler {
                     checked_at_ms,
                     account_ref,
                 });
+                let enabled = sample.as_ref().and_then(|sample| sample.eligible);
+                if let Some(tokens) = &self.tokens {
+                    tokens.note_enabled(identity.revision, enabled);
+                }
                 let mut health = self.health.lock().unwrap();
                 health.update_account(sample.is_some(), Instant::now());
-                health.account = sample.map(|sample| account_health(sample.check));
+                health.account = sample.map(|sample| account_health(sample.check, enabled));
                 changed
             };
             if changed {

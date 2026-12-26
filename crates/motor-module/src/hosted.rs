@@ -1699,7 +1699,14 @@ impl Client {
     pub(crate) fn refusal_reason(&self, error: Error) -> RefusalReason {
         self.wait_answers.lock().unwrap().reason(error)
     }
-    pub(crate) fn refusal_detail(&self, error: Error, detail: String) -> String {
+    pub(crate) fn refusal_detail(&self, error: Error, mut detail: String) -> String {
+        let not_enabled = || {
+            let tokens = self.account_tokens.as_ref();
+            tokens.is_some_and(|tokens| tokens.not_enabled())
+        };
+        if error == Error::Budget && not_enabled() {
+            detail = format!("{}: {}", error.code(), account::NOT_ENABLED);
+        }
         let mut detail = self.wait_answers.lock().unwrap().detail(error, detail);
         if let (Error::Connect | Error::BrokerTransport | Error::Spki, Some(fault)) =
             (error, self.proxy_fault.lock().unwrap().as_deref())

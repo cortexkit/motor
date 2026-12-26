@@ -16,7 +16,13 @@ use tokio::{
 pub(super) const BROKER_TIMEOUT: Duration = Duration::from_secs(15);
 // Cover the HTTP deadline with room for dispatch between the vault and broker.
 const MIN_TTL_MS: u64 = 90_000;
+/// How long an answer about the account counts. It is asked for every five minutes.
+pub(crate) const ENABLED_VALIDITY: Duration = Duration::from_secs(660);
 pub(crate) const AUDIENCE: &str = "cortexkit-runners";
+/// For people. The broker refuses the builds of such an account in the same way as
+/// those of one that has used up its budget.
+pub(crate) const NOT_ENABLED: &str =
+    "this account isn't enabled for Remote Builds; another CortexKit account may be";
 
 type Reply<'a> = Pin<Box<dyn Future<Output = io::Result<Value>> + Send + 'a>>;
 pub(crate) trait Target: Send + Sync {
@@ -31,6 +37,8 @@ pub struct AccountTokens {
     /// Written while `cached` is locked.
     transient: std::sync::Mutex<LastTransient>,
     identity: watch::Sender<AccountIdentity>,
+    /// Which revision of the identity the broker last said isn't enabled, and when.
+    not_enabled: std::sync::Mutex<Option<(u64, Instant)>>,
     /// Until when a `not_found` can mean the vault hasn't recognised ck-motor
     /// yet. Cleared by the first token, which proves that it has.
     starting: std::sync::Mutex<Option<Instant>>,
@@ -70,6 +78,7 @@ impl AccountTokens {
             cached: Mutex::new(None),
             transient: std::sync::Mutex::default(),
             identity: watch::Sender::default(),
+            not_enabled: std::sync::Mutex::default(),
             starting: std::sync::Mutex::new(starting),
         }
     }
@@ -105,6 +114,23 @@ impl AccountTokens {
             };
             tokio::time::sleep_until(backoff.next(*hint, until)).await;
         }
+    }
+
+    /// What the broker says about the account with this revision of the identity.
+    pub(crate) fn note_enabled(&self, revision: u64, enabled: Option<bool>) {
+        *self.not_enabled.lock().unwrap() =
+            (enabled == Some(false)).then(|| (revision, Instant::now()));
+    }
+
+    /// Whether the broker said lately that the account of now has no Remote Builds:
+    /// none were ever allowed, or the account is closed or being deleted.
+    pub(crate) fn not_enabled(&self) -> bool {
+        self.not_enabled
+            .lock()
+            .unwrap()
+            .is_some_and(|(revision, at)| {
+                revision == self.identity.borrow().revision && at.elapsed() < ENABLED_VALIDITY
+            })
     }
 
     pub(crate) fn subscribe_identity(&self) -> watch::Receiver<AccountIdentity> {

@@ -227,8 +227,8 @@ fn account_summary_excludes_claims_and_distinguishes_auth_from_connection() {
             }),
         };
         assert_eq!(
-            account_health(check),
-            json!({"sign_in": sign_in, "broker": broker})
+            account_health(check, Some(true)),
+            json!({"sign_in": sign_in, "broker": broker, "enabled": true})
         );
     }
 }
@@ -398,4 +398,30 @@ fn an_unanswered_first_check_asks_nobody_to_sign_in() {
     cache.account =
         Some(json!({"sign_in": "not signed in; sign in with ck", "broker": "unavailable"}));
     assert!(asks_for_sign_in(&cache, start));
+}
+
+#[test]
+fn an_account_that_is_not_enabled_is_not_called_available() {
+    let now = Instant::now();
+    let report = |enabled| {
+        let check = crate::hosted::check::Check {
+            status: "ok".into(),
+            retry_after_ms: None,
+            claims: None,
+            broker_status: Some(200),
+        };
+        let mut cache = HealthCache::default();
+        cache.update(Some(true), now);
+        cache.account = Some(account_health(check, enabled));
+        cache.report(now).detail.unwrap()
+    };
+    let detail = report(Some(false));
+    let reason = "linux: unavailable (this account isn't enabled for Remote Builds; \
+                  another CortexKit account may be)";
+    assert!(detail.contains(reason), "{detail}");
+    assert!(!detail.contains("requests accepted"), "{detail}");
+    // An older broker doesn't say.
+    for enabled in [Some(true), None] {
+        assert!(report(enabled).contains("linux: available (requests accepted)"));
+    }
 }

@@ -46,7 +46,8 @@ const NOT_SIGNED_IN: &str = "not signed in; sign in with ck";
 /// fault, so the status stays ok, but no build can run until somebody signs in.
 const SIGN_IN_SUMMARY: &str = "Builds need a CortexKit account. Sign in with `ck account login`";
 
-pub(crate) fn account_health(check: crate::hosted::check::Check) -> Value {
+/// `enabled` is what the broker says about the account, if it says anything.
+pub(crate) fn account_health(check: crate::hosted::check::Check, enabled: Option<bool>) -> Value {
     let refused = matches!(check.broker_status, Some(401 | 403));
     let accepted = check
         .broker_status
@@ -58,6 +59,7 @@ pub(crate) fn account_health(check: crate::hosted::check::Check) -> Value {
             _ => NOT_SIGNED_IN,
         },
         "broker": if accepted { "ok" } else { "unavailable" },
+        "enabled": enabled,
     })
 }
 
@@ -129,6 +131,8 @@ impl HealthCache {
                 "unavailable",
                 Some("broker connection not confirmed; check network and retry"),
             )
+        } else if account.is_some_and(|account| account["enabled"] == false) {
+            availability("unavailable", Some(crate::hosted::account::NOT_ENABLED))
         } else {
             // The tenant read confirms the bearer, not fleet capacity or lease
             // admission. Local placement waits show queueing.

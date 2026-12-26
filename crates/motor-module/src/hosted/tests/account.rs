@@ -52,3 +52,28 @@ async fn hosted_broker_receives_refreshed_vault_bearer_after_invalidation() {
     ));
     assert_eq!(vault.requests.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn the_budget_refusal_of_an_account_that_was_never_enabled_says_so() {
+    let vault = FakeVault::new(vec![Ok(token("bearer"))]);
+    let tokens = vault.client();
+    tokens.bearer().await.unwrap();
+    let client = Client::new(HostedJobState::new(&Config::default()))
+        .with_account_tokens(Some(tokens.clone()));
+    let detail = |error: Error| client.refusal_detail(error, error.detail());
+    let revision = tokens.identity().revision;
+    for enabled in [None, Some(true)] {
+        tokens.note_enabled(revision, enabled);
+        assert!(detail(Error::Budget).contains("has used up its build budget"));
+    }
+    tokens.note_enabled(revision, Some(false));
+    assert_eq!(
+        detail(Error::Budget),
+        "hosted_budget_exhausted: this account isn't enabled for Remote Builds; \
+         another CortexKit account may be"
+    );
+    assert!(!detail(Error::NoCredit).contains("enabled"));
+    // An answer about the account that was signed in before doesn't count.
+    tokens.note_enabled(revision + 1, Some(false));
+    assert!(detail(Error::Budget).contains("has used up its build budget"));
+}
