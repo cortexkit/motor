@@ -382,8 +382,21 @@ async fn an_idle_caller_reads_the_replay_only_when_it_changes() {
     });
     assert_eq!(read_frame(&mut client).await.unwrap(), started);
     let reads = || stream.with_store(|store| Ok(store.cursor_reads())).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let before = reads();
+    // After the first frame the host looks once more before it waits. On a
+    // loaded machine that can take a while.
+    let before = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut last = reads();
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = reads();
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+    })
+    .await
+    .expect("an idle caller must stop reading the replay");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(reads(), before);
 
