@@ -81,8 +81,11 @@ exclude rules decide (`.gitignore` files, `.git/info/exclude` and the user's
 `core.excludesFile`).
 
 2.3. A file the caller's real index tracks, even if it matches an ignore rule,
-as long as it still exists in the working tree. Tests:
+as long as it still exists in the working tree. If an ignored folder has taken
+the file's place, the file is gone and the folder's contents stay out like other
+ignored files. Tests:
 `staged_file_under_an_ignored_path_reaches_the_job`,
+`an_ignored_folder_in_place_of_a_staged_file_stays_out` (`snapshot.rs`),
 `staged_ignored_literal_names_and_deleted_paths_reach_the_job` (`safety.rs`),
 `tree_hash_includes_force_added_ignored_inputs_from_the_real_index`
 (`crates/motor-runner/src/tests/workspace_snapshots.rs`).

@@ -951,6 +951,7 @@ fn staged_ignored_paths(path: &Path) -> io::Result<BTreeSet<PathBuf>> {
         .args([
             "ls-files",
             "-z",
+            "--stage",
             "--cached",
             "--ignored",
             "--exclude-standard",
@@ -962,12 +963,28 @@ fn staged_ignored_paths(path: &Path) -> io::Result<BTreeSet<PathBuf>> {
             String::from_utf8_lossy(&listed.stderr)
         )));
     }
-    Ok(listed
-        .stdout
-        .split(|&byte| byte == 0)
-        .filter(|name| !name.is_empty() && !runner_owned(name))
-        .map(|name| from_git(name).into_owned())
-        .collect())
+    let mut paths = BTreeSet::new();
+    for entry in listed.stdout.split(|&byte| byte == 0) {
+        // Each entry is "MODE HASH STAGE", a tab and the name.
+        let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+            continue;
+        };
+        let name = &entry[tab + 1..];
+        if runner_owned(name) {
+            continue;
+        }
+        let name = from_git(name).into_owned();
+        // The staged file is gone when a folder has taken its place. `git add
+        // --force` would send everything in that folder, which nobody staged.
+        // A staged submodule (mode 160000) is a folder by nature.
+        if !entry.starts_with(b"160000 ")
+            && fs::symlink_metadata(path.join(&name)).is_ok_and(|found| found.is_dir())
+        {
+            continue;
+        }
+        paths.insert(name);
+    }
+    Ok(paths)
 }
 
 fn force_add_staged_ignored(
@@ -3051,6 +3068,54 @@ mod tests {
             ]
         )
         .is_err());
+    }
+
+    #[test]
+    fn an_ignored_folder_in_place_of_a_staged_file_stays_out() {
+        for committed in [false, true] {
+            let (_scratch, checkout, spool, _) = repository();
+            fs::write(checkout.join(".gitignore"), "generated\nmodule\n").unwrap();
+            let commit = |path: &Path| {
+                git(
+                    path,
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "--quiet",
+                        "--allow-empty",
+                        "--message=more",
+                    ],
+                )
+                .unwrap()
+            };
+            let module = checkout.join("module");
+            fs::create_dir(&module).unwrap();
+            git(&module, &["init", "--quiet"]).unwrap();
+            commit(&module);
+            git(&checkout, &["add", "--force", "module"]).unwrap();
+            commit(&checkout);
+            fs::write(checkout.join("generated"), "one file").unwrap();
+            git(&checkout, &["add", "--force", "generated"]).unwrap();
+            if committed {
+                commit(&checkout);
+            }
+            fs::remove_file(checkout.join("generated")).unwrap();
+            fs::create_dir(checkout.join("generated")).unwrap();
+            fs::write(checkout.join("generated/child"), "not staged").unwrap();
+
+            let captured = snapshot(&checkout, "test".into(), &spool, 0, false)
+                .unwrap_or_else(|failure| panic!("{}", failure.check));
+            let tree = git(&checkout, &["ls-tree", "-r", &captured.tree_hash]).unwrap();
+            assert!(!tree.contains("generated"), "{tree}");
+            assert!(
+                tree.lines()
+                    .any(|line| line.starts_with("160000 ") && line.ends_with("\tmodule")),
+                "a submodule in an ignored folder goes along: {tree}"
+            );
+        }
     }
 
     #[test]
