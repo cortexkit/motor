@@ -11,12 +11,11 @@ pub(super) fn refusal(name: &str) -> String {
             "{name} is not forwarded to remote jobs; set it inside the command instead"
         );
     }
-    // Nobody clears the shell's history, and ck-motor and the server store the
-    // command with the job.
+    // Neither the command nor the uploaded checkout is a secret store.
     format!(
-        "{name} looks like a secret, and secrets aren't forwarded to remote jobs. Don't write it \
-         into the command either: the command is stored with the job. An agent's build can get \
-         an ignored file such as .npmrc through .worktreeinclude"
+        "{name} looks like a secret, and secrets aren't forwarded through --env. \
+         Don't put it in the command or in a file sent with the job. \
+         Run steps that need it on your own computer."
     )
 }
 
@@ -36,6 +35,11 @@ mod tests {
             let refusal = refusal(name);
             assert!(refusal.contains("secrets aren't forwarded"), "{refusal}");
             assert!(!refusal.contains("set it inside the command"), "{refusal}");
+            assert!(
+                refusal.contains("or in a file sent with the job"),
+                "{refusal}"
+            );
+            assert!(!refusal.contains(".worktreeinclude"), "{refusal}");
         }
         assert!(refusal("MY_FLAG").ends_with("set it inside the command instead"));
         for word in SECRET_WORDS {

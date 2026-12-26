@@ -120,7 +120,7 @@ If your project has a lockfile of npm, pnpm or Bun, a Linux server installs its 
 - **Install scripts don't run.** A package that builds or downloads something after its installation is there without that part.
 - **A `.pnpmfile.cjs` doesn't run.** If the lockfile was made with one, pnpm refuses the installation.
 
-If the installation fails, your command starts without the packages, and the output has a warning with the reason. Then install inside the command, with network access:
+If the installation fails, your command starts without the packages. The output includes a warning with the reason. If a public package needs network access or an install script, you can install it as part of your command:
 
 ```sh
 ck motor run --net -- 'pnpm install --frozen-lockfile && pnpm test'
@@ -128,14 +128,11 @@ ck motor run --net -- 'pnpm install --frozen-lockfile && pnpm test'
 
 ### Secrets and private registries
 
-Don't write a token into the command. It would stay in the history of your shell, in an agent's conversation, and with the job on the server. `--env` refuses names that look like a secret for the same reason. `ck motor run` has no way to send a secret.
+Remote Builds has no secure way to pass a registry token to a job. Run steps that need private registry credentials on your own computer. Don't put a token in the command: your shell, your agent and the server can all keep a copy.
 
-Your agents' builds can take along a file that Git ignores, such as an `.npmrc` with the token in it:
+Keep secrets out of the files you send, too. If you enable [`/allow_named_ignored_files`](#/allow_named_ignored_files), check the patterns in `.worktreeinclude` in your project's main folder. They can include files that Git ignores, such as `.npmrc`.
 
-1. Turn on [`/allow_named_ignored_files`](#/allow_named_ignored_files).
-2. List the file in `.worktreeinclude` in the project's main folder, one name or pattern on each line, as in a `.gitignore`.
-
-Files whose names look like a secret are left out all the same: `.env` and `.env.*`, keys such as `*.pem` and `*.key`, and every name with `token`, `secret` or `credential` in it. The file lies in the server's copy of your checkout until that copy is deleted, and a build with network access can send it anywhere. So use a token that can only read packages.
+The checks on `--env` and on ignored files look at names, not contents. A job can read the files it receives, and the server can keep them until it deletes its copy of the checkout.
 
 ### Get files back
 
