@@ -183,7 +183,7 @@ command_for() {
       python3 scripts/run-script-tests.py' ;;
     macos-clippy) printf '%s\n' '
       test "$(uname -s)" = Darwin
-      cargo clippy -p motor-runner -p motor-macvm -p motor-macagent -p motor-module -p motor-vm-helper --all-targets --locked -- -D warnings' ;;
+      cargo clippy -p motor-runner -p motor-macvm -p motor-macagent -p motor-module -p motor-host -p motor-vm-helper --all-targets --locked -- -D warnings' ;;
   esac
 }
 

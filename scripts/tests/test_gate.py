@@ -232,6 +232,15 @@ if os.environ.get('EXECUTE_REMOTE'):
               for probe in ("hyperv-spike", "hyperv-hvsock")),
         ])
 
+    def test_macos_clippy_checks_the_server_agent(self):
+        # Its log handling on a Mac compiles nowhere else.
+        self.tool("uname", "#!/bin/sh\necho Darwin\n")
+        result = self.run_gate("--lane", "macos-clippy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        [clippy] = [command for command in self.commands("cargo") if command[1] == "clippy"]
+        self.assertIn("motor-host", clippy)
+        self.assertIn("--all-targets", clippy)
+
     def test_serial_job_continues_after_a_failed_lane(self):
         result = self.run_gate("--serial", "--lane", "linux-lint", "--lane", "windows-clippy",
                                EXECUTE_REMOTE="1", FAIL_CARGO="check --workspace")
