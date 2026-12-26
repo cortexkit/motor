@@ -449,6 +449,61 @@ async fn a_job_in_line_outlasts_five_minutes_without_the_broker() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_job_in_line_outlasts_a_booking_that_the_broker_gave_up() {
+    let _clock = hold_clock();
+    for code in ["job_finished", "job_released"] {
+        let logs = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(logs.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let no_room = serde_json::json!({"error":"no_capacity"});
+        let (motor, id, job, _scratch) = job_in_line(&h, &logs, no_room, 3_600).await;
+        // The unanswered request got a server. Nobody used it for too long.
+        h.lease_replies
+            .lock()
+            .unwrap()
+            .push_back((409, serde_json::json!({"error":code}), ""));
+        h.broker.lock().unwrap().knobs.refusal = None;
+        tokio::time::advance(Duration::from_millis(1_001)).await;
+        until("the job's end without more waiting", || job.is_finished()).await;
+        let (terminal, _) = job.await.unwrap();
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+        assert_eq!(terminal.job_id, id);
+        let bodies = crate::motor::pinned_routing_tests::lease_bodies(&h);
+        assert_eq!(bodies.len(), 4);
+        for body in &bodies {
+            assert_eq!(body["queue_key"], serde_json::json!(id), "{code}");
+        }
+        for body in &bodies[..3] {
+            assert_eq!(body["job_id"], serde_json::json!(id), "{code}");
+        }
+        assert_ne!(bodies[3]["job_id"], serde_json::json!(id), "{code}");
+        // It cost the job none of its attempts at a server.
+        assert_eq!(motor.hosted_state(id).unwrap().placement_attempts, 1);
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+        assert!(logs.text().contains("the broker gave up the booking"));
+    }
+}
+
+#[tokio::test]
+async fn a_booking_that_ended_before_its_first_request_ends_the_job() {
+    let h = Harness::new(Behavior::Normal).await;
+    h.lease_replies.lock().unwrap().push_back((
+        409,
+        serde_json::json!({"error":"job_finished"}),
+        "",
+    ));
+    let scratch = Scratch::new();
+    let id = Uuid::now_v7();
+    let storage = stored(&scratch, id, h.route.clone());
+    let error = Client::new(h.route.clone())
+        .run(id, &Harness::request(&scratch.0), &storage)
+        .await
+        .err();
+    assert_eq!(error, Some(Error::Finished));
+    assert_eq!(h.lease_bodies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_outage_ends_a_job_in_line_only_with_its_queue_limit() {
     let _clock = hold_clock();
     for first in [

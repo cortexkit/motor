@@ -1498,6 +1498,8 @@ enum RebookCause<'a> {
     /// The booked machine could not be reached.
     Unreachable(&'a str),
     RunnerFull(&'a str),
+    /// The broker gave the booking up before anything was sent to its server.
+    GivenUp,
 }
 
 impl LeaseDeadline<'_> {
@@ -1564,6 +1566,8 @@ pub(crate) struct Client {
     /// is placed again.
     in_line: std::sync::atomic::AtomicBool,
     outage: std::sync::Mutex<Option<outage::Outage>>,
+    /// How often the broker was asked for the current booking.
+    lease_requests: std::sync::atomic::AtomicU32,
     probe_replies: Option<std::sync::Mutex<fence_probe::Replies>>,
     booking_open: Option<Arc<std::sync::Mutex<bool>>>,
     release_recovery: Option<Arc<dyn Fn(Uuid) + Send + Sync>>,
@@ -1588,6 +1592,7 @@ impl Client {
             wait_answers: std::sync::Mutex::new(WaitAnswers::default()),
             in_line: std::sync::atomic::AtomicBool::new(false),
             outage: std::sync::Mutex::new(None),
+            lease_requests: std::sync::atomic::AtomicU32::new(0),
             probe_replies: None,
             booking_open: None,
             release_recovery: None,
@@ -2499,6 +2504,28 @@ impl Client {
                         // A direct hosted test reports the broker's answer at
                         // once rather than waiting for capacity to appear.
                         Error::Capacity | Error::HostFull if hosted_test => return Err(error),
+                        // The broker had booked a server and its reply was lost.
+                        // The server heard nothing of the job, so the broker gave
+                        // the booking up. The job never started and waits on with
+                        // a new booking. A booking that was asked for only once
+                        // can't have been given up.
+                        Error::Finished | Error::Released
+                            if !state.run_sent()
+                                && self
+                                    .lease_requests
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    > 1 =>
+                        {
+                            self.rebook(
+                                id,
+                                &mut body,
+                                storage,
+                                true,
+                                Some(budget.saved()),
+                                RebookCause::GivenUp,
+                            )?;
+                            continue 'lease_requests;
+                        }
                         Error::Broker | Error::ReattachUnknown if attempt < 2 => continue,
                         error if error.replaceable() && attempt < 2 => continue,
                         error => return Err(error),
@@ -2906,6 +2933,10 @@ impl Client {
                         s.placement_attempts = s.placement_attempts.saturating_sub(1);
                     }
                 }
+                if matches!(cause, RebookCause::GivenUp) {
+                    // No server failed this job.
+                    s.placement_attempts = s.placement_attempts.saturating_sub(1);
+                }
                 s.lease_request = Some(body.clone());
                 s.lease_queue_key.clone_from(&body.queue_key);
                 if matches!(cause, RebookCause::Restart | RebookCause::CutUpload) {
@@ -2932,6 +2963,8 @@ impl Client {
                 s.replacement_hosts.clear();
             })
             .map_err(|_| Error::Broker)?;
+        self.lease_requests
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         drop(gate);
         if let Some(recover) = &self.release_recovery {
             recover(id);
@@ -2944,7 +2977,11 @@ impl Client {
                 host, "hosted machine unreachable; re-booking");
         } else {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
-                cause = if matches!(cause, RebookCause::CutUpload) { "cut upload" } else { "restart" },
+                cause = match cause {
+                    RebookCause::CutUpload => "cut upload",
+                    RebookCause::GivenUp => "the broker gave up the booking",
+                    _ => "restart",
+                },
                 "re-booking hosted job that never started");
         }
         Ok(())
@@ -3017,6 +3054,10 @@ impl Client {
                 .unwrap_or(request_bound)
                 .min(request_bound);
             let queue_known = self.queue_known();
+            if path == "/v1/leases" {
+                self.lease_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let request = self.post_authorized(path, body, bearer);
             tokio::pin!(request);
             // Disconnect is not rollback: the broker commits a reservation before
