@@ -160,7 +160,7 @@ class ImageTests(unittest.TestCase):
         self.versions = self.root / "versions.txt"
         self.versions.write_bytes((HERE / "versions.txt").read_bytes())
         self.runner = self.root / "runner"
-        self.runner.write_text('#!/bin/sh\ntest "$1" = print-hello || exit 42\nprintf \'%s\\n\' \'{"type":"hello","protocol_version":1}\'\n')
+        self.runner.write_text('#!/bin/sh\ntest "$*" = "print-job-hello linux-per-job" || exit 42\nprintf \'%s\\n\' \'{"type":"hello","protocol_version":1}\'\n')
         self.runner.chmod(0o755)
         self.calls = []
 

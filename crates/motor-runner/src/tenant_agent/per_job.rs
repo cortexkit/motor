@@ -129,7 +129,8 @@ pub(super) fn args() -> io::Result<RunnerArgs> {
         .map_err(|error| failure("job_vm_args_invalid", error))?;
     let mut args =
         RunnerArgs::read(Path::new(ARGS)).map_err(|error| failure("job_vm_args_invalid", error))?;
-    args.words.push("--per-job".into());
+    args.words
+        .push(motor_protocol::job_runner_profile::GUEST_FLAG.into());
     Ok(args)
 }
 

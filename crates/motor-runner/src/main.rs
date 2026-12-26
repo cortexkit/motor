@@ -94,6 +94,10 @@ async fn run(args: Vec<String>) -> io::Result<()> {
         let _ = init_stderr_logging();
         return motor_runner::serve_agent().await;
     }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "print-job-hello") {
+        return print_job_hello(&args[1..], io::stdout().lock());
+    }
     #[cfg(unix)]
     if args.first().is_some_and(|arg| arg == "seed-git") {
         println!("{}", motor_runner::seed_git(&args[1..])?);
@@ -455,6 +459,39 @@ fn check_javascript_setup(args: &[String]) -> io::Result<()> {
         "PASS runner JavaScript setup: bun.lock, package-lock.json and pnpm-lock.yaml installs"
     );
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn print_job_hello(args: &[String], mut output: impl Write) -> io::Result<()> {
+    use motor_protocol::job_runner_profile as profile;
+
+    if !matches!(args, [name] if name == profile::NAME) {
+        return Err(io::Error::other(format!(
+            "usage: motor-runner print-job-hello {}",
+            profile::NAME
+        )));
+    }
+    // The profile pins only capability options; account, disk and CPU settings
+    // come from the helper at boot and are not needed to answer Hello.
+    let mut config = Config::new("/nonexistent", "job-hello");
+    config.isolate_jobs = true;
+    let options = [
+        profile::BOOT_ROLE_ARGS,
+        profile::BOOT_RETURN_ARGS,
+        profile::GUEST_FLAG,
+    ];
+    configure_options(
+        &mut config,
+        options
+            .into_iter()
+            .flat_map(str::split_ascii_whitespace)
+            .map(str::to_owned),
+    )?;
+    serde_json::to_writer(
+        &mut output,
+        &motor_runner::runner_hello(&config, true, true, true),
+    )?;
+    writeln!(output)
 }
 
 fn default_config() -> io::Result<Config> {
@@ -1081,6 +1118,79 @@ mod metrics_cli_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn print_job_hello_matches_legacy_job_launch_options() {
+        let mut output = Vec::new();
+        super::print_job_hello(&["linux-per-job".into()], &mut output).unwrap();
+        let pinned: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(pinned["type"], "hello");
+        assert_eq!(pinned["return_paths"].as_bool(), Some(true));
+        assert_eq!(
+            pinned["return_chunked_max_bytes"].as_u64(),
+            Some(128 * 1024 * 1024)
+        );
+        assert!(pinned.get("default_branch_tip").is_none());
+
+        for (vcpu, cache, fixed_paths) in [(1, false, false), (16, true, true)] {
+            let mut config = motor_runner::Config::new("/nonexistent", "legacy-job");
+            config.isolate_jobs = true;
+            let mut options = vec![
+                "--backend".into(),
+                "host".into(),
+                "--tenant-vm".into(),
+                "--job-network".into(),
+                "veth".into(),
+                "--max-weight".into(),
+                vcpu.to_string(),
+                "--rustc-slots".into(),
+                vcpu.to_string(),
+                "--return-chunked-max-bytes".into(),
+                "134217728".into(),
+                "--return-budget-bytes".into(),
+                "2147483648".into(),
+                "--remote-cache".into(),
+                cache.to_string(),
+                "--per-job".into(),
+            ];
+            if fixed_paths {
+                options.extend(
+                    [
+                        "--account-subject",
+                        "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                        "--fixed-path-repository",
+                        "/repo/fixed",
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+            super::configure_options(&mut config, options.into_iter()).unwrap();
+            let live = serde_json::to_value(motor_runner::runner_hello(&config, true, true, true))
+                .unwrap();
+            assert_eq!(pinned, live);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn print_job_hello_accepts_only_the_named_profile() {
+        let command = "print-job-hello".to_owned();
+        assert!(super::run(vec![command.clone(), "linux-per-job".into()])
+            .await
+            .is_ok());
+        for args in [
+            vec![command.clone()],
+            vec![command.clone(), "tenant".into()],
+            vec![command, "linux-per-job".into(), "--remote-cache".into()],
+        ] {
+            assert!(super::run(args)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("usage: motor-runner print-job-hello"));
+        }
+    }
+
     #[test]
     fn writer_runtime_limit_defaults_to_ninety_minutes_and_rejects_zero() {
         let mut config = motor_runner::Config::new("unused-writer-limit-state", "main");

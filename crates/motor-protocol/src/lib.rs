@@ -6,6 +6,7 @@
 mod codec;
 mod create_only_probe;
 mod environment;
+pub mod job_runner_profile;
 pub mod logging;
 pub mod output_rewrite;
 pub mod runner_diagnostics;

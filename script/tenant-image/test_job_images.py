@@ -19,29 +19,12 @@ import job_images
 
 
 class JobImageTests(unittest.TestCase):
-    def test_pinned_hello_arguments_match_the_helpers_job_runner_arguments(self):
-        # The image pins the Hello its runner prints with these arguments; the
-        # booted runner gets the helper's. A drift would refuse every job.
-        helper = Path(__file__).resolve().parents[2] / "crates/motor-vm-helper/src/linux/job.rs"
-        source = " ".join(helper.read_text().split())
-        backend = " ".join(job_images.JOB_RUNNER_HELLO_ARGS[:3])
-        returns = " ".join(job_images.JOB_RUNNER_HELLO_ARGS[3:])
-        self.assertIn(f'"{backend} --job-network', source)
-        self.assertIn(returns, source)
-
-    def test_pinned_hello_arguments_include_the_flag_the_guest_adds_at_boot(self):
-        # The booted runner also gets the guest's own flag; the pinned Hello
-        # must be printed with it, or the per-job runner's Hello would not
-        # cover the pinned one.
-        guest = Path(__file__).resolve().parents[2] / "crates/motor-runner/src/tenant_agent/per_job.rs"
-        source = guest.read_text()
-        for flag in job_images.JOB_RUNNER_GUEST_ARGS:
-            self.assertIn(f'args.words.push("{flag}".into())', source)
+    def test_pinned_hello_uses_the_named_runner_profile(self):
         with mock.patch.object(job_images.subprocess, "run") as run:
             run.return_value.stdout = '{"type":"hello","protocol_version":1}'
             job_images.runner_hello(Path("/runner"))
-        self.assertEqual(run.call_args.args[0][-len(job_images.JOB_RUNNER_GUEST_ARGS):],
-                         list(job_images.JOB_RUNNER_GUEST_ARGS))
+        run.assert_called_once_with(["/runner", "print-job-hello", "linux-per-job"],
+                                    check=True, capture_output=True, text=True)
 
     def test_missing_installer_loader_refuses_build(self):
         with mock.patch.object(job_images.importlib.util, "spec_from_file_location", return_value=None):
@@ -254,9 +237,7 @@ class JobImageTests(unittest.TestCase):
         target.mkdir(parents=True)
         pinned_hello = {"type": "hello", "protocol_version": 1, "return_paths": True}
         runner = self.stage / "motor-runner"
-        # Like the real runner, refuse a return maximum given without a budget.
-        runner.write_text("#!/bin/sh\ntest \"$1\" = print-hello || exit 42\n"
-                          "case \"$*\" in *'--return-chunked-max-bytes 134217728 --return-budget-bytes 2147483648'*) ;; *) exit 43 ;; esac\n"
+        runner.write_text("#!/bin/sh\ntest \"$*\" = 'print-job-hello linux-per-job' || exit 42\n"
                           "printf '%s\\n' '" + json.dumps(pinned_hello) + "'\n")
         runner.chmod(0o755)
         manifest = job_images.publish(self.stage, target)
@@ -276,6 +257,12 @@ class JobImageTests(unittest.TestCase):
 
     def test_image_runner_hello_cannot_be_an_empty_placeholder(self):
         with mock.patch.object(job_images.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="{}")):
+            with self.assertRaisesRegex(ValueError, "valid pinned Hello"):
+                job_images.runner_hello(self.stage / "motor-runner")
+
+    def test_image_runner_hello_cannot_have_a_different_protocol_version(self):
+        reply = subprocess.CompletedProcess([], 0, stdout='{"type":"hello","protocol_version":2}')
+        with mock.patch.object(job_images.subprocess, "run", return_value=reply):
             with self.assertRaisesRegex(ValueError, "valid pinned Hello"):
                 job_images.runner_hello(self.stage / "motor-runner")
 

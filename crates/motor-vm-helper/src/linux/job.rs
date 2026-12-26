@@ -1655,14 +1655,16 @@ fn build_runner_args(
         ""
     };
     let mut text = format!(
-        "--backend host --tenant-vm --job-network veth --state-root /tenant/state \
+        "{role} --job-network veth --state-root /tenant/state \
          --max-weight {0} --rustc-slots {0} \
-         --return-chunked-max-bytes 134217728 --return-budget-bytes 2147483648 \
+         {returns} \
          --sccache-size-gib {cache} --free-space-floor-bytes {floor} \
          --free-space-eviction-bytes {eviction} {remote}\
          --workspace-root /Users --owned-workspace-root /Users \
          --workspace-root /home --owned-workspace-root /home",
-        start.vcpus
+        start.vcpus,
+        role = motor_protocol::job_runner_profile::BOOT_ROLE_ARGS,
+        returns = motor_protocol::job_runner_profile::BOOT_RETURN_ARGS,
     );
     if let Some((account, roots)) = fixed_paths.filter(|(_, roots)| !roots.is_empty()) {
         text.push_str(&format!(" --account-subject {account}"));
