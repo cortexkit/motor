@@ -3,8 +3,6 @@
 mod agent_route;
 #[cfg(test)]
 mod allocation_tests;
-#[cfg(feature = "bench-client")]
-pub mod benchmark;
 mod caller_paths;
 mod child_process;
 pub mod cli;

@@ -172,7 +172,6 @@ class UnreachableModulesTest(unittest.TestCase):
                 self.assertTrue(all(entry.is_file() for entry in inventory[crate].binaries))
                 self.assertEqual(inventory[crate].alias, crate.replace("-", "_"))
         self.assertIn((ROOT / "crates/motor-lease/src/bin/fake-broker.rs").resolve(), inventory["motor-lease"].binaries)
-        self.assertIn((ROOT / "scripts/bench-client.rs").resolve(), inventory["motor-module"].binaries)
 
     def test_test_only_wiring_is_rejected(self) -> None:
         test_only = self.run_gate(
