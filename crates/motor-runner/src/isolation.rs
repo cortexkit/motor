@@ -37,7 +37,7 @@ mod javascript_install;
 mod javascript_tools;
 pub(crate) use javascript_install::{
     is_package_cache, let_setup_read_tools, remove_store, setup_account,
-    Account as JavascriptAccount, JavascriptInstaller, TRASHED_CACHE,
+    Account as JavascriptAccount, JavascriptInstaller, CACHES, TRASHED_CACHE,
 };
 #[cfg(test)]
 pub(crate) use javascript_tools::ToolchainRole;

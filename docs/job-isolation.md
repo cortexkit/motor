@@ -195,6 +195,21 @@ and after a recovery of the disk, snapshots are checked as described above. Test
 `a_recovery_forgets_what_an_orderly_end_left`
 (`crates/motor-runner/src/tenant_agent/recovery.rs`).
 
+3.2.2. What a job's machine flushes reaches the memory of the server first. If the
+server loses power soon afterwards, files on an idle checkout disk can be damaged
+although their job ended in an orderly way. The runner therefore records on the
+disk in which boot of the server a job last used it. If the server has started
+again since, also after an orderly restart, the next job starts without the
+checkouts, build folders, Cargo sources and JavaScript packages of that disk, and
+its first build is a cold one. Sibling snapshots stay, because they are checked in
+full before use. Git mirrors stay as well: at its start the runner removes refs
+whose commit is missing, and a checkout has to match the caller's tree hash. The
+mirrors of private Git dependencies are only checked for the commits a job needs,
+not for every file. If the server doesn't say which boot it is in, everything
+stays. Test:
+`only_a_restarted_server_makes_a_disk_lose_its_checkouts_and_caches`
+(`crates/motor-runner/src/tenant_agent/paths.rs`).
+
 3.3. A job's files are created with umask `022`, whatever the runner's umask.
 Tests: `isolated_job_uses_022_umask_and_creates_755_directories_under_loose_parent`,
 `job_process_sets_022_umask_independently_of_daemon` (`platform.rs`).

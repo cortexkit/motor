@@ -11,6 +11,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
 };
+use uuid::Uuid;
 
 pub(super) struct Directory {
     file: File,
@@ -173,7 +174,12 @@ fn unsafe_path(path: &Path, reason: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("unsafe tenant path {}: {reason}", path.display()))
 }
 
+/// Names the server boot in which a job last used this disk. The runner's state
+/// folder holds it, which no job can reach.
+const SERVER_BOOT: &str = "server-boot.json";
+
 pub(super) struct DiskLayout {
+    tenant: Directory,
     pub(super) state: Directory,
     pub(super) runner: Directory,
     pub(super) cargo_bin: Directory,
@@ -251,6 +257,70 @@ impl DiskLayout {
         crate::clean_end::forget(&self.runner.fd_path()).map(drop)
     }
 
+    /// Sets aside what nobody checks before using it, if the server has started
+    /// again since a job last used this disk. A flush inside a job's machine
+    /// reaches the server's memory, so a power loss of the server can leave files
+    /// with the right size and date but without their contents, although the last
+    /// job ended in an orderly way.
+    ///
+    /// It has to run before anything is mounted over these folders. Without a
+    /// `boot` nothing is known and everything stays. A disk without the record is
+    /// new or was last used by an older runner, and starts to have one now.
+    pub(super) fn discard_after_server_restart(&self, boot: Option<&str>) -> io::Result<()> {
+        let Some(boot) = boot.map(str::trim).filter(|boot| !boot.is_empty()) else {
+            return Ok(());
+        };
+        let record = self.runner.fd_path().join(SERVER_BOOT);
+        match crate::storage::read_json::<String>(&record) {
+            Ok(last) if last == boot => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // The record itself may have lost its contents.
+            _ => {
+                tracing::info!("the server has started again since this disk was last used; discarding its checkouts and package caches");
+                self.set_unchecked_aside()?;
+            }
+        }
+        crate::storage::atomic_json_private(&record, &boot)
+    }
+
+    /// Moves the checkouts with their build folders, the package caches and the
+    /// built tools into the trash, which the runner empties while it works.
+    /// Sibling snapshots stay, because the runner checks them in full. So do the
+    /// Git mirrors: a checkout from one has to match the caller's tree hash.
+    fn set_unchecked_aside(&self) -> io::Result<()> {
+        let trash = self.runner.create("trash", 0o755)?;
+        let mut unchecked = vec![
+            self.tenant.fd_path().join("cargo-source-layers"),
+            self.runner.fd_path().join("js-installs"),
+            self.runner.fd_path().join(crate::isolation::CACHES),
+        ];
+        for root in &self.roots {
+            for entry in fs::read_dir(root.fd_path())? {
+                unchecked.push(entry?.path());
+            }
+        }
+        for entry in fs::read_dir(self.runner.fd_path())? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("prefrontal-build-slot"))
+            {
+                unchecked.push(entry.path());
+            }
+        }
+        for path in unchecked {
+            // This name makes the runner delete it as it deletes package caches,
+            // which works for any tree and without first repairing its access.
+            let name = format!("{}{}", crate::isolation::TRASHED_CACHE, Uuid::now_v7());
+            match fs::rename(&path, trash.fd_path().join(name)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        trash.file.sync_all()
+    }
+
     fn remove_history(&self, path: &Path) -> io::Result<()> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
@@ -281,6 +351,7 @@ pub(super) fn prepare_disk_layout(tenant: &Path, owner: u32) -> io::Result<DiskL
         .map(|root| roots.create(root.trim_start_matches('/'), 0o755))
         .collect::<io::Result<_>>()?;
     Ok(DiskLayout {
+        tenant,
         state,
         runner,
         cargo_bin,
@@ -498,6 +569,68 @@ mod job_layout_tests {
         assert_eq!(kept.sibling_commits["/home/sibling"], "sibling-pin");
         for name in preserved {
             assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn only_a_restarted_server_makes_a_disk_lose_its_checkouts_and_caches() {
+        let (_scratch, root) = tenant_root("motor-server-restart");
+        let layout = prepare_disk_layout(&root, uid()).unwrap();
+        let state = root.join("state/main");
+        let unchecked = [
+            "roots/home/u/project/target/debug/object",
+            "roots/Users/u/project/source",
+            "cargo-source-layers/registry/upper/cache/index/some.crate",
+            "cargo-source-layers/git/upper/db/head",
+            "state/main/js-installs/key/node_modules/package/index.js",
+            "state/main/js-manager-caches/key/store/file",
+            "state/main/prefrontal-build-slot-0123",
+        ];
+        let checked = [
+            "state/main/mirrors/repo/HEAD",
+            "state/main/git-deps/dependency/HEAD",
+            "state/main/catalog.json",
+        ];
+        let fill = || {
+            for name in unchecked.iter().chain(&checked) {
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, name).unwrap();
+            }
+        };
+        let trashed = || fs::read_dir(state.join("trash")).map_or(0, Iterator::count);
+        fill();
+        // Unknown, new to this disk, the same boot, and unknown again.
+        for boot in [None, Some("first"), Some("first\n"), None, Some("")] {
+            layout.discard_after_server_restart(boot).unwrap();
+            assert!(unchecked.iter().all(|name| root.join(name).exists()));
+        }
+        assert_eq!(trashed(), 0);
+        for (boot, damaged) in [("second", false), ("second", true)] {
+            fill();
+            if damaged {
+                // A power loss can empty the record as well.
+                fs::write(state.join(SERVER_BOOT), "").unwrap();
+            }
+            layout.discard_after_server_restart(Some(boot)).unwrap();
+            for name in unchecked {
+                assert!(!root.join(name).exists(), "{name}");
+            }
+            for name in checked {
+                assert_eq!(fs::read_to_string(root.join(name)).unwrap(), name);
+            }
+            // Two checkout folders, three caches and one tool.
+            assert_eq!(trashed(), 6);
+            for entry in fs::read_dir(state.join("trash")).unwrap() {
+                let path = entry.unwrap().path();
+                assert!(crate::isolation::is_package_cache(&state, &path));
+                crate::isolation::remove_store(&path).unwrap();
+            }
+            assert_eq!(trashed(), 0);
+            // The disk is trusted again for the rest of this boot.
+            fill();
+            layout.discard_after_server_restart(Some(boot)).unwrap();
+            assert!(unchecked.iter().all(|name| root.join(name).exists()));
         }
     }
 

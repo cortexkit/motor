@@ -698,6 +698,7 @@ fn initialize_tenant(request: TenantAgentRequest) -> io::Result<()> {
     }
     let layout = paths::prepare_disk_layout(Path::new("/tenant"), 0)?;
     layout.initialize_job_history(Path::new("/run/motor-job-state-initialized"), forked)?;
+    layout.discard_after_server_restart(host_boot_id.as_deref())?;
     cache_drive::install()?;
     mark_workspace_forked(
         Path::new(crate::engine::WORKSPACE_FORKED_MARKER),
