@@ -381,7 +381,9 @@ mod tests {
             git(&database, &["init", "-q", "--bare"]);
             let tree = git(&database, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
             for message in ["one", "two", "three"] {
-                let commit = git(&database, &["commit-tree", "-m", message, &tree]);
+                // The same message would give both databases the same commit.
+                let text = format!("{message} of {name}");
+                let commit = git(&database, &["commit-tree", "-m", &text, &tree]);
                 git(
                     &database,
                     &["update-ref", &format!("refs/heads/{message}"), &commit],

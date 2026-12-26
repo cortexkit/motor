@@ -358,7 +358,7 @@ async fn job_created_deep_repository_does_not_poison_next_snapshot() {
 #[test]
 fn a_checkout_that_owns_its_history_is_repacked_only_for_a_new_commit() {
     let f = Fixture::new();
-    let (head, head_tree) = commit(&f.main, "first\n");
+    let (head, head_tree) = commit(&f.main, "base\n");
     fs::write(f.main.join("edited"), "edited\n").unwrap();
     git(&f.main, &["add", "edited"]);
     let edited_tree = git(&f.main, &["write-tree"]);
