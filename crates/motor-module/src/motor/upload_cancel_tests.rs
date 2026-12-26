@@ -15,6 +15,8 @@ use std::sync::Mutex;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+mod payload_record_tests;
+
 struct NoVm;
 impl motor_host::helper::Control for NoVm {
     fn relay(&self, _: &str, _: u32) -> anyhow::Result<std::os::unix::net::UnixStream> {
@@ -60,6 +62,7 @@ impl motor_host::jobs::Resources for Resources {
 
 struct TrackedPipe {
     pipe: tokio::io::DuplexStream,
+    written: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
     shutdowns: Arc<AtomicUsize>,
 }
@@ -83,7 +86,11 @@ impl AsyncWrite for TrackedPipe {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.pipe).poll_write(cx, bytes)
+        let poll = Pin::new(&mut self.pipe).poll_write(cx, bytes);
+        if let Poll::Ready(Ok(n)) = &poll {
+            self.written.fetch_add(*n, Ordering::SeqCst);
+        }
+        poll
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.pipe).poll_flush(cx)
@@ -102,6 +109,8 @@ struct HostConnector {
     active: Arc<AtomicUsize>,
     shutdowns: Arc<AtomicUsize>,
     connects: AtomicUsize,
+    /// Bytes that the client wrote to all its connections.
+    written: Arc<AtomicUsize>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<anyhow::Result<()>>>>,
 }
 impl Connector for HostConnector {
@@ -124,6 +133,7 @@ impl Connector for HostConnector {
                 .push(tokio::spawn(serve(self.runtime.clone(), server)));
             let mut pipe = TrackedPipe {
                 pipe: client,
+                written: self.written.clone(),
                 active: self.active.clone(),
                 shutdowns: self.shutdowns.clone(),
             };
@@ -315,6 +325,7 @@ async fn queued_upload(length: u64) -> (QueuedUpload, Motor, Channel, Accepted) 
         active: Arc::new(AtomicUsize::new(0)),
         shutdowns: Arc::new(AtomicUsize::new(0)),
         connects: AtomicUsize::new(0),
+        written: Arc::new(AtomicUsize::new(0)),
         tasks: Mutex::new(Vec::new()),
     });
     let config = Config {

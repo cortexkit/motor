@@ -85,6 +85,12 @@ pub struct Motor {
     health_probes: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, health::Probe>>>,
     wsl: crate::wsl::Checks,
 }
+/// File bytes in one uploaded bundle chunk. A server can turn a chunk that came
+/// as a payload record into a JSON frame, so the limit for a frame counts for the
+/// chunk in base64 with its other fields, not only for the bytes sent here.
+const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const _: () = assert!(UPLOAD_CHUNK_BYTES.div_ceil(3) * 4 + 1024 <= motor_protocol::MAX_FRAME_BYTES);
+
 mod agent_run;
 pub(crate) mod builds;
 pub(crate) mod cancel_any;
@@ -1985,7 +1991,7 @@ impl Motor {
                 tokio::fs::File::open(snapshots.spool.0.join(format!("bundle-{}", bundle.index)))
                     .await?;
             let mut offset = 0;
-            let mut bytes = vec![0; 65536];
+            let mut bytes = vec![0; UPLOAD_CHUNK_BYTES];
             loop {
                 // Without a result owner, a separate cancel delivery may
                 // already be in flight; keep the upload connection open to

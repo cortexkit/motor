@@ -71,7 +71,8 @@ impl Connector for InstanceConnector {
 // Boxing decoded frames allocates for every message and makes each consumer
 // unpack a wrapper before it can handle the protocol variant.
 pub(crate) use motor_protocol::DecodedFrame as Incoming;
-type WriteRequest = (Frame, oneshot::Sender<io::Result<()>>);
+/// A frame, whether the peer reads payload records, and where the result goes.
+type WriteRequest = (Frame, bool, oneshot::Sender<io::Result<()>>);
 
 pub(crate) struct Channel {
     pub return_paths: bool,
@@ -82,6 +83,9 @@ pub(crate) struct Channel {
     pub sibling_paths: bool,
     /// The runner's Hello advertised Git dependency bundles with prerequisites.
     pub dependency_deltas: bool,
+    /// The Hello on this connection said that its peer reads payload records, so
+    /// file chunks go out as those. An older peer would drop the connection.
+    pub payload_records: bool,
     pub platforms: Vec<String>,
     tx: mpsc::Sender<WriteRequest>,
     rx: mpsc::Receiver<io::Result<Incoming>>,
@@ -282,7 +286,8 @@ impl Channel {
                 queue_move: false,
                 sibling_paths: false,
                 dependency_deltas: false,
-                payload_records: false,
+                // Every connection's reader below accepts payload records.
+                payload_records: true,
                 protocol_version: PROTOCOL_VERSION,
                 started: true,
                 default_branch_tip: false,
@@ -321,6 +326,7 @@ impl Channel {
                     return_chunked_max_bytes,
                     sibling_paths,
                     dependency_deltas,
+                    payload_records,
                     ..
                 } => {
                     let mut channel = Self::new(pipe);
@@ -332,6 +338,7 @@ impl Channel {
                         .unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
                     channel.sibling_paths = sibling_paths;
                     channel.dependency_deltas = dependency_deltas;
+                    channel.payload_records = payload_records;
                     channel.enable_heartbeats();
                     return Ok(channel);
                 }
@@ -400,7 +407,7 @@ impl Channel {
                     advance(&mut attempt, UnreachableStep::HelloSend);
                     let mut channel = Self::new(pipe);
                     channel
-                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, dependency_deltas: false, payload_records: false, protocol_version: PROTOCOL_VERSION,
+                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, dependency_deltas: false, payload_records: true, protocol_version: PROTOCOL_VERSION,
                         started: true,
                         default_branch_tip: false,
                         gate_jobs: true,
@@ -414,7 +421,7 @@ impl Channel {
                     match channel.next().await.map_err(|error| {
                         AttemptFailure::Step(UnreachableStep::HelloRecv, error.to_string())
                     })? {
-                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, dependency_deltas, .. })
+                        Incoming::Frame(Frame::Hello { protocol_version, platforms, gate_jobs, return_paths, return_chunked, return_chunked_max_bytes, sibling_paths, dependency_deltas, payload_records, .. })
                             if protocol_version == PROTOCOL_VERSION =>
                         {
                             channel.platforms = platforms;
@@ -424,6 +431,7 @@ impl Channel {
                             channel.return_chunked_max_bytes = return_chunked_max_bytes.unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
                             channel.sibling_paths = sibling_paths;
                             channel.dependency_deltas = dependency_deltas;
+                            channel.payload_records = payload_records;
                             channel.enable_heartbeats();
                             tracing::info!(job_or_workspace_id = %id, elapsed_ms = started.elapsed().as_millis() as u64, "runner handshake complete");
                             Ok(channel)
@@ -560,9 +568,9 @@ impl Channel {
                 Duration::from_secs(1),
             );
             loop {
-                let (mut frame, ack) = tokio::select! {
-                    request = writes.recv() => match request { Some((f, a)) => (f, Some(a)), None => break },
-                    _ = heartbeat.tick(), if *heartbeat_state.borrow() => (Frame::Heartbeat { queue_wait_ms: None, queue_status: None, setup: None }, None),
+                let (mut frame, payload_records, ack) = tokio::select! {
+                    request = writes.recv() => match request { Some((f, p, a)) => (f, p, Some(a)), None => break },
+                    _ = heartbeat.tick(), if *heartbeat_state.borrow() => (Frame::Heartbeat { queue_wait_ms: None, queue_status: None, setup: None }, false, None),
                     changed = heartbeat_state.changed() => {
                         if changed.is_err() {
                             break;
@@ -571,7 +579,15 @@ impl Channel {
                     }
                 };
                 let result = match caller.outgoing(&mut frame) {
-                    Ok(()) => write_active_with_peer(&mut write, &frame, Some(&last_frame)).await,
+                    Ok(()) => {
+                        write_active_with_peer(
+                            &mut write,
+                            &frame,
+                            payload_records,
+                            Some(&last_frame),
+                        )
+                        .await
+                    }
                     Err(error) => Err(error),
                 };
                 let failed = result.is_err();
@@ -591,6 +607,7 @@ impl Channel {
             return_chunked_max_bytes: motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP,
             sibling_paths: false,
             dependency_deltas: false,
+            payload_records: false,
             platforms: Vec::new(),
             tx,
             rx,
@@ -605,7 +622,7 @@ impl Channel {
     pub async fn send(&self, frame: Frame) -> io::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send((frame, tx))
+            .send((frame, self.payload_records, tx))
             .await
             .map_err(|_| io::Error::other("channel detached"))?;
         rx.await.map_err(|_| io::Error::other("channel detached"))?
@@ -627,9 +644,10 @@ impl Channel {
         mut progress: impl FnMut(&Incoming),
     ) -> io::Result<()> {
         let tx = self.tx.clone();
+        let payload_records = self.payload_records;
         let sending = async move {
             let (ack, received) = oneshot::channel();
-            tx.send((frame, ack))
+            tx.send((frame, payload_records, ack))
                 .await
                 .map_err(|_| io::Error::other("channel detached"))?;
             received
@@ -675,6 +693,10 @@ impl Channel {
 #[cfg(test)]
 #[path = "transport_retry_tests.rs"]
 mod transport_retry_tests;
+
+#[cfg(test)]
+#[path = "transport_payload_tests.rs"]
+mod transport_payload_tests;
 
 #[cfg(test)]
 mod hello_tests {
@@ -1059,16 +1081,23 @@ async fn read_exact_active<R: AsyncRead + Unpin>(
 }
 #[cfg(test)]
 async fn write_active<W: AsyncWrite + Unpin>(write: &mut W, frame: &Frame) -> io::Result<()> {
-    write_active_with_peer(write, frame, None).await
+    write_active_with_peer(write, frame, false, None).await
 }
 
+/// `payload_records` says that the peer reads file chunks as payload records.
 async fn write_active_with_peer<W: AsyncWrite + Unpin>(
     write: &mut W,
     frame: &Frame,
+    payload_records: bool,
     peer: Option<&watch::Receiver<tokio::time::Instant>>,
 ) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    motor_protocol::write_frame(&mut bytes, frame)?;
+    let bytes = if payload_records && matches!(frame, Frame::BundleChunk { .. }) {
+        motor_protocol::encode_payload_record(frame)?
+    } else {
+        let mut bytes = Vec::new();
+        motor_protocol::write_frame(&mut bytes, frame)?;
+        bytes
+    };
     let mut offset = 0;
     while offset < bytes.len() {
         let n = wait_write_active(write.write(&bytes[offset..]), peer, "write inactivity").await?;
@@ -1157,6 +1186,7 @@ mod transfer_io_tests {
                 queue_status: None,
                 setup: None,
             },
+            false,
             Some(&peer),
         )
         .await
@@ -1179,7 +1209,7 @@ mod transfer_io_tests {
             queue_status: None,
             setup: None,
         };
-        write_active_with_peer(&mut write, &frame, Some(&peer))
+        write_active_with_peer(&mut write, &frame, false, Some(&peer))
             .await
             .unwrap();
         assert!(matches!(
@@ -1207,6 +1237,7 @@ mod transfer_io_tests {
                 queue_status: None,
                 setup: None,
             },
+            false,
             Some(&peer),
         )
         .await
