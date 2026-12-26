@@ -62,7 +62,11 @@ impl Client {
     pub(super) fn append_outage(&self, error: Error, detail: &mut String) {
         if let Some(outage) = self.outage.lock().unwrap().filter(|_| is_outage(error)) {
             let since = wait_hint::utc_since(outage.since_ms, crate::storage::now_ms());
-            detail.push_str(&format!("; can't be reached since {since}"));
+            let who = match error {
+                Error::AccountTransient(_) => "the account service ",
+                _ => "",
+            };
+            detail.push_str(&format!("; {who}can't be reached since {since}"));
         }
     }
 

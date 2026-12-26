@@ -1397,8 +1397,9 @@ impl WaitAnswers {
     fn observe(&mut self, error: Error) {
         let answer = match error {
             Error::HostFull | Error::Capacity => Error::NoCapacity(HOST_FULL_RETRY_MS),
-            // A fence is not a new placement or transport answer.
-            Error::ReplacePending(_) => {
+            // The old host's withdrawal isn't a new answer to the wait, and the account
+            // service says nothing about the broker.
+            Error::ReplacePending(_) | Error::AccountTransient(_) => {
                 self.last_response = Some(error);
                 return;
             }

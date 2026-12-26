@@ -232,3 +232,43 @@ async fn account_outage_after_broker_wait_retries_the_bearer() {
         vec![("/v1/leases".into(), serde_json::json!({"job": "fixture"})); 2]
     );
 }
+
+#[tokio::test]
+async fn a_resumed_job_that_gets_no_token_names_the_account_service_at_the_end() {
+    let h = Harness::new(Behavior::Normal).await;
+    let scratch = Scratch::new();
+    let id = Uuid::now_v7();
+    let storage = stored(&scratch, id, h.route.clone());
+    let (channel, _) = Client::new(h.route.clone())
+        .run(id, &Harness::request(&scratch.0), &storage)
+        .await
+        .unwrap();
+    drop(channel);
+    // ck-motor starts again and has to release that booking first.
+    let route = HostedJobState {
+        token_source: BrokerTokenSource::CkAccount,
+        ..storage.job(id).unwrap().hosted.unwrap()
+    };
+    let vault = FakeVault::new(
+        (0..64)
+            .map(|_| Err(io::Error::other("account service unavailable")))
+            .collect(),
+    );
+    let client = Client::new(route).with_account_tokens(Some(vault.client()));
+    let limit = Duration::from_millis(500);
+    assert!(
+        time::timeout(limit, client.rebook_when_answered(id, &storage, None))
+            .await
+            .is_err(),
+        "the queue-wait limit has to end the wait"
+    );
+    let detail = client.queue_wait_expiry_detail(None).unwrap();
+    assert!(
+        detail.starts_with("hosted_account_transient; queue wait expired"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("; the account service can't be reached since "),
+        "{detail}"
+    );
+}

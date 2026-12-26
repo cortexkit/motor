@@ -215,7 +215,8 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   during the outage, also if it stood still for a busy checkout before, and the end
   of the limit ends the job as `unreachable`. Meanwhile the wait text is
   `CortexKit (can't be reached since HH:MM UTC)`, which `ck motor run` prints too,
-  and the final detail names the same time. If the broker had booked a server and its reply was lost, it gives the
+  and the final detail names the same time, and the account service if that gave no
+  answer. If the broker had booked a server and its reply was lost, it gives the
   booking up after a while, because the server heard nothing of the job. The job
   then gets a new booking under the same queue key, and that doesn't count as a
   failed attempt at a server. Tests:
@@ -224,6 +225,8 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   `an_outage_ends_a_job_in_line_only_with_its_queue_limit`,
   `broker_500_outage_exhausts_sixty_second_bound`
   (`crates/motor-module/src/hosted/tests/broker_outage.rs`),
+  `a_resumed_job_that_gets_no_token_names_the_account_service_at_the_end`
+  (`crates/motor-module/src/hosted/tests/account_outage.rs`),
   `run_shows_an_outage_and_afterwards_the_wait_for_a_server_again`
   (`crates/motor-module/src/cli/queue_tests.rs`).
 - A granted server that can't be reached, for example because its agent restarts,
