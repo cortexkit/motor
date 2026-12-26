@@ -21,7 +21,7 @@ pub(crate) fn workspace_hashes(salt: &[u8; 32], path: &str) -> Hashes {
 }
 
 /// Only the Linux servers keep several copies of a checkout. A macOS or Windows
-/// machine has one, under the first hash, and says nothing about theirs.
+/// machine keeps one, under the first hash, so its jobs occupy no Linux copy.
 fn has_copies(body: &LeaseRequest) -> bool {
     body.platform == "linux-x64"
 }
