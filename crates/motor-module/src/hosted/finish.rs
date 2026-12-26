@@ -221,16 +221,21 @@ impl Client {
         tracing::info!(job_id = %id, outcome = %body.outcome, run_ms = body.run_ms,
             http_status = status, "Boat finish replied");
         if status != 200 {
-            let code = reply
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("error")
-                        .and_then(|code| code.as_str())
-                        .map(crate::diagnostics::detail_tail)
-                });
+            let answer = match reply.json::<serde_json::Value>().await {
+                // Half an answer must not end the booking as refused.
+                Err(error) if super::broker_reply_lost(&error) => {
+                    *self.broker_failure.lock().unwrap() =
+                        Some(format!("HTTP {status}, lost finish response: {error}"));
+                    return Err(Error::BrokerTransport);
+                }
+                answer => answer,
+            };
+            let code = answer.ok().and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(|code| code.as_str())
+                    .map(crate::diagnostics::detail_tail)
+            });
             *self.broker_failure.lock().unwrap() =
                 Some(format!("HTTP {status}, broker_code={code:?}"));
             if !matches!(status, 400 | 404 | 409) {
@@ -245,7 +250,7 @@ impl Client {
         let reply: FinishReply = reply.json().await.map_err(|error| {
             *self.broker_failure.lock().unwrap() =
                 Some(format!("HTTP {status}, invalid finish response: {error}"));
-            Error::Broker
+            super::broker_reply_error(error)
         })?;
         if reply.job_id != id.to_string()
             || reply

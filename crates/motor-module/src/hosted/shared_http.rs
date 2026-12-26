@@ -45,7 +45,8 @@ fn client_via(broker_url: &str, proxy: Option<String>) -> reqwest::Client {
 mod tests {
     use super::*;
     use crate::{
-        hosted::{Client, HostedJobState},
+        config::BrokerTokenSource,
+        hosted::{Client, Error, HostedJobState, LeaseDeadline},
         Config,
     };
     use std::sync::Arc;
@@ -57,19 +58,28 @@ mod tests {
     /// An HTTP server that keeps its connections open.
     struct Server {
         url: String,
-        /// The first line and the credentials of the requests of each connection.
+        /// The first line, the credentials and the body of the requests of each
+        /// connection.
         connections: Arc<Mutex<Vec<Vec<String>>>>,
+        /// What the server writes before it closes the first connection on which
+        /// a second request arrives. That happens only once.
+        cut: Arc<Mutex<Option<&'static str>>>,
     }
 
     impl Server {
         async fn new() -> Self {
+            Self::with_cut(None).await
+        }
+
+        async fn with_cut(cut: Option<&'static str>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let connections = Arc::new(Mutex::new(Vec::new()));
-            let seen = connections.clone();
+            let cut = Arc::new(Mutex::new(cut));
+            let (seen, cut_once) = (connections.clone(), cut.clone());
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
-                    let seen = seen.clone();
+                    let (seen, cut_once) = (seen.clone(), cut_once.clone());
                     let number = {
                         let mut seen = seen.lock().unwrap();
                         seen.push(Vec::new());
@@ -99,14 +109,32 @@ mod tests {
                             }
                             let mut body = vec![0; length];
                             stream.read_exact(&mut body).await.unwrap();
-                            seen.lock().unwrap()[number].push(request);
+                            request.push_str(std::str::from_utf8(&body).unwrap());
+                            let reused = {
+                                let mut seen = seen.lock().unwrap();
+                                seen[number].push(request);
+                                seen[number].len() > 1
+                            };
+                            let part = if reused {
+                                cut_once.lock().unwrap().take()
+                            } else {
+                                None
+                            };
+                            if let Some(part) = part {
+                                stream.write_all(part.as_bytes()).await.unwrap();
+                                return;
+                            }
                             let reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
                             stream.write_all(reply.as_bytes()).await.unwrap();
                         }
                     });
                 }
             });
-            Self { url, connections }
+            Self {
+                url,
+                connections,
+                cut,
+            }
         }
 
         fn requests(&self) -> Vec<Vec<String>> {
@@ -168,6 +196,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reply_lost_on_a_kept_connection_is_asked_for_again() {
+        std::env::set_var("MOTOR_FAKE_BROKER_TOKEN", "hosted-test-bearer");
+        for part in ["", "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{"] {
+            let broker = Server::with_cut(Some(part)).await;
+            let config = Config {
+                broker_url: Some(broker.url.clone()),
+                broker_token_source: BrokerTokenSource::Fake,
+                ..Config::default()
+            };
+            let started = tokio::time::Instant::now();
+            // Every job gets its answer, also the one whose connection breaks.
+            for number in 0.. {
+                let reply: serde_json::Value = Client::new(HostedJobState::new(&config))
+                    .post_ready_authorized(
+                        "/v1/leases",
+                        &serde_json::json!({"job": number}),
+                        "hosted-test-bearer".into(),
+                        LeaseDeadline::Fixed(started + Duration::from_secs(30)),
+                        Error::Broker,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reply, serde_json::json!({}));
+                if broker.cut.lock().unwrap().is_none() {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // The last job asked twice for exactly the same.
+            let requests: Vec<_> = broker.requests().concat();
+            let last = requests
+                .iter()
+                .max_by_key(|request| requests.iter().filter(|other| other == request).count())
+                .unwrap();
+            let repeats = requests.iter().filter(|request| *request == last).count();
+            assert_eq!(repeats, 2, "{requests:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_changed_proxy_setting_takes_a_new_connection_through_it() {
         let (broker, proxy) = (Server::new().await, Server::new().await);
         let address = &format!("{}/v1/leases", broker.url);
@@ -186,10 +255,10 @@ mod tests {
         assert_eq!(broker.requests().len(), 2);
         // Through a proxy the request names the whole address.
         for request in proxy.requests().iter().flatten() {
-            assert_eq!(*request, format!("POST {address} HTTP/1.1\n"));
+            assert_eq!(*request, format!("POST {address} HTTP/1.1\n{{}}"));
         }
         for request in broker.requests().iter().flatten() {
-            assert_eq!(request, "POST /v1/leases HTTP/1.1\n");
+            assert_eq!(request, "POST /v1/leases HTTP/1.1\n{}");
         }
     }
 }

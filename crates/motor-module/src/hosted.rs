@@ -1771,11 +1771,7 @@ impl Client {
                     timeout = error.is_timeout(),
                     "hosted broker request failed"
                 );
-                if error.is_connect() || error.is_timeout() {
-                    Error::BrokerTransport
-                } else {
-                    Error::Broker
-                }
+                broker_reply_error(error)
             })?;
         tracing::info!(
             path,
@@ -1823,7 +1819,7 @@ impl Client {
             self.report_project_order(ProjectOrder::default());
             self.report_account_limit(None);
             self.report_queue(None);
-            let provisioning: ProvisioningReply = reply.json().await.map_err(broker_body_error)?;
+            let provisioning: ProvisioningReply = reply.json().await.map_err(broker_reply_error)?;
             return if provisioning.status == "provisioning" {
                 Err(Error::Provisioning(provisioning.retry_after_ms))
             } else {
@@ -1839,7 +1835,15 @@ impl Client {
                 .and_then(|v| v.parse::<u64>().ok())
                 .map(|seconds| seconds.saturating_mul(1000))
                 .unwrap_or(MIN_PROVISIONING_RETRY_MS);
-            let code = reply.json::<serde_json::Value>().await.ok();
+            let code = match reply.json::<serde_json::Value>().await {
+                Ok(code) => Some(code),
+                Err(error) if broker_reply_lost(&error) => {
+                    *self.broker_failure.lock().unwrap() =
+                        Some(format!("HTTP {status}, lost reply: {error}"));
+                    return Err(Error::BrokerTransport);
+                }
+                Err(_) => None,
+            };
             self.observe_probe_error(path, code.as_ref());
             let broker_code = code
                 .as_ref()
@@ -2013,7 +2017,7 @@ impl Client {
         reply.json().await.map_err(|error| {
             *self.broker_failure.lock().unwrap() =
                 Some(format!("invalid broker response: {error}"));
-            broker_body_error(error)
+            broker_reply_error(error)
         })
     }
     /// Changes the hint of a job for a Linux server, or of one for a macOS or
@@ -2802,7 +2806,7 @@ impl Client {
     /// When the deadline passes first, the request in flight is dropped and
     /// the last definite placement or transport answer is returned. Replacement
     /// fences preserve that answer; before any answer, `cut_off` describes the
-    /// caller's own wait. Connection failures, timeouts, and transient broker
+    /// caller's own wait. Connection failures, lost replies, and transient broker
     /// server errors retry the same body for at most one minute, bounded by the
     /// remaining queue wait.
     async fn post_ready_authorized<T: Serialize, R: serde::de::DeserializeOwned>(
@@ -3057,8 +3061,16 @@ fn broker_transport_reply(path: &str, status: u16, code: Option<&str>) -> bool {
                 )))
 }
 
-fn broker_body_error(error: reqwest::Error) -> Error {
-    if error.is_timeout() {
+/// Whether the broker's answer didn't arrive, or only a part of it. The broker
+/// may have acted already, so only the same request may follow. A connection that
+/// is kept from the job before can break unnoticed, while the computer sleeps or
+/// changes its network, and then fails only after the request was written.
+fn broker_reply_lost(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+}
+
+fn broker_reply_error(error: reqwest::Error) -> Error {
+    if broker_reply_lost(&error) {
         Error::BrokerTransport
     } else {
         Error::Broker

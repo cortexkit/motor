@@ -38,7 +38,10 @@ impl Client {
                 error => FirstError::SignIn(error),
             })?;
         let status = reply.status().as_u16();
-        let body = reply.json::<Value>().await.unwrap_or_default();
+        let body = match reply.json::<Value>().await {
+            Err(error) if super::broker_reply_lost(&error) => return Err(FirstError::Unreachable),
+            body => body.unwrap_or_default(),
+        };
         match (status, body["error"].as_str()) {
             (200, _) if body["result"] == "first" => body["ahead_of"]
                 .as_u64()
