@@ -225,6 +225,24 @@ fn pin(path: &Path) -> io::Result<File> {
         .write(true)
         .open(path.with_extension("pin"))
 }
+fn replace_recency(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // The publication lock serializes writers. The counter and each sidecar
+    // have different stems, and the .tmp suffix keeps them out of blob scans.
+    let temporary = path.with_extension("tmp");
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(bytes)?;
+    drop(file);
+    // No disk flush is needed: after a power cut an empty counter triggers
+    // one recount, and an empty .used file only makes that blob evict earlier.
+    fs::rename(temporary, path)
+}
 fn touch(root: &Path, path: &Path) -> io::Result<()> {
     let counter = root.join("access-counter");
     let previous = match fs::read_to_string(&counter)
@@ -247,9 +265,9 @@ fn touch(root: &Path, path: &Path) -> io::Result<()> {
         .checked_add(1)
         .ok_or_else(|| io::Error::other("Bun access counter exhausted"))?
         .to_string();
-    // Publish the counter first: an interruption can skip a value but cannot reuse it.
-    crate::storage::atomic_bytes(&counter, next.as_bytes(), true)?;
-    crate::storage::atomic_bytes(&path.with_extension("used"), next.as_bytes(), true)
+    // Stopping between the renames can skip a value but cannot reuse it.
+    replace_recency(&counter, next.as_bytes())?;
+    replace_recency(&path.with_extension("used"), next.as_bytes())
 }
 fn blobs(root: &Path, output: &mut Vec<(u64, PathBuf, u64)>) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
