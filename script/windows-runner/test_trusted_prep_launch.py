@@ -147,14 +147,14 @@ class TrustedPrepDiagnosticTests(unittest.TestCase):
     def test_unsupported_repository_sources_are_refused_before_registry_fetch(self):
         execute_body = self.prepare.split("pub(crate) fn execute_with_registry(", 1)[1].split("\n}", 1)[0]
         self.assertLess(
-            execute_body.index("cargo_selection::select(&plan, &roots, &members, &regular_files, false)?"),
+            execute_body.index("cargo_selection::select(&plan, &roots, &members, &regular_files)?"),
             execute_body.index("prepare_registry("),
         )
         select_body = self.cargo_selection.split("pub(super) fn select(", 1)[1].split("\n}", 1)[0]
-        self.assertCodeIn("select_with_warning(plan, roots, members, regular, networked_fetch,", select_body)
+        self.assertCodeIn("select_with_warning(plan, roots, members, regular,", select_body)
         strict_scope = self.cargo_selection.split("let (strict, strict_roots) =", 1)[1].split("let mut optional", 1)[0]
-        self.assertCodeIn("if !networked_fetch { validate_configs(&root, &cwd)?; }", strict_scope)
-        self.assertCodeIn("for dir in &strict_roots { if !networked_fetch { validate_configs(&root, dir)?; }", strict_scope)
+        self.assertCodeIn("validate_configs(&root, &cwd)?;", strict_scope)
+        self.assertCodeIn("for dir in &strict_roots { validate_configs(&root, dir)?;", strict_scope)
         validate_configs = self.cargo_selection.split("pub(super) fn validate_configs(", 1)[1].split("\n}", 1)[0]
         self.assertCodeIn('for key in ["source", "registry", "registries"]', validate_configs)
         self.assertCodeIn('return Err(invalid(format!("unsupported repository Cargo {key} configuration', validate_configs)
