@@ -26,6 +26,7 @@ impl Runtime {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn remote_cache_write_blocked(&self) -> bool {
         self.host
             .lock()

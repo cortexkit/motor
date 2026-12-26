@@ -177,14 +177,6 @@ pub(crate) fn update_refs(path: &Path, references: &[(String, String)]) -> io::R
     }
 }
 
-pub(crate) fn blob(path: &Path, revision: &str) -> io::Result<Vec<u8>> {
-    let output = output(git_command(path).args(["show", revision]))?;
-    if !output.status.success() {
-        return Err(invalid(String::from_utf8_lossy(&output.stderr)));
-    }
-    Ok(output.stdout)
-}
-
 /// Copies the objects a checkout borrows from the mirror into the checkout, so
 /// that Git works in a job, which can't read the mirror. A checkout that borrows
 /// nothing is left alone: `git repack` goes through its whole history.

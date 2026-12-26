@@ -256,6 +256,13 @@ enum Existing {
 }
 
 impl SnapshotStore {
+    pub(crate) fn new(passed_on: Option<String>) -> Self {
+        Self {
+            passed_on,
+            ..Self::default()
+        }
+    }
+
     /// Names the time in which no published snapshot can have lost contents.
     /// It normally is one boot of the machine: a crash ends it, a restart of the
     /// runner doesn't. A machine that ended after flushing its disk passes its

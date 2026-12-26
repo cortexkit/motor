@@ -855,9 +855,8 @@ impl Config {
             return self.macos_runtime.cleanup_pending(id);
         }
         #[cfg(any(windows, test))]
-        if self.windows_runtime.cleanup_pending(id) {
-            return true;
-        }
+        return self.windows_runtime.cleanup_pending(id);
+        #[cfg(not(any(windows, test)))]
         false
     }
     fn backend_degraded(&self) -> bool {
@@ -2343,10 +2342,7 @@ impl Runner {
                 config,
                 backend,
                 trees,
-                snapshots: crate::sibling_snapshots::store::SnapshotStore {
-                    passed_on: clean_end,
-                    ..Default::default()
-                },
+                snapshots: crate::sibling_snapshots::store::SnapshotStore::new(clean_end),
                 inner: crate::state_lock::StateLock::new(Inner {
                     workspace_forked: None,
                     #[cfg(target_os = "linux")]
@@ -3137,6 +3133,7 @@ impl Runner {
     /// Save the catalog now, with the state lock held. Callers that can
     /// release the lock first take a `catalog_snapshot` under it and pass
     /// that to `write_catalog` afterwards instead.
+    #[cfg(any(unix, test))]
     fn catalog(&self, inner: &Inner) -> io::Result<()> {
         self.write_catalog(self.catalog_snapshot(inner)?)
     }

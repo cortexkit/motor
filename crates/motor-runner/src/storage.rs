@@ -414,6 +414,7 @@ impl Job {
             &self.cpus
         }
     }
+    #[cfg(any(windows, test))]
     pub fn key(&self) -> &str {
         crate::caller_path::job_key(self)
     }

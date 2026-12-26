@@ -241,10 +241,10 @@ pub(super) fn unconverted_files(
     }
     Ok(files
         .into_iter()
-        .zip(fields.chunks_exact(ATTRIBUTES.len() * 3))
+        .zip(fields.as_chunks::<{ ATTRIBUTES.len() * 3 }>().0)
         .zip(sizes)
         .filter(|((index, fields), _)| {
-            fields.chunks_exact(3).all(|field| {
+            fields.as_chunks::<3>().0.iter().all(|field| {
                 field[0] == entries[*index].0.as_os_str().as_encoded_bytes()
                     && matches!(field[2], b"unspecified" | b"unset")
             })
@@ -276,7 +276,7 @@ fn snapshot_contents(objects: &Path, blobs: &[(&str, u64)]) -> io::Result<Vec<u8
 /// Take the first blob off the output of [`snapshot_contents`], if it is `blob`.
 fn take_content<'a>(contents: &mut &'a [u8], blob: &str, size: u64) -> Option<&'a [u8]> {
     let size = usize::try_from(size).ok()?;
-    let all: &'a [u8] = *contents;
+    let all: &'a [u8] = contents;
     let rest = all.strip_prefix(format!("{blob} {size}\n").as_bytes())?;
     let content = rest.get(..size)?;
     *contents = rest[size..].strip_prefix(b"\n")?;

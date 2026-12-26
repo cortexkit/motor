@@ -125,9 +125,6 @@ impl FakeStore {
     pub(crate) fn delay(&self, delay: Option<Duration>) {
         self.set(|knobs| knobs.respond_after = delay);
     }
-    pub(crate) fn clear(&self) {
-        self.objects.lock().unwrap().clear();
-    }
     fn set(&self, change: impl FnOnce(&mut Knobs)) {
         change(&mut self.knobs.lock().unwrap());
     }

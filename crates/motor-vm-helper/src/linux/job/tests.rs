@@ -621,7 +621,12 @@ fn fixed_path_validation_worst_case_bounds_real_job_boot_lines() {
 fn runner_policy_scales_with_the_disk_and_fits_the_boot_line() {
     for (disk, cache_gib, floor, eviction) in [
         (4 << 30, 1, 429_496_729, 1_503_238_553),
-        (1024_u64 << 30, 200, 109_951_162_777, 384_829_069_721),
+        (
+            1024_u64 << 30,
+            200,
+            109_951_162_777_u64,
+            384_829_069_721_u64,
+        ),
     ] {
         for cache in [false, true] {
             let mut shape = start();

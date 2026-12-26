@@ -185,7 +185,7 @@ async fn stored_terminal_makes_attached_disk_idle_for_at_most_sixty_seconds() {
         );
         assert!(!h.heartbeat(AT, 0, true).warm[0].busy);
 
-        let mut restarted = Host::new(
+        let restarted = Host::new(
             h.settings.clone(),
             h.snapshot.clone(),
             Box::<MemoryJournal>::default(),

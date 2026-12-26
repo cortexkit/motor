@@ -101,6 +101,7 @@ impl CpuTopology {
     }
 
     /// A VM uses its dedicated CPU set; none of that set is daemon-only.
+    #[cfg(any(windows, test))]
     pub(crate) fn fixed(cpus: Vec<u32>) -> io::Result<Self> {
         let mut topology = Self::new(vec![cpus])?;
         topology.reserved = 0;

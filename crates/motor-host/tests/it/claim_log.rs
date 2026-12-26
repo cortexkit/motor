@@ -159,11 +159,11 @@ fn quarantine_has_its_own_cause_but_keeps_the_capacity_wire_reason() {
         assert_record(
             &lines[0],
             JOB,
-            mode.as_str(),
+            mode,
             "refused",
             Some("quarantined_workspace"),
         );
-        assert_record(&lines[1], JOB2, mode.as_str(), "refused", Some("permits"));
+        assert_record(&lines[1], JOB2, mode, "refused", Some("permits"));
         assert!(lines
             .iter()
             .all(|line| line.contains("reason=\"host_full\"")));
