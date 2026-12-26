@@ -94,9 +94,9 @@ pub(crate) struct Job {
     /// back into the cwd-relative paths the caller asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_cwd: Option<String>,
-    /// The returned-file paths of a chunked agent request or a direct CLI
-    /// request, exactly as sent. Manifests echo these spellings; direct attach
-    /// also needs the list to report a legacy all-or-nothing return failure.
+    /// The returned-file paths of a request, exactly as sent. Files get their names
+    /// only from here, never from the server. Older versions left it out for an agent
+    /// request that wasn't chunked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_requested: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

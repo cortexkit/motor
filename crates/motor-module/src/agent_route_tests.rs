@@ -37,10 +37,8 @@ fn return_paths_join_cwd_and_the_fields_leave_the_request() {
         cwd,
         requested,
     } = take_return_request(&mut request).unwrap().unwrap();
-    assert_eq!(
-        requested, None,
-        "only a chunked request keeps the caller's paths"
-    );
+    // Every request keeps them: files get their names only from there.
+    assert_eq!(requested.unwrap(), ["out", "nested/file.txt"]);
     assert!(!returns.return_chunked);
     assert_eq!(
         returns.return_paths,
@@ -153,11 +151,10 @@ fn caller_manifest_echoes_requested_paths_by_position() {
         (caller.seq, caller.total_bytes, caller.cap_bytes),
         (7, 1, 10)
     );
-    // A stored list that does not match leaves the runner's paths alone.
-    assert_eq!(
-        caller_manifest(manifest.clone(), Some(&requested[..1])),
-        manifest
-    );
+    // What goes beyond the request has no name there, and gets none from the runner.
+    let shorter = caller_manifest(manifest.clone(), Some(&requested[..1]));
+    assert_eq!(shorter.files.len(), 1);
+    assert_eq!(shorter.files[0].path(), "./out");
     assert_eq!(caller_manifest(manifest.clone(), None), manifest);
 }
 
@@ -548,10 +545,8 @@ mod hosted {
                 assert_eq!(results[0].job_id(), id);
             } else {
                 assert!(results.is_empty(), "{records:?}");
-                assert!(
-                    motor.return_result(id).is_some(),
-                    "the runner still sent one"
-                );
+                // The server sent one all the same, and it isn't even kept.
+                assert!(motor.return_result(id).is_none());
             }
         }
     }

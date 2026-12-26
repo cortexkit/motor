@@ -70,6 +70,11 @@ pub(super) struct Returns {
     folder: Option<PathBuf>,
     before: Before,
     requested: Vec<String>,
+    /// Whether the request or ck-motor said which files the job asked for. The
+    /// server's own list never counts: its names lead into the checkout.
+    listed: bool,
+    /// Whether the server sent files that nobody named.
+    unlisted_files: bool,
     from_run: bool,
     workspace_from_job: bool,
     cap: u64,
@@ -86,6 +91,8 @@ impl Returns {
             root,
             before: Before::new(),
             from_run: requested.is_some(),
+            listed: requested.is_some(),
+            unlisted_files: false,
             workspace_from_job: false,
             requested: requested.unwrap_or_default(),
             cap,
@@ -104,8 +111,9 @@ impl Returns {
     }
 
     pub(super) fn requested(&mut self, paths: Vec<String>) {
-        if !self.from_run && self.requested.is_empty() && paths.len() <= 64 {
+        if !self.listed && paths.len() <= 64 {
             self.requested = paths;
+            self.listed = true;
         }
     }
 
@@ -135,8 +143,15 @@ impl Returns {
         self.invalid = None;
     }
 
+    /// Whether files can come. The first record of a stream says which, so without it
+    /// an older ck-motor sent the stream.
+    fn expects_files(&mut self) -> bool {
+        self.unlisted_files |= !self.listed;
+        !self.requested.is_empty()
+    }
+
     pub(super) fn chunk(&mut self, chunk: &shared::ReturnChunk) {
-        if self.invalid.is_some() {
+        if !self.expects_files() || self.invalid.is_some() {
             return;
         }
         let assembler = self.assembler.get_or_insert_with(|| {
@@ -165,14 +180,7 @@ impl Returns {
     }
 
     pub(super) fn manifest(&mut self, manifest: &shared::ReturnManifest, last_output_seq: u64) {
-        self.requested(
-            manifest
-                .files
-                .iter()
-                .map(|entry| entry.path().to_owned())
-                .collect(),
-        );
-        if self.invalid.is_some() {
+        if !self.expects_files() || self.invalid.is_some() {
             return;
         }
         let started = self.assembler.take();
@@ -229,8 +237,10 @@ impl Returns {
     }
 
     pub(super) fn legacy(&mut self, result: &shared::ReturnResult) {
+        if !self.expects_files() {
+            return;
+        }
         if let Some(files) = result.returned_files() {
-            self.requested(files.iter().map(|file| file.path().to_owned()).collect());
             let total: u64 = files.iter().map(|file| file.data().len() as u64).sum();
             if total > self.cap.min(shared::RETURN_MAX_BYTES_CAP) {
                 self.invalid = Some("over_cap".into());
@@ -266,6 +276,13 @@ impl Returns {
     /// Comparing and writing them can take a while, so it happens on a blocking
     /// thread.
     pub(super) async fn finish(&mut self, job: Uuid, err: &mut dyn Write) {
+        if std::mem::take(&mut self.unlisted_files) {
+            let _ = writeln!(
+                err,
+                "ck motor attach: the server sent files, but ck-motor doesn't say which ones the \
+                 job asked for, so none was written; run `ck upgrade`, then attach again"
+            );
+        }
         let delivery = self.delivery(job);
         if delivery.files.is_empty() {
             return;

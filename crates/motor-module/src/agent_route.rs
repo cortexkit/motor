@@ -105,14 +105,14 @@ pub(crate) fn take_return_request(
             return_chunked: chunked,
         },
         cwd: request.cwd.clone(),
-        requested: chunked.then_some(paths),
+        requested: Some(paths),
     }))
 }
 
 /// `path` with `.` and `..` resolved without touching the filesystem, or `None`
 /// if `..` would climb above the root. Symlinks are not followed here; the
 /// runner refuses linked path components when it collects the files.
-fn lexically_normal(path: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn lexically_normal(path: &Path) -> Option<std::path::PathBuf> {
     let mut normal = std::path::PathBuf::new();
     for component in path.components() {
         match component {
@@ -285,14 +285,15 @@ pub(crate) fn return_record(
 
 /// The caller-facing form of the runner's manifest: each entry carries the
 /// path exactly as the caller requested it. The runner lists the absolute
-/// paths it was sent, in request order, so entries map by position. When the
-/// job has no stored list of requested paths, or one of a different length,
-/// entries keep the runner's paths.
+/// paths it was sent, in request order, so entries map by position, and an entry
+/// beyond the request is left out. Only a job that an older ck-motor stored without
+/// the list keeps the runner's paths.
 pub(crate) fn caller_manifest(
     mut manifest: shared::ReturnManifest,
     requested: Option<&[String]>,
 ) -> shared::ReturnManifest {
-    if let Some(requested) = requested.filter(|paths| paths.len() == manifest.files.len()) {
+    if let Some(requested) = requested {
+        manifest.files.truncate(requested.len());
         for (entry, path) in manifest.files.iter_mut().zip(requested) {
             entry.path = path.clone();
         }

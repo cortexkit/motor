@@ -1230,6 +1230,12 @@ async fn return_paths_hosted_failure_is_stored_without_changing_remote_terminal(
     let scratch = Scratch::new();
     let id = Uuid::now_v7();
     seed_running(&h, &scratch, None, id).await;
+    let storage = crate::hosted_salt::tests::storage(&scratch.0.join("state")).unwrap();
+    storage
+        .return_requested(id, vec!["/home/test/repo/out".into()])
+        .unwrap();
+    storage.shutdown().unwrap();
+    drop(storage);
     let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
     let motor = test_motor(h.config(), &scratch.0.join("state"), ssh.clone()).unwrap();
     let t = terminal(motor.attach(AttachRequest::new(id, 0)).unwrap()).await;

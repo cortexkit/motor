@@ -1837,9 +1837,10 @@ fn direct_record(
     if let Some(cap) = job.return_cap_bytes {
         value["return_cap_bytes"] = serde_json::json!(cap);
     }
-    if let Some(paths) = job.return_requested.as_ref().filter(|_| first) {
-        value["return_paths"] = serde_json::to_value(paths)?;
-        if let Some(workspace) = &job.workspace_key {
+    // Also an empty list: the CLI takes no names from anywhere else.
+    if let Some(paths) = crate::motor::asked_files::of(job).filter(|_| first) {
+        value["return_paths"] = serde_json::to_value(&paths)?;
+        if let Some(workspace) = job.workspace_key.as_ref().filter(|_| !paths.is_empty()) {
             value["return_workspace"] = serde_json::json!(workspace);
         }
     }

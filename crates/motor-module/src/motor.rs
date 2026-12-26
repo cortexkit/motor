@@ -157,6 +157,7 @@ impl Drop for CancelInFlight {
 }
 mod finished_replay;
 pub(crate) use finished_replay::{OutputUnavailable, OUT_OF_REACH_NOTICE};
+pub(crate) mod asked_files;
 #[cfg(test)]
 #[path = "hosted/account/boundary_tests.rs"]
 mod hosted_account_tests;
@@ -623,8 +624,7 @@ impl Motor {
             Some(agent) => (Some(agent.cwd), agent.requested),
             None => (
                 None,
-                (gate_job && !returns.return_paths.is_empty())
-                    .then(|| returns.return_paths.clone()),
+                (!returns.return_paths.is_empty()).then(|| returns.return_paths.clone()),
             ),
         };
         let now = crate::storage::now_ms();
@@ -2667,6 +2667,7 @@ impl Motor {
         // Frames to and from the build server carry its ID for the job; records
         // and storage keep the caller's.
         let build_server_id = self.build_server_id(id);
+        let mut asked = asked_files::Asked::new(self.storage.job(id).as_ref());
         // hosted_complete ends command and billing cleanup, but first-party
         // hosts can still retain output for attach. A stored terminal summary
         // alone cannot satisfy an earlier output cursor.
@@ -3189,7 +3190,13 @@ impl Motor {
                     }
                     cursor = result.seq.saturating_add(1);
                     result.job_id = id;
-                    self.storage.return_result(result)?;
+                    let asked_for = match &mut result.returned_files {
+                        Some(files) => asked.keep(id, files, |file| &mut file.path),
+                        None => asked.has(id, 0),
+                    };
+                    if asked_for {
+                        self.storage.return_result(result)?;
+                    }
                     backoff = 1;
                     reconnect_delay = 1;
                 }
@@ -3205,8 +3212,11 @@ impl Motor {
                     }
                     cursor = chunk.seq.saturating_add(1);
                     chunk.job_id = id;
-                    self.report_file_part(id);
                     delivery_cursor = delivery_cursor.max(chunk.seq.saturating_add(1));
+                    if !asked.has(id, chunk.path_index as usize) {
+                        continue;
+                    }
+                    self.report_file_part(id);
                     hosted_result::emit_follow_record(
                         owner.as_deref(),
                         tx,
@@ -3225,6 +3235,9 @@ impl Motor {
                     cursor = manifest.seq.saturating_add(1);
                     manifest.job_id = id;
                     delivery_cursor = delivery_cursor.max(manifest.seq.saturating_add(1));
+                    if !asked.keep(id, &mut manifest.files, |file| &mut file.path) {
+                        continue;
+                    }
                     hosted_result::emit_follow_record(
                         owner.as_deref(),
                         tx,

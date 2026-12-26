@@ -952,3 +952,33 @@ async fn cli_return_to_a_renamed_folder_says_where_it_was_and_works_after_moving
     assert!(err.contains("returned"), "{err}");
     assert_eq!(fs::read(&path).unwrap(), b"built");
 }
+
+/// The names in a server's answer lead into the checkout, where some tools run files
+/// such as `.envrc` by themselves.
+#[tokio::test]
+async fn an_attach_creates_no_file_that_only_the_server_names() {
+    for chunked in [false, true] {
+        for listed in [Some(json!([])), None] {
+            let scratch = cortexkit_test_support::ScratchDir::new("cli-return-unasked");
+            let root = canonicalize(scratch.path()).unwrap();
+            let paths = vec![root.join(".envrc").to_str().unwrap().to_owned()];
+            let mut records = stream(Uuid::now_v7(), &paths, chunked, b"export A=1");
+            let first = records[0].as_object_mut().unwrap();
+            first.remove("return_paths");
+            if let Some(listed) = &listed {
+                first.insert("return_paths".into(), listed.clone());
+            }
+            let client = FakeRunner {
+                root: root.clone(),
+                records,
+                submissions: AtomicUsize::new(0),
+            };
+            let (code, err) = run(&client, Vec::new(), true).await;
+            assert_eq!(code, 23, "{err}");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{err}");
+            assert!(!err.contains(".envrc"), "{err}");
+            // Without the list, an older ck-motor sent the records.
+            assert_eq!(err.contains("none was written"), listed.is_none(), "{err}");
+        }
+    }
+}

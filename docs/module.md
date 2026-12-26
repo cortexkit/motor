@@ -869,6 +869,17 @@ cancelled or reaches its time limit (tests:
 `return_chunked_collects_file_after_cancel`, and
 `return_chunked_collects_file_after_timeout`).
 
+The names of returned files come only from the job's own request, never from the
+server's list: a server or a job's machine can be taken over, and the names lead into the
+checkout. `ck-motor` keeps the requested paths with every job. It gives the files these
+names in order, and drops what goes beyond the request, with one log line. The first record
+of a direct stream has the list as `return_paths`, also when it is empty, and the command
+line takes names from nowhere else. If an older ck-motor sends no list, `ck motor attach`
+writes no file and says so. Tests: `a_servers_list_never_adds_or_names_a_file`
+(`crates/motor-module/src/motor/asked_files.rs`) and
+`an_attach_creates_no_file_that_only_the_server_names`
+(`crates/motor-module/src/cli/return_tests.rs`).
+
 Only a request with non-empty `return_paths` receives the record. This route
 has no per-caller capability handshake: `started` goes to every caller, and
 older callers skip it as an unknown record. ck-motor instead lists `exec-remote-return/v1` among
