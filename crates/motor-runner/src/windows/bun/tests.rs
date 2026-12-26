@@ -343,6 +343,58 @@ fn quota_evicts_lru_not_recent_verified_hit() {
 }
 
 #[test]
+fn lost_access_counter_recovers_without_fetching_or_losing_lru_order() {
+    let source = public_source();
+    for contents in [Some(b"".as_slice()), Some(b"\xff".as_slice()), None] {
+        let scratch = ScratchDir::new("bun-lost-access-counter");
+        let root = scratch.path();
+        for body in [b"aaaa", b"bbbb", b"cccc"] {
+            store::get(
+                root,
+                &source,
+                &integrity(body),
+                12,
+                &mut Lease::default(),
+                || Ok(body.to_vec()),
+            )
+            .unwrap();
+        }
+        let counter = root.join("access-counter");
+        match contents {
+            Some(contents) => fs::write(&counter, contents).unwrap(),
+            None => fs::remove_file(&counter).unwrap(),
+        }
+
+        let a = integrity(b"aaaa");
+        let a_path = blob(root, &source, &a);
+        assert_eq!(
+            store::get(root, &source, &a, 12, &mut Lease::default(), || panic!(
+                "warm hit fetched after counter loss"
+            ))
+            .unwrap(),
+            b"aaaa"
+        );
+        assert_eq!(fs::read_to_string(counter).unwrap(), "4");
+        assert_eq!(
+            fs::read_to_string(a_path.with_extension("used")).unwrap(),
+            "4"
+        );
+        store::get(
+            root,
+            &source,
+            &integrity(b"dddd"),
+            12,
+            &mut Lease::default(),
+            || Ok(b"dddd".to_vec()),
+        )
+        .unwrap();
+        assert!(a_path.exists());
+        assert!(!blob(root, &source, &integrity(b"bbbb")).exists());
+        assert!(blob(root, &source, &integrity(b"cccc")).exists());
+    }
+}
+
+#[test]
 fn one_lease_reuses_store_scan_until_quota_pressure() {
     let scratch = ScratchDir::new("bun-quota-scans");
     let root = scratch.path();

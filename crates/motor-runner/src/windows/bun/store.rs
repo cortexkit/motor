@@ -211,16 +211,29 @@ fn pin(path: &Path) -> io::Result<File> {
 }
 fn touch(root: &Path, path: &Path) -> io::Result<()> {
     let counter = root.join("access-counter");
-    let previous = match fs::read_to_string(&counter) {
-        Ok(value) => value.parse::<u64>().map_err(io::Error::other)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error),
+    let previous = match fs::read_to_string(&counter)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        Some(previous) => previous,
+        None => {
+            // A lost counter must not make a new hit look older than the surviving blobs.
+            let mut entries = Vec::new();
+            blobs(root, &mut entries)?;
+            entries
+                .into_iter()
+                .map(|(used, _, _)| used)
+                .max()
+                .unwrap_or(0)
+        }
     };
     let next = previous
         .checked_add(1)
-        .ok_or_else(|| io::Error::other("Bun access counter exhausted"))?;
-    fs::write(counter, next.to_string())?;
-    fs::write(path.with_extension("used"), next.to_string())
+        .ok_or_else(|| io::Error::other("Bun access counter exhausted"))?
+        .to_string();
+    // Publish the counter first: an interruption can skip a value but cannot reuse it.
+    crate::storage::atomic_bytes(&counter, next.as_bytes(), true)?;
+    crate::storage::atomic_bytes(&path.with_extension("used"), next.as_bytes(), true)
 }
 fn blobs(root: &Path, output: &mut Vec<(u64, PathBuf, u64)>) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
