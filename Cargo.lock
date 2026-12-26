@@ -1706,17 +1706,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "motor-vm-loader"
-version = "0.1.0"
-dependencies = [
- "cortexkit-test-support",
- "libc",
- "motor-vm-helper",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "motor-winagent"
 version = "0.1.0"
 dependencies = [

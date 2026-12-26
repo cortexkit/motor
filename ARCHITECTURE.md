@@ -36,7 +36,6 @@ map and says where new code goes.
 | Compile cache | `crates/motor-runner/src/compile_cache.rs`, `writer/` | Runner instance | Shared read-only sccache for Linux jobs, filled by trusted builds of the default branch. [docs/compile-cache.md](docs/compile-cache.md) |
 | Scheduler | `crates/motor-runner/src/cpu.rs`, `engine.rs`, `disk.rs` | Runner instance | vCPU claims, CPU pinning, queue order, disk admission and cleanup. [docs/scheduling.md](docs/scheduling.md) |
 | Build-slot supervisor | `crates/prefrontal-build-slot` | Inside Linux jobs | Compiler wrapper that limits concurrent compiler processes across the jobs on one machine. |
-| Snapshot-memory loader | `crates/motor-vm-loader` | None | Unprivileged userfaultfd snapshot-memory loader. No runner backend uses it. |
 
 ## How a job flows
 

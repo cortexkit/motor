@@ -40,7 +40,6 @@ set -euo pipefail
 HOST_USER=motor-host
 HOST_BINARY=/usr/local/bin/motor-host
 HELPER_BINARY=/usr/local/libexec/motor-vm-helper
-LOADER=/usr/local/libexec/motor-vm-loader
 FIRECRACKER_DIR=/usr/local/lib/firecracker/1.17.0
 HOST_CONFIG=/etc/motor-host/host.json
 HELPER_CONFIG=/etc/motor-vm-helper.json
@@ -56,7 +55,6 @@ JOURNAL_DIR=/var/lib/motor-host
 STORAGE=/var/lib/motor-vm
 HELPER_SOCKET=/run/motor-vm-helper.sock
 UNIT_DIR=/etc/systemd/system
-LOADER_TARGET=x86_64-unknown-linux-musl
 
 usage() {
   sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -188,7 +186,7 @@ preflight() {
   else
     fail "uplink $uplink is not ready"
   fi
-  for tool in python3 ufw runuser readelf systemctl findmnt; do
+  for tool in python3 ufw runuser systemctl findmnt; do
     command -v "$tool" >/dev/null || fail "missing $tool"
   done
   local version
@@ -255,8 +253,7 @@ build_binaries() {
     export CARGO_TARGET_DIR=$2
     cd "$1"
     cargo build --release --locked -p motor-host -p motor-vm-helper
-    cargo build --release --locked -p motor-vm-loader --target "$3"
-  ' _ "$checkout" "$target_dir" "$LOADER_TARGET"
+  ' _ "$checkout" "$target_dir"
 }
 
 account() {
@@ -278,24 +275,15 @@ account() {
 }
 
 binaries() {
-  local release=$target_dir/release loader=$target_dir/$LOADER_TARGET/release/motor-vm-loader
-  for built in "$release/motor-host" "$release/motor-vm-helper" "$loader"; do
+  local release=$target_dir/release
+  for built in "$release/motor-host" "$release/motor-vm-helper"; do
     [ -x "$built" ] || { fail "missing build output $built; run with --build or build it first"; return; }
   done
-  # The loader runs in an empty root: a dynamic binary would find no libc there.
-  # (Read the headers into a file first: grep -q closing a pipe early would turn
-  # readelf's SIGPIPE into a pipefail status and hide a match.)
-  readelf -lW "$loader" > "$scratch/loader-headers" || { fail "$loader is not an ELF binary"; return; }
-  if grep -q 'program interpreter' "$scratch/loader-headers"; then
-    fail "$loader is dynamically linked; build it for $LOADER_TARGET"
-    return
-  fi
   if [ "$check" = 0 ] && [ ! -d /usr/local/libexec ]; then
     install -d -o root -g root -m 755 /usr/local/libexec
   fi
   place binary "$release/motor-host" "$HOST_BINARY" root:root 755
   place binary "$release/motor-vm-helper" "$HELPER_BINARY" root:root 755
-  place binary "$loader" "$LOADER" root:root 755
 }
 
 stage_host_config() {
@@ -324,10 +312,19 @@ configs() {
     ${tenant_template:+--template "$tenant_template"} \
     ${installed_record:+--installed "$installed_record"} \
     > "$scratch/tenant.json" || { fail "cannot render tenant config"; return; }
-  render helper --uid "$uid" --gid "$gid" --uplink "$uplink" --public-ip "$public_ip" --installed "$scratch/tenant.json" \
-    > "$scratch/helper.json" || { fail "cannot render helper config"; return; }
+  if [ "$check" = 0 ]; then
+    render helper --uid "$uid" --gid "$gid" --uplink "$uplink" --public-ip "$public_ip" --installed "$scratch/tenant.json" \
+      > "$scratch/helper.json" || { fail "cannot render helper config"; return; }
+  fi
   place config "$scratch/host.json" "$HOST_CONFIG" root:root 644
-  place config "$scratch/helper.json" "$HELPER_CONFIG" root:root 644
+  # In check mode, check-installed compares the contents below, allowing the retired loader key.
+  if [ "$check" = 0 ]; then
+    place config "$scratch/helper.json" "$HELPER_CONFIG" root:root 644
+  elif [ ! -f "$HELPER_CONFIG" ] || [ -L "$HELPER_CONFIG" ]; then
+    fail "$HELPER_CONFIG must be a regular file, not a symbolic link"
+  elif [ "$(attrs "$HELPER_CONFIG")" != 'root:root 644' ]; then
+    fail "$HELPER_CONFIG is $(attrs "$HELPER_CONFIG"), expected root:root 644"
+  fi
   render network --uplink "$uplink" --public-ip "$public_ip" > "$scratch/network.json" || { fail "cannot render network settings"; return; }
   place config "$scratch/network.json" "$NETWORK_CONFIG" root:root 644
   place config "$scratch/tenant.json" "$TENANT_CONFIG" root:root 644

@@ -192,7 +192,7 @@ class HostedHostConfigTests(CapacityConfigTests):
         # set on a host that runs one VM per job; `host_id` and `jwks_url` are
         # optional too and only set on a per-job host that admits cache writes,
         # so a tenant host's helper grants no writes.
-        optional = {"proxy_for_jobs", "job_vms", "host_id", "jwks_url"}
+        optional = {"proxy_for_jobs", "job_vms", "host_id", "jwks_url", "loader"}
         self.assertEqual(set(config), struct_fields("crates/motor-vm-helper/src/config.rs", "Config") - optional)
         for field in ("job_vms", "host_id", "jwks_url"):
             self.assertNotIn(field, config)
@@ -201,9 +201,7 @@ class HostedHostConfigTests(CapacityConfigTests):
         self.assertEqual(config["socket_gid"], 998)
         self.assertEqual(config["firecracker"], "/usr/local/lib/firecracker/1.17.0/firecracker")
         self.assertEqual(config["jailer"], "/usr/local/lib/firecracker/1.17.0/jailer")
-        self.assertEqual(config["loader"], "/usr/local/libexec/motor-vm-loader")
-        fixture = json.loads((REPO / "crates/motor-vm-helper/fixtures/helper.json").read_text())
-        self.assertEqual(config["loader"], fixture["loader"])
+        self.assertNotIn("loader", config)
         for slot in config["slots"]:
             self.assertFalse(hosted.cpus(slot["cpus"]) & hosted.cpus(hosted.WINDOWS_CPUS))
         with self.assertRaises(ValueError):
@@ -468,6 +466,19 @@ class InstalledStateTests(CapacityConfigTests):
     def test_a_first_install_passes(self):
         self.assertEqual(self.problems(), [])
         self.assertEqual(json.loads(self.record_path.read_text()), {**json.loads(hosted.TENANT_FILE.read_text()), "sub": SUB})
+
+    def test_installed_config_accepts_only_the_retired_loader_difference(self):
+        record = self.resized()
+        legacy = hosted.helper_config(UID, UID, "enp6s0", "8.8.8.8", record)
+        self.assertNotIn("loader", legacy)
+        legacy["loader"] = "/usr/local/libexec/motor-vm-loader"
+        self.install(record, helper=hosted.render_json(legacy))
+        before = self.files()
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(self.files(), before)
+        legacy["allowed_uids"] = [UID + 1]
+        self.install(record, helper=hosted.render_json(legacy))
+        self.assertFails("differs from the render of the installed tenant record")
 
     def test_optional_registry_account_must_match_provisioning_subject(self):
         record = self.resized()
@@ -926,7 +937,6 @@ class InstallScriptTests(CapacityConfigTests):
         host = hosted.host_config(HOST_ID)
         self.assertEqual(values["HOST_BINARY"], str(hosted.HOST_BINARY))
         self.assertEqual(values["HELPER_BINARY"], str(hosted.HELPER_BINARY))
-        self.assertEqual(values["LOADER"], hosted.helper_config(998, 998, "enp6s0", "8.8.8.8")["loader"])
         self.assertEqual(values["FIRECRACKER_DIR"] + "/firecracker", hosted.helper_config(998, 998, "enp6s0", "8.8.8.8")["firecracker"])
         self.assertEqual(values["SIGNING_KEY"], host["host_signing_key"])
         self.assertEqual(values["TLS_CERT"], host["certificate"])
@@ -942,6 +952,30 @@ class InstallScriptTests(CapacityConfigTests):
         if body is None:
             self.fail(name)
         return body[0]
+
+    def test_binary_check_requires_only_host_and_helper(self):
+        script = '''
+check=1 target_dir=$1 HOST_BINARY=/installed/motor-host HELPER_BINARY=/installed/motor-vm-helper
+fail() { printf 'FAIL: %s\\n' "$*" >&2; exit 23; }
+place() { printf '%s\\n' "$3"; }
+''' + self.function("binaries") + "\nbinaries\n"
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory) / "release"
+            release.mkdir()
+            binaries = {name: release / name for name in ("motor-host", "motor-vm-helper")}
+            for path in binaries.values():
+                path.touch(mode=0o755)
+            command = ["bash", "-ec", script, "_", directory]
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.splitlines(), ["/installed/motor-host", "/installed/motor-vm-helper"])
+            for name, path in binaries.items():
+                with self.subTest(missing=name):
+                    path.unlink()
+                    result = subprocess.run(command, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 23)
+                    self.assertIn(f"missing build output {path}", result.stderr)
+                    self.assertFalse(result.stdout)
+                    path.touch(mode=0o755)
 
     def test_per_job_validator_refusal_stops_before_installation(self):
         stage = self.function("stage_host_config")

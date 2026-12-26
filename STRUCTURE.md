@@ -16,7 +16,6 @@ crates/
   motor-runner/          the runner daemon: admission, queue, workspaces, sandbox, VM backends
   motor-host/            host agent: TLS admission, relay to runners, broker reporting
   motor-vm-helper/       root service owning Firecracker tenant and job VMs
-  motor-vm-loader/       userfaultfd snapshot loader for per-job VMs (unused)
   motor-macvm/           macOS VM driver for the macOS backend (Virtualization.framework)
   motor-macagent/        guest agent inside each macOS job VM
   motor-winagent/        guest agent inside each Windows job VM; outside the workspace, own Cargo.lock

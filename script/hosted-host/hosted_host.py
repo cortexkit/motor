@@ -61,10 +61,8 @@ PORT = 8443
 GIB = 1024**3
 RESOLVERS = ["1.1.1.1", "9.9.9.9"]
 FIRECRACKER = Path("/usr/local/lib/firecracker/1.17.0")
-# docs/linux-microvm.md installs the helper under /usr/local/libexec, and the
-# helper's fixture config names the static loader there too.
+# docs/linux-microvm.md installs the helper under /usr/local/libexec.
 HELPER_BINARY = Path("/usr/local/libexec/motor-vm-helper")
-LOADER = Path("/usr/local/libexec/motor-vm-loader")
 HOST_BINARY = Path("/usr/local/bin/motor-host")
 KEY_DIR = Path("/etc/motor-host/keys")
 SIGNING_KEY = KEY_DIR / "host-signing.key"
@@ -202,7 +200,6 @@ def helper_config(uid: int, gid: int, uplink: str, public_ipv4: str, tenant: dic
                    "memory_max": 1024**3, "io_weight": 10, "io_max": None}],
         "jailer": str(FIRECRACKER / "jailer"),
         "firecracker": str(FIRECRACKER / "firecracker"),
-        "loader": str(LOADER),
         "job_snapshot": unused,
         "scan_snapshot": unused,
         "hugepages_per_slot": 1,
@@ -347,10 +344,14 @@ def check_installed(uid: int, gid: int, record_path: Path = TENANT_RECORD, helpe
         check("remote cache", lambda: remote_cache_report(record, provision))
 
         def helper():
-            installed = json.loads(helper_path.read_text())
-            expected = render_json(helper_config(uid, gid, installed['uplink'], installed['public_ipv4'], record,
-                                                 capacity=capacity))
-            if helper_path.read_text() != expected:
+            source = helper_path.read_text()
+            installed = json.loads(source)
+            expected = helper_config(uid, gid, installed['uplink'], installed['public_ipv4'], record,
+                                     capacity=capacity)
+            # The helper ignores this field, so older installs need no rewrite.
+            if "loader" in installed:
+                expected["loader"] = installed["loader"]
+            if source != render_json(expected):
                 raise ValueError("differs from the render of the installed tenant record")
 
         if capacity_ok:

@@ -5,7 +5,6 @@ Linux hosted VMs use the root helper and the unprivileged tenant runner:
 | Crate | Binary | Role |
 | --- | --- | --- |
 | `motor-vm-helper` | `motor-vm-helper` | Root service that starts tenant and job VMs through the official Firecracker jailer, owns disks, cgroups, virtual network interfaces (TAPs) and cache credentials, and returns relay descriptors. |
-| `motor-vm-loader` | `motor-vm-loader` | Static, unprivileged loader that serves a VM snapshot's memory through `userfaultfd`. |
 | `motor-runner` | `motor-runner` | Runs preparation and systemd-sandboxed commands inside tenant VMs; job VMs restrict the same runner to one job and workspace. |
 
 `motor-host` defaults to `mode: "tenant"`. Its opt-in `mode: "per_job"` schedules
@@ -306,28 +305,6 @@ drained; saved tenant-disk keys never override a rotation. Tests:
 [hosted-host.md](hosted-host.md#per-job-mode-rollback) and the
 [drained mode-switch procedure](hosted-host.md#switch-a-drained-host-between-modes).
 
-## motor-vm-loader
-
-Build it as a static binary, because it runs in an empty root:
-
-```sh
-cargo build -p motor-vm-loader --release --target x86_64-unknown-linux-musl --locked
-```
-
-The standalone loader accepts `motor-vm-loader --memory-fd N --listen-fd N`. Both are
-inherited descriptors, not paths: a read-only snapshot-memory file and a bound
-Unix listener. The loader accepts one Firecracker connection, receives exactly
-one `userfaultfd` and a bounded JSON region list, then closes the listener.
-
-- The regions must cover the memory file completely with contiguous,
-  non-overlapping ranges. Every address, size and offset is 2 MiB aligned, every
-  page size is 2 MiB, and no arithmetic may overflow.
-- Only missing-page events are accepted. Each fault is served with one 2 MiB
-  `UFFDIO_COPY`; a partial copy is fatal, and `EEXIST` is a harmless race.
-- The loader needs no pathname access, file writes or new sockets. Its sandbox
-  test uses no supplementary groups, an empty root, an unprivileged uid,
-  `no_new_privs` and a syscall allowlist. The helper has no loader launch path.
-
 ## Tests
 
 The portable suites run on macOS or Linux without KVM:
@@ -335,7 +312,6 @@ The portable suites run on macOS or Linux without KVM:
 ```sh
 cargo nextest run -p motor-vm-helper --lib --bins --locked
 cargo nextest run -p motor-host --lib --bins --locked
-cargo nextest run -p motor-vm-loader --locked
 ```
 
 The feature-gated lanes fail, rather than skip, when a prerequisite is missing.
@@ -353,8 +329,6 @@ it reconciles real host policy rather than using the portable fixture's example.
 | `sudo ... cargo nextest run -p motor-vm-helper --features linux-service-tests --lib` with `MOTOR_VM_TEST_JAILER` and `MOTOR_VM_TEST_FIRECRACKER` | Root, systemd 254+ as PID 1 with delegation, cgroup v2, unused uid/gid 200000, the official jailer, and the static fixture built from `fixtures/firecracker.c` | Cgroup placement, restart cleanup, and the real jailer layout |
 | `cargo nextest run -p motor-vm-helper --features linux-service-tests --lib -E 'test(=linux::job::tests::isolated_job_vmm_survives_helper_service_restart)'` | Root, systemd, cgroup v2, pinned jailer and static fixture, exclusive fixture uid | Job VMM slice, OOM score, restart adoption and exit evidence; not a real guest boot |
 | `cargo nextest run -p motor-host --lib -E 'test(=tests::job_contract::isolated_job_vm_preserves_full_sandbox_contract)' --run-ignored only --no-tests fail` | Dedicated root/KVM host and the test's explicit real-job-VM fixture | Full in-job sandbox contract in 4.4.2 |
-| `cargo test -p motor-vm-loader --features linux-uffd-tests --locked` | `userfaultfd` permission | Real `UFFDIO_COPY` of 2 MiB pages |
-| `MOTOR_VM_LOADER_BIN=<static loader> cargo nextest run -p motor-vm-loader --features linux-root-tests --locked` | Root and the helper's seccomp support | The loader reaching its fault loop under the real sandbox |
 
 Build the jailer-layout fixture with
 `cc -static -O2 -o target/helper-fixture/firecracker crates/motor-vm-helper/fixtures/firecracker.c`.
@@ -363,9 +337,7 @@ of the service lane at once: both use the same transient unit name and fixture
 uid.
 
 `cargo nextest list -p <crate> --features linux-root-tests --locked` compiles
-those tests without privileges. Benchmarks: `cargo bench -p motor-vm-loader --bench copy --locked`
-measures the layout and copy logic; add `-- --uffd` on Linux to measure real
-`UFFDIO_COPY` calls.
+those tests without privileges.
 
 Portable fixtures do not prove real guest boot, DAX, virtual-socket (vsock)
 transport, network isolation or in-VM systemd behavior. Those require the root/KVM operator lanes

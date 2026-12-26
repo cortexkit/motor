@@ -189,7 +189,6 @@ resolver or CPU validation.
 | --- | --- | --- |
 | `/usr/local/bin/motor-host` | root, 0755 | `cargo build --release -p motor-host` |
 | `/usr/local/libexec/motor-vm-helper` | root, 0755 | `cargo build --release -p motor-vm-helper` |
-| `/usr/local/libexec/motor-vm-loader` | root, 0755 | static musl build of `motor-vm-loader` (the path the helper's fixture config and [linux-microvm.md](linux-microvm.md#motor-vm-loader) use) |
 | `/etc/systemd/system/motor-vm-helper.service` | root, 0644 | `crates/motor-vm-helper/systemd/` |
 | `/etc/systemd/system/motor-host.service` | root, 0644 | `crates/motor-host/systemd/` |
 | `/etc/motor-host/host.json` | root, 0644 | `hosted_host.py host` |
@@ -200,6 +199,9 @@ resolver or CPU validation.
 | `/etc/motor-host/tenants.json` | root, 0644 | created as `{}`; `provision.py` adds the tenant |
 | `/etc/motor-host/keys/{host-signing.key,tls.crt,tls.key}` | motor-host, 0600 | `motor-host keygen`, only when all three are absent |
 | `/var/lib/motor-host/` | motor-host, 0700 | the agent's durable journal |
+
+New helper configs omit `loader`. Existing configs may keep the field; the
+helper ignores it and does not require the binary.
 
 `motor-host` is a system account with no home and no login shell. It is the
 only uid in the helper's `allowed_uids`, and its group is the helper socket's
