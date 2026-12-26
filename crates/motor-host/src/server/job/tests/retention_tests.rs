@@ -76,7 +76,8 @@ fn records_found_at_start_are_deleted_over_several_passes() {
     let storage = Storage::new();
     let directory = storage.root.path();
     let jobs = FORGET_BATCH + 100;
-    let tenant = crate::state::Vm {
+    // A record that belongs to no job: the event cursor of a sandbox's runner.
+    let runner = crate::state::Vm {
         initialized_generation: Some(1),
         ..Default::default()
     };
@@ -85,7 +86,8 @@ fn records_found_at_start_are_deleted_over_several_passes() {
         for index in 0..jobs {
             insert_leftover(&mut snapshot, directory, &job_id(index));
         }
-        snapshot.vms.insert("tenant-a".into(), tenant.clone());
+        let key = crate::state::SANDBOX_KEY.to_owned();
+        snapshot.vms.insert(key, runner.clone());
         crate::journal::Journal::store(&mut journal, &snapshot).unwrap();
     }
     let fake = Arc::new(Fake::default());
@@ -132,7 +134,7 @@ fn records_found_at_start_are_deleted_over_several_passes() {
     assert!(stored.per_job.executions.is_empty());
     assert!(stored.per_job.disks.is_empty());
     let vms: Vec<_> = stored.vms.iter().collect();
-    assert_eq!(vms, [(&"tenant-a".to_owned(), &tenant)]);
+    assert_eq!(vms, [(&crate::state::SANDBOX_KEY.to_owned(), &runner)]);
 }
 
 /// Prints how long the first passes after a start take with as many old

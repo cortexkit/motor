@@ -19,7 +19,7 @@
 //! imports it and renames it aside. `export-journal` writes that file back from
 //! the database, so an older host binary can be restored.
 use crate::journal::{FileJournal, Journal};
-use crate::state::{Snapshot, Table};
+use crate::state::{Snapshot, Table, SANDBOX_KEY};
 use cortexkit_store::{
     open_sqlite_with_removals, Isolation, Migration, RemovalRecord, RemovalsHandler,
     SqliteOpenOptions, SqliteStore, StorageBackend, StorageDescriptor,
@@ -215,9 +215,10 @@ impl SqliteJournal {
         }
         // Remove rows of retired modes before decoding any others: cache fills,
         // the marker of an unfinished switch to VMs shared by an account, and
-        // the event cursors of those VMs. A cursor's key is a job id or, on a
-        // machine with its own runner, a name with a colon; a shared VM's name
-        // was neither. The job VM table is created with the first job VM.
+        // the event cursors of those VMs. A cursor's key is a job id, the fixed
+        // name of a sandbox's runner or, on a machine with its own runner, a
+        // name with a colon; a shared VM's name was none of these. The job VM
+        // table is created with the first job VM.
         store.with_conn_fenced(|tx| {
             let has_jobs: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_vm_entries')",
@@ -230,9 +231,9 @@ impl SqliteJournal {
                 )?;
             }
             tx.execute(
-                "DELETE FROM host_entries WHERE kind = ?1 AND instr(key, ':') = 0
+                "DELETE FROM host_entries WHERE kind = ?1 AND key != ?2 AND instr(key, ':') = 0
                  AND key NOT GLOB '????????-????-????-????-????????????'",
-                [VM],
+                [VM, SANDBOX_KEY],
             )?;
             tx.execute_batch("DROP TABLE IF EXISTS fill_source_entries")
         }).map_err(other)?;
@@ -1117,9 +1118,18 @@ fn open_purges_rows_of_retired_modes_idempotently() {
     fs::create_dir_all(&root).unwrap();
     let dir = tempfile::tempdir_in(root).unwrap();
     let (mut journal, mut expected) = SqliteJournal::open(dir.path()).unwrap();
-    for key in ["00000000-0000-7000-8000-000000000001", "local:runner"] {
+    for key in [
+        "00000000-0000-7000-8000-000000000001",
+        "local:runner",
+        "sandbox",
+    ] {
         expected.vms.insert(key.into(), Default::default());
     }
+    // The first job VM record creates the table that also held retired ones.
+    let disk = serde_json::json!({"sub": "account", "workspace_key_hash": "hash", "queue": [],
+        "attached_job": null, "quarantined": false});
+    let disk = serde_json::from_value(disk).unwrap();
+    expected.per_job.disks.insert("ws-kept".into(), disk);
     journal.store(&expected).unwrap();
     drop(journal);
     let conn = Connection::open(dir.path().join("store.db")).unwrap();
