@@ -244,6 +244,41 @@ fn dependency_wrong_ref_annotated_tag_and_prerequisites_are_refused() {
         .is_err());
 }
 
+/// A stop during the first import of a dependency leaves its mirror half set up.
+#[test]
+fn a_dependency_mirror_left_half_created_accepts_the_next_upload() {
+    for stopped in ["before git init", "during git init", "before the settings"] {
+        let f = Fixture::new();
+        let mut config = f.config();
+        config.manual_tick = true;
+        let mirror = config
+            .state_dir()
+            .join("git-deps")
+            .join(format!("{}.git", workspace::name(URL)));
+        fs::create_dir_all(&mirror).unwrap();
+        if stopped != "before git init" {
+            git(&mirror, &["init", "--bare"]);
+        }
+        if stopped == "during git init" {
+            fs::remove_dir_all(mirror.join("objects")).unwrap();
+        }
+        let runner = Runner::open(config).unwrap();
+        assert_eq!(runner.core.trees.dependency_mirror(URL), mirror);
+        let held = || runner.have_dependencies(vec![URL.into()]).unwrap();
+        assert!(held()[0].commits.is_empty(), "{stopped}");
+
+        let commit = git(&f.main, &["rev-parse", "HEAD"]);
+        let (dependency, bytes) = dep_bundle(&f, &f.main, &commit, 0, &[]);
+        let directory = stage(&f, &dependency, &bytes);
+        import(&runner, &directory, std::slice::from_ref(&dependency));
+        assert_eq!(held()[0].commits, [commit], "{stopped}");
+        for setting in ["gc.auto", "maintenance.auto"] {
+            let expected = if setting == "gc.auto" { "0" } else { "false" };
+            assert_eq!(git(&mirror, &["config", "--local", setting]), expected);
+        }
+    }
+}
+
 /// Commits named as prerequisites in a bundle's header.
 fn header_prerequisites(bundle: &[u8]) -> Vec<String> {
     bundle

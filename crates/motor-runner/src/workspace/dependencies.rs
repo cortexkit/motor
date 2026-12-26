@@ -283,6 +283,18 @@ fn alias_target(mirror: &Path, commits: &BTreeSet<String>) -> io::Result<String>
     Ok(String::from_utf8_lossy(&merged.stdout).trim().to_owned())
 }
 
+/// Whether every step that sets up a dependency mirror was finished.
+fn mirror_complete(mirror: &Path) -> bool {
+    super::mirror_has_repository(mirror)
+        && mirror.join("objects").is_dir()
+        // The last setting an import writes when it creates a mirror. Naming the
+        // file keeps Git from reading a repository above an unfinished mirror.
+        && mirror.join("config").to_str().is_some_and(|config| {
+            git(mirror, &["config", "--file", config, "--get", "maintenance.auto"])
+                .is_ok_and(|value| value == "false")
+        })
+}
+
 /// Let `repository` read the objects of `mirror` without copying them.
 fn borrow_objects(repository: &Path, mirror: &Path) -> io::Result<()> {
     let objects = std::path::absolute(mirror.join("objects"))?;
@@ -473,7 +485,10 @@ impl Trees {
             let _guard = crate::setup_log::lock_wait("dependency_mirror", || {
                 crate::setup_control::lock(&lock)
             })?;
-            if d.bundle.is_some() && !mirror.exists() {
+            // A stop while the mirror was being set up can leave a folder
+            // without a usable repository. `git init` adds what is missing and
+            // keeps the objects that are there.
+            if d.bundle.is_some() && !mirror_complete(&mirror) {
                 fs::create_dir_all(&mirror)?;
                 git(
                     &mirror,
