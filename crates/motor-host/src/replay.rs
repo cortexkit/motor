@@ -534,11 +534,14 @@ impl Store {
         let root = File::open(journal)?;
         let replay = subdirectory(&root, "replay")?;
         let directory = subdirectory(&replay, job)?;
+        let mut stored = None;
         let index = match open(&directory, "index.json", libc::O_RDONLY) {
             Ok(mut file) => {
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
-                serde_json::from_slice(&bytes).context("damaged replay index")?
+                let index = serde_json::from_slice(&bytes).context("damaged replay index")?;
+                stored = Some(bytes);
+                index
             }
             Err(error)
                 if error
@@ -715,7 +718,11 @@ impl Store {
             encoded.len() <= 1024 * 1024,
             "replay index reservation exceeded"
         );
-        store.write_index(&encoded)?;
+        // Most replays are opened just as they were closed. Replacing an index
+        // with the same bytes would only slow down the start of the host.
+        if stored.as_deref() != Some(encoded.as_slice()) {
+            store.write_index(&encoded)?;
+        }
         store.set_index(bounded);
         store.clean_files()?;
         // Recompute committed file ends after upgrading legacy record locations
@@ -735,10 +742,15 @@ impl Store {
                 store.unlink(&file)?;
             } else {
                 let file = open(&store.directory, &file, libc::O_RDWR)?;
-                file.set_len(end)?;
-                file.sync_all()?;
+                // Committed bytes were synced before the index that names them.
+                if file.metadata()?.len() != end {
+                    file.set_len(end)?;
+                    file.sync_all()?;
+                }
             }
         }
+        // Even for an unchanged index: the process that renamed it may have
+        // ended before it could sync the rename.
         store.directory.sync_all()?;
         Ok(store)
     }
@@ -751,6 +763,16 @@ impl Store {
     }
     pub(crate) fn len(&self) -> usize {
         self.index.entries.len()
+    }
+    /// Where the frames are that start and end the job.
+    pub(crate) fn lifecycle_positions(&self) -> Vec<usize> {
+        self.index
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches!(entry.kind.as_deref(), Some("started" | "terminal")))
+            .map(|(position, _)| position)
+            .collect()
     }
     pub(crate) fn next_id(&self) -> u64 {
         self.index.next_id.unwrap_or(self.len() as u64)
@@ -1545,6 +1567,49 @@ mod tests {
         let first = decode(&bytes).unwrap();
         assert_eq!(first["truncated_before_seq"], first["seq"]);
         assert_eq!(store.index.truncated_before_seq, first["seq"].as_u64());
+    }
+
+    #[test]
+    fn opening_an_undamaged_replay_leaves_its_files_alone_and_cuts_an_unfinished_write() {
+        use std::os::unix::fs::MetadataExt;
+        let root = scratch();
+        let mut store = Store::open(root.path(), JOB).unwrap();
+        let output = frame(json!({"type":"output","seq":1,"bytes":"kept"}));
+        store
+            .append(&frame(json!({"type":"started","seq":0})))
+            .unwrap();
+        store.append(&output).unwrap();
+        store.append(&frame(json!({"type":"terminal"}))).unwrap();
+        drop(store);
+        let path = root.path().join("replay").join(JOB);
+        let segment = path.join("segment-0000000000000000");
+        let state = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.len())
+        };
+        let before = (state(&path.join("index.json")), state(&segment));
+        let store = Store::open(root.path(), JOB).unwrap();
+        assert_eq!((state(&path.join("index.json")), state(&segment)), before);
+        assert_eq!(store.lifecycle_positions(), [0, 2]);
+        drop(store);
+
+        // A write that never reached the index, and a file that only it used.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .unwrap();
+        file.write_all(b"unfinished").unwrap();
+        drop(file);
+        open(
+            &File::open(&path).unwrap(),
+            "record-00000000000000ff",
+            libc::O_RDWR | libc::O_CREAT,
+        )
+        .unwrap();
+        let store = Store::open(root.path(), JOB).unwrap();
+        assert_eq!(state(&segment).3, output.len() as u64);
+        assert!(!path.join("record-00000000000000ff").exists());
+        assert_eq!(store.frame(1).unwrap(), Some(output));
     }
 
     #[test]

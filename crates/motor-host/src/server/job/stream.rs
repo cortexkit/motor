@@ -266,12 +266,10 @@ impl Runtime {
                     .expect("host lock")
                     .job_replay_closed(job, ReplayCompletion::Terminal)?;
             }
-            for position in 0..store.len() {
+            for position in store.lifecycle_positions() {
                 let frame =
                     crate::replay::decode(&store.frame(position)?.context("replay frame")?)?;
-                if matches!(frame["type"].as_str(), Some("started" | "terminal")) {
-                    self.observe_job_frame(job, &frame)?;
-                }
+                self.observe_job_frame(job, &frame)?;
             }
             if let Some(seq) = store.last_seq() {
                 self.host.lock().expect("host lock").watermark(job, seq)?;
