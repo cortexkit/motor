@@ -220,6 +220,15 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   `an_outage_ends_a_job_in_line_only_with_its_queue_limit`,
   `broker_500_outage_exhausts_sixty_second_bound`
   (`crates/motor-module/src/hosted/tests/broker_outage.rs`).
+- A granted server that can't be reached, for example because its agent restarts,
+  is tried again under the same lease after 1, 2 and then every 4 seconds. The
+  queue-wait clock runs meanwhile. Nothing has been sent to the server then, not
+  even the lease's token. The token is good for five minutes, and the upload needs
+  the last two. So after three minutes the job gives the booking back and waits for
+  any server again, at most twice. A connection that a proxy refuses isn't tried again like this. Tests:
+  `a_server_that_restarts_for_ten_seconds_still_gets_the_job`,
+  `a_job_leaves_a_server_that_it_cannot_reach_before_its_lease_ends`
+  (`crates/motor-module/src/hosted/tests/server_outage.rs`).
 - While a macOS or Windows job waits at the broker, its wait text names the
   builds ahead of it and the end of a reservation that keeps every suitable
   server busy, when the broker reports them. Neither affects the queue-wait

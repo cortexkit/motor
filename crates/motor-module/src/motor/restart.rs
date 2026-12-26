@@ -706,13 +706,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_resumed_job_waits_for_the_network_and_then_runs() {
-        use crate::hosted::tests::broker_outage::Outage;
+        use crate::hosted::tests::broker_outage::{closed_port, Outage};
         let h = Harness::new(Behavior::CompleteRun).await;
         let (scratch, repo) = committed_repo();
         let root = scratch.0.join("state");
-        // The broker refuses connections for the first seconds after the restart.
-        let outage = Outage::new(&h.route.broker_url, Some(Duration::from_secs(4)));
-        let (id, old) = crashed_before_run(&h, &root, &repo, &outage.url).await;
+        // The broker refuses connections when ck-motor starts again.
+        let port = closed_port();
+        let url = format!("http://{}", port.local_addr().unwrap());
+        let (id, old) = crashed_before_run(&h, &root, &repo, &url).await;
         let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
         let after = test_motor(h.config(), &root, ssh).unwrap();
         after.resume_finishes().await;
@@ -727,6 +728,8 @@ mod tests {
         })
         .await;
         assert!(after.storage.job(id).unwrap().resume.is_some());
+        let broker = h.route.broker_url.strip_prefix("http://").unwrap();
+        let _broker = Outage::on(port, broker, Some(Duration::ZERO));
         let (_, terminal) = records(after.attach(AttachRequest::new(id, 0)).unwrap()).await;
         assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
         let bodies = lease_bodies(&h);

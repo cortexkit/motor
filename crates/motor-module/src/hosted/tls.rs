@@ -170,6 +170,11 @@ pub(super) struct ConnectFailure {
     pub proxy_fault: Option<String>,
 }
 impl ConnectFailure {
+    /// Whether there was no encrypted connection to the server at all, and no
+    /// proxy that refused one. Nothing of the lease has left this computer then.
+    pub(super) fn server_unreachable(&self) -> bool {
+        self.step == "tls" && self.error == Error::Connect && self.proxy_fault.is_none()
+    }
     pub(super) fn at(step: &'static str, error: Error) -> Box<Self> {
         Box::new(Self {
             error,

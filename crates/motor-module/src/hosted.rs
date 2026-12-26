@@ -682,6 +682,11 @@ const BOAT_PROVISIONING_WINDOW: Duration = Duration::from_secs(720);
 /// slots free as soon as a running job ends, so this is shorter than the
 /// broker's usual 5-second `no_capacity` wait.
 const HOST_FULL_RETRY_MS: u64 = 2_000;
+/// The longest pause between two connections to a server that can't be reached.
+const MAX_CONNECT_PAUSE: Duration = Duration::from_secs(4);
+/// What a lease keeps of its lifetime for the work between the connection and
+/// Run. The server ends a connection on which no Run arrives in time.
+const RUN_RESERVE: Duration = Duration::from_secs(120);
 pub(crate) const HOST_LOST_GRACE_S: u64 = 600;
 pub(crate) const CANCEL_ACKNOWLEDGED: &str = "hosted_cancel_acknowledged: awaiting runner terminal";
 pub(crate) const LEASE_WAIT_LABEL: &str = "a free Linux server";
@@ -1193,6 +1198,16 @@ fn resource_mismatch(
         None
     }
 }
+/// For how long ck-motor may still wait before it goes on with this lease. The
+/// server takes the token, and then Run, only until the token expires.
+pub(crate) fn time_to_wait(lease: &Lease) -> Duration {
+    Duration::from_millis(
+        lease
+            .token_expires_at_ms
+            .saturating_sub(crate::storage::now_ms()),
+    )
+    .saturating_sub(RUN_RESERVE)
+}
 /// Whether CLOUD accepts `placement` as a lease's `placement_hint`: a host in
 /// the name grammar, optionally with the `boat:` prefix of a Boat placement,
 /// and a vm in the name grammar (never null).
@@ -1475,7 +1490,7 @@ enum RebookCause<'a> {
     /// The runner proved that an upload was cut before the command started.
     CutUpload,
     ConnectCapacity(&'a str),
-    /// The booked overflow sandbox could not be reached.
+    /// The booked machine could not be reached.
     Unreachable(&'a str),
     RunnerFull(&'a str),
 }
@@ -2523,9 +2538,53 @@ impl Client {
             tracing::info!(job_id = %id, attempt, transport = if lease.ssh.is_some() { "ssh" } else { "tls" },
                 "hosted connect started");
             self.progress.hosted_connect(state.workspace_slot);
-            let connected = self
-                .while_placing(self.connect(id, runner_id, &lease, &key, motor_lease::Purpose::Run))
-                .await?;
+            let start_by = tokio::time::Instant::now() + time_to_wait(&lease);
+            let mut pause = Duration::from_secs(1);
+            let (connected, unreachable) = loop {
+                let connected = self
+                    .while_placing(self.connect(
+                        id,
+                        runner_id,
+                        &lease,
+                        &key,
+                        motor_lease::Purpose::Run,
+                    ))
+                    .await?;
+                // A server that restarts, or a computer that changes its network.
+                // The server has seen nothing of this job, not even its token, so
+                // the same lease can be tried again for as long as it is valid.
+                let unreachable = !boat
+                    && !hosted_test
+                    && matches!(&connected, Err(failure) if failure.server_unreachable());
+                if !unreachable {
+                    break (connected, false);
+                }
+                let mut clock = LeaseDeadline::Queue {
+                    budget: &mut *budget,
+                    storage,
+                    job: id,
+                };
+                clock.set_clock(true, true)?;
+                let now = tokio::time::Instant::now();
+                let end = start_by
+                    .min(now + time_to_wait(&lease))
+                    .min(budget.deadline());
+                tracing::info!(job_id = %id, attempt, host = %lease.placement.host,
+                    "hosted server unreachable; trying it again");
+                self.while_placing(tokio::time::sleep_until(end.min(now + pause)))
+                    .await?;
+                if tokio::time::Instant::now() >= end {
+                    break (connected, true);
+                }
+                pause = (pause * 2).min(MAX_CONNECT_PAUSE);
+            };
+            if connected.is_ok() && budget.runs() {
+                budget.pause();
+                let saved = budget.saved();
+                storage
+                    .hosted_update(id, |state| state.queue_budget = Some(saved))
+                    .map_err(|_| Error::Broker)?;
+            }
             match &connected {
                 Ok(_) => tracing::info!(job_id = %id, attempt, "hosted connect succeeded"),
                 Err(failure) => {
@@ -2618,6 +2677,27 @@ impl Client {
                 cut_off = Error::Connect;
                 self.wait_rebook(budget.deadline(), cut_off).await?;
                 continue 'lease_requests;
+            }
+            if unreachable {
+                if budget.is_spent() {
+                    return Err(self.wait_expired(Error::Connect));
+                }
+                if attempt < 2 {
+                    // The lease can't start any more. Its release is owed, and the
+                    // job goes back into the line for any server.
+                    self.rebook(
+                        id,
+                        &mut body,
+                        storage,
+                        false,
+                        Some(budget.saved()),
+                        RebookCause::Unreachable(&lease.placement.host),
+                    )?;
+                    cut_off = Error::Connect;
+                    self.wait_rebook(budget.deadline(), cut_off).await?;
+                    continue 'lease_requests;
+                }
+                return Err(Error::Connect);
             }
             if !boat
                 && matches!(&connected, Err(failure) if matches!(failure.error, Error::HostFull | Error::Capacity))
@@ -2817,7 +2897,9 @@ impl Client {
                 if !settled {
                     s.pending_releases.push(old_id);
                     // Capacity waits are not failed transport attempts.
-                    s.placement_attempts = s.placement_attempts.saturating_sub(1);
+                    if !matches!(cause, RebookCause::Unreachable(_)) {
+                        s.placement_attempts = s.placement_attempts.saturating_sub(1);
+                    }
                 }
                 s.lease_request = Some(body.clone());
                 s.lease_queue_key.clone_from(&body.queue_key);
@@ -2854,7 +2936,7 @@ impl Client {
                 host, "hosted capacity refusal; re-booking");
         } else if let RebookCause::Unreachable(host) = cause {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
-                host, "overflow machine unreachable; re-booking");
+                host, "hosted machine unreachable; re-booking");
         } else {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 cause = if matches!(cause, RebookCause::CutUpload) { "cut upload" } else { "restart" },

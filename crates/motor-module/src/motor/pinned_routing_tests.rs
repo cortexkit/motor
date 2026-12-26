@@ -23,7 +23,7 @@ pub(super) fn request(workspace: &Path) -> RunRequest {
     crate::cli::build_request(&args).unwrap()
 }
 
-pub(super) fn lease_bodies(h: &Harness) -> Vec<serde_json::Value> {
+pub(crate) fn lease_bodies(h: &Harness) -> Vec<serde_json::Value> {
     h.lease_bodies
         .lock()
         .unwrap()

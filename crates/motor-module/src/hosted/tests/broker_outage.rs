@@ -3,6 +3,13 @@ use crate::hosted::boat_tests::committed_repo;
 use crate::hosted_salt::tests::motor as test_motor;
 use tokio::{net::TcpSocket, task::JoinSet};
 
+/// A reserved port that refuses connections until somebody listens there.
+pub(crate) fn closed_port() -> TcpSocket {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    socket
+}
+
 /// Reserve the broker's port without listening, then forward to the real fake
 /// broker after recovery. Connections fail at TCP connect, not as HTTP refusals.
 pub(crate) struct Outage {
@@ -12,10 +19,14 @@ pub(crate) struct Outage {
 
 impl Outage {
     pub(crate) fn new(target: &str, recovery: Option<Duration>) -> Self {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let target = target.strip_prefix("http://").unwrap();
+        Self::on(closed_port(), target, recovery)
+    }
+
+    /// The same on a port of [`closed_port`].
+    pub(crate) fn on(socket: TcpSocket, target: &str, recovery: Option<Duration>) -> Self {
         let url = format!("http://{}", socket.local_addr().unwrap());
-        let target = target.strip_prefix("http://").unwrap().to_owned();
+        let target = target.to_owned();
         let task = tokio::spawn(async move {
             match recovery {
                 Some(delay) => tokio::time::sleep(delay).await,

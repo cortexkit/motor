@@ -191,6 +191,8 @@ impl Timeline {
 
 pub struct Harness {
     pub timeline: Arc<Timeline>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub host_address: String,
     pub route: HostedJobState,
     pub broker: Arc<Mutex<FakeBroker>>,
     pub requests: Arc<Mutex<Vec<String>>>,
@@ -268,6 +270,15 @@ impl Harness {
         Self::with_host(behavior, "test-host").await
     }
     pub async fn with_host(behavior: Behavior, host_id: &'static str) -> Self {
+        Self::with_endpoint(behavior, host_id, None).await
+    }
+    /// Leases name `endpoint` as the server's address, for a test that decides when
+    /// that address leads to `host_address`.
+    pub async fn with_endpoint(
+        behavior: Behavior,
+        host_id: &'static str,
+        endpoint: Option<String>,
+    ) -> Self {
         let timeline = Arc::new(Timeline::new());
         // A deliberately self-signed certificate for an unrelated DNS name.
         let rcgen::CertifiedKey { cert, key_pair } =
@@ -288,10 +299,11 @@ impl Harness {
         .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_address = host.local_addr().unwrap().to_string();
         let endpoint = if matches!(behavior, Behavior::ConnectFailure) {
             "127.0.0.1:1".to_string()
         } else {
-            host.local_addr().unwrap().to_string()
+            endpoint.unwrap_or_else(|| host_address.clone())
         };
         let signing = SigningKey::from_bytes(&[7; 32]);
         let mut keys = KeySet::default();
@@ -1306,6 +1318,7 @@ impl Harness {
         });
         Self {
             timeline,
+            host_address,
             route: HostedJobState {
                 broker_url,
                 token_source: BrokerTokenSource::Fake,
