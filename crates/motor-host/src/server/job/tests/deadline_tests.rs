@@ -521,7 +521,10 @@ async fn prestart_deadline_uses_validated_run_queue_budget() {
     let boot = runtime.host.lock().unwrap().snapshot.per_job.executions[JOB]
         .boot_started_at_ms
         .unwrap();
-    let deadline = boot + 2_000 + crate::billing::BACKSTOP_CANCEL_GRACE_MS;
+    // The queue-wait limit alone doesn't end a preparation.
+    let limit = boot + 2_000 + crate::billing::BACKSTOP_CANCEL_GRACE_MS;
+    runtime.tick_jobs(limit).unwrap();
+    let deadline = limit + PREPARATION_ALLOWANCE_MS;
     runtime.tick_jobs(deadline - 1).unwrap();
     assert!(!fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
     let logs = crate::test_logs::capture(|| runtime.tick_jobs(deadline).unwrap());
@@ -544,6 +547,79 @@ async fn prestart_deadline_uses_validated_run_queue_budget() {
     }
     drop(client);
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_upload_that_moves_does_not_spend_the_time_to_prepare() {
+    let (runtime, fake, storage) = fixture();
+    let boot = unix_ms();
+    let moved = boot + 30 * 60 * 1000;
+    let mut c = claims(JOB);
+    // The host also refuses a Run that is past the billing window.
+    c.exp += 2 * 60 * 60;
+    let id = claim(&runtime, &c);
+    let execution = {
+        let mut host = runtime.host.lock().unwrap();
+        let execution = host.begin_job_boot_at(JOB, boot).unwrap().unwrap();
+        host.job_runner_hello(JOB).unwrap();
+        execution
+    };
+    let launch = Arc::new(Launch::default());
+    launch.started.store(true, Ordering::Release);
+    *launch.boot_ready_at_ms.lock().unwrap() = Some(boot);
+    *launch.prestart_limit_ms.lock().unwrap() = Some(2_000);
+    runtime
+        .job_launches
+        .lock()
+        .unwrap()
+        .insert(JOB.into(), launch.clone());
+
+    // Half of the upload has reached the server after half an hour.
+    let mut request = run(JOB);
+    request["bundles"] = json!([{
+        "index": 0, "repository": request["repository_root"],
+        "length": 6, "sha256": "0".repeat(64),
+    }]);
+    let assignment = storage.acquire(&execution).unwrap();
+    let mut spool = Spool::create(&assignment.spool).unwrap();
+    for value in [
+        request,
+        json!({"type":"bundle_chunk","index":0,"offset":0,"data":"YWJj"}),
+    ] {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &value).await.unwrap();
+        spool.append(&Raw { bytes, value }).await.unwrap();
+    }
+    let prelude = Replay {
+        spool,
+        reader: Reader::default(),
+        have_replies: 0,
+        withdraw_replies: 0,
+        hello_len: 0,
+    };
+    let (relay, guest) = UnixStream::pair().unwrap();
+    guest.set_nonblocking(true).unwrap();
+    let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+    let runner = async {
+        assert_eq!(read_frame(&mut guest).await.unwrap()["type"], "run");
+        let chunk = read_frame(&mut guest).await.unwrap();
+        assert_eq!(chunk["type"], "bundle_chunk");
+        drop(guest);
+    };
+    let collector = stream::collect_for_test(&runtime, &c, relay, Some((id, prelude)), || moved);
+    let (_, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(collector, runner)
+    })
+    .await
+    .unwrap();
+    assert_eq!(*launch.upload_moved_at_ms.lock().unwrap(), Some(moved));
+
+    let deadline =
+        moved + 2_000 + PREPARATION_ALLOWANCE_MS + crate::billing::BACKSTOP_CANCEL_GRACE_MS;
+    runtime.tick_jobs(deadline - 1).unwrap();
+    assert!(!fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
+    runtime.tick_jobs(deadline).unwrap();
+    assert!(fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
 }
 
 #[test]

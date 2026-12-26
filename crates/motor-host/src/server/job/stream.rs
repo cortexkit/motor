@@ -722,8 +722,11 @@ async fn collect(
                         return Ok(());
                     }
                 }
-                upload.observe(&frame.value)?;
+                let moved = upload.observe(&frame.value)?;
                 write.lock().await.write_all(&frame.bytes).await?;
+                if moved {
+                    runtime.note_upload_moved(&claims.jti, now_ms());
+                }
             }
             remove_spool(&p.spool.path)?;
             let (received, expected) = upload.bytes();
@@ -788,7 +791,7 @@ async fn collect(
                             host.note_job_repository(&claims.jti, &run.repository_root)?;
                         }
                     }
-                    upload.observe(&frame)?;
+                    let moved = upload.observe(&frame)?;
                     if let Some(reply) = reply {
                         let kind = format!("{}_reply", frame["type"].as_str().context("control type")?);
                         pending.lock().expect("pending replies").entry(kind).or_default().push_back(reply);
@@ -796,6 +799,9 @@ async fn collect(
                     guest_write_pending.set(true);
                     write.lock().await.write_all(&bytes).await?;
                     guest_write_pending.set(false);
+                    if moved {
+                        runtime.note_upload_moved(&claims.jti, now_ms());
+                    }
                     last_write = tokio::time::Instant::now();
                     if frame["type"] == "bundle_chunk" && !first_live_forwarded.replace(true) {
                         let (received, expected) = upload.bytes();
@@ -1858,7 +1864,8 @@ impl Upload {
     fn bytes(&self) -> (u64, u64) {
         (self.received.iter().sum(), self.expected.iter().sum())
     }
-    fn observe(&mut self, frame: &Value) -> Result<()> {
+    /// Returns whether the frame brought declared bytes that were missing.
+    fn observe(&mut self, frame: &Value) -> Result<bool> {
         match frame["type"].as_str() {
             Some("run") => {
                 let motor_protocol::Frame::Run(run) = motor_protocol::Frame::deserialize(frame)?
@@ -1887,14 +1894,17 @@ impl Upload {
                 else {
                     unreachable!()
                 };
-                if let Some(received) = self.received.get_mut(index as usize) {
+                let index = index as usize;
+                if let Some(received) = self.received.get_mut(index) {
                     if *received == offset {
+                        let missing = *received < self.expected[index];
                         *received = received.saturating_add(data.0.len() as u64);
+                        return Ok(missing && !data.0.is_empty());
                     }
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
 }

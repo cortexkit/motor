@@ -287,7 +287,12 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   pre-start deadline begins once the checkout disk is ready and includes the
   caller's queue-wait budget plus a cancellation grace period. Expiry before VM
   boot and Run delivery ends as `refused_before_start` / `queue_wait_exceeded`,
-  with `ran: none` and zero usage.
+  with `ran: none` and zero usage. Once the VM boots, the job gets 20 more
+  minutes for boot, upload and preparation, because a job that waited long has
+  only seconds of its budget left. While an upload moves, this time doesn't run.
+  Tests: `prestart_deadline_uses_validated_run_queue_budget` and
+  `an_upload_that_moves_does_not_spend_the_time_to_prepare`
+  (`crates/motor-host/src/server/job/tests/deadline_tests.rs`).
 
   In per-job mode, a job waiting for its checkout disk starts only if there is
   enough time left in its billing window to boot the VM, run for the full job

@@ -13,6 +13,13 @@ mod runner_diagnostics;
 /// is better off sending its whole history than waiting.
 const HAVE_COPY_WAIT: Duration = Duration::from_secs(3);
 
+/// What a job gets, on top of its queue-wait limit, from the start of its VM's
+/// boot until its command starts. Boot, upload and preparation are not a wait
+/// for room: a job that waited long elsewhere brings a limit of a few seconds
+/// and still has to be prepared. The runner ends a preparation by itself after
+/// 15 minutes and says why, so this comes later.
+const PREPARATION_ALLOWANCE_MS: u64 = 20 * 60 * 1000;
+
 #[derive(Default)]
 pub(super) struct Launch {
     started: AtomicBool,
@@ -24,6 +31,10 @@ pub(super) struct Launch {
     pending: AtomicBool,
     prestart_limit_ms: Mutex<Option<u64>>,
     boot_ready_at_ms: Mutex<Option<u64>>,
+    /// When the VM last took a new part of the caller's upload. A large upload
+    /// over a slow line can take longer than the preparation may, so the time
+    /// until the start counts from here. The runner ends an upload that stalls.
+    upload_moved_at_ms: Mutex<Option<u64>>,
     #[cfg(test)]
     relay_result_gate: Mutex<Option<Arc<RelayResultGate>>>,
 }
@@ -33,6 +44,26 @@ impl Launch {
         let limit_ms = run.queue_wait_limit_s.saturating_mul(1000);
         *self.prestart_limit_ms.lock().expect("prestart limit") = Some(limit_ms);
         limit_ms
+    }
+
+    /// How long the job may take to start its command, once its Run is known.
+    fn start_limit_ms(&self, boot_started: bool) -> Option<u64> {
+        let queue_limit = (*self.prestart_limit_ms.lock().expect("prestart limit"))?;
+        // Before its boot, a job whose disk is ready waits for memory, and only
+        // its queue-wait limit counts.
+        let allowance = if boot_started {
+            PREPARATION_ALLOWANCE_MS
+        } else {
+            0
+        };
+        Some(queue_limit.saturating_add(allowance))
+    }
+
+    /// When the time for `start_limit_ms` began.
+    fn start_limit_from_ms(&self) -> Option<u64> {
+        let ready = *self.boot_ready_at_ms.lock().expect("boot ready time");
+        let moved = *self.upload_moved_at_ms.lock().expect("upload time");
+        ready.max(moved)
     }
 }
 
@@ -165,6 +196,13 @@ impl Runtime {
             self.stop_job(job, true, unclean)?;
         }
         Ok(())
+    }
+
+    fn note_upload_moved(&self, job: &str, now_ms: u64) {
+        let launches = self.job_launches.lock().expect("job launches");
+        if let Some(launch) = launches.get(job) {
+            *launch.upload_moved_at_ms.lock().expect("upload time") = Some(now_ms);
+        }
     }
 
     pub(super) fn per_job(&self) -> bool {
@@ -635,7 +673,7 @@ impl Runtime {
                     // A reused checkout can boot before Run arrives. Until
                     // then the boot deadline and lease expiry bound the launch.
                     Some(launch) => (
-                        (*launch.prestart_limit_ms.lock().expect("prestart limit"))?,
+                        launch.start_limit_ms(e.boot_started)?,
                         "run_queue_wait_limit",
                     ),
                     None => (
@@ -645,7 +683,7 @@ impl Runtime {
                 };
                 let at = launch
                     .as_ref()
-                    .and_then(|launch| *launch.boot_ready_at_ms.lock().expect("boot ready time"))
+                    .and_then(|launch| launch.start_limit_from_ms())
                     .or(e.boot_started_at_ms)
                     .or_else(|| e.boot_started.then(|| e.claims.iat.saturating_mul(1000)))?;
                 (
