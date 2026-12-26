@@ -180,7 +180,6 @@ impl Endpoint {
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.runtime.host.lock().unwrap().guest_unready("sandbox");
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

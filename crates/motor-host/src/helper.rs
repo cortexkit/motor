@@ -2,16 +2,18 @@ use crate::local_runner::{ControlStream, RelayStream};
 #[cfg(unix)]
 use anyhow::{anyhow, bail};
 use anyhow::{ensure, Context, Result};
-use serde_json::{json, Value};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
 use std::io::{Read, Write};
+use std::time::Duration;
 #[cfg(unix)]
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
-use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
 pub const FRAME_LIMIT: usize = 1_048_576;

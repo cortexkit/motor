@@ -1,7 +1,7 @@
 use motor_protocol::{BytePayload, Frame, Outcome};
 use motor_vm_helper::{
     job::Start,
-    linux::{cgroup, fs as helper_fs, tenant},
+    linux::{cgroup, fs as helper_fs, vmm},
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -535,7 +535,7 @@ fn isolated_vm(probe: Probe) {
             if path == "/network-interfaces/eth0" {
                 body["host_dev_name"] = json!(tap_name);
             }
-            tenant::api(&short_root, "PUT", path, &body).unwrap();
+            vmm::api(&short_root, "PUT", path, &body).unwrap();
         }
         let init = motor_protocol::TenantAgentRequest::AttachTenant {
             generation: 1,

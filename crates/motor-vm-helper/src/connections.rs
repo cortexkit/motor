@@ -64,6 +64,8 @@ impl ConnectionGate {
         self.connections.lock().unwrap().peers.remove(&id);
     }
 
+    // Only the Linux server and the tests stop a gate.
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
     }

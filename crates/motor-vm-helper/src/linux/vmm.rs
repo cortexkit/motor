@@ -136,7 +136,7 @@ const API_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Sends one request to a VMM's API socket. An error names the request, the
 /// step and Firecracker's own fault message.
-pub(super) fn api(root: &Path, method: &str, path: &str, body: &Value) -> Result<()> {
+pub fn api(root: &Path, method: &str, path: &str, body: &Value) -> Result<()> {
     let started = Instant::now();
     let failure = |step: &str, error: std::io::Error| {
         let detail = if matches!(

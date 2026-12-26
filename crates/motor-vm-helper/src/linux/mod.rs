@@ -7,7 +7,9 @@ pub mod process;
 pub mod server;
 pub mod startup_check;
 mod tenant_network;
-mod vmm;
+// Public only because motor-host's test with a real guest calls `vmm::api`.
+#[doc(hidden)]
+pub mod vmm;
 
 use crate::{config::Config, Error, Machine, Result};
 use std::{

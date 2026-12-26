@@ -7,6 +7,51 @@ fn refused<T: std::fmt::Debug>(result: Result<T, Error>, reason: Refusal) {
         "{result:?}"
     );
 }
+/// Several accounts share a sandbox or local runner, so the job id alone must
+/// not let another account's token replace a job or attach to it.
+#[test]
+fn a_known_job_keeps_its_account_and_placement_on_a_shared_runner() {
+    use motor_host::config::{LocalPlatform, LocalRunnerSettings};
+    const OTHER: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
+    let local_runner = HostSettings::LocalRunner(LocalRunnerSettings {
+        platform: LocalPlatform::MacosArm64,
+        accounts: vec![claims(JOB).sub, OTHER.into()],
+        job_channel: "jobs".into(),
+        event_channel: "events".into(),
+        admin_channel: "admin".into(),
+        report_reservation: false,
+    });
+    for settings in [settings(), local_runner] {
+        let name = settings.name();
+        let mut h = Host::new(
+            settings,
+            Snapshot::default(),
+            Box::<MemoryJournal>::default(),
+        );
+        h.claim(claims(JOB), NOW * 1000).unwrap();
+        let before = h.snapshot.clone();
+        for purpose in [Purpose::Attach, Purpose::Run] {
+            // A newer token of the same job may replace a Run, so only the
+            // account or the placement can be the reason for these refusals.
+            let mut later = claims(JOB);
+            later.purpose = purpose;
+            later.iat += 1;
+            later.exp += 1;
+            let mut other_account = later.clone();
+            other_account.sub = OTHER.into();
+            let mut other_placement = later.clone();
+            other_placement.placement.vm = Some("other".into());
+            for changed in [other_account, other_placement] {
+                refused(h.claim(changed, NOW * 1000), Refusal::Auth);
+                assert!(h.snapshot == before, "{name}: {purpose:?} changed the job");
+            }
+            assert!(
+                h.claim(later, NOW * 1000).is_ok(),
+                "{name}: {purpose:?} with the job's own account and placement"
+            );
+        }
+    }
+}
 #[test]
 fn every_run_checks_host_full_without_summing_memory_caps_and_attach_is_free() {
     let mut h = host();
