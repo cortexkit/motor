@@ -694,6 +694,45 @@ fn offline_checkpoint_preserves_the_journal_when_the_checkpoint_is_missing() {
 }
 
 #[test]
+fn a_start_without_the_checkpoint_keeps_the_journal_and_begins_a_new_store() {
+    let scratch = ScratchDir::new("motor-start-missing-checkpoint");
+    let source = scratch.join("source");
+    let storage = Storage::open(&source).unwrap();
+    let lost = Uuid::now_v7();
+    storage.cancel(lost, true).unwrap();
+    let damaged = scratch.join("store");
+    copy_store(&source, &damaged);
+    let segment = log(&damaged);
+    let bytes = fs::read(&segment).unwrap();
+    assert!(!bytes.is_empty());
+    assert_eq!(kept_records(&damaged).unwrap(), None);
+    fs::remove_file(damaged.join("state.json")).unwrap();
+
+    let started = Storage::open(&damaged).unwrap();
+    assert!(started.job(lost).is_none());
+    let kept = kept_records(&damaged).unwrap().unwrap();
+    assert_eq!(kept.parent(), damaged.parent());
+    let kept_segment = kept.join(segment.file_name().unwrap());
+    assert_eq!(fs::read(&kept_segment).unwrap(), bytes);
+
+    // The new store works, and later starts leave the kept folder alone.
+    let id = Uuid::now_v7();
+    started.create(id, 60, None, None, false).unwrap();
+    drop(started);
+    assert!(Storage::open(&damaged).unwrap().job(id).is_some());
+    assert_eq!(kept_records(&damaged).unwrap(), Some(kept));
+    assert_eq!(fs::read(&kept_segment).unwrap(), bytes);
+
+    // A first start that failed before it wrote the checkpoint leaves an empty
+    // segment, which is nothing to keep.
+    let fresh = scratch.join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    fs::write(fresh.join(segment.file_name().unwrap()), b"").unwrap();
+    drop(Storage::open(&fresh).unwrap());
+    assert_eq!(kept_records(&fresh).unwrap(), None);
+}
+
+#[test]
 fn offline_checkpoint_accepts_an_old_writers_checkpoint_over_a_stale_journal() {
     let root = ScratchDir::new("motor-offline-checkpoint-old-writer-source");
     let storage = Storage::open(&root).unwrap();

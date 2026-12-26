@@ -538,7 +538,15 @@ Run bindings, resubmission bindings, pending broker finishes, and direct-secret
 creation are not deferred. Legacy fallback synchronously writes JSON snapshots.
 A partial or checksum-invalid final journal frame is
 ignored and truncated before the next append; interior corruption or sequence
-gaps fail startup rather than silently dropping durable intents. Tests:
+gaps fail startup rather than silently dropping durable intents. If `state.json`
+is missing but journal segments with records are there, the records can't be
+replayed. `ck-motor` then moves those segments into a folder beside the store,
+named `<store>.kept-<UTC time>`, logs a warning and begins a new store. It never
+deletes that folder, and `ck doctor` reports it for as long as it exists. An empty
+segment without `state.json` comes from a first start that failed and is removed.
+Tests:
+`a_start_without_the_checkpoint_keeps_the_journal_and_begins_a_new_store`,
+`a_store_without_its_main_file_is_a_problem_before_and_after_the_next_start`,
 `journal_replays_atomic_upserts_and_deletions_without_shutdown`,
 `torn_final_frames_are_truncated_before_later_appends`,
 `corrupt_interior_frames_and_sequence_gaps_are_errors`.

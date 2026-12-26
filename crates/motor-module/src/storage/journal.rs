@@ -6,6 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -373,10 +374,15 @@ fn open_with_mode(
     let (mut value, position) = match read_checkpoint(root, |path| File::open(path)) {
         Ok(checkpoint) => checkpoint,
         Err(CheckpointError::Read(e)) if e.kind() == io::ErrorKind::NotFound => match mode {
-            OpenMode::Initialize => (
-                serde_json::to_value(State::default()).map_err(io::Error::other)?,
-                None,
-            ),
+            OpenMode::Initialize => {
+                if let Some(kept) = set_records_aside(root)? {
+                    tracing::warn!(path = %kept.display(), "the job store's state.json is missing; kept its journal in another folder and began a new store");
+                }
+                (
+                    serde_json::to_value(State::default()).map_err(io::Error::other)?,
+                    None,
+                )
+            }
             OpenMode::Existing => return Err(missing_checkpoint()),
         },
         Err(e) => return Err(e.into()),
@@ -622,6 +628,86 @@ impl Journal {
     }
 }
 
+/// The journal segments that hold records. A first start that failed can leave
+/// an empty segment without a checkpoint; that one holds nothing worth keeping.
+fn segments_with_records(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if segment_epoch(&entry.file_name()).is_some() {
+            let metadata = entry.metadata()?;
+            if metadata.is_file() && metadata.len() > 0 {
+                found.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What the name of a folder with set-aside records begins with. The time, and
+/// a number if that name is taken, follows.
+fn kept_prefix(root: &Path) -> OsString {
+    let mut name = root.file_name().unwrap_or_default().to_owned();
+    name.push(".kept-");
+    name
+}
+
+/// Moves journal segments with records to a new folder beside the store and
+/// says where. Without their checkpoint they can't be replayed, but they may be
+/// all that is left of running jobs and undelivered cancels, and beginning a new
+/// store removes the segments of every other one. Nothing deletes the folder:
+/// `ck doctor` names it, and its owner decides.
+fn set_records_aside(root: &Path) -> io::Result<Option<PathBuf>> {
+    let segments = segments_with_records(root)?;
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    let mut name = kept_prefix(root);
+    // Windows allows no colon in a file name.
+    name.push(super::history::utc(super::now_ms())?.1.replace(':', "-"));
+    let mut number = 1;
+    let kept = loop {
+        let mut name = name.clone();
+        if number > 1 {
+            name.push(format!("-{number}"));
+        }
+        let kept = root.with_file_name(name);
+        match fs::create_dir(&kept) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            result => break result.map(|()| kept)?,
+        }
+    };
+    for segment in segments {
+        fs::rename(&segment, kept.join(segment.file_name().unwrap_or_default()))?;
+    }
+    local_files::sync_folder(&kept)?;
+    if let Some(parent) = kept.parent().filter(|parent| parent.is_dir()) {
+        local_files::sync_folder(parent)?;
+    }
+    local_files::sync_folder(root)?;
+    Ok(Some(kept))
+}
+
+/// The newest folder with records that were set aside from this store.
+pub(crate) fn kept_records(root: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(parent) = root.parent() else {
+        return Ok(None);
+    };
+    let prefix = kept_prefix(root);
+    let mut newest: Option<PathBuf> = None;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let is_kept = entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes());
+        if is_kept && entry.file_type()?.is_dir() {
+            newest = newest.max(Some(entry.path()));
+        }
+    }
+    Ok(newest)
+}
+
 // Tests inspect bytes already on disk at the network-effect boundary, not a
 // clone of the live in-memory state or a shutdown-generated checkpoint.
 #[cfg(test)]
@@ -639,19 +725,21 @@ pub(crate) fn durable_value(root: &Path) -> io::Result<Value> {
     Ok(value)
 }
 
+/// The epoch in the name of a journal segment. None for every other file.
+fn segment_epoch(name: &OsStr) -> Option<Uuid> {
+    let (epoch, sequence) = name
+        .to_str()?
+        .strip_prefix("journal-")?
+        .strip_suffix(".jsonl")?
+        .rsplit_once('-')?;
+    sequence.parse::<u64>().ok()?;
+    Uuid::parse_str(epoch).ok()
+}
+
 fn remove_other_epochs(root: &Path, epoch: Uuid) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some((old, sequence)) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("journal-"))
-            .and_then(|n| n.strip_suffix(".jsonl"))
-            .and_then(|n| n.rsplit_once('-'))
-        else {
-            continue;
-        };
-        if sequence.parse::<u64>().is_ok() && Uuid::parse_str(old).is_ok_and(|old| old != epoch) {
+        if segment_epoch(&entry.file_name()).is_some_and(|old| old != epoch) {
             fs::remove_file(entry.path())?;
         }
     }

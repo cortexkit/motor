@@ -419,7 +419,7 @@ fn outcome(outcome: &Outcome) -> serde_json::Result<serde_json::Value> {
     Ok(value)
 }
 
-fn utc(ms: u64) -> io::Result<(String, String)> {
+pub(super) fn utc(ms: u64) -> io::Result<(String, String)> {
     let dt =
         DateTime::from_unix_duration(Duration::from_secs(ms / 1000)).map_err(io::Error::other)?;
     let day = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day());

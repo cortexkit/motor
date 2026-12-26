@@ -1,9 +1,13 @@
-use super::{decode_state, read_checkpoint, replay, CheckpointError, FORMAT_VERSION};
+use super::{
+    decode_state, read_checkpoint, replay, segments_with_records, CheckpointError, FORMAT_VERSION,
+};
 use std::{fs, fs::File, io, path::Path};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StoreIssue {
     CheckpointNotJson,
+    /// Journal segments hold records, but the checkpoint they build on is gone.
+    CheckpointMissing,
     JournalCorrupt,
     NewerFormat(u8),
 }
@@ -30,7 +34,7 @@ fn verify(
         // A running writer can publish a new checkpoint after we read the old
         // one and remove its now-covered segments. Re-read both before calling
         // a disagreement corruption.
-        Some(StoreIssue::JournalCorrupt) => verify_once(root, open),
+        Some(StoreIssue::JournalCorrupt | StoreIssue::CheckpointMissing) => verify_once(root, open),
         issue => Ok(issue),
     }
 }
@@ -43,7 +47,9 @@ fn verify_once(
         Ok(checkpoint) => checkpoint,
         // Startup can initialize a store with no checkpoint yet.
         Err(CheckpointError::Read(error)) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
+            return Ok(
+                (!segments_with_records(root)?.is_empty()).then_some(StoreIssue::CheckpointMissing)
+            );
         }
         Err(CheckpointError::Read(error)) if error.kind() != io::ErrorKind::InvalidData => {
             return Err(error);

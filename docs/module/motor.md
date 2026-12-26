@@ -496,7 +496,7 @@ ck motor first JOB_ID
 
 ### What `ck doctor` checks
 
-`ck doctor` checks that its program is installed and that it runs healthy.
+`ck doctor` checks that its program is installed and that it runs healthy. It also reports when Remote Builds lost the main file of its job store. Remote Builds then starts with a new store and no longer knows the earlier jobs of this computer. It keeps what was left in a folder beside the store. `ck doctor` names that folder until you delete it.
 
 For Remote Builds' own health report, run `ck health motor`. The report never contacts a server when you ask for it: Remote Builds checks in the background every 15 seconds, and the report shows the latest result. A typical line looks like this:
 

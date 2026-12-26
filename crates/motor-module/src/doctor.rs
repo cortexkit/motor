@@ -1,4 +1,4 @@
-use crate::storage::{verify_store, StoreIssue, FORMAT_VERSION};
+use crate::storage::{kept_records, verify_store, StoreIssue, FORMAT_VERSION};
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, FixRefusal, PreflightError},
     DecodeError, Evidence, EvidenceValue, Finding, FindingId, Fix, PathCategory, Severity,
@@ -75,6 +75,12 @@ fn check(
             .map(|issue| match issue {
                 StoreIssue::CheckpointNotJson => unreadable(&store, "checkpoint_not_json"),
                 StoreIssue::JournalCorrupt => unreadable(&store, "journal_corrupt"),
+                StoreIssue::CheckpointMissing => finding(
+                    "store.checkpoint_missing",
+                    Severity::Error,
+                    "Remote Builds lost the main file of its job store and no longer knows this computer's earlier jobs. At its next start it keeps what is left in another folder and begins a new store.",
+                    [("store", store_path(&store))],
+                ),
                 StoreIssue::NewerFormat(version) => finding(
                     "store.newer_than_program",
                     Severity::Error,
@@ -86,6 +92,21 @@ fn check(
                 ),
             })
     };
+
+    // Looks only beside a store that passed the check of its location above.
+    let kept_finding = if volume_dir == store {
+        kept_records(&store).map_err(|_| CheckError)?
+    } else {
+        None
+    }
+    .map(|kept| {
+        finding(
+            "store.records_kept",
+            Severity::Warning,
+            "Remote Builds lost its job store's main file and began a new store, so it no longer knows this computer's earlier jobs. What was left is in the named folder, which you can delete.",
+            [("folder", store_path(&kept))],
+        )
+    });
 
     let free_bytes = available_space(volume_dir).map_err(|_| CheckError)?;
     let disk_finding = (free_bytes < MIN_FREE_BYTES).then(|| {
@@ -102,6 +123,7 @@ fn check(
     });
     store_finding
         .into_iter()
+        .chain(kept_finding)
         .chain(disk_finding)
         .collect::<Result<_, _>>()
         .map_err(|_| CheckError)
@@ -211,5 +233,50 @@ mod tests {
         })
         .unwrap();
         assert!(healthy.is_empty());
+    }
+
+    #[test]
+    fn a_store_without_its_main_file_is_a_problem_before_and_after_the_next_start() {
+        use crate::storage::Storage;
+
+        let data = ScratchDir::new("motor-doctor-missing-checkpoint");
+        let store = data.join(STORE);
+        let found = || {
+            check(&data, |_| Ok(MIN_FREE_BYTES))
+                .unwrap()
+                .into_iter()
+                .map(|finding| {
+                    let [evidence] = finding.evidence() else {
+                        panic!("expected one path: {finding:?}")
+                    };
+                    let EvidenceValue::Path { path, .. } = evidence.value() else {
+                        panic!("expected a path: {finding:?}")
+                    };
+                    (finding.id().as_str().to_owned(), PathBuf::from(path))
+                })
+                .collect::<Vec<_>>()
+        };
+        // A first start that failed leaves an empty segment and nothing else.
+        fs::create_dir_all(&store).unwrap();
+        let segment =
+            store.join("journal-00000000-0000-4000-8000-000000000001-00000000000000000001.jsonl");
+        fs::write(&segment, b"").unwrap();
+        assert!(found().is_empty());
+
+        fs::write(&segment, b"records").unwrap();
+        assert_eq!(
+            found(),
+            [("store.checkpoint_missing".to_owned(), store.clone())]
+        );
+
+        drop(Storage::open(&store).unwrap());
+        let [(id, kept)]: [(String, PathBuf); 1] = found().try_into().unwrap();
+        assert_eq!(id, "store.records_kept");
+        assert_eq!(
+            fs::read(kept.join(segment.file_name().unwrap())).unwrap(),
+            b"records"
+        );
+        fs::remove_dir_all(kept).unwrap();
+        assert!(found().is_empty());
     }
 }

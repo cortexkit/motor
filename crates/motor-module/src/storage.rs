@@ -4,7 +4,7 @@ pub(crate) mod history;
 pub(crate) mod inputs_captured;
 mod journal;
 mod operator_marks;
-pub(crate) use journal::{verify_store, StoreIssue, FORMAT_VERSION};
+pub(crate) use journal::{kept_records, verify_store, StoreIssue, FORMAT_VERSION};
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
