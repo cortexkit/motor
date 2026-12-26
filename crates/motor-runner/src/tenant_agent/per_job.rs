@@ -97,7 +97,7 @@ fn virtio_pmem(sysfs_device: &Path) -> io::Result<()> {
 
 pub(super) fn preflight() -> io::Result<()> {
     let check = || -> io::Result<()> {
-        if !super::snapshot::mounted(TOOLCHAIN)? {
+        if !super::mounted(TOOLCHAIN)? {
             fs::create_dir_all(TOOLCHAIN)?;
             paths::Directory::absolute(Path::new(TOOLCHAIN), 0)?;
             command(
@@ -281,7 +281,7 @@ pub(super) fn mount_workspace() -> io::Result<()> {
     workspace_steps(
         kind.as_deref().map(str::trim),
         command,
-        super::resize::grow_to_device,
+        super::grow::to_device,
     )
 }
 
@@ -296,7 +296,7 @@ pub(super) fn mount_sources(image_cargo: &Path) -> io::Result<()> {
     let backing = paths::Directory::absolute(Path::new("/tenant"), 0)?
         .create("cargo-source-layers", 0o700)?;
     for layer in cargo_sources::layers(home.path(), image_cargo) {
-        if super::snapshot::mounted(layer.target.to_str().unwrap())? {
+        if super::mounted(layer.target.to_str().unwrap())? {
             continue;
         }
         paths::Directory::absolute(&layer.lower, 0)?;

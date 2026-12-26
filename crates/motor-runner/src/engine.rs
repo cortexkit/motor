@@ -2708,41 +2708,6 @@ impl Runner {
         }
         waits
     }
-    /// Close admission without waiting for or changing any accepted work.
-    /// Even transient lifecycle markers block a credential rotation.
-    pub(crate) fn drain_if_idle(&self) -> (Option<String>, u64) {
-        let mut inner = self.core.inner.lock().unwrap();
-        let counts = [
-            (
-                "queued",
-                inner.jobs.values().filter(|job| job.pending()).count(),
-            ),
-            (
-                "running",
-                inner
-                    .jobs
-                    .values()
-                    .filter(|job| job.state == JobState::Running)
-                    .count(),
-            ),
-            ("starting", inner.starting.len()),
-            ("reserved", inner.reserved.len()),
-            ("preparing", inner.preparing.len()),
-            ("admitting", inner.admitting.len()),
-            ("admission_save", inner.admission_saves.len()),
-            ("finalizing", inner.finalizing.len()),
-        ];
-        if let Some((reason, count)) = counts.into_iter().find(|(_, count)| *count != 0) {
-            return (Some(reason.into()), count as u64);
-        }
-        // Admission and dispatch consult the deadline's presence under this
-        // lock; the atomic flag alone is only the external drain status.
-        inner.drain_deadline = Some(std::time::Instant::now());
-        self.core
-            .draining
-            .store(true, std::sync::atomic::Ordering::Release);
-        (None, 0)
-    }
     fn caller_work(inner: &Inner, usage: &health::RepositoryUsage) -> u64 {
         (usage.active.len()
             + inner.starting.len()
@@ -2751,16 +2716,6 @@ impl Runner {
             + inner.preparing.len()
             + inner.admitting.len()
             + inner.admission_saves.len()) as u64
-    }
-
-    /// Activation stops this runner. Caller work must still settle before that stop, including admission in flight.
-    pub(crate) fn drain_for_activation(&self) -> u64 {
-        let mut inner = self.core.inner.lock().unwrap();
-        inner.drain_deadline = Some(std::time::Instant::now());
-        self.core
-            .draining
-            .store(true, std::sync::atomic::Ordering::Release);
-        Self::caller_work(&inner, &self.core.repository_usage.lock().unwrap())
     }
 
     pub(crate) fn begin_drain_request(&self, deadline: Duration, exit_after: bool) -> DrainWaiter {

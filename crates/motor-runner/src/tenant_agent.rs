@@ -1,6 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use motor_protocol::*;
-use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -17,17 +16,14 @@ mod cache_drive;
 mod console;
 mod diagnostics;
 pub(crate) mod dns;
+mod grow;
 mod network;
 mod paths;
 mod per_job;
 mod recovery;
-mod remote_cache;
-mod resize;
 mod runner_socket;
-mod snapshot;
 mod trim;
 
-const ARGS: &str = "/tenant/runner-args";
 pub(crate) use crate::tenant::DNS_MARKER;
 /// The tenant's workspace roots, each bound from the tenant disk over the
 /// image's own directory before the runner starts. Nothing the runner runs
@@ -35,34 +31,32 @@ pub(crate) use crate::tenant::DNS_MARKER;
 pub(crate) const ROOTS: [&str; 2] = ["/Users", "/home"];
 
 pub async fn serve_agent() -> io::Result<()> {
+    if !per_job::enabled()? {
+        return Err(io::Error::other("the tenant agent serves only job VMs"));
+    }
+    let recovering = recovery::enabled()?;
     // Validate immutable boot inputs before accepting even the first account
     // frame. Keep a typed refusal available to the host if validation fails.
-    let preflight = if per_job::enabled()? {
-        (if recovery::enabled()? {
-            Ok(())
-        } else {
-            per_job::install_args()
-        })
-        .and_then(|()| per_job::preflight())
-        .err()
-        .map(|error| agent_result(Err(error)))
+    let preflight = (if recovering {
+        Ok(())
     } else {
-        None
-    };
+        per_job::install_args()
+    })
+    .and_then(|()| per_job::preflight())
+    .err()
+    .map(|error| agent_result(Err(error)));
     let listener = crate::vsock::Listener::bind(54)?;
     let attach = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let mut tasks = tokio::task::JoinSet::new();
-    if per_job::enabled()? {
-        // Serial evidence must survive runner exit without making diagnostics
-        // availability a prerequisite for starting or running a job.
-        tasks.spawn(async {
-            if console::watch().await.is_err() {
-                tracing::warn!("runner console watcher unavailable");
-            }
-        });
-    }
+    // Serial evidence must survive runner exit without making diagnostics
+    // availability a prerequisite for starting or running a job.
+    tasks.spawn(async {
+        if console::watch().await.is_err() {
+            tracing::warn!("runner console watcher unavailable");
+        }
+    });
     let trim_lock = attach.clone();
-    if !recovery::enabled()? {
+    if !recovering {
         tasks.spawn(async move { trim::watch(trim_lock).await });
     }
     loop {
@@ -149,23 +143,6 @@ fn agent_result(result: io::Result<Value>) -> Value {
                 .unwrap();
             json!({"ok":false,"error":failure.code,"cause":"workspace_setup_failed","detail":failure.detail})
         }
-        Err(error)
-            if error
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<RecoveryFailure>())
-                .is_some() =>
-        {
-            let failure = error
-                .get_ref()
-                .unwrap()
-                .downcast_ref::<RecoveryFailure>()
-                .unwrap();
-            json!({"ok":false,"error":"tenant_recovery_failed","detail":error.to_string(),
-                "timed_out":failure.timed_out,"step":failure.step,"elapsed_ms":failure.elapsed_ms})
-        }
-        Err(error) if error.to_string().starts_with("tenant_recovery_failed") => {
-            json!({"ok":false,"error":"tenant_recovery_failed","detail":error.to_string()})
-        }
         Err(error) => json!({"ok":false,"error":error.to_string()}),
     }
 }
@@ -184,36 +161,6 @@ async fn dispatch_value(value: Value, attach: &tokio::sync::Mutex<()>) -> io::Re
     }
     if value["op"] == "job_status" {
         return forward(job_status_request(value)?).await;
-    }
-    if value == json!({"op":"remote_cache_probe"}) {
-        return Ok(json!({"ok":true,"remote_cache_provisioning":1}));
-    }
-    if value["op"] == "remote_cache_create_only_probe" {
-        let account = value["account"]
-            .as_str()
-            .filter(|account| !account.is_empty() && account.len() <= 256)
-            .ok_or_else(|| io::Error::other("remote_cache_invalid_request"))?;
-        if value != json!({"op":"remote_cache_create_only_probe","account":account}) {
-            return Err(io::Error::other("remote_cache_invalid_request"));
-        }
-        // Do not hold the attachment lock over store I/O: emergency write-block
-        // control must still reach the runner while a probe upload is streaming.
-        return forward(Frame::RemoteCacheCreateOnlyProbe {
-            account: account.into(),
-        })
-        .await;
-    }
-    if value["op"] == "set_remote_cache" {
-        let request = remote_cache::parse(value)?;
-        let _guard = attach.lock().await;
-        return remote_cache::apply(request).await;
-    }
-    // Image capabilities can evolve without extending the shared job protocol.
-    // Resize uses the same host-only agent listener as attachment and snapshots.
-    if value["op"] == "apply_resize" {
-        let args = resize::parse(value)?;
-        let _guard = attach.lock().await;
-        return resize::apply(args).await;
     }
     dispatch(serde_json::from_value(value)?, attach).await
 }
@@ -238,8 +185,7 @@ async fn dispatch(
     request: TenantAgentRequest,
     attach: &tokio::sync::Mutex<()>,
 ) -> io::Result<Value> {
-    let recovering = recovery::enabled()?;
-    if recovering != matches!(request, TenantAgentRequest::RecoverWorkspace { .. }) {
+    if recovery::enabled()? != matches!(request, TenantAgentRequest::RecoverWorkspace { .. }) {
         return Err(io::Error::other("operation does not match VM boot kind"));
     }
     match request {
@@ -257,37 +203,9 @@ async fn dispatch(
             diagnostics::attach_result(result).await?;
             Ok(json!({"ok":true}))
         }
-        TenantAgentRequest::PostRestore { unix_ms, seed } => {
-            let _guard = attach.lock().await;
-            tokio::task::spawn_blocking(move || clock_and_rng(unix_ms, &seed))
-                .await
-                .map_err(io::Error::other)??;
-            Ok(json!({"ok":true}))
-        }
-        TenantAgentRequest::ArgsStatus => {
-            let args = if per_job::enabled()? {
-                per_job::args()?
-            } else {
-                RunnerArgs::read(Path::new(ARGS))?
-            };
-            let mut value = serde_json::to_value(args.status)?;
-            value["ok"] = json!(true);
-            Ok(value)
-        }
         TenantAgentRequest::Cancel { job_id } => {
             forward(Frame::Cancel(CancelRequest::new(job_id))).await
         }
-        TenantAgentRequest::Drain {
-            deadline_s,
-            exit_after,
-        } => {
-            forward(Frame::Drain {
-                deadline_s,
-                exit_after,
-            })
-            .await
-        }
-        TenantAgentRequest::Resume => forward(Frame::Resume).await,
         TenantAgentRequest::SetRemoteCacheWriteBlock { blocked } => {
             forward(Frame::SetRemoteCacheWriteBlock { blocked }).await
         }
@@ -305,37 +223,14 @@ async fn dispatch(
             };
             diagnostics::collect(https, query).await
         }
-        TenantAgentRequest::PrepareSnapshot { kind } => {
-            let _guard = attach.lock().await;
-            snapshot::prepare(kind).await
-        }
-        TenantAgentRequest::Thaw => {
-            let _guard = attach.lock().await;
-            snapshot::thaw().await?;
-            Ok(json!({"ok":true}))
-        }
-        TenantAgentRequest::RecoveryStatus { generation } => {
-            let recovered = fs::read_to_string("/run/motor-tenant-recovered")?
-                .trim()
-                .parse::<u64>()
-                .map_err(io::Error::other)?;
-            if recovered != generation {
-                return Err(io::Error::other("tenant recovery generation mismatch"));
-            }
-            Ok(json!({"ok":true}))
-        }
+        _ => Err(io::Error::other("operation is not supported by a job VM")),
     }
 }
 
 async fn forward(frame: Frame) -> io::Result<Value> {
     let config = crate::Config::new("/tenant/state", "main");
-    let timeout = match frame {
-        Frame::RemoteCacheCreateOnlyProbe { .. } => 55,
-        Frame::Drain { deadline_s, .. } => deadline_s.min(86400) + 20,
-        _ => 20,
-    };
     tokio::time::timeout(
-        std::time::Duration::from_secs(timeout),
+        Duration::from_secs(20),
         forward_socket(&config.socket_path(), frame, runner_socket::main_pid),
     )
     .await
@@ -413,14 +308,6 @@ async fn forward_socket(
         let expected = matches!(
             (&frame, &reply),
             (Frame::Cancel(_), Frame::CancelReply(_))
-                | (Frame::Drain { .. }, Frame::DrainReply { .. })
-                | (Frame::DrainForActivation, Frame::DrainReply { .. })
-                | (Frame::DrainIfIdle, Frame::DrainIfIdleReply { .. })
-                | (Frame::Resume, Frame::ResumeReply { .. })
-                | (
-                    Frame::RemoteCacheCreateOnlyProbe { .. },
-                    Frame::RemoteCacheCreateOnlyProbeReply(_)
-                )
                 | (
                     Frame::SetRemoteCacheWriteBlock { .. },
                     Frame::SetRemoteCacheWriteBlockReply { .. }
@@ -432,9 +319,7 @@ async fn forward_socket(
             return Err(io::Error::other("unexpected runner agent reply"));
         }
         let mut value = agent_reply_value(reply)?;
-        if !matches!(frame, Frame::RemoteCacheCreateOnlyProbe { .. }) {
-            value["ok"] = json!(true);
-        }
+        value["ok"] = json!(true);
         return Ok(value);
     }
 }
@@ -450,16 +335,8 @@ fn agent_reply_value(reply: Frame) -> io::Result<Value> {
     Ok(value)
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
-struct ArgsStatus {
-    max_weight: u32,
-    sccache_size_gib: u64,
-    free_space_floor_bytes: u64,
-    owned_workspace_roots: Vec<PathBuf>,
-}
 struct RunnerArgs {
     words: Vec<String>,
-    status: ArgsStatus,
 }
 impl RunnerArgs {
     fn read(path: &Path) -> io::Result<Self> {
@@ -497,8 +374,8 @@ impl RunnerArgs {
         let words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
         let mut iter = words.iter();
         let mut max_weight = None;
-        let mut sccache = None;
-        let mut floor = None;
+        let mut sccache = None::<u64>;
+        let mut floor = None::<u64>;
         let mut owned = Vec::new();
         let mut roots = Vec::new();
         let mut tenant = false;
@@ -568,7 +445,7 @@ impl RunnerArgs {
         )?;
         let required: Vec<PathBuf> = ROOTS.iter().map(PathBuf::from).collect();
         let mut actual_roots = roots;
-        let mut actual_owned = owned.clone();
+        let mut actual_owned = owned;
         actual_roots.sort();
         actual_owned.sort();
         let mut required = required;
@@ -585,16 +462,13 @@ impl RunnerArgs {
                 "runner-args does not describe a tenant runner",
             ));
         }
-        Ok(Self {
-            words,
-            status: ArgsStatus {
-                max_weight: max_weight.unwrap(),
-                sccache_size_gib: sccache.ok_or_else(|| io::Error::other("missing cache size"))?,
-                free_space_floor_bytes: floor
-                    .ok_or_else(|| io::Error::other("missing free-space floor"))?,
-                owned_workspace_roots: owned,
-            },
-        })
+        if sccache.is_none() {
+            return Err(io::Error::other("missing cache size"));
+        }
+        if floor.is_none() {
+            return Err(io::Error::other("missing free-space floor"));
+        }
+        Ok(Self { words })
     }
 }
 
@@ -607,6 +481,12 @@ fn command(program: &str, args: &[&str]) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+fn mounted(path: &str) -> io::Result<bool> {
+    Ok(fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .any(|line| line.split_whitespace().nth(4) == Some(path)))
 }
 
 fn seed_bytes(seed: &str) -> io::Result<[u8; 32]> {
@@ -712,7 +592,6 @@ fn root_name_service_files(hostname: &str) -> [(&'static str, String); 2] {
 }
 
 fn attach_tenant(request: TenantAgentRequest) -> io::Result<()> {
-    let started = Instant::now();
     let TenantAgentRequest::AttachTenant {
         generation,
         recovery_required,
@@ -729,8 +608,11 @@ fn attach_tenant(request: TenantAgentRequest) -> io::Result<()> {
     };
     validate_identity(address, gateway, resolvers, hostname, machine_id)?;
     seed_bytes(seed)?;
+    // Only a recovery VM may repair a disk; the runner never starts there.
+    if *recovery_required {
+        return Err(io::Error::other("a job VM cannot recover its disk"));
+    }
     let generation = *generation;
-    let recovery_required = *recovery_required;
     let marker = Path::new("/run/motor-tenant-generation");
     match fs::read_to_string(marker) {
         Ok(previous) if previous.trim() != generation.to_string() => {
@@ -755,12 +637,9 @@ fn attach_tenant(request: TenantAgentRequest) -> io::Result<()> {
             )
         },
         runner_socket::control,
-        || initialize_tenant(request, started),
+        || initialize_tenant(request),
     )?;
     fs::write(marker, generation.to_string())?;
-    if recovery_required {
-        fs::write("/run/motor-tenant-recovered", generation.to_string())?;
-    }
     Ok(())
 }
 
@@ -771,17 +650,10 @@ fn mark_workspace_forked(marker: &Path, generation: u64, forked: bool) -> io::Re
     Ok(())
 }
 
-fn initialize_tenant(request: TenantAgentRequest, started: Instant) -> io::Result<()> {
-    let per_job = per_job::enabled()?;
-    let job_args = if per_job {
-        Some(per_job::args()?)
-    } else {
-        None
-    };
+fn initialize_tenant(request: TenantAgentRequest) -> io::Result<()> {
+    let args = per_job::args()?;
     let TenantAgentRequest::AttachTenant {
         generation,
-        recovery_required,
-        recovery_budget_ms,
         forked,
         unix_ms,
         seed,
@@ -790,6 +662,7 @@ fn initialize_tenant(request: TenantAgentRequest, started: Instant) -> io::Resul
         resolvers,
         hostname,
         machine_id,
+        ..
     } = request
     else {
         unreachable!()
@@ -818,36 +691,18 @@ fn initialize_tenant(request: TenantAgentRequest, started: Instant) -> io::Resul
         Err(error) => return Err(error),
     }
     let _mountpoint = paths::Directory::absolute(Path::new("/tenant"), 0)?;
-    if recovery_required {
-        let deadline = recovery_deadline(started, recovery_budget_ms);
-        if snapshot::mounted("/tenant")? {
-            recovery_step("initial_unmount", || {
-                recovery_command(deadline, "initial_unmount", "umount", &["/tenant"])
-            })?;
-        }
-        recover_tenant_disk(deadline)?;
-    } else if !snapshot::mounted("/tenant")? {
-        if per_job {
-            per_job::mount_workspace()?;
-        } else {
-            command("mount", &["-t", "xfs", "/dev/vdb", "/tenant"])?;
-        }
+    if !mounted("/tenant")? {
+        per_job::mount_workspace()?;
     }
     let layout = paths::prepare_disk_layout(Path::new("/tenant"), 0)?;
-    if per_job {
-        layout.initialize_job_history(Path::new("/run/motor-job-state-initialized"), forked)?;
-        cache_drive::install()?;
-    }
+    layout.initialize_job_history(Path::new("/run/motor-job-state-initialized"), forked)?;
+    cache_drive::install()?;
     mark_workspace_forked(
         Path::new(crate::engine::WORKSPACE_FORKED_MARKER),
         generation,
         forked,
     )?;
     layout.runner.remove_stale_socket("runner.sock")?;
-    let args = match job_args {
-        Some(args) => args,
-        None => RunnerArgs::read(Path::new(ARGS))?,
-    };
     let image_cargo = PathBuf::from(
         std::env::var_os("CARGO_HOME")
             .ok_or_else(|| io::Error::other("image CARGO_HOME is unset"))?,
@@ -858,9 +713,7 @@ fn initialize_tenant(request: TenantAgentRequest, started: Instant) -> io::Resul
         ));
     }
     let tool_bin = image_cargo.join("bin");
-    if per_job {
-        per_job::mount_sources(&image_cargo)?;
-    }
+    per_job::mount_sources(&image_cargo)?;
     paths::Directory::absolute(&tool_bin, 0)?.bind(&layout.cargo_bin, true)?;
     let mut bound_roots = Vec::new();
     for (source, root) in layout.roots.iter().zip(ROOTS) {
@@ -884,28 +737,10 @@ fn initialize_tenant(request: TenantAgentRequest, started: Instant) -> io::Resul
     Ok(())
 }
 
-fn recovery_deadline(started: Instant, budget_ms: Option<u64>) -> Instant {
-    let maximum = TENANT_RECOVERY_ALLOWANCE - TENANT_RECOVERY_REPLY_MARGIN;
+fn recovery_deadline(started: Instant, budget_ms: u64) -> Instant {
     started
-        + budget_ms
-            .map(Duration::from_millis)
-            .unwrap_or(maximum)
-            .min(maximum)
-}
-
-fn recover_tenant_disk(deadline: Instant) -> io::Result<()> {
-    recovery_steps(|step| match step {
-        "replay" | "remount" => recovery_command(
-            deadline,
-            step,
-            "mount",
-            &["-t", "xfs", "/dev/vdb", "/tenant"],
-        ),
-        "unmount" => recovery_command(deadline, step, "umount", &["/tenant"]),
-        "xfs_check" => recovery_command(deadline, step, "xfs_repair", &["-n", "/dev/vdb"]),
-        "stores" => check_tenant_stores(deadline),
-        _ => unreachable!(),
-    })
+        + Duration::from_millis(budget_ms)
+            .min(TENANT_RECOVERY_ALLOWANCE - TENANT_RECOVERY_REPLY_MARGIN)
 }
 
 fn check_tenant_stores(deadline: Instant) -> io::Result<()> {
@@ -952,25 +787,6 @@ fn recovery_steps(mut run: impl FnMut(&str) -> io::Result<()>) -> io::Result<()>
     Ok(())
 }
 
-#[derive(Debug)]
-struct RecoveryFailure {
-    step: String,
-    elapsed_ms: u64,
-    timed_out: bool,
-    detail: String,
-}
-
-impl std::fmt::Display for RecoveryFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "tenant_recovery_failed step={} elapsed_ms={} timed_out={}: {}",
-            self.step, self.elapsed_ms, self.timed_out, self.detail
-        )
-    }
-}
-impl std::error::Error for RecoveryFailure {}
-
 fn recovery_step(step: &str, run: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let started = Instant::now();
     tracing::info!(step, "tenant_recovery_step_started");
@@ -982,20 +798,7 @@ fn recovery_step(step: &str, run: impl FnOnce() -> io::Result<()>) -> io::Result
         ok = result.is_ok(),
         "tenant_recovery_step_finished"
     );
-    result.map_err(|error| {
-        if error.get_ref().is_some_and(|e| e.is::<RecoveryFailure>()) {
-            return error;
-        }
-        io::Error::new(
-            error.kind(),
-            RecoveryFailure {
-                step: step.into(),
-                elapsed_ms,
-                timed_out: error.kind() == io::ErrorKind::TimedOut,
-                detail: error.to_string(),
-            },
-        )
-    })
+    result
 }
 
 fn wait_recovery_command<T>(
@@ -1186,9 +989,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runner_arguments_backup_refuses_links_and_oversize_before_rollback() {
+    fn runner_arguments_refuse_links_oversize_and_unknown_text() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let scratch = cortexkit_test_support::ScratchDir::new("runner-args-backup");
+        let scratch = cortexkit_test_support::ScratchDir::new("runner-args-read");
         let source = scratch.join("source");
         fs::write(&source, "READ-SECRET").unwrap();
         let link = scratch.join("runner-args");
@@ -1211,10 +1014,10 @@ mod tests {
     }
 
     #[test]
-    fn recovery_step_longer_than_120_seconds_fits_shared_attach_budget() {
+    fn recovery_step_longer_than_120_seconds_fits_the_shared_budget() {
         let started = Instant::now();
         let now = std::cell::Cell::new(started);
-        let deadline = recovery_deadline(started, None);
+        let deadline = recovery_deadline(started, u64::MAX);
         recovery_step("xfs_check", || {
             wait_recovery_command(
                 deadline,
@@ -1229,10 +1032,10 @@ mod tests {
     }
 
     #[test]
-    fn recovery_mirrors_share_one_deadline_and_timeout_reply_names_git_fsck() {
+    fn recovery_mirrors_share_one_deadline() {
         let started = Instant::now();
         let now = std::cell::Cell::new(started);
-        let deadline = recovery_deadline(started, Some(500));
+        let deadline = recovery_deadline(started, 500);
         let check = |duration| {
             let check_started = now.get();
             recovery_step("git_fsck", || {
@@ -1253,11 +1056,7 @@ mod tests {
             }
         })
         .unwrap_err();
-        let reply = agent_result(Err(error));
-        assert_eq!(reply["error"], "tenant_recovery_failed");
-        assert_eq!(reply["timed_out"], true);
-        assert_eq!(reply["step"], "git_fsck");
-        assert!(reply["elapsed_ms"].is_u64());
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(
             now.get().duration_since(started),
             Duration::from_millis(500)
@@ -1277,33 +1076,22 @@ mod tests {
     }
 
     #[test]
-    fn recovery_budget_is_additive_and_reserves_runner_startup_and_reply_time() {
-        let request = json!({"op":"attach_tenant","generation":1,"recovery_required":true,
-            "unix_ms":1,"seed":"","address":"","gateway":"","resolvers":[],"hostname":"","machine_id":""});
-        assert!(matches!(
-            serde_json::from_value::<TenantAgentRequest>(request).unwrap(),
-            TenantAgentRequest::AttachTenant {
-                recovery_budget_ms: None,
-                ..
-            }
-        ));
+    fn recovery_budget_reserves_reply_time() {
         let started = Instant::now();
-        assert_eq!(
-            recovery_deadline(started, None).duration_since(started),
-            Duration::from_secs(590)
-        );
-        assert_eq!(
-            recovery_deadline(started, Some(u64::MAX)),
-            recovery_deadline(started, None)
-        );
-        assert_eq!(
-            recovery_deadline(started, Some(10)).duration_since(started),
-            Duration::from_millis(10)
-        );
+        for (budget_ms, expected) in [
+            (u64::MAX, Duration::from_secs(590)),
+            (10, Duration::from_millis(10)),
+        ] {
+            assert_eq!(
+                recovery_deadline(started, budget_ms).duration_since(started),
+                expected
+            );
+        }
     }
 
     #[test]
-    fn recovery_command_timeout_terminates_children_and_returns_typed_failure() {
+    fn recovery_command_timeout_terminates_children() {
+        let started = Instant::now();
         let error = recovery_step("xfs_check", || {
             recovery_command(
                 Instant::now() + Duration::from_millis(40),
@@ -1313,10 +1101,8 @@ mod tests {
             )
         })
         .unwrap_err();
-        let reply = agent_result(Err(error));
-        assert_eq!(reply["timed_out"], true);
-        assert_eq!(reply["step"], "xfs_check");
-        assert!(reply["elapsed_ms"].as_u64().unwrap() < 30_000);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
@@ -1343,8 +1129,7 @@ mod tests {
             })
             .unwrap_err();
             assert_eq!(seen.last().unwrap(), failed);
-            assert!(error.to_string().contains("tenant_recovery_failed"));
-            assert!(error.to_string().contains(failed));
+            assert_eq!(error.to_string(), "probe refused");
         }
     }
 
@@ -1535,20 +1320,14 @@ mod tests {
     }
 
     #[test]
-    fn args_status_uses_tenant_file_values() {
-        let parsed = RunnerArgs::parse(TEST_ARGS).unwrap();
-        assert_eq!(
-            serde_json::to_value(parsed.status).unwrap(),
-            json!({
-                "max_weight":2,"sccache_size_gib":5,"free_space_floor_bytes":2147483648_u64,
-                "owned_workspace_roots":["/Users","/home"]
-            })
-        );
+    fn runner_arguments_must_describe_a_tenant_runner() {
         for invalid in [
             TEST_ARGS.replace("--tenant-vm", ""),
             TEST_ARGS.replace("--max-weight 2", "--max-weight 0"),
             TEST_ARGS.replace("--backend host", "--backend vm"),
             TEST_ARGS.replace("/Users", "/tmp"),
+            TEST_ARGS.replace("--sccache-size-gib 5", ""),
+            TEST_ARGS.replace("--free-space-floor-bytes 2147483648", ""),
             format!("{TEST_ARGS} --caller-root /home=/tenant/state/callers/home"),
         ] {
             assert!(RunnerArgs::parse(&invalid).is_err());
@@ -1645,7 +1424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_forwards_drain_resume_cancel_and_status_over_local_socket() {
+    async fn agent_forwards_cancel_status_and_write_block_over_local_socket() {
         use cortexkit_test_support::ScratchDir;
         let root = ScratchDir::new("motor-tenant-admin");
         let mut config = crate::Config::new(&*root, "main");
@@ -1657,16 +1436,6 @@ mod tests {
         let id = Uuid::now_v7();
         let exchanges = [
             (
-                Frame::RemoteCacheCreateOnlyProbe {
-                    account: "acct:test".into(),
-                },
-                Frame::RemoteCacheCreateOnlyProbeReply(
-                    motor_protocol::CreateOnlyProbeReport::refused(
-                        motor_protocol::CreateOnlyProbeDetail::RemoteCacheUnavailable,
-                    ),
-                ),
-            ),
-            (
                 Frame::SetRemoteCacheWriteBlock { blocked: true },
                 Frame::SetRemoteCacheWriteBlockReply { blocked: true },
             ),
@@ -1674,27 +1443,6 @@ mod tests {
                 Frame::SetRemoteCacheWriteBlock { blocked: false },
                 Frame::SetRemoteCacheWriteBlockReply { blocked: false },
             ),
-            (
-                Frame::Drain {
-                    deadline_s: 7,
-                    exit_after: false,
-                },
-                Frame::DrainReply {
-                    timed_out: false,
-                    restart_recoverable_jobs: Some(0),
-                },
-            ),
-            (
-                Frame::Drain {
-                    deadline_s: 8,
-                    exit_after: true,
-                },
-                Frame::DrainReply {
-                    timed_out: false,
-                    restart_recoverable_jobs: Some(0),
-                },
-            ),
-            (Frame::Resume, Frame::ResumeReply { resumed: true }),
             (
                 Frame::Cancel(CancelRequest::new(id)),
                 Frame::CancelReply(CancelReply::new(id)),
@@ -1706,7 +1454,6 @@ mod tests {
             ),
         ];
         for (request, reply) in exchanges {
-            let is_probe = matches!(request, Frame::RemoteCacheCreateOnlyProbe { .. });
             let expected = request.clone();
             let task = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -1740,14 +1487,7 @@ mod tests {
                 forward_socket(&path, request, || Ok(Some(std::process::id()))),
                 task
             );
-            let result = result.unwrap();
-            if is_probe {
-                assert_eq!(result["ok"], false);
-                assert_eq!(result["exit_code"], 1);
-                assert_eq!(result["cases"].as_array().unwrap().len(), 4);
-            } else {
-                assert_eq!(result["ok"], true);
-            }
+            assert_eq!(result.unwrap()["ok"], true);
         }
     }
 
@@ -1774,6 +1514,20 @@ mod tests {
             peer
         );
         assert_eq!(agent_result(result)["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn retired_and_unknown_operations_are_refused_without_quoting_them() {
+        let lock = tokio::sync::Mutex::new(());
+        for request in [
+            json!({"op":"apply_resize","runner_args":TEST_ARGS}),
+            json!({"op":"remote_cache_probe"}),
+            json!({"op":"set_remote_cache","config":"ok","read_key":"READ-SECRET"}),
+        ] {
+            let reply = agent_result(dispatch_value(request, &lock).await);
+            assert_eq!(reply["ok"], false);
+            assert!(!reply.to_string().contains("SECRET"), "{reply}");
+        }
     }
 
     #[test]

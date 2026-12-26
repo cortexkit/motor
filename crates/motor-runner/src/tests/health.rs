@@ -1116,3 +1116,59 @@ fn memory_job_diagnostics(runner: &Runner, id: Uuid) -> String {
         runner_diagnostics(runner)
     )
 }
+
+#[test]
+fn caller_work_counts_accepted_jobs_and_every_transient_state() {
+    let f = Fixture::new();
+    let runner = manual_tick_runner(&f, 4);
+    let caller_work = || runner.runner_status().health.unwrap().caller_work;
+    assert_eq!(caller_work(), Some(0));
+    let id = Uuid::now_v7();
+    for kind in ["starting", "finalizing", "admission_save"] {
+        {
+            let mut inner = runner.core.inner.lock().unwrap();
+            match kind {
+                "starting" => {
+                    inner.starting.insert(id);
+                }
+                "finalizing" => {
+                    inner.finalizing.insert(id);
+                }
+                "admission_save" => {
+                    inner.admission_saves.insert(id, f.key.clone());
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(caller_work(), Some(1), "{kind}");
+        let mut inner = runner.core.inner.lock().unwrap();
+        inner.starting.clear();
+        inner.finalizing.clear();
+        inner.admission_saves.clear();
+    }
+    let mut value = serde_json::to_value(runner.runner_status()).unwrap();
+    assert_eq!(value["health"]["caller_work"], 0);
+    value["health"]
+        .as_object_mut()
+        .unwrap()
+        .remove("caller_work");
+    let old: motor_protocol::RunnerStatusReply = serde_json::from_value(value).unwrap();
+    assert_eq!(old.health.unwrap().caller_work, None);
+
+    let (request, _) = f.run("true");
+    let caller = Job::new(request.job_id, Some(request), runner.now(), 2, 1);
+    runner.save(&caller).unwrap();
+    runner
+        .core
+        .inner
+        .lock()
+        .unwrap()
+        .jobs
+        .insert(caller.id, caller);
+    assert!(caller_work().unwrap() > 0);
+    let mut inner = runner.core.inner.lock().unwrap();
+    for job in inner.jobs.values_mut() {
+        job.terminal(Outcome::Cancelled, runner.now());
+        runner.save(job).unwrap();
+    }
+}

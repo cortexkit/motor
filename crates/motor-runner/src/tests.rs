@@ -1,6 +1,4 @@
 use super::*;
-#[path = "tests/activation.rs"]
-mod activation;
 #[path = "tests/tenant.rs"]
 mod tenant;
 #[path = "tests/tenant_local_vm.rs"]
@@ -1206,46 +1204,6 @@ fn a_drain_after_one_that_ran_out_of_time_waits_for_the_jobs_again() {
     assert_eq!(runner.drain_reply_for(&second), Some((false, 0)));
     // The first request keeps the answer it was given.
     assert_eq!(runner.drain_reply_for(&first), Some((true, 0)));
-}
-
-#[test]
-fn drain_if_idle_refuses_accepted_work_and_transient_markers_without_closing_admission() {
-    let f = Fixture::new();
-    let runner = manual_tick_runner(&f, 4);
-    let id = Uuid::now_v7();
-    for kind in ["starting", "finalizing"] {
-        {
-            let mut inner = runner.core.inner.lock().unwrap();
-            if kind == "starting" {
-                inner.starting.insert(id);
-            } else {
-                inner.finalizing.insert(id);
-            }
-        }
-        assert_eq!(runner.drain_if_idle(), (Some(kind.into()), 1));
-        assert!(!runner.is_draining());
-        let mut inner = runner.core.inner.lock().unwrap();
-        inner.starting.clear();
-        inner.finalizing.clear();
-    }
-    let (request, _) = f.run("true");
-    runner.accept(request).unwrap();
-    assert_eq!(runner.drain_if_idle(), (Some("queued".into()), 1));
-    assert!(!runner.is_draining());
-}
-
-#[test]
-fn drain_if_idle_atomically_closes_admission_until_resume() {
-    let f = Fixture::new();
-    let runner = manual_tick_runner(&f, 4);
-    assert_eq!(runner.drain_if_idle(), (None, 0));
-    let (request, _) = f.run("true");
-    assert!(matches!(
-        runner.accept(request).unwrap(),
-        Admission::Refused(RefusalReason::RunnerDraining)
-    ));
-    runner.resume();
-    assert!(!runner.is_draining());
 }
 
 #[test]

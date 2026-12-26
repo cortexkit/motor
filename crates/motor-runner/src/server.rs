@@ -1173,25 +1173,6 @@ async fn session(
                 send(tx, Frame::SetRemoteCacheWriteBlockReply { blocked }).await?;
                 return Ok(());
             }
-            Frame::DrainForActivation => {
-                let caller_work =
-                    locked(&runner, |runner| Ok(runner.drain_for_activation())).await?;
-                send(
-                    tx,
-                    Frame::DrainReply {
-                        timed_out: caller_work != 0,
-                        restart_recoverable_jobs: Some(0),
-                    },
-                )
-                .await?;
-                return Ok(());
-            }
-            Frame::DrainIfIdle => {
-                let (blocked_by, count) =
-                    locked(&runner, |runner| Ok(runner.drain_if_idle())).await?;
-                send(tx, Frame::DrainIfIdleReply { blocked_by, count }).await?;
-                return Ok(());
-            }
             Frame::Drain {
                 deadline_s,
                 exit_after,

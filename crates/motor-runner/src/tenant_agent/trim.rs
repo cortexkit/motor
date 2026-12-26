@@ -40,6 +40,13 @@ async fn poll<F: Future<Output = io::Result<()>>>(
     Ok(())
 }
 
+/// Whether the runner reports no queued or running job. `running_jobs` is a
+/// list of jobs, not a count; anything missing or malformed counts as busy.
+fn idle(status: &Value) -> bool {
+    status["queue_depth"].as_u64() == Some(0)
+        && status["running_jobs"].as_array().is_some_and(Vec::is_empty)
+}
+
 impl Policy {
     fn due(&mut self, status: &Value, now: u64) -> bool {
         if self.unsupported {
@@ -49,7 +56,7 @@ impl Policy {
             self.idle_since = None;
             return false;
         }
-        if snapshot::busy(status).is_none() {
+        if idle(status) {
             self.idle_since.get_or_insert(now);
         } else {
             self.idle_since = None;
@@ -77,7 +84,7 @@ pub(super) async fn watch(lock: Arc<tokio::sync::Mutex<()>>) {
     loop {
         timer.tick().await;
         let _guard = lock.lock().await;
-        if snapshot::frozen() || !Path::new("/run/motor-tenant-generation").exists() {
+        if !Path::new("/run/motor-tenant-generation").exists() {
             continue;
         }
         let status = match super::forward(Frame::Status).await {
@@ -111,6 +118,30 @@ mod tests {
 
     fn status(eviction: Value) -> Value {
         json!({"ok":true,"queue_depth":0,"running_jobs":[],"disk":{"last_eviction":eviction}})
+    }
+
+    #[test]
+    fn missing_or_malformed_status_fields_are_busy() {
+        // Build the idle status exactly as the agent receives it from a real
+        // runner, through the same conversion the agent's forwarder uses.
+        let reported = super::super::agent_reply_value(Frame::StatusReply(
+            motor_protocol::RunnerStatusReply {
+                status: motor_protocol::StatusReply::new(0, vec![], true, vec![], "rustc"),
+                disk: None,
+                health: None,
+            },
+        ))
+        .unwrap();
+        assert!(idle(&reported), "{reported}");
+        for value in [
+            json!({"ok":true}),
+            json!({"ok":true,"queue_depth":1,"running_jobs":[]}),
+            json!({"ok":true,"queue_depth":0,"running_jobs":[{"job_id":"a"}]}),
+            // A count where the runner sends a list is not proof of idleness.
+            json!({"ok":true,"queue_depth":0,"running_jobs":0}),
+        ] {
+            assert!(!idle(&value), "{value}");
+        }
     }
 
     #[tokio::test]

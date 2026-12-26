@@ -123,7 +123,7 @@ async fn qualification_gate_survives_restart_drain_and_ordinary_resume_until_pri
     drop(runner);
     let runner = reopen(config);
     assert!(runner.qualification_required());
-    assert_eq!(runner.drain_if_idle(), (None, 0));
+    runner.begin_drain(Duration::ZERO, false);
     let mut client = peer(&runner, false).await;
     write_frame_async(&mut client, &Frame::Resume)
         .await

@@ -15,7 +15,7 @@ pub(super) fn run(budget_ms: u64) -> io::Result<Value> {
     if let Ok(bytes) = fs::read(marker) {
         return serde_json::from_slice(&bytes).map_err(io::Error::other);
     }
-    let deadline = recovery_deadline(Instant::now(), Some(budget_ms));
+    let deadline = recovery_deadline(Instant::now(), budget_ms);
     fs::create_dir_all("/tenant")?;
     paths::Directory::absolute(Path::new("/tenant"), 0)?;
     let outcome = recover_disk(&mut GuestDisk { deadline })?;
@@ -39,7 +39,7 @@ impl Disk for GuestDisk {
         recovery_command(self.deadline, program, program, args)
     }
     fn mounted(&self) -> io::Result<bool> {
-        snapshot::mounted("/tenant")
+        super::mounted("/tenant")
     }
     fn stores(&mut self) -> io::Result<()> {
         check_tenant_stores(self.deadline)
