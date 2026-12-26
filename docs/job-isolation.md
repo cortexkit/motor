@@ -157,6 +157,14 @@ jobs' sandboxes. Tests: `isolated_job_cannot_access_runner_or_other_jobs` and
 `isolated_job_can_read_0640_shared_registry_crate_after_preparation` and
 `isolated_job_cannot_write_shared_registry`.
 
+A fetch that is stopped or whose machine ends can leave a crate archive that is
+only partly written, and Cargo takes such a file as complete. The runner therefore
+writes a mark before each fetch and removes it once the new archives are safe on
+the disk. If it finds the mark of a fetch that never ended, it checks all archives
+once before the next fetch and empties the broken ones, so Cargo downloads them
+again. Test: `a_fetch_that_ended_with_its_machine_has_all_archives_checked_once`
+(`crates/motor-runner/src/isolation/cargo_fetch.rs`).
+
 3.2.1. Sibling snapshots stay on the checkout's disk for later jobs. A job sees
 them through read-only mounts, they belong to the runner's account, and the job
 account can only read them. After a crash their contents may be incomplete, so

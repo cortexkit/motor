@@ -519,31 +519,140 @@ pub(super) fn bounded_cargo_fetch(command: &mut Command, limit: Duration) -> io:
 }
 
 /// Runs `fetch` as the setup phase `name`. If it failed or was stopped, looks
-/// for archives it left incomplete in the shared Cargo home.
+/// for archives it left incomplete in the shared Cargo home. If an earlier fetch
+/// ended together with its runner or machine, nobody did that, so all archives
+/// are checked first. A mark in the runner's `state` says that a fetch runs.
 pub(super) fn repairing_archives<T>(
+    state: &Path,
     cargo: &Path,
     name: &'static str,
     fetch: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     // Filesystem times can lag behind the clock a little.
     let since = std::time::SystemTime::now() - Duration::from_secs(2);
+    let marks = state.join("cargo-fetches");
+    let mark = FetchMark::write(state, &marks)?;
+    if let Err(error) = repair_after_lost_fetches(&marks, cargo) {
+        tracing::warn!(%error, "cannot check the crate archives after a fetch that never ended; the next fetch tries again");
+    }
     let fetched = crate::setup_log::phase(name, fetch);
     // A skipped optional fetch hides a stop, so ask for the stop as well.
-    if fetched.is_err() || crate::setup_control::check().is_err() {
-        if let Err(error) =
-            crate::setup_control::cleanup(|| repair_interrupted_archives(cargo, since))
-        {
-            tracing::warn!(%error, "cannot check the crate archives of a failed fetch");
+    let settled = if fetched.is_err() || crate::setup_control::check().is_err() {
+        crate::setup_control::cleanup(|| repair_archives(cargo, since))
+    } else {
+        // Without this the machine could end with only a part on its disk,
+        // although the mark is gone.
+        sync_archives(cargo, since)
+    };
+    match settled.and_then(|()| mark.remove()) {
+        Ok(()) => {}
+        Err(error) => {
+            tracing::warn!(%error, "cannot settle the crate archives of a fetch; the next one checks them all")
         }
     }
     fetched
 }
 
+/// The marks of the fetches that run in this process. Every other mark was left
+/// by one that never ended: a state folder belongs to one runner at a time.
+static RUNNING: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn running() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct FetchMark(PathBuf);
+
+impl FetchMark {
+    fn write(state: &Path, marks: &Path) -> io::Result<Self> {
+        if !marks.is_dir() {
+            std::fs::create_dir_all(marks)?;
+            crate::filesystem::sync_directory(state)?;
+        }
+        let mark = Self(marks.join(uuid::Uuid::now_v7().to_string()));
+        running().insert(mark.0.clone());
+        std::fs::File::create(&mark.0)?.sync_all()?;
+        crate::filesystem::sync_directory(marks)?;
+        Ok(mark)
+    }
+
+    fn remove(self) -> io::Result<()> {
+        std::fs::remove_file(&self.0)
+    }
+}
+
+impl Drop for FetchMark {
+    fn drop(&mut self) {
+        running().remove(&self.0);
+    }
+}
+
+fn repair_after_lost_fetches(marks: &Path, cargo: &Path) -> io::Result<()> {
+    let mut lost = Vec::new();
+    for entry in std::fs::read_dir(marks)? {
+        let mark = entry?.path();
+        if !running().contains(&mark) {
+            lost.push(mark);
+        }
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+    tracing::info!("checking all crate archives, because a fetch never ended");
+    crate::setup_log::timed("check crate archives", || {
+        repair_archives(cargo, std::time::UNIX_EPOCH)
+    })?;
+    for mark in lost {
+        match std::fs::remove_file(mark) {
+            // Another preparation checked as well.
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The archives in the shared Cargo home that were written since `since`,
+/// without empty ones.
+fn archives(cargo: &Path, since: std::time::SystemTime) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let registries = match std::fs::read_dir(cargo.join("registry/cache")) {
+        Ok(registries) => registries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),
+        Err(error) => return Err(error),
+    };
+    for registry in registries {
+        for archive in std::fs::read_dir(registry?.path())? {
+            let archive = archive?;
+            let metadata = archive.metadata()?;
+            if metadata.is_file() && metadata.len() > 0 && metadata.modified()? >= since {
+                found.push(archive.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn sync_archives(cargo: &Path, since: std::time::SystemTime) -> io::Result<()> {
+    let mut registries = std::collections::BTreeSet::new();
+    for archive in archives(cargo, since)? {
+        std::fs::File::open(&archive)?.sync_all()?;
+        registries.extend(archive.parent().map(Path::to_path_buf));
+    }
+    for registry in registries {
+        crate::filesystem::sync_directory(&registry)?;
+    }
+    Ok(())
+}
+
 /// Empties archives in the shared Cargo home that a killed fetch wrote only in
 /// part. Cargo takes any archive that isn't empty as complete, so a part would
 /// fail every later job that needs the crate. An empty archive is downloaded
-/// again. Only archives written since `since` can be affected.
-fn repair_interrupted_archives(cargo: &Path, since: std::time::SystemTime) -> io::Result<()> {
+/// again. Only archives written since `since` are read.
+fn repair_archives(cargo: &Path, since: std::time::SystemTime) -> io::Result<()> {
     use std::{fs, os::unix::fs::OpenOptionsExt};
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -560,25 +669,20 @@ fn repair_interrupted_archives(cargo: &Path, since: std::time::SystemTime) -> io
         }
         std::thread::park_timeout(Duration::from_millis(10));
     }
-    let registries = match fs::read_dir(cargo.join("registry/cache")) {
-        Ok(registries) => registries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    let whole = |archives: &[PathBuf]| -> io::Result<bool> {
+        let mut command = Command::new("gzip");
+        command.args(["--test", "--"]).args(archives);
+        Ok(crate::setup_control::output(&mut command)?.status.success())
     };
-    for registry in registries {
-        for archive in fs::read_dir(registry?.path())? {
-            let archive = archive?;
-            let metadata = archive.metadata()?;
-            if !metadata.is_file() || metadata.len() == 0 || metadata.modified()? < since {
-                continue;
-            }
-            let path = archive.path();
-            let whole = crate::setup_control::output(
-                Command::new("gzip").args(["--test", "--"]).arg(&path),
-            )?;
-            if !whole.status.success() {
+    // One process for many archives: almost all of them are whole.
+    for group in archives(cargo, since)?.chunks(100) {
+        if whole(group)? {
+            continue;
+        }
+        for path in group {
+            if !whole(std::slice::from_ref(path))? {
                 tracing::warn!(archive = %path.display(), "emptying a crate archive that a stopped fetch left incomplete");
-                fs::OpenOptions::new().write(true).open(&path)?.set_len(0)?;
+                fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
             }
         }
     }
@@ -805,10 +909,67 @@ mod tests {
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(since - Duration::from_secs(1)))
             .unwrap();
-        repair_interrupted_archives(&cargo, since).unwrap();
+        repair_archives(&cargo, since).unwrap();
         assert_eq!(fs::read(registry.join("whole")).unwrap(), whole);
         assert_eq!(fs::read(registry.join("part")).unwrap(), b"");
         assert_eq!(fs::read(registry.join("old")).unwrap(), part);
+    }
+
+    #[test]
+    fn a_fetch_that_ended_with_its_machine_has_all_archives_checked_once() {
+        use std::{fs, time::SystemTime};
+        let root = cortexkit_test_support::ScratchDir::new("cargo-lost-fetch");
+        let (state, cargo) = (root.join("state"), root.join("cargo"));
+        let registry = cargo.join("registry/cache/index.example");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&registry).unwrap();
+        let mut whole = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        io::Write::write_all(&mut whole, &[7; 100_000]).unwrap();
+        let whole = whole.finish().unwrap();
+        // The next fetch can start long after the lost one.
+        let write = |name: &str, bytes: &[u8]| {
+            fs::write(registry.join(name), bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(registry.join(name))
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(SystemTime::now() - Duration::from_secs(3600)),
+                )
+                .unwrap();
+        };
+        let read = |name: &str| fs::read(registry.join(name)).unwrap();
+        let marks = || fs::read_dir(state.join("cargo-fetches")).unwrap().count();
+        // A panic leaves the state as the end of the machine would: nothing after
+        // the fetch runs.
+        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            repairing_archives(
+                &state,
+                &cargo,
+                "fetch cargo dependencies",
+                || -> io::Result<()> {
+                    assert_eq!(marks(), 1);
+                    write("whole", &whole);
+                    write("part", &whole[..whole.len() / 2]);
+                    panic!("the machine ends");
+                },
+            )
+        }));
+        assert!(lost.is_err());
+        assert_eq!(marks(), 1);
+        repairing_archives(&state, &cargo, "fetch cargo dependencies", || {
+            assert_eq!(read("part"), b"");
+            assert_eq!(read("whole"), whole);
+            // A second one at the same time must not take the first for lost.
+            write("later", b"part");
+            repairing_archives(&state, &cargo, "fetch cargo dependencies", || Ok(()))
+        })
+        .unwrap();
+        assert_eq!(marks(), 0);
+        assert_eq!(read("later"), b"part");
+        repairing_archives(&state, &cargo, "fetch cargo dependencies", || Ok(())).unwrap();
+        assert_eq!(read("later"), b"part");
     }
 
     #[test]

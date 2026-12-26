@@ -2889,7 +2889,7 @@ fn prefetch_cargo_dependencies_with_advisory<'a>(
             })
         })
         .transpose()?;
-    let fetched = cargo_fetch::repairing_archives(cargo, "fetch cargo dependencies", || {
+    let fetched = cargo_fetch::repairing_archives(state, cargo, "fetch cargo dependencies", || {
         let prepare = |job_tree: JobTree<'_>, tree: &str, is_workspace: bool| {
             let stale_lock = prefetch_cargo_in(
                 job_tree.host.as_path(),
