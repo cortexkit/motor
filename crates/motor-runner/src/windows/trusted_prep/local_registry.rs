@@ -545,6 +545,21 @@ fn reject_reparse_under(root: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes a file durable before it is published in the shared registry cache.
+/// Files in a job's own folder need no flush: the folder is thrown away with
+/// the job, and also after a restart.
+fn flush(file: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    FLUSHES.set(FLUSHES.get() + 1);
+    file.sync_all()
+}
+
+/// Writes a file that belongs to one job.
 fn write_new_file(root: &Path, relative: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
@@ -562,7 +577,6 @@ fn write_new_file(root: &Path, relative: &Path, bytes: &[u8]) -> io::Result<Path
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&target)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
     Ok(target)
 }
 
@@ -621,6 +635,47 @@ fn job_gitconfig_pins_symlinks_off() {
         "job gitconfig does not pin core.symlinks: {gitconfig}"
     );
     fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn only_files_for_the_shared_cache_are_flushed() {
+    let scratch = cortexkit_test_support::ScratchDir::new("windows-registry-flushes");
+    let (cache, staging) = (scratch.join("cache"), scratch.join("staging"));
+    let cargo_home = staging.join("cargo-home");
+    initialize_registry(&cache, &staging, &cargo_home).unwrap();
+    let lock = locked_registry_packages(&format!(
+        "[[package]]\nname='cfg-if'\nversion='1.0.4'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{CFG_IF_CHECKSUM}'\n"
+    ))
+    .unwrap();
+    let packages = PackagesByName::from([("cfg-if".to_owned(), lock)]);
+    let index = PathBuf::from("index").join(
+        crates_io_index_path("cfg-if")
+            .unwrap()
+            .trim_start_matches('/'),
+    );
+    let entries = [
+        Path::new("index/config.json"),
+        index.as_path(),
+        Path::new("cfg-if-1.0.4.crate"),
+    ];
+    FLUSHES.set(0);
+    for entry in entries {
+        write_cache_file(&staging, &cache, entry, b"contents").unwrap();
+    }
+    assert_eq!(FLUSHES.replace(0), entries.len());
+    stage_registry(
+        &cache,
+        &cargo_home,
+        &packages,
+        &BTreeMap::new(),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    for entry in entries {
+        let copy = cargo_home.join("local-registry").join(entry);
+        assert_eq!(fs::read(copy).unwrap(), b"contents");
+    }
+    assert_eq!(FLUSHES.get(), 0, "copies for one job were flushed");
 }
 
 fn write_git_rewrites(cargo_home: &Path, routes: &BTreeMap<String, PathBuf>) -> io::Result<()> {
@@ -694,7 +749,7 @@ fn write_new_staged_file(staging: &Path, relative: &Path, bytes: &[u8]) -> io::R
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&target)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    flush(&file)?;
     Ok(target)
 }
 
@@ -744,6 +799,7 @@ fn write_cache_file(
     publish_cached_file(staging, cache_root, relative, bytes, true)
 }
 
+/// Copies a verified cache entry into one job's own registry.
 fn copy_cache_file(
     cache_root: &Path,
     source_relative: &Path,
@@ -775,7 +831,7 @@ fn copy_cache_file(
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&target)?;
     io::copy(&mut input, &mut output)?;
-    output.sync_all()
+    Ok(())
 }
 
 pub(super) fn prepare_for_job(
