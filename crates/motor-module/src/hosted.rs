@@ -1535,6 +1535,8 @@ pub(crate) struct Client {
     /// was not a success, so a lease refusal can be logged with its body.
     broker_status: std::sync::Mutex<Option<u16>>,
     broker_failure: std::sync::Mutex<Option<String>>,
+    /// Why the latest finish didn't settle its booking.
+    finish_failure: std::sync::Mutex<Option<Error>>,
     /// What the proxy did to the latest connection, if it failed because of it.
     proxy_fault: std::sync::Mutex<Option<String>>,
     wait_answers: std::sync::Mutex<WaitAnswers>,
@@ -1561,6 +1563,7 @@ impl Client {
             broker_code: std::sync::Mutex::new(None),
             broker_status: std::sync::Mutex::new(None),
             broker_failure: std::sync::Mutex::new(None),
+            finish_failure: std::sync::Mutex::new(None),
             proxy_fault: std::sync::Mutex::new(None),
             wait_answers: std::sync::Mutex::new(WaitAnswers::default()),
             in_line: std::sync::atomic::AtomicBool::new(false),
@@ -1655,6 +1658,9 @@ impl Client {
         }
         self.append_outage(error, &mut detail);
         detail
+    }
+    fn finish_failure(&self) -> Error {
+        self.finish_failure.lock().unwrap().unwrap_or(Error::Broker)
     }
     pub(crate) fn wait_expired(&self, pending: Error) -> Error {
         self.wait_answers.lock().unwrap().expire(pending)
@@ -2752,7 +2758,7 @@ impl Client {
                 .and_then(|job| job.hosted)
                 .is_some_and(|s| s.finish_done);
             if !settled {
-                return Err(Error::Broker);
+                return Err(self.finish_failure());
             }
         } else if !settled
             && (self.route.pending_finish.is_some()
@@ -2770,7 +2776,7 @@ impl Client {
                 .and_then(|job| job.hosted)
                 .is_some_and(|s| s.finish_done);
             if !settled {
-                return Err(Error::Broker);
+                return Err(self.finish_failure());
             }
         }
         body.queue_key = self

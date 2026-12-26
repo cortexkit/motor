@@ -66,6 +66,38 @@ impl Client {
         }
     }
 
+    /// [`Self::rebook_never_started`] for a job that ck-motor takes up again. A
+    /// computer that just started often has no network yet, so the old booking is
+    /// released again and again until somebody answers. The caller sets the limit.
+    /// `budget` is the running clock of the job's queue-wait limit, if any of it
+    /// is left. It is saved when the outage begins.
+    pub(crate) async fn rebook_when_answered(
+        &self,
+        id: Uuid,
+        storage: &Storage,
+        mut budget: Option<SavedBudget>,
+    ) -> Result<(), Error> {
+        loop {
+            let error = match self
+                .while_placing(self.rebook_never_started(id, storage))
+                .await?
+            {
+                Err(error) if is_outage(error) => error,
+                result => return result,
+            };
+            self.wait_answers.lock().unwrap().observe(error);
+            if let Some(budget) = budget.take() {
+                storage
+                    .hosted_update(id, |state| state.queue_budget = Some(budget))
+                    .map_err(|_| Error::Broker)?;
+            }
+            let pause = self.unanswered();
+            tracing::info!(job_id = %id, code = error.code(), pause_s = pause.as_secs(),
+                "the previous hosted booking can't be released yet");
+            self.while_placing(tokio::time::sleep(pause)).await?;
+        }
+    }
+
     /// A bearer for a job in line. While the account service gives none, the clock
     /// of the job's queue-wait limit runs, also if it stood still for a busy
     /// checkout.

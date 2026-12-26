@@ -1263,7 +1263,12 @@ submission. This covers jobs not yet sent to a server or runner, and Linux jobs
 whose server confirms the upload was cut before the command started. A cancel
 that arrived first still cancels the job. If a job that was only waiting for a
 server uses up its queue-wait budget, it ends `queue_wait_exceeded`, including
-when the budget expired before ck-motor returned. If ck-motor cannot requeue
+when the budget expired before ck-motor returned. ck-motor first releases the
+job's old booking. If nobody answers, because the network isn't up yet or the
+broker has a fault, it keeps the saved request and tries again within the same
+budget (tests: `a_resumed_job_waits_for_the_network_and_then_runs`,
+`a_resumed_job_finishes_its_old_machine_once_the_broker_answers`). If the broker
+refuses the release, or ck-motor cannot requeue
 the job or read the saved request or snapshot, it ends `lost_to_restart` and
 can be resubmitted safely. A job that may have started is never sent again.
 If `ck motor run` loses its connection because

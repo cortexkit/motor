@@ -5,13 +5,13 @@ use tokio::{net::TcpSocket, task::JoinSet};
 
 /// Reserve the broker's port without listening, then forward to the real fake
 /// broker after recovery. Connections fail at TCP connect, not as HTTP refusals.
-struct Outage {
-    url: String,
+pub(crate) struct Outage {
+    pub(crate) url: String,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Outage {
-    fn new(target: &str, recovery: Option<Duration>) -> Self {
+    pub(crate) fn new(target: &str, recovery: Option<Duration>) -> Self {
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());

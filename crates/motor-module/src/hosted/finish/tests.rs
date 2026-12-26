@@ -44,6 +44,69 @@ fn boat_finish_outcomes_and_runtime_are_clamped() {
 }
 
 #[tokio::test]
+async fn a_resumed_job_finishes_its_old_machine_once_the_broker_answers() {
+    std::env::set_var("MOTOR_FAKE_BROKER_TOKEN", "hosted-test-bearer");
+    let finishes = AtomicU16::new(0);
+    let http = Http::new(move |path, _| {
+        if path.ends_with("/release") {
+            return (409, serde_json::json!({"error":"job_admitted"}));
+        }
+        assert!(path.ends_with("/finish"));
+        if finishes.fetch_add(1, Ordering::SeqCst) < 3 {
+            return (503, serde_json::json!({}));
+        }
+        let id = path.split('/').nth(3).unwrap();
+        (
+            200,
+            serde_json::json!({"job_id":id, "settled_vcpu_ms":0, "released_vcpu_ms":0}),
+        )
+    })
+    .await;
+    let scratch = ScratchDir::new("resumed-finish");
+    let storage = test_storage(&scratch.join("state")).unwrap();
+    let config = Config {
+        runner_instance: "test".into(),
+        broker_token_source: BrokerTokenSource::Fake,
+        broker_url: Some(http.url.clone()),
+        ..Config::default()
+    };
+    let id = Uuid::now_v7();
+    let mut route = HostedJobState::new(&config);
+    route.lease_attempted = true;
+    route.lease_request = Some(motor_lease::LeaseRequest {
+        job_id: id.to_string(),
+        vcpus: 2,
+        platform: "linux-x64".into(),
+        net: false,
+        workspace_key_hash: "A".repeat(43),
+        repo_hash: "A".repeat(43),
+        placement_hint: None,
+        avoid_host: None,
+        timeout_s: 60,
+        requester_jwk: motor_lease::RequesterJwk::from_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key(),
+        ),
+        allow_spill: Some(true),
+        mem_mib: None,
+        placement: None,
+        queue_key: None,
+    });
+    storage.hosted_route(id, route.clone()).unwrap();
+    Client::new(route)
+        .rebook_when_answered(id, &storage, None)
+        .await
+        .unwrap();
+    let state = storage.job(id).unwrap().hosted.unwrap();
+    assert_ne!(state.lease_request.unwrap().job_id, id.to_string());
+    assert_eq!(state.lease_queue_key, Some(id.to_string()));
+    let finishes = http.requests.lock().unwrap();
+    let finishes = finishes
+        .iter()
+        .filter(|(path, _)| path.ends_with("/finish"));
+    assert_eq!(finishes.count(), 4);
+}
+
+#[tokio::test]
 async fn unknown_release_settles_unused_booking_before_returning() {
     std::env::set_var("MOTOR_FAKE_BROKER_TOKEN", "hosted-test-bearer");
     let http = Http::new(|path, _| {

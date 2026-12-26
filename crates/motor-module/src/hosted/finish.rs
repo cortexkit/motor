@@ -158,6 +158,7 @@ impl Client {
                     return Ok(lost);
                 }
                 Err(error) => {
+                    *self.finish_failure.lock().unwrap() = Some(error);
                     tracing::warn!(job_id = %id, step = "finish", cause = error.code(), detail = ?self.broker_failure.lock().unwrap(), attempt, "Boat finish failed; retry remains pending");
                     if error == Error::AccountInvalid {
                         break;
@@ -238,6 +239,9 @@ impl Client {
             });
             *self.broker_failure.lock().unwrap() =
                 Some(format!("HTTP {status}, broker_code={code:?}"));
+            if status >= 500 {
+                return Err(Error::BrokerTransport);
+            }
             if !matches!(status, 400 | 404 | 409) {
                 return Err(Error::Broker);
             }

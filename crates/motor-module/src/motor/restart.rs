@@ -381,7 +381,7 @@ impl Motor {
                 .restart_refusal(id, "the saved queue-wait deadline is out of range", tx)
                 .await;
         }
-        let budget = QueueBudget::new(job.queue_wait_limit_s, limit_ms - remaining);
+        let mut budget = QueueBudget::new(job.queue_wait_limit_s, limit_ms - remaining);
         let Some(capture) = capture else {
             return self
                 .restart_refusal(id, "the saved snapshot is missing", tx)
@@ -425,20 +425,41 @@ impl Motor {
             return self.restart_wait_expired(id, None, tx).await;
         }
         if let Some(state) = hosted {
-            let client = self.hosted_client(state);
-            let cleanup_deadline = if probe {
-                Instant::now() + crate::hosted::BROKER_TRANSPORT_BUDGET
+            // Status and `ck motor list` read from it what the job waits for.
+            let progress = progress::Reporter::new(false, crate::hosted::lease_vcpus(&request))
+                .with_platform(request.platform.as_ref())
+                .with_job_id(id);
+            let _health = self.observe_health_submission(
+                id,
+                request.platform.clone().unwrap_or(Platform::Linux),
+                progress.clone(),
+            );
+            let client = self
+                .hosted_client(state)
+                .with_progress(progress)
+                .with_cancellation(id, self.storage.clone(), wake.clone());
+            let (cleanup_deadline, saved) = if probe {
+                (
+                    Instant::now() + crate::hosted::BROKER_TRANSPORT_BUDGET,
+                    None,
+                )
             } else {
-                budget.deadline()
+                budget.run();
+                (budget.deadline(), Some(budget.saved()))
             };
             match tokio::time::timeout_at(
                 cleanup_deadline,
-                client.rebook_never_started(id, &self.storage),
+                client.rebook_when_answered(id, &self.storage, saved),
             )
             .await
             {
                 Ok(Ok(())) => {}
                 Ok(Err(crate::hosted::Error::Shutdown)) => return Ok(()),
+                Ok(Err(crate::hosted::Error::Cancelled)) => {
+                    return self
+                        .restart_refusal(id, "cancelled during restart recovery", tx)
+                        .await;
+                }
                 Ok(Err(error)) => {
                     self.log_hosted_failure(id, "restart_rebook", error.code());
                     return self
@@ -653,6 +674,101 @@ mod tests {
     #[tokio::test]
     async fn unsent_hosted_job_rejoins_the_same_queue_after_restart() {
         assert_hosted_restart(false, false).await;
+    }
+
+    /// A job that got a server, and whose ck-motor then went away before it sent
+    /// anything there. Gives the ID of that booking.
+    async fn crashed_before_run(
+        h: &Harness,
+        root: &Path,
+        repo: &Path,
+        broker_url: &str,
+    ) -> (Uuid, String) {
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let before = test_motor(h.config(), root, ssh).unwrap();
+        let (id, route) = hosted_job(&before, 120);
+        save_capture(&before, id, repo, crate::storage::now_ms());
+        let (connection, old) = before
+            .hosted_client(route)
+            .run(id, &Harness::request(repo), &before.storage)
+            .await
+            .unwrap();
+        drop(connection);
+        before
+            .storage
+            .hosted_update(id, |route| route.broker_url = broker_url.into())
+            .unwrap();
+        before.storage.shutdown().unwrap();
+        (id, old.job_id.clone())
+    }
+
+    // Windows takes two seconds to refuse a connection to a closed local port.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resumed_job_waits_for_the_network_and_then_runs() {
+        use crate::hosted::tests::broker_outage::Outage;
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        // The broker refuses connections for the first seconds after the restart.
+        let outage = Outage::new(&h.route.broker_url, Some(Duration::from_secs(4)));
+        let (id, old) = crashed_before_run(&h, &root, &repo, &outage.url).await;
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let after = test_motor(h.config(), &root, ssh).unwrap();
+        after.resume_finishes().await;
+        until("a status that says why the job waits", || {
+            after
+                .health_progress
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|(_, reporter)| reporter.hosted_lease_wait())
+                .is_some_and(|wait| wait.cause == wait_cause::WaitCause::Unreachable)
+        })
+        .await;
+        assert!(after.storage.job(id).unwrap().resume.is_some());
+        let (_, terminal) = records(after.attach(AttachRequest::new(id, 0)).unwrap()).await;
+        assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+        let bodies = lease_bodies(&h);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1]["queue_key"], id.to_string());
+        assert_ne!(bodies[1]["job_id"], old);
+        assert!(h
+            .requests
+            .lock()
+            .unwrap()
+            .contains(&format!("/v1/leases/{old}/release")));
+        assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+        after.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_job_ends_when_the_broker_refuses_to_release_its_booking() {
+        let h = Harness::new(Behavior::CompleteRun).await;
+        h.release_replies.lock().unwrap().push_back((
+            409,
+            serde_json::json!({"error":"job_conflict"}),
+            "",
+        ));
+        let (scratch, repo) = committed_repo();
+        let root = scratch.0.join("state");
+        let (id, _) = crashed_before_run(&h, &root, &repo, &h.route.broker_url).await;
+        let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+        let after = test_motor(h.config(), &root, ssh).unwrap();
+        after.resume_finishes().await;
+        let (_, terminal) = records(after.attach(AttachRequest::new(id, 0)).unwrap()).await;
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::LostToRestart
+            }
+        );
+        assert_eq!(
+            terminal.refusal_detail(),
+            Some("could not retire the previous hosted booking")
+        );
+        assert_eq!(lease_bodies(&h).len(), 1);
+        after.close().await;
     }
 
     #[tokio::test(start_paused = true)]
