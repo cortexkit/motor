@@ -290,8 +290,13 @@ def assemble(args):
     (args.output / f"{PAGE}.sha256").write_bytes(checksum(args.page, PAGE))
 
     # The job journal belongs to the original computer. Replaying it on a
-    # replacement could send an old cancellation to a build server.
-    manifest = {"requires_core": floor, "stores": STORES, "restore": {"how": "nothing"}}
+    # replacement could send an old cancellation to a build server. Task
+    # folders are absolute paths, so keep the new computer's own list.
+    manifest = {
+        "requires_core": floor,
+        "stores": STORES,
+        "restore": {"how": "nothing", "keep_settings": ["/worktree_roots"]},
+    }
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
 
