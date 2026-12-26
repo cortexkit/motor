@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,93 @@ if spec is None or spec.loader is None:
     raise ImportError("cannot load toolchain parity checker")
 parity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(parity)
+
+
+class ModulePageTests(unittest.TestCase):
+    """The page for customers names the tools that a build finds."""
+
+    @classmethod
+    def setUpClass(cls):
+        repository = parity.HERE.parents[1]
+        page = (repository / 'docs/module/motor.md').read_text(encoding='utf-8')
+        section = page.split('### Tools that a build finds\n', 1)[1].split('\n### ', 1)[0]
+        cls.linux, others = section.split('\nOn Windows: ', 1)
+        cls.windows, cls.macos = others.split(' On macOS: ', 1)
+        cls.lines = dict(re.findall(r'^- \*\*(.+?):\*\* (.+)$', cls.linux, re.MULTILINE))
+        cls.linux_list = json.loads((parity.HERE / 'toolchain.json').read_text(encoding='utf-8'))
+        cls.macos_list = json.loads(
+            (repository / 'script/macos-runner/toolchain.json').read_text(encoding='utf-8'))
+
+    @staticmethod
+    def versions(toolchains):
+        """The numbered toolchains, by version."""
+        named = {name.split('-', 1)[0]: toolchain for name, toolchain in toolchains.items()}
+        return {name: toolchain for name, toolchain in named.items() if name[0].isdigit()}
+
+    def rust(self):
+        return {**self.linux_list['rust_toolchains'], **self.linux_list['image_only_rust_toolchains']}
+
+    def test_rust_versions_are_exactly_the_installed_ones(self):
+        line = self.lines['Rust']
+        installed = self.versions(self.rust())
+        self.assertEqual(set(installed), set(re.findall(r'1\.\d+\.\d+', line)))
+        default = self.linux_list['rust_default'].split('-', 1)[0]
+        self.assertIn(f'{default}, which is the default', line)
+        stable = self.rust()['stable-x86_64-unknown-linux-gnu']
+        self.assertIn(f"`stable`, which is {stable['rustc'].split()[1]}.", line)
+        # The page's own example has to work.
+        self.assertIn(f'channel = "{default}"', self.macos)
+
+    def test_versions_without_clippy_and_rustfmt_are_named(self):
+        without = []
+        for name, toolchain in self.rust().items():
+            tools = {component.split('-', 1)[0] for component in toolchain['components']}
+            self.assertEqual('clippy' in tools, 'rustfmt' in tools, name)
+            if 'clippy' not in tools:
+                version = name.split('-', 1)[0]
+                without.append(version if version[0].isdigit() else f'`{version}`')
+        self.assertIn(f"{' and '.join(sorted(without))} have no Clippy and no rustfmt",
+                      self.lines['Rust'])
+
+    def test_macos_has_the_same_rust_versions(self):
+        self.assertTrue(self.macos.startswith('the same Rust versions as on Linux.'))
+        self.assertEqual(set(self.versions(self.rust())),
+                         set(self.versions(self.macos_list['rust_toolchains'])))
+        self.assertEqual(self.linux_list['rust_default'].split('-', 1)[0],
+                         self.macos_list['rust_default'].split('-', 1)[0])
+
+    def test_tool_versions_are_the_installed_ones(self):
+        tools = self.linux_list['tools']
+        crates = {crate['crate']: crate['version'] for crate in self.linux_list['cargo_installs']
+                  if 'version' in crate}
+        android = tools['android-sdk']['packages']
+        packages = dict(name.split(';', 1) for name in android if ';' in name)
+        for line, words in {
+            'Rust': [f"cargo-nextest {crates['cargo-nextest']}",
+                     f"wasm-bindgen {crates['wasm-bindgen-cli']}",
+                     f"worker-build {crates['worker-build']}"],
+            'JavaScript': [f"Node.js {tools['node']['version'].removeprefix('v')}",
+                           f"npm {tools['npm']['version']}", f"pnpm {tools['pnpm']['version']}",
+                           f"Bun {tools['bun']['version']}"],
+            'Android': [f"platform {packages['platforms'].removeprefix('android-')} ",
+                        f"build tools {packages['build-tools']}", f"NDK {packages['ndk']}"],
+        }.items():
+            for word in words:
+                self.assertIn(word, self.lines[line])
+
+    def test_named_packages_are_installed(self):
+        packages = self.linux_list['apt_packages']
+        both = set(packages['required']) | (
+            set(packages['by_role']['tenant']) & set(packages['by_role']['boat']))
+        for line in ('Libraries with headers', 'Others'):
+            named = set(re.findall(r'`([^`]+)`', self.lines[line]))
+            self.assertTrue(named)
+            self.assertEqual(set(), named - both)
+        for package in ('build-essential', 'clang', 'lld', 'cmake', 'gdb', 'pkg-config',
+                        'musl-tools', 'gcc-mingw-w64-x86-64', 'python3'):
+            self.assertIn(package, both)
+        self.assertIn('openjdk-21-jdk-headless', packages['by_role']['tenant'])
+        self.assertNotIn('openjdk-21-jdk-headless', packages['by_role']['boat'])
 
 
 class ParityBundleTests(unittest.TestCase):

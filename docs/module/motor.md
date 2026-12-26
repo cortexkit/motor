@@ -86,6 +86,57 @@ Jobs are offline unless they ask for network. To allow a Linux job to fetch pack
 ck motor run --net -- cargo fetch
 ```
 
+### Tools that a build finds
+
+A build can't install programs on the server: there is no `sudo` and no `apt`, and the list of Rust versions is fixed. It finds these tools.
+
+On Linux:
+
+- **Rust:** 1.91.0, 1.92.0, 1.96.0, 1.99.0, 1.99.1 and 1.100.0, which is the default, and `stable`, which is 1.99.0. 1.92.0 and `stable` have no Clippy and no rustfmt. Also cargo-nextest 0.9.152, wasm-bindgen 0.2.126, worker-build 0.8.7 and wasm-opt.
+- **JavaScript:** Node.js 24.21.0, npm 11.19.0, pnpm 11.1.2 and Bun 1.4.4.
+- **C and C++:** GCC, Clang, LLD, CMake, GDB, pkg-config, musl and MinGW-w64 for Windows programs.
+- **Android:** OpenJDK 21, the Android SDK with platform 37.2 and build tools 37.0.0, and NDK 29.0.14206865. Overflow machines have none of these; see [Linux](#linux).
+- **Libraries with headers:** among others `libssl-dev`, `libsqlite3-dev`, `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libwayland-dev`, `libfontconfig-dev`, `libasound2-dev`, `libncurses-dev`, `libxml2-dev`, `liblzma-dev` and `libuv1-dev`.
+- **Others:** Git, Python 3, `ripgrep`, `rsync`, `curl`, `wget`, `zip`, `unzip`, `zstd`, `sqlite3`, `strace` and `xvfb`.
+
+On Windows: Rust 1.99.0, which is the default and `stable`, and 1.100.0. On macOS: the same Rust versions as on Linux.
+
+If your project has a `rust-toolchain.toml`, write one of these versions there, with all three numbers:
+
+```toml
+[toolchain]
+channel = "1.100.0"
+```
+
+`1.100` without the last number, `nightly` or a target that isn't installed can't be used: the build tries to download it and fails.
+
+If a Linux build needs a tool of your own, run it with network access, unpack the tool below `target/` and call it by its path. `target/` stays with the checkout for the next builds. For something that only this build needs, `$TMPDIR` does as well.
+
+### JavaScript projects
+
+If your project has a lockfile of npm, pnpm or Bun, a Linux server installs its packages before your command starts, also for a build without network access. This installation has limits, because it runs before anybody could look at it:
+
+- **It has no sign-in.** Packages from a private registry can't be installed.
+- **Install scripts don't run.** A package that builds or downloads something after its installation is there without that part.
+- **A `.pnpmfile.cjs` doesn't run.** If the lockfile was made with one, pnpm refuses the installation.
+
+If the installation fails, your command starts without the packages, and the output has a warning with the reason. Then install inside the command, with network access:
+
+```sh
+ck motor run --net -- 'pnpm install --frozen-lockfile && pnpm test'
+```
+
+### Secrets and private registries
+
+Don't write a token into the command. It would stay in the history of your shell, in an agent's conversation, and with the job on the server. `--env` refuses names that look like a secret for the same reason. `ck motor run` has no way to send a secret.
+
+Your agents' builds can take along a file that Git ignores, such as an `.npmrc` with the token in it:
+
+1. Turn on [`/allow_named_ignored_files`](#/allow_named_ignored_files).
+2. List the file in `.worktreeinclude` in the project's main folder, one name or pattern on each line, as in a `.gitignore`.
+
+Files whose names look like a secret are left out all the same: `.env` and `.env.*`, keys such as `*.pem` and `*.key`, and every name with `token`, `secret` or `credential` in it. The file lies in the server's copy of your checkout until that copy is deleted, and a build with network access can send it anywhere. So use a token that can only read packages.
+
 ### Get files back
 
 The remote job itself never changes your checkout. To bring a file the job produced back into your checkout, name it with `--return-path`, as an absolute path inside the checkout:
@@ -95,6 +146,8 @@ ck motor run --return-path "$PWD/Cargo.lock" -- cargo update -p serde
 ```
 
 You can go on working meanwhile. If you change or create that file while the job runs, your version stays, and the job's version is put beside it as `Cargo.lock.returned-` and the last 8 characters of the job ID. `ck motor run` says so when it happens. `ck motor attach` doesn't know what the file looked like before the job, so it leaves every local file with other contents in place this way.
+
+For now that holds only for `ck motor run` and `ck motor attach`. A file that an agent asks for with `return_paths` replaces your version; the agent's undo has the old one, unless undo is off or the file is larger than 64 MiB.
 
 Agents name files to return with `return_paths`, relative to the command's working folder.
 
@@ -106,7 +159,7 @@ Nothing is inherited from your shell. Set build variables explicitly with `--env
 ck motor run --env RUST_BACKTRACE=1 --env RUSTUP_TOOLCHAIN=stable -- cargo test
 ```
 
-Only build variables are forwarded: names starting with `RUST_`, `CARGO_` or `NEXTEST_`, plus `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTUP_TOOLCHAIN`, `CI`, `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE`. A few `CARGO_` names that point at local folders, such as `CARGO_HOME` and `CARGO_TARGET_DIR`, are not forwarded. Names containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `CREDENTIAL` are always refused, so secrets can't be passed in through the environment. If you name a variable that would not be forwarded, the run is refused before anything is uploaded; set that variable inside the command instead.
+Only build variables are forwarded: names starting with `RUST_`, `CARGO_` or `NEXTEST_`, plus `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTUP_TOOLCHAIN`, `CI`, `NO_COLOR`, `CLICOLOR` and `CLICOLOR_FORCE`. A few `CARGO_` names that point at local folders, such as `CARGO_HOME` and `CARGO_TARGET_DIR`, are not forwarded. Names containing `TOKEN`, `SECRET`, `PASSWORD`, `KEY` or `CREDENTIAL` are always refused, so secrets can't be passed in through the environment; see [Secrets and private registries](#secrets-and-private-registries). If you name another variable that would not be forwarded, the run is refused before anything is uploaded; set that variable inside the command instead.
 
 ### Use it on Windows
 
@@ -128,7 +181,7 @@ ck motor run --sibling ../shared-lib -- cargo test
 
 ### Reattach, check or cancel a job
 
-When a job starts, `ck motor run` prints its job ID and the path of a secret file on stderr. If your terminal closes or the connection drops, the job keeps running. Reattach to see its output from the start and follow it to the end:
+When a job starts, `ck motor run` prints its job ID and the path of a secret file on stderr. If your terminal closes or the connection drops, the job keeps running. Reattach to see its output and follow it to the end. A later attach gets the last 64 MiB of the output:
 
 ```sh
 ck motor attach JOB_ID
@@ -147,6 +200,21 @@ ck motor cancel JOB_ID
 ```
 
 Pressing Ctrl-C while `ck motor run` or `ck motor attach` is following a job cancels the job and waits for its outcome. Pressing it a second time stops waiting and leaves the job to finish its cancellation. Closing the window doesn't cancel anything: the job goes on, and you can attach from another one. While `ck motor attach` waits for a `ck-motor` that is away, Ctrl-C only ends the command; the job goes on, and the command says so.
+
+### On a server, from cron
+
+A nightly build on a Linux server without a screen needs a little more:
+
+1. **Keep CortexKit running** when nobody is logged in: run `loginctl enable-linger` once.
+2. **Unlock the vault after each restart.** If the server's system is older than systemd 256, as on Ubuntu 22.04, the vault that keeps your sign-in has a password. After a restart, run `ck auth unlock` once and type it. Until then every build is refused with `hosted_vault_locked`.
+3. **Allow direct runs** with [`/admit_direct_exec`](#/admit_direct_exec).
+4. **Use the full path of `ck`** in the crontab, because cron doesn't read your shell's settings:
+
+```text
+0 2 * * *  cd ~/my-app && ~/.local/share/cortexkit/cmd/ck motor run -- cargo test
+```
+
+Let your script look at two exit statuses. With 200 nothing ran, and the message says why: the vault is locked, `ck` needs an update, or no server was free. With 201 the result is unknown; look at it with `ck motor attach JOB_ID --status` before you start the build again. The other values are in [`ck motor run`](#ck-motor-run). A computer that nobody uses needs `ck upgrade` now and then, too.
 
 ### Retrying safely
 
@@ -180,12 +248,15 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **Snapshot of your checkout.** A job receives your committed files, your uncommitted changes (including deletions), and untracked files that Git doesn't ignore under your `.gitignore`, `.git/info/exclude` and global excludes file. Files Git ignores stay on your computer, unless you turn on [`/allow_named_ignored_files`](#/allow_named_ignored_files) and the caller names them. A top-level `target/` folder is never sent. Untracked Git repositories and linked worktrees inside the checkout are left out. Submodules are sent at the commit your checkout records. Nothing from `.git` is sent apart from the commits the remote side is missing: your Git configuration, hooks and index stay local.
 - **Size limit.** Untracked files may total at most 2 GiB across the checkout and its siblings. Tracked files don't count toward this. A larger snapshot is refused before anything is uploaded, and the refusal names the three largest files.
 - **Results.** Each job reports its output, its outcome, and the paths the command changed in the checkout. Up to 64 files named in `return_paths` come back with the result, even when the job was cancelled or reached its timeout. Returned files may total 256 KiB by default, or 10 MiB for callers that ask for larger returns, which `ck motor run` does.
-- **Job history.** A finished job can be reattached or checked for 24 hours. Returned files are kept for at least an hour after the job ends, so a reattach within that hour gets them again. They only go into the folder that the job came from. If you moved it, move it back for one `ck motor attach`.
+- **Job history.** A finished job can be reattached or checked for 24 hours, and its last 64 MiB of output are kept as long. A Linux job on an [overflow machine](#linux) is the exception. Returned files are kept for at least an hour after the job ends, so a reattach within that hour gets them again. They only go into the folder that the job came from. If you moved it, move it back for one `ck motor attach`.
 - **Parallel jobs.** Hosted Linux jobs can run on up to four server-side checkout copies. Windows and macOS run one job per checkout.
 
 ### Linux
 
-- **Where it runs.** On CortexKit's hosted Linux servers. Each job gets its own virtual machine. Inside it, the command runs in a job sandbox as an unprivileged account. When the servers are full, a job can instead run in an overflow sandbox at a cloud provider, using the same job sandbox.
+- **Where it runs.** On CortexKit's hosted Linux servers. Each job gets its own virtual machine. Inside it, the command runs in a job sandbox as an unprivileged account.
+- **Overflow machines.** When the servers are full, a job without network access can instead run in an overflow sandbox at a cloud provider, using the same job sandbox. Your agents' builds do that on their own, `ck motor run` only with `--allow-spill`. Two things are different there:
+  - **No Java and no Android.** An Android build that worked before can fail with a missing `ANDROID_HOME`. Start it again when the servers have room, or give it network access: builds with network never overflow.
+  - **Collect the result soon.** Only your computer can fetch it. If your computer sleeps or is offline until the job's time limit plus ten minutes have passed since its start, the result, the output and the returned files are gone, and the whole time limit counts instead of the time the job needed. For a long build on a laptop, keep the laptop awake.
 - **Your sign-in.** Linux jobs need your computer to be signed in with `ck account login`.
 - **Paths.** The checkout is available at the same absolute path it has on your computer. Checkouts, working folders and siblings must be under `/Users` or `/home`, including where their symlinks point.
 - **Read-only source.** Your source files are sealed against edits, and `.git` is read-only. Build output, temporary files and new files are writable. A tracked file you name in `return_paths` is writable, so a job can update it and send it back.
@@ -252,6 +323,7 @@ When `/admit_direct_exec` is on, any program running as your user on your comput
 On your computer, under the CortexKit data folder (`~/.local/share/cortexkit` on macOS and Linux, `%LOCALAPPDATA%\cortexkit` on Windows, or `cortexkit` in `$XDG_DATA_HOME` when that is set):
 
 - **Job records** for 24 hours: each job's state, its queue-wait limit, any pending cancellation, which session started it, whether `ck motor cancel --any` was used on it, and for direct runs a hash of the job's secret (never the secret itself).
+- **A history of builds** for 30 days: for each build the name of its project's folder, the platform, its size, who asked for it, when it ran, for how long, and how it ended. It holds no commands and no output.
 - **Upload bookkeeping:** which commits each remote workspace already has, so later uploads send only what is missing.
 - **Direct-run secrets:** `ck motor run` saves each job's reattach secret in its own file, readable only by you, named by the job ID. Files older than 24 hours are removed the next time any `ck motor` command runs. Anyone who has a job's secret can attach to, check and cancel that job, and nothing else.
 
@@ -263,8 +335,8 @@ In the CortexKit credential vault:
 
 On the remote side:
 
-- The runner keeps each job's output and outcome for 24 hours, and returned files for at least an hour after the job ends, so you can reattach.
-- Runners keep a copy of your repository's history and of recently used checkouts, so later jobs upload less and start faster. Windows and macOS runners also keep a build disk for each checkout.
+- The server keeps each job's outcome and the last 64 MiB of its output for 24 hours, and returned files for at least an hour after the job ends, so you can reattach.
+- Runners keep a copy of your repository's history and of recently used checkouts, so later jobs upload less and start faster. Windows and macOS runners also keep a build disk for each checkout. The copies of a project that nobody builds any more are deleted after 30 days, on every platform.
 
 ### What needs your approval
 
@@ -340,7 +412,7 @@ Turn it on if a build needs a generated or local file that your `.gitignore` exc
 
 ### `/worktree_roots`
 
-Folders that hold your agents' short-lived task worktrees, as absolute paths. A checkout under one of these folders is treated as a task workspace: remote runners remove their copy of it after it has been idle for a while. Other checkouts, such as your main checkout, are kept longer so their jobs start warm.
+Folders that hold your agents' short-lived task worktrees, as absolute paths. A checkout under one of these folders is treated as a task workspace: remote runners remove their copy of it after it has been idle for a while. Other checkouts, such as your main checkout, are kept for 30 days after their last job, so their jobs start warm.
 
 Default: the folder where CortexKit agents create task worktrees, under the [CortexKit data folder](#what-it-stores-and-where). If ck-motor can't find that folder, there is no default.
 
@@ -414,7 +486,7 @@ ck motor run --vcpus 4 --timeout 1200 --return-path "$PWD/report.xml" -- 'cargo 
 
 ### `ck motor attach`
 
-Reconnects to a job: replays its output from the start, then follows it until it ends. With `--status`, it prints the job's current state and outcome as JSON instead, and the checkout the job came from on stderr.
+Reconnects to a job: replays its output, or the last 64 MiB of a longer one, then follows it until it ends. With `--status`, it prints the job's current state and outcome as JSON instead, and the checkout the job came from on stderr.
 
 ```text
 ck motor attach JOB_ID [--secret-file PATH] [--status]
@@ -492,7 +564,7 @@ JOB            STATE    PLACE  PLATFORM  PROJECT  FOR     LIMIT  FOLDER         
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
 - **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
 - **LIMIT:** how long its command may run.
-- **REASON:** why a waiting job waits, and when it gives up if no server becomes free. While it waits for an earlier job on its own checkout, its waiting time stands still and no end is shown. A job through your agent's `runon` waits as long as its `timeout`, at least one and at most six hours, and 12 hours without a `timeout`. For `ck motor run` it's `--queue-wait`, or 12 hours without it.
+- **REASON:** why a waiting job waits, and when it gives up if no server becomes free. While it waits for an earlier job on its own checkout, its waiting time stands still and no end is shown. A job through your agent's `runon` waits for four hours, or as long as its `timeout` if that is longer, but at most six hours. For `ck motor run` it's `--queue-wait`, or 12 hours without it.
 
 The list never shows a job's command, output or environment, and it says nothing about servers or how many jobs wait elsewhere. When there is nothing to show, it prints `No builds are waiting or running.`
 
@@ -546,6 +618,12 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`ck motor run` or `ck motor cancel --any` is refused straight away.** Direct runs are off by default, and the refusal says so with `motor_direct_refused`. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
 
+**A build can't use your project's Rust version.** The output says that a toolchain can't be downloaded or isn't installed. The servers have a fixed list of versions, and a build can't add others. Write one of them into `rust-toolchain.toml`: see [Tools that a build finds](#tools-that-a-build-finds).
+
+**"command not found", or `ANDROID_HOME` is missing.** The server doesn't have that tool. See [Tools that a build finds](#tools-that-a-build-finds). If the same build worked an hour ago, it probably ran on an [overflow machine](#linux) this time.
+
+**`hosted_connect_failed`, with "No connection gets through to the build server".** Nothing ran. Your computer reaches CortexKit, but not the server at the address that the sentence names. Many offices and hotels let only web pages through. Ask the network's administrator to allow connections to that server and port; there is more than one build server, so port 8443 for all of them is the simplest rule. Another network, such as your phone's, shows whether that's the reason.
+
 **`hosted_connect_failed` or `hosted_broker_unreachable`, with a sentence about the proxy.** Nothing ran. The sentence says what your company's proxy did: it didn't answer, wants a sign-in, or refused a server. If it refused one, ask its administrator to allow the server and port that the sentence names.
 
 **`hosted_clock_behind`.** Nothing ran. This computer's clock is more than a minute behind, so it takes a new permission from the broker for one from the future. Set the clock to the right time, then start the job again. Signing in again doesn't help.
@@ -570,11 +648,15 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **"memory_sizes is disabled".** The job asked for a memory size, but [`/memory_sizes`](#/memory_sizes) is off. Set it to `true`, or run the job without a memory size.
 
-**An `--env` variable is refused.** The name isn't a forwarded build variable, or it looks like a secret. Set the variable inside the command instead, for example `ck motor run -- 'export MY_FLAG=1 && make test'`.
+**An `--env` variable is refused.** If the name isn't a forwarded build variable, set it inside the command instead, for example `ck motor run -- 'export MY_FLAG=1 && make test'`. If it looks like a secret, don't do that: see [Secrets and private registries](#secrets-and-private-registries).
 
 **`unreachable` for a Windows or macOS job.** Remote Builds could not reach the broker or the selected registered host before Run. The refusal detail identifies the hosted connection failure. Remote Builds does not try SSH. This is a before-start refusal, so it is safe to retry.
 
 **`runner_authentication_failed`.** Authentication to the broker or runner failed. Run `ck account login` when the detail is `hosted_account_auth_required`.
+
+**"one file on this disk: Foo.rs and foo.rs".** Your project has two files whose names differ only in upper and lower case, and your disk has room for only one of them. The build gets both as they are committed. If you changed the one on your disk, it gets your change under the name the file has there. A Windows build refuses such a project.
+
+**"the job ended with exit code …, but its output isn't kept any more".** The server deletes a job's output after 24 hours. The exit code is what the job really ended with. `ck motor attach` itself ends with 201 then.
 
 **`git` fails inside a Windows job with "not a git repository".** Windows checkouts have no `.git` folder. Run Git commands on Linux or on your computer, and use `CK_REMOTE_SOURCE_COMMIT` if the build needs the commit.
 
