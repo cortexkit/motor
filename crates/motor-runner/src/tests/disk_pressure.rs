@@ -1573,6 +1573,63 @@ fn disk_stale_unit_maintenance_deletes_whole_units_and_runs_once_daily() {
     assert!(idle.exists());
 }
 
+/// A runner in a job's own machine starts anew for every job. It must not go
+/// through the whole build folder each time before the job can start.
+#[test]
+fn stale_unit_maintenance_runs_once_daily_across_runner_starts() {
+    let f = Fixture::new();
+    let idle = f.scratch.join("remote/worktrees/stale-restart");
+    let measured = Arc::new(AtomicU64::new(0));
+    let open = || {
+        let mut c = f.config();
+        c.manual_tick = true;
+        let measured = measured.clone();
+        c.long_work = Some(Arc::new(move |label| {
+            if label == "build_folder_measure" {
+                measured.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        Runner::open(c).unwrap()
+    };
+    let runner = open();
+    workspace(&runner, &idle, runner.now());
+    let old = runner.now() - 49 * 60 * 60 * 1000;
+    runner.maintain_build_folders();
+    assert_eq!(measured.load(Ordering::SeqCst), 1);
+    // As the start of the job does.
+    runner.catalog(&runner.core.inner.lock().unwrap()).unwrap();
+    drop(runner);
+
+    let late = cargo_output(&idle, "debug/deps/late-0123456789abcdef", old);
+    let runner = open();
+    runner.maintain_build_folders();
+    assert!(late.exists());
+    assert_eq!(measured.load(Ordering::SeqCst), 1);
+
+    // A time from a clock that was ahead doesn't hold the sweep back.
+    runner
+        .core
+        .inner
+        .lock()
+        .unwrap()
+        .catalog
+        .workspaces
+        .get_mut(text(&idle))
+        .unwrap()
+        .build_swept_ms = Some(runner.now() + 60_000);
+    runner.maintain_build_folders();
+    assert!(!late.exists());
+
+    let later = cargo_output(&idle, "debug/deps/later-0123456789abcdef", old);
+    runner.catalog(&runner.core.inner.lock().unwrap()).unwrap();
+    drop(runner);
+    let runner = open();
+    assert!(later.exists());
+    f.clock.fetch_add(24 * 60 * 60 * 1000, Ordering::SeqCst);
+    runner.maintain_build_folders();
+    assert!(!later.exists() && idle.exists());
+}
+
 #[test]
 fn disk_pressure_stale_pass_reaches_goal_without_dropping_incremental() {
     let f = Fixture::new();
@@ -1602,8 +1659,11 @@ fn disk_pressure_stale_pass_reaches_goal_without_dropping_incremental() {
         .inner
         .lock()
         .unwrap()
-        .build_swept_ms
-        .insert(text(&idle).into(), runner.now());
+        .catalog
+        .workspaces
+        .get_mut(text(&idle))
+        .unwrap()
+        .build_swept_ms = Some(runner.now());
     pressure.store(true, Ordering::SeqCst);
     assert!(runner.ensure_disk_space().unwrap().is_none());
     assert!(!dep.exists());
@@ -1834,13 +1894,11 @@ fn disk_build_folder_sweep_with_nothing_stale_never_claims_or_repairs() {
     assert!(calls.lock().unwrap().is_empty());
     assert!(runner.core.inner.lock().unwrap().dropping.is_empty());
     assert!(dep.exists() && no_target.exists());
-    assert!(runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .build_swept_ms
-        .contains_key(text(&idle)));
+    assert!(
+        runner.core.inner.lock().unwrap().catalog.workspaces[text(&idle)]
+            .build_swept_ms
+            .is_some()
+    );
 }
 
 #[test]
@@ -1943,7 +2001,9 @@ fn disk_build_folder_unreadable_outside_target_does_not_trigger_repair() {
         let inner = runner.core.inner.lock().unwrap();
         (
             !inner.build_guard_pending.contains(text(&idle)),
-            inner.build_swept_ms.contains_key(text(&idle)),
+            inner.catalog.workspaces[text(&idle)]
+                .build_swept_ms
+                .is_some(),
         )
     };
 
@@ -2082,7 +2142,9 @@ fn disk_build_folder_failed_repair_backs_off_guard_and_sweep() {
         runner.maintain_build_folders();
         let inner = runner.core.inner.lock().unwrap();
         assert!(!inner.build_guard_pending.contains(text(&idle)));
-        assert!(inner.build_swept_ms.contains_key(text(&idle)));
+        assert!(inner.catalog.workspaces[text(&idle)]
+            .build_swept_ms
+            .is_some());
         assert!(inner.dropping.is_empty());
     }
 }

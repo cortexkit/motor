@@ -569,6 +569,11 @@ pub(crate) struct Workspace {
     /// repository may take the checkout over only if its job uses the same path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_path: Option<String>,
+    /// When the daily search for outdated Cargo outputs last went through this
+    /// workspace's `target/`. It is kept here because a runner in a job's own
+    /// machine lives for one job only, while the checkout stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_swept_ms: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -95,7 +95,12 @@ fn adoption_rekeys_whole_entry_persists_and_preserves_snapshot_pins() {
                 .catalog
                 .workspaces
                 .insert("/home/unrelated".into(), other);
-            inner.build_swept_ms.insert(source.into(), 1);
+            inner
+                .catalog
+                .workspaces
+                .get_mut(source)
+                .unwrap()
+                .build_swept_ms = Some(1);
             inner.build_guard_pending.insert(source.into());
             inner.build_retry_after.insert(source.into(), [1, 2, 3]);
             runner.adopt_checkout(&mut inner, &request, &roots).unwrap();
@@ -106,7 +111,7 @@ fn adoption_rekeys_whole_entry_persists_and_preserves_snapshot_pins() {
             assert_eq!(adopted.repository, expected.repository);
             assert_eq!(adopted.last_job_id, None);
             assert!(inner.catalog.workspaces.contains_key("/home/unrelated"));
-            assert!(!inner.build_swept_ms.contains_key(source));
+            assert_eq!(adopted.build_swept_ms, None);
             assert!(!inner.build_guard_pending.contains(source));
             assert!(!inner.build_retry_after.contains_key(source));
         }

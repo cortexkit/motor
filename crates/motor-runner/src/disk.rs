@@ -66,6 +66,18 @@ const BUILD_FOLDER_SWEEP_MS: u64 = 24 * 60 * 60 * 1000;
 // Caches used in the last half hour are likely to be reused; deleting them costs a cold rebuild.
 const SOFT_PRESSURE_MIN_AGE_MS: u64 = 30 * 60 * 1000;
 
+/// Whether a day has passed since the last search for outdated Cargo outputs in
+/// this workspace. A time in the future comes from a wrong clock and says
+/// nothing.
+fn sweep_due(catalog: &Catalog, key: &str, now: u64) -> bool {
+    catalog
+        .workspaces
+        .get(key)
+        .and_then(|workspace| workspace.build_swept_ms)
+        .and_then(|last| now.checked_sub(last))
+        .is_none_or(|age| age >= BUILD_FOLDER_SWEEP_MS)
+}
+
 /// Protects a Run request's workspace, its canonical aliases, its siblings and
 /// its git-dependency mirrors from disk eviction while the request is being
 /// admitted. Eviction skips these paths exactly as it skips a running job's.
@@ -578,13 +590,11 @@ impl Runner {
             let now = self.now();
             let Inner {
                 catalog,
-                build_swept_ms,
                 build_guard_pending,
                 build_folder_sizes,
                 build_retry_after,
                 ..
             } = &mut *inner;
-            build_swept_ms.retain(|key, _| catalog.workspaces.contains_key(key));
             build_guard_pending.retain(|key| catalog.workspaces.contains_key(key));
             build_folder_sizes.retain(|key, _| catalog.workspaces.contains_key(key));
             build_retry_after.retain(|key, retry| {
@@ -595,10 +605,7 @@ impl Runner {
                 .into_iter()
                 .filter_map(|candidate| candidate.workspace)
                 .filter(|key| {
-                    inner
-                        .build_swept_ms
-                        .get(key)
-                        .is_none_or(|last| now.saturating_sub(*last) >= BUILD_FOLDER_SWEEP_MS)
+                    sweep_due(&inner.catalog, key, now)
                         && inner
                             .build_retry_after
                             .get(key)
@@ -607,31 +614,27 @@ impl Runner {
                 .collect::<Vec<_>>()
         };
         for key in keys {
-            let result =
-                (|| -> io::Result<()> {
-                    if !self.build_folder_retry_ready(&key, 1) {
-                        return Ok(());
+            let result = (|| -> io::Result<()> {
+                if !self.build_folder_retry_ready(&key, 1) {
+                    return Ok(());
+                }
+                let Some(candidate) = self.build_candidate(&key)? else {
+                    return Ok(());
+                };
+                let inner = self.core.inner.lock().unwrap();
+                if !sweep_due(&inner.catalog, &key, self.now()) {
+                    return Ok(());
+                }
+                drop(inner);
+                if self.trim_build_folder(&candidate, 1, true, None)? {
+                    // The next job's start writes the catalog.
+                    let mut inner = self.core.inner.lock().unwrap();
+                    if let Some(workspace) = inner.catalog.workspaces.get_mut(&key) {
+                        workspace.build_swept_ms = Some(self.now());
                     }
-                    let Some(candidate) = self.build_candidate(&key)? else {
-                        return Ok(());
-                    };
-                    let inner = self.core.inner.lock().unwrap();
-                    if inner.build_swept_ms.get(&key).is_some_and(|last| {
-                        self.now().saturating_sub(*last) < BUILD_FOLDER_SWEEP_MS
-                    }) {
-                        return Ok(());
-                    }
-                    drop(inner);
-                    if self.trim_build_folder(&candidate, 1, true, None)? {
-                        self.core
-                            .inner
-                            .lock()
-                            .unwrap()
-                            .build_swept_ms
-                            .insert(key.clone(), self.now());
-                    }
-                    Ok(())
-                })();
+                }
+                Ok(())
+            })();
             if let Err(error) = result {
                 self.back_off_build_folder(&key, 1);
                 tracing::warn!(path = key, %error, "runner stale build unit sweep failed");

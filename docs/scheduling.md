@@ -375,7 +375,9 @@ and the catalog keeps the caller's `/home` path. See
 Linux host workspaces also retain their checkouts while trimming Cargo outputs:
 after a job becomes idle, `--build-folder-cap-bytes` (default 64 GiB) drops only
 incremental directories when allocated `target/` bytes exceed the cap. Periodic
-maintenance sweeps each idle workspace at most once per day per runner lifetime.
+maintenance sweeps each idle workspace at most once per day. The time of the
+last sweep is kept with the workspace, so a runner that starts for one job only
+doesn't repeat it.
 It removes whole name/hash units only when every known output's atime is older
 than 48 hours, keeping a full extra day beyond relatime's update interval.
 Unknown files and symlinks are left alone; incremental crate directories are
@@ -402,6 +404,7 @@ sizes. It stops before repairing another workspace if the free-space goal is met
 Tests:
 `disk_size_guard_drops_only_incremental_and_defers_queued_workspace`,
 `disk_stale_unit_maintenance_deletes_whole_units_and_runs_once_daily`,
+`stale_unit_maintenance_runs_once_daily_across_runner_starts`,
 `cargo_units_group_hashes_outputs_and_scripts_without_following_symlinks`.
 
 The build-folder cap and stale-unit sweep never touch a published base, nor

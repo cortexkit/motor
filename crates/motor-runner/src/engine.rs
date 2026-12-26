@@ -1062,7 +1062,6 @@ struct Inner {
     start_retries: BTreeMap<Uuid, StartRetry>,
     last_eviction: Option<DiskEviction>,
     eviction_retry_after: BTreeMap<PathBuf, u64>,
-    build_swept_ms: BTreeMap<String, u64>,
     build_guard_pending: BTreeSet<String>,
     build_folder_sizes: BTreeMap<String, disk::BuildFolderSize>,
     build_retry_after: BTreeMap<String, [u64; 3]>,
@@ -2309,7 +2308,6 @@ impl Runner {
                     evicting_caches: BTreeSet::new(),
                     last_eviction: None,
                     eviction_retry_after: BTreeMap::new(),
-                    build_swept_ms: BTreeMap::new(),
                     build_guard_pending: BTreeSet::new(),
                     build_folder_sizes: BTreeMap::new(),
                     build_retry_after: BTreeMap::new(),
@@ -3472,6 +3470,8 @@ impl Runner {
             rekeyed = true;
             let mut workspace = inner.catalog.workspaces.remove(&donor).unwrap();
             workspace.last_job_id = None;
+            // Observed at the old path, like the entries removed below.
+            workspace.build_swept_ms = None;
             inner.catalog.workspaces.insert(caller.clone(), workspace);
             // This describes the old filesystem location, not objects
             // borrowed by the checkout.
@@ -3491,7 +3491,6 @@ impl Runner {
         // Upkeep observations are caches of the old path's contents. The
         // target-local build-dir marker travels with the checkout itself.
         for key in [&donor, caller] {
-            inner.build_swept_ms.remove(key);
             inner.build_guard_pending.remove(key);
             inner.build_folder_sizes.remove(key);
             inner.build_retry_after.remove(key);
@@ -3548,7 +3547,6 @@ impl Runner {
         inner.catalog.workspaces.clear();
         inner.catalog.sibling_commits.clear();
         for key in keys.iter().chain(std::iter::once(caller)) {
-            inner.build_swept_ms.remove(key);
             inner.build_guard_pending.remove(key);
             inner.build_folder_sizes.remove(key);
             inner.build_retry_after.remove(key);

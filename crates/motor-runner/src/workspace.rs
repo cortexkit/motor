@@ -1155,6 +1155,7 @@ pub(crate) fn record_workspace_entry(
             // A stopped or failed preparation runs no job, so the build
             // results still belong to the path recorded before it.
             fixed_path: previous.fixed_path,
+            build_swept_ms: previous.build_swept_ms,
         },
     );
 }
