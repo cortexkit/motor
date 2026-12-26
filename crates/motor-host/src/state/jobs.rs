@@ -541,6 +541,11 @@ impl Host {
             let Some(lease) = self.snapshot.leases.get(&claims.jti) else {
                 return Err(refuse("no_lease"));
             };
+            // Later steps would not start such a job either, but a Run would still
+            // be let in to a running one.
+            if lease.withdrawn(claims.purpose) {
+                return Err(refuse("withdrawn"));
+            }
             if claims.purpose == Purpose::Run
                 && self.connections.iter().any(|connection| {
                     connection.job == claims.jti && connection.purpose == claims.purpose
@@ -1070,10 +1075,14 @@ impl Host {
 
 fn pending_boot<'a>(snapshot: &'a super::Snapshot, job: &str) -> Option<&'a Execution> {
     // Cancellation ends the lease before execution cleanup finishes, so both
-    // records must still permit a boot when authorization is issued.
+    // records must still permit a boot when authorization is issued. A job that the
+    // broker has withdrawn is ended by the next tick and needs no VM until then.
     let lease = snapshot.leases.get(job)?;
     let execution = snapshot.per_job.executions.get(job)?;
-    (lease.state != super::LeaseState::Ended && !execution.boot_started && !execution.ended)
+    (lease.state != super::LeaseState::Ended
+        && !lease.withdrawn(Purpose::Run)
+        && !execution.boot_started
+        && !execution.ended)
         .then_some(execution)
 }
 

@@ -1699,3 +1699,179 @@ fn a_vm_the_helper_is_slow_to_stop_holds_up_no_other_job() {
         assert_eq!(stops, 1);
     }
 }
+
+/// Applies a heartbeat reply in which the broker withdraws the job.
+fn withdraw(runtime: &Runtime, revoked: bool, at: u64) {
+    let reply = if revoked {
+        let until_ms = (at + 600_000).to_string();
+        json!({"ignored":[],"revoked":[{"job_id":JOB,"until_ms":until_ms}]})
+    } else {
+        json!({"ignored":[JOB]})
+    };
+    let heartbeat = crate::billing::Request {
+        path: "/v1/hosts/test/heartbeat".into(),
+        body: vec![],
+        created_ms: at,
+        job: None,
+    };
+    let mut host = runtime.host.lock().unwrap();
+    assert!(host.finish_request_at(&heartbeat, 200, &reply, at).unwrap());
+}
+
+#[test]
+fn a_job_withdrawn_just_before_it_starts_is_stopped_all_the_same() {
+    // Reported by the runner's lifecycle or on its job connection.
+    for lifecycle in [true, false] {
+        for revoked in [true, false] {
+            let (runtime, fake, _) = fixture();
+            running(&runtime, JOB, true, false);
+            withdraw(&runtime, revoked, 150);
+            {
+                let mut host = runtime.host.lock().unwrap();
+                if lifecycle {
+                    let start = event(JOB, 2, TenantEventKind::Started);
+                    host.event_observed(JOB, &start, 200, true).unwrap();
+                } else {
+                    host.job_started(JOB, 200).unwrap();
+                }
+                assert_eq!(host.snapshot.leases[JOB].state, LeaseState::Started);
+                assert!(host.snapshot.pending_cancels.contains_key(JOB));
+            }
+            runtime.tick_jobs(300).unwrap();
+            assert!(
+                fake.stopped.load(Ordering::Acquire),
+                "{lifecycle} {revoked}"
+            );
+            let host = runtime.host.lock().unwrap();
+            assert!(host.snapshot.per_job.executions[JOB].ended);
+            assert!(host.snapshot.pending_cancels.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_queued_withdrawal_does_not_stop_a_job_that_started_first() {
+    let (runtime, fake, _) = fixture();
+    running(&runtime, JOB, true, false);
+    {
+        let mut host = runtime.host.lock().unwrap();
+        let mut next = host.snapshot.clone();
+        next.pending_cancels.insert(JOB.into(), JOB.into());
+        host.save(next).unwrap();
+        let start = event(JOB, 2, TenantEventKind::Started);
+        host.event_observed(JOB, &start, 200, true).unwrap();
+        assert!(host.snapshot.pending_cancels.is_empty());
+    }
+    runtime.tick_jobs(300).unwrap();
+    assert!(!fake.stopped.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_withdrawn_job_gets_no_vm_and_no_run_connection() {
+    for revoked in [true, false] {
+        let (runtime, fake, _) = fixture();
+        let c = claims(JOB);
+        let id = claim(&runtime, &c);
+        let now = unix_ms();
+        withdraw(&runtime, revoked, now);
+        let claim_again = |purpose| {
+            let mut c = c.clone();
+            c.purpose = purpose;
+            let mut host = runtime.host.lock().unwrap();
+            let claimed = host.claim(c, now);
+            claimed.map(|(id, _)| host.close(id).unwrap()).is_ok()
+        };
+        {
+            let mut host = runtime.host.lock().unwrap();
+            assert!(host.begin_job_boot_at(JOB, now).unwrap().is_none());
+            assert!(host.delivered(id).is_err());
+            host.close(id).unwrap();
+        }
+        assert!(!claim_again(Purpose::Run));
+        runtime.tick_jobs(now + 1).unwrap();
+        assert!(!claim_again(Purpose::Run));
+        // Only the lease tells the two apart once the revocation has expired.
+        let mut host = runtime.host.lock().unwrap();
+        assert!(host.snapshot.per_job.executions[JOB].ended);
+        host.snapshot.revocations.remove(JOB);
+        drop(host);
+        assert!(!claim_again(Purpose::Run));
+        assert_eq!(claim_again(Purpose::Attach), !revoked);
+        let calls = fake.calls.lock().unwrap();
+        assert!(!calls.iter().any(|call| call.starts_with("start:")));
+    }
+}
+
+/// The broker settled this job because it didn't hear from the server for too
+/// long. The server had stored its output and result by then.
+#[tokio::test]
+async fn the_output_and_result_of_a_finished_job_survive_that_the_broker_ignores_it() {
+    for revoked in [false, true] {
+        let (runtime, fake, _) = fixture();
+        let c = claims(JOB);
+        let id = claim(&runtime, &c);
+        let now = unix_ms();
+        {
+            let mut host = runtime.host.lock().unwrap();
+            host.begin_job_boot_at(JOB, now).unwrap().unwrap();
+            host.job_runner_hello(JOB).unwrap();
+            host.delivered(id).unwrap();
+        }
+        let output = [("aGVsbG8K", 1), ("AP8AZG9uZQ==", 2)]
+            .map(|(bytes, seq)| json!({"type":"output","seq":seq,"stream":"stdout","bytes":bytes}));
+        let result = json!({"type":"terminal","job_id":JOB,"outcome":{"type":"exit","code":0},
+            "wall_ms":100,"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,
+            "workspace_changes":null});
+        let (relay, guest) = UnixStream::pair().unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
+        let started = json!({"type":"started","seq":0,"job_id":JOB});
+        let sent = [vec![started], output.to_vec(), vec![result]].concat();
+        for frame in &sent {
+            write_frame(&mut guest, frame).await.unwrap();
+        }
+        let (collected, ()) = tokio::join!(
+            stream::collect_for_test(&runtime, &c, relay, None, unix_ms),
+            async {
+                let reply = read_frame(&mut guest).await.unwrap();
+                assert_eq!(reply["type"], "terminal_stored");
+                drop(guest);
+            }
+        );
+        collected.unwrap();
+        runtime.host.lock().unwrap().close(id).unwrap();
+        fake.exits.lock().unwrap().push(exit(JOB, 0));
+        runtime.tick_jobs(unix_ms()).unwrap();
+        assert!(runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].ended);
+
+        withdraw(&runtime, revoked, unix_ms());
+        runtime.tick_jobs(unix_ms()).unwrap();
+        let mut attach = c.clone();
+        attach.purpose = Purpose::Attach;
+        if revoked {
+            let mut host = runtime.host.lock().unwrap();
+            assert!(host.claim(attach.clone(), unix_ms()).is_err());
+            host.snapshot.revocations.remove(JOB);
+            assert!(host.claim(attach, unix_ms()).is_err());
+            continue;
+        }
+        let id = claim(&runtime, &attach);
+        let (mut client, task) = start(runtime.clone(), attach, id).await;
+        next_type(&mut client, "lease_ok").await;
+        write_frame(&mut client, &hello()).await.unwrap();
+        next_type(&mut client, "hello").await;
+        let from_start = json!({"type":"attach","job_id":JOB,"from_seq":0});
+        write_frame(&mut client, &from_start).await.unwrap();
+        for frame in &sent {
+            assert_eq!(
+                &next_type(&mut client, frame["type"].as_str().unwrap()).await,
+                frame
+            );
+        }
+        task.await.unwrap().unwrap();
+        // It is no way to run the job a second time.
+        assert!(runtime.host.lock().unwrap().claim(c, unix_ms()).is_err());
+        let calls = fake.calls.lock().unwrap();
+        assert!(!calls.iter().any(|call| call.starts_with("start:")));
+    }
+}

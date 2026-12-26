@@ -45,10 +45,10 @@ pub struct Lease {
     pub highest_seq: u64,
     #[serde(default)]
     pub refusal: Option<Refusal>,
-    /// `refusal` is `Auth` only because the broker listed this job as ignored: it
-    /// counts the job no longer, and the job must not run here. Its output may
-    /// still be fetched. A revoked job has no such mark and refuses everything, also
-    /// once its entry in `revocations` has expired.
+    /// The broker listed this job as ignored: it counts the job no longer, and the
+    /// job must not run here. Its output may still be fetched. A revoked job has
+    /// `Auth` as its refusal without this mark. It refuses everything, also once its
+    /// entry in `revocations` has expired.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignored: bool,
 }
@@ -56,7 +56,15 @@ pub struct Lease {
 impl Lease {
     /// Whether the broker withdrew this job from connections of this kind.
     fn withdrawn(&self, purpose: Purpose) -> bool {
-        self.refusal == Some(Refusal::Auth) && !(self.ignored && purpose == Purpose::Attach)
+        if purpose == Purpose::Attach {
+            self.revoked()
+        } else {
+            self.ignored || self.revoked()
+        }
+    }
+
+    fn revoked(&self) -> bool {
+        self.refusal == Some(Refusal::Auth) && !self.ignored
     }
 }
 
@@ -1013,9 +1021,7 @@ impl Host {
                     }
                     TenantEventKind::Started if lease.state == LeaseState::Admitted => {
                         lease.state = LeaseState::Started;
-                        // A queued withdrawal must not become a running-job cancel
-                        // if the runner won the start race. Its own cap still applies.
-                        next.pending_cancels.remove(&job);
+                        let withdrawn = lease.withdrawn(Purpose::Run);
                         lease.started_at_ms =
                             Some(if live_event || (per_job && self.restart_ms == 0) {
                                 now_ms
@@ -1024,6 +1030,12 @@ impl Host {
                             });
                         if !self.provider_managed {
                             next.billing.entry(job.clone()).or_default().started_live = live_event;
+                        }
+                        // A queued withdrawal must not become a running-job cancel
+                        // if the runner won the start race. Its own cap still applies.
+                        // A job that the broker has withdrawn must stop all the same.
+                        if !withdrawn {
+                            next.pending_cancels.remove(&job);
                         }
                     }
                     TenantEventKind::Terminal
@@ -1260,7 +1272,11 @@ fn end_zero(
         .ok_or(Error::Refused(Refusal::Auth))?;
     lease.state = LeaseState::Ended;
     lease.ended_at_ms = Some(now_ms);
-    lease.refusal = refusal;
+    // The lease is the only trace of a revocation once its entry in `revocations`
+    // has expired.
+    if !lease.revoked() {
+        lease.refusal = refusal;
+    }
     next.zero_usage
         .entry(job.to_owned())
         .or_insert_with(|| Usage {
