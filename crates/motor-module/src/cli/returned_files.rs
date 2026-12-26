@@ -7,7 +7,6 @@ use std::{
     fs::File,
     io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
-    time::SystemTime,
 };
 
 #[cfg(unix)]
@@ -21,32 +20,18 @@ use windows as disk;
 
 const NOT_REGULAR: &str = "destination is not a regular file (symlinks are refused)";
 
-/// The local file of each return path when the job got its copy of the folder.
-/// A path without an entry had no file, or nothing is known about it: either way
-/// a file found there later is somebody's work.
-pub(super) type Before = BTreeMap<String, Local>;
-
-/// What tells one version of a local file from another.
-#[derive(Clone)]
-pub(super) struct Local {
-    size: u64,
-    modified: Option<SystemTime>,
-    sha256: String,
-}
+/// The SHA-256 of each return path's local file when the job got its copy of the
+/// folder. A path without an entry had no file, or nothing is known about it:
+/// either way a file found there later is somebody's work.
+pub(super) type Before = BTreeMap<String, String>;
 
 /// Reads the return paths whole, so call it from a blocking thread, and before
 /// the job is submitted: an edit made while ck-motor copies the folder must
 /// count as a change, whether or not the copy has it.
 pub(super) fn before(root: &Path, paths: &[String]) -> Before {
-    let read = |path: &String| -> Option<Local> {
+    let read = |path: &String| -> Option<String> {
         let relative = relative_path(root, Path::new(path)).ok()?;
-        let file = disk::open(root, relative).ok()??;
-        let metadata = file.metadata().ok()?;
-        Some(Local {
-            size: metadata.len(),
-            modified: metadata.modified().ok(),
-            sha256: digest(file).ok()?,
-        })
+        digest(disk::open(root, relative).ok()??).ok()
     };
     paths
         .iter()
@@ -310,12 +295,12 @@ impl Returns {
     }
 }
 
-/// Returned files on their way to the local checkout, each with the local file
-/// from before the job.
+/// Returned files on their way to the local checkout, each with the SHA-256 of
+/// the local file from before the job.
 struct Delivery {
     root: Option<PathBuf>,
     job: Uuid,
-    files: Vec<(String, Option<Local>, Result<Staged, String>)>,
+    files: Vec<(String, Option<String>, Result<Staged, String>)>,
 }
 
 impl Delivery {
@@ -374,7 +359,7 @@ fn deliver(
     root: &Path,
     path: &Path,
     staged: &mut Staged,
-    before: Option<Local>,
+    before: Option<String>,
     job: Uuid,
 ) -> Result<Option<PathBuf>, String> {
     let refused = |error: io::Error| format!("read_error (local write refused: {error})");
@@ -383,22 +368,15 @@ fn deliver(
     let mode = shared::returned_file_mode(staged.executable, relative);
     if let Some(file) = disk::open(root, relative).map_err(refused)? {
         let metadata = file.metadata().map_err(refused)?;
-        let local = match &before {
-            // Like Git, take a file with its old size and time as unchanged.
-            Some(before)
-                if before.size == metadata.len()
-                    && before.modified.is_some()
-                    && before.modified == metadata.modified().ok() =>
-            {
-                before.sha256.clone()
-            }
-            _ => digest(file).map_err(refused)?,
-        };
+        // Always read the file. A generator or a sync program can put other
+        // contents of the same size there and keep the old time, and then this
+        // is the only thing that shows the change.
+        let local = digest(file).map_err(refused)?;
         if local == returned {
             if disk::has_mode(&metadata, mode) {
                 return Ok(None);
             }
-        } else if before.is_none_or(|before| before.sha256 != local) {
+        } else if before.is_none_or(|before| before != local) {
             // Job numbers begin with the time, so jobs started within a minute
             // differ only towards the end.
             let label = format!(".returned-{}", &job.simple().to_string()[24..]);

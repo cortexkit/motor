@@ -707,6 +707,36 @@ async fn cli_return_keeps_a_file_that_changed_while_the_job_ran() {
 }
 
 #[tokio::test]
+async fn cli_return_keeps_a_replaced_file_with_the_old_size_and_time() {
+    let some_day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-same-time");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out");
+    fs::write(&path, b"old").unwrap();
+    crate::local_files::set_modified(&path, some_day).unwrap();
+    let id = Uuid::now_v7();
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    let client = Editing {
+        runner: FakeRunner {
+            root: root.clone(),
+            records: stream(id, &paths, true, b"new"),
+            submissions: AtomicUsize::new(0),
+        },
+        edit: || {
+            let next = root.join("next");
+            fs::write(&next, b"our").unwrap();
+            crate::local_files::set_modified(&next, some_day).unwrap();
+            fs::rename(&next, &path).unwrap();
+        },
+    };
+    let (code, err) = run(&client, paths.clone(), false).await;
+    assert_eq!(code, 23, "{err}");
+    assert_eq!(fs::read(&path).unwrap(), b"our", "{err}");
+    let beside = root.join(format!("out.returned-{}", &id.simple().to_string()[24..]));
+    assert_eq!(fs::read(beside).unwrap(), b"new");
+}
+
+#[tokio::test]
 async fn cli_return_on_attach_replaces_no_file_that_was_edited() {
     let some_day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-attach");
