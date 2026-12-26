@@ -2315,7 +2315,19 @@ pub(crate) fn dependency_bundles(
                             tracing::info!(job_id = %id, url, commit, %error, "skipping unavailable locked git dependency; the job's Cargo will fetch it");
                             continue;
                         }
-                        Err(error) => return Err(error),
+                        // The job ended while it waited to pack.
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            return Err(error)
+                        }
+                        Err(error) => {
+                            let git = git_says(&error);
+                            let reason = git.trim().trim_matches(['(', ')']).to_owned();
+                            return Err(crate::git_dependency_cache::FetchFailure::unreadable(
+                                url,
+                                commit,
+                                io::Error::other(reason),
+                            ));
+                        }
                     }
                 } else if network {
                     tracing::info!(job_id = %id, url, commit, "skipping uncached locked git dependency; the job's Cargo will fetch it");

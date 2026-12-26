@@ -30,6 +30,7 @@ pub(crate) struct Cache {
 pub(crate) struct FetchFailure {
     url: String,
     commit: String,
+    problem: &'static str,
     reason: io::Error,
 }
 
@@ -38,6 +39,17 @@ impl FetchFailure {
         io::Error::other(Self {
             url: display_url(url),
             commit: commit.into(),
+            problem: "is not on this computer and could not be fetched",
+            reason,
+        })
+    }
+
+    /// The copy on this computer lacks something that the job needs.
+    pub(crate) fn unreadable(url: &str, commit: &str, reason: io::Error) -> io::Error {
+        io::Error::other(Self {
+            url: display_url(url),
+            commit: commit.into(),
+            problem: "can't be read from its copy on this computer",
             reason,
         })
     }
@@ -55,8 +67,8 @@ impl std::fmt::Display for FetchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "locked git dependency {} at {} is not on this computer and could not be fetched ({}); fetch it with `cargo fetch` in this checkout, or run the job with network access",
-            self.url, self.commit, self.reason
+            "locked git dependency {} at {} {} ({}); fetch it with `cargo fetch` in this checkout, or run the job with network access",
+            self.url, self.commit, self.problem, self.reason
         )
     }
 }
@@ -178,11 +190,12 @@ impl Cache {
                 "fetching locked git dependency"
             );
             fetch_history(path, fetch_url, commit, protocols)?;
-            if !has_commit(path, commit) {
+            if !git(path, &["--git-dir=.", "cat-file", "-t", commit]).is_ok_and(|t| t == "commit") {
                 return Err(io::Error::other("fetched object is not a commit"));
             }
             // A commit fetched by hash may not belong to an advertised branch.
-            // Keep it reachable when a later fetch overwrites FETCH_HEAD.
+            // Keep it reachable when a later fetch overwrites FETCH_HEAD. The ref
+            // also says that the fetch came to its end.
             git(
                 path,
                 &[
@@ -248,9 +261,23 @@ fn display_url(url: &str) -> String {
     url.replace(['\n', '\r'], " ")
 }
 
+/// Whether the cache has this commit with everything that belongs to it. Git unpacks a
+/// small fetch as it arrives, the commit first, so after a cut connection the commit
+/// alone proves nothing. Only a complete fetch writes the ref.
 fn has_commit(path: &Path, commit: &str) -> bool {
+    let reference = format!("refs/ck-motor/dep/{commit}");
     path.join("HEAD").is_file()
-        && git(path, &["--git-dir=.", "cat-file", "-t", commit]).is_ok_and(|t| t == "commit")
+        && git(
+            path,
+            &[
+                "--git-dir=.",
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &reference,
+            ],
+        )
+        .is_ok_and(|found| found == commit)
 }
 
 fn touch(path: &Path) -> io::Result<()> {
@@ -452,9 +479,52 @@ mod tests {
             git(&cache, &["init", "-q", "--bare"]).unwrap();
             git(&cache, &["config", "protocol.version", protocol]).unwrap();
             fetch_history(&cache, url.as_str(), &pinned, "file").unwrap();
-            assert!(has_commit(&cache, &pinned) && has_commit(&cache, &before));
-            assert_eq!(has_commit(&cache, &newer), whole, "protocol {protocol}");
+            let has = |commit: &str| git(&cache, &["cat-file", "-e", commit]).is_ok();
+            assert!(has(&pinned) && has(&before));
+            assert_eq!(has(&newer), whole, "protocol {protocol}");
         }
+    }
+
+    #[test]
+    fn a_dependency_whose_fetch_was_cut_is_fetched_again() {
+        let scratch = ScratchDir::new("motor-dependency-cut");
+        let source = scratch.join("source");
+        fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q", "-b", "main"]).unwrap();
+        fs::write(source.join("lib.rs"), "pub fn f() {}\n").unwrap();
+        git(&source, &["add", "lib.rs"]).unwrap();
+        let identity = [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ];
+        git(
+            &source,
+            &[&identity[..], &["commit", "-qm", "one"]].concat(),
+        )
+        .unwrap();
+        let commit = git(&source, &["rev-parse", "HEAD"]).unwrap();
+        let url = "https://example.invalid/dependency.git";
+        let cache = Cache::new(&scratch.join("state")).with_fixture_source(url, &source);
+        // The commit arrived, and its files didn't.
+        let path = cache.repository(url);
+        fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "-q", "--bare"]).unwrap();
+        let object = format!("objects/{}/{}", &commit[..2], &commit[2..]);
+        fs::create_dir_all(path.join(&object).parent().unwrap()).unwrap();
+        fs::copy(source.join(".git").join(&object), path.join(&object)).unwrap();
+        assert_eq!(git(&path, &["cat-file", "-t", &commit]).unwrap(), "commit");
+        git(&path, &["rev-list", "--objects", &commit]).unwrap_err();
+
+        assert_eq!(cache.find(url, &commit, false).unwrap(), None);
+        assert_eq!(
+            cache.find(url, &commit, true).unwrap().as_ref(),
+            Some(&path)
+        );
+        git(&path, &["rev-list", "--objects", &commit]).unwrap();
+        // From now on it needs no network.
+        assert_eq!(cache.find(url, &commit, false).unwrap(), Some(path));
     }
 
     #[test]

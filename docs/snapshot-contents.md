@@ -415,7 +415,10 @@ and adds the option that keeps OpenSSH or PuTTY's `plink` from asking questions.
 Git and its helpers have no terminal there. The cache folder of Cargo is found
 whatever the letter case of the dependency's name; the commit decides. Bare repositories live in
 `git-deps/` under ck-motor's storage root. At startup, `ck-motor` removes
-entries unused for 30 days, except ones a job is using at that moment. If the
+entries unused for 30 days, except ones a job is using at that moment. A commit counts
+as present there only if its fetch came to its end, which `refs/ck-motor/dep/<commit>`
+says; one without that ref is fetched again. If a copy lacks files all the same, the
+refusal names the dependency. If the
 fetch fails or the URL is unsupported, the job is refused before upload. The
 refusal names the dependency and suggests running `cargo fetch` in the checkout
 or running the job with network access. For jobs with network access, missing

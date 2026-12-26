@@ -25,3 +25,46 @@ fn a_dependency_is_found_whatever_the_case_of_its_name() {
     // The commit decides, not the name alone.
     assert!(!found.contains_key(&(url, other.as_str())));
 }
+
+#[test]
+fn a_dependency_with_missing_files_is_named() {
+    let scratch = ScratchDir::new("motor-cargo-cache-incomplete");
+    let (home, spool) = (scratch.join("cargo"), scratch.join("spool"));
+    let folder = home.join("git/db/shared-lib-0123456789abcdef");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir(&spool).unwrap();
+    git(&folder, &["init", "-q", "--bare"]).unwrap();
+    // A commit whose folder never arrived.
+    let text = format!(
+        "tree {}\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n\nlocked\n",
+        "1".repeat(40)
+    );
+    fs::write(folder.join("commit"), text).unwrap();
+    let hash = ["hash-object", "--literally", "-w", "-t", "commit", "commit"];
+    let commit = git(&folder, &hash).unwrap();
+    let url = "https://example.invalid/shared-lib.git";
+    let sources = BTreeMap::from([(url.to_owned(), vec![commit.clone()])]);
+    let error = dependency_bundles(
+        &sources,
+        Some(&[]),
+        false,
+        &home,
+        &crate::git_dependency_cache::Cache::new(&scratch.join("state")),
+        &spool,
+        &mut Vec::new(),
+        Uuid::nil(),
+        false,
+    )
+    .unwrap_err();
+    // Only this error's text reaches the person whose job is refused.
+    assert!(error
+        .get_ref()
+        .unwrap()
+        .is::<crate::git_dependency_cache::FetchFailure>());
+    let text = error.to_string();
+    assert!(
+        text.contains(&format!("{url} at {commit} can't be read")),
+        "{text}"
+    );
+    assert!(text.contains("cargo fetch"), "{text}");
+}
