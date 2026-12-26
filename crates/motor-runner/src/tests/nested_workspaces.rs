@@ -145,7 +145,7 @@ async fn run_outer_checkout(f: &Fixture, runner: &Runner, outer: &Path) {
 #[tokio::test]
 async fn refused_nested_request_does_not_block_its_outer_workspace() {
     let f = Fixture::new();
-    let (mut config, _) = super::sibling_snapshots::snapshot_config(&f);
+    let (config, _) = super::sibling_snapshots::snapshot_config(&f);
     let runner = Runner::open(config).unwrap();
     let outer = f.scratch.join("remote/worktrees/outer");
     refuse_nested_checkout(&f, &runner, &outer).await;
@@ -156,7 +156,7 @@ async fn refused_nested_request_does_not_block_its_outer_workspace() {
 #[tokio::test]
 async fn reloaded_refused_nested_request_does_not_block_its_outer_workspace() {
     let f = Fixture::new();
-    let (mut config, _) = super::sibling_snapshots::snapshot_config(&f);
+    let (config, _) = super::sibling_snapshots::snapshot_config(&f);
     let runner = Runner::open(config.clone()).unwrap();
     let outer = f.scratch.join("remote/worktrees/outer");
     let nested = refuse_nested_checkout(&f, &runner, &outer).await;

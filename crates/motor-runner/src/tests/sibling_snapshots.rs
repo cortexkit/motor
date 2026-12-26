@@ -576,7 +576,7 @@ async fn job_in_snapshot_mode_records_its_snapshots_and_leaves_the_host_path_alo
     let f = Fixture::new();
     let host_commit = host_checkout(&f);
     let (sibling_commit, sibling_tree) = commit(&f.sibling, "second\n");
-    let (mut config, environment) = snapshot_config(&f);
+    let (config, environment) = snapshot_config(&f);
     let snapshot = crate::sibling_snapshots::SnapshotKey::new(
         &f.canonical,
         &sibling_commit,

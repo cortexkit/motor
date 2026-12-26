@@ -169,9 +169,7 @@ fn crashes_after_each_phase_keep_old_keys_and_identity_wins_dual_keys() {
                     after
                         .workspaces
                         .insert("/home/u/new".into(), workspace(false));
-                    after
-                        .repositories
-                        .insert("/Users/u/new-repo".into(), Repository::default());
+                    after.repositories.insert("/Users/u/new-repo".into(), ());
                 }
                 1 => {
                     after

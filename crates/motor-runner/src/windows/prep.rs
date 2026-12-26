@@ -896,7 +896,7 @@ mod security_path_tests {
             commit: "abc123".into(),
             destination: "/work/main".into(),
         };
-        let listing = b"100644 blob 1\tkept.rs\0120000 blob 2\tlink\0160000 commit 3\tmodule\0100644 blob 4\ttests/case.rs\0";
+        let listing = b"100644 blob 1\tkept.rs\x00120000 blob 2\tlink\x00160000 commit 3\tmodule\x00100644 blob 4\ttests/case.rs\0";
         let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
         check_complete(
             &snapshot,

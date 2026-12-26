@@ -6077,7 +6077,7 @@ impl Runner {
     fn maintain_state(&self, set_aside: &mut Vec<PathBuf>) -> io::Result<bool> {
         let mut inner = self.core.inner.lock().unwrap();
         self.retry_start_refusals(&mut inner);
-        let expired_job = |inner: &Inner, j: &Job| {
+        let expired_job = |j: &Job| {
             j.return_reserved_bytes == 0
                 && !self.core.config.cleanup_pending(j.id)
                 && j.finished_ms.is_some_and(|t| {
@@ -6087,7 +6087,7 @@ impl Runner {
         let expired: Vec<_> = inner
             .jobs
             .values()
-            .filter(|j| expired_job(&inner, j))
+            .filter(|j| expired_job(j))
             .map(|j| j.id)
             .collect();
         drop(inner);
@@ -6097,7 +6097,7 @@ impl Runner {
                 continue;
             };
             let mut inner = self.core.inner.lock().unwrap();
-            if !inner.jobs.get(&id).is_some_and(|j| expired_job(&inner, j)) {
+            if !inner.jobs.get(&id).is_some_and(&expired_job) {
                 continue;
             }
             if log.retention.lock().unwrap().readers != 0 {
@@ -8465,7 +8465,7 @@ impl Runner {
         // job during collection or persistence retries. It still occupies its
         // workspace until the terminal is committed.
         let finish_started = std::time::Instant::now();
-        let mut job = {
+        let job = {
             // Wait out a cancel or deadline stop that is querying or
             // signalling the unit without the state lock (see
             // `JobLog::signalling`) before claiming finalization.

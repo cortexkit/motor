@@ -183,7 +183,7 @@ impl Intake {
                     reply: Some(reply),
                 });
                 request.reply = Some(response);
-            }
+            };
         }
         std::future::pending().await
     }

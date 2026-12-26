@@ -811,7 +811,7 @@ async fn prepare_enforces_the_cap_after_resolving_its_snapshots() {
 async fn in_place_sibling_checkout_is_retired_when_the_runner_reopens_in_snapshot_mode() {
     for catalogued in [false, true] {
         let f = Fixture::new();
-        let mut config = f.config();
+        let config = f.config();
         let runner = Runner::open(config).unwrap();
         assert!(runner.core.config.in_place_siblings());
         let (run, bytes) = f.run("cat ../commons/source");
@@ -840,7 +840,7 @@ async fn in_place_sibling_checkout_is_retired_when_the_runner_reopens_in_snapsho
         }
         drop(runner);
 
-        let (mut config, _) = snapshot_config(&f);
+        let (config, _) = snapshot_config(&f);
         let runner = reopen(config);
         assert!(!recorded(&runner, &f.canonical), "{catalogued}");
         assert_eq!(

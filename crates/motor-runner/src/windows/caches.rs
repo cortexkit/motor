@@ -117,9 +117,11 @@ impl CacheDisks {
             return Err(invalid("Windows cache lock root is a symlink"));
         }
         #[cfg(unix)]
-        fs::set_permissions(&self.locks, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            super::vm::path_error("chmod cache lock directory", &self.locks, error)
-        })?;
+        fs::set_permissions(
+            &self.locks,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .map_err(|error| super::vm::path_error("chmod cache lock directory", &self.locks, error))?;
         let path = self.locks.join(disk.file_stem().unwrap());
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(false);

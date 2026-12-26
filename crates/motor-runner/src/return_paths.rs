@@ -1,9 +1,11 @@
 use crate::storage::{ReturnedChunk, ReturnedFiles, RETURNED_DIRECTORY_PREFIX};
 use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(any(windows, test))]
+use motor_protocol::ReturnManifestOutcome;
 use motor_protocol::{
-    Frame, ReturnFailureCause as Cause, ReturnManifest, ReturnManifestEntry, ReturnManifestOutcome,
-    ReturnPathsFailed, ReturnPathsFailureCause, ReturnResult, ReturnedFile, Run, Uuid,
-    MAX_FRAME_BYTES, RETURN_CHUNK_MAX_BYTES,
+    Frame, ReturnFailureCause as Cause, ReturnManifest, ReturnManifestEntry, ReturnPathsFailed,
+    ReturnPathsFailureCause, ReturnResult, ReturnedFile, Run, Uuid, MAX_FRAME_BYTES,
+    RETURN_CHUNK_MAX_BYTES,
 };
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
