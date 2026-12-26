@@ -4,13 +4,12 @@ import argparse
 import hashlib
 import importlib.util
 from pathlib import Path
-import secrets
 import shutil
-import sys
-import xml.etree.ElementTree as ET
 
 REPO = Path(__file__).resolve().parents[2]
 SETUP = REPO / "script/windows-vm"
+
+
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
@@ -23,11 +22,7 @@ def load(name, path):
 archive_module = load("hyperv_powershell_archive", SETUP / "powershell_archive.py")
 ARCHIVE_NAME = archive_module.ARCHIVE_NAME
 verify_archive = archive_module.verify_archive
-sys.path.insert(0, str(SETUP))
-try:
-    original = load("motor_windows_seed", SETUP / "prepare-seed.py")
-finally:
-    sys.path.pop(0)
+original = load("motor_windows_seed", SETUP / "prepare-seed.py")
 NS = original.NAMESPACE
 TAG = lambda name: f"{{{NS}}}{name}"
 
@@ -35,22 +30,12 @@ TAG = lambda name: f"{{{NS}}}{name}"
 def answer(template, password):
     if template.count("__BOOTSTRAP_PASSWORD__") != 4:
         raise ValueError("Unexpected unattended template")
-    root = ET.fromstring(original.job_answer(template.replace("__BOOTSTRAP_PASSWORD__", password)))
-    # DISM applies image index 2; host Storage cmdlets create the UEFI GPT disk.
-    # Windows PE never runs in this deployment, so omit its BIOS/virtio settings.
-    windows_pe = root.find(f"{TAG('settings')}[@pass='windowsPE']")
-    if windows_pe is None:
-        raise ValueError("Windows PE settings missing")
-    root.remove(windows_pe)
-    command = root.find(f"{TAG('settings')}[@pass='specialize']/{TAG('component')}[@name='Microsoft-Windows-Deployment']/{TAG('RunSynchronous')}/{TAG('RunSynchronousCommand')}/{TAG('Path')}")
-    if command is None:
-        raise ValueError("Job bootstrap registration command missing")
-    command.text = (
+    command = (
         'cmd.exe /c for %d in (D E F G H I J K L M N O P Q R S T U V W X Y Z) do '
         '@if exist %d:\\register-job-bootstrap.ps1 powershell.exe -NoProfile '
         '-ExecutionPolicy Bypass -File %d:\\register-job-bootstrap.ps1'
     )
-    return ET.tostring(root, encoding="unicode")
+    return original.job_answer(template.replace("__BOOTSTRAP_PASSWORD__", password), command)
 
 
 def stage(destination, archive, guest_agent=None, peer_runner=None):
@@ -63,9 +48,7 @@ def stage(destination, archive, guest_agent=None, peer_runner=None):
     verify_archive(archive)
     destination.mkdir(parents=True)
     (destination / "autounattend.xml").write_text(answer(
-        # No "-": the template also names the placeholder in an XML comment, where
-        # "--" is illegal, so a password with two in a row broke the answer file.
-        (SETUP / "autounattend.xml").read_text(), "Aa1!" + secrets.token_urlsafe(36).replace("-", "_")),
+        (SETUP / "autounattend.xml").read_text(), original.bootstrap_password()),
         encoding="utf-8")
     for marker in ("job-baseline", "hyperv-spike"):
         (destination / marker).touch()

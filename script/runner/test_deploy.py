@@ -82,8 +82,7 @@ class UnitCommandTests(unittest.TestCase):
     def test_repository_units_and_boat_wrapper_extract_only_serve_options(self):
         units = DEPLOY.with_name('units')
         for instance, base, dropin, binary in (
-                ('e2e', 'motor-runner@.service', 'motor-runner@e2e.service.d/binary.conf', 'motor-runner-e2e'),
-                ('windows', 'motor-runner@.service', 'motor-runner@windows.service.d/windows.conf', 'motor-runner-windows')):
+                ('e2e', 'motor-runner@.service', 'motor-runner@e2e.service.d/binary.conf', 'motor-runner-e2e'),):
             with self.subTest(instance=instance):
                 text = (units / base).read_text()
                 if dropin:
@@ -192,8 +191,7 @@ class DeployTests(unittest.TestCase):
             root = Path(tmp)
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            state_root = (root / "motor-windows/windows/state" if instance == "windows"
-                          else root / "state")
+            state_root = (root / "data/cortexkit/motor-runner" if default_state_root else root / "state")
             state = state_root / instance / "jobs/job"
             state.mkdir(parents=True)
             if ever_enabled:
@@ -213,7 +211,7 @@ class DeployTests(unittest.TestCase):
                 for name in quarantine:
                     (folder / name).write_text('{}')
             if decoys:
-                for decoy in (root / "state/windows/jobs/wrong-root",
+                for decoy in (root / "wrong-state" / instance / "jobs/wrong-root",
                               state_root / "e2e/jobs/wrong-instance"):
                     decoy.mkdir(parents=True)
                     (decoy / "record.json").write_text(json.dumps(
@@ -295,6 +293,7 @@ fi
                 env['RUNNER_CANARY_TIMEOUT_S'] = str(canary_timeout)
             if default_state_root:
                 env.pop("RUNNER_STATE_ROOT")
+                env["XDG_DATA_HOME"] = str(root / "data")
             env.pop("RUNNER_DRAIN_TIMEOUT_S", None)
             if drain_timeout is not None:
                 env["RUNNER_DRAIN_TIMEOUT_S"] = str(drain_timeout)
@@ -345,7 +344,7 @@ fi
         self.assertNotIn('drain --', log)
 
     def test_check_options_receives_last_installed_execstart_and_runs_before_drain(self):
-        for instance in ('e2e', 'windows'):
+        for instance in ('e2e', 'fixture'):
             with self.subTest(instance=instance):
                 result, log, _ = self.run_deploy(self.job(), drain='complete', instance=instance)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -432,38 +431,28 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--drain-timeout-s 90 --exit-after-drain false", log)
 
-    def test_timeout_started_windows_unit_reopens_admission(self):
-        job = self.job(request=dict(platform="windows"),
-                       process=dict(unit="fake-unit", pid=42))
-        result, log, admission = self.run_deploy(job)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("survivor-job: UNSAFE", result.stderr)
-        self.assertIn("Deploy aborted: unsafe survivors", result.stderr)
-        self.assertIn("resume --instance e2e", log)
-        self.assertNotIn("systemctl", log)
-        self.assertEqual(admission, "open")
-
-    def test_windows_instance_inventories_its_own_jobs(self):
-        job = self.job(id="windows-queued", state="Queued", started_ms=None,
-                       request=dict(platform="windows"), process=None)
-        result, log, admission = self.run_deploy(job, instance="windows", decoys=True)
+    def test_instance_inventories_its_own_jobs(self):
+        job = self.job(id="fixture-queued", state="Queued", started_ms=None,
+                       process=None)
+        result, log, admission = self.run_deploy(job, instance="fixture", decoys=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("windows-queued: restart-recoverable", result.stderr)
+        self.assertIn("fixture-queued: restart-recoverable", result.stderr)
         self.assertNotIn("wrong-root", result.stderr)
         self.assertNotIn("wrong-instance", result.stderr)
-        self.assertIn("drain --instance windows --state-root", log)
-        self.assertIn("systemctl --user stop motor-runner@windows.service", log)
-        self.assertIn("systemctl --user start motor-runner@windows.service", log)
+        self.assertIn("drain --instance fixture --state-root", log)
+        self.assertIn("systemctl --user stop motor-runner@fixture.service", log)
+        self.assertIn("systemctl --user start motor-runner@fixture.service", log)
         self.assertEqual(admission, "open")
 
-    def test_windows_instance_defaults_to_host_state_root(self):
+    def test_instance_defaults_to_xdg_state_root(self):
         result, log, admission = self.run_deploy(
-            self.job(process=None), instance="windows", default_state_root=True,
+            self.job(process=None), instance="fixture", default_state_root=True,
             drain="transport")
         self.assertNotEqual(result.returncode, 0)
-        flags = "--instance windows --state-root /srv/build/motor-windows/windows/state"
-        self.assertIn(f"drain {flags} --drain-timeout-s", log)
-        self.assertIn(f"resume {flags}\n", log)
+        flags = "--instance fixture --state-root "
+        self.assertIn("/data/cortexkit/motor-runner --drain-timeout-s", log)
+        self.assertIn(f"drain {flags}", log)
+        self.assertIn(f"resume {flags}", log)
         self.assertNotIn("systemctl", log)
         self.assertEqual(admission, "open")
 
@@ -539,15 +528,6 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--timeout-s 180', log)
 
-    def test_windows_explicitly_skips_the_linux_isolated_canary(self):
-        result, log, _ = self.run_deploy(self.job(), drain='complete', instance='windows')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('canary ', log)
-        self.assertIn('explicitly skipped for windows', result.stderr)
-
-    def test_proven_not_started_is_restart_recoverable(self):
-        result, _, admission = self.run_deploy(dict(id="queued", state="Queued", terminal=None, started_ms=None, process=None))
-        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(admission, "open")
 
 

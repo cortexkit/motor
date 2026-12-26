@@ -63,33 +63,6 @@ if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
 Write-Host ""
 
 
-# -----------------------------------------------------------------------------
-# Standing builders use the official per-user installer; job images pin Bun separately.
-# -----------------------------------------------------------------------------
-if ($JobBaseline) {
-    Write-Host 'Job baseline: machine-wide pinned Bun is installed by setup-job-baseline.ps1.'
-} elseif ($null -eq (Get-Command bun -ErrorAction SilentlyContinue)) {
-    Write-Host "-- Installing Bun --"
-    Invoke-RestMethod -Uri "https://bun.sh/install.ps1" -OutFile "$env:TEMP\install-bun.ps1"
-    & powershell -ExecutionPolicy Bypass -File "$env:TEMP\install-bun.ps1"
-    if ($LASTEXITCODE -ne 0) { throw "Bun installer failed: $LASTEXITCODE" }
-    # Bun installs to $env:USERPROFILE\.bun\bin\bun.exe
-    $BunPath = Join-Path $env:USERPROFILE ".bun\bin"
-    if (Test-Path (Join-Path $BunPath "bun.exe")) {
-        # Add to user PATH permanently
-        $UserPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
-        if ($UserPath -notlike "*$BunPath*") {
-            [System.Environment]::SetEnvironmentVariable("Path", "$UserPath;$BunPath", "User")
-        }
-        $env:Path = "$env:Path;$BunPath"
-        Write-Host "  Bun installed to $BunPath"
-    } else {
-        throw 'Bun installer returned without bun.exe'
-    }
-} else {
-    Write-Host "Bun already installed: $((& bun --version))"
-}
-Write-Host ""
 
 # -----------------------------------------------------------------------------
 # Visual Studio Build Tools (C++ workload)
@@ -171,44 +144,7 @@ if (-not $HasVCTools) {
 }
 Write-Host ""
 
-# -----------------------------------------------------------------------------
-# Rust toolchain via rustup
-# -----------------------------------------------------------------------------
-if ($JobBaseline) {
-    Write-Host 'Job baseline: machine-wide pinned Rust is installed by setup-job-baseline.ps1.'
-} elseif ($null -eq (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Write-Host "-- Installing Rust (rustup) --"
-    # Pick the right rustup-init based on the actual VM architecture.
-    # Apple Silicon hosts will run ARM64 Windows; Intel hosts run x64.
-    $rustupArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
-    $rustupUrl = "https://win.rustup.rs/$rustupArch"
-    Write-Host "  detected arch: $env:PROCESSOR_ARCHITECTURE -> rustup-init for $rustupArch"
-    Invoke-WebRequest -Uri $rustupUrl -OutFile "$env:TEMP\rustup-init.exe"
-    # -y = non-interactive, --default-toolchain stable
-    & "$env:TEMP\rustup-init.exe" -y --default-toolchain stable --default-host x86_64-pc-windows-msvc --no-modify-path
-    if ($LASTEXITCODE -ne 0) { throw "rustup failed: $LASTEXITCODE" }
-    # Update PATH for current session
-    $CargoPath = Join-Path $env:USERPROFILE ".cargo\bin"
-    $env:Path = "$env:Path;$CargoPath"
-    # Persist to user PATH
-    $UserPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
-    if ($UserPath -notlike "*$CargoPath*") {
-        [System.Environment]::SetEnvironmentVariable("Path", "$UserPath;$CargoPath", "User")
-    }
-    Write-Host "  Rust installed: $((& cargo --version))"
-} else {
-    Write-Host "Rust already installed: $((& cargo --version))"
-}
-Write-Host ""
-
-# Verify the actual binaries rather than treating installer success as proof.
-$verifyTools = if ($JobBaseline) { @('git') } else { @('git', 'bun', 'cargo') }
-foreach ($tool in $verifyTools) {
-    & $tool --version
-    if ($LASTEXITCODE -ne 0) { throw "$tool verification failed" }
-}
-if (-not $JobBaseline) {
-    & rustc -vV
-    if ($LASTEXITCODE -ne 0) { throw 'rustc verification failed' }
-}
+# Verify the actual binary rather than treating installer success as proof.
+& git --version
+if ($LASTEXITCODE -ne 0) { throw "Git verification failed" }
 Write-Host 'Builder toolchain setup complete.'

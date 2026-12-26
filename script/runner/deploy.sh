@@ -13,9 +13,6 @@ unit="motor-runner@$instance.service"
 live=${RUNNER_LIVE_BINARY:-$HOME/.cargo/bin/motor-runner-$instance}
 deadline=${RUNNER_DRAIN_TIMEOUT_S:-600}
 state_root=${RUNNER_STATE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/cortexkit/motor-runner}
-if [ "$instance" = windows ]; then
-  state_root=${RUNNER_STATE_ROOT:-/srv/build/motor-windows/windows/state}
-fi
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 test -x "$candidate"
 "$candidate" --version
@@ -137,28 +134,24 @@ stopped=true
 mv "$live.new" "$live"
 systemctl --user start "$unit"
 systemctl --user is-active "$unit"
-if [ "$instance" = windows ]; then
-  echo 'Post-swap isolated canary explicitly skipped for windows (requires a qualified Windows VM).' >&2
-else
-  canary_modes=(/Users)
-  [ "$caller_roots" = false ] || canary_modes+=(/home)
-  for mode in "${canary_modes[@]}"; do
-    canary_options=()
-    [ "$mode" != /home ] || canary_options+=(--home-compile-check)
-    if python3 "$script_dir/deploy_canary.py" --state-root "$state_root" --instance "$instance" \
-        --timeout-s "${RUNNER_CANARY_TIMEOUT_S:-120}" "${canary_options[@]}"; then
-      :
+canary_modes=(/Users)
+[ "$caller_roots" = false ] || canary_modes+=(/home)
+for mode in "${canary_modes[@]}"; do
+  canary_options=()
+  [ "$mode" != /home ] || canary_options+=(--home-compile-check)
+  if python3 "$script_dir/deploy_canary.py" --state-root "$state_root" --instance "$instance" \
+      --timeout-s "${RUNNER_CANARY_TIMEOUT_S:-120}" "${canary_options[@]}"; then
+    :
+  else
+    canary_status=$?
+    if [ "$canary_status" -eq 75 ]; then
+      echo "canary inconclusive: no free permit; keeping the new runner (isolation not verified). Mode: $mode" >&2
     else
-      canary_status=$?
-      if [ "$canary_status" -eq 75 ]; then
-        echo "canary inconclusive: no free permit; keeping the new runner (isolation not verified). Mode: $mode" >&2
-      else
-        echo "Post-swap isolated canary failed; rolling back the runner. Mode: $mode" >&2
-        exit 1
-      fi
+      echo "Post-swap isolated canary failed; rolling back the runner. Mode: $mode" >&2
+      exit 1
     fi
-  done
-fi
+  fi
+done
 stopped=false
 admission_held=false
 warn_quarantine

@@ -556,7 +556,6 @@ $items = [ordered]@{
     machine_toolchain = @("`$toolchain = '1.99.0'", "`$hostTriple = 'x86_64-pc-windows-msvc'", "`$env:RUSTUP_HOME = 'C:\rust\rustup'", "`$env:CARGO_HOME = 'C:\rust\cargo'", '--default-toolchain $toolchain --default-host $hostTriple --no-modify-path', "SetEnvironmentVariable('RUSTUP_HOME'", "SetEnvironmentVariable('Path'", "'C:\rust' /inheritance:r", ':(OI)(CI)RX')
     machine_bun = @("`$bunVersion = '1.4.4'", 'bun-v1.4.4/bun-windows-x64.zip', 'bun-v1.4.4/SHASUMS256.txt', 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5', 'Get-FileHash -LiteralPath $bunArchive -Algorithm SHA256', 'throw ''Bun archive SHA-256 mismatch''', "`$bunInstall = 'C:\Program Files\Bun'", '& icacls $bunInstall /inheritance:r', '*S-1-5-32-545:(OI)(CI)RX', '& icacls $bunInstall /setowner', 'SetEnvironmentVariable(''Path'', "$bunInstall;$machinePath", ''Machine'')', '& "$bunInstall\bun.exe" --version', '$installedBunVersion -cne $bunVersion')
     machine_nextest = @("`$nextestVersion = '0.9.152'", 'cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz', '0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941', '-xzf $nextestArchive -C ''C:\rust\cargo\bin'' cargo-nextest.exe', "if (`$LASTEXITCODE -ne 0) { throw 'cargo-nextest extraction failed' }", 'Remove-Item -LiteralPath $nextestArchive -Force', '& ''C:\rust\cargo\bin\cargo.exe'' nextest --version')
-    virtio_serial = @('vioserial\2k22\amd64\vioser.inf', '& pnputil /add-driver', '/install')
     standard_job_user = @("`$jobUser = 'motor-job'", 'New-LocalUser $jobUser', 'Remove-LocalGroupMember $admins', 'SeBatchLogonRight', 'SeCreateSymbolicLinkPrivilege', 'Job SID missing from $right', 'Job baseline must not enable Developer Mode', 'CreateProfile($jobSid', 'job-password.txt', '$credential /inheritance:r')
     service = @('build --release --locked', 'New-Service -Name motor-winagent', '-StartupType Automatic', "StartName -ne 'LocalSystem'", 'Get-FileHash', 'SHA256')
     long_paths = @('config --system core.longpaths true', 'LongPathsEnabled -PropertyType DWord -Value 1')
@@ -586,7 +585,7 @@ if ($env:OS -ne 'Windows_NT') {
         Set-Content S:\setup-job-baseline.ps1 'Set-Content C:\build\provision\baseline-called yes'
         # No authorized_keys exists. Entering any of the SSH setup block is a failure.
         function Get-Volume { [pscustomobject]@{ DriveLetter = 'S' } }
-        function Get-NetAdapter { [pscustomobject]@{ InterfaceDescription = 'VirtIO'; Status = 'Up' } }
+        function Get-NetAdapter { [pscustomobject]@{ InterfaceDescription = 'Hyper-V Network Adapter'; Status = 'Up' } }
         function Set-LocalUser {}
         function Disable-LocalUser {}
         function Unregister-ScheduledTask {}
@@ -599,34 +598,25 @@ if ($env:OS -ne 'Windows_NT') {
         function Remove-ItemProperty {}
         function New-ItemProperty {}
         function Add-WindowsCapability { throw 'SSH setup executed in job-baseline mode' }
-        foreach ($mode in @('marker', 'switch')) {
-            try {
-            if ($mode -eq 'marker') {
-                New-Item S:\job-baseline -ItemType File | Out-Null
-                & S:\bootstrap.ps1
-                Remove-Item S:\job-baseline
-            } else {
-                & S:\bootstrap.ps1 -JobBaseline
-            }
-            Assert (Test-Path C:\build\provision\guest-called) "bootstrap_$mode did not call shared setup"
-            Assert (Test-Path C:\build\provision\baseline-called) "bootstrap_$mode did not call baseline setup"
-            Assert (Test-Path C:\build\provision\motor-winagent\Cargo.lock) "bootstrap_$mode lost agent lockfile"
-            Assert (Test-Path C:\build\provision\PowerShell-7.6.7-win-x64.zip) "bootstrap_$mode lost PowerShell media"
-            Assert (Test-Path C:\build\provision\finalize-job-baseline.ps1) "bootstrap_$mode lost finalizer"
-            Assert (Test-Path C:\build\provision\finalizer-registered) "bootstrap_$mode did not register finalizer"
-            Assert (Test-Path C:\build\provision\finalizer-started) "bootstrap_$mode did not start finalizer"
-            Assert (-not (Test-Path C:\build\provision\ssh-ready)) "bootstrap_$mode enabled SSH"
-            Remove-Item C:\build\provision -Recurse -Force
-            $checks++
-            Write-Host "PASS bootstrap_job_baseline_$mode"
-            } catch {
-                throw "FAIL bootstrap_job_baseline_${mode}: $_"
-            }
-        }
+        New-Item S:\job-baseline,S:\hyperv-spike -ItemType File | Out-Null
+        New-Item C:\build\provision -ItemType Directory -Force | Out-Null
+        Copy-Item S:\* C:\build\provision -Recurse
+        New-Item C:\build\provision\os-updated -ItemType File | Out-Null
+        & S:\bootstrap.ps1 -JobBaseline -ResumeAfterUpdates
+        Assert (Test-Path C:\build\provision\guest-called) "bootstrap did not call shared setup"
+        Assert (Test-Path C:\build\provision\baseline-called) "bootstrap did not call baseline setup"
+        Assert (Test-Path C:\build\provision\motor-winagent\Cargo.lock) "bootstrap lost agent lockfile"
+        Assert (Test-Path C:\build\provision\PowerShell-7.6.7-win-x64.zip) "bootstrap lost PowerShell media"
+        Assert (Test-Path C:\build\provision\finalize-job-baseline.ps1) "bootstrap lost finalizer"
+        Assert (Test-Path C:\build\provision\finalizer-registered) "bootstrap did not register finalizer"
+        Assert (Test-Path C:\build\provision\finalizer-started) "bootstrap did not start finalizer"
+        Assert (-not (Test-Path C:\build\provision\ssh-ready)) "bootstrap enabled SSH"
+        $checks++
+        Write-Host "PASS hyperv_bootstrap_after_servicing"
         Set-Content S:\setup-job-baseline.ps1 'throw "baseline failure fixture"'
         function Stop-Computer { Set-Content C:\build\provision\shutdown-requested yes; throw 'shutdown observed' }
         $shutdown = $false
-        try { & S:\bootstrap.ps1 -JobBaseline } catch { $shutdown = $_.ToString().Contains('shutdown observed') }
+        try { & S:\bootstrap.ps1 -JobBaseline -ResumeAfterUpdates } catch { $shutdown = $_.ToString().Contains('shutdown observed') }
         Assert $shutdown 'failed job bootstrap did not request shutdown'
         Assert (Test-Path C:\build\provision\shutdown-requested) 'shutdown was not dispatched'
         Assert ((Get-Content C:\build\provision\FAILED.txt -Raw).Contains('baseline failure fixture')) 'bootstrap lost original failure'

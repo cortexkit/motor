@@ -1,190 +1,10 @@
-"""Tests for Windows VM provisioning on the Linux host.
-
-They check what the seed CD contains for a standing VM and for a disposable
-job VM (the job seed carries the agent source and no SSH keys). They also run
-the standing VM's launcher against a real flock on the shared slot lock, so it
-boots only while no job VM holds the lock and names the holder when one does.
-"""
-import hashlib
-import importlib.util
+"""Check the inputs used to build and verify the Hyper-V job image."""
 import json
-import os
 from pathlib import Path
 import re
-import selectors
-import shutil
-import subprocess
-import sys
-import tempfile
 import unittest
-import xml.etree.ElementTree as ET
-from unittest.mock import patch
 
-HERE = Path(__file__).resolve().parent
-TEST_PINS = ("SHA256:" + "A" * 43, "SHA256:" + "B" * 43)
-
-
-def load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, HERE / filename)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-media = load("powershell_archive", "powershell_archive.py")
-prepare = load("prepare_seed", "prepare-seed.py")
-holder = load("slot_holder", "slot-holder.py")
-
-
-class SeedTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.pins = self.root / "trusted-fingerprints"
-        self.pins.write_text("\n".join(TEST_PINS) + "\n")
-        shutil.copyfile(HERE / "autounattend.xml", self.root / "autounattend.xml")
-        for name in ("bootstrap.ps1", "setup-guest.ps1", "setup-job-baseline.ps1", "install-powershell.ps1",
-                     "register-job-bootstrap.ps1", "finalize-job-baseline.ps1", "dev-shell.ps1", "smoke.ps1"):
-            shutil.copyfile(HERE / name, self.root / name)
-        (self.root / media.ARCHIVE_NAME).write_bytes(b"test PowerShell media")
-        self.hash_patch = patch.object(media, "ARCHIVE_SHA256", hashlib.sha256(b"test PowerShell media").hexdigest())
-        self.hash_patch.start()
-        self.addCleanup(self.hash_patch.stop)
-        self.agent = self.root / "agent"
-        shutil.copytree(HERE.parents[1] / "crates/motor-winagent", self.agent,
-                        ignore=shutil.ignore_patterns("target"))
-        # Build output and local configuration must never reach the setup CD.
-        (self.agent / "target").mkdir(exist_ok=True)
-        (self.agent / "target/secret").write_text("not source")
-        (self.agent / ".cargo").mkdir()
-        (self.agent / ".cargo/credentials.toml").write_text("not source")
-
-    def render(self, *args):
-        with patch.object(prepare, "ROOT", self.root), patch.object(sys, "argv", ["prepare-seed.py", *args]), \
-                patch.object(prepare.subprocess, "run") as iso:
-            prepare.main()
-            self.assertEqual(iso.call_args.args[0][-1], str(self.root / "seed"))
-            self.assertTrue(iso.call_args.kwargs["check"])
-
-    def test_job_seed_contains_locked_agent_and_no_ssh_keys(self):
-        with patch.object(Path, "home", side_effect=AssertionError("job mode read SSH keys")), \
-                patch.object(prepare.subprocess, "check_output", side_effect=AssertionError("job mode ran ssh-keygen")):
-            self.render("--job-baseline", "--agent-source", str(self.agent))
-        seed = self.root / "seed"
-        self.assertEqual({p.name for p in seed.iterdir()},
-                         {"autounattend.xml", "job-baseline", "bootstrap.ps1", "setup-guest.ps1",
-                           "setup-job-baseline.ps1", "install-powershell.ps1", "register-job-bootstrap.ps1",
-                           "finalize-job-baseline.ps1", media.ARCHIVE_NAME, "motor-winagent"})
-        self.assertEqual((seed / media.ARCHIVE_NAME).read_bytes(), b"test PowerShell media")
-        for name in ("Cargo.toml", "Cargo.lock", "src/main.rs", "src/lib.rs"):
-            self.assertEqual((seed / "motor-winagent" / name).read_bytes(), (self.agent / name).read_bytes())
-        answer = (seed / "autounattend.xml").read_text()
-        self.assertNotIn("__BOOTSTRAP_PASSWORD__", answer)
-        self.assertEqual(answer.count("Aa1!"), 3)
-        tree = ET.fromstring(answer)
-        ns = {"u": prepare.NAMESPACE}
-        self.assertIsNone(tree.find(".//u:FirstLogonCommands", ns))
-        path = tree.find("u:settings[@pass='specialize']/u:component[@name='Microsoft-Windows-Deployment']/u:RunSynchronous/u:RunSynchronousCommand/u:Path", ns)
-        self.assertIn(r"-File D:\register-job-bootstrap.ps1", path.text)
-        self.assertEqual((seed.stat().st_mode & 0o777), 0o700)
-        self.assertFalse((seed / "motor-winagent/target").exists())
-        self.assertFalse((seed / "motor-winagent/.cargo").exists())
-
-    def test_password_with_hyphens_still_renders_a_well_formed_answer(self):
-        # token_urlsafe can emit "--", which XML forbids inside the template's
-        # comment that names the placeholder.
-        with patch.object(prepare.secrets, "token_urlsafe", return_value="ab--cd-" * 7), \
-                patch.object(Path, "home", side_effect=AssertionError("job mode read SSH keys")):
-            self.render("--job-baseline", "--agent-source", str(self.agent))
-        answer = (self.root / "seed/autounattend.xml").read_text()
-        ET.fromstring(answer)
-        self.assertNotIn("-", prepare.bootstrap_password())
-
-    def test_job_seed_rejects_missing_or_wrong_powershell_before_writing(self):
-        archive = self.root / media.ARCHIVE_NAME
-        for missing in (False, True):
-            if missing:
-                archive.unlink()
-            else:
-                archive.write_bytes(b"wrong media")
-            with self.assertRaisesRegex(SystemExit, "Cannot stage pinned PowerShell ZIP"):
-                self.render("--job-baseline", "--agent-source", str(self.agent))
-            self.assertFalse((self.root / "seed").exists())
-
-    def test_job_seed_requires_standalone_lockfile_before_writing(self):
-        (self.agent / "Cargo.lock").unlink()
-        with self.assertRaisesRegex(SystemExit, "Missing motor-winagent Cargo.lock"):
-            self.render("--job-baseline", "--agent-source", str(self.agent))
-        self.assertFalse((self.root / "seed").exists())
-
-    def test_standing_seed_preserves_two_key_validation_and_scripts(self):
-        home = self.root / "home"
-        (home / ".ssh").mkdir(parents=True)
-        keys = "ssh-ed25519 first operator\nssh-ed25519 second motor\n"
-        (home / ".ssh/authorized_keys").write_text(keys)
-        fingerprints = "\n".join(f"256 {fp} owner (ED25519)" for fp in TEST_PINS)
-        with patch.object(Path, "home", return_value=home), \
-                patch.object(prepare.subprocess, "check_output", return_value=fingerprints):
-            self.render("--key-fingerprints", str(self.pins))
-        seed = self.root / "seed"
-        self.assertIn("FirstLogonCommands", (seed / "autounattend.xml").read_text())
-        self.assertNotIn("register-job-bootstrap.ps1", (seed / "autounattend.xml").read_text())
-        self.assertEqual((seed / "authorized_keys").read_text(), keys)
-        self.assertEqual({p.name for p in seed.iterdir()},
-                         {"autounattend.xml", "authorized_keys", "bootstrap.ps1", "setup-guest.ps1", "dev-shell.ps1", "smoke.ps1"})
-
-    def test_standing_seed_refuses_changed_fingerprints(self):
-        home = self.root / "home"
-        (home / ".ssh").mkdir(parents=True)
-        (home / ".ssh/authorized_keys").write_text("ssh-ed25519 first\nssh-ed25519 second\n")
-        with patch.object(Path, "home", return_value=home), \
-                patch.object(prepare.subprocess, "check_output", return_value="256 wrong owner (ED25519)"), \
-                self.assertRaisesRegex(SystemExit, "fingerprints changed"):
-            self.render("--key-fingerprints", str(self.pins))
-        self.assertFalse((self.root / "seed").exists())
-
-    def test_standing_seed_requires_explicit_readable_pins(self):
-        with self.assertRaisesRegex(SystemExit, "Supply --key-fingerprints"):
-            self.render()
-        with self.assertRaisesRegex(SystemExit, "Cannot read key fingerprint pins"):
-            self.render("--key-fingerprints", str(self.root / "missing"))
-        self.assertFalse((self.root / "seed").exists())
-
-    def test_standing_seed_refuses_empty_duplicate_and_malformed_pins(self):
-        for pins in ("", "# no pins\n", TEST_PINS[0] + "\n" + TEST_PINS[0], "wrong\n" + TEST_PINS[1]):
-            with self.subTest(pins=pins):
-                self.pins.write_text(pins)
-                with self.assertRaisesRegex(SystemExit, "two distinct SHA256"):
-                    self.render("--key-fingerprints", str(self.pins))
-                self.assertFalse((self.root / "seed").exists())
-
-    def test_existing_seed_is_never_overwritten(self):
-        (self.root / "seed").mkdir()
-        with self.assertRaisesRegex(SystemExit, "Setup CD already exists"):
-            self.render("--job-baseline", "--agent-source", str(self.agent))
-
-
-class HolderTests(unittest.TestCase):
-    def test_holder_uses_kernel_inode_and_names_unit(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            lock = root / "slot.lock"
-            lock.touch()
-            info = lock.stat()
-            proc = root / "proc"
-            (proc / "123").mkdir(parents=True)
-            (proc / "123/comm").write_text("qemu-system-x86\n")
-            (proc / "123/cgroup").write_text("0::/system.slice/motor-windows-job-abc.service\n")
-            (proc / "locks").write_text(
-                '1: FLOCK ADVISORY WRITE 9 00:00:1 0 EOF\n' +
-                f'2: FLOCK ADVISORY WRITE 123 {os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino} 0 EOF\n')
-            self.assertEqual(holder.describe_holder(lock, proc),
-                             "PID 123 (qemu-system-x86) unit motor-windows-job-abc.service")
-            (proc / "123/comm").unlink()
-            self.assertEqual(holder.describe_holder(lock, proc), "PID 123")
+HERE = Path(__file__).resolve().parent.parent / "windows-vm"
 
 
 class BaselineInputsTests(unittest.TestCase):
@@ -310,10 +130,11 @@ class BaselineInputsTests(unittest.TestCase):
                         source.index('--bun-paths'))
         self.assertLess(source.index('--bun-paths'), source.index('New-Service -Name motor-winagent'))
 
-    def test_job_baseline_owns_bun_for_both_guest_install_paths(self):
+    def test_job_baseline_owns_bun_and_rust(self):
         guest = (HERE / "setup-guest.ps1").read_text()
-        self.assertIn("if ($JobBaseline) {\n    Write-Host 'Job baseline: machine-wide pinned Bun is installed by setup-job-baseline.ps1.'\n} elseif ($null -eq (Get-Command bun", guest)
-        self.assertIn("$verifyTools = if ($JobBaseline) { @('git') }", guest)
+        self.assertIn("& git --version", guest)
+        self.assertNotIn("bun.sh/install.ps1", guest)
+        self.assertNotIn("rustup-init.exe", guest)
         bootstrap = (HERE / "bootstrap.ps1").read_text()
         self.assertIn('setup-guest.ps1 -JobBaseline:$JobBaseline', bootstrap)
         self.assertIn('setup-job-baseline.ps1 -HyperVSpike:$HyperVSpike', bootstrap)
@@ -322,10 +143,6 @@ class BaselineInputsTests(unittest.TestCase):
         self.assertNotIn("$HyperVSpike", baseline)
 
     def test_windows_image_qualification_requires_bun_version(self):
-        root = HERE.parent.parent
-        operator = (root / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        self.assertIn('git --version; bun --version; pwsh', operator)
-        self.assertIn('output.lines().any(|line| line.trim() == "1.4.4")', operator)
         provision = (HERE.parent / "hyperv-spike/provision.ps1").read_text()
         self.assertIn("Assert-Spike ($bootstrap -match 'Verified machine-wide Bun 1\\.4\\.4 with protected user read/execute access')", provision)
 
@@ -400,22 +217,6 @@ class BaselineInputsTests(unittest.TestCase):
             self.assertIn(f'Write-Host "{template}"', baseline)
         seed = (HERE.parent / "hyperv-spike/seed.py").read_text()
         self.assertIn('"setup-job-baseline.ps1"', seed)
-
-    def test_windows_qualification_checks_native_jq_and_cache_drive_alias(self):
-        source = (HERE.parent.parent / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        for expected in (
-            "jq --version;", "& jq.exe --version", 'line.trim() == "jq-1.8.2"',
-            "@{name='jq';command='jq.exe';path='C:\\Program Files\\jq'}",
-            "Test-Path -LiteralPath 'T:\\' -PathType Container",
-            "fsutil.exe reparsepoint query 'T:\\'", "not a reparse point",
-            # The round trip below proves both paths reach one volume root; the
-            # probe no longer compares ACLs, since C:\t\ reads the mount folder.
-            "[IO.File]::WriteAllText(('T:\\'+$driveProbe),'drive cache')",
-            "[IO.File]::ReadAllText(('C:\\t\\'+$driveProbe)) -cne 'drive cache'",
-            "[IO.File]::WriteAllText(('C:\\t\\'+$driveProbe),'folder cache')",
-            "[IO.File]::ReadAllText(('T:\\'+$driveProbe)) -cne 'folder cache'",
-        ):
-            self.assertIn(expected, source)
 
     def test_baseline_preinstalls_rust_1100_without_moving_default_or_stable(self):
         source = (HERE / "setup-job-baseline.ps1").read_text()
@@ -510,11 +311,6 @@ class BaselineInputsTests(unittest.TestCase):
         self.assertNotIn("$HyperVSpike", nextest_setup)
         self.assertNotIn("hyperv-runner", nextest_setup)
 
-    def test_windows_image_qualification_requires_nextest_version(self):
-        operator = (HERE.parent.parent / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        self.assertIn("cargo --version; cargo nextest --version; git --version", operator)
-        self.assertIn('line.starts_with("cargo-nextest 0.9.152 ")', operator)
-
     def test_baseline_installs_checksum_pinned_machine_wide_python_on_path(self):
         source = (HERE / "setup-job-baseline.ps1").read_text()
         for expected in (
@@ -550,11 +346,6 @@ class BaselineInputsTests(unittest.TestCase):
         self.assertNotIn('$HasWinget', setup)
 
     def test_windows_image_qualification_requires_python_version_and_stdlib(self):
-        operator = (HERE.parent.parent / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        self.assertIn('python3 --version; python --version; python3 -c \\"import json, hashlib, subprocess, tomllib, compression.zstd\\"', operator)
-        self.assertIn('line.trim() == "Python 3.14.8"', operator)
-        self.assertIn("@{name='Python';command='python3.exe';path='C:\\Python314'}", operator)
-        self.assertIn('output.contains("Python installation is read-only")', operator)
         provision = (HERE.parent / "hyperv-spike/provision.ps1").read_text()
         self.assertIn("Assert-Spike ($bootstrap -match 'Verified machine-wide Python 3\\.14\\.8 with protected user read/execute access')", provision)
         self.assertIn("Assert-Spike ($bootstrap -match 'Verified machine-wide Python stdlib imports: json, hashlib, subprocess, tomllib, compression.zstd')", provision)
@@ -659,24 +450,10 @@ class BaselineInputsTests(unittest.TestCase):
         self.assertNotIn('$HasWinget', setup)
 
     def test_windows_image_qualification_requires_llvm(self):
-        operator = (HERE.parent.parent / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        self.assertIn('clang --version', operator)
-        self.assertIn('line.trim() == "clang version 21.1.8"', operator)
-        self.assertIn("@{name='LLVM';command='clang.exe';path='C:\\Program Files\\LLVM\\bin'}", operator)
-        self.assertIn('output.contains("LLVM installation is read-only")', operator)
-        self.assertIn("$env:LIBCLANG_PATH -cne 'C:\\Program Files\\LLVM\\bin'", operator)
-        self.assertIn('libclang.dll', operator)
         provision = (HERE.parent / "hyperv-spike/provision.ps1").read_text()
         self.assertIn("Assert-Spike ($bootstrap -match 'Verified machine-wide LLVM 21\\.1\\.8 and libclang\\.dll with protected user read/execute access')", provision)
 
     def test_windows_image_qualification_requires_nats_and_stable(self):
-        operator = (HERE.parent.parent / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        self.assertIn('nats-server --version; rustc +stable --version', operator)
-        self.assertIn('line.trim() == "nats-server: v2.15.0"', operator)
-        self.assertIn('line.starts_with("rustc 1.99.0 ")', operator)
-        self.assertIn('cargo +stable run --offline', operator)
-        self.assertIn("@{name='NATS';command='nats-server.exe';path='C:\\Program Files\\NATS'}", operator)
-        self.assertIn('output.contains("NATS installation is read-only")', operator)
         provision = (HERE.parent / "hyperv-spike/provision.ps1").read_text()
         self.assertIn("Assert-Spike ($bootstrap -match 'Verified machine-wide nats-server v2\\.15\\.0 with protected user read/execute access')", provision)
         self.assertIn("Assert-Spike ($bootstrap -match 'Verified machine-wide Rust stable 1\\.99\\.0 with matching components and targets')", provision)
@@ -751,10 +528,9 @@ class BaselineInputsTests(unittest.TestCase):
         self.assertNotIn("$pending -or $result.Updates.Count -gt 0", finalize)
         self.assertIn("$updates = New-Object -ComObject Microsoft.Update.UpdateColl", finalize)
 
-    def test_baseline_inputs_include_driver_identity_service_and_hardening(self):
+    def test_baseline_inputs_include_identity_service_and_hardening(self):
         source = (HERE / "setup-job-baseline.ps1").read_text()
-        for expected in ('vioserial\\2k22\\amd64\\vioser.inf', '& pnputil /add-driver',
-                         "$jobUser = 'motor-job'", 'New-LocalUser $jobUser',
+        for expected in ("$jobUser = 'motor-job'", 'New-LocalUser $jobUser',
                          'Remove-LocalGroupMember $admins', 'SeBatchLogonRight',
                          'CreateProfile($jobSid', 'job-password.txt', '$credential /inheritance:r',
                          'build --release --locked', 'New-Service -Name motor-winagent',
@@ -764,95 +540,3 @@ class BaselineInputsTests(unittest.TestCase):
                          'Stop-Service sshd', 'Remove-WindowsCapability -Online -Name OpenSSH.Server',
                          "'C:\\ProgramData\\ssh'", 'authorized_keys', "Join-Path $_.FullName '.ssh'"):
             self.assertIn(expected, source)
-
-
-@unittest.skipUnless(sys.platform == "linux" and shutil.which("flock"), "requires Linux flock and /proc/locks")
-class LaunchTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        (self.root / "provision").mkdir()
-        shutil.copyfile(HERE / "slot-holder.py", self.root / "provision/slot-holder.py")
-        self.slot = self.root / "slot.lock"
-        self.slot.touch()
-        self.qemu = self.root / "qemu"
-        self.qemu.write_text('#!/usr/bin/python3\nimport os, sys\nprint("BOOTED " + str(os.getpid()), flush=True)\nsys.stdin.read()\n')
-        self.qemu.chmod(0o700)
-        self.launch = self.root / "launch.sh"
-        self.launch.write_text((HERE / "launch.sh").read_text()
-                               .replace("root=/srv/build/windows-vm", f"root={self.root}")
-                               .replace("slot=/srv/build/motor-windows/slot.lock", f"slot={self.slot}")
-                               .replace("/usr/bin/qemu-system-x86_64", str(self.qemu)))
-
-    def start(self):
-        vm = subprocess.Popen(["bash", str(self.launch)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True)
-        self.addCleanup(self.stop, vm)
-        assert vm.stdout is not None
-        with selectors.DefaultSelector() as poll:
-            poll.register(vm.stdout, selectors.EVENT_READ)
-            self.assertTrue(poll.select(timeout=5), "VM never booted")
-        boot = vm.stdout.readline()
-        self.assertTrue(boot.startswith("BOOTED "), boot)
-        return vm, int(boot.split()[1])
-
-    @staticmethod
-    def stop(vm):
-        if vm.poll() is None:
-            if vm.stdin and not vm.stdin.closed:
-                vm.stdin.close()
-                vm.stdin = None
-            try:
-                vm.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                vm.kill()
-                vm.wait(timeout=5)
-        for stream in (vm.stdin, vm.stdout, vm.stderr):
-            if stream and not stream.closed:
-                stream.close()
-
-    def test_standing_vm_holds_slot_for_entire_qemu_lifetime_and_names_holder(self):
-        vm, pid = self.start()
-        contender = subprocess.run(["bash", str(self.launch)], input="", capture_output=True, text=True, timeout=5)
-        self.assertEqual(contender.returncode, 75)
-        self.assertEqual(contender.stdout, "")
-        self.assertIn(f"is held by PID {pid}", contender.stderr)
-        self.assertIn("refusing to boot", contender.stderr)
-        probe = subprocess.run(["flock", "-n", "-E", "75", str(self.slot), "true"])
-        self.assertEqual(probe.returncode, 75)
-        self.stop(vm)
-        self.assertEqual(vm.returncode, 0)
-        self.assertEqual(subprocess.run(["flock", "-n", str(self.slot), "true"]).returncode, 0)
-
-    def test_standing_vm_refuses_boot_when_job_owns_slot(self):
-        job = subprocess.Popen(["flock", "-n", "--no-fork", str(self.slot), str(self.qemu)],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(self.stop, job)
-        assert job.stdout is not None
-        with selectors.DefaultSelector() as poll:
-            poll.register(job.stdout, selectors.EVENT_READ)
-            self.assertTrue(poll.select(timeout=5))
-        pid = int(job.stdout.readline().split()[1])
-        result = subprocess.run(["bash", str(self.launch)], input="", capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 75)
-        self.assertEqual(result.stdout, "")
-        self.assertIn(f"is held by PID {pid}", result.stderr)
-
-    def test_missing_slot_fails_closed_without_boot(self):
-        self.slot.unlink()
-        result = subprocess.run(["bash", str(self.launch)], capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "")
-        self.assertIn("provision the shared slot lock", result.stderr)
-
-    def test_qemu_failure_preserves_exit_status_and_releases_slot(self):
-        self.qemu.write_text("#!/bin/sh\nexit 9\n")
-        result = subprocess.run(["bash", str(self.launch)], capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 9)
-        self.assertNotIn("held by", result.stderr)
-        self.assertEqual(subprocess.run(["flock", "-n", str(self.slot), "true"]).returncode, 0)
-
-
-if __name__ == "__main__":
-    unittest.main()

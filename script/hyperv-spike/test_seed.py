@@ -15,24 +15,26 @@ spec.loader.exec_module(seed)
 
 
 class HyperVSeedTests(unittest.TestCase):
-    def test_only_windows_pe_and_seed_drive_discovery_change_in_answer(self):
+    def test_answer_registers_system_setup_without_windows_pe_or_first_logon(self):
         template = (seed.SETUP / "autounattend.xml").read_text()
-        expected = ET.fromstring(seed.original.job_answer(template.replace("__BOOTSTRAP_PASSWORD__", "Aa1!test")))
-        windows_pe = expected.find(f"{seed.TAG('settings')}[@pass='windowsPE']")
-        assert windows_pe is not None
-        expected.remove(windows_pe)
         actual = ET.fromstring(seed.answer(template, "Aa1!test"))
+        self.assertIsNone(actual.find(f"{seed.TAG('settings')}[@pass='windowsPE']"))
+        self.assertIsNone(actual.find(f".//{seed.TAG('FirstLogonCommands')}"))
         path = f"{seed.TAG('settings')}[@pass='specialize']/{seed.TAG('component')}[@name='Microsoft-Windows-Deployment']/{seed.TAG('RunSynchronous')}/{seed.TAG('RunSynchronousCommand')}/{seed.TAG('Path')}"
         actual_command = actual.find(path)
-        expected_command = expected.find(path)
-        assert actual_command is not None and expected_command is not None
+        assert actual_command is not None
         command = actual_command.text
         assert command is not None
         self.assertIn("for %d in (D E F", command)
         self.assertIn("-File %d:\\register-job-bootstrap.ps1", command)
-        actual_command.text = expected_command.text
-        self.assertEqual(ET.tostring(expected), ET.tostring(actual))
         self.assertNotIn("__BOOTSTRAP_PASSWORD__", seed.answer(template, "Aa1!test"))
+
+    def test_password_with_hyphens_is_safe_in_the_answer_template(self):
+        with patch.object(seed.original.secrets, "token_urlsafe", return_value="ab--cd-" * 7):
+            password = seed.original.bootstrap_password()
+        self.assertNotIn("-", password)
+        answer = seed.answer((seed.SETUP / "autounattend.xml").read_text(), password)
+        self.assertEqual(ET.tostring(ET.fromstring(answer), encoding="unicode").count(password), 3)
 
     def test_template_drift_fails_before_rendering_password(self):
         with self.assertRaisesRegex(ValueError, "Unexpected unattended template"):
@@ -54,6 +56,8 @@ class HyperVSeedTests(unittest.TestCase):
                 self.assertEqual((target / name).read_bytes(), (seed.SETUP / name).read_bytes(), name)
             self.assertTrue((target / "motor-winagent/examples/hyperv-spike.rs").is_file())
             self.assertEqual((target / "motor-winagent/Cargo.lock").read_bytes(), (seed.REPO / "crates/motor-winagent/Cargo.lock").read_bytes())
+            self.assertFalse((target / "motor-winagent/target").exists())
+            self.assertFalse((target / "motor-winagent/.cargo").exists())
             with self.assertRaisesRegex(ValueError, "already exists"):
                 seed.stage(target, archive)
 

@@ -455,12 +455,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Job source directory ACL setup failed' }
 & icacls $jobCargo /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${jobSid}:(OI)(CI)M"
 if ($LASTEXITCODE -ne 0) { throw 'Job cargo home ACL setup failed' }
 
-if (-not $HyperVSpike) {
-    $drivers = Get-Volume | Where-Object { $_.DriveLetter -and (Test-Path "$($_.DriveLetter):\vioserial\2k22\amd64\vioser.inf") } | Select-Object -First 1
-    if (-not $drivers) { throw 'Official virtio-win CD with the Server 2022 serial driver not found' }
-    & pnputil /add-driver "$($drivers.DriveLetter):\vioserial\2k22\amd64\vioser.inf" /install
-    if ($LASTEXITCODE -notin @(0,3010)) { throw "Virtio-serial driver installation failed: $LASTEXITCODE" }
-}
 
 $env:RUSTUP_HOME = 'C:\rust\rustup'
 $env:CARGO_HOME = 'C:\rust\cargo'

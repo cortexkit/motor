@@ -636,26 +636,13 @@ class QualificationReadinessTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "gate failed"):
                 JOBS.require_gate_success({"outcome": outcome})
 
-    def test_both_qualification_harnesses_list_all_four_return_cases(self):
+    def test_hyperv_qualification_runs_all_four_return_cases(self):
         names = [case[0] for case in JOBS.RETURN_QUALIFICATION_CASES]
         self.assertEqual(names, ["requested-return-exact-bytes", "requested-return-junction-refused",
                                  "requested-return-ads-refused", "no-requested-returns-preserves-changed-source"])
-        operator = (HERE.parents[1] / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        checks = re.findall(r"^(?:async )?fn (windows_qualification_\w+)\(", operator, re.MULTILINE)
-        self.assertEqual(len(checks), 22)
-        self.assertIn("windows_qualification_job_crash_dump_is_readable", checks)
-        self.assertIn("windows_qualification_guest_clock_matches_host_utc", checks)
-        self.assertIn("windows_qualification_tracked_source_is_read_only_and_new_files_are_writable", checks)
-        self.assertIn("windows_qualification_realistic_checkout_bun_failure_is_nonfatal", checks)
-        # Real fleet checkouts (MOTOR_QUAL_CHECKOUTS) must prepare on a candidate
-        # image before it switches; fixtures alone missed three Bun refusals.
-        self.assertIn("windows_qualification_real_checkout_bun_preparation_is_not_refused", checks)
-        for name in names:
-            self.assertIn("windows_qualification_" + name.replace("-", "_"), checks)
         ads = next(case for case in JOBS.RETURN_QUALIFICATION_CASES if case[0] == "requested-return-ads-refused")
         for witness in ("Set-Content -LiteralPath 'file.txt' -Stream 'hidden'", "Get-Item -LiteralPath 'file.txt' -Stream 'hidden'"):
             self.assertIn(witness, ads[1])
-            self.assertIn(witness, operator)
         run_source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):", 1)[1]
         self.assertLess(run_source.index("qualify_return_cases(root, runner, evidence)"), run_source.index("for iteration in range(5)"))
         self.assertEqual(JOBS.RETURN_QUALIFICATION_BYTES, b"motor requested return qualification")
@@ -832,7 +819,7 @@ class QualificationReadinessTests(unittest.TestCase):
                 JOBS.run_preparation_case(self.root, self.runner, self.root, "failed", self.root, "commit", "tree", "sh run.sh")
         channel.close.assert_called_once()
 
-    def test_crash_dump_probe_is_shared_and_fits_its_own_job_command(self):
+    def test_crash_dump_probe_fits_its_own_job_command(self):
         command = JOBS.crash_dump_command()
         self.assertLess(len(JOBS.BUN_VERSION_CHECK + " || exit $?; " + command), 8000)
         probe = base64.b64decode(command.split()[-1]).decode("utf-16-le")
@@ -843,8 +830,6 @@ class QualificationReadinessTests(unittest.TestCase):
                         "[IO.File]::Open", "'Open', 'Read', 'ReadWrite'", "$stream.Length -gt 0",
                         "$stream.ReadByte() -ge 0", "$stream.Dispose()"):
             self.assertIn(witness, probe)
-        operator = (HERE.parents[1] / "crates/motor-runner/src/tests/windows_operator.rs").read_text()
-        self.assertIn('include_str!("../../../../script/windows-runner/qualify-crash-dumps.ps1")', operator)
         run_source = (HERE / "qualify-jobs.py").read_text().split("def run(root, runner, evidence, gate, vm_processors, vm_memory_mib):", 1)[1]
         self.assertLess(run_source.index("qualify_crash_dumps(root, runner, evidence)"), run_source.index("for iteration in range(5)"))
 

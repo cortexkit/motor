@@ -12,8 +12,7 @@ the host.
 
 ## Security and qualification boundary
 
-- The existing runner wire protocol and guest conversation are shared with the
-  Linux QEMU runner. The host agent relays broker jobs over local tenant pipes.
+- The host agent relays broker jobs over local named pipes.
   The updater reads status through a separate local-only named pipe that grants
   access only to SYSTEM and Administrators. The `connect` bridge checks that
   the kernel-reported pipe-server PID matches the running `MotorRunner`
@@ -81,8 +80,7 @@ the host.
    health reports `windows_guest_agent.ready=false`, new Windows runs are refused
    before start with both hashes, and operator readiness fails. The host bundle
    does not replace the agent inside an already sealed parent. Provision a fresh
-   image from the bundle before upgrading; the Linux `agent-swap.sh` only handles
-   qcow2 images and does not upgrade the Hyper-V runner's sealed VHDX.
+   image from the bundle before upgrading.
    SYSTEM and Administrators are trusted; while no runner process holds a guard,
    they can rewrite equal-length content and restore LastWrite without detection.
    That service-stopped maintenance window is accepted, not prevented by metadata.
@@ -311,9 +309,8 @@ Get-Content "$provision\sealed.json"
 Get-FileHash "$provision\parent.vhdx" -Algorithm SHA256
 ```
 
-The Hyper-V guest uses `script/windows-vm/setup-job-baseline.ps1`, the same
-machine-wide toolchain installer as the QEMU job image. It includes clippy,
-rustfmt and cargo-nextest 0.9.152. Nextest's official x86_64 Windows archive is
+The Hyper-V guest uses `script/windows-vm/setup-job-baseline.ps1` to install
+clippy, rustfmt and cargo-nextest 0.9.152. Nextest’s official x86_64 Windows archive is
 downloaded and SHA-256-verified during image provisioning, then installed beside
 Cargo at `C:\rust\cargo\bin` for offline jobs. Updating these tools requires a
 fresh parent image, not a host-side Cargo installation.
