@@ -779,13 +779,23 @@ impl Config {
         if let Some(max) = self.return_chunked_max_bytes {
             if !(RETURN_CHUNKED_MAX_BYTES_CAP..=RETURN_LARGE_MAX_BYTES_CAP).contains(&max)
                 || !self.supports_returns()
-                || (max > RETURN_CHUNKED_MAX_BYTES_CAP
-                    && self
-                        .return_budget_bytes
-                        .is_none_or(|budget| budget < Self::return_charge(max)))
+                || (max > RETURN_CHUNKED_MAX_BYTES_CAP && self.return_budget_bytes.is_none())
             {
                 return Err(io::Error::other("return maximum requires a supported backend, 10..128 MiB and a budget covering one reservation"));
             }
+        }
+        // Callers may ask for the whole advertised maximum, also when it is the
+        // default. With a smaller budget such a job would wait for budget that
+        // no other job can ever free.
+        let reservation = Self::return_charge(self.return_maximum());
+        if self.supports_returns()
+            && self
+                .return_budget_bytes
+                .is_some_and(|budget| budget < reservation)
+        {
+            return Err(io::Error::other(format!(
+                "return budget must cover one reservation of {reservation} bytes at the return maximum"
+            )));
         }
         paths::startup::options(self)
     }

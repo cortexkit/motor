@@ -563,6 +563,29 @@ fn return_large_configuration_and_runner_ceiling_are_explicit() {
         .contains("max_bytes=134217728"));
 }
 
+#[test]
+fn a_return_budget_must_cover_one_reservation_at_the_advertised_maximum() {
+    let f = Fixture::new();
+    for maximum in [
+        None,
+        Some(RETURN_CHUNKED_MAX_BYTES_CAP),
+        Some(RETURN_LARGE_MAX_BYTES_CAP),
+    ] {
+        let mut config = f.config();
+        config.return_chunked_max_bytes = maximum;
+        let reservation = Config::return_charge(config.return_maximum());
+        config.return_budget_bytes = Some(reservation);
+        config.check_options().unwrap();
+        config.return_budget_bytes = Some(reservation - 1);
+        let error = config.check_options().unwrap_err().to_string();
+        assert!(error.contains(&reservation.to_string()), "{error}");
+    }
+    // Without a budget the default maximum needs no reservation.
+    let mut config = f.config();
+    config.return_budget_bytes = None;
+    config.check_options().unwrap();
+}
+
 #[tokio::test]
 async fn return_budget_free_space_floor_waits_and_queue_wait_expires() {
     let f = Fixture::new();
