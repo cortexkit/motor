@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
+    sync::Mutex,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -350,6 +351,9 @@ pub(crate) struct Snapshots {
     tip_only_dependencies: BTreeSet<(String, String)>,
     pub workspace_kind: WorkspaceKind,
     pub paths: Option<CapturedPaths>,
+    /// The offered history of the captured commits, by those commits. It can take
+    /// long to list, and a job that has to try another server needs it again.
+    ancestry: Mutex<BTreeMap<Vec<String>, Vec<String>>>,
 }
 
 /// The checkout's and its repository's paths with symlinks resolved, read
@@ -436,6 +440,7 @@ impl SnapshotCapture {
             tip_only_dependencies: self.tip_only_dependencies,
             workspace_kind,
             paths,
+            ancestry: Mutex::default(),
         })
     }
 }
@@ -1670,6 +1675,7 @@ impl Snapshots {
             tip_only_dependencies,
             workspace_kind,
             paths,
+            ancestry: Mutex::default(),
         })
     }
     pub fn commits(&self) -> BTreeMap<String, String> {
@@ -1706,6 +1712,7 @@ impl Snapshots {
         }
         Ok(())
     }
+    /// Can walk a long history, so call it from a blocking thread.
     pub fn candidates(&self, previous: &BTreeMap<String, String>) -> Vec<RepositoryCandidates> {
         std::iter::once(&self.main)
             .chain(&self.siblings)
@@ -1721,14 +1728,7 @@ impl Snapshots {
                 // older than this worktree's HEAD and hidden by the ref-report
                 // cap, or be a dirty snapshot unavailable in the local object
                 // store. Its shared history is still a valid prerequisite.
-                let mut revisions = vec!["rev-list", "--topo-order", &s.head, &s.commit];
-                if let Some(tip) = &s.tip {
-                    revisions.push(tip);
-                }
-                revisions.push("--");
-                if let Ok(ancestors) = git(s.git_dir(), &revisions) {
-                    commits.extend(sampled_ancestry(ancestors.lines()));
-                }
+                commits.extend(self.offered_ancestry(s));
                 let mut seen = std::collections::BTreeSet::new();
                 commits.retain(|c| seen.insert(c.clone()));
                 RepositoryCandidates {
@@ -1737,6 +1737,29 @@ impl Snapshots {
                 }
             })
             .collect()
+    }
+    fn offered_ancestry(&self, snapshot: &Snapshot) -> Vec<String> {
+        let mut revisions = vec![snapshot.head.clone(), snapshot.commit.clone()];
+        revisions.extend(snapshot.tip.clone());
+        if let Some(known) = self.ancestry.lock().unwrap().get(&revisions) {
+            return known.clone();
+        }
+        let listed = output(
+            command(snapshot.git_dir())
+                .args(["rev-list", "--topo-order"])
+                .args(&revisions)
+                .arg("--"),
+        );
+        // The history is only an offer, and the next attempt asks again.
+        let Ok(listed) = listed else {
+            return Vec::new();
+        };
+        let ancestry = sampled_ancestry(listed.lines());
+        self.ancestry
+            .lock()
+            .unwrap()
+            .insert(revisions, ancestry.clone());
+        ancestry
     }
     /// `fill_tip` says whether the runner fills its cache from the default
     /// branch. Any other runner has no use for that branch's history.
@@ -4452,10 +4475,35 @@ mod tests {
         }
     }
 
-    /// A runner reuses its sandbox warm: it holds an earlier snapshot of this
-    /// checkout and reports only that newest commit, not the default branch
-    /// tip behind it. Nothing is missing, so no bundle is sent; `git bundle
-    /// create` would otherwise refuse the empty bundle and fail the job.
+    #[test]
+    fn another_attempt_offers_the_same_history_without_walking_it_again() {
+        let (_scratch, checkout, spool, first) = repository();
+        fs::write(checkout.join("source.txt"), "second\n").unwrap();
+        let second = prepare_commit(&checkout, &first);
+        git(&checkout, &["reset", "--hard", &second]).unwrap();
+        let mut snapshots = build_snapshots(&checkout, &checkout, &spool);
+        let repository = snapshots.main.repository.clone();
+        let offer = |snapshots: &Snapshots, previous: &str| {
+            let before = GIT_COMMANDS.get();
+            let previous = BTreeMap::from([(repository.clone(), previous.to_owned())]);
+            let offered = snapshots.candidates(&previous).remove(0).commits;
+            (offered, GIT_COMMANDS.get() - before)
+        };
+        let (old, new) = ("a".repeat(40), "b".repeat(40));
+        assert_eq!(
+            offer(&snapshots, &old),
+            (vec![second.clone(), old, first.clone()], 1)
+        );
+        // What the last job sent can change between two attempts.
+        assert_eq!(
+            offer(&snapshots, &new),
+            (vec![second, new.clone(), first.clone()], 0)
+        );
+        snapshots.main.head = first.clone();
+        snapshots.main.commit = first.clone();
+        assert_eq!(offer(&snapshots, &new), (vec![first, new], 1));
+    }
+
     #[test]
     fn many_held_commits_cost_no_more_git_processes_and_give_the_same_bundle() {
         let (scratch, checkout, spool, first) = repository();
@@ -4536,6 +4584,10 @@ mod tests {
         );
     }
 
+    /// A runner reuses its sandbox warm: it holds an earlier snapshot of this
+    /// checkout and reports only that newest commit, not the default branch
+    /// tip behind it. Nothing is missing, so no bundle is sent; `git bundle
+    /// create` would otherwise refuse the empty bundle and fail the job.
     #[test]
     fn no_bundle_when_runner_holds_a_snapshot_with_the_tip_behind_it() {
         let (scratch, checkout, spool, head) = repository();

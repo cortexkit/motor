@@ -1483,10 +1483,15 @@ impl Motor {
                     .await
                     .map(|_| false);
             }
+            let captured = snapshots.clone();
+            let previous = self.storage.previous(&request.workspace_key);
+            let candidates = tokio::task::spawn_blocking(move || captured.candidates(&previous))
+                .await
+                .map_err(io::Error::other)?;
             let held = match self
                 .have(
                     &mut channel,
-                    snapshots.candidates(&self.storage.previous(&request.workspace_key)),
+                    candidates,
                     snapshots.git_dependencies.keys().cloned().collect(),
                     id,
                     UnreachableStep::HaveExchange,
