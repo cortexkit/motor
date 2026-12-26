@@ -28,7 +28,7 @@ script/
   windows-vm/            Windows guest image setup inputs for Hyper-V
   macos-runner/          macOS runner install and job VM image
   boat-image/            overflow sandbox image and its host services
-  boat-probe/, cache-bench/, hyperv-spike/, tenant-vm-spike/
+  boat-probe/, cache-bench/, hyperv-spike/
                          probes and experiments, run by hand
 scripts/                 gate.sh, mixed-version.py, safety fences, card build, script tests
 docs/                    public documentation, one topic per file

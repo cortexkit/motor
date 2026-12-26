@@ -49,7 +49,6 @@ TEST_FILES = [
     "script/tenant-image/test_tenant_image.py",
     "script/tenant-image/test_job_images.py",
     "script/tenant-image/test_build_storage.py",
-    "script/tenant-vm-spike/test_hosted_spike.py",
     "script/windows-runner/test_cache_manifest.py",
     "script/windows-runner/test_cache_disk_inventory.py",
     "script/windows-runner/test_repin_manifest.py",
