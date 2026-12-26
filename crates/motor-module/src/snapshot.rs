@@ -2086,23 +2086,81 @@ pub(crate) fn lockfile_sources(path: &Path, commit: &str) -> io::Result<Lockfile
     Ok(sources)
 }
 
-pub(crate) fn cached_commit(home: &Path, url: &str, commit: &str) -> Option<PathBuf> {
-    let name = url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()?
-        .trim_end_matches(".git");
-    let prefix = format!("{name}-");
-    let mut candidates: Vec<_> = fs::read_dir(home.join("git/db"))
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|e| e.path())
-        .collect();
-    candidates.sort();
-    candidates
+/// A repository of Cargo's cache that holds a locked commit.
+struct CachedCommit {
+    repository: PathBuf,
+    submodules: bool,
+}
+
+/// The locked commits that Cargo has fetched on this computer already, by URL
+/// and commit. Cargo keeps many old repositories, so list them once, and ask each
+/// for all commits of a URL together.
+fn cached_commits<'a>(
+    home: &Path,
+    sources: &'a BTreeMap<String, Vec<String>>,
+) -> BTreeMap<(&'a str, &'a str), CachedCommit> {
+    let mut found = BTreeMap::new();
+    if sources.is_empty() {
+        return found;
+    }
+    let mut repositories: Vec<_> = fs::read_dir(home.join("git/db"))
         .into_iter()
-        .find(|p| git(p, &["cat-file", "-t", commit]).is_ok_and(|t| t == "commit"))
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    repositories.sort();
+    for (url, commits) in sources {
+        let name = url.trim_end_matches('/').rsplit('/').next();
+        let prefix = format!("{}-", name.unwrap_or_default().trim_end_matches(".git"));
+        let mut missing: Vec<&str> = commits.iter().map(String::as_str).collect();
+        for repository in &repositories {
+            if missing.is_empty() {
+                break;
+            }
+            let name = repository.file_name().unwrap_or_default();
+            if !name.to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let query: String = missing
+                .iter()
+                .map(|commit| format!("{commit}\n{commit}:.gitmodules\n"))
+                .collect();
+            let Ok(answer) = git_input(
+                command(repository).args(["cat-file", "--batch-check=%(objecttype)"]),
+                query.as_bytes(),
+            ) else {
+                continue;
+            };
+            if !answer.status.success() {
+                continue;
+            }
+            // One line for each question. An object that isn't there gets its
+            // name and "missing".
+            let answer = String::from_utf8_lossy(&answer.stdout);
+            let mut lines = answer.lines();
+            missing.retain(|commit| {
+                let (kind, modules) = (lines.next(), lines.next());
+                if kind != Some("commit") {
+                    return true;
+                }
+                let cached = CachedCommit {
+                    repository: repository.clone(),
+                    submodules: modules.is_some_and(|line| !line.ends_with(" missing")),
+                };
+                found.insert((url.as_str(), *commit), cached);
+                false
+            });
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+pub(crate) fn cached_commit(home: &Path, url: &str, commit: &str) -> Option<PathBuf> {
+    let sources = BTreeMap::from([(url.to_owned(), vec![commit.to_owned()])]);
+    let mut found = cached_commits(home, &sources);
+    found.remove(&(url, commit)).map(|cached| cached.repository)
 }
 
 fn fetch_locked_git_dependencies(
@@ -2110,12 +2168,13 @@ fn fetch_locked_git_dependencies(
     home: &Path,
     cache: &crate::git_dependency_cache::Cache,
 ) -> io::Result<()> {
+    let cached = cached_commits(home, &snapshots.git_dependencies);
     for (url, commits) in &snapshots.git_dependencies {
         for commit in commits {
             if snapshots
                 .tip_only_dependencies
                 .contains(&(url.clone(), commit.clone()))
-                || cached_commit(home, url, commit).is_some()
+                || cached.contains_key(&(url.as_str(), commit.as_str()))
                 || cache.find(url, commit, false)?.is_some()
             {
                 continue;
@@ -2142,6 +2201,7 @@ pub(crate) fn dependency_bundles(
     let Some(held) = capability else {
         return Ok(Vec::new());
     };
+    let cached_by_cargo = cached_commits(home, sources);
     let mut declarations = Vec::new();
     for (url, commits) in sources {
         for commit in commits {
@@ -2154,17 +2214,23 @@ pub(crate) fn dependency_bundles(
             let runner_held = held
                 .iter()
                 .any(|h| h.url == *url && h.commits.contains(commit));
-            let cargo = cached_commit(home, url, commit);
+            let cargo = cached_by_cargo.get(&(url.as_str(), commit.as_str()));
             let motor = if cargo.is_none() && !runner_held {
                 cache.find(url, commit, false)?
             } else {
                 None
             };
-            let cached = cargo.as_deref().or(motor.as_deref());
-            if let Some(cache) = cached {
-                if let Some(warning) = submodule_warning(cache, url, commit) {
-                    tracing::warn!(job_id = %id, url, "{warning}");
-                }
+            let cached = cargo
+                .map(|cargo| cargo.repository.as_path())
+                .or(motor.as_deref());
+            let warning = match cargo {
+                Some(cargo) => cargo.submodules.then(|| submodules_not_shipped(url)),
+                None => motor
+                    .as_deref()
+                    .and_then(|cache| submodule_warning(cache, url, commit)),
+            };
+            if let Some(warning) = warning {
+                tracing::warn!(job_id = %id, url, "{warning}");
             }
             if !runner_held {
                 if let Some(cache) = cached {
@@ -2406,9 +2472,11 @@ mod memory_tests;
 pub(crate) fn submodule_warning(cache: &Path, url: &str, commit: &str) -> Option<String> {
     git(cache, &["cat-file", "-e", &format!("{commit}:.gitmodules")])
         .ok()
-        .map(|_| {
-            format!("git dependency {url} has submodules; submodule repositories are not shipped")
-        })
+        .map(|_| submodules_not_shipped(url))
+}
+
+fn submodules_not_shipped(url: &str) -> String {
+    format!("git dependency {url} has submodules; submodule repositories are not shipped")
 }
 const SNAPSHOT_IDENTITY: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "ck-motor"),
@@ -3781,6 +3849,68 @@ mod tests {
         assert_eq!(
             snapshot.git_dependencies,
             BTreeMap::from([(url.into(), vec![commit])])
+        );
+    }
+
+    #[test]
+    fn cargos_cache_is_asked_once_for_all_commits_of_a_dependency() {
+        let (scratch, dependency, _, first) = repository();
+        let commit = |name: &str, parent: &str| {
+            fs::write(dependency.join(name), format!("# {name}\n")).unwrap();
+            let commit = prepare_commit(&dependency, parent);
+            git(&dependency, &["reset", "--hard", &commit]).unwrap();
+            commit
+        };
+        let second = commit("source.txt", &first);
+        let home = scratch.join("cargo");
+        let clone = |name: &str| {
+            let path = home.join("git/db").join(name);
+            git(
+                &dependency,
+                &["clone", "-q", "--bare", ".", text(&path).unwrap()],
+            )
+            .unwrap();
+            path
+        };
+        fs::create_dir_all(home.join("git/db/dep-0")).unwrap();
+        let older = clone("dep-a");
+        let third = commit(".gitmodules", &second);
+        let newer = clone("dep-b");
+        clone("other-a");
+        let unknown = "a".repeat(40);
+        let url = "https://example.invalid/dep.git";
+        let sources = BTreeMap::from([(
+            url.to_owned(),
+            vec![
+                first.clone(),
+                second.clone(),
+                third.clone(),
+                unknown.clone(),
+            ],
+        )]);
+
+        let before = GIT_COMMANDS.get();
+        let found = cached_commits(&home, &sources);
+        // One for each repository with the dependency's name, also for the
+        // empty folder that an interrupted Cargo left.
+        assert_eq!(GIT_COMMANDS.get() - before, 3);
+        let found: Vec<_> = [&first, &second, &third, &unknown]
+            .into_iter()
+            .map(|commit| {
+                found
+                    .get(&(url, commit.as_str()))
+                    .map(|cached| (&cached.repository, cached.submodules))
+            })
+            .collect();
+        // The first repository by name wins.
+        assert_eq!(
+            found,
+            [
+                Some((&older, false)),
+                Some((&older, false)),
+                Some((&newer, true)),
+                None
+            ]
         );
     }
 
