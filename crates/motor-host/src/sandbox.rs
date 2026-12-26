@@ -223,7 +223,7 @@ struct TickHealth {
 }
 
 /// The endpoint's own conditions for publishing readiness: the marker means
-/// "this sandbox can admit a job", so it is withheld while the tenant's
+/// "this sandbox can admit a job", so it is withheld while the runner's
 /// recovery is pending, while the runner waits for a preparation that doesn't
 /// stop, while host ticks fail or stop, and while free space
 /// is under the runner's admission floor. The broker books any sandbox whose
@@ -322,7 +322,7 @@ impl AdmissionGate {
     }
 }
 
-/// Retries a pending tenant recovery, logging a failure with its cause once
+/// Retries a pending recovery, logging a failure with its cause once
 /// per distinct cause.
 fn retry_recovery(runtime: &Arc<Runtime>, last: &mut Option<String>) {
     if !runtime.recovery_pending() {

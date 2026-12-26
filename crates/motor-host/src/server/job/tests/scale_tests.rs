@@ -134,8 +134,7 @@ pub(super) fn insert_finished(snapshot: &mut Snapshot, job: &str, ended_at_ms: u
                 "type": "hosted_terminal", "job_id": job, "placement": "first_party/host",
                 "billed_vcpu_ms": 19_871, "max_runtime_s": 30
             },
-            "usage": usage, "enqueued": true, "delivered": true, "mem_peak_mib": 412,
-            "metrics_observed": true, "egress_start": 0, "egress_end": 18_204
+            "usage": usage, "enqueued": true, "delivered": true, "mem_peak_mib": 412
         }))
         .unwrap(),
     );
@@ -220,25 +219,28 @@ pub(super) fn retained_host(directory: &std::path::Path, finished: usize) -> Hos
     drop(journal);
     // Reopen, as a restarted host would, so the host starts from the store.
     let (journal, snapshot) = crate::store::SqliteJournal::open(directory).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = crate::config::HostSettings::PerJob(crate::config::PerJobSettings {
-        fork_checkouts: false,
-        vcpu_ceiling: 2,
-        permit_budget: 4,
-        host_reserve_mib: 50,
-        critical_free_mib: 10,
-        boot_reserve_mib: 20,
-        per_vm_overhead_mib: 10,
-        unused_memory_hold_percent: 0,
-        reclaim_timeout_ms: 100,
-        hysteresis_mib: 10,
-        workspace_disk_cap_bytes: 1024,
-        workspace_growth_reservation_bytes: 1024,
-        boot_deadline_ms: 1000,
-        recovery_timeout_ms: 10000,
-        exit_evidence_bound_ms: 1000,
-        teardown_timeout_ms: 1000,
-    });
+    let mut host = Host::new(
+        crate::config::HostSettings::PerJob(crate::config::PerJobSettings {
+            fork_checkouts: false,
+            vcpu_ceiling: 2,
+            permit_budget: 4,
+            host_reserve_mib: 50,
+            critical_free_mib: 10,
+            boot_reserve_mib: 20,
+            per_vm_overhead_mib: 10,
+            unused_memory_hold_percent: 0,
+            reclaim_timeout_ms: 100,
+            hysteresis_mib: 10,
+            workspace_disk_cap_bytes: 1024,
+            workspace_growth_reservation_bytes: 1024,
+            boot_deadline_ms: 1000,
+            recovery_timeout_ms: 10000,
+            exit_evidence_bound_ms: 1000,
+            teardown_timeout_ms: 1000,
+        }),
+        snapshot,
+        Box::new(journal),
+    );
     host.record_host_resources(HostResources {
         at_ms: now,
         job_vm_headroom_mib: u64::MAX,
@@ -277,8 +279,7 @@ fn restart_does_not_stop_a_thousand_settled_executions() {
             && e.replay_completion == Some(crate::state::jobs::storage::ReplayCompletion::Terminal)
             && snapshot.billing[&e.claims.jti].terminal.is_some()
     }));
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    let host = Host::new(settings, snapshot, Box::new(journal));
     let fake = Arc::new(Fake::default());
     let runtime = Runtime::with_job_resources("host".into(), host, fake.clone(), storage);
     runtime.recover().unwrap();

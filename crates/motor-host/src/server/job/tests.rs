@@ -562,22 +562,10 @@ impl Control for Fake {
         });
         Ok(a)
     }
-    fn adopt(&self, _: &str) -> Result<bool> {
-        unreachable!()
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        unreachable!()
-    }
-    fn quota(&self, _: &str, _: u32) -> Result<()> {
-        unreachable!()
-    }
     fn relay(&self, _: &str, _: u32) -> Result<UnixStream> {
         unreachable!()
     }
     fn admin(&self, _: &str, _: &Value) -> Result<Value> {
-        unreachable!()
-    }
-    fn suspend(&self, _: &str) -> Result<()> {
         unreachable!()
     }
     fn available_bytes(&self) -> Result<u64> {
@@ -689,27 +677,30 @@ impl Resources for Storage {
 fn fixture() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>) {
     let storage = Storage::new();
     let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = crate::config::HostSettings::PerJob(crate::config::PerJobSettings {
-        fork_checkouts: true,
-        vcpu_ceiling: 2,
-        permit_budget: 4,
-        host_reserve_mib: 50,
-        critical_free_mib: 10,
-        boot_reserve_mib: 20,
-        per_vm_overhead_mib: 10,
-        unused_memory_hold_percent: 0,
-        reclaim_timeout_ms: 100,
-        hysteresis_mib: 10,
-        workspace_disk_cap_bytes: 1024,
-        workspace_growth_reservation_bytes: 1024,
-        // Real time in most tests, so generous: a busy build server can take
-        // seconds over a boot that is meant to succeed.
-        boot_deadline_ms: 60_000,
-        recovery_timeout_ms: 10000,
-        exit_evidence_bound_ms: 1000,
-        teardown_timeout_ms: 1000,
-    });
+    let mut host = Host::new(
+        crate::config::HostSettings::PerJob(crate::config::PerJobSettings {
+            fork_checkouts: true,
+            vcpu_ceiling: 2,
+            permit_budget: 4,
+            host_reserve_mib: 50,
+            critical_free_mib: 10,
+            boot_reserve_mib: 20,
+            per_vm_overhead_mib: 10,
+            unused_memory_hold_percent: 0,
+            reclaim_timeout_ms: 100,
+            hysteresis_mib: 10,
+            workspace_disk_cap_bytes: 1024,
+            workspace_growth_reservation_bytes: 1024,
+            // Real time in most tests, so generous: a busy build server can take
+            // seconds over a boot that is meant to succeed.
+            boot_deadline_ms: 60_000,
+            recovery_timeout_ms: 10000,
+            exit_evidence_bound_ms: 1000,
+            teardown_timeout_ms: 1000,
+        }),
+        snapshot,
+        Box::new(journal),
+    );
     host.record_host_resources(HostResources {
         at_ms: unix_ms(),
         job_vm_headroom_mib: u64::MAX,
@@ -1652,8 +1643,7 @@ fn restart_cleans_never_booted_spools_and_releases_admission() {
     let saved = runtime.host.lock().unwrap().snapshot.clone();
     let settings = runtime.host.lock().unwrap().settings.clone();
     let (journal, _) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), saved, Box::new(journal));
-    host.settings = settings;
+    let host = Host::new(settings, saved, Box::new(journal));
     let restarted = Runtime::with_job_resources(
         "host".into(),
         host,
@@ -1695,7 +1685,11 @@ fn guest_disconnect_before_or_after_capability_refusal_leaves_identical_records_
     .unwrap();
     let mut records = Vec::new();
     for before in [true, false] {
-        let mut host = Host::new(BTreeMap::new(), snapshot.clone(), Box::new(Journal));
+        let mut host = Host::new(
+            crate::config::HostSettings::Sandbox { vcpu_ceiling: 2 },
+            snapshot.clone(),
+            Box::new(Journal),
+        );
         if before {
             host.event(JOB, &event, 1000).unwrap();
         }

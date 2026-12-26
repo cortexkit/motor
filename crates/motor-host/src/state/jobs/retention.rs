@@ -276,7 +276,11 @@ mod tests {
             .executions
             .insert(JOB.into(), finished(JOB, 10));
         snapshot.per_job.disks.insert("disk".into(), disk(true));
-        Host::new(BTreeMap::new(), snapshot, Box::new(Journal))
+        Host::new(
+            HostSettings::Sandbox { vcpu_ceiling: 1 },
+            snapshot,
+            Box::new(Journal),
+        )
     }
 
     fn forgettable(host: &Host) -> Vec<String> {
@@ -437,17 +441,15 @@ mod tests {
         }
         assert_eq!(forget(&mut host_with_vm(JOB), &[]).0, 1);
         assert_eq!(forget(&mut host_with_vm(NEWER), &[]).0, 1, "no execution");
-        assert_eq!(forget(&mut host_with_vm("tenant-a"), &[]).0, 0, "tenant");
+        let sandbox = crate::state::SANDBOX_KEY;
+        assert_eq!(forget(&mut host_with_vm(sandbox), &[]).0, 0, "sandbox");
         type Change = fn(&mut Host);
         let keep: &[(&str, Change)] = &[
             ("running", |h| {
                 let executions = &mut h.snapshot.per_job.executions;
                 executions.get_mut(JOB).unwrap().ended = false;
             }),
-            ("stop pending", |h| {
-                h.snapshot.vms.get_mut(JOB).unwrap().stop_pending = true;
-            }),
-            ("initialized tenant", |h| {
+            ("initialized runner", |h| {
                 h.snapshot.vms.get_mut(JOB).unwrap().initialized_generation = Some(1);
             }),
             ("lease", |h| {
@@ -458,18 +460,6 @@ mod tests {
                 });
                 let lease = serde_json::from_value(lease).unwrap();
                 h.snapshot.leases.insert(JOB.into(), lease);
-            }),
-            ("tenant named like a job", |h| {
-                let tenant = crate::state::Tenant {
-                    tenant: JOB.into(),
-                    sub: SUB.into(),
-                    vcpu_ceiling: 1,
-                    max_weight: None,
-                    guest_ram_mib: 0,
-                    idle_suspend_s: 0,
-                    host_floor_bytes: 0,
-                };
-                h.tenants.insert(JOB.into(), tenant);
             }),
         ];
         for (reason, change) in keep {

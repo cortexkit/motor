@@ -94,8 +94,7 @@ fn never_held_closed_subject_refuses_first_run_after_restart() {
     };
     drop(runtime);
     let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    let mut host = Host::new(settings, snapshot, Box::new(journal));
     sample_at(&mut host, now);
     let logs = crate::test_logs::capture(|| {
         assert_eq!(
@@ -739,8 +738,7 @@ fn sqlite_restart_resumes_recorded_closure() {
             .unwrap()
             .closure_deletion
     );
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    let host = Host::new(settings, snapshot, Box::new(journal));
     let runtime = Runtime::with_job_resources("host".into(), host, fake.clone(), storage);
     fake.disk_holders.lock().unwrap().clear();
     let retry = now + REMOVAL_RETRY_MS;

@@ -58,8 +58,11 @@ fn write_replay(directory: &std::path::Path, job: &str, files: &[(std::ffi::OsSt
 
 fn restart(storage: &Arc<Storage>, fake: &Arc<Fake>) -> Arc<Runtime> {
     let (journal, snapshot) = SqliteJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = fixture().0.host.lock().unwrap().settings.clone();
+    let host = Host::new(
+        fixture().0.host.lock().unwrap().settings.clone(),
+        snapshot,
+        Box::new(journal),
+    );
     Runtime::with_job_resources("host".into(), host, fake.clone(), storage.clone())
 }
 

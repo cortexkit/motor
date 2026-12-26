@@ -113,7 +113,11 @@ mod tests {
     fn logs_one_warning_per_long_hold_and_none_for_short_holds() {
         let scratch = cortexkit_test_support::ScratchDir::new("host-mutex");
         let (journal, snapshot) = crate::journal::FileJournal::open(scratch.path()).unwrap();
-        let host = HostMutex::new(Host::new(Default::default(), snapshot, Box::new(journal)));
+        let host = HostMutex::new(Host::new(
+            crate::config::HostSettings::Sandbox { vcpu_ceiling: 2 },
+            snapshot,
+            Box::new(journal),
+        ));
         let lines = crate::test_logs::capture(|| {
             drop(host.lock_for("short operation").unwrap());
             let mut guard = host.lock_for("journal commit").unwrap();

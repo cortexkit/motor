@@ -391,8 +391,7 @@ fn restarted(runtime: Arc<Runtime>, fake: &Arc<Fake>, storage: &Arc<Storage>) ->
     let settings = runtime.host.lock().unwrap().settings.clone();
     drop(runtime);
     let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    let mut host = Host::new(settings, snapshot, Box::new(journal));
     host.record_host_resources(HostResources {
         at_ms: unix_ms(),
         job_vm_headroom_mib: u64::MAX,

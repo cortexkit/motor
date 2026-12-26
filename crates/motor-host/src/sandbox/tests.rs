@@ -125,11 +125,6 @@ impl Fixture {
         (tokio::net::TcpStream::connect(address).await.unwrap(), task)
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.runtime.host.lock().unwrap().guest_unready("sandbox");
-    }
-}
 
 async fn hello(client: &mut tokio::net::TcpStream, token: &str, requester: &SigningKey) -> Value {
     write_frame(client, &json!({"type":"lease_hello","v":1,"token":token,"requester_jwk":RequesterJwk::from_key(&requester.verifying_key())})).await.unwrap();
@@ -390,35 +385,18 @@ async fn sandbox_valid_admission_orders_verified_lease_and_reattach_binds_fresh_
 }
 
 #[tokio::test]
-async fn sandbox_capacity_and_host_full_keep_host_refusal_types() {
-    for reason in ["capacity", "host_full"] {
-        let mut f = Fixture::new();
-        let (token, c) = f.lease();
-        if reason == "capacity" {
-            f.runtime
-                .host
-                .lock()
-                .unwrap()
-                .set_stop_pending("sandbox", true)
-                .unwrap();
-        } else {
-            f.runtime
-                .host
-                .lock()
-                .unwrap()
-                .tenants
-                .get_mut("sandbox")
-                .unwrap()
-                .vcpu_ceiling = 0;
-        }
-        let (mut client, task) = f.connect().await;
-        let challenge = hello(&mut client, &token, &f.requester).await;
-        assert_eq!(
-            respond(&mut client, &signature(&f.requester, &c, challenge)).await,
-            refused(reason)
-        );
-        task.await.unwrap().unwrap();
-    }
+async fn sandbox_over_its_vcpu_ceiling_is_refused_as_host_full() {
+    let mut f = Fixture::new();
+    let (token, c) = f.lease();
+    f.runtime.host.lock().unwrap().settings =
+        crate::config::HostSettings::Sandbox { vcpu_ceiling: 0 };
+    let (mut client, task) = f.connect().await;
+    let challenge = hello(&mut client, &token, &f.requester).await;
+    assert_eq!(
+        respond(&mut client, &signature(&f.requester, &c, challenge)).await,
+        refused("host_full")
+    );
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -754,7 +732,7 @@ async fn sandbox_storage_unsafe_or_malformed_health_is_not_ready() {
     assert!(!gate.config.lock_file.exists());
 }
 
-/// A gate that finds the fixture admissible: its tenant recovered and a tick
+/// A gate that finds the fixture admissible: its runner recovered and a tick
 /// just succeeded. The tests below take one condition away at a time.
 fn admissible(f: &Fixture) -> Arc<AdmissionGate> {
     f.runtime
@@ -838,21 +816,19 @@ async fn sandbox_ready_marker_is_withheld_while_a_setup_is_overdue() {
 }
 
 /// The endpoint restarted with a full disk: startup recovery could not record
-/// the tenant ready, so the tenant stays pending, and admission would fail at
-/// the journal. The marker an earlier process left is withdrawn and not
-/// published again until recovery succeeds.
+/// the runner ready, so recovery stays pending, and admission would fail at the
+/// journal. The marker an earlier process left is withdrawn and not published
+/// again until recovery succeeds.
 #[tokio::test]
 async fn sandbox_recovery_pending_withdraws_readiness_and_restart_does_not_republish() {
     let f = Fixture::new();
     let marker = f.dir.path().join("endpoint-ready");
-    let admission = admissible(&f);
-    publish_readiness(&f.runtime, &marker, None, &admission).unwrap();
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), ID);
+    let admission = AdmissionGate::new(None);
+    admission.tick_finished(&Ok(()));
+    std::fs::write(&marker, ID).unwrap();
     let full = fill_disk(&f);
-    // A restarted endpoint's tenant starts not ready.
-    f.runtime.host.lock().unwrap().guest_unready("sandbox");
     f.runtime.recover().unwrap();
-    assert_eq!(f.runtime.recovery_pending(), vec!["sandbox".to_owned()]);
+    assert!(f.runtime.recovery_pending());
     for _ in 0..3 {
         let mut failure = None;
         retry_recovery(&f.runtime, &mut failure);
@@ -861,14 +837,14 @@ async fn sandbox_recovery_pending_withdraws_readiness_and_restart_does_not_repub
         publish_readiness(&f.runtime, &marker, None, &admission).unwrap();
         assert!(
             !marker.exists(),
-            "a sandbox whose tenant is not recovered cannot admit"
+            "a sandbox whose runner is not recovered cannot admit"
         );
     }
     full.store(false, Ordering::SeqCst);
     let mut failure = None;
     retry_recovery(&f.runtime, &mut failure);
     assert!(failure.is_none());
-    assert!(f.runtime.recovery_pending().is_empty());
+    assert!(!f.runtime.recovery_pending());
     publish_readiness(&f.runtime, &marker, None, &admission).unwrap();
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), ID);
 }

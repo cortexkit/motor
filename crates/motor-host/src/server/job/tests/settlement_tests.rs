@@ -71,8 +71,11 @@ fn adopted_vm_replayed_lifecycle_uses_the_host_outage_bounds() {
                 .unwrap();
         }
         let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-        let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-        host.settings = previous.host.lock().unwrap().settings.clone();
+        let host = Host::new(
+            previous.host.lock().unwrap().settings.clone(),
+            snapshot,
+            Box::new(journal),
+        );
         drop(previous);
         let runtime = Runtime::with_job_resources("host".into(), host, fake.clone(), storage);
         runtime.recover().unwrap();
@@ -756,8 +759,7 @@ fn reopen(runtime: &Arc<Runtime>, directory: &std::path::Path) {
     let (journal, snapshot) = crate::store::SqliteJournal::open(directory).unwrap();
     let mut host = runtime.host.lock().unwrap();
     let settings = host.settings.clone();
-    *host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    *host = Host::new(settings, snapshot, Box::new(journal));
 }
 
 #[test]
@@ -959,8 +961,11 @@ fn helper_restart_re_adopts_running_jobs_and_keeps_their_outcomes_separate() {
     let fake = Arc::new(Fake::default());
     let snapshot = runtime.host.lock().unwrap().snapshot.clone();
     let (journal, _) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = runtime.host.lock().unwrap().settings.clone();
+    let host = Host::new(
+        runtime.host.lock().unwrap().settings.clone(),
+        snapshot,
+        Box::new(journal),
+    );
     let restarted = Runtime::with_job_resources("host".into(), host, fake.clone(), storage);
     restarted.recover_jobs().unwrap();
     assert_eq!(

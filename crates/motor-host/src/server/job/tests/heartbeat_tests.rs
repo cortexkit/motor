@@ -1094,8 +1094,7 @@ async fn dax_refusal_latches_health_across_restart_until_operator_clear_and_rela
     drop(runtime);
     let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
     assert!(snapshot.per_job.dax_failed);
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    let mut host = Host::new(settings, snapshot, Box::new(journal));
     host.record_host_resources(HostResources {
         at_ms: unix_ms(),
         job_vm_headroom_mib: u64::MAX,
@@ -1167,42 +1166,4 @@ async fn dax_refusal_latches_health_across_restart_until_operator_clear_and_rela
     }
     server.abort();
     dax_refusal(&runtime, &fake, "00000000-0000-7000-8000-000000000003").await;
-}
-
-#[test]
-fn per_job_omits_retained_tenant_disk_and_guest_reports_cannot_grant_capacity() {
-    let (runtime, _, _) = fixture();
-    let mut host = runtime.host.lock().unwrap();
-    host.tenants.insert(
-        "old-vm".into(),
-        crate::state::Tenant {
-            tenant: "old-tenant".into(),
-            sub: claims(JOB).sub,
-            vcpu_ceiling: 64,
-            max_weight: Some(256),
-            guest_ram_mib: 1_000_000,
-            idle_suspend_s: 0,
-            host_floor_bytes: 0,
-        },
-    );
-    host.guest_ready("old-tenant", 1).unwrap();
-    let now = unix_ms();
-    host.record_disk("old-tenant", now, 0, 1_000_000, 2_000_000);
-    host.record_memory("old-tenant", now, Ok(Some(u64::MAX)));
-    host.record_fill("old-tenant", now, 0);
-    host.record_warm(
-        "old-tenant",
-        now,
-        vec![motor_protocol::HeldWorkspace {
-            job_id: JOB.parse().unwrap(),
-            used_ms: now,
-        }],
-    );
-    let heartbeat = host.heartbeat(now, host.job_free_mem_mib(now), true);
-    assert_eq!((heartbeat.free_vcpus, heartbeat.free_mem_mib), (4, 950));
-    assert!(heartbeat.warm.is_empty());
-    assert!(heartbeat.tenant_disk.is_empty());
-    assert!(!serde_json::to_string(&heartbeat)
-        .unwrap()
-        .contains("tenant_disk"));
 }

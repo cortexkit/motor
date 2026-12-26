@@ -20,13 +20,7 @@ fn claims() -> Claims {
 
 fn host(boat: bool) -> Host {
     let mut host = Host::sandbox(2, Snapshot::default(), Box::<Memory>::default());
-    if !boat {
-        let mut tenant = host.tenants.remove("sandbox").unwrap();
-        tenant.tenant = "tenant".into();
-        tenant.sub = "acct:test".into();
-        host.tenants.insert("vm".into(), tenant);
-        host.provider_managed = false;
-    }
+    host.provider_managed = boat;
     host
 }
 

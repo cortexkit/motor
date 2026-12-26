@@ -344,8 +344,11 @@ fn unlisted_reply_and_lost_holds_do_not_commit_possession() {
         donor(&mut host, "donor", 1);
         let plan = host.job_fork_plan(JOB, ROOT).unwrap().unwrap();
         if restart {
-            let mut restarted =
-                Host::new(BTreeMap::new(), host.snapshot.clone(), Box::new(Journal));
+            let mut restarted = Host::new(
+                host.settings.clone(),
+                host.snapshot.clone(),
+                Box::new(Journal),
+            );
             assert!(restarted.job_forked(JOB, &plan, "donor").is_err());
             host.release_job_fork(&plan);
         } else {
@@ -761,8 +764,7 @@ async fn lost_fork_reply_reloads_durable_mark_and_next_boot_attaches_forked() {
     let settings = runtime.host.lock().unwrap().settings.clone();
     drop(runtime);
     let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    let mut host = Host::new(settings, snapshot, Box::new(journal));
     host.record_host_resources(HostResources {
         at_ms: unix_ms(),
         job_vm_headroom_mib: u64::MAX,

@@ -5,10 +5,10 @@
 //! them: `storage_margin_bytes`, the free space below which it takes no new
 //! work; twice that must be free before it takes work again. The other values
 //! are the helper's.
-//! A file that is missing, unreadable,
-//! malformed, or not protected from other users is never used: a host that
-//! enforces the storage refusal treats it like a failed free-space probe and
-//! refuses new leases.
+//!
+//! A file that is missing, unreadable, malformed, or not protected from other
+//! users is never used: a host that enforces the storage refusal treats it like
+//! a failed free-space probe and refuses new leases.
 #[cfg(unix)]
 use anyhow::bail;
 use anyhow::{ensure, Context, Result};

@@ -572,8 +572,11 @@ fn power_off(runtime: &Arc<Runtime>, fake: &Fake) {
 }
 fn reopen(runtime: &Arc<Runtime>, fake: Arc<Fake>, storage: Arc<Storage>) -> Arc<Runtime> {
     let (journal, snapshot) = crate::journal::FileJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = runtime.host.lock().unwrap().settings.clone();
+    let host = Host::new(
+        runtime.host.lock().unwrap().settings.clone(),
+        snapshot,
+        Box::new(journal),
+    );
     Runtime::with_job_resources("host".into(), host, fake, storage)
 }
 async fn replayed(runtime: &Arc<Runtime>) -> Vec<Vec<u8>> {

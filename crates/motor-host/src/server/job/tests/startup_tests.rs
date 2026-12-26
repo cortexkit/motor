@@ -5,8 +5,7 @@ fn managed() -> (Arc<Runtime>, Arc<Fake>, Arc<Storage>) {
     let settings = old.host.lock().unwrap().settings.clone();
     drop(old);
     let (journal, snapshot) = crate::store::SqliteJournal::open(storage.root.path()).unwrap();
-    let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-    host.settings = settings;
+    let mut host = Host::new(settings, snapshot, Box::new(journal));
     host.enforce_storage();
     fake.capacity_available.store(true, Ordering::SeqCst);
     *fake.readiness.lock().unwrap() = Some(motor_vm_helper::images::Readiness {
@@ -213,67 +212,8 @@ fn running_host_publishes_a_new_generation_through_the_admin_socket() {
     assert!(runtime.host.lock().unwrap().snapshot.per_job.images["gen-2"].current);
 }
 
-#[test]
-fn switching_back_into_per_job_replaces_an_idle_generation_but_never_a_held_one() {
-    let (runtime, fake, storage) = managed();
-    runtime
-        .select_initial_job_images("gen-1", unix_ms())
-        .unwrap();
-    // A recovery holding the old generation pins it, so even a mode switch
-    // must not move the host off it.
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .snapshot
-        .per_job
-        .images
-        .get_mut("gen-1")
-        .unwrap()
-        .recovery_holders
-        .insert("recovery".into(), "account".into());
-    let error = runtime
-        .select_job_images_replacing_idle("gen-2", unix_ms())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("still held"), "{error}");
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .snapshot
-        .per_job
-        .images
-        .get_mut("gen-1")
-        .unwrap()
-        .recovery_holders
-        .clear();
-    // The plain bootstrap still refuses; only the explicit switch path replaces.
-    assert!(runtime
-        .select_initial_job_images("gen-2", unix_ms())
-        .unwrap_err()
-        .to_string()
-        .contains("already exists"));
-    runtime
-        .select_job_images_replacing_idle("gen-2", unix_ms())
-        .unwrap();
-    let calls = fake.calls.lock().unwrap().clone();
-    assert!(calls.iter().any(|call| call == "publish:gen-2"));
-    // The superseded generation is collected like any other once it is idle.
-    assert!(calls.iter().any(|call| call == "remove:gen-1"));
-    drop(runtime);
-    let (journal, snapshot) = crate::store::SqliteJournal::open(storage.root.path()).unwrap();
-    assert!(snapshot.per_job.images["gen-2"].current);
-    assert!(snapshot
-        .per_job
-        .images
-        .get("gen-1")
-        .is_none_or(|generation| !generation.current));
-    drop(journal);
-}
-
 #[tokio::test]
-async fn image_managed_runtime_starts_and_serves_a_job_without_a_tenant_vm() {
+async fn image_managed_runtime_starts_and_serves_a_job() {
     let (runtime, fake, _storage) = managed();
     runtime
         .select_initial_job_images("gen-1", unix_ms())
@@ -288,7 +228,6 @@ async fn image_managed_runtime_starts_and_serves_a_job_without_a_tenant_vm() {
     next_type(&mut client, "output").await;
     {
         let host = runtime.host.lock().unwrap();
-        assert!(host.tenants.is_empty());
         assert!(host.snapshot.leases[JOB].delivered);
         assert_eq!(
             host.snapshot.per_job.executions[JOB]
@@ -312,9 +251,17 @@ async fn image_managed_runtime_starts_and_serves_a_job_without_a_tenant_vm() {
 }
 
 #[test]
-fn tenant_startup_and_host_status_keep_the_original_bytes_without_helper_traffic() {
+fn startup_and_status_of_a_machine_with_its_own_runner_cause_no_helper_traffic() {
     let (runtime, fake, _storage) = fixture();
-    runtime.host.lock().unwrap().settings = crate::config::HostSettings::Tenant;
+    runtime.host.lock().unwrap().settings =
+        crate::config::HostSettings::LocalRunner(crate::config::LocalRunnerSettings {
+            platform: crate::config::LocalPlatform::MacosArm64,
+            accounts: Vec::new(),
+            job_channel: "jobs".into(),
+            event_channel: "events".into(),
+            admin_channel: "admin".into(),
+            report_reservation: false,
+        });
     let before = runtime.host.lock().unwrap().snapshot.clone();
     runtime.prepare_job_startup().unwrap();
     let status = runtime.host_admin(&json!({"op":"host_status"})).unwrap();
