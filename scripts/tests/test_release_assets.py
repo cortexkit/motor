@@ -148,11 +148,23 @@ else:
         self.assertEqual({path.name for path in release.iterdir()},
                          {*names, *(f"{name}.sha256" for name in names), "release-manifest.json"})
         self.assertEqual((release / "release-manifest.json").read_text(),
-                         '{\n  "requires_core": "1.2.3",\n  "stores": {}\n}\n')
+                         '{\n  "requires_core": "1.2.3",\n  "stores": {},\n'
+                         '  "restore": {\n    "how": "nothing",\n'
+                         '    "keep_settings": [\n      "/worktree_roots"\n    ]\n  }\n}\n')
         page = release / "module-motor.md"
         self.assertEqual(page.read_bytes(), self.page.read_bytes())
         digest = hashlib.sha256(page.read_bytes()).hexdigest()
         self.assertEqual((release / "module-motor.md.sha256").read_text(), f"{digest}  module-motor.md\n")
+
+    def test_restore_keeps_the_destination_computers_task_folders(self):
+        self.make_inventory()
+        release = self.root / "release"
+        self.assemble(release)
+        restore = json.loads((release / "release-manifest.json").read_bytes())["restore"]
+        self.assertEqual(restore, {"how": "nothing", "keep_settings": ["/worktree_roots"]})
+        schema = json.loads((ROOT / "crates/motor-module/src/managed_settings.schema.json").read_bytes())
+        for pointer in restore["keep_settings"]:
+            self.assertIn(pointer.removeprefix("/"), schema["properties"])
 
     def test_the_workflow_builds_what_a_release_holds(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
