@@ -239,6 +239,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_whole_reply_that_is_not_json_is_not_asked_for_again() {
+        let whole = "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n{";
+        let broker = Server::with_cut(Some(whole)).await;
+        let config = Config {
+            broker_url: Some(broker.url.clone()),
+            ..Config::default()
+        };
+        let started = tokio::time::Instant::now();
+        let error = loop {
+            let reply = Client::new(HostedJobState::new(&config))
+                .post_authorized::<_, serde_json::Value>(
+                    "/v1/leases",
+                    &serde_json::json!({}),
+                    "hosted-test-bearer".into(),
+                )
+                .await;
+            if let Err(error) = reply {
+                break error;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(broker.cut.lock().unwrap().is_none());
+        assert_eq!(error, Error::Broker);
+    }
+
+    #[tokio::test]
     async fn a_request_that_fails_looks_up_its_proxy_once() {
         let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", unused.local_addr().unwrap());

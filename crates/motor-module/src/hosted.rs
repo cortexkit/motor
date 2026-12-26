@@ -3309,7 +3309,11 @@ fn broker_transport_reply(path: &str, status: u16, code: Option<&str>) -> bool {
 /// is kept from the job before can break unnoticed, while the computer sleeps or
 /// changes its network, and then fails only after the request was written.
 fn broker_reply_lost(error: &reqwest::Error) -> bool {
-    error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+    // reqwest reports a body that broke off as undecodable, like a whole body that
+    // isn't JSON. Only the cause tells them apart.
+    let broke_off = error.is_decode()
+        && std::error::Error::source(error).is_some_and(|cause| !cause.is::<serde_json::Error>());
+    error.is_connect() || error.is_timeout() || error.is_request() || error.is_body() || broke_off
 }
 
 fn broker_reply_error(error: reqwest::Error) -> Error {
