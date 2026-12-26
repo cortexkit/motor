@@ -387,9 +387,6 @@ impl Fixture {
         runner_config.owned_workspace_roots = vec![scratch.path().to_path_buf()];
         runner_config.free_space_floor_bytes = 0;
         runner_config.max_weight = max_weight.max(1);
-        // No generated artifacts: empty warm targets do not require a reflink
-        // fixture filesystem on Linux. Reflink behavior belongs to runner tests.
-        runner_config.base_commands = vec!["true".into()];
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1120,13 +1117,10 @@ async fn setup_failure_has_one_terminal_and_no_queue_entry() {
         .display()
         .to_string();
     assert!(detail.contains(&tail), "{detail}");
-    // The failed job leaves no queue entry. The background warm build it
-    // queued is excluded: it is set up on its own thread and may still be
-    // queued while this terminal is delivered.
+    // The failed job leaves no queue entry.
     assert!(f
         .jobs()
         .iter()
-        .filter(|j| j["base"] != true)
         .all(|j| j["state"] != "AwaitingBundles" && j["state"] != "Queued"));
     assert!(!f.key.join("marker").exists());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1137,7 +1131,7 @@ async fn setup_failure_has_one_terminal_and_no_queue_entry() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "warm build queued by the setup failure did not finish"
+            "the runner did not become idle after the setup failure"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -1428,9 +1422,7 @@ async fn capped_unavailable_tips_do_not_resend_a_worktrees_previous_run_history(
             &["update-ref", &format!("refs/tips/{child}"), &child],
         );
     }
-    // Remove the old tip ref just as maintenance can when another branch is
-    // current. The previous Run's workspace still holds its snapshot and history.
-    git(&mirror, &["update-ref", "-d", &format!("refs/tips/{base}")]);
+    // The previous Run's workspace still holds its snapshot and history.
     fs::write(f.main.join("source"), "new integration commit\n").unwrap();
     git(&f.main, &["add", "."]);
     git(
