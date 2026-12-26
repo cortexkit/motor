@@ -1,6 +1,7 @@
-//! Bounded logs for services without a journal. Windows services write stderr
-//! lines to a current log and one rotated backup; on macOS launchd points stderr
-//! at a file, which is kept within a limit here.
+//! Bounded log files for systems without systemd's journal, which limits its own
+//! size. A Windows service writes its stderr lines to a current log and one
+//! rotated backup. On macOS launchd points stderr at a file, which is kept
+//! within a limit here.
 #[cfg(any(windows, test))]
 use std::{borrow::Cow, fs::OpenOptions};
 use std::{
