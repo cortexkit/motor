@@ -158,16 +158,25 @@ the first job that uses one checks it in full: its Git objects and every file.
 A job's own machine boots once per job. When such a machine ends in an orderly
 way, the runner first flushes the disk and then writes `clean-end.json` into its
 state directory, which no job can reach (3.1). The mark says that the snapshots
-the runner created or checked are whole. The next runner removes the mark,
-durably, before it prepares anything, and then uses those snapshots without the
-check. A sibling that changed starts as a copy of its previous version, so
-unchanged files keep their times and Cargo doesn't build them again. Without the
-mark, after a crash or after a recovery of the disk, snapshots are checked as
-described above. Tests:
+the runner created or checked are whole. The next runner removes the mark before
+it prepares anything, and then uses those snapshots without the check. A sibling that changed starts as a copy of its previous version, so
+unchanged files keep their times and Cargo doesn't build them again.
+
+A flush inside a job's machine reaches the server's memory, not yet its disk. It
+survives the end of the machine, but not a crash or power loss of the server. The
+mark therefore names the server's boot, which `motor-host` sends with the attach
+request, and counts only in that same boot. It also names the newest job on the
+disk, so a mark that an older runner version left untouched doesn't count either.
+Without a valid mark, after a restart of the server, with an older `motor-host`
+and after a recovery of the disk, snapshots are checked as described above. Tests:
 `snapshots_passed_on_by_an_orderly_end_are_neither_checked_nor_lost_as_predecessors`
 (`crates/motor-runner/src/sibling_snapshots/store_tests.rs`),
 `only_an_orderly_end_passes_the_period_of_the_snapshots_on`
 (`crates/motor-runner/src/tests/tenant_per_job.rs`),
+`a_mark_counts_only_in_its_server_boot_and_without_jobs_in_between`
+(`crates/motor-runner/src/clean_end.rs`),
+`a_job_vm_learns_the_boot_of_its_server_if_that_is_known`
+(`crates/motor-host/src/jobs.rs`),
 `a_recovery_forgets_what_an_orderly_end_left`
 (`crates/motor-runner/src/tenant_agent/paths.rs`).
 

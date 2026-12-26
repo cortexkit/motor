@@ -342,9 +342,11 @@ checkout until its thread returns.
   `a_stop_kills_a_command_that_ignores_sigterm_and_its_child`,
   `a_stop_ends_the_wait_for_a_lock_another_preparation_holds`.
 - **Reset.** A stopped step can leave the checkout half done, and so can a
-  machine that goes down. The runner therefore marks the checkout, durably,
-  before it changes anything in it, and removes the mark after its last change.
-  On a job's own machine it flushes the disk before that. A checkout that is
+  machine that goes down. The runner therefore marks the checkout before it
+  changes anything in it, and removes the mark after its last change. On a job's
+  own machine it flushes that machine's disk before that. This covers the end of
+  the job's machine; after a power loss of the server the mark can be missing.
+  Every preparation compares the checkout with the snapshot in any case. A checkout that is
   still marked when the next job needs it is emptied first, except for `target`,
   so the next build stays warm. Test:
   `a_checkout_whose_preparation_died_with_the_machine_is_started_anew`.

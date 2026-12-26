@@ -8,6 +8,13 @@ use std::path::PathBuf;
 #[cfg(unix)]
 pub mod images;
 
+/// The server's current boot, or `None` where it can't be read.
+#[cfg(unix)]
+fn host_boot_id(path: &std::path::Path) -> Option<String> {
+    let id = std::fs::read_to_string(path).ok()?;
+    Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+}
+
 /// Builds the guest agent attach request with the job VM’s network slot and identity.
 #[cfg(unix)]
 pub(crate) fn guest_attach_request(
@@ -35,6 +42,10 @@ pub(crate) fn guest_attach_request(
     request["seed"] = json!(motor_lease::base64url(&rand::random::<[u8; 32]>()));
     request["address"] = json!(format!("10.200.{tap}.2/30"));
     request["gateway"] = json!(format!("10.200.{tap}.1"));
+    // Without it the guest checks everything that an earlier one left.
+    if let Some(boot) = host_boot_id(std::path::Path::new("/proc/sys/kernel/random/boot_id")) {
+        request["host_boot_id"] = json!(boot);
+    }
     // Recovery never belongs to a job boot; only a recovery VM's own
     // request may carry it.
     ensure!(
@@ -140,4 +151,22 @@ pub fn hello_covers(actual: &Value, promised: &Value) -> bool {
         }
         _ => actual[key] == *value,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_vm_learns_the_boot_of_its_server_if_that_is_known() {
+        let resolvers = std::sync::RwLock::new(vec!["1.1.1.1".to_owned()]);
+        let request = guest_attach_request(&serde_json::json!({}), &resolvers, "job", 1).unwrap();
+        // The file exists on Linux servers only.
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
+        assert_eq!(
+            request.get("host_boot_id").and_then(Value::as_str),
+            boot.as_deref().map(str::trim)
+        );
+        assert_eq!(host_boot_id(std::path::Path::new("/does/not/exist")), None);
+    }
 }

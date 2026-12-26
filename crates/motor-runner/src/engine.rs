@@ -334,6 +334,9 @@ pub struct Config {
     /// so that a snapshot published before a host restart is checked again.
     #[cfg(test)]
     pub(crate) boot_id_override: Option<String>,
+    /// Replaces the boot of the server that a job's machine is told.
+    #[cfg(test)]
+    pub(crate) host_boot_id_override: Option<String>,
     /// Replaces the runner's JavaScript environment digest in sibling
     /// snapshot keys, which otherwise runs each package manager.
     #[cfg(test)]
@@ -369,6 +372,11 @@ pub struct Config {
 mod tests;
 
 pub(crate) const WORKSPACE_FORKED_MARKER: &str = "/run/motor-workspace-forked";
+/// Where the agent of a job's machine puts the boot of the server that it got
+/// with the attach request, before it starts the runner. `/run` is empty after
+/// each boot of the machine.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const HOST_BOOT_ID: &str = "/run/motor-host-boot-id";
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) async fn net_operator_case(mode: &str) {
@@ -491,6 +499,27 @@ impl Config {
             .as_deref()
             .unwrap_or(marker);
         marker.try_exists()
+    }
+    /// What a clean-end mark on this disk depends on, or `None` if the server
+    /// agent didn't say which boot of the server this is.
+    #[cfg(any(target_os = "linux", test))]
+    fn clean_end_basis(&self, catalog: &Catalog) -> Option<crate::clean_end::Basis> {
+        let read = || {
+            let boot = fs::read_to_string(HOST_BOOT_ID).ok()?;
+            Some(boot.trim().to_owned()).filter(|boot| !boot.is_empty())
+        };
+        #[cfg(test)]
+        let host_boot = self.host_boot_id_override.clone().or_else(read)?;
+        #[cfg(not(test))]
+        let host_boot = read()?;
+        Some(crate::clean_end::Basis {
+            host_boot,
+            last_job: catalog
+                .workspaces
+                .values()
+                .filter_map(|workspace| workspace.last_job_id)
+                .max(),
+        })
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn cargo_home(&self) -> io::Result<PathBuf> {
@@ -648,6 +677,8 @@ impl Config {
             snapshot_helper_launcher: None,
             #[cfg(test)]
             boot_id_override: None,
+            #[cfg(test)]
+            host_boot_id_override: None,
             #[cfg(test)]
             javascript_environment_override: None,
             #[cfg(test)]
@@ -2264,7 +2295,10 @@ impl Runner {
         #[cfg(any(target_os = "linux", test))]
         let clean_end = config
             .per_job
-            .then(|| crate::clean_end::take(&config.state_dir()))
+            .then(|| {
+                let basis = config.clean_end_basis(&catalog);
+                crate::clean_end::take(&config.state_dir(), basis.as_ref())
+            })
             .and_then(|taken| {
                 taken.unwrap_or_else(|error| {
                     tracing::warn!(%error, "cannot take over what the last machine left on this disk; checking it anew");
@@ -3031,9 +3065,14 @@ impl Runner {
         if !self.core.config.source_seals.ids().is_empty() {
             return Err(io::Error::other("source files are still sealed"));
         }
-        match self.core.snapshots.period(&self.core.config) {
-            Some(period) => crate::clean_end::leave(&self.core.config.state_dir(), &period),
-            None => Ok(()),
+        let config = &self.core.config;
+        let basis = config.clean_end_basis(&self.core.inner.lock().unwrap().catalog);
+        // Without a basis nobody could take the mark.
+        match (self.core.snapshots.period(config), basis) {
+            (Some(period), Some(basis)) => {
+                crate::clean_end::leave(&config.state_dir(), &period, basis)
+            }
+            _ => Ok(()),
         }
     }
     pub(crate) fn tenant_idle(&self) -> bool {

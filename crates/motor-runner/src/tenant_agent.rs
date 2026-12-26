@@ -655,6 +655,7 @@ fn initialize_tenant(request: TenantAgentRequest) -> io::Result<()> {
     let TenantAgentRequest::AttachTenant {
         generation,
         forked,
+        host_boot_id,
         unix_ms,
         seed,
         address,
@@ -702,6 +703,9 @@ fn initialize_tenant(request: TenantAgentRequest) -> io::Result<()> {
         generation,
         forked,
     )?;
+    if let Some(boot) = host_boot_id {
+        fs::write(crate::engine::HOST_BOOT_ID, boot)?;
+    }
     layout.runner.remove_stale_socket("runner.sock")?;
     let image_cargo = PathBuf::from(
         std::env::var_os("CARGO_HOME")

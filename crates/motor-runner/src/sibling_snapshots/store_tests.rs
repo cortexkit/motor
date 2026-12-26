@@ -1161,11 +1161,16 @@ fn snapshots_passed_on_by_an_orderly_end_are_neither_checked_nor_lost_as_predece
         .unwrap();
     set_mtime(&kept.join("kept"), old_time(1_100_000_000));
     let state = f.config.state_dir();
-    crate::clean_end::leave(&state, &store.period(&f.config).unwrap()).unwrap();
+    let basis = crate::clean_end::Basis {
+        host_boot: "server-boot".into(),
+        last_job: None,
+    };
+    let period = store.period(&f.config).unwrap();
+    crate::clean_end::leave(&state, &period, basis.clone()).unwrap();
 
     f.config.boot_id_override = Some("boot-three".into());
     let (mut store, copies) = copying_store();
-    store.passed_on = crate::clean_end::take(&state).unwrap();
+    store.passed_on = crate::clean_end::take(&state, Some(&basis)).unwrap();
     // Damage that only a check would find shows that there was none.
     empty_git_objects(&old);
     let work = CheckoutWorkCapture::begin(&f.config.sibling_snapshots_dir());
@@ -1191,7 +1196,7 @@ fn snapshots_passed_on_by_an_orderly_end_are_neither_checked_nor_lost_as_predece
     // Without a mark, everything from before is checked.
     f.config.boot_id_override = Some("boot-four".into());
     let (mut store, copies) = copying_store();
-    store.passed_on = crate::clean_end::take(&state).unwrap();
+    store.passed_on = crate::clean_end::take(&state, Some(&basis)).unwrap();
     empty_git_objects(&kept);
     f.resolve(&store, &f.key(&second, &second), &second_tree)
         .unwrap();

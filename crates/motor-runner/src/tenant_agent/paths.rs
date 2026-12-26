@@ -445,11 +445,18 @@ mod job_layout_tests {
     fn a_recovery_forgets_what_an_orderly_end_left() {
         let (_scratch, root) = tenant_root("motor-recovery-clean-end");
         let layout = prepare_disk_layout(&root, uid()).unwrap();
-        crate::clean_end::leave(layout.runner.path(), "period").unwrap();
+        let basis = crate::clean_end::Basis {
+            host_boot: "boot".into(),
+            last_job: None,
+        };
+        crate::clean_end::leave(layout.runner.path(), "period", basis.clone()).unwrap();
         // Starting a job's machine leaves it for the runner to take.
         layout.clear_execution_history().unwrap();
         layout.forget_clean_end().unwrap();
-        assert_eq!(crate::clean_end::take(layout.runner.path()).unwrap(), None);
+        assert_eq!(
+            crate::clean_end::take(layout.runner.path(), Some(&basis)).unwrap(),
+            None
+        );
     }
 
     #[test]

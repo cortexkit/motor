@@ -12,7 +12,10 @@ const CLONE_DIRECTORY: &str = ".motor-clone";
 ///
 /// The marks are files in the runner's state. A checkout is marked before its
 /// first change and until its last one, so nobody has to notice that a machine
-/// or a runner went down in between.
+/// or a runner went down in between. For a job's own machine this covers the end
+/// of that machine, not of the server it runs on: the server can lose the mark
+/// together with other data it hadn't written to its disk yet. The next
+/// preparation compares the checkout with the snapshot in any case.
 impl Trees {
     fn interrupted_mark(&self, checkout: &Path) -> PathBuf {
         self.state
@@ -31,8 +34,8 @@ impl Trees {
         let mut file = fs::File::create(&mark)?;
         file.write_all(checkout.to_string_lossy().as_bytes())?;
         file.sync_all()?;
-        // Without this the file can be missing after a power loss, although its
-        // contents were flushed.
+        // Without this the file can be missing after this machine went down,
+        // although its contents were flushed.
         crate::filesystem::sync_directory(directory)
     }
 
@@ -99,8 +102,8 @@ pub(crate) struct Changes<'a> {
     /// The checkout holds the requested files, so the next preparation can
     /// continue from it even if a later step fails.
     pub(super) usable: bool,
-    /// Write everything to disk before the mark goes. Without it, files that
-    /// only the memory of a machine held are lost with that machine.
+    /// Write everything to the machine's disk before the mark goes. Without it,
+    /// files that only the memory of a job's machine held are lost with it.
     pub(crate) flush: bool,
 }
 

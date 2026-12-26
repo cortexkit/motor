@@ -374,6 +374,11 @@ pub enum TenantAgentRequest {
         recovery_required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         forked: bool,
+        /// Names the current boot of the server. What a guest flushes to its
+        /// disk survives the guest but not a crash of the server, so the guest
+        /// trusts what an earlier one left only within the same boot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_boot_id: Option<String>,
         unix_ms: u64,
         seed: String,
         address: String,
@@ -415,7 +420,7 @@ mod attach_tenant_tests {
     use super::*;
 
     #[test]
-    fn forked_is_additive_and_omitted_unless_true() {
+    fn forked_and_the_server_boot_are_additive_and_omitted_at_their_defaults() {
         let legacy = serde_json::json!({
             "op": "attach_tenant", "generation": 1, "unix_ms": 2,
             "seed": "seed", "address": "10.200.1.2/30", "gateway": "10.200.1.1",
@@ -438,6 +443,14 @@ mod attach_tenant_tests {
             serde_json::from_value::<TenantAgentRequest>(expected).unwrap(),
             request
         );
+        let mut booted = legacy.clone();
+        booted["host_boot_id"] = "boot".into();
+        let request: TenantAgentRequest = serde_json::from_value(booted.clone()).unwrap();
+        assert!(matches!(
+            &request,
+            TenantAgentRequest::AttachTenant { host_boot_id: Some(id), .. } if id == "boot"
+        ));
+        assert_eq!(serde_json::to_value(request).unwrap(), booted);
         let mut explicit_false = legacy.clone();
         explicit_false["forked"] = false.into();
         let request: TenantAgentRequest = serde_json::from_value(explicit_false).unwrap();

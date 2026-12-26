@@ -17,11 +17,13 @@ fn job_config(f: &Fixture) -> Config {
 #[test]
 fn only_an_orderly_end_passes_the_period_of_the_snapshots_on() {
     let f = Fixture::new();
-    let open = |boot: &str| {
+    let open_on = |server_boot: Option<&str>, boot: &str| {
         let mut config = job_config(&f);
         config.boot_id_override = Some(boot.into());
-        Runner::open(config).unwrap()
+        config.host_boot_id_override = server_boot.map(Into::into);
+        reopen(config)
     };
+    let open = |boot: &str| open_on(Some("server"), boot);
     let passed_on = |runner: &Runner| runner.core.snapshots.passed_on.clone();
     let first = open("one");
     assert_eq!(passed_on(&first), None);
@@ -35,7 +37,21 @@ fn only_an_orderly_end_passes_the_period_of_the_snapshots_on() {
     assert_eq!(passed_on(&third).as_deref(), Some("one"));
     // This machine crashes: it leaves nothing.
     drop(third);
-    assert_eq!(passed_on(&open("four")), None);
+    let fourth = open("four");
+    assert_eq!(passed_on(&fourth), None);
+    // The server may lose what this one flushes when it goes down itself.
+    fourth.leave_clean_end().unwrap();
+    drop(fourth);
+    let fifth = open_on(Some("server after a restart"), "five");
+    assert_eq!(passed_on(&fifth), None);
+    // An older server agent doesn't say which boot it is.
+    fifth.leave_clean_end().unwrap();
+    drop(fifth);
+    let sixth = open_on(None, "six");
+    assert_eq!(passed_on(&sixth), None);
+    sixth.leave_clean_end().unwrap();
+    drop(sixth);
+    assert_eq!(passed_on(&open("seven")), None);
 }
 
 #[test]
