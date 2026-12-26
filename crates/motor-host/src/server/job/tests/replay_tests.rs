@@ -2163,6 +2163,86 @@ fn a_usage_report_dropped_by_an_earlier_version_ends_at_the_first_start() {
     }
 }
 
+/// A delivered job with a stored start and one line of output that this host
+/// process has not opened yet.
+fn stored_replay(runtime: &Arc<Runtime>, storage: &Storage, job: &str, workspace: u8) {
+    let mut claims = claims(job);
+    claims.workspace_key_hash = Some(motor_lease::base64url(&[workspace; 32]));
+    let id = claim(runtime, &claims);
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.begin_job_boot_at(job, unix_ms()).unwrap().unwrap();
+        host.job_runner_hello(job).unwrap();
+        host.delivered(id).unwrap();
+    }
+    let mut store = crate::replay::Store::open(storage.root.path(), job).unwrap();
+    let started = json!({"type":"started","seq":0,"job_id":job});
+    store
+        .append(&bytes(&serde_json::to_vec(&started).unwrap()))
+        .unwrap();
+    store.append(&records()[1]).unwrap();
+}
+
+#[test]
+fn opening_one_replay_holds_up_no_other_job_and_its_deletion_waits_for_it() {
+    use std::sync::mpsc::channel;
+    let (runtime, _, storage) = fixture();
+    const JOB3: &str = "00000000-0000-7000-8000-000000000003";
+    for (job, workspace) in [(JOB, 5), (JOB2, 6), (JOB3, 7)] {
+        stored_replay(&runtime, &storage, job, workspace);
+    }
+    runtime.job_stream(JOB3).unwrap();
+    let (entered, arrived) = channel();
+    let (go_on, release) = channel::<()>();
+    let (entered, release) = (Mutex::new(entered), Mutex::new(release));
+    *runtime.on_replay_open.lock().unwrap() = Some(Arc::new(move |job: &str| {
+        if job == JOB {
+            entered.lock().unwrap().send(()).unwrap();
+            let _ = release.lock().unwrap().recv();
+        }
+    }));
+    let open = |job: &'static str| {
+        let runtime = runtime.clone();
+        let (sent, opened) = channel();
+        std::thread::spawn(move || {
+            let highest = runtime.job_stream(job).map(|_| {
+                let host = runtime.host.lock().unwrap();
+                host.snapshot.leases[job].highest_seq
+            });
+            let _ = sent.send(highest);
+        });
+        opened
+    };
+    let first = open(JOB);
+    arrived.recv_timeout(STUCK).unwrap();
+    for (job, what) in [(JOB3, "a lookup"), (JOB2, "an open")] {
+        let highest = open(job)
+            .recv_timeout(STUCK)
+            .unwrap_or_else(|_| panic!("{what} of another job waits for this open"));
+        assert_eq!(highest.unwrap(), 1);
+    }
+    // Both readers get what the one open read, and the deletion waits for it.
+    let second = open(JOB);
+    let r = runtime.clone();
+    let deletion = std::thread::spawn(move || r.erase_closed_job_replay(JOB));
+    assert!(first.try_recv().is_err());
+    assert!(!deletion.is_finished());
+    drop(go_on);
+    for reader in [first, second] {
+        assert_eq!(reader.recv_timeout(STUCK).unwrap().unwrap(), 1);
+    }
+    deletion.join().unwrap().unwrap();
+    assert!(arrived.try_recv().is_err(), "the replay was opened twice");
+    // The deleted replay stays deleted.
+    let late = runtime.job_stream(JOB).unwrap();
+    assert!(late.with_store(|_| Ok(())).is_err());
+    runtime.job_streams.lock().unwrap().remove(JOB);
+    let late = runtime.job_stream(JOB).unwrap();
+    assert!(late.with_store(|_| Ok(())).is_err());
+    assert!(!storage.root.path().join("replay").join(JOB).exists());
+    assert!(arrived.try_recv().is_err());
+}
+
 /// The jobs this process keeps an open replay, launch state or stop lock for.
 fn loaded_jobs(runtime: &Runtime) -> BTreeSet<String> {
     let mut jobs: BTreeSet<_> = runtime

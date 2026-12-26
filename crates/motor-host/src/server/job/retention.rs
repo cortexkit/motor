@@ -29,7 +29,8 @@ impl Runtime {
         };
         // Every user of an entry holds a clone of its `Arc`, taken under the
         // map's lock. So an entry only the map holds has no user, and none
-        // can appear while the lock is held.
+        // can appear while the lock is held. That is also why reading its
+        // store below, with the host locked, cannot wait for anyone.
         let mut nothing_to_expire = Vec::new();
         streams.retain(|job, stream| {
             if Arc::strong_count(stream) > 1 || !finished(job) {
@@ -158,15 +159,19 @@ impl Runtime {
 
     /// Deletes the replay of a job nobody is attached to. The caller syncs.
     fn unlink_fenced_replay(&self, job: &str) -> Result<()> {
-        let directory = {
-            // Opening a replay holds this map's lock from its check of the
-            // recorded completion until its files are read.
-            let streams = self.job_streams.lock().expect("job streams");
-            ensure!(!streams.contains_key(job), "job replay is open");
+        // Opening a replay holds this lock from its check of the recorded
+        // completion until the replay is in the map.
+        let directory = self.replay_opens.with(job, || -> Result<_> {
+            let open = self
+                .job_streams
+                .lock()
+                .expect("job streams")
+                .contains_key(job);
+            ensure!(!open, "job replay is open");
             let mut host = self.host.lock().expect("host lock");
             host.job_replay_closed(job, ReplayCompletion::Quarantined)?;
-            host.journal_directory()
-        };
+            Ok(host.journal_directory())
+        })?;
         match directory {
             Some(directory) => crate::replay::unlink(&directory, job),
             None => Ok(()),

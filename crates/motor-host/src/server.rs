@@ -223,6 +223,9 @@ fn log_refusal(stage: &'static str, reason: Refusal, check: &str, jti: Option<&s
     );
 }
 
+#[cfg(all(test, unix))]
+type ReplayOpenHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct Runtime {
     write_block_operation: Mutex<()>,
     #[cfg(unix)]
@@ -262,8 +265,16 @@ pub struct Runtime {
     recovery_work: Mutex<BTreeSet<String>>,
     #[cfg(unix)]
     job_balloon: Mutex<job::balloon::Controller>,
+    /// The open replays. Never held while one is read from the disk.
     #[cfg(unix)]
     job_streams: Mutex<BTreeMap<String, Arc<job::stream::Stream>>>,
+    /// Held while one job's replay is opened or deleted, so that a deletion
+    /// never overlaps an open and several readers share one open.
+    #[cfg(unix)]
+    replay_opens: job_locks::JobLocks,
+    /// Called with the job each time a stored replay is about to be read.
+    #[cfg(all(test, unix))]
+    on_replay_open: Mutex<Option<ReplayOpenHook>>,
     pub broker_endpoint: String,
     pub jwks_url: String,
     pub host_id: String,
@@ -548,6 +559,10 @@ impl Runtime {
             job_balloon: Mutex::new(Default::default()),
             #[cfg(unix)]
             job_streams: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
+            replay_opens: Default::default(),
+            #[cfg(all(test, unix))]
+            on_replay_open: Mutex::new(None),
             broker_endpoint,
             jwks_url,
             host_id,

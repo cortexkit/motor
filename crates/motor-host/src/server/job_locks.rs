@@ -12,12 +12,15 @@ use std::sync::{Arc, Mutex, TryLockError};
 /// 1. `Runtime::job_stops`, the lock of the job being stopped
 /// 2. `Runtime::exit_work`, for a VM's exit report
 /// 3. `Runtime::vm_releases`, for the helper's stop of a VM
-/// 4. the store of the job's replay (`Stream::store`)
-/// 5. the host state (`Runtime::host`)
+/// 4. `Runtime::replay_opens`, for opening or deleting a job's stored replay
+/// 5. the store of the job's open replay (`Stream::store`)
+/// 6. the host state (`Runtime::host`)
 ///
 /// The sets and maps that only remember something, such as
 /// `Runtime::helper_stopped_jobs`, are held for one lookup or change and may be
-/// locked at any point.
+/// locked at any point. `Runtime::job_streams` is the exception: dropping the
+/// replays of finished jobs reads the host state while it holds that map, so
+/// never lock the map while holding the host state.
 #[derive(Default)]
 pub(super) struct JobLocks(Mutex<BTreeMap<String, Arc<Mutex<()>>>>);
 

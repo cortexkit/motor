@@ -242,11 +242,20 @@ impl Stream {
 
 impl Runtime {
     pub(crate) fn erase_closed_job_replay(&self, job: &str) -> Result<()> {
-        // Serialize with job_stream's open and with existing readers and
-        // writers. Stream operations take the store lock before the host lock.
-        let streams = self.job_streams.lock().expect("job streams");
-        let stream = streams.get(job);
-        let mut store = stream.map(|stream| stream.store.lock().expect("replay store"));
+        // Under this lock no reader can be opening the replay, and none opens
+        // it later: the quarantine below is saved before the lock is given up.
+        self.replay_opens
+            .with(job, || self.erase_unopened_job_replay(job))
+    }
+
+    /// The caller holds the job's `replay_opens` lock.
+    fn erase_unopened_job_replay(&self, job: &str) -> Result<()> {
+        let stream = self.loaded_job_stream(job);
+        // Existing readers and writers of an open replay wait here, or find it
+        // closed.
+        let mut store = stream
+            .as_ref()
+            .map(|stream| stream.store.lock().expect("replay store"));
         let mut host = self.host.lock().expect("host lock");
         // If deletion is interrupted, the durable quarantine prevents Attach
         // from reopening a partial store; the removal worker can retry it.
@@ -254,7 +263,7 @@ impl Runtime {
         if let Some(store) = store.as_deref_mut() {
             *store = Err("closed account replay expired".into());
         }
-        if let Some(stream) = stream {
+        if let Some(stream) = &stream {
             stream.store_changed.send_replace(());
         }
         if let Some(directory) = host.journal_directory() {
@@ -263,11 +272,32 @@ impl Runtime {
         Ok(())
     }
 
+    fn loaded_job_stream(&self, job: &str) -> Option<Arc<Stream>> {
+        self.job_streams
+            .lock()
+            .expect("job streams")
+            .get(job)
+            .cloned()
+    }
+
+    /// The job's replay, opened from the disk if no one has it open. That reads
+    /// all of its stored output, so an async task must call this through
+    /// `spawn_blocking`. Readers of other jobs do not wait for it.
     pub(super) fn job_stream(&self, job: &str) -> Result<Arc<Stream>> {
-        let mut streams = self.job_streams.lock().expect("job streams");
-        if let Some(stream) = streams.get(job) {
-            return Ok(stream.clone());
+        if let Some(stream) = self.loaded_job_stream(job) {
+            return Ok(stream);
         }
+        self.replay_opens.with(job, || {
+            // Another reader may have opened it while this one waited.
+            match self.loaded_job_stream(job) {
+                Some(stream) => Ok(stream),
+                None => self.open_job_stream(job),
+            }
+        })
+    }
+
+    /// The caller holds the job's `replay_opens` lock.
+    fn open_job_stream(&self, job: &str) -> Result<Arc<Stream>> {
         let directory = self
             .host
             .lock()
@@ -286,6 +316,13 @@ impl Runtime {
         let store = (if quarantined {
             Err(anyhow::anyhow!("job replay is durably quarantined"))
         } else {
+            #[cfg(test)]
+            {
+                let hook = self.on_replay_open.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(job);
+                }
+            }
             Store::open(&directory, job)
         })
         .and_then(|mut store| {
@@ -355,7 +392,10 @@ impl Runtime {
             #[cfg(test)]
             crash: AtomicBool::new(false),
         });
-        streams.insert(job.to_owned(), stream.clone());
+        self.job_streams
+            .lock()
+            .expect("job streams")
+            .insert(job.to_owned(), stream.clone());
         Ok(stream)
     }
 
@@ -1228,7 +1268,14 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
     mut attached: bool,
     progress: &mut ReplayProgress,
 ) -> Result<ConnectionEnd> {
-    let stream = runtime.job_stream(&claims.jti)?;
+    let stream = match runtime.loaded_job_stream(&claims.jti) {
+        Some(stream) => stream,
+        None => {
+            let runtime = runtime.clone();
+            let job = claims.jti.clone();
+            tokio::task::spawn_blocking(move || runtime.job_stream(&job)).await??
+        }
+    };
     // Subscribing starts after the latest heartbeat: only a new runner frame
     // can describe the queue state of this caller's live attachment.
     let mut heartbeats = stream.runner_heartbeat.subscribe();
