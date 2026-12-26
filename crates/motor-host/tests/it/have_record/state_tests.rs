@@ -115,7 +115,7 @@ async fn report_and_sequence_commit_together_and_invalidation_fences_late_report
 
 #[tokio::test]
 async fn a_cut_upload_forgets_the_disk_only_if_its_job_may_have_touched_it() {
-    for touched in ["no", "vm", "copy"] {
+    for touched in ["no", "vm", "unrecorded copy", "recorded copy"] {
         let mut f = Fixture::new();
         f.seed(&f.base.clone());
         let c = f.claims();
@@ -124,10 +124,11 @@ async fn a_cut_upload_forgets_the_disk_only_if_its_job_may_have_touched_it() {
             host.claim(c.clone(), unix_ms()).unwrap();
             match touched {
                 "vm" => drop(host.begin_job_boot(&c.jti).unwrap().unwrap()),
-                "copy" => {
+                "unrecorded copy" | "recorded copy" => {
                     let disk_id = host.snapshot.per_job.executions[&c.jti].disk_id.clone();
-                    let disk = host.snapshot.per_job.disks.get_mut(&disk_id);
-                    disk.unwrap().forked = true;
+                    let disk = host.snapshot.per_job.disks.get_mut(&disk_id).unwrap();
+                    disk.forked = true;
+                    disk.forked_from = (touched == "recorded copy").then(|| "donor".into());
                 }
                 _ => {}
             }
@@ -143,7 +144,7 @@ async fn a_cut_upload_forgets_the_disk_only_if_its_job_may_have_touched_it() {
             .job_refused(&c.jti, refusal, unix_ms())
             .unwrap();
         reopen(&f);
-        if touched == "no" {
+        if ["no", "recorded copy"].contains(&touched) {
             assert_eq!(f.held(&c.jti), before);
         } else {
             assert!(f.held(&c.jti).is_empty(), "{touched}");

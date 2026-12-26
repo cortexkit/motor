@@ -27,8 +27,9 @@ pub(crate) fn invalidate(snapshot: &mut super::super::Snapshot, job: &str) {
 
 /// Whether this job can have changed its disk, or can know what it lacks. Only
 /// a VM can do either, and `boot_started` is saved before one is asked for. A
-/// disk that is or was being filled as a copy of another counts as changed
-/// until a VM has run on it.
+/// disk whose copy from another one was begun but never recorded as complete
+/// counts as changed too. A complete copy is trusted: the commits recorded for it
+/// are those of the disk it was copied from.
 fn may_have_touched_disk(snapshot: &super::super::Snapshot, job: &str) -> bool {
     snapshot
         .per_job
@@ -36,7 +37,8 @@ fn may_have_touched_disk(snapshot: &super::super::Snapshot, job: &str) -> bool {
         .get(job)
         .and_then(|execution| {
             let disk = snapshot.per_job.disks.get(&execution.disk_id)?;
-            Some(execution.boot_started || disk.forked)
+            let unrecorded_copy = disk.forked && disk.forked_from.is_none();
+            Some(execution.boot_started || unrecorded_copy)
         })
         .unwrap_or(true)
 }
