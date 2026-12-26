@@ -1764,17 +1764,7 @@ impl Snapshots {
             // integration tips and snapshots), as far as we have them locally.
             // A reported commit is a bundle prerequisite only if git can walk
             // it here, so require its tree as well as the commit object.
-            let mut excluded = Vec::new();
-            for commit in held {
-                if git(
-                    snapshot.git_dir(),
-                    &["cat-file", "-e", &format!("{commit}^{{tree}}")],
-                )
-                .is_ok()
-                {
-                    excluded.push(commit.clone());
-                }
-            }
+            let excluded = readable_commits(snapshot.git_dir(), held)?;
             // The runner reports only the newest held commits, so a commit it
             // holds as an ancestor of a reported one is not listed: a default
             // branch tip behind a held snapshot, or a snapshot behind a held
@@ -1801,16 +1791,11 @@ impl Snapshots {
             }
             let path = self.spool.0.join(format!("bundle-{index}"));
             let mut parents = vec![snapshot.commit.clone()];
-            for commit in &excluded {
-                if git(
-                    snapshot.git_dir(),
-                    &["merge-base", "--is-ancestor", commit, &snapshot.commit],
-                )
-                .is_err()
-                {
-                    parents.push(commit.clone());
-                }
-            }
+            parents.extend(outside_history(
+                snapshot.git_dir(),
+                &excluded,
+                &snapshot.commit,
+            )?);
             if parents.len() > 1 {
                 // Dirty snapshots are siblings parented on HEAD, not on each
                 // other. Git's negative revision walk does not prune unchanged
@@ -1917,6 +1902,64 @@ impl Snapshots {
         )?;
         Ok((workspace, dependencies, upload))
     }
+}
+
+/// Those of `commits` that Git can read here together with their trees. One
+/// process checks them all, because a runner can report thousands.
+fn readable_commits(git_dir: &Path, commits: &[String]) -> io::Result<Vec<String>> {
+    // The IDs come from the runner, and each must stay one line of input.
+    let commits: Vec<_> = commits
+        .iter()
+        .filter(|commit| valid_dependency_commit(commit))
+        .collect();
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query: String = commits
+        .iter()
+        .map(|commit| format!("{commit}^{{tree}}\n"))
+        .collect();
+    let found = git_input(
+        command(git_dir).args(["cat-file", "--batch-check=%(objecttype)"]),
+        query.as_bytes(),
+    )?;
+    // If Git gives up on a damaged object, the commits without an answer count
+    // as unreadable, and the bundle only gets larger.
+    let found = String::from_utf8_lossy(&found.stdout);
+    Ok(commits
+        .into_iter()
+        .zip(found.lines())
+        .filter(|(_, found)| *found == "tree")
+        .map(|(commit, _)| commit.clone())
+        .collect())
+}
+
+/// Those of `commits` that are not in the history of `tip`.
+fn outside_history(git_dir: &Path, commits: &[String], tip: &str) -> io::Result<Vec<String>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query: String = commits
+        .iter()
+        .map(|commit| format!("{commit}\n"))
+        .chain([format!("^{tip}\n")])
+        .collect();
+    let listed = git_input(
+        command(git_dir).args(["rev-list", "--stdin"]),
+        query.as_bytes(),
+    )?;
+    // Git can't walk a history with a gap. Taking a commit for an outside one
+    // does no harm: it becomes one more parent of a commit made for the transfer.
+    if !listed.status.success() {
+        return Ok(commits.to_vec());
+    }
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let outside: BTreeSet<_> = listed.lines().collect();
+    Ok(commits
+        .iter()
+        .filter(|commit| outside.contains(commit.as_str()))
+        .cloned()
+        .collect())
 }
 
 /// Ancestors offered in a Have frame: every one of the newest
@@ -4413,6 +4456,86 @@ mod tests {
     /// checkout and reports only that newest commit, not the default branch
     /// tip behind it. Nothing is missing, so no bundle is sent; `git bundle
     /// create` would otherwise refuse the empty bundle and fail the job.
+    #[test]
+    fn many_held_commits_cost_no_more_git_processes_and_give_the_same_bundle() {
+        let (scratch, checkout, spool, first) = repository();
+        let mut chain = vec![first];
+        for i in 0..5 {
+            fs::write(checkout.join("source.txt"), format!("{i}\n")).unwrap();
+            let next = prepare_commit(&checkout, chain.last().unwrap());
+            git(&checkout, &["reset", "--hard", &next]).unwrap();
+            chain.push(next);
+        }
+        // An earlier snapshot of uncommitted edits: beside today's one, not
+        // behind it.
+        // Too random to become small by packing.
+        let large: Vec<u8> = (0..1000_u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .collect();
+        fs::write(checkout.join("large"), large).unwrap();
+        let earlier = snapshot(&checkout, "test".into(), &spool, 7, false).unwrap();
+        fs::write(checkout.join("source.txt"), "edited\n").unwrap();
+        let snapshots = build_snapshots(&checkout, &checkout, &spool);
+        let mut answer = held(
+            &snapshots.main.repository,
+            &[chain[4].as_str(), earlier.commit.as_str()],
+        );
+        let bundle = |held: &RepositoryCandidates| {
+            snapshots.spool.clear_bundles().unwrap();
+            let before = GIT_COMMANDS.get();
+            let bundles = snapshots
+                .bundle(Uuid::now_v7(), std::slice::from_ref(held), true)
+                .unwrap();
+            assert_eq!(bundles.len(), 1);
+            (
+                GIT_COMMANDS.get() - before,
+                prerequisites(&snapshots.spool.0.join("bundle-0")),
+            )
+        };
+        let few = bundle(&answer);
+        // Commits this checkout doesn't have, one that is no ID, and more history.
+        answer
+            .commits
+            .extend((0..100).map(|i| format!("{i:040x}")).chain(["HEAD".into()]));
+        answer.commits.extend(chain[..4].iter().cloned());
+        let many = bundle(&answer);
+        assert_eq!(many.0, few.0);
+        assert!(few.1.contains(&earlier.commit), "{few:?}");
+        assert!(many.1.contains(&earlier.commit), "{many:?}");
+
+        let mirror = scratch.join("mirror");
+        fs::create_dir_all(&mirror).unwrap();
+        git(&mirror, &["init", "--bare", "-q"]).unwrap();
+        for (i, commit) in [&chain[4], &earlier.commit].into_iter().enumerate() {
+            let reference = format!("refs/heads/held-{i}");
+            git(&checkout, &["update-ref", &reference, commit]).unwrap();
+            let refspec = format!("{reference}:{reference}");
+            git(&mirror, &["fetch", text(&checkout).unwrap(), &refspec]).unwrap();
+        }
+        let path = snapshots.spool.0.join("bundle-0");
+        assert!(
+            fs::metadata(&path).unwrap().len() < 5_000,
+            "the large file is on the runner already"
+        );
+        git(
+            &mirror,
+            &[
+                "fetch",
+                text(&path).unwrap(),
+                "refs/ck-motor/*:refs/ck-motor/*",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            git(
+                &mirror,
+                &["rev-parse", &format!("{}^{{tree}}", snapshots.main.commit)]
+            )
+            .unwrap(),
+            snapshots.main.tree_hash
+        );
+    }
+
     #[test]
     fn no_bundle_when_runner_holds_a_snapshot_with_the_tip_behind_it() {
         let (scratch, checkout, spool, head) = repository();
