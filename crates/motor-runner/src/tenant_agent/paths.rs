@@ -289,7 +289,7 @@ pub(super) fn prepare_disk_layout(tenant: &Path, owner: u32) -> io::Result<DiskL
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use cortexkit_test_support::ScratchDir;
     use std::os::unix::{
@@ -315,7 +315,7 @@ mod tests {
     /// ACL. Scratch space can carry a group-writable default ACL (the build
     /// server's /srv/build/tmp does), which new directories would inherit and
     /// which the ownership checks rightly refuse.
-    fn tenant_root(name: &str) -> (ScratchDir, PathBuf) {
+    pub(in crate::tenant_agent) fn tenant_root(name: &str) -> (ScratchDir, PathBuf) {
         let scratch = ScratchDir::new(name);
         let root = scratch.join("tenant");
         fs::create_dir(&root).unwrap();
@@ -439,24 +439,6 @@ mod job_layout_tests {
         let root = scratch.join("tenant");
         fs::create_dir(&root).unwrap();
         (scratch, root)
-    }
-
-    #[test]
-    fn a_recovery_forgets_what_an_orderly_end_left() {
-        let (_scratch, root) = tenant_root("motor-recovery-clean-end");
-        let layout = prepare_disk_layout(&root, uid()).unwrap();
-        let basis = crate::clean_end::Basis {
-            host_boot: "boot".into(),
-            last_job: None,
-        };
-        crate::clean_end::leave(layout.runner.path(), "period", basis.clone()).unwrap();
-        // Starting a job's machine leaves it for the runner to take.
-        layout.clear_execution_history().unwrap();
-        layout.forget_clean_end().unwrap();
-        assert_eq!(
-            crate::clean_end::take(layout.runner.path(), Some(&basis)).unwrap(),
-            None
-        );
     }
 
     #[test]

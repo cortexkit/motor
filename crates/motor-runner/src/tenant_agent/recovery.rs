@@ -18,7 +18,11 @@ pub(super) fn run(budget_ms: u64) -> io::Result<Value> {
     let deadline = recovery_deadline(Instant::now(), budget_ms);
     fs::create_dir_all("/tenant")?;
     paths::Directory::absolute(Path::new("/tenant"), 0)?;
-    let outcome = recover_disk(&mut GuestDisk { deadline })?;
+    let outcome = recover_disk(&mut GuestDisk {
+        deadline,
+        mount: PathBuf::from("/tenant"),
+        owner: 0,
+    })?;
     let report = json!({"ok":true,"recovery":outcome});
     fs::write(marker, serde_json::to_vec(&report)?)?;
     Ok(report)
@@ -33,6 +37,9 @@ trait Disk {
 
 struct GuestDisk {
     deadline: Instant,
+    mount: PathBuf,
+    /// The account that owns the runner's folders on the disk.
+    owner: u32,
 }
 impl Disk for GuestDisk {
     fn command(&mut self, program: &str, args: &[&str]) -> io::Result<()> {
@@ -45,7 +52,7 @@ impl Disk for GuestDisk {
         check_tenant_stores(self.deadline)
     }
     fn cleanup(&mut self) -> io::Result<()> {
-        let layout = paths::prepare_disk_layout(Path::new("/tenant"), 0)?;
+        let layout = paths::prepare_disk_layout(&self.mount, self.owner)?;
         layout.forget_clean_end()?;
         layout.clear_execution_history()
     }
@@ -163,6 +170,30 @@ mod tests {
                 path == "reformatted"
             );
         }
+    }
+
+    #[test]
+    fn a_recovery_forgets_what_an_orderly_end_left() {
+        let (_scratch, root) = paths::tests::tenant_root("motor-recovery-clean-end");
+        let owner = unsafe { libc::geteuid() };
+        let state = paths::prepare_disk_layout(&root, owner)
+            .unwrap()
+            .runner
+            .path()
+            .to_owned();
+        let basis = crate::clean_end::Basis {
+            host_boot: "boot".into(),
+            last_job: None,
+        };
+        crate::clean_end::leave(&state, "period", basis.clone()).unwrap();
+        GuestDisk {
+            deadline: Instant::now(),
+            mount: root,
+            owner,
+        }
+        .cleanup()
+        .unwrap();
+        assert_eq!(crate::clean_end::take(&state, Some(&basis)).unwrap(), None);
     }
 
     #[test]

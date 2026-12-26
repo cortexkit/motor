@@ -341,9 +341,22 @@ async fn a_checkout_whose_preparation_died_with_the_machine_is_started_anew() {
     let core = trees.clone();
     let path = checkout.clone();
     config.long_work = Some(Arc::new(move |label| {
-        if label == "checkout_populated" {
-            let core = core.lock().unwrap().upgrade().unwrap();
-            seen.lock().unwrap().push(core.trees.is_interrupted(&path));
+        if label != "checkout_populated" {
+            return;
+        }
+        let core = core.lock().unwrap().upgrade().unwrap();
+        let marked = core.trees.is_interrupted(&path);
+        let preparations = {
+            let mut seen = seen.lock().unwrap();
+            seen.push(marked);
+            seen.len()
+        };
+        if preparations == 2 {
+            // What `git checkout` leaves that ends in the middle. The panic then
+            // ends the preparation without any of its own cleanup.
+            fs::write(path.join(".git/index.lock"), "").unwrap();
+            fs::remove_file(path.join(".git/HEAD")).unwrap();
+            panic!("injected end of the preparation");
         }
     }));
     let runner = Runner::open(config.clone()).unwrap();
@@ -358,10 +371,18 @@ async fn a_checkout_whose_preparation_died_with_the_machine_is_started_anew() {
     assert_eq!(*marked.lock().unwrap(), [true]);
     assert!(!runner.core.trees.is_interrupted(&checkout));
 
-    // What a preparation leaves that ends in the middle of `git checkout`.
-    runner.core.trees.mark_interrupted(&checkout).unwrap();
-    fs::write(checkout.join(".git/index.lock"), "").unwrap();
-    fs::remove_file(checkout.join(".git/HEAD")).unwrap();
+    let (killed, bytes) = f.run("true");
+    f.submit(&runner, &killed, &bytes);
+    runner.tick().unwrap();
+    until(|| {
+        let inner = runner.core.inner.lock().unwrap();
+        marked.lock().unwrap().len() == 2 && inner.starting.is_empty()
+    })
+    .await;
+    assert_eq!(*marked.lock().unwrap(), [true, true]);
+    assert!(runner.core.trees.is_interrupted(&checkout));
+    // The job is back in the queue. Only the next one matters here.
+    runner.cancel(killed.job_id).unwrap();
     until(|| runner.service_stop_blockers().is_empty()).await;
     drop(runner);
 

@@ -178,7 +178,7 @@ and after a recovery of the disk, snapshots are checked as described above. Test
 `a_job_vm_learns_the_boot_of_its_server_if_that_is_known`
 (`crates/motor-host/src/jobs.rs`),
 `a_recovery_forgets_what_an_orderly_end_left`
-(`crates/motor-runner/src/tenant_agent/paths.rs`).
+(`crates/motor-runner/src/tenant_agent/recovery.rs`).
 
 3.3. A job's files are created with umask `022`, whatever the runner's umask.
 Tests: `isolated_job_uses_022_umask_and_creates_755_directories_under_loose_parent`,
@@ -207,13 +207,15 @@ checkout repairs it. A runner without root access first gives itself access to
 the whole checkout. A root runner doesn't need that: it skips the step if the
 last machine of the disk left a valid mark (3.2.1), which it does only after
 undoing every source seal it knows of. A checkout whose last preparation didn't
-finish always gets the step, because a seal without a record may be the reason. The runner never relies on anything the job
-reports. The job account then gets access to the source and installed packages.
+finish always gets the step, because a seal without a record may be the reason.
+The runner never relies on anything the job reports. The job account then gets access to the source and installed packages.
 In a build folder it already owns, the runner reads the tree once and changes
 only files the job doesn't own and directories that others could write. Tests:
 `only_root_after_an_orderly_end_needs_no_walk_and_only_for_one_job`
 (`crates/motor-runner/src/tests/tenant_per_job.rs`),
-`a_target_the_job_owns_is_read_once_and_only_what_differs_is_changed`
+`a_target_the_job_owns_is_read_once_and_only_what_differs_is_changed`,
+`what_the_runner_wrote_into_a_target_goes_to_the_job` and the operator-only
+`isolated_a_target_with_runner_files_is_repaired_and_then_left_alone`
 (`crates/motor-runner/src/isolation/target.rs`).
 
 3.5. `/etc/hosts` contains `localhost` and IPv6 loopback names, plus the names
