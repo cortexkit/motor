@@ -205,13 +205,14 @@ under `$TMPDIR`, and `GIT_ALTERNATE_OBJECT_DIRECTORIES` to the repository's
 3.4.2. A job can take access to its files away, so the next preparation of the
 checkout repairs it. A runner without root access first gives itself access to
 the whole checkout. A root runner doesn't need that: it skips the step if the
-last machine of the disk ended in an orderly way (3.2.1), which also proves that
-no source file is still sealed. The runner never relies on anything the job
+last machine of the disk left a valid mark (3.2.1), which it does only after
+undoing every source seal it knows of. A checkout whose last preparation didn't
+finish always gets the step, because a seal without a record may be the reason. The runner never relies on anything the job
 reports. The job account then gets access to the source and installed packages.
 In a build folder it already owns, the runner reads the tree once and changes
 only files the job doesn't own and directories that others could write. Tests:
 `only_root_after_an_orderly_end_needs_no_walk_and_only_for_one_job`
-(`crates/motor-runner/src/source_seal/recovery.rs`),
+(`crates/motor-runner/src/tests/tenant_per_job.rs`),
 `a_target_the_job_owns_is_read_once_and_only_what_differs_is_changed`
 (`crates/motor-runner/src/isolation/target.rs`).
 

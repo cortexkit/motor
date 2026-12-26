@@ -696,7 +696,8 @@ impl Backend for HostBackend {
         #[cfg(target_os = "linux")]
         if config.isolate_jobs && path.exists() {
             crate::setup_log::phase("restore workspace access", || {
-                crate::source_seal::recovery::restore_access(config, &path, || {
+                let interrupted = trees.is_interrupted(&path);
+                crate::source_seal::recovery::restore_access(config, &path, interrupted, || {
                     crate::isolation::restore_runner_access(&path)
                 })
             })

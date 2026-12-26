@@ -57,9 +57,22 @@ fn orphan_recovery_enabled(config: &Config) -> bool {
 pub(crate) fn restore_access(
     config: &Config,
     path: &Path,
+    interrupted: bool,
     restore: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
-    if access_is_certain(unsafe { libc::geteuid() } == 0, &config.disk_left_clean) {
+    let root = unsafe { libc::geteuid() } == 0;
+    restore_access_as(root, config, path, interrupted, restore)
+}
+
+/// [`restore_access`] for a runner that is or isn't root.
+pub(crate) fn restore_access_as(
+    root: bool,
+    config: &Config,
+    path: &Path,
+    interrupted: bool,
+    restore: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    if access_is_certain(root, interrupted, &config.disk_left_clean) {
         return Ok(());
     }
     restore_or_recover(orphan_recovery_enabled(config), restore, || {
@@ -70,11 +83,20 @@ pub(crate) fn restore_access(
 /// Whether the runner can use every file of the checkout as it is. The modes a
 /// job left behind don't matter to root, and the job gets its access granted
 /// again later in any case. What could stop root is a file that is still sealed.
-/// The runner knows that there is none if the last machine of this disk ended in
-/// an orderly way, because it leaves no `clean_end` mark before all seals are
-/// gone. This holds until the first job of this machine is prepared.
-fn access_is_certain(root: bool, left_clean: &std::sync::atomic::AtomicBool) -> bool {
-    left_clean.swap(false, std::sync::atomic::Ordering::SeqCst) && root
+/// A machine that ends in an orderly way has undone all seals it knows of before
+/// it leaves its `clean_end` mark. That holds until the first job of this machine
+/// is prepared.
+///
+/// A seal without a record is unknown to that machine, for example because its
+/// job ended before anybody touched the checkout. Such a file makes the
+/// preparation fail and leaves the checkout interrupted, so an interrupted one
+/// always gets the full pass.
+fn access_is_certain(
+    root: bool,
+    interrupted: bool,
+    left_clean: &std::sync::atomic::AtomicBool,
+) -> bool {
+    left_clean.swap(false, std::sync::atomic::Ordering::SeqCst) && root && !interrupted
 }
 
 fn restore_or_recover(
@@ -225,20 +247,6 @@ mod tests {
             0,
             "clean checkout must not walk for orphan seals"
         );
-    }
-
-    #[test]
-    fn only_root_after_an_orderly_end_needs_no_walk_and_only_for_one_job() {
-        use std::sync::atomic::AtomicBool;
-        for (root, clean, certain) in [
-            (true, true, true),
-            (true, false, false),
-            (false, true, false),
-        ] {
-            let left_clean = AtomicBool::new(clean);
-            assert_eq!(access_is_certain(root, &left_clean), certain);
-            assert!(!access_is_certain(root, &left_clean));
-        }
     }
 
     #[test]

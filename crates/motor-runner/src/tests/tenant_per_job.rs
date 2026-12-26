@@ -54,6 +54,53 @@ fn only_an_orderly_end_passes_the_period_of_the_snapshots_on() {
     assert_eq!(passed_on(&open("seven")), None);
 }
 
+/// Opens runners as a job's machine does, over a disk whose last machine left a
+/// mark or didn't.
+#[test]
+#[cfg(target_os = "linux")]
+fn only_root_after_an_orderly_end_needs_no_walk_and_only_for_one_job() {
+    let f = Fixture::new();
+    let open = || {
+        let mut config = job_config(&f);
+        config.boot_id_override = Some("machine".into());
+        config.host_boot_id_override = Some("server".into());
+        reopen(config)
+    };
+    let walks = |runner: &Runner, root, interrupted| {
+        let walks = std::cell::Cell::new(0);
+        crate::source_seal::recovery::restore_access_as(
+            root,
+            runner.config(),
+            Path::new(&f.key),
+            interrupted,
+            || {
+                walks.set(walks.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        walks.get()
+    };
+    // Nothing is known about a disk without a mark.
+    let mut runner = open();
+    assert_eq!(walks(&runner, true, false), 1);
+    for (root, interrupted, expected) in [(true, false, 0), (true, true, 1), (false, false, 1)] {
+        runner.leave_clean_end().unwrap();
+        drop(runner);
+        runner = open();
+        assert_eq!(
+            walks(&runner, root, interrupted),
+            expected,
+            "root={root} interrupted={interrupted}"
+        );
+        // The mark speaks only for what the first job finds.
+        assert_eq!(walks(&runner, true, false), 1);
+    }
+    // This machine crashed: it left no mark.
+    drop(runner);
+    assert_eq!(walks(&open(), true, false), 1);
+}
+
 #[test]
 fn forked_marker_is_read_at_first_run_before_workspace_binding_and_only_once() {
     for forked in [false, true] {
