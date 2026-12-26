@@ -9,7 +9,7 @@ Install the runner first; see [runner-install.md](runner-install.md).
 
 ## Hosted servers: bounded drain before an update
 
-For `motor-host` and its tenant VM, normally empty the server with a bounded
+For `motor-host` and its Linux job VMs, normally empty the server with a bounded
 drain rather than immediately stopping fleet placement:
 
 ```sh

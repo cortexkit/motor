@@ -91,6 +91,8 @@ passing portable suite does not establish the boundaries they check.
 | `engine::tests::cancellation_deadline_and_drop_kill_even_term_ignoring_groups` | Real process groups on the build server | Server gate |
 | `serve_writes_its_tracing_events_to_stderr` (`motor-runner`, `tests/it`) | A real `serve` process | Server gate |
 | `motor-vm-helper --features linux-root-tests` and `linux-service-tests` | Root, systemd 254 or newer, cgroup v2, the Firecracker jailer | By hand; see [docs/linux-microvm.md](docs/linux-microvm.md) |
+| Linux job VM sandbox qualification | A dedicated root/KVM host and a verified job image | By hand; see [docs/linux-microvm.md](docs/linux-microvm.md#tests) |
+| Windows image and real-job qualification | A native Windows Hyper-V host | By hand; see [script/windows-runner/README.md](script/windows-runner/README.md) |
 | Real macOS daemon and vault integration | An installed CortexKit daemon and credential vault | Not in this repository |
 
 Operator lanes fail on a missing prerequisite instead of counting a skip as a

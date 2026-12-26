@@ -108,23 +108,15 @@ the original bytes. Test: `hello_without_started_capability_keeps_legacy_wire_by
 | Field | Meaning when set |
 | --- | --- |
 | `started: true` | The client accepts `started` records (section 6). |
-| `default_branch_tip: true` | The client distinguishes the default-branch fill tip from the submitted snapshot. The runner may use a nonempty integration tip for cache fills. Test: `hello_default_branch_tip_capability_is_additive`. |
+| `default_branch_tip` | Recognized for compatibility. Current peers omit it. |
 | `gate_jobs: true` | The peer understands `run.gate_job`; see [scheduling.md](scheduling.md#queue-order). Test: `gate_capability_and_mark_are_additive_motor_only_fields`. |
 | `sibling_paths: true` | The runner mounts sibling snapshots at any authorized workspace path, not only beside the repository root. Only snapshot-mode Linux runners advertise it; absence retains the neighbour rule for Run and Prepare. Tests: `hello_sibling_paths_capability_is_additive_and_defaults_false`, `sibling_paths_capability_tracks_snapshot_mode`. |
 | `dependency_deltas: true` | The runner accepts a Git dependency bundle with prerequisites when its mirror of the same URL already holds their checked history; see [snapshot-contents.md](snapshot-contents.md#7-history-transfer). Without it, a client sends every dependency bundle with its full history. Tests: `hello_dependency_deltas_capability_is_additive_and_defaults_false`, `users_runner_hello_matches_pre_mapping_bytes`, `image_hello_offers_dependency_deltas_to_every_client`. |
 | `platforms: ["windows"]` | The runner serves Windows jobs; see [windows-jobs.md](windows-jobs.md). Test: `windows_hello_advertises_explicit_platforms`. |
 
-Current `ck-motor` clients report a nonempty `run.integration_tip` or
-`prepare.integration_tip` only after confirming the local candidate against
-the configured origin's default branch, or reusing a bounded successful check.
-A mismatch or unavailable remote leaves that tip empty without refusing normal
-work. Tests: `current_client_root_and_linked_branch_fill_only_remote_confirmed_default_tip`,
-`current_client_unverified_default_tip_runs_without_fills`
-(`crates/motor-module/tests/it/compatibility.rs`). See
-[compile-cache.md](compile-cache.md#verifying-the-fill-tip) for verification,
-credentials, caching and the accepted origin-URL limit. This is a client policy,
-not a new wire field or a remote attestation; older clients that advertise this
-capability still need upgrading to enforce it.
+`run.integration_tip` and `prepare.integration_tip` remain readable for
+compatibility. Current clients do not send a nonempty tip and the runner does
+not use it.
 
 3.3. Unknown object fields in any frame are ignored. Test:
 `all_frame_and_reply_types_ignore_unknown_fields`.
@@ -238,7 +230,7 @@ not know, still proves no start. Test: `unknown_refusal_retains_the_before_start
 | `workspace_setup_failed` | Workspace setup or isolated-job launch failed, or persistence/output setup failed before the execution gate opened. |
 | `network_unsupported` | Outbound network was requested and is not available. |
 | `platform_unsupported` | The requested platform is not served. |
-| `lost_to_restart` | Runner recovery lost an unstarted foreground admission; internal interrupted background-fill history also uses this tag. |
+| `lost_to_restart` | Runner recovery lost an unstarted admission. |
 | `request_rejected` | The operation or parameters are not permitted: Windows Prepare or a direct run without an allowed timeout. |
 | `runner_authentication_failed` | Authentication to the broker or runner failed. |
 
@@ -265,7 +257,6 @@ Several diagnostic codes share an existing typed reason:
 | Code retained in detail | Typed wire reason | Produced when |
 | --- | --- | --- |
 | `transfer_stalled` | `transfer_interrupted` | An upload or fetch made no progress for 60 seconds, or a client withdrew an incomplete transfer with the private stalled-transfer marker. |
-| `windows_slot_busy` | `runner_full` | The host-wide Windows VM slot is held by another VM. |
 | `start_not_persisted` | `workspace_setup_failed` | Start persistence failed while the execution gate was still closed. |
 | `output_unavailable` | `workspace_setup_failed` | Output handles could not be acquired while the execution gate was still closed. |
 | `prepare_unsupported` | `request_rejected` | The Windows instance does not support Prepare. |
@@ -279,7 +270,6 @@ A release failure that may have opened the gate remains `outcome_unknown`, never
 before-start refusal. Tests: `upload_stall_bound_ignores_heartbeats_and_empty_chunks`,
 `fetch_timeout_refusal_is_typed_and_keeps_the_stall_code`,
 `stalled_withdrawal_keeps_private_intent_and_typed_terminal`,
-`windows_backend_slot_busy_comes_from_child_code_75_before_hello_deadline`,
 `started_write_failure_stops_and_reaps_unreleased_execution`,
 `output_handle_failure_stops_and_reaps_unreleased_execution`,
 `partial_release_failure_stops_and_reaps_without_no_start_claim`.
@@ -310,7 +300,7 @@ in rules 5.1 and 5.2. No new retry hints accompany these mappings.
 
 Older runners can still send reason strings such as `queue_wait_exceeded: ...`
 or `workspace_setup_failed: step: error`, or use the specific cause codes
-`transfer_stalled`, `windows_slot_busy`, `start_not_persisted` and
+`transfer_stalled`, `start_not_persisted` and
 `output_unavailable` as reasons. Decoders preserve these as unknown reasons
 rather than rejecting them. Do not match their human-text prefixes for execution
 or retry decisions. Test:
@@ -370,7 +360,7 @@ No hint accompanies a refusal that waiting cannot clear:
 | Refusal | Hint |
 | --- | --- |
 | `queue_wait_exceeded` with `waiting_on=demand exceeds capacity` (the job asks for more permits than the runner can ever grant) | Absent. |
-| Any other `queue_wait_exceeded` phase (behind a gate job, a cache fill, an older job, an upload, workspace setup) | Absent: no wait is known to end it. |
+| Any other `queue_wait_exceeded` phase (behind a gate job, an older job, an upload, workspace setup) | Absent: no wait is known to end it. |
 | `queue_wait_exceeded` when no job started in the last hour | Absent: there is no recent wait to report, and zero would read as "retry at once". |
 | A spill withdrawal (`withdraw {spill: true}` handed to hosted capacity, detail `spill_withdrawal: `) | Absent: the caller is never refused, so it never sees the record. |
 | Every other reason (disk full, draining's queued-job refusal, lost to restart, request rejected, platform or network unsupported) | Absent. |
@@ -515,7 +505,7 @@ changes it. Tests:
 `a_client_that_never_closes_is_released_at_the_drain_deadline_without_delivery`
 (`crates/motor-host/tests/it/transport.rs`).
 
-7.7. The tenant runner closes a job stream as soon as it has written the
+7.7. The guest runner closes a job stream as soon as it has written the
 terminal, without reading the client's later heartbeats. A slow client can
 still be far behind at that point, with the job's last output and the terminal
 queued between the runner and `motor-host`. When forwarding client bytes to the
@@ -526,7 +516,7 @@ the runner's stream ends. The relay ends there, not at the failed write, so
 the client still receives everything the runner wrote. Tests:
 `slow_client_receives_every_frame_after_the_runner_closes_its_job_stream`
 (`crates/motor-host/tests/it/transport.rs`) and, end to end through ck-motor's
-hosted channel and the real tenant runner,
+hosted channel and the real guest runner,
 `a_slow_hosted_client_receives_every_frame_after_the_tenant_runner_closes_its_job_stream`
 (`crates/motor-module/src/hosted/relay_close_tests.rs`).
 
@@ -562,7 +552,7 @@ not: `workspace owner` (a job in this same workspace),
 directory as a sibling; the refusal detail then names those jobs and their
 workspaces in `sibling_users=[...]`), `queued workspace job`, `permits`, or,
 for a job that would fit but waits behind a queue head that waits for free
-permits, `gate job ahead`, `cache fill ahead needs more free permits` or
+permits, `gate job ahead` or
 `older job ahead needs more free permits`. It is the same label a queue-wait
 refusal detail gives as `waiting_on=`. The clock runs while a job waits for
 permits or behind such a head, so a spill-watched job in either wait spills

@@ -1,21 +1,15 @@
 # Linux microVM components
 
-Linux hosted VMs use the root helper and the unprivileged tenant runner:
+Linux hosted VMs use the root helper and an unprivileged guest runner.
 
-| Crate | Binary | Role |
-| --- | --- | --- |
-| `motor-vm-helper` | `motor-vm-helper` | Root service that starts tenant and job VMs through the official Firecracker jailer, owns disks, cgroups, virtual network interfaces (TAPs) and cache credentials, and returns relay descriptors. |
-| `motor-runner` | `motor-runner` | Runs preparation and systemd-sandboxed commands inside tenant VMs; job VMs restrict the same runner to one job and workspace. |
+| Binary | Role |
+| --- | --- |
+| `motor-vm-helper` | Starts job and recovery VMs with the Firecracker jailer; owns disks, cgroups, TAPs and cache credentials. |
+| `motor-runner` | Prepares the checkout and runs one systemd-sandboxed job in the guest. |
 
-`motor-host` defaults to `mode: "tenant"`. Its opt-in `mode: "per_job"` schedules
-one cold-booted VM per job without memory snapshots or warm VM holds. Job VMs
-boot from the job `rootfs.ext4` and `toolchain.ext4` that the tenant image build
-produces, and the helper passes the guest runner's arguments on the kernel boot
-line.
-
-The standalone loader is not used by a runner backend. `serve --backend vm`
-remains unavailable; hosted per-job scheduling is a `motor-host` mode, not that
-runner backend. Windows jobs use the backend in [windows-jobs.md](windows-jobs.md).
+`motor-host` uses `mode: "per_job"`. Each VM boots from the published job
+`rootfs.ext4` and `toolchain.ext4`. Runner arguments are passed on the kernel
+boot line. The standalone loader is not used by a runner backend.
 
 A job VM returns unused memory to the host through the virtio balloon's
 free-page reporting, in 128 KiB blocks so that scattered free pages can be
@@ -23,8 +17,8 @@ reported. In per-job mode the guest also keeps its file cache at or below 1 GiB:
 every two seconds the runner asks the kernel to reclaim file cache above that
 bound from the guest's root cgroup, which covers both preparation and the job.
 This reclaim never moves anonymous memory to swap, and it is best-effort: a
-failed request is logged once and the job continues. Tenant VMs and Boat
-sandboxes do not trim their cache this way.
+failed request is logged once and the job continues. Boat sandboxes do not
+trim their cache this way.
 
 ## motor-vm-helper
 
@@ -37,15 +31,14 @@ environment or argv.
 The paths below are fixed by this build. `/var/lib/motor-vm` is the helper's
 storage root and has no override; executable paths come from the
 JSON configuration. It is a bind mount of the root-owned `/srv/build/vm`
-directory on the XFS build disk (or a dedicated XFS filesystem mounted at
-`/srv/build/vm` on a tenant-only host). All ancestors of the mounted view are root-owned;
+directory on a reflink-capable XFS filesystem. All ancestors of the mounted
+view are root-owned;
 `/srv/build` itself may remain owned by the unprivileged build account. Root VM
 services must use the mounted view, not the source spelling. Renaming the source
 from its writable parent does not move an already established bind mount. The
 `motor-vm-storage-private.service` companion makes the protected view recursively
 private after the bind is mounted; a shared bind would otherwise propagate
-chroot mounts back into the source alias. The helper requires that companion,
-and `script/tenant-image/qualify.py` refuses a shared view before starting a VM.
+chroot mounts back into the source alias. The helper requires that companion.
 
 - Linux with cgroup v2, `openat2`, pidfds and `cgroup.kill`,
   and XFS with reflink support backing `/srv/build/vm`.
@@ -56,8 +49,8 @@ and `script/tenant-image/qualify.py` refuses a shared view before starting a VM.
   executable's basename must stay `firecracker`.
 - All binaries, config and image files and their ancestors root-owned, not
   group- or other-writable, and not symlinks.
-- A VM uid range (`uid_base`) with no passwd or Name Service Switch (NSS)
-  entries, not overlapping the configured `job_account_range`.
+- An unused `job_vms.uid_base` / `job_vms.uid_count` range with no passwd or
+  Name Service Switch (NSS) entries.
 
 ### Install
 
@@ -70,18 +63,12 @@ sudo install -d -o root -g root -m 0755 /srv/build/vm /var/lib/motor-vm
 # keeps it as motor-vm-storage.mount because Windows file names can't hold \.
 sudo install -m 0644 crates/motor-vm-helper/systemd/motor-vm-storage.mount '/etc/systemd/system/var-lib-motor\x2dvm.mount'
 sudo install -m 0644 crates/motor-vm-helper/systemd/motor-vm-storage-private.service /etc/systemd/system/
-# Write /etc/motor-vm-helper.json, using crates/motor-vm-helper/fixtures/helper.json
-# as the shape: allowed uid, socket group, CPU topology and job-account range.
-# Set its required uplink and public_ipv4 to this host's actual interface/address;
-# install the same settings and outbound policy with install-job-network.py
-# --apply --uplink IFACE --public-ip IPV4 before starting the helper.
 sudo systemctl daemon-reload
 sudo systemctl enable --now 'var-lib-motor\x2dvm.mount'
 sudo systemctl start motor-vm-storage-private.service
 systemctl is-active motor-vm-storage-private.service
 findmnt --noheadings --output PROPAGATION /var/lib/motor-vm
 mountpoint /var/lib/motor-vm
-sudo systemctl enable --now motor-vm-helper
 ```
 
 The propagation query must report `private`, not `shared`. Install the companion
@@ -90,74 +77,9 @@ away so a later activation reapplies privacy. Apply storage-unit changes only
 after stopping/draining VMs, not during a qualification run.
 
 The helper unit requires the mounted view through `RequiresMountsFor=`. Install
-and activate the mount before image builds or provisioning as well. Existing
-root-managed configs or tenant registries that name the old source path need an
-offline operator update before the new helper starts; the helper does not accept
-two spellings or migrate live disk records automatically. Do not change ownership
-of the whole `/srv/build` tree to work around the helper's trust checks.
-
-Tenant removal is cleanup, not a network admission. It fences the selected TAP
-and deletes only its helper-owned chains/counter, membership and comment-owned
-UFW grant, using the grant's saved direction even if the uplink is missing.
-Interrupted removal replays that cleanup before finishing saved records. Normal
-policy reconciliation preserves healthy ready gates; new and unready gates stay
-closed until final uplink validation. Failure of either the initial or final
-uplink validation fences every
-affected gate. Rules bind to interface names;
-a same-name replacement inherits them, and root-only interface renames are
-outside this boundary.
-
-An invalid or missing uplink leaves every tenant gate fenced, but does not stop
-the helper from binding its socket. The ordinary `remove_tenant` request still
-works for stopped tenants and resumes an interrupted removal when its registry
-is gone. Status, stopping and other operations that do not open a gate remain
-available. `ensure`, `restore`, `prepare_start` and `set_egress` return a typed
-`start_refused` with case `uplink` and the validation problem. Filesystem trust,
-identity, cgroup cleanup and inability to apply the fence remain startup errors;
-a failed fence is not evidence that serving is safe.
-
-Startup does not acquire `provision.lock`: image qualification holds that lock
-while launching its helper. Removal and resume acquire it within the helper's
-request serialization. Resume checks the saved home device/inode and live
-TAP-index ownership before mutation. If another trusted tenant owns the index,
-network cleanup is refused but the departed tenant's original records and home
-are completed data-only, allowing seven-day purge without touching the new
-owner. Unreadable ownership records or a different home refuse completion.
-Older journals without a saved home identity need explicit manual recovery;
-the helper must not guess which same-name directory they describe.
-Quarantine records do not reserve indexes during provisioning:
-tenant names and home existence do not identify an incarnation. A durable
-`complete` marker prevents a finished removal with no home from being replayed
-against a later same-name tenant, and permits normal seven-day purge.
-Tenant-home and quarantine parents are checked and opened component-by-component
-without symlinks; home movement uses descriptor-relative rename rather than
-following a changed parent spelling.
-
-Portable regressions are
-`invalid_or_missing_uplink_binds_fences_and_serves_cleanup_but_refuses_opening`,
-`qualification_lock_allows_helper_startup_and_reproduces_legacy_lock_failure`,
-`reassigned_resume_completes_only_original_data_without_touching_replacement_network` and
-`completed_homeless_removal_never_revives_for_a_replacement_and_can_be_purged`.
-These use real sockets/flocks and injected network commands, not privileged
-kernel/UFW or VM qualification.
-
-The tenant deny is applied before parsing or withdrawing host delegation. If
-the registry is unreadable, the helper recovers TAP names from the live tenant
-table and closes those gates; the wildcard guard also denies unknown TAPs. If
-network containment fails, it hard-stops the running VMMs instead of relying on
-a refused admission to contain existing traffic. If that containment also fails,
-the helper exits so systemd tears down its delegated service cgroup; it must not
-continue serving with uncontained VMMs. Producer reloads retain every
-pre-existing `closed_taps` member: only a helper reconciliation with fresh uplink
-and UFW validation can release a fence. The helper and producer serialize those
-policy changes on the same network lock.
-
-`TenantMetrics.egress_bytes` is an absolute per-tenant-incarnation byte counter.
-Provisioning resets an existing per-index counter before publishing a new
-registry, and Python removal resets it before releasing that allocation. Rust
-removal deletes it; routine reconciliation never resets a live tenant's counter.
-Motor-host records a fresh per-job baseline and reports a saturating delta, so
-index reuse cannot inherit the former tenant's bytes or produce a negative bill.
+and activate the mount before building images. Use the [host installer](hosted-host.md)
+for helper configuration, the outbound policy, jobs slice and startup. Do not
+change ownership of `/srv/build` to work around the helper trust checks.
 
 The socket is `/run/motor-vm-helper.sock`, `root:<socket_gid>`, mode `0660`.
 Only uids listed in the config are admitted, checked with `SO_PEERCRED`.
@@ -165,9 +87,8 @@ Only uids listed in the config are admitted, checked with `SO_PEERCRED`.
 Verify with `systemctl status motor-vm-helper`. To remove it, drain and stop
 every client instance, then `systemctl disable --now motor-vm-helper`.
 Persistent images may stay. Never remove a live
-VM's jail or cgroup by hand. Keep `uid_base` unchanged while the service is
-stopped: processes that escaped from an old uid range cannot be identified
-under a new one.
+VM jail or cgroup by hand. Keep the job UID range unchanged while the service
+is stopped so that it can identify processes left by that range.
 
 ### Job VM interface and lifecycle
 
@@ -176,8 +97,7 @@ peers. A job start names `job_id`, `account`, `workspace_disk_id` and
 `image_generation_id`, with `vcpus`, `memory_mib`, optional `burst_mib` and a
 `kind` of `job` (default) or `recovery`. It accepts neither
 caller paths nor key material. Relays return descriptors; the host never gets
-the Firecracker API socket. Tenant operations are described in the
-[helper README](../crates/motor-vm-helper/README.md#persistent-tenant-operations).
+the Firecracker API socket.
 
 Job VMs have the following contracts. The named portable tests exercise the
 implementation with fixtures; root-only tests need a dedicated operator host.
@@ -203,7 +123,7 @@ implementation with fixtures; root-only tests need a dedicated operator host.
    (`crates/motor-host/tests/it/job_admission.rs`) and
    `attached_disk_is_refused_by_identity_and_inode_until_released`
    (`crates/motor-vm-helper/src/linux/job/tests.rs`).
-3. **Same job sandbox.** The tenant runner in a job VM performs checkout,
+3. **Same job sandbox.** The guest runner in a job VM performs checkout,
    sibling/dependency preparation, read-only source sealing and returned files.
    Before runner start, per-execution records, events, output and returned-file
    history are cleared; mirrors, workspace catalog, snapshot pins and retirement
@@ -237,7 +157,7 @@ implementation with fixtures; root-only tests need a dedicated operator host.
    (`crates/motor-host/src/server/job/tests/replay_tests.rs`). Bounds and retention
    are in the [host README](../crates/motor-host/README.md#per-job-replay-store).
 
-### Per-job host settings and rollback
+### Job VM settings
 
 The root-owned helper configuration accepts an optional
 `job_vms.fixed_path_repositories` map, for example:
@@ -284,26 +204,13 @@ Time settings are milliseconds. Parsing and runtime selection are covered by
 `per_job_mode_refuses_each_unset_setting_without_defaults` and
 `complete_per_job_config_selects_image_managed_runtime`
 (`crates/motor-host/src/main.rs`). Per-job startup requires helper readiness and
-an active published, verified image generation; missing prerequisites refuse
-before ingress opens. The executable can start in this mode, but it has not
-served production jobs yet.
+an active published, verified image generation before ingress opens.
 
 The helper owns the account credential store. Root's `motor-vm-helper
 set-remote-cache` installs a complete set atomically; only future starts see a
 replacement. Jobs get read credentials, and only jobs with a verified cache-write
 grant get the write key. Recovery gets neither. See the
 [root command and source-file requirements](hosted-host.md#root-remote-cache-credential-command).
-
-The implemented rollback keeps placement drained, selects tenant mode and
-restarts from retained tenant disks through recovery, discarding per-job workspace
-disks only after their VMs stop. The helper must install its current credential
-set into each tenant VM before placement can resume. Failure leaves the host
-drained; saved tenant-disk keys never override a rotation. Tests:
-`rotate_then_rollback_installs_all_current_sets_before_undrain` and
-`failed_rollback_install_and_restart_keep_placement_fenced`
-(`crates/motor-host/tests/it/rollback.rs`). See
-[hosted-host.md](hosted-host.md#per-job-mode-rollback) and the
-[drained mode-switch procedure](hosted-host.md#switch-a-drained-host-between-modes).
 
 ## Tests
 

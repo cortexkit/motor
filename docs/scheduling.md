@@ -38,8 +38,6 @@ produce.
 - Every new Linux job requires a hosted lease. A broker `no_host_fits` response
   returns a typed refusal; it never sends the job to a direct build-server
   runner. Test: `linux_exec_refusals_and_followups_never_reach_a_direct_runner`.
-- The background warm build claims up to 4 vCPUs, fewer on a smaller host.
-  Test: `internal_warm_build_shrinks_to_a_small_host`.
 
 ## The CPU allocator
 
@@ -87,12 +85,6 @@ topology above is unchanged. With the option:
   `linux_cpu_list_runs_a_long_twelve_vcpu_job_on_the_eight_listed_cpus`,
   `linux_cpu_list_refuses_claims_above_max_weight_before_start_without_waiting`,
   `linux_cpu_list_must_name_online_cpus` (`crates/motor-runner/src/tests/vcpu.rs`).
-- Windows avoidance (`--windows-cpus` with `--windows-slot-lock`) still
-  applies to the listed CPUs. When the Windows CPUs cover the whole list while
-  the Windows slot is active, placement fails open with its rate-limited
-  warning, so Linux jobs share the Windows threads and never wait for the slot.
-  Tests: `confined_linux_cpus_share_windows_threads_while_the_slot_is_active`,
-  `linux_cpu_list_shares_the_windows_threads_while_the_slot_is_active`.
 - The option is refused on a VM instance, with an empty list, a CPU that is
   not available to jobs, or `--max-weight 0`.
 
@@ -105,10 +97,11 @@ hosts with an operator-declared `jobs_min_bytes` in
 `/etc/motor-host/capacity.json` promise the 16 GiB per-job floor. If that
 minimum or the live slice's `MemoryMax` is below the floor, Linux jobs are
 refused before start with `workspace_setup_failed` and a detail naming the
-repair (raise `jobs_min_bytes` and re-run `provision.py apply-jobs-slice`);
+repair (raise `jobs_min_bytes` and run `hosted_host.py apply-jobs-slice`; see
+[Host capacity](hosted-host.md#host-capacity));
 this is a host setup fault, not a full runner. The declared minimum is
 separate from the combined Linux and Windows slice maximum. Without a
-declaration, Boat, tenant guests and other host-backend instances admit jobs with
+declaration, Boat and other host-backend instances admit jobs with
 limits clamped to the slice, even below 16 GiB. The runner reads both the
 slice limit and the declaration at startup and at each maintenance pass (at
 least once a minute), not on every admission.
@@ -132,9 +125,8 @@ Tests: `the_unit_limit_is_clamped_to_the_slice_and_never_above_it`,
   `health_counts_admission_refusals_without_acceptance`,
   `queue_depth_counts_sixty_four_awaiting_bundles`
   (`crates/motor-module/tests/it/recovery.rs`).
-- The Windows instance fixes every job's claim and `max_weight` at 4, so it runs
-  one job at a time; see [windows-jobs.md](windows-jobs.md). Test:
-  `windows_weights_are_fixed_and_warm_builds_and_caller_catalog_are_disabled`.
+- On Windows, each Hyper-V slot runs at most one job; see
+  [windows-jobs.md](windows-jobs.md).
 
 ## Queue order
 
@@ -147,7 +139,6 @@ is its head; the dispatcher chooses among heads:
    `gate_mark_is_honored_only_after_capability_negotiation`.
 2. Heads that have waited 60 seconds or more, oldest first.
 3. Newer heads, rotating between workspaces by least recent dispatch.
-4. Background warm builds and cache fills, last.
 
 Jobs from push gates go ahead of ordinary jobs, but only of those that have
 waited less than 10 minutes. An ordinary job that has waited 10 minutes takes
@@ -156,8 +147,8 @@ until its queue wait runs out.
 
 Linux gate submissions take host-only leases unless explicitly opted in with
 `ck motor run --allow-spill`. They carry the same `run.gate_job` mark through motor-host. The mark
-does not affect broker placement. Each tenant VM has its own runner and queue,
-so priority can reorder only that tenant's jobs, never another tenant's jobs.
+does not affect broker placement. On a Linux host priority applies to jobs
+waiting for the same checkout disk.
 Explicit repository routes still take precedence. Gates have a 4-hour
 queue budget; `no_host_fits` returns a typed refusal rather than sending the job
 to a direct runner.
@@ -167,9 +158,7 @@ the broker to report that a busy checkout copy is free again does not spend the
 job's queue-wait budget, whether the limit is explicit or the 4-hour default.
 Tests: `fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark`,
 `fleet_gate_allow_spill_keeps_gate_priority_and_respects_network_veto`,
-`linux_exec_refusals_and_followups_never_reach_a_direct_runner`,
-`relay_preserves_gate_capability_and_run_mark_for_the_tenant`,
-`tenant_gated_run_gets_permits_before_an_older_queued_worker`.
+`linux_exec_refusals_and_followups_never_reach_a_direct_runner`.
 
 When a head does not fit the free capacity, smaller heads behind it may run in
 its place (backfill) for its first 60 seconds. After that, or when the blocked
@@ -324,61 +313,9 @@ checkout until its thread returns.
   `sandbox_ready_marker_is_withheld_while_a_setup_is_overdue`,
   `an_overdue_setup_stops_the_job_vm_after_its_terminal_or_a_short_wait`.
 
-## Fixed-path build bases
-
-Linux repositories can opt into `fixed_path_repositories` (repeated runner
-`--fixed-path-repository` options with `--account-subject` and isolation;
-Boat machines take the account from each job's lease instead).
-The setting is off by default; Windows and macOS are unchanged. Before
-deploying the runner on an unprivileged Linux host, reinstall its matching
-permissions helper and sudoers rules even with no repository enabled. The
-manual reinstall is not covered by a test. Option tests:
-`test_fixed_path_disabled_runner_args_golden`,
-`test_fixed_path_enabled_record_round_trips_and_renders`
-(`script/tenant-provision/test_provision.py`),
-`fixed_paths_require_subject_and_isolation_only_when_enabled`
-(`crates/motor-runner/src/main.rs`).
-
-Enabled jobs start at `/w/<account>/<repo-key>/<name>`, with the subject's `:`
-replaced by `-`, the repository mirror key, and the repository root's basename.
-Worktrees share the string, not the checkout. The caller alias remains;
-`MOTOR_CALLER_WORKSPACE` gives its path. Streamed stdout/stderr are rewritten to
-caller paths. Files the job writes, including logs, test reports and returned
-files, and `workspace_changes` are not rewritten and can contain fixed paths.
-Tests: `isolated_fixed_paths_share_pwd_but_not_concurrent_checkouts`
-(`crates/motor-runner/src/tests/isolated_caller_roots.rs`, checks stream versus
-artifact paths), `rewrite_pipe_eof_and_reattach_preserve_bytes_sequences_and_map`
-(`crates/motor-runner/src/tests/monitoring.rs`). Returned-file and
-`workspace_changes` non-rewriting are not covered by a dedicated test.
-
-Trusted default-branch fills can publish a host- and account-local base at
-`<state_dir>/build-bases/<repo-key>/current`, holding `target/` and `base.json`,
-independent of the triggering worktree's parent. An eligible empty target gets
-a copy-on-write reflink seed. Only that new seed gets the content-based time
-step: unchanged tracked files and directories get the fill start time, changed
-ones the time step's start time. A kept folder is never time-set. Tests:
-`generation_store_ignores_triggering_worktree_parent`
-(`crates/motor-runner/src/tests/base_publication.rs`),
-`isolated_seed_base_is_warm_and_copy_on_write`,
-`isolated_seed_old_dated_change_rebuilds_changed_crate_and_dependents_once`,
-`isolated_seed_kept_folder_edit_and_revert_each_rebuild`
-(`crates/motor-runner/src/tests/isolated_seed.rs`).
-See [compile-cache.md](compile-cache.md#fixed-paths-and-local-build-bases) for
-publication, compatibility and recovery, and
-[job-isolation.md](job-isolation.md#39-fixed-checkout-paths-and-build-bases) for
-the path contract.
-
-An enabled repository with a desired default-branch tip gets a base fill when
-the base is missing, at another tip or incompatible, at most once per six hours
-since the last base fill started. The catalog persists that bound across
-restart and eviction; a due base bypasses descriptor reuse and the
-dependency-free shortcut, not fill authority or capacity rules. A tenant
-without a remote-cache write key queues no fill. Tests:
-`enabling_a_reusable_repository_and_dependency_free_graph_queues_one_fill`,
-`source_only_tip_and_eviction_wait_six_hours_across_restart`,
-`incompatible_or_unreadable_same_tip_records_refill_once_after_the_interval`,
-`selector_is_ordered_and_keyless_tenant_has_no_candidates`
-(`crates/motor-runner/src/tests.rs`).
+Fixed checkout paths are described in [job isolation](job-isolation.md#39-fixed-checkout-paths).
+A Linux worktree can fork an eligible checkout disk when enabled; see
+[New per-job worktrees](hosted-host.md#new-per-job-worktrees).
 
 ## Disk admission
 
@@ -451,18 +388,14 @@ The build-folder cap and stale-unit sweep never touch a published base, nor
 does whole-workspace eviction: bases live in the separate state-directory
 store. Seeded targets are measured like other targets; allocated bytes count
 shared reflink extents in full. Going over the build-folder cap drops only the
-workspace's incremental directories, not its base. Test:
-`cap_stale_sweep_and_whole_workspace_pass_leave_base_untouched`
-(`crates/motor-runner/src/tests.rs`).
+workspace's incremental directories.
 
 - The hard floor is `serve --free-space-floor-bytes N`, default 128 GiB
   (137438953472 bytes); 0 disables the check. The soft goal defaults to twice the
   floor; `--free-space-eviction-bytes N` explicitly sets a reclaim goal above it.
-- Below the soft goal, cleanup has four passes: stale Cargo units, incremental
-  state (largest cached incremental size first), whole workspaces and staging
-  ordered by allocated bytes times idle milliseconds, descending, then published
-  build bases (oldest last use first, skipping leased bases). Workspace sizes
-  come from the in-memory cache; staging sizes are measured on each pass.
+- Below the soft goal, cleanup first sweeps stale Cargo units, then drops
+  incremental state (largest cached size first), then evicts idle workspaces
+  ordered by allocated bytes times idle milliseconds, descending.
   Unreferenced sibling snapshots retain priority in the whole-tree pass.
   Each pass stops once the free-space
   probe reaches the soft goal; allocated bytes can double-count reflink extents.
@@ -475,18 +408,11 @@ workspace's incremental directories, not its base. Test:
   `disk_soft_pressure_evicts_only_candidates_used_over_30_minutes_ago`,
   `disk_hard_pressure_evicts_recent_candidates_in_lru_order_until_soft_goal`,
   `disk_soft_cleanup_does_nothing_at_twice_the_floor`.
-- The fourth pass runs before a `runner_disk_full` refusal, so reclaiming a
-  base can admit the job when it reaches the goal. A seed lease protects the
-  generation even if eviction already selected it; after release, a missing
-  base is a normal cold-build fallback. Tests:
-  `fourth_pass_evicts_oldest_base_after_workspaces_and_staging_before_refusal`,
-  `seed_pin_racing_eviction_keeps_current_and_allows_cold_fallback_after_release`
-  (`crates/motor-runner/src/tests.rs`).
 - Per-job hosts copy an eligible warm checkout disk for a new worktree when
   forking is enabled; otherwise, or if no donor can be copied, the disk starts
   empty. The copy is made at the caller's first `have`, while the job is still
   queued, so a job that ends before its VM boots can leave a copied disk behind.
-  That disk is evicted like any other idle one. Host storage admission evicts idle checkout disks, not build bases.
+   That disk is evicted like any other idle checkout disk.
   Each host storage check stops starting new evictions after its 10-second
   budget, and a later admission can continue reclaiming space.
 - In a job VM the disk holds only the incoming job's own checkout, which the
@@ -494,7 +420,7 @@ workspace's incremental directories, not its base. Test:
   admission deletes that checkout's incremental state and then, if needed,
   its whole `target`, stopping at the goal; the checkout itself stays. This
   keeps a job from starting with only the floor left and failing mid-build.
-  Shared tenant VMs don't do this. Tests:
+   Tests:
   `job_vm_admission_clears_its_own_build_outputs_before_refusing_for_disk`,
   `job_vm_admission_clears_its_own_incremental_caches_under_the_eviction_goal`
   (`crates/motor-runner/src/tests/disk_pressure.rs`).

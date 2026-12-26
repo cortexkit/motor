@@ -220,7 +220,7 @@ It creates `motor-job` and `motor-cache` as system accounts with no home and
 `/usr/sbin/nologin`, if they do not exist, and prints their entries. It never
 changes an existing account. At startup the runner checks both accounts and
 refuses unsafe ones (for example one that is root, the runner's own account, or
-administrative); an invalid `motor-cache` only disables compile-cache fills.
+administrative).
 See [job-isolation.md](job-isolation.md#2-accounts).
 
 ## 3. Install the tools jobs use
@@ -332,7 +332,6 @@ install. The units are:
 | --- | --- |
 | `motor-runner@.service` | Named instances, `serve --instance %i` |
 | `motor-runner@e2e.service.d/binary.conf` | The `e2e` test instance, from its own binary |
-| `motor-runner@windows.service.d/windows.conf` | The Windows instance; see [windows-image.md](windows-image.md) |
 
 Edit capacity flags in the repository copy of the unit, not on the server: the
 repository is the source of truth. Start the operator test instance when needed with:
@@ -359,13 +358,11 @@ stay up (`loginctl enable-linger <operator>`).
 | `--build-folder-cap-bytes N` | 68719476736 (64 GiB) | After a job becomes idle, measure allocated workspace, target and incremental sizes read-only and cache them in memory for pressure ranking (missing entries are measured lazily). Above the cap, drop only `target/<profile>/incremental`, not the checkout or reusable outputs. A cleanup guard, not a quota. |
 | `--workspace-root PATH` | `/Users` | Adds a root under which idle workspaces may be evicted. |
 | `--owned-workspace-root PATH` | `/Users` | Adds a root under which caller workspaces may be created. |
-| `--caller-root PREFIX=HOST` | absent | Maps caller paths beneath `PREFIX` onto `HOST`, a directory the runner owns, and presents them to the job at `PREFIX`. Repeatable. Needs isolated Linux host jobs; refused for Windows-VM and macOS-VM backends and for a tenant runner without `--boat-profile`. See [section 9](#9-optional-caller-roots-for-home-checkouts). |
+| `--caller-root PREFIX=HOST` | absent | Maps caller paths beneath `PREFIX` onto runner-owned `HOST`. Repeatable, for isolated Linux jobs. See [section 9](#9-optional-caller-roots-for-home-checkouts). |
 | `--backend host\|windows-vm` | `host` | Job backend. A third value, `vm`, is parsed but refused at startup in this build. |
 | `--vm-config FILE` | absent | Windows instance configuration. |
-| `--windows-cpus LIST` | absent | Linux placement avoidance: Windows VM host CPUs in CPU-list syntax; their online SMT siblings are included. Requires `--windows-slot-lock`. |
-| `--windows-slot-lock PATH` | absent | Absolute path to the shared Windows QEMU slot lock; requires `--windows-cpus`. Read-only observation, never acquires the lock. |
 | `--job-network veth` | absent | Allow outbound networking for jobs that request it. |
-| `--reserve-daemon-core false` | true | Explicitly let a dedicated single-job sandbox use all available CPUs. The fleet default keeps its existing daemon-core reservation policy. `--tenant-vm` implies `false`: a tenant VM is sized for its tenant's jobs, so it never keeps a core back (`tenant_mode_never_reserves_a_daemon_core`). |
+| `--reserve-daemon-core false` | true | Let a dedicated Linux sandbox use all available CPUs. |
 | `--boat-profile` | absent | Explicit single-tenant Boat compatibility for systemd 255: omit unsupported PrivatePIDs, retain other isolation and add CPU/PID ceilings. Do not enable it to bypass missing PID isolation on an ordinary build server; the default profile refuses unsupported systemd. See `script/boat-image/README.md`. |
 | `--drain-timeout-s N` | 1800 | Deadline for a SIGUSR1-initiated drain. |
 
@@ -375,40 +372,8 @@ built; without it the suffix is `(unknown commit)`. Cargo does not query Git at
 build time, and unrelated CI variables do not supply the commit.
 Other subcommands are `connect` (a bridge to the local runner), `drain` and `resume`
 ([drain-and-rollback.md](drain-and-rollback.md)), and two that open no state:
-`check-options <serve options>`, which runs the option parsing and the checks
-that need no state directory and prints the first refusal, and
-`forget-caller-root --prefix PREFIX <serve options>`
-([section 9.4](#94-forget-caller-root)).
-
-When a host-backend instance configures Windows CPU avoidance, each new placement,
-including background cache fills, stats the slot-lock file and reads `/proc/locks`
-to check for its exclusive flock. This requires the host PID namespace's lock
-table; acquiring or releasing a flock does not generate an inotify event. While
-the slot is held, new jobs overlap only within the other allocatable CPUs. A
-claim larger than that set gets the whole remaining set, without changing its
-admission weight or resource quotas. The maximum claim and daemon-only core do
-not change, and existing jobs keep their recorded CPU sets. After the slot is
-released, new placements can use those cores again.
-The test `capped_cpu_placement_keeps_requested_memory_limit` verifies that
-`MemoryMax` follows the requested vCPU count even when `AllowedCPUs` is smaller.
-
-A missing lock file is treated as no active Windows VM. Observation errors,
-malformed lock entries, or a configuration that leaves no eligible CPUs fail
-open to ordinary placement, with at most one warning per minute. Placement logs
-include the observed Windows activity, excluded CPUs, selected CPUs, job ID, and
-whether the job is a cache fill; health and job-record wire formats are unchanged.
-Observation is a snapshot,
-not a reservation against a Windows VM starting concurrently. The portable tests
-`active_windows_excludes_siblings_and_overlaps_only_remaining_cpus` and
-`windows_start_does_not_move_existing_job_or_exempt_cache_fills` cover placement;
-`isolated_windows_slot_observation_tracks_flock_and_recreated_inode` checks the
-real host lock table on an operator host.
-The ignored test `windows_vm_running_linux_placement_avoids_its_cores` (run by hand, not by the operator lane) checks
-that the Linux runner can see QEMU's lock, not just a lock created by the test
-process. Leave a Windows job VM running on the dedicated server and run the test
-as the Linux runner's user in its PID namespace; the test checks real systemd
-activity before checking placement. Set `MOTOR_TEST_WINDOWS_SLOT_LOCK` and
-`MOTOR_TEST_WINDOWS_CPUS` to the Linux runner's flag values before running it.
+`check-options <serve options>` validates configuration without opening state.
+The operator gate also uses `check-permissions-helper` on Linux.
 
 ## 6. Optional: job networking
 
@@ -488,7 +453,7 @@ from per-request re-probing, not cross-manager boot ordering. Use this rollout o
 
 For **Boat**, rebuild and roll the whole image containing the runner, producer
 and marker helper together. Do not swap a new runner into an old image. For
-**tenant VMs**, build a new tenant image with the matching runner, guest network
+**Linux job VMs**, build a new job image with the matching runner, guest network
 unit and marker helper, inventory/qualify it, then use the offline image-switch
 procedure with the host/helper stopped. New consumers on old images fail closed.
 
@@ -702,7 +667,7 @@ operator test instance.
 1. Drain: `motor-runner drain --instance e2e --exit-after-drain false`.
 2. `systemctl --user disable --now motor-runner@e2e.service` and remove its
    instance drop-in from `~/.config/systemd/user/`. Keep the template and shared
-   units while the Windows runner uses them.
+   units if another test instance uses them.
 3. Remove `~/.cargo/bin/motor-runner-e2e` and only the `e2e` instance's state.
 4. Remove optional components as described in their sections.
 
@@ -712,33 +677,5 @@ separate, explicit step ([section 9.4](#94-forget-caller-root)).
 
 ## Optional outbound monitor metrics
 
-Monitor metrics are off by default. The Windows-VM instance managed by
-`script/runner/install-units.sh` can send signed, outbound-only monitor samples
-every 60 seconds. The signing key stays under the runner's private state folder,
-`STATE_ROOT/windows/monitor/host-key`; it is separate from job and placement keys.
-Supply both an HTTPS origin (no credentials, path, query or fragment) and a host
-id matching `[A-Za-z0-9._-]{1,64}`:
-
-Export `TMPDIR` pointing to the shared scratch directory before rendering units.
-
-```sh
-bash script/runner/install-units.sh \
-  --metrics-endpoint https://metrics.example --metrics-host-id monitor-1
-```
-
-The installer shows the rendered flags in its diff and asks before installing.
-Only `motor-runner@windows` gets the metrics flags; other instances are unchanged.
-It reloads systemd's unit definitions but never restarts the runner. Accept the
-Windows drop-in and restart through `script/runner/deploy.sh` at the next planned
-deployment; that script drains the running daemon before swapping its binary. Omitting the pair renders the repository's metrics-disabled default.
-
-Print (or create once) the stable public key as 64 hex characters, without
-installing units or starting the service:
-
-```sh
-bash script/runner/install-units.sh --metrics-key
-```
-
-Run as the same operator account as the service. The key command uses the
-Windows instance's binary, instance and state-root flags from the versioned
-unit, so register that public key with the metrics receiver before the restart.
+See the [native Windows runner](../script/windows-runner/README.md#optional-outbound-monitor-metrics)
+and [macOS runner guide](macos-runner.md) for native host metrics.

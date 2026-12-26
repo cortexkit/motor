@@ -1,17 +1,13 @@
 # Contract: Windows jobs
-
 Remote Builds runs Windows jobs through the broker on registered Windows hosts.
-A native `motor-runner` instance started with `--backend windows-vm` runs each
-job in a fresh, disposable Hyper-V VM. This contract describes how to request a
+A native `motor-runner` instance uses Hyper-V for a fresh, disposable VM
+per job. This contract describes how to request a
 Windows job and what the VM provides. The [native runner guide](../script/windows-runner/README.md)
 covers the Hyper-V release and image; the [wire protocol](wire-protocol.md)
 defines the runner records named here.
 
-Tests in `crates/motor-runner/src/tests/windows_backend.rs` and
-`windows_instance.rs` drive the production host code against a fake systemd
-and a fake guest agent; they run in the portable suite on Linux. Tests named
-`windows_qualification_*` (`crates/motor-runner/src/tests/windows_operator.rs`)
-boot the real image and are operator-only.
+The [Windows qualification guide](../script/windows-runner/README.md)
+explains how to check the native host and run a real job.
 
 ## 1. Requesting Windows
 
@@ -191,13 +187,13 @@ caller's machine. Source: `crates/motor-runner/src/windows/prep.rs`.
 
 3.2. The VM has no network device. The command can use loopback inside the
 guest and nothing else. A request for outbound network is refused with
-`network_unsupported`. Tests: `windows_qualification_no_network_but_loopback_works`
-(operator-only); source `crates/motor-runner/src/network.rs` (`unsupported`).
+`network_unsupported`. The [native Windows qualification](../script/windows-runner/README.md)
+checks the booted job.
 
 3.3. The command runs as the guest's standard, non-administrator `motor-job`
 user, through Git Bash (`bash -c`), inside a Windows Job Object that
 is killed as a whole on cancel. The guest agent refuses an elevated token. Test:
-`windows_qualification_cancel_kills_detached_grandchild` (operator-only).
+See the [native Windows qualification](../script/windows-runner/README.md).
 The command reaches Git Bash unchanged, including backslashes in quoted heredocs.
 `BASH_EXECUTION_STRING` contains the fixed wrapper rather than the submitted
 command, and xtrace enabled at startup also logs the `eval` of the full command.
@@ -244,7 +240,7 @@ synthesize `HOMEDRIVE` or `HOMEPATH` if Windows omits them. Tests:
 `environment_source_failure_propagates_and_owned_blocks_are_always_released`,
 `forced_environment_wins_case_insensitively_and_thread_counts_survive`
 (`crates/motor-winagent`), plus the Git bundle rewrite fixture in the same crate,
-and `windows_qualification_standard_user_environment` (operator-only).
+and the native Windows qualification.
 
 The runner also supplies `CK_REMOTE_SOURCE_CLEAN` when it can compare the
 snapshot to the sender's `HEAD`. The agent passes that value through without
@@ -291,23 +287,8 @@ PowerShell installation but cannot write files or create entries anywhere in it.
 Its directory is provisioned on machine `PATH` and precedes Windows PowerShell
 5.1 in the job `PATH`; 5.1 remains available. Native children receive Windows
 `TEMP`/`TMP` paths even when Git Bash displays a POSIX form. Tests:
-`job_path_has_powershell_7_before_windows_powershell`,
-`windows_qualification_standard_user_environment`, and
-`windows_qualification_baseline_machine_wide_toolchain_and_msvc_build`
-(operator-only).
-
-3.6. The VM process on the host runs as the `motor-qemu` account in a transient
-systemd unit with a private network, strict system protection, access only to
-`/dev/kvm`, the instance's fixed CPU set, a memory cap of the guest's memory
-plus 2 GiB, 256 tasks, and a size cap on the overlay's growth (default 40 GiB).
-Tests: `windows_backend_qemu_unit_has_confined_account_fixed_paths_limits_and_offline_devices`,
-`windows_qualification_qemu_and_preparation_accounts_are_confined` (operator-only).
-
-3.7. One VM runs at a time: the instance fixes every job's weight and its
-`max_weight` at 4, and the VM takes a host-wide slot lock. If the slot is held
-(for example by the standing build VM), the job is refused before start with reason `runner_full` and `windows_slot_busy` in `refusal_detail`. Tests: `windows_weights_are_fixed_and_warm_builds_and_caller_catalog_are_disabled`,
-`windows_backend_slot_busy_comes_from_child_code_75_before_hello_deadline`,
-`windows_qualification_one_vm_slot_lock_refuses_without_boot` (operator-only).
+`job_path_has_powershell_7_before_windows_powershell` and the real-job
+qualification in the [native runner guide](../script/windows-runner/README.md).
 
 ## 4. Paths
 
@@ -359,7 +340,7 @@ returned links onto the host. Staging still forbids link archive entries. Tests:
 `collection_returns_file_directory_and_dangling_links_without_target_bytes`,
 `collected_link_text_preserves_windows_absolute_unc_and_long_targets`,
 `collected_links_are_only_inert_tar_bytes_on_the_host`, and
-`windows_qualification_symlinks_do_not_escape_collection_or_cache` (operator-only).
+See the native Windows qualification.
 
 ## 5. What a Windows job may build
 
@@ -385,8 +366,7 @@ without a local registry.
 On the Windows runner, `.cargo/config` and `.cargo/config.toml` at the working
 directory, at either workspace root, or at their ancestors in the checkout may
 not define sources or registries that override the runner's Cargo-home config.
-Other repository Cargo settings, such as `[build]`, are allowed. The Linux/QEMU
-host fetch runs outside the snapshots and does not load their Cargo configs.
+Other repository Cargo settings, such as `[build]`, are allowed.
 
 Other nested workspaces in the main checkout with a tracked `Cargo.toml` and
 `Cargo.lock` are prepared when they pass the same checks, including the Cargo
@@ -412,9 +392,8 @@ profile `.cargo` directory. Tests:
 Git-bundle rewrite fixture in `crates/motor-winagent`.
 
 5.4. `prepare` (workspace preparation without a command) is not supported on a
-Windows instance and is refused before any work. Background warm builds do not
-run there. Tests: `windows_prepare_is_refused_before_validation_reservation_or_filesystem_work`,
-`windows_weights_are_fixed_and_warm_builds_and_caller_catalog_are_disabled`.
+Windows instance and is refused before any work. Test:
+`windows_prepare_is_refused_before_validation_reservation_or_filesystem_work`.
 
 5.5. Offline Bun install. Local `.tgz` and `.tar.gz` dependencies are supported
 when the tarball is a tracked file inside the project directory and its
@@ -425,26 +404,19 @@ when the tarball is a tracked file inside the project directory and its
 6.1. A Windows job that exits ends with outcome `windows_exit` and the full
 unsigned 32-bit value from `GetExitCodeProcess`, not a Linux-style exit code
 or signal. Crashes carry their NTSTATUS (for example `0xC0000005`); a code with
-both top bits set is an NTSTATUS failure. Tests:
-`windows_backend_streams_collects_and_preserves_full_width_status_at_wire_seam`
-(checks 0, 256, `0x7FFFFFFF`, `0xFFFFFFFF`, `0xC0000005`),
-`roundtrip_and_full_width_exit_status` (`crates/motor-winagent/src/lib.rs`),
-`windows_qualification_full_width_and_ntstatus_crash_round_trip` (operator-only).
+both top bits set is an NTSTATUS failure. Test: `roundtrip_and_full_width_exit_status`
+(`crates/motor-winagent/src/lib.rs`).
 
 6.2. Older callers that do not know `windows_exit` decode it as an unknown
 outcome and must treat it as `outcome_unknown`, never as proof that nothing ran.
 Source: `Outcome::WindowsExit` in `cortexkit-exec-remote-types`.
 
 6.3. A cancelled command is terminated with `0xC000013A`; the terminal record
-says `killed: cancel` or `killed: deadline`. Not covered by a portable test;
-`windows_qualification_cancel_kills_detached_grandchild` (operator-only)
-exercises cancel.
+says `killed: cancel` or `killed: deadline`.
 
 6.4. Once the runner has received the exit code, a later failure (collecting
 changes, dismounting the cache, stopping the VM) does not change it. If the VM
-fails before reporting an exit code, the outcome is `outcome_unknown`. Tests:
-`windows_backend_missing_exit_is_unknown_but_post_exit_failures_preserve_status`,
-`windows_backend_missing_dismount_reply_preserves_command_exit_and_discards_cache`.
+fails before reporting an exit code, the outcome is `outcome_unknown`.
 
 ## 7. Start, cancel and restart
 
@@ -484,25 +456,17 @@ start. The job never ran, so it is safe to resubmit.
 
 7.1. The runner writes the `started` record to disk before it releases the
 command in the guest. If that write fails, or the job is cancelled while the VM
-boots, the command never runs. Tests:
-`windows_backend_started_write_failure_destroys_unreleased_vm_and_dispatches_next`,
-`windows_backend_cancel_during_boot_never_releases_command`,
-`windows_backend_withdrawal_during_boot_destroys_prepared_vm`.
+boots, the command never runs.
 
 7.2. A command may run silently for as long as its timeout allows; there is no
 agent inactivity deadline while it runs. Boot, transfer, collection and
-shutdown each have bounds. Cancel never waits for the guest to answer. Tests:
-`windows_backend_silent_commands_have_no_agent_deadline_and_cancel_never_waits_for_agent`,
-`windows_backend_pre_start_bounds_and_untrusted_frames_refuse_and_clean_up`.
+shutdown each have bounds. Cancel never waits for the guest to answer.
 
 7.3. Stopping `MotorHost` detaches relays that cannot finish within its stop
 deadline without stopping `MotorRunner`. After `MotorHost` restarts, a caller
 can reattach to the same job. A restart of **`MotorRunner`** is different: it
 stops orphaned VMs, and a started job that loses its VM ends as `outcome_unknown`.
-A runner deploy therefore waits for started Windows jobs to finish. Tests:
-`windows_reconcile_stops_orphan_units_and_uses_windows_names_for_status`,
-`windows_started_unit_backed_job_keeps_drain_waiting`,
-`windows_qualification_runner_sigkill_reconciles_boot_and_started_jobs` (operator-only).
+A runner deploy therefore waits for started Windows jobs to finish.
 See [drain-and-rollback.md](drain-and-rollback.md).
 
 After a job VM is removed, the runner keeps the guest logs it collected from
@@ -515,7 +479,6 @@ Each workspace has its own dynamically expanding 100 GiB build-cache disk, attac
 second drive with the serial `motor-cache`; the guest mounts it at `C:\t\`
 and junctions the workspace's `target` directory to that same volume root.
 Existing smaller disks remain usable and are not resized. Tests:
-`windows_backend_new_cache_is_100_gib_and_existing_disks_are_not_resized`,
 `windows_backend_hyperv_cache_is_100_gib_and_usage_query_never_mounts`.
 Unless the caller sets `CARGO_TARGET_DIR` (case-insensitively), the agent defaults
 it to `C:\t`, keeping MSVC linker output paths short even for a long checkout.
@@ -527,9 +490,7 @@ This exception does not cover a caller-set `CARGO_TARGET_DIR` elsewhere. The env
 default overrides Cargo's `build.target-dir` configuration; a caller environment
 value or Cargo's `--target-dir` selects a different path. Tests:
 `job_target_dir_defaults_to_short_cache_mount`,
-`caller_target_dir_wins_case_insensitively`, and
-`windows_qualification_baseline_machine_wide_toolchain_and_msvc_build`
-(operator-only for the last test).
+`caller_target_dir_wins_case_insensitively`.
 
 The same cache volume is also available as the drive `T:\`.
 A job that needs a build folder with no reparse point in its path can set
@@ -550,8 +511,7 @@ preparation, and like any failed preparation the host discards it, so the
 workspace's next job starts on a new disk. Tests:
 `formatter_refuses_every_initialized_layout_including_interrupted_ones`,
 `stranded_partition_without_ntfs_volume_is_refused_not_reformatted`,
-`natively_initialized_layout_passes_the_reuse_checks`,
-`windows_backend_interrupted_cache_initialization_discards_disk_and_next_job_recreates_it`.
+`natively_initialized_layout_passes_the_reuse_checks`.
 
 A disk is kept for the next job only when the command reached a known outcome
 (any exit code counts), the guest dismounted the disk cleanly, and the VM unit
@@ -559,24 +519,20 @@ exited normally. Otherwise the disk is discarded. Even after a clean job, the
 host discards a disk whose container has allocated at least 90% of its virtual
 capacity, logging the workspace's cache-key hash and the allocated and virtual
 sizes. After stopping the VM, the host reads container metadata without mounting
-the cache: `Get-VHD`'s `FileSize` and `Size` on Hyper-V, or `qemu-img info`'s
-`actual-size` and `virtual-size` on QEMU. The comparison uses the disk's actual
-virtual capacity, including for existing smaller disks. It is a conservative
+the cache: `Get-VHD` reports `FileSize` and `Size`. The comparison uses the
+disk's actual virtual capacity, including for existing smaller disks. It is a conservative
 rule, not a measurement of guest free space: dynamically expanding disks do not
 shrink when guest files are deleted, so a disk that was once nearly full can
 start cold even after files were removed. If size information is unavailable,
 the host keeps an otherwise clean disk as before. The next job after a discard
 starts on a fresh disk. Tests:
-`windows_backend_nearly_full_cache_is_discarded_and_next_job_recreates_it`,
-`windows_backend_unreported_cache_size_keeps_clean_disk`,
 `windows_cache_container_allocation_threshold_uses_virtual_size`.
 Disks are evicted least
 recently used under disk pressure, never while attached or recently used.
 Tests: `windows_cache_key_includes_baseline_name_and_toolchain`,
 `windows_cache_reuse_requires_clean_dismount_normal_exit_and_known_outcome`,
 `windows_reconcile_discards_marked_disks_but_keeps_unattached_disks`,
-`windows_pressure_is_lru_and_never_evicts_marked_recent_or_owned_disks`,
-`windows_qualification_cache_isolation_and_hard_cancel_discards_disk` (operator-only).
+`windows_pressure_is_lru_and_never_evicts_marked_recent_or_owned_disks`.
 
 Two workspaces never share a disk, but jobs in the same workspace do: a job can
 leave files in the cache that the next job in that workspace reads.
@@ -592,6 +548,4 @@ the volume GUID, never the mutable workspace junction or `C:\t` pathname; the
 mount folder is left in the disposable OS overlay. Tests:
 `reused_cache_missing_grant_never_updates_acl`,
 `mount_folder_refuses_links_and_nonempty_directories`,
-`privileged_dismount_never_resolves_the_job_mount_folder`,
-`windows_backend_missing_cache_grant_discards_and_retries_once_before_start`, and
-`windows_backend_missing_cache_grant_on_retry_refuses_without_third_boot`.
+`privileged_dismount_never_resolves_the_job_mount_folder`.

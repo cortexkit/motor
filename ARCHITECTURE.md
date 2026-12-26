@@ -4,8 +4,8 @@ Motor runs build and test commands for coding agents on remote machines,
 against a snapshot of the caller's checkout. The checkout stays available at
 the caller's absolute path; opted-in Linux repositories also use a fixed path
 inside each job, as described below.
-Linux hosts default to tenant VMs and also have an opt-in per-job VM
-implementation; Windows and macOS jobs each run in a fresh virtual machine.
+Hosted Linux jobs run in one Firecracker VM per job or in a Boat overflow
+sandbox. Windows jobs use Hyper-V; macOS jobs use Virtualization.framework.
 Output streams back as it is produced, a job survives dropped connections, and
 a command is never run twice: a job either
 ran, provably did not start, or is reported as unknown.
@@ -27,13 +27,13 @@ map and says where new code goes.
 | Broker | Not in this repository | Cloud service | Places jobs on registered hosts by platform and capacity, issues signed leases, and bills usage. Eligible Linux jobs can also use an overflow sandbox. Motor keeps a byte-pinned copy of the broker contract and vectors in `crates/motor-lease/contracts/cloud/`. |
 | Lease library | `crates/motor-lease` | Used by `ck-motor`, `motor-host` and `motor-runner` | Lease tokens and signatures, without I/O; `motor-fake-broker` is a test broker. |
 | `motor-host` | `crates/motor-host` | Registered host | TLS admission for leases, relay to the runner, heartbeats, usage and metrics to the broker, drain, SQLite state and per-job replay. Runs beside the runner in local-runner mode on macOS and Windows. [docs/hosted-host.md](docs/hosted-host.md) |
-| `motor-vm-helper` | `crates/motor-vm-helper` | Hosted server, root | Owns Firecracker tenant and job VMs, disks, cgroups, network and per-account cache credentials. [docs/linux-microvm.md](docs/linux-microvm.md) |
-| `motor-runner` | `crates/motor-runner` | Linux: a tenant VM, job VM or overflow sandbox. Windows and macOS: the runner host | Admission, queueing, Git mirrors, workspaces, execution, retained output. A job VM uses the tenant runner restricted to one job and workspace. |
+| `motor-vm-helper` | `crates/motor-vm-helper` | Hosted Linux server, root | Owns Firecracker job and recovery VMs, disks, cgroups, network and per-account cache credentials. [docs/linux-microvm.md](docs/linux-microvm.md) |
+| `motor-runner` | `crates/motor-runner` | Linux job VM or Boat sandbox; Windows or macOS runner host | Admission, queueing, Git mirrors, workspaces, execution and retained output. |
 | Linux sandbox | `crates/motor-runner/src/isolation*`, `systemd.rs`, `network*.rs` | Wherever a Linux runner runs | Runs each Linux job as `motor-job` in a transient systemd service. [docs/job-isolation.md](docs/job-isolation.md) |
-| Windows backend | `crates/motor-runner/src/windows/` | Windows runner host | One VM per job from a sealed baseline: QEMU on a Linux host, or Hyper-V on a Windows host. [docs/windows-jobs.md](docs/windows-jobs.md) |
+| Windows backend | `crates/motor-runner/src/windows/` | Windows runner host | One Hyper-V VM per job from a sealed baseline. [docs/windows-jobs.md](docs/windows-jobs.md) |
 | Windows guest agent | `crates/motor-winagent` | Inside the Windows VM | Receives the tree, runs the command as the guest's job account, reports its exit code. |
 | macOS backend | `crates/motor-runner/src/macos/`, `crates/motor-macvm`, `crates/motor-macagent` | macOS runner host | One Virtualization.framework VM per job; `motor-macvm` drives the VM, `motor-macagent` runs the command inside it. [docs/macos-runner.md](docs/macos-runner.md) |
-| Compile cache | `crates/motor-runner/src/compile_cache.rs`, `writer/` | Runner instance | Shared read-only sccache for Linux jobs, filled by trusted builds of the default branch. [docs/compile-cache.md](docs/compile-cache.md) |
+| Compile cache | `crates/motor-runner/src/compile_cache.rs`, `remote_cache*` | Runner instance | Local and remote compiler results for ordinary jobs. [docs/compile-cache.md](docs/compile-cache.md) |
 | Scheduler | `crates/motor-runner/src/cpu.rs`, `engine.rs`, `disk.rs` | Runner instance | vCPU claims, CPU pinning, queue order, disk admission and cleanup. [docs/scheduling.md](docs/scheduling.md) |
 | Build-slot supervisor | `crates/prefrontal-build-slot` | Inside Linux jobs | Compiler wrapper that limits concurrent compiler processes across the jobs on one machine. |
 
@@ -82,19 +82,16 @@ map and says where new code goes.
     `motor-host` reports the job's usage to the broker.
 
 Between jobs, maintenance expires old history and idle workspaces, cleans up
-disk below its free-space goal, retires Git mirrors unused for 30 days
-(`crates/motor-runner/src/retirement.rs`), and runs compile-cache fills when
-capacity is free.
+disk below its free-space goal, and retires unused Git mirrors. The runner
+does not start background builds.
 
 ## State
 
 - **Runner.** An instance's own state lives under its state root: the job
   table, retained output, Git mirrors, the workspace catalog, sandbox runtime
-  directories, the compile cache and opt-in local build bases. Workspaces live
-  at the callers' paths under the runner's workspace roots, on the same
-  reflink-capable filesystem.
-  In a tenant VM that filesystem is the VM's persistent job disk. In per-job
-  mode, the workspace disk retains mirrors, the workspace catalog, snapshot ref
+  directories and the compile cache. Workspaces live at the caller paths on a
+  reflink-capable filesystem. In a Linux job VM, the workspace disk retains
+  mirrors, the workspace catalog, snapshot ref
   pins and retirement metadata; per-execution history is cleared before the
   runner starts.
 - **Host.** `motor-host` keeps leases, relay positions, billing records and
@@ -121,14 +118,10 @@ unusable runner status makes the host report unhealthy with no free capacity.
 
 ## Per-job Linux VM mode
 
-Linux Firecracker hosts use `tenant` (the default) or `per_job` in the
-`motor-host` JSON `mode` setting. Per-job mode cold-boots one Firecracker VM
-per job with no memory snapshot or warm VM hold. The tenant image build produces
-job `rootfs.ext4`/`toolchain.ext4`; the helper supplies guest runner arguments
-on the boot line. Startup requires a
-configured helper and an active published, verified generation. A host moves
-between modes with the
-[drained switch procedure](docs/hosted-host.md#switch-a-drained-host-between-modes).
+Linux Firecracker hosts use `mode: "per_job"`. Each job cold-boots a Firecracker
+VM with no memory snapshot or warm VM hold. The image build produces job
+`rootfs.ext4` and `toolchain.ext4`; the helper supplies guest runner arguments
+on the boot line. Startup requires an active published, verified generation.
 
 Each VM uses a shared read-only root, a full physical toolchain copy private to
 its account on read-only virtio-pmem with DAX, and a writable workspace disk on
@@ -138,7 +131,7 @@ The disk is keyed by account and workspace hash and attached to only
 one VM at a time. Hosted Linux jobs from one checkout run on up to four
 server-side copies of the checkout, each with its own workspace hash.
 Preparation and the command run inside the VM, using the
-tenant runner and the systemd sandbox in [job-isolation.md](docs/job-isolation.md).
+guest runner and the systemd sandbox in [job-isolation.md](docs/job-isolation.md).
 There is no separate bundle drive, root job account or container privilege.
 
 Admission reserves permits, boot memory, disk growth, image generation and replay
@@ -176,24 +169,12 @@ and installs the account's read set for jobs, the write key only for jobs with a
 verified cache-write grant, and nothing for recovery. Key bytes never pass
 through `motor-host` or the workspace disk.
 
-Rollback keeps the host drained, selects tenant mode and restarts from retained
-tenant disks through recovery. Before placement resumes, the helper installs
-its current credential set into every tenant VM; a failed install keeps the
-host drained. See the [rollback details](docs/hosted-host.md#per-job-mode-rollback).
-
-## Opt-in Linux fixed paths and build bases
+## Opt-in Linux fixed paths
 
 Fixed checkout paths are Linux-only, off by default and enabled per repository.
 Each enabled job uses a fixed path per account and repository without sharing
-a writable checkout. Streamed output is rewritten to the caller's path, but
-files the job writes are not. A trusted, host-local build base can seed empty
-build folders with copy-on-write data; bases can be evicted under disk pressure.
-
-The numbered contract is in
-[docs/job-isolation.md](docs/job-isolation.md#39-fixed-checkout-paths-and-build-bases),
-base compatibility and recovery in
-[docs/compile-cache.md](docs/compile-cache.md#fixed-paths-and-local-build-bases),
-and pressure ordering in [docs/scheduling.md](docs/scheduling.md#disk-admission).
+a writable checkout. Streamed output is rewritten to the caller path, but
+files the job writes are not. See the [isolation contract](docs/job-isolation.md#39-fixed-checkout-paths).
 
 ## Rules that bite
 
@@ -218,13 +199,11 @@ by the operator tests in the [server gate](docs/server-gate.md).
 - **Fail closed on isolation.** A missing account, ACL tool, `sudo` rule,
   firewall table or Windows layout check refuses startup or the job; nothing
   falls back to running as the runner's account or with weaker isolation.
-- **Guest reports are untrusted.** What a tenant VM reports to `motor-host`
-  can only reduce what the host offers; it never grants capacity or waives
-  billing.
+- **Guest reports are untrusted.** What a job VM reports to `motor-host`
+  can only reduce what the host offers; it never waives billing.
 - **Trusted steps never run caller code.** Dependency fetches, JavaScript
-  installs, compile-cache fills and Windows preparation use locked inputs,
-  offline where possible, and never run package lifecycle scripts as the
-  runner. Jobs only read the shared compile cache.
+  installs and Windows preparation use locked inputs, offline where possible,
+  and never run package lifecycle scripts as the runner.
 - **One job per checkout copy at a time.** A hosted Linux job waits for a
   checkout copy only when all four are busy. Windows and macOS run one job per
   checkout.
@@ -246,10 +225,8 @@ Architecture:
   credentials, storage, direct runs.
 - [docs/scheduling.md](docs/scheduling.md): vCPU claims, CPU allocation, queue
   order, queue wait, disk admission, retention.
-- [docs/compile-cache.md](docs/compile-cache.md): the shared compile cache and
-  its fills.
-- [docs/linux-microvm.md](docs/linux-microvm.md): tenant and job VMs, the helper
-  and the standalone loader.
+- [docs/compile-cache.md](docs/compile-cache.md): local and remote compile caches.
+- [docs/linux-microvm.md](docs/linux-microvm.md): Linux job VMs and the helper.
 
 Contracts:
 
@@ -266,16 +243,14 @@ Contracts:
 
 Operator guides:
 
-- [docs/hosted-host.md](docs/hosted-host.md): provisioning a hosted server, its
-  tenant VM, draining and rollback.
-- [docs/hosted-cutover.md](docs/hosted-cutover.md): moving Linux jobs to
-  hosted servers.
+- [docs/hosted-host.md](docs/hosted-host.md): provisioning a hosted server,
+  publishing Linux job images, draining and rollback.
 - [docs/runner-install.md](docs/runner-install.md): installing a runner.
 - [docs/drain-and-rollback.md](docs/drain-and-rollback.md): drain, deploy and
   roll back a runner.
 - [docs/server-gate.md](docs/server-gate.md): the full pre-push gate.
-- [docs/windows-image.md](docs/windows-image.md): building and qualifying the
-  Windows baseline.
+- [script/windows-runner/README.md](script/windows-runner/README.md): building
+  and qualifying the Windows Hyper-V image.
 - [docs/macos-runner.md](docs/macos-runner.md): the macOS runner and its image.
 
 Elsewhere: [STRUCTURE.md](STRUCTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md),

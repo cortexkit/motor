@@ -5,9 +5,9 @@
 > Breaking changes will happen between versions, including changes to its settings,
 > stored data and interfaces. Pin an exact version if you depend on it.
 
-Motor runs build and test commands for coding agents on remote machines: Linux
-jobs in a tenant VM on a hosted server, Windows and macOS jobs each in a fresh
-virtual machine. A client module on the caller's own machine captures a
+Motor runs build and test commands for coding agents on remote machines. Hosted
+Linux uses one Firecracker VM per job or a Boat overflow sandbox; Windows uses
+Hyper-V and macOS uses Virtualization.framework. A client on the caller machine captures a
 snapshot of the checkout, including uncommitted work, sends only the Git
 history the runner lacks, and the runner checks it out at the same absolute
 path and runs the command in an isolated sandbox. Output
@@ -21,12 +21,12 @@ are separate projects.
 
 | Crate | Role |
 | --- | --- |
-| [`motor-module`](crates/motor-module/README.md) | `ck-motor`, the client module: caller admission, snapshots, broker leases for Linux jobs, SSH to Windows and macOS runners, `ck motor run`, `attach` and `cancel`. |
+| [`motor-module`](crates/motor-module/README.md) | `ck-motor`, the client module: caller admission, snapshots, broker leases, `ck motor run`, `attach` and `cancel`. |
 | `motor-protocol` | The framed client-runner protocol and codec; re-exports the caller types from `cortexkit-exec-remote-types`. |
 | `motor-lease` | Lease tokens and signatures, and the byte-pinned copy of the broker contract. |
 | [`motor-runner`](crates/motor-runner/README.md) | The runner daemon: admission, scheduling, workspaces, Linux sandbox, Windows and macOS VM backends, compile cache. |
-| [`motor-host`](crates/motor-host/README.md) | The hosted server agent: TLS admission for leases, relay to the tenant VM's runner, reports to the broker. |
-| [`motor-vm-helper`](crates/motor-vm-helper/README.md) | Root service owning the Firecracker tenant VMs on a hosted server. |
+| [`motor-host`](crates/motor-host/README.md) | The hosted server agent: TLS admission for leases, relay to the runner, reports to the broker. |
+| [`motor-vm-helper`](crates/motor-vm-helper/README.md) | Root service owning Firecracker job and recovery VMs on Linux hosts. |
 | `motor-macvm`, `motor-macagent` | The macOS job VM driver and the guest agent inside each macOS job VM. |
 | `motor-winagent` | The guest agent inside each Windows job VM. A standalone crate outside the workspace. |
 | `prefrontal-build-slot` | Compiler-slot supervisor that limits concurrent compiles across jobs; vendored, see [VENDORED.md](crates/prefrontal-build-slot/VENDORED.md). |

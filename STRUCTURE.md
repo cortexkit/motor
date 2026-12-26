@@ -15,18 +15,17 @@ crates/
   motor-lease/           lease tokens and signatures; contracts/cloud/ is the byte-pinned broker contract
   motor-runner/          the runner daemon: admission, queue, workspaces, sandbox, VM backends
   motor-host/            host agent: TLS admission, relay to runners, broker reporting
-  motor-vm-helper/       root service owning Firecracker tenant and job VMs
+  motor-vm-helper/       root service owning Firecracker job and recovery VMs
   motor-macvm/           macOS VM driver for the macOS backend (Virtualization.framework)
   motor-macagent/        guest agent inside each macOS job VM
   motor-winagent/        guest agent inside each Windows job VM; outside the workspace, own Cargo.lock
   prefrontal-build-slot/ compiler wrapper limiting concurrent compiles; vendored, see its VENDORED.md
 script/
-  runner/                Linux runner setup, deploy, the toolchain manifest (toolchain.json) and its checks
-  hosted-host/           hosted server installer and admin client (hosted_host.py)
-  tenant-image/          builds the tenant VM kernel and root filesystem
-  tenant-provision/      creates, resizes and removes tenant VMs (provision.py)
+  runner/                Linux operator test runner, toolchain manifest (toolchain.json) and checks
+  hosted-host/           hosted Linux installer, capacity policy and admin client
+  tenant-image/          builds the kernel, root filesystem and toolchain for Linux job VMs
   windows-runner/        Windows runner host on Hyper-V: release bundle, install, qualification
-  windows-vm/            Windows job VM baseline for the QEMU backend: build and qualification
+  windows-vm/            Windows guest image setup inputs for Hyper-V
   macos-runner/          macOS runner install and job VM image
   boat-image/            overflow sandbox image and its host services
   boat-probe/, cache-bench/, hyperv-spike/, tenant-vm-spike/
@@ -39,18 +38,17 @@ test-vectors/exec-remote-v1/
 
 ## `crates/motor-runner/src`
 
-- `main.rs`: command-line flags, backend choice (`--backend`), tenant VM and
-  overflow-sandbox modes.
+- `main.rs`: server flags, backend choice, guest VM and Boat sandbox entry points.
 - `engine.rs`, `engine/`: job admission, queue, dispatch and lifecycle.
 - `server.rs`: the protocol server for client frames.
 - `storage.rs`: the job table and retention.
 - `workspace.rs`, `workspace/`: Git mirrors, checkouts at the caller's path,
-  dependency preparation, warm builds.
+  and trusted dependency preparation.
 - `isolation.rs`, `isolation/`, `systemd.rs`, `network*.rs`, `permissions/`:
   the Linux job sandbox.
 - `cpu.rs`, `disk.rs`: vCPU claims and pinning; disk admission and cleanup.
-- `compile_cache.rs`, `writer.rs`, `writer/`, `remote_cache*`: the shared
-  compile cache, its fills and the remote cache gateway.
+- `compile_cache.rs`, `remote_cache*`: local and remote compile caches and the
+  remote cache gateway.
 - `source_seal.rs`, `source_seal/`: read-only tracked source on Linux.
   `source_mtimes.rs`: unchanged files keep their times between jobs on Windows
   and macOS.
@@ -58,11 +56,10 @@ test-vectors/exec-remote-v1/
 - `sibling_snapshots.rs`, `sibling_snapshots/`: read-only sibling checkouts.
 - `caller_path.rs`, `caller_path/`: caller path checks and caller-root mapping.
 - `retirement.rs`: retiring unused Git mirrors.
-- `tenant.rs`, `tenant_agent/`: lease admission and tenant VM channels.
+- `tenant.rs`, `tenant_agent/`: lease admission and job VM guest channels.
   `tenant_local/`: local job, event and admin channels to `motor-host`, including
   Unix sockets on macOS and named pipes on Windows.
-- `windows.rs`, `windows/`: the Windows backend (`vm.rs` for QEMU, `hyperv.rs`
-  for Hyper-V).
+- `windows.rs`, `windows/`: the native Hyper-V backend.
 - `macos.rs`, `macos/`: the macOS backend.
 - `boat_quota*.rs`: disk quotas in an overflow sandbox.
 - `metrics.rs`, `metrics/`: monitor metrics for the dashboard.
@@ -109,12 +106,12 @@ hosts and relays each leased job to it.
 | Admission, queueing, transfers, workspaces, retention | `crates/motor-runner/src/engine.rs`, `server.rs`, `storage.rs`, `workspace/` |
 | Linux job sandbox | `crates/motor-runner/src/isolation*`, `systemd.rs`, `network*.rs` |
 | Hosted server admission, relay, broker reporting | `crates/motor-host` |
-| Tenant VM lifecycle, disks, network | `crates/motor-vm-helper`, with provisioning in `script/tenant-provision/` |
-| Tenant VM image contents | `script/tenant-image/` and the toolchain manifest `script/runner/toolchain.json` |
+| Linux job VM lifecycle, disks, network | `crates/motor-vm-helper`; host installation in `script/hosted-host/` |
+| Linux job image contents | `script/tenant-image/` and `script/runner/toolchain.json` |
 | Windows backend, host side | `crates/motor-runner/src/windows/` |
 | Windows guest agent | `crates/motor-winagent` |
 | macOS backend | `crates/motor-runner/src/macos/`, `crates/motor-macvm`, `crates/motor-macagent` |
-| Compile cache and warm builds | `crates/motor-runner/src/compile_cache.rs`, `writer/`, `workspace/` |
+| Compile caches | `crates/motor-runner/src/compile_cache.rs`, `remote_cache*` |
 | Repository gates and fences | `scripts/` |
 | Documentation | `docs/`, one topic per file |
 

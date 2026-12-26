@@ -33,13 +33,8 @@ is not an isolation boundary.
 non-administrative account without a login shell. Test:
 `isolated_host_backend_launch_runs_in_motor_job_service_with_022_umask`.
 
-2.2. Compile-cache fills run as `motor-cache`, a separate account; see
-[compile-cache.md](compile-cache.md). Each sandbox account must exist and must
-differ from root, from the runner's account and from the other sandbox account,
-and must not belong to `sudo`, `admin`, `adm`, `lxd` or `docker`. Test:
-`writer_identity_refuses_missing_aliases_and_administrative_groups`
-(`crates/motor-runner/src/isolation/writer.rs`). The runner itself runs as its
-service account and never executes job code as that account.
+2.2. The runner's service account is distinct from `motor-job`. Caller code
+never runs as the service account.
 
 2.3. A job has no passwordless `sudo`. Test: `isolated_job_has_no_passwordless_sudo`.
 
@@ -68,9 +63,6 @@ siblings are read-only shares. On Windows the guest agent denies the job account
 writes and deletion through file permissions, in the workspace and in siblings.
 On both, snapshot files below a `node_modules` folder stay writable; on macOS so
 do those below a `target` folder.
-Compile-cache fill builds are not sealed: they build trusted default-branch
-commits rather than uploaded job snapshots.
-
 The sandbox has its own empty root directory (`RootDirectory=`) with only the
 paths below bound in. `ProtectSystem=strict`, `ProtectHome=tmpfs`,
 `PrivateTmp=yes`, `PrivateDevices=yes` and `ProtectProc=invisible` apply on top.
@@ -108,16 +100,12 @@ The complete mount list is not covered by one test; the
 properties. A Rust job also gets `CARGO_TARGET_DIR=/run/motor/target` and
 `SCCACHE_DIR=/motor-cache`.
 
-Boat sandboxes and tenant VMs have no shared compile cache: their jobs get
-no `/motor-cache` mount, no `RUSTC_WRAPPER` and no `SCCACHE_*` variables. A Rust
-job there still builds in the host backend's fixed folder:
-`CARGO_TARGET_DIR=/run/motor/target`, bound to the workspace's own `target/`, so
-build paths and `./target` behave identically everywhere. Tests:
-`hosted_jobs_bypass_shared_compile_cache_but_keep_the_fixed_target_folder`,
-`tenant_rust_launch_builds_in_fixed_target_without_compile_cache`
-(`crates/motor-runner/src/backend_tests.rs`).
+Boat sandboxes and Linux job VMs use the workspace-local build output.
+A Rust job builds in the fixed `CARGO_TARGET_DIR=/run/motor/target`, bound to
+the workspace target folder. Ordinary jobs can use the configured remote
+compile cache; see [compile-cache.md](compile-cache.md).
 
-Linux Rust jobs and cache fills also get
+Linux Rust jobs also get
 `CARGO_BUILD_BUILD_DIR=/run/motor/target/bd/{workspace-path-hash}`. Cargo expands
 the template to give each workspace path its own intermediate outputs under
 `target/bd/<hash>/<profile>/`. Final binaries stay in `target/<profile>/`.
@@ -133,7 +121,7 @@ when dep-info proves it belongs to neither the checkout nor its siblings;
 unknown or unreadable evidence keeps it. The legacy one-time migration leaves
 v2 and mixed-layout profiles intact. The stale-unit sweep keeps each v2 hash
 directory indivisible, including fingerprints and build-script state. See
-[compile-cache.md](compile-cache.md#fixed-paths-and-local-build-bases) for tests.
+[compile-cache.md](compile-cache.md#fixed-checkout-paths) for tests.
 
 A build script that runs a nested Cargo in the same workspace inherits this
 variable. `--target-dir` does not move a build folder that
@@ -160,12 +148,9 @@ error naming its unit, not permission to launch an offline retry beside it.
 jobs' sandboxes. Tests: `isolated_job_cannot_access_runner_or_other_jobs` and
 `isolated_jobs_receive_private_shm_that_disappears_after_they_end` (operator-only).
 
-3.2. A job can read shared registry sources but cannot write them, and it
-cannot write the shared compile cache. Tests:
-`isolated_job_can_read_0640_shared_registry_crate_after_preparation`,
-`isolated_job_cannot_write_shared_registry`,
-`isolated_reader_hits_across_workspaces_and_cannot_poison_cache`
-(`crates/motor-runner/src/isolation/writer.rs`).
+3.2. A job can read shared registry sources but cannot write them. Tests:
+`isolated_job_can_read_0640_shared_registry_crate_after_preparation` and
+`isolated_job_cannot_write_shared_registry`.
 
 3.3. A job's files are created with umask `022`, whatever the runner's umask.
 Tests: `isolated_job_uses_022_umask_and_creates_755_directories_under_loose_parent`,
@@ -202,7 +187,7 @@ sources without running build scripts. Tests: `isolated_nested_javascript_jobs_r
 `crates/motor-runner/src/isolation/javascript_tests.rs`.
 
 Cargo preparation starts with `cargo fetch --locked`. On Linux (the build
-server, tenant VMs and per-job VMs), only a Cargo error saying the lockfile
+server and job VMs), only a Cargo error saying the lockfile
 needs updating permits one online unlocked fetch. Tenant preparation first
 tries its existing offline locked fallback. The unlocked fetch runs on a
 runner-owned private reflink copy beside the checkout, excluding top-level
@@ -356,15 +341,10 @@ owner marker.
 `/Users`.** A workspace, repository or sibling that lies inside, or contains, a
 catalogued workspace, a sibling, a live job, a running admission or a running
 prepare is refused with the same `workspace_setup_failed` detail, in both
-orders, whether a job or a setup holds the first one. Mapped trees have one
-addition: a derived cache-fill checkout (the `.motor-base-<instance>-<name>`
-checkout a warm build uses) also counts as a known workspace, so a fill never
-nests a workspace and a workspace never nests a fill. The detail names both
-caller paths and the refusal happens before anything is created. `/home/u/proj2`
-is accepted beside `/home/u/proj`. Tests:
-`mapped_nested_workspaces_fence_catalog_running_starting_admission_and_prepare_in_both_orders`,
-`mapped_fill_checkouts_join_the_nested_known_set`,
-`queue_base_skips_a_mapped_fill_that_nests_a_workspace_and_retries`
+orders, whether a job or a setup holds the first one. The detail names both
+caller paths before anything is created. `/home/u/proj2` is accepted beside
+`/home/u/proj`. Test:
+`mapped_nested_workspaces_fence_catalog_running_starting_admission_and_prepare_in_both_orders`
 (`crates/motor-runner/src/tests/caller_authorization.rs`); the `/Users`
 equivalents are `nested_workspace_is_refused_before_any_workspace_is_created`
 (`crates/motor-runner/src/tests/nested_workspaces.rs`).
@@ -389,8 +369,7 @@ link whose target leaves the caller workspace, including any target spelled with
 the host directory, is `escape`. Tests:
 `mapped_run_executes_in_the_host_checkout_and_returns_files_at_caller_paths`,
 `mapped_chunked_returns_refuse_outside_and_host_form_links`,
-`mapped_return_reads_use_host_files_and_refuse_escapes`,
-`mapped_writer_refusal_details_name_the_caller_not_host_storage`
+`mapped_return_reads_use_host_files_and_refuse_escapes`
 (`crates/motor-runner/src/tests/caller_authorization.rs`).
 
 Returned files from Linux and macOS keep their executable bit. On macOS, files
@@ -452,7 +431,7 @@ the flag. No binary that predates mapping may run against mapped state. The
 operator procedure is in
 [runner-install.md](runner-install.md#9-optional-caller-roots-for-home-checkouts).
 
-## 3.9 Fixed checkout paths and build bases
+## 3.9 Fixed checkout paths
 
 3.9.1. **Opt-in, Linux only.** Fixed paths are off by default. The runner takes
 repeated `--fixed-path-repository <root>` options, matching the request's caller
@@ -469,22 +448,9 @@ required by these options. Windows and macOS runners are unchanged. Tests:
 `fixed_paths_require_subject_and_isolation_only_when_enabled`
 (`crates/motor-runner/src/main.rs`).
 
-Provisioning uses the list setting `fixed_path_repositories` with the same
-grammar. A missing or empty list preserves the old runner arguments; changing
-only the list in a resize re-renders them. The helper and guest parsers must
-accept the options before enablement. Tests:
-`test_fixed_path_disabled_runner_args_golden`,
-`test_fixed_path_enabled_record_round_trips_and_renders`,
-`test_fixed_path_records_refuse_malformed_roots`
-(`script/tenant-provision/test_provision.py`),
-`test_fixed_path_only_resize_rerenders_args_without_registry_field`
-(`script/tenant-provision/test_resize.py`),
-`fixed_path_arguments_accept_opt_in_and_preserve_legacy`,
-`fixed_path_arguments_reject_malformed_values`
-(`crates/motor-vm-helper/src/tenant/activation.rs`),
-`fixed_path_options_round_trip_to_runner_command`,
-`fixed_path_options_reject_malformed_values`
-(`crates/motor-runner/src/tenant_agent.rs`).
+A Linux job VM gets its fixed path policy from the root-owned helper
+[`job_vms.fixed_path_repositories`](hosted-host.md#helper-job-vm-settings)
+map. The job cannot supply that policy.
 
 3.9.2. **One path string, private checkouts.** An enabled job starts at
 `/w/<account>/<repo-key>/<name>` plus its requested relative working directory.
@@ -516,8 +482,8 @@ caller workspace, and `/w/<account>/<repo-key>/<sibling-basename>`. Git's
 
 3.9.4. **Collisions use caller paths.** A sibling with the repository's basename,
 or two siblings with one basename, makes that job use the legacy mounts, unit
-arguments and build-directory preparation roots, with one warning, no rewrite
-and no seed. Tests: `fixed_paths_reject_basename_collisions_and_keep_sibling_order`
+arguments and build-directory preparation roots, with one warning and no rewrite.
+Tests: `fixed_paths_reject_basename_collisions_and_keep_sibling_order`
 (`crates/motor-runner/src/caller_path.rs`),
 `rewrite_launch_map_pairs_checkout_and_siblings_and_omits_fallback`
 (`crates/motor-runner/src/tests/monitoring.rs`),
@@ -555,48 +521,11 @@ partial suffix is emitted unchanged, once, before the terminal record. Tests:
 `rewrite_durable_partial_path_survives_quiet_passes_and_exit_once`
 (`crates/motor-runner/src/tests/monitoring.rs`).
 
-3.9.7. **Bases are not shared writable targets.** Trusted default-branch fills
-can publish a base at `<state_dir>/build-bases/<repo-key>/current`, shared by
-worktrees on this host and account only. The repository's default branch and
-its locked dependencies are trusted, just as for the shared compile cache;
-code on other branches is untrusted. A malicious default branch can poison
-both the shared compile cache and its build bases, whose output may seed later
-jobs of the same account and repository. An eligible empty `target/` receives a
-copy-on-write reflink clone. Only a newly seeded folder gets the content-based
-time step: unchanged tracked files and directories get the fill start time,
-changed ones get the time step's start time. A kept folder is never time-set.
-Jobs with siblings are not seeded. Publication, the six-hour refresh bound,
-compatibility checks and recovery are described with their tests in
-[compile-cache.md](compile-cache.md#fixed-paths-and-local-build-bases).
-The content-based time step leaves Cargo outputs untouched on both v1 and v2.
-Compatibility uses the runner compiler when no toolchain selector exists, or
-the exact release from one snapshot selector. Floating, partial, path-based or
-ambiguous selectors disable reuse and publication rather than risk seeding
-across toolchains or layouts.
-Tests: `isolated_seed_base_is_warm_and_copy_on_write`,
-`isolated_seed_old_dated_change_rebuilds_changed_crate_and_dependents_once`,
-`isolated_seed_kept_folder_edit_and_revert_each_rebuild`
-(`crates/motor-runner/src/tests/isolated_seed.rs`),
-`eligibility_refuses_incompatible_records_and_leftovers`
-(`crates/motor-runner/src/seed.rs`).
-
-In per-job hosted execution, a new worktree instead forks an eligible warm
+3.9.7. **New worktrees may reuse checkout disks.** In Linux hosted execution,
+a new worktree forks an eligible warm
 checkout disk in the same account and repository when forking is enabled. It
 starts empty if forking is disabled or no donor can be copied. Existing
 worktrees keep their own disks.
-
-3.9.8. **Install the matching permissions helper before deployment.** Base
-publication and removal use fixed no-follow `check-staging-links` and
-`remove-staging` helper operations. On an unprivileged Linux runner, reinstall the matching
-`/usr/local/libexec/motor-runner-permissions` and its sudoers rules before
-deploying the runner, even if no repository is enabled. A root runner performs
-the operations in-process. See [runner-install.md](runner-install.md) for helper
-installation. Tests: `install_contract_requires_matching_helper_and_both_staging_grants`
-(`crates/motor-runner/src/permissions/tests.rs`),
-`test_only_fixed_native_operations_are_granted_to_the_trusted_operator`,
-`test_missing_helper_grant_aborts_before_drain_or_stop`
-(`script/runner/test_deploy.py`). The operator's reinstall itself is not covered
-by a test.
 
 3.9.9. **On a Boat machine the next folder takes over the checkout.** Boat
 enables fixed paths for every repository, and the account in the path is the
@@ -700,7 +629,7 @@ Tests: `post_credential_drop_rearms_parent_death_signal`,
 
 4.4.2. How a job can tell it is inside a motor job sandbox. On every Linux
 host backend that runs jobs (the operator test instance, a Boat sandbox and a
-hosted tenant VM or job VM) these hold, and callers may rely on them:
+hosted job VM) these hold, and callers may rely on them:
 
 1. The job's process runs in the cgroup of its own transient system service,
    `/proc/self/cgroup` reads `0::/motor.slice/motor-jobs.slice/motor-job-<uuid>.service`, with a
@@ -733,15 +662,10 @@ and the `motor-job` account. It requires a dedicated root/KVM host and is not
 portable qualification. The live Boat probe also checks PID 1 and
 `/proc/1/cgroup` (4.1).
 
-4.4.3. All job and cache-writer services, snapshot dependency helpers, Windows
-preparation and QEMU services share `motor-jobs.slice`. Its `MemoryHigh=75%`
-throttles and reclaims before `MemoryMax=85%` invokes cgroup OOM; percentages
-refer to physical host RAM, so the same policy scales down on Boat and tenant
-VMs. Swap is disabled for this slice. The remaining 15% is headroom for the
-runner and system, not a reservation against unrelated host workloads. The
-per-job limits in section 7.2 also apply. A slice cap bounds actual aggregate use,
-unlike charging admission for each job's declared maximum, which would reject
-low-memory jobs unnecessarily. CPU admission is unchanged.
+4.4.3. Linux job services and snapshot dependency helpers share
+`motor-jobs.slice`. The guest slice bounds aggregate use and disables swap.
+The host also applies [its own capacity limit](hosted-host.md#host-capacity).
+The per-job limits in section 7.2 also apply.
 
 Work services have `OOMScoreAdjust=900` and `OOMPolicy=kill`, so an OOM victim's
 remaining processes are stopped. Runners stay outside that slice at `-900`.
@@ -752,7 +676,7 @@ The unprivileged build-server user manager cannot lower an inherited OOM score:
 `user@<operator-uid>.service` drop-in as well as the user runner units and the
 system slice. Drain every instance and reboot before using the new negative
 user-service score; reloading alone does not change the running user manager.
-Boat and tenant runners are system services, so PID 1 can set their score
+Boat and Linux guest runners are system services, so PID 1 can set their score
 directly. The separate root permission-repair CLI raises its own score to 900;
 root runners' in-process permission walks are still part of the runner.
 
@@ -990,7 +914,7 @@ A job can fill the disk while it runs. Not covered by a test.
 7.5. There is no per-job limit on the number of processes or threads beyond
 the memory cap and the host's own limits. Not covered by a test.
 
-7.6. Linux jobs and repository-building cache fills start with an open-file soft
+7.6. Linux jobs start with an open-file soft
 limit of 65536 and hard limit of 524288 (`LimitNOFILE=65536:524288`). macOS jobs
 start with a soft `RLIMIT_NOFILE` of `min(65536, hard)`, leaving the inherited
 hard limit unchanged. Windows jobs have no POSIX open-file limit. Tests:
