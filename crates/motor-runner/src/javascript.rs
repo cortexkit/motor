@@ -178,7 +178,8 @@ pub(crate) fn pnpm_workspaces(text: &str) -> Vec<String> {
 
 /// Whether workspace `patterns` declared in the directory `base` name
 /// `directory`; both paths are relative to the same checkout. The last matching
-/// pattern decides, so `!` leaves out what an earlier pattern named. Syntax
+/// pattern decides, so `!` leaves out what an earlier pattern named, except a
+/// folder listed by its plain path, which Bun keeps as a member. Syntax
 /// beyond `*`, `?` and `**` counts as a match, and never as an exclusion, so
 /// that a manifest the package manager may read is never overlooked. For the
 /// same reason `ignore_case` compares the names after a wildcard as a disk does
@@ -198,10 +199,11 @@ pub(crate) fn is_workspace_member(
     let (base, directory) = (names(base), names(directory));
     let mut member = false;
     for pattern in patterns {
-        let (negated, pattern) = match pattern.strip_prefix('!') {
-            Some(pattern) => (true, pattern),
-            None => (false, pattern.as_str()),
-        };
+        // An even number of `!` cancels out. pnpm reads `!(` as the start of a
+        // name pattern, not as an exclusion.
+        let marks = pattern.len() - pattern.trim_start_matches('!').len();
+        let pattern = &pattern[marks..];
+        let negated = marks % 2 == 1 && !pattern.starts_with('(');
         let mut parts: Vec<&str> = base.iter().map(String::as_str).collect();
         let mut literal = parts.len();
         for part in pattern.split('/') {
@@ -221,6 +223,9 @@ pub(crate) fn is_workspace_member(
             negated,
             ignore_case && !negated,
         ) {
+            if !negated && !pattern.contains(['*', '?', '[', '{', '(', '\\']) {
+                return true;
+            }
             member = !negated;
         }
     }
@@ -366,7 +371,12 @@ mod tests {
             "packages/a/test/x"
         ));
         assert!(member(&["!packages/a", "packages/a"], "", "packages/a"));
+        // Two marks cancel out, and a folder listed by its path stays a member.
+        assert!(member(&["!!packages/a"], "", "packages/a"));
+        assert!(!member(&["packages/*", "!!!packages/a"], "", "packages/a"));
+        assert!(member(&["packages/a", "!packages/*"], "", "packages/a"));
         // Syntax this doesn't model never hides a member.
+        assert!(member(&["!(docs)"], "", "packages"));
         assert!(member(&["packages/{a,b}"], "", "packages/c"));
         assert!(member(&["packages/*", "!packages/{a,b}"], "", "packages/a"));
         assert!(member(&["*", "!*"], "", ".config"));
