@@ -43,16 +43,11 @@ fn emergency_write_block_controls_require_explicit_boolean_and_round_trip() {
 fn recovery_operation_is_additive_and_existing_agent_bytes_are_unchanged() {
     for bytes in [
         r#"{"op":"attach_tenant","generation":1,"unix_ms":2,"seed":"seed","address":"10.200.1.2/30","gateway":"10.200.1.1","resolvers":["1.1.1.1"],"hostname":"host","machine_id":"id"}"#,
-        r#"{"op":"post_restore","unix_ms":2,"seed":"seed"}"#,
         r#"{"op":"cancel","job_id":"00000000-0000-4000-8000-000000000001"}"#,
         r#"{"op":"drain","deadline_s":4,"exit_after":true}"#,
         r#"{"op":"resume"}"#,
         r#"{"op":"status"}"#,
         r#"{"op":"diagnostics"}"#,
-        r#"{"op":"args_status"}"#,
-        r#"{"op":"prepare_snapshot","kind":"stop"}"#,
-        r#"{"op":"thaw"}"#,
-        r#"{"op":"recovery_status","generation":1}"#,
         r#"{"op":"recover_workspace","budget_ms":1000}"#,
     ] {
         let request: TenantAgentRequest = serde_json::from_str(bytes).unwrap();
@@ -209,15 +204,7 @@ fn memory_samples_and_terminal_overage_preserve_absent_null_and_zero() {
 }
 
 #[test]
-fn idle_drain_frames_and_bounded_non_debug_cache_request_roundtrip() {
-    for value in [
-        json!({"type":"drain_if_idle"}),
-        json!({"type":"drain_if_idle_reply","blocked_by":null,"count":0}),
-        json!({"type":"drain_if_idle_reply","blocked_by":"finalizing","count":2}),
-    ] {
-        let frame: Frame = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(frame).unwrap(), value);
-    }
+fn cache_credentials_roundtrip_and_oversized_keys_are_invalid() {
     let value = json!({"op":"set_remote_cache","config":"{}","read_key":"{}"});
     let request: RemoteCacheRequest = serde_json::from_value(value.clone()).unwrap();
     assert!(request.valid());
@@ -242,19 +229,6 @@ fn terminal_job_peak_is_an_optional_addition_to_lifecycle_events() {
         assert_eq!(event.mem_peak_mib, peak);
         assert_eq!(serde_json::to_value(Frame::Event(event)).unwrap(), value);
     }
-}
-
-#[test]
-fn activation_drain_is_an_operator_frame_with_additive_fields() {
-    let value = json!({"type":"drain_for_activation"});
-    assert_eq!(
-        serde_json::to_value(Frame::DrainForActivation).unwrap(),
-        value
-    );
-    assert_eq!(
-        motor_protocol::decode_frame(br#"{"type":"drain_for_activation","future":true}"#).unwrap(),
-        motor_protocol::DecodedFrame::Frame(Frame::DrainForActivation)
-    );
 }
 
 #[test]
@@ -418,7 +392,6 @@ fn pinned_agent_operations_roundtrip_and_preserve_exit_after() {
     let id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
     for value in [
         json!({"op":"attach_tenant","generation":1,"unix_ms":1800000000000_u64,"seed":"seed","address":"10.200.1.2/30","gateway":"10.200.1.1","resolvers":["1.1.1.1"],"hostname":"tenant-a","machine_id":"0123456789abcdef0123456789abcdef"}),
-        json!({"op":"post_restore","unix_ms":1800000000000_u64,"seed":"seed"}),
         json!({"op":"cancel","job_id":id}),
         json!({"op":"drain","deadline_s":10,"exit_after":false}),
         json!({"op":"drain","deadline_s":10,"exit_after":true}),
@@ -428,7 +401,6 @@ fn pinned_agent_operations_roundtrip_and_preserve_exit_after() {
         json!({"op":"diagnostics","https":true}),
         json!({"op":"diagnostics","since_unix_s":1800000000,"until_unix_s":1800000600,
             "jti":"00000000-0000-7000-8000-000000000001"}),
-        json!({"op":"args_status"}),
     ] {
         let request: TenantAgentRequest = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), value);
@@ -438,44 +410,6 @@ fn pinned_agent_operations_roundtrip_and_preserve_exit_after() {
             .is_err()
     );
     assert!(serde_json::from_value::<TenantAgentRequest>(json!({"op":"unknown"})).is_err());
-}
-
-#[test]
-fn tenant_snapshot_control_roundtrips_additively() {
-    for (wire, expected) in [
-        (
-            r#"{"op":"prepare_snapshot","kind":"base"}"#,
-            TenantAgentRequest::PrepareSnapshot {
-                kind: SnapshotKind::Base,
-            },
-        ),
-        (
-            r#"{"op":"prepare_snapshot","kind":"suspend"}"#,
-            TenantAgentRequest::PrepareSnapshot {
-                kind: SnapshotKind::Suspend,
-            },
-        ),
-        (
-            r#"{"op":"prepare_snapshot","kind":"stop"}"#,
-            TenantAgentRequest::PrepareSnapshot {
-                kind: SnapshotKind::Stop,
-            },
-        ),
-        (r#"{"op":"thaw"}"#, TenantAgentRequest::Thaw),
-        (r#"{"op":"status"}"#, TenantAgentRequest::Status),
-    ] {
-        let decoded: TenantAgentRequest = serde_json::from_str(wire).unwrap();
-        assert_eq!(decoded, expected);
-        assert_eq!(
-            serde_json::to_value(decoded).unwrap(),
-            serde_json::from_str::<serde_json::Value>(wire).unwrap()
-        );
-    }
-    assert!(serde_json::from_str::<TenantAgentRequest>(
-        r#"{"op":"prepare_snapshot","kind":"unknown"}"#
-    )
-    .is_err());
-    assert!(serde_json::from_str::<TenantAgentRequest>(r#"{"op":"prepare_snapshot"}"#).is_err());
 }
 
 #[test]

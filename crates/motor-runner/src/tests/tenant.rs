@@ -448,7 +448,6 @@ async fn tenant_operations_fail_closed_without_job_changes() {
     let forbidden = vec![
         Frame::Status,
         Frame::Resume,
-        Frame::DrainForActivation,
         Frame::Drain {
             deadline_s: 1,
             exit_after: false,

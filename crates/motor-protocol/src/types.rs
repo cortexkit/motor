@@ -246,10 +246,10 @@ pub struct RunnerHealth {
     pub permits_held: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permits_cap: Option<u32>,
-    /// Permits held by the cache fill running now, reported by a tenant VM's
-    /// runner only. The host only subtracts these from the free capacity it
-    /// advertises for that tenant; being guest-reported, they never raise
-    /// the VM's CPU quota or change usage and billing.
+    /// Permits an older runner's cache fill holds. Current runners start no
+    /// fills: a tenant VM's runner reports 0, other runners omit the field.
+    /// The host only subtracts these from the free capacity it advertises;
+    /// being guest-reported, they never change CPU quota, usage or billing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_permits: Option<u32>,
     /// Current cached workspaces, identified by their latest job rather than
@@ -442,8 +442,6 @@ macro_rules! define_frames {
 }
 
 define_frames! {
-    RemoteCacheCreateOnlyProbe { account: String },
-    RemoteCacheCreateOnlyProbeReply(crate::CreateOnlyProbeReport),
     SetRemoteCacheWriteBlock { blocked: bool },
     SetRemoteCacheWriteBlockReply { blocked: bool },
     VerifiedLease(crate::VerifiedLease),
@@ -572,12 +570,6 @@ define_frames! {
     Drain {
         deadline_s: u64,
         exit_after: bool,
-    },
-    DrainIfIdle,
-    DrainForActivation,
-    DrainIfIdleReply {
-        blocked_by: Option<String>,
-        count: u64,
     },
     DrainReply {
         timed_out: bool,

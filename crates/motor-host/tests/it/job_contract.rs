@@ -541,7 +541,6 @@ fn isolated_vm(probe: Probe) {
             generation: 1,
             recovery_required: false,
             forked: false,
-            recovery_budget_ms: None,
             unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

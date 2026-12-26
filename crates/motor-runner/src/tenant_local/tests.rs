@@ -223,9 +223,12 @@ async fn local_tenant_channels_require_lease_preserve_purpose_and_cancel_via_adm
         .unwrap();
     assert!(next(&mut client).await.is_none());
     assert!(!runner.has_job_record(id));
-    assert!(dispatch(runner.clone(), TenantAgentRequest::ArgsStatus)
-        .await
-        .is_err());
+    assert!(dispatch(
+        runner.clone(),
+        TenantAgentRequest::RecoverWorkspace { budget_ms: 1 }
+    )
+    .await
+    .is_err());
     assert_eq!(
         dispatch(runner.clone(), TenantAgentRequest::Cancel { job_id: id })
             .await

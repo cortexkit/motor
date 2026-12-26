@@ -4,7 +4,6 @@
 //! Unknown object fields are deliberately ignored for additive compatibility.
 
 mod codec;
-mod create_only_probe;
 mod environment;
 pub mod job_runner_profile;
 pub mod logging;
@@ -18,7 +17,6 @@ pub use codec::{
     write_frame_async, write_terminal_with_memory_async, DecodedFrame, TerminalMemory,
     MAX_FRAME_BYTES,
 };
-pub use create_only_probe::*;
 pub use environment::allowed_env;
 pub use tenant::*;
 pub use types::*;

@@ -14,7 +14,7 @@ pub const REMOTE_CACHE_DRIVE_NONCE_BYTES: usize = 16;
 pub const REMOTE_CACHE_NONCE_CMDLINE_KEY: &str = "motor.cache_nonce";
 pub const REMOTE_CACHE_DRIVE_MAX_BYTES: usize = 3 * 65536 + 1024;
 
-/// Trusted control-channel provisioning, never a job frame. Deliberately not
+/// Cache credentials on a job VM's boot drive, never a job frame. Deliberately not
 /// Debug: these strings contain credentials. Decode errors must be discarded.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -372,10 +372,6 @@ pub enum TenantAgentRequest {
         recovery_required: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         forked: bool,
-        /// Shared disk-check budget, excluding runner startup and reply time.
-        /// Older hosts omit it and use the standard recovery allowance.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        recovery_budget_ms: Option<u64>,
         unix_ms: u64,
         seed: String,
         address: String,
@@ -383,10 +379,6 @@ pub enum TenantAgentRequest {
         resolvers: Vec<String>,
         hostname: String,
         machine_id: String,
-    },
-    PostRestore {
-        unix_ms: u64,
-        seed: String,
     },
     Cancel {
         job_id: Uuid,
@@ -414,22 +406,6 @@ pub enum TenantAgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         jti: Option<Uuid>,
     },
-    ArgsStatus,
-    PrepareSnapshot {
-        kind: SnapshotKind,
-    },
-    Thaw,
-    RecoveryStatus {
-        generation: u64,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SnapshotKind {
-    Base,
-    Suspend,
-    Stop,
 }
 
 #[cfg(test)]

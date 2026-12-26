@@ -392,9 +392,7 @@ impl Towards {
                     self.text(&mut eviction.path);
                 }
             }
-            Frame::RemoteCacheCreateOnlyProbe { .. }
-            | Frame::RemoteCacheCreateOnlyProbeReply(_)
-            | Frame::SetRemoteCacheWriteBlock { .. }
+            Frame::SetRemoteCacheWriteBlock { .. }
             | Frame::SetRemoteCacheWriteBlockReply { .. }
             | Frame::VerifiedLease(_)
             | Frame::Event(_)
@@ -415,9 +413,6 @@ impl Towards {
             | Frame::Status
             | Frame::JobStatus { .. }
             | Frame::Drain { .. }
-            | Frame::DrainIfIdle
-            | Frame::DrainForActivation
-            | Frame::DrainIfIdleReply { .. }
             | Frame::DrainReply { .. }
             | Frame::Resume
             | Frame::ResumeReply { .. }
