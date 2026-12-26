@@ -1,0 +1,122 @@
+//! Which tracked files decide what a package manager installs, besides the
+//! manifests that take part and the local dependencies they name.
+//!
+//! An install is stored under a key made of its inputs and given to every later
+//! job with the same key. A file that is missing here gives one commit the
+//! packages of another.
+
+use super::*;
+
+/// Whether the package manager of `install` reads `path` because of its name.
+/// Settings below the project count too, because members can have their own.
+fn steers(path: &Path, install: &JavascriptInstall) -> bool {
+    if path == install.directory.join(install.lockfile) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let manager = javascript_manager(install.lockfile);
+    let read = matches!(
+        name,
+        "package.json" | ".npmrc" | "bunfig.toml" | "pnpm-workspace.yaml"
+    ) || match manager {
+        // npm prefers it to package-lock.json.
+        "npm" => name == "npm-shrinkwrap.json",
+        // Its variables can appear in bunfig.toml and .npmrc, and name a registry.
+        "bun" => name.starts_with(".env"),
+        _ => name.starts_with(".pnpmfile") || matches!(name, "package.yaml" | "package.json5"),
+    };
+    read && (path.starts_with(&install.directory)
+        || install
+            .directory
+            .starts_with(path.parent().unwrap_or(Path::new(""))))
+}
+
+/// The files that `file`, a setting or a link in the checkout, stands for: itself
+/// and what a link leads to. Nothing if it doesn't end at a tracked file.
+fn tracked_file(
+    workspace: &Path,
+    tracked: &JavascriptTree,
+    beside: &Path,
+    name: &str,
+) -> Vec<PathBuf> {
+    javascript_local_dependency(workspace, tracked, beside, &format!("file:{name}"))
+        .ok()
+        .filter(|files| {
+            files
+                .iter()
+                .all(|file| tracked.objects[file].kind == "blob")
+        })
+        .unwrap_or_default()
+}
+
+/// The files that steer `install` by their name, and the tracked files that
+/// their settings name, such as a program in `git=./tools/git`. Every word that
+/// is the path of a tracked file counts, whatever its setting means.
+pub(super) fn steering_files(
+    workspace: &Path,
+    tracked: &JavascriptTree,
+    install: &JavascriptInstall,
+) -> BTreeSet<PathBuf> {
+    let project = install.directory.join("package.json");
+    let mut files = BTreeSet::new();
+    for path in tracked.paths.iter().filter(|path| steers(path, install)) {
+        files.insert(path.clone());
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let read = tracked_file(workspace, tracked, path, name);
+        files.extend(read.iter().cloned());
+        let settings = matches!(name, ".npmrc" | "bunfig.toml" | "pnpm-workspace.yaml")
+            || name.starts_with(".env");
+        let Some(file) = read.last().filter(|_| settings) else {
+            continue;
+        };
+        let text = fs::read(workspace.join(file)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        let separator = |c: char| c.is_whitespace() || "=:;,\"'[]{}".contains(c);
+        for word in text.split(separator).filter(|word| !word.is_empty()) {
+            for beside in [path, &project] {
+                files.extend(tracked_file(workspace, tracked, beside, word));
+            }
+        }
+    }
+    files
+}
+
+/// The patches that the manifest at `path` has Bun apply. Bun reads them from the
+/// project's own manifest, or from that of the workspace around it. `bun.lock`
+/// names a patch but holds nothing of its content. pnpm's lockfile has a hash of
+/// each patch, and npm has no patches.
+pub(super) fn patches(
+    workspace: &Path,
+    tracked: &JavascriptTree,
+    install: &JavascriptInstall,
+    path: &Path,
+    manifest: &serde_json::Value,
+) -> io::Result<Vec<PathBuf>> {
+    let directory = path.parent().unwrap_or(Path::new(""));
+    if javascript_manager(install.lockfile) != "bun" || !install.directory.starts_with(directory) {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    let named = manifest
+        .get("patchedDependencies")
+        .and_then(|value| value.as_object());
+    for patch in named.into_iter().flat_map(|named| named.values()) {
+        // Bun skips a value that isn't text.
+        let Some(patch) = patch.as_str() else {
+            continue;
+        };
+        files.extend(
+            javascript_local_dependency(workspace, tracked, path, &format!("file:{patch}"))
+                .map_err(javascript_install_failure)?,
+        );
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+#[path = "javascript_inputs_tests.rs"]
+mod tests;

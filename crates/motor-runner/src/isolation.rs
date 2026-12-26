@@ -32,6 +32,7 @@ pub(crate) mod cargo_sources;
 pub(crate) mod cross_compilers;
 mod host_inputs;
 mod hosts;
+mod javascript_inputs;
 mod javascript_install;
 mod javascript_tools;
 pub(crate) use javascript_install::{
@@ -1001,17 +1002,6 @@ fn javascript_version(command: &Command, executable: &std::ffi::OsStr) -> io::Re
     Ok(output.stdout)
 }
 
-fn javascript_key_input(path: &Path, install: &JavascriptInstall) -> bool {
-    path == install.directory.join(install.lockfile)
-        || (matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("package.json" | ".npmrc" | "bunfig.toml" | "pnpm-workspace.yaml")
-        ) && (path.starts_with(&install.directory)
-            || install
-                .directory
-                .starts_with(path.parent().unwrap_or(Path::new("")))))
-}
-
 fn javascript_local_specs<'a>(value: &'a serde_json::Value, specs: &mut Vec<&'a str>) {
     match value {
         serde_json::Value::String(spec)
@@ -1382,12 +1372,7 @@ fn javascript_cache_inputs(
     install: &JavascriptInstall,
 ) -> io::Result<(std::collections::BTreeSet<PathBuf>, bool)> {
     let mut has_local = false;
-    let mut inputs: std::collections::BTreeSet<_> = tracked
-        .paths
-        .iter()
-        .filter(|path| javascript_key_input(path, install))
-        .cloned()
-        .collect();
+    let mut inputs = javascript_inputs::steering_files(workspace, tracked, install);
     let mut pending = javascript_participants(workspace, tracked, install)?;
     inputs.extend(pending.iter().cloned());
     let mut visited = std::collections::BTreeSet::new();
@@ -1408,6 +1393,9 @@ fn javascript_cache_inputs(
             })?
             .as_ref()
             .map_err(|error| javascript_manifest_error(&path, error))?;
+        inputs.extend(javascript_inputs::patches(
+            workspace, tracked, install, &path, manifest,
+        )?);
         let mut specs = Vec::new();
         for section in [
             "dependencies",

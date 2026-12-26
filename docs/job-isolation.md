@@ -364,6 +364,14 @@ it (for example a Yarn repository), and a lockfile without a `package.json`
 beside it. Jobs on Windows do the same; they also skip a project whose only Bun
 lockfile is the binary `bun.lockb`.
 
+An install is reused only for the same inputs. These are the lockfile, the
+manifests that take part, local dependencies, Bun's patch files, the settings
+the package manager reads (such as `.npmrc`, `bunfig.toml` and
+`pnpm-workspace.yaml`), and tracked files that those settings name. Tests:
+`a_changed_bun_patch_gives_another_install_key` and
+`files_that_steer_a_manager_are_in_its_install_key`
+(`crates/motor-runner/src/isolation/javascript_inputs_tests.rs`).
+
 Only the manifests that take part in an install are read: the project's own,
 those of its workspace members, that of an enclosing workspace that lists the
 project, and those of its local dependencies. A test fixture or template
