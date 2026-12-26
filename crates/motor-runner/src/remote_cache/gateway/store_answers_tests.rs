@@ -259,22 +259,3 @@ async fn job_totals_include_refusals_and_survive_new_bindings_and_key_rotation()
     assert_eq!(h.gateway.job_put_totals("unknown"), JobPutTotals::default());
     assert_eq!(h.store.seen_count(), 6);
 }
-
-#[tokio::test(start_paused = true)]
-async fn unconditional_duplicates_stay_failures() {
-    let h = Harness::new();
-    let writer = h.writer();
-    assert_eq!(h.put(&writer, &s3("key"), b"original").await.status, 200);
-    assert_eq!(h.put(&writer, &s3("key"), b"replacement").await.status, 200);
-    h.store.status(Some(412));
-    assert_eq!(h.put(&writer, &s3("key"), b"failed").await.status, 503);
-    h.store.status(None);
-    assert_eq!(h.get(&writer, &s3("key")).await.body, b"replacement");
-    assert_eq!(h.gateway.stats(Tool::Sccache).errors, 0);
-    assert!(h
-        .store
-        .seen()
-        .iter()
-        .all(|request| request.header("if-none-match").is_none()));
-    assert!(h.gateway.shared.job_puts.lock().unwrap().is_empty());
-}

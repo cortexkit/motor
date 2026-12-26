@@ -41,7 +41,6 @@ async fn block_between_keepalive_puts_denies_checks_and_clearing_restores_writes
     assert_eq!(h.gateway.job_put_totals("job").refused, 2);
     assert_eq!(h.gateway.stats(Tool::Sccache).write_refusals, 2);
     assert_eq!(h.get(&job, &s3("one")).await.status, 200);
-    assert_eq!(h.put(&h.writer(), &s3("fill"), b"fill").await.status, 200);
     h.gateway.set_job_write_block(false).await;
     assert_eq!(h.put(&job, &s3("two"), b"job").await.status, 200);
     assert_eq!(

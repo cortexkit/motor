@@ -5,8 +5,6 @@ use super::breaker::{FAILURES_TO_OPEN, OPEN_WINDOW};
 use super::upstream::{BoxedIo, ConnectFuture};
 use super::*;
 
-#[path = "probe_tests.rs"]
-mod probe_tests;
 use crate::remote_cache::provisioning::{derived_prefix, Generation, HostRole, KeyRole, Layout};
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -36,7 +34,6 @@ mod write_budgets;
 /// How the fake store behaves; tests change it between requests.
 #[derive(Clone, Default)]
 struct Knobs {
-    probe_fault: Option<probe_tests::Fault>,
     /// Connections are refused.
     refuse: bool,
     /// Connecting never completes.
@@ -193,11 +190,6 @@ impl FakeStore {
                 .unwrap_or(0);
             let knobs = self.knobs();
             if method == "PUT" {
-                if knobs.probe_fault == Some(probe_tests::Fault::PartialObject)
-                    && path.ends_with("/interrupted")
-                {
-                    self.put_object(&path, b"partial");
-                }
                 self.put_heads.lock().unwrap().push(path.clone());
                 self.upload_changed.notify_one();
             }
@@ -268,43 +260,17 @@ impl FakeStore {
                 }
             }
             let status = if method == "PUT" && knobs.status.is_none() {
-                let create_only = knobs.probe_fault != Some(probe_tests::Fault::IgnoreCondition)
-                    && headers
-                        .iter()
-                        .any(|(name, value)| name == "if-none-match" && value == "*");
+                let create_only = headers
+                    .iter()
+                    .any(|(name, value)| name == "if-none-match" && value == "*");
                 let mut objects = self.objects.lock().unwrap();
                 if create_only
                     && (objects.contains_key(&path)
                         || self.sized.lock().unwrap().contains_key(&path))
                 {
-                    if knobs.probe_fault == Some(probe_tests::Fault::OverwriteDespite412)
-                        && path.ends_with("/existing")
-                    {
-                        objects.insert(path.clone(), body.clone());
-                    }
-                    Some(
-                        if knobs.probe_fault == Some(probe_tests::Fault::Concurrent409)
-                            && path.ends_with("/concurrent")
-                        {
-                            409
-                        } else {
-                            412
-                        },
-                    )
+                    Some(412)
                 } else {
-                    let corrupt = (knobs.probe_fault == Some(probe_tests::Fault::WrongWinner)
-                        && path.ends_with("/concurrent"))
-                        || (knobs.probe_fault == Some(probe_tests::Fault::MixedFill)
-                            && path.ends_with("/race")
-                            && !create_only);
-                    objects.insert(
-                        path.clone(),
-                        if corrupt {
-                            b"mixed-or-wrong".to_vec()
-                        } else {
-                            body.clone()
-                        },
-                    );
+                    objects.insert(path.clone(), body.clone());
                     None
                 }
             } else {
@@ -542,8 +508,7 @@ impl Harness {
             .read_binding(job, TENANT, Tool::Sccache, Adapter::S3)
     }
     fn writer(&self) -> Arc<Binding> {
-        self.gateway
-            .write_binding(TENANT, Tool::Sccache, Adapter::S3)
+        self.gateway.job_create_binding("writer", TENANT)
     }
     /// A new connection admitted under the connection caps, or `None`
     /// when they refuse it. `buffer` bounds the bytes in flight each way.
@@ -590,6 +555,18 @@ impl Harness {
         request.extend_from_slice(body);
         self.raw(binding, &request, false).await
     }
+}
+
+/// Creates ccache objects, which no job socket does, so a test can fill the
+/// store through the real tool.
+pub(crate) fn ccache_create_binding(gateway: &Gateway) -> Arc<Binding> {
+    gateway.job_binding(
+        "ccache-seed",
+        TENANT,
+        Tool::Ccache,
+        Adapter::Http,
+        Endpoint::JobCreate,
+    )
 }
 
 fn s3(key: &str) -> String {
@@ -769,29 +746,25 @@ async fn write_endpoint_puts_with_the_storage_class_and_the_write_key() {
     assert_eq!(seen[0].path, stored(Tool::Sccache, "ab/put-1"));
     assert_eq!(seen[0].header("x-amz-storage-class"), Some(CLASS));
     assert_eq!(seen[0].access_key_id(), "WRITE-1");
-    assert!(seen[0]
-        .header("authorization")
-        .unwrap()
-        .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-storage-class,"));
+    assert!(seen[0].header("authorization").unwrap().contains(
+        "SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-storage-class,"
+    ));
     assert_eq!(seen[0].body, body);
 
-    // A GET through the write endpoint also signs with the write key.
+    // A GET through the write endpoint signs with the read key.
     let got = h.get(&writer, &s3("ab/put-1")).await;
     assert_eq!((got.status, got.body.len()), (200, body.len()));
-    assert_eq!(h.store.seen()[1].access_key_id(), "WRITE-1");
+    assert_eq!(h.store.seen()[1].access_key_id(), "READ-1");
 }
 
 #[tokio::test(start_paused = true)]
 async fn http_adapter_maps_bare_keys_under_the_ccache_prefix() {
     let h = Harness::new();
-    let writer = h.gateway.write_binding(TENANT, Tool::Ccache, Adapter::Http);
     let reader = h
         .gateway
         .read_binding("job-a", TENANT, Tool::Ccache, Adapter::Http);
-    assert_eq!(
-        h.put(&writer, "/0f/abcdef", b"ccache entry").await.status,
-        200
-    );
+    h.store
+        .put_object(&stored(Tool::Ccache, "0f/abcdef"), b"ccache entry");
     let got = h.get(&reader, "/0f/abcdef").await;
     assert_eq!(
         (got.status, got.body.as_slice()),
@@ -802,9 +775,7 @@ async fn http_adapter_maps_bare_keys_under_the_ccache_prefix() {
 
     let seen = h.store.seen();
     assert_eq!(seen[0].path, stored(Tool::Ccache, "0f/abcdef"));
-    assert_eq!(seen[0].header("x-amz-storage-class"), Some(CLASS));
-    assert_eq!(seen[1].path, stored(Tool::Ccache, "0f/abcdef"));
-    assert_eq!(seen[1].access_key_id(), "READ-1");
+    assert_eq!(seen[0].access_key_id(), "READ-1");
     // The bucket is the gateway's business: an HTTP path naming it is just a
     // key under the tool's prefix.
     assert_eq!(h.get(&reader, &s3("0f/abcdef")).await.status, 404);
@@ -975,13 +946,10 @@ async fn failure_answers_carry_no_upstream_error_body() {
         assert_eq!(read.names(), ["content-length"]);
         let put = h.put(&writer, &s3("k"), b"v").await;
         assert_eq!((put.status, put.body.len()), (503, 0), "{status}");
-        // The write endpoint answers a GET the store does not have with a
-        // miss, but any other refusal with an error.
-        assert_eq!(h.get(&writer, &s3("k")).await.status, 503, "{status}");
     }
     let stats = h.gateway.stats(Tool::Sccache);
-    // Only the 5xx answers count against a breaker: two statuses, one
-    // read-endpoint request each, two write-endpoint requests each.
+    // A read counts only the two 5xx answers against its breaker; a PUT counts
+    // all four, because the store refused to create the object.
     assert_eq!(stats.errors, 6);
     assert_eq!(stats.misses, 1);
     assert_eq!(stats.hits, 0);
@@ -1306,76 +1274,7 @@ async fn open_write_breaker(h: &Harness, writer: &Arc<Binding>) {
             503
         );
     }
-    assert!(h.gateway.write_breaker_open_until().is_some());
-}
-
-#[tokio::test(start_paused = true)]
-async fn write_requests_wait_for_the_probe_and_follow_its_result() {
-    let h = Harness::new();
-    let writer = h.writer();
-    open_write_breaker(&h, &writer).await;
-    let seen = h.store.seen_count();
-    assert_eq!(h.put(&writer, &s3("open"), b"v").await.status, 503);
-    assert_eq!(
-        h.store.seen_count(),
-        seen,
-        "refused at once inside the window"
-    );
-    tokio::time::sleep(OPEN_WINDOW).await;
-    assert_eq!(
-        h.gateway.write_breaker_open_until(),
-        None,
-        "a breaker past its window does not report open"
-    );
-
-    // A probe that succeeds: PUTs arriving meanwhile wait, then go through.
-    h.store.set(|k| {
-        k.status = None;
-        k.respond_after = Some(Duration::from_secs(3));
-    });
-    let spawn_put = |key: String| {
-        let (h, writer) = (h.clone(), writer.clone());
-        tokio::spawn(async move { h.put(&writer, &s3(&key), b"v").await.status })
-    };
-    let probe = spawn_put("probe".into());
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let held: Vec<_> = (0..3).map(|i| spawn_put(format!("held-{i}"))).collect();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        h.store.seen_count(),
-        seen + 1,
-        "only the probe is at the store"
-    );
-    assert_eq!(probe.await.unwrap(), 200);
-    for put in held {
-        assert_eq!(put.await.unwrap(), 200);
-    }
-    assert_eq!(h.store.seen_count(), seen + 4);
-    let breaker_open = h.gateway.stats(Tool::Sccache).breaker_open;
-
-    // A probe that fails: the held PUTs get 503 without reaching the store
-    // and the breaker reopens for a whole window.
-    open_write_breaker(&h, &writer).await;
-    tokio::time::sleep(OPEN_WINDOW).await;
-    h.store
-        .set(|k| k.respond_after = Some(Duration::from_secs(3)));
-    let seen = h.store.seen_count();
-    let probe = spawn_put("probe-2".into());
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let held: Vec<_> = (0..3).map(|i| spawn_put(format!("held-2-{i}"))).collect();
-    assert_eq!(probe.await.unwrap(), 503);
-    for put in held {
-        assert_eq!(put.await.unwrap(), 503);
-    }
-    assert_eq!(h.store.seen_count(), seen + 1);
-    assert_eq!(
-        h.gateway.write_breaker_open_until(),
-        Some(Instant::now() + OPEN_WINDOW)
-    );
-    assert_eq!(
-        h.gateway.stats(Tool::Sccache).breaker_open,
-        breaker_open + 3
-    );
+    assert!(h.gateway.shared.job_write_breaker.open_until().is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1406,7 +1305,7 @@ async fn read_requests_during_a_probe_get_an_immediate_miss() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn slow_but_successful_puts_and_4xx_keys_do_not_trip_the_write_breaker() {
+async fn slow_but_successful_puts_do_not_trip_the_write_breaker() {
     let h = Harness::new();
     let writer = h.writer();
     // 8 MiB read by the store at 256 KiB/s: 32 s per PUT.
@@ -1423,22 +1322,8 @@ async fn slow_but_successful_puts_and_4xx_keys_do_not_trip_the_write_breaker() {
         );
         assert!(started.elapsed() >= Duration::from_secs(30));
     }
-    h.store.set(|k| {
-        k.slow_put = None;
-        k.status = Some(403);
-    });
-    for i in 0..2 * FAILURES_TO_OPEN {
-        assert_eq!(
-            h.put(&writer, &s3(&format!("denied-{i}")), b"v")
-                .await
-                .status,
-            503
-        );
-    }
     assert_eq!(h.gateway.stats(Tool::Sccache).errors, 0);
-    assert_eq!(h.gateway.write_breaker_open_until(), None);
-    h.store.set(|k| k.status = None);
-    assert_eq!(h.put(&writer, &s3("after"), b"v").await.status, 200);
+    assert_eq!(h.gateway.shared.job_write_breaker.open_until(), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -2210,7 +2095,8 @@ async fn a_304_or_204_carries_no_body_whatever_its_length_says() {
     let got = h.get(&reader, &s3("k")).await;
     assert_eq!((got.status, got.body.as_slice()), (200, &b"clean"[..]));
     assert_eq!(h.store.connects(), connects, "the connection was reused");
-    assert_eq!(h.gateway.stats(Tool::Sccache).errors, 0);
+    // Only the PUT counts: a 304 says the object was not created.
+    assert_eq!(h.gateway.stats(Tool::Sccache).errors, 1);
 }
 
 #[tokio::test(start_paused = true)]

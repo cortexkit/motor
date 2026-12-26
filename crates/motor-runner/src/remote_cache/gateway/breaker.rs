@@ -6,25 +6,13 @@
 //! [`FAILURES_TO_OPEN`] consecutive counted failures the endpoint answers at
 //! once for [`OPEN_WINDOW`], then admits the next request, of any method, as a
 //! probe. A probe that succeeds closes the breaker; one that fails reopens it
-//! for another window at once. While the probe is in flight the read endpoint
-//! answers other requests at once, and the write endpoint holds them until the
-//! probe resolves, so concurrent PUTs are not refused against a store
-//! that has recovered.
+//! for another window at once. While the probe is in flight the endpoint
+//! answers other requests at once.
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 
 pub(crate) const FAILURES_TO_OPEN: u32 = 5;
 pub(crate) const OPEN_WINDOW: Duration = Duration::from_secs(60);
-
-/// What other requests get while the probe is in flight.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WhileProbing {
-    /// Answer at once with the endpoint's failure answer.
-    Answer,
-    /// Hold the request until the probe resolves.
-    Hold,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -48,9 +36,6 @@ pub(super) enum Outcome {
 #[derive(Debug)]
 pub(super) struct Breaker {
     state: Mutex<State>,
-    while_probing: WhileProbing,
-    /// Bumped on every state change, so held requests wake to re-check.
-    changes: watch::Sender<u64>,
 }
 
 /// The breaker's answer to one request.
@@ -62,45 +47,21 @@ pub(super) enum Admission {
 }
 
 impl Breaker {
-    pub(super) fn new(while_probing: WhileProbing) -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::Closed { consecutive: 0 }),
-            while_probing,
-            changes: watch::channel(0).0,
         })
     }
 
-    fn set(&self, state: &mut State, next: State) {
-        *state = next;
-        self.changes.send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    /// Admits a request, waiting no later than `deadline` when it must be
-    /// held behind a probe.
-    pub(super) async fn admit(self: &Arc<Self>, deadline: Instant) -> Admission {
-        let mut changes = self.changes.subscribe();
-        loop {
-            {
-                let mut state = self.state.lock().unwrap();
-                match *state {
-                    State::Closed { .. } => return Admission::Admitted(self.ticket(false)),
-                    State::Open { until } if Instant::now() < until => return Admission::Refused,
-                    State::Open { .. } => {
-                        self.set(&mut state, State::Probing);
-                        return Admission::Admitted(self.ticket(true));
-                    }
-                    State::Probing => {
-                        if self.while_probing == WhileProbing::Answer {
-                            return Admission::Refused;
-                        }
-                    }
-                }
-                changes.borrow_and_update();
+    pub(super) fn admit(self: &Arc<Self>) -> Admission {
+        let mut state = self.state.lock().unwrap();
+        match *state {
+            State::Closed { .. } => Admission::Admitted(self.ticket(false)),
+            State::Open { until } if Instant::now() >= until => {
+                *state = State::Probing;
+                Admission::Admitted(self.ticket(true))
             }
-            match tokio::time::timeout_at(deadline, changes.changed()).await {
-                Ok(Ok(())) => continue,
-                _ => return Admission::Refused,
-            }
+            State::Open { .. } | State::Probing => Admission::Refused,
         }
     }
 
@@ -116,7 +77,7 @@ impl Breaker {
         let mut state = self.state.lock().unwrap();
         let now = Instant::now();
         if probe {
-            let next = match outcome {
+            *state = match outcome {
                 Outcome::Success => State::Closed { consecutive: 0 },
                 Outcome::Failure => State::Open {
                     until: now + OPEN_WINDOW,
@@ -125,29 +86,24 @@ impl Breaker {
                 // at once.
                 Outcome::Neutral => State::Open { until: now },
             };
-            self.set(&mut state, next);
             return;
         }
         // Requests admitted before the breaker opened may finish later; only
         // the probe changes an open breaker.
         if let State::Closed { consecutive } = *state {
             match outcome {
-                Outcome::Success if consecutive != 0 => {
-                    self.set(&mut state, State::Closed { consecutive: 0 })
-                }
-                Outcome::Failure if consecutive + 1 >= FAILURES_TO_OPEN => self.set(
-                    &mut state,
-                    State::Open {
+                Outcome::Success => *state = State::Closed { consecutive: 0 },
+                Outcome::Failure if consecutive + 1 >= FAILURES_TO_OPEN => {
+                    *state = State::Open {
                         until: now + OPEN_WINDOW,
-                    },
-                ),
-                Outcome::Failure => self.set(
-                    &mut state,
-                    State::Closed {
+                    }
+                }
+                Outcome::Failure => {
+                    *state = State::Closed {
                         consecutive: consecutive + 1,
-                    },
-                ),
-                _ => {}
+                    }
+                }
+                Outcome::Neutral => {}
             }
         }
     }

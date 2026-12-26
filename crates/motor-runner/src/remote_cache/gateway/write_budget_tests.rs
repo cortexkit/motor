@@ -202,14 +202,15 @@ async fn concurrent_put_cap_spans_sockets_and_rotation_and_releases_on_completio
         assert_eq!(h.put(&another, &s3(key), b"v").await.status, 503);
         assert_eq!(h.store.connects(), connects);
     }
-    assert_eq!(h.put(&h.writer(), &s3("fill"), b"fill").await.status, 200);
+    h.store
+        .put_object(&stored(Tool::Sccache, "present"), b"present");
     assert_eq!(
         h.put(&creator(&h, "job-b"), &s3("other"), b"v")
             .await
             .status,
         200
     );
-    assert_eq!(h.get(&another, &s3("fill")).await.status, 200);
+    assert_eq!(h.get(&another, &s3("present")).await.status, 200);
     held.write_all(b"v").await.unwrap();
     assert_eq!(read_reply(&mut held, false).await.unwrap().status, 200);
     assert_eq!(h.put(&another, &s3("held"), b"duplicate").await.status, 200);
@@ -281,25 +282,4 @@ async fn sccache_check_is_create_only_but_exempt_from_object_and_byte_budgets() 
     assert_eq!(h.put(&binding, &s3("ordinary"), b"v").await.status, 503);
     assert_eq!(h.store.connects(), connects);
     assert_eq!(h.gateway.job_put_totals("job-a").duplicate, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn fill_puts_ignore_all_job_write_limits() {
-    let h = Harness::with_limits(Limits {
-        max_job_put_objects: 0,
-        max_job_put_bytes: 0,
-        max_job_puts: 0,
-        ..Limits::default()
-    });
-    let binding = creator(&h, "job-a");
-    assert_eq!(
-        h.put(&binding, &s3(SCCACHE_CHECK_KEY), b"v").await.status,
-        503
-    );
-    assert_eq!(h.store.connects(), 0);
-    for _ in 0..2 {
-        assert_eq!(h.put(&h.writer(), &s3("fill"), b"fill").await.status, 200);
-    }
-    assert_eq!(h.get(&binding, &s3("fill")).await.status, 200);
-    assert_eq!(h.gateway.job_put_totals("job-a").refused, 1);
 }

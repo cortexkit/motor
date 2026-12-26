@@ -317,25 +317,3 @@ fn job_vm_socket_grant_requires_both_trusted_boot_flag_and_credential_write_key(
         }
     }
 }
-
-#[test]
-fn no_socket_serves_unconditional_cache_writes() {
-    use crate::remote_cache::gateway::tests::{FakeConnector, FakeStore};
-    use crate::remote_cache::gateway::{Adapter, Gateway, Limits, Tool};
-    let (f, runner, cache, _) = provisioned(true);
-    let gateway = Gateway::with_connector(
-        Limits::for_config(runner.config()),
-        Arc::new(cache.watch.clone()),
-        Arc::new(FakeConnector(Arc::new(FakeStore::default()))),
-    );
-    let socket = f.scratch.join("write.sock");
-    let result = gateway.listen(
-        &socket,
-        gateway.write_binding(TENANT, Tool::Sccache, Adapter::S3),
-    );
-    assert_eq!(
-        result.err().expect("an unconditional write socket").kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert!(!socket.exists());
-}

@@ -72,24 +72,15 @@ async fn puts_sign_the_gateways_create_condition_and_ignore_the_jobs_conditions(
         );
     }
     assert_eq!(seen[3].body, b"bytes");
-    assert_eq!(h.put(&h.writer(), &s3("fill"), b"fill").await.status, 200);
-    let fill = h.store.seen().pop().unwrap();
-    for name in CONDITIONS {
-        assert_eq!(fill.header(name), None);
-    }
-    assert!(!fill
-        .header("authorization")
-        .unwrap()
-        .contains("if-none-match"));
 }
 
 #[tokio::test(start_paused = true)]
-async fn reads_finish_while_a_fill_write_probe_is_held() {
+async fn reads_finish_while_a_write_probe_is_in_flight() {
     let h = Harness::new();
-    let fill = h.writer();
+    let writer = h.writer();
     let binding = creator(&h, "job-a");
     h.store.put_object(&stored(Tool::Sccache, "k"), b"cached");
-    open_write_breaker(&h, &fill).await;
+    open_write_breaker(&h, &writer).await;
     tokio::time::sleep(OPEN_WINDOW).await;
     h.store.set(|k| {
         k.status = None;
@@ -97,7 +88,7 @@ async fn reads_finish_while_a_fill_write_probe_is_held() {
     });
     let probe = {
         let h = h.clone();
-        tokio::spawn(async move { h.put(&fill, &s3("probe"), b"v").await.status })
+        tokio::spawn(async move { h.put(&writer, &s3("probe"), b"v").await.status })
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!probe.is_finished());
@@ -168,7 +159,7 @@ async fn job_puts_share_the_jobs_connection_cap() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn job_write_failures_do_not_open_fill_or_read_breakers_and_rotation_preserves_reads() {
+async fn job_write_failures_do_not_open_the_read_breaker_and_rotation_preserves_reads() {
     let h = Harness::new();
     let binding = creator(&h, "job-a");
     h.store.put_object(&stored(Tool::Sccache, "k"), b"cached");
@@ -177,7 +168,6 @@ async fn job_write_failures_do_not_open_fill_or_read_breakers_and_rotation_prese
         assert_eq!(h.put(&binding, &s3("bad"), b"v").await.status, 503);
     }
     assert!(h.gateway.shared.job_write_breaker.open_until().is_some());
-    assert_eq!(h.gateway.write_breaker_open_until(), None);
     assert_eq!(h.gateway.read_breaker_open_until(), None);
     h.store.status(None);
     let seen = h.store.seen_count();
@@ -185,7 +175,6 @@ async fn job_write_failures_do_not_open_fill_or_read_breakers_and_rotation_prese
     assert_eq!(h.store.seen_count(), seen);
     assert_eq!(h.get(&binding, &s3("k")).await.body, b"cached");
     assert_eq!(h.head(&binding, &s3("k")).await.status, 200);
-    assert_eq!(h.put(&h.writer(), &s3("fill"), b"v").await.status, 200);
     let mut rotated = generation("2", TENANT);
     rotated.write_key = None;
     h.generations.set(Some(rotated));
@@ -206,7 +195,6 @@ async fn read_failures_are_misses_and_use_the_read_breaker() {
         assert_eq!(h.head(&binding, &s3("k")).await.status, 404);
     }
     assert!(h.gateway.read_breaker_open_until().is_some());
-    assert_eq!(h.gateway.write_breaker_open_until(), None);
     assert_eq!(h.gateway.shared.job_write_breaker.open_until(), None);
     h.store.status(None);
     let seen = h.store.seen_count();

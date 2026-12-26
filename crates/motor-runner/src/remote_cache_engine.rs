@@ -28,22 +28,6 @@ impl Config {
 }
 
 impl Runner {
-    pub(crate) async fn remote_cache_create_only_probe(
-        &self,
-        account: &str,
-    ) -> motor_protocol::CreateOnlyProbeReport {
-        #[cfg(unix)]
-        if self.core.config.tenant_vm && !self.core.config.boat_profile {
-            if let Some(runtime) = &self.core.config.remote_cache_runtime {
-                return runtime.gateway.create_only_probe(account).await;
-            }
-        }
-        let _ = account;
-        motor_protocol::CreateOnlyProbeReport::refused(
-            motor_protocol::CreateOnlyProbeDetail::RemoteCacheUnavailable,
-        )
-    }
-
     pub(crate) async fn set_remote_cache_write_block(&self, blocked: bool) {
         #[cfg(unix)]
         if let Some(runtime) = &self.core.config.remote_cache_runtime {
@@ -107,13 +91,10 @@ pub(super) fn snapshot(config: &Config) -> RemoteCacheHealth {
                 result.reason = None;
             } else if result.reason.is_none() {
                 result.reason = runtime.fault.lock().unwrap().clone();
-                let open = [
-                    runtime.gateway.read_breaker_open_until(),
-                    runtime.gateway.write_breaker_open_until(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|until| tokio::time::Instant::now() < until);
+                let open = runtime
+                    .gateway
+                    .read_breaker_open_until()
+                    .is_some_and(|until| tokio::time::Instant::now() < until);
                 if open {
                     result.reason = Some("upstream breaker open".into());
                 }

@@ -3,7 +3,7 @@
 //! path explicitly.
 use super::*;
 use crate::remote_cache::ccache;
-use crate::remote_cache::gateway::{tests::TENANT, Adapter, Tool};
+use crate::remote_cache::gateway::{tests::ccache_create_binding, Tool};
 use crate::remote_cache::transport::tests::{
     forwarder_binary, free_port, http, start_forwarder, FakeCache,
 };
@@ -51,11 +51,11 @@ fn stats(env: &BTreeMap<String, String>) -> Vec<u8> {
     output.stdout
 }
 
-/// Serves cache writes, which no job socket does, so a test can fill the store.
+/// Serves ccache writes, which no job socket does, so a test can fill the store.
 fn serve_writes(cache: &FakeCache, socket: &Path) {
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     let gateway = cache.gateway.clone();
-    let binding = gateway.write_binding(TENANT, Tool::Ccache, Adapter::Http);
+    let binding = ccache_create_binding(&gateway);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             if let Some(serve) = gateway.admit_connection(&binding, stream) {

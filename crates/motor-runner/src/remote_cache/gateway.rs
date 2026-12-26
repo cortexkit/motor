@@ -1,11 +1,11 @@
 //! The runner-owned gateway between build tools and the remote cache store.
 //!
 //! It runs inside the runner process and is the only part of the runner that
-//! signs with a cache key; the provisioning layer only reads the keys for it. Tools reach it through Unix sockets the runner binds into
-//! their sandbox: a read socket per job and tool, signing with the read-only
-//! key and allowing GET and HEAD, or for a job with a write grant a socket that
-//! signs with the read-write key and creates objects without overwriting any.
-//! Only the operator's probe writes unconditionally, in process. Each socket is
+//! signs with a cache key; the provisioning layer only reads the keys for it.
+//! Tools reach it through Unix sockets the runner binds into their sandbox: a
+//! read socket per job and tool, signing with the read-only key and allowing
+//! GET and HEAD, or for a job with a write grant a socket that signs with the
+//! read-write key and creates objects without overwriting any. Each socket is
 //! bound to exactly one adapter (wire format) and one tool id; the tool id is
 //! never taken from a request.
 //!
@@ -19,7 +19,6 @@
 mod breaker;
 mod inbound;
 mod metrics;
-mod probe;
 mod sigv4;
 mod upstream;
 mod write_block;
@@ -28,7 +27,7 @@ pub(crate) use metrics::ToolStats;
 pub(crate) use upstream::{Connector, Target, TcpConnector};
 
 use super::provisioning::{ActiveGeneration, Credential, Watch};
-use breaker::{Admission, Breaker, Outcome, Ticket, WhileProbing};
+use breaker::{Admission, Breaker, Outcome, Ticket};
 use inbound::{HeadError, Inbound, RequestHead};
 use metrics::{bump, ToolCounters};
 use std::collections::HashMap;
@@ -119,13 +118,11 @@ impl Adapter {
     }
 }
 
-/// Socket permissions. Job-create reads use the read endpoint's policy;
-/// its PUTs have a breaker separate from the operator probe's unconditional
-/// writes, which use `Write`.
+/// Socket permissions. Job-create reads use the read endpoint's policy and
+/// breaker; its PUTs have a breaker of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
     Read,
-    Write,
     JobCreate,
 }
 
@@ -142,7 +139,7 @@ impl Endpoint {
     fn failure_status(self) -> u16 {
         match self {
             Self::Read => 404,
-            Self::Write | Self::JobCreate => 503,
+            Self::JobCreate => 503,
         }
     }
 }
@@ -300,10 +297,6 @@ pub(crate) struct Binding {
     /// Shared by all of a job's sockets, read-only or job-create.
     owner: Arc<Owner>,
     job_puts: Option<Arc<Mutex<JobPutState>>>,
-    // Only the in-process admin probe observes store statuses before the job
-    // response policy maps duplicates to 200 and failures to 503.
-    probe_status: Option<Arc<std::sync::atomic::AtomicU16>>,
-    probe_sent: Option<Arc<AtomicUsize>>,
 }
 
 impl Binding {
@@ -457,7 +450,6 @@ struct Shared {
     connector: Arc<dyn Connector>,
     pool: Pool,
     read_breaker: Arc<Breaker>,
-    write_breaker: Arc<Breaker>,
     job_write_breaker: Arc<Breaker>,
     job_write_block: write_block::WriteBlock,
     total_reads: Arc<AtomicUsize>,
@@ -569,7 +561,7 @@ fn parse_request(head: &RequestHead, endpoint: Endpoint) -> Option<Request> {
     let method = match (head.method.as_str(), endpoint) {
         ("GET", _) => Method::Get,
         ("HEAD", _) => Method::Head,
-        ("PUT", Endpoint::Write | Endpoint::JobCreate) => Method::Put,
+        ("PUT", Endpoint::JobCreate) => Method::Put,
         _ => return None,
     };
     // Any query string is refused, which also refuses ListObjectsV2.
@@ -675,8 +667,6 @@ struct Exchange<'a> {
     credential: &'a Credential,
     canonical_uri: String,
     storage_class: Option<&'a str>,
-    create_only: bool,
-    probe_sent: Option<&'a AtomicUsize>,
     deadline: Instant,
     /// When set, every read from or write to the tool must make progress
     /// within this long, or the request ends as if the tool went away.
@@ -723,9 +713,8 @@ impl Gateway {
                 generations,
                 connector,
                 pool: Pool::default(),
-                read_breaker: Breaker::new(WhileProbing::Answer),
-                write_breaker: Breaker::new(WhileProbing::Hold),
-                job_write_breaker: Breaker::new(WhileProbing::Answer),
+                read_breaker: Breaker::new(),
+                job_write_breaker: Breaker::new(),
                 job_write_block: Default::default(),
                 total_reads: Arc::new(AtomicUsize::new(0)),
                 total_connections: Arc::new(AtomicUsize::new(0)),
@@ -797,23 +786,6 @@ impl Gateway {
             tenant: tenant.to_string(),
             owner,
             job_puts,
-            probe_status: None,
-            probe_sent: None,
-        })
-    }
-
-    /// A binding that overwrites objects of one cache tenant, for the
-    /// in-process operator probe. [`Gateway::listen`] refuses it a socket.
-    pub(crate) fn write_binding(&self, tenant: &str, tool: Tool, adapter: Adapter) -> Arc<Binding> {
-        Arc::new(Binding {
-            endpoint: Endpoint::Write,
-            tool,
-            adapter,
-            tenant: tenant.to_string(),
-            owner: Arc::new(Owner::default()),
-            job_puts: None,
-            probe_status: None,
-            probe_sent: None,
         })
     }
 
@@ -862,12 +834,6 @@ impl Gateway {
     /// runner binds it into. Dropping the returned listener also ends every
     /// connection accepted on it.
     pub(crate) fn listen(&self, path: &Path, binding: Arc<Binding>) -> io::Result<Listener> {
-        if binding.endpoint == Endpoint::Write {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "unconditional cache writes have no socket",
-            ));
-        }
         let mut stopped = binding.owner.stopped.subscribe();
         if *stopped.borrow() {
             return Err(io::Error::other("job cache sockets are stopped"));
@@ -1024,11 +990,6 @@ impl Gateway {
             .unwrap_or_default()
     }
 
-    /// The end of the write breaker's open window while it is open.
-    pub(crate) fn write_breaker_open_until(&self) -> Option<Instant> {
-        self.shared.write_breaker.open_until()
-    }
-
     /// The end of the read breaker's open window while it is open.
     pub(crate) fn read_breaker_open_until(&self) -> Option<Instant> {
         self.shared.read_breaker.open_until()
@@ -1045,7 +1006,7 @@ impl Gateway {
         let counters = self.counters(binding.tool);
         bump(match endpoint {
             Endpoint::Read => &counters.read_refusals,
-            Endpoint::Write | Endpoint::JobCreate => &counters.write_refusals,
+            Endpoint::JobCreate => &counters.write_refusals,
         });
         tracing::debug!(
             endpoint = ?endpoint,
@@ -1169,11 +1130,11 @@ impl Gateway {
                         .await;
                 }
             },
-            Endpoint::Write | Endpoint::JobCreate => None,
+            Endpoint::JobCreate => None,
         };
         let credential = match endpoint {
             Endpoint::Read => &generation.read_key,
-            Endpoint::Write | Endpoint::JobCreate => match &generation.write_key {
+            Endpoint::JobCreate => match &generation.write_key {
                 Some(key) => key,
                 // Without a write key no PUT can be signed.
                 None => {
@@ -1190,10 +1151,9 @@ impl Gateway {
         };
         let breaker = match endpoint {
             Endpoint::Read => &self.shared.read_breaker,
-            Endpoint::Write => &self.shared.write_breaker,
             Endpoint::JobCreate => &self.shared.job_write_breaker,
         };
-        let mut ticket = match breaker.admit(deadline).await {
+        let mut ticket = match breaker.admit() {
             Admission::Admitted(ticket) => ticket,
             Admission::Refused => {
                 bump(&self.counters(binding.tool).breaker_open);
@@ -1224,8 +1184,6 @@ impl Gateway {
             ),
             storage_class: (request.method == Method::Put)
                 .then_some(generation.storage_class.as_str()),
-            create_only: endpoint == Endpoint::JobCreate,
-            probe_sent: binding.probe_sent.as_deref(),
             deadline,
             // A tool holding the breaker's probe must not hold it by
             // stalling: other jobs' requests wait on, or are refused
@@ -1259,7 +1217,7 @@ impl Gateway {
         }
         // Build the condition here, never from a tool-supplied header, so every
         // job PUT attempt is signed as a create rather than an overwrite.
-        if exchange.create_only {
+        if exchange.request.method == Method::Put {
             headers.push(("if-none-match".to_string(), "*".to_string()));
         }
         let method = exchange.request.method.as_str();
@@ -1346,7 +1304,7 @@ impl Gateway {
         .await;
         match sent {
             Err(_) => return Err(AttemptError::Upstream(waiting_limit(first_byte_by))),
-            Ok(Err(_)) if exchange.create_only => {
+            Ok(Err(_)) if is_put => {
                 let head = conn
                     .read_head(Instant::now() + limits.first_byte_timeout, deadline, false)
                     .await
@@ -1392,20 +1350,14 @@ impl Gateway {
                     *body_started = true;
                     match tokio::time::timeout_at(deadline, conn.io.write_all(&buf[..n])).await {
                         Err(_) => return Err(AttemptError::Upstream(Failure::Deadline)),
-                        Ok(Err(_)) if exchange.create_only => break 'upload,
-                        Ok(Err(_)) => return Err(AttemptError::Upstream(Failure::Transport)),
-                        Ok(Ok(())) => {
-                            if let Some(sent) = exchange.probe_sent {
-                                sent.fetch_add(n, Ordering::Release);
-                            }
-                        }
+                        Ok(Err(_)) => break 'upload,
+                        Ok(Ok(())) => {}
                     }
                     left -= n as u64;
                 }
                 match tokio::time::timeout_at(deadline, conn.io.flush()).await {
                     Err(_) => return Err(AttemptError::Upstream(Failure::Deadline)),
-                    Ok(Err(_)) if exchange.create_only => break 'upload,
-                    Ok(Err(_)) => return Err(AttemptError::Upstream(Failure::Transport)),
+                    Ok(Err(_)) => break 'upload,
                     Ok(Ok(())) => {}
                 }
                 body_complete = true;
@@ -1431,7 +1383,7 @@ impl Gateway {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let sent = if exchange.create_only {
+        let sent = if exchange.request.method == Method::Put {
             let mut upload = self
                 .shared
                 .job_write_block
@@ -1541,9 +1493,6 @@ impl Gateway {
         // Closing also avoids pooling an upstream with a partly sent request.
         let close_requested = request.close_requested || !body_complete;
         let status = head.status;
-        if let Some(observer) = &binding.probe_status {
-            observer.store(status, Ordering::Release);
-        }
         if endpoint == Endpoint::JobCreate {
             if status == 412 {
                 ticket.report(Outcome::Success);
@@ -1574,11 +1523,6 @@ impl Gateway {
         if request.method == Method::Put {
             ticket.report(Outcome::Success);
             let reusable = body_complete && conn.discard(&head, deadline).await;
-            if !(200..300).contains(&status) {
-                return self
-                    .answer(client, failure, true, close_requested, deadline)
-                    .await;
-            }
             if reusable {
                 if let Some(io) = conn.into_io() {
                     self.shared.pool.put(&exchange.upstream.target, io);
