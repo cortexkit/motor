@@ -165,15 +165,6 @@ pub(super) async fn submit_with_output(
     run: Run,
     bundle: &[u8],
 ) -> (TerminalRecord, String) {
-    submit_with_capability(socket, run, bundle, false).await
-}
-
-pub(super) async fn submit_with_capability(
-    socket: &Path,
-    run: Run,
-    bundle: &[u8],
-    default_branch_tip: bool,
-) -> (TerminalRecord, String) {
     let mut stream = UnixStream::connect(socket).await.unwrap();
     write_frame_async(
         &mut stream,
@@ -187,7 +178,7 @@ pub(super) async fn submit_with_capability(
             dependency_deltas: false,
             protocol_version: PROTOCOL_VERSION,
             started: true,
-            default_branch_tip,
+            default_branch_tip: false,
             gate_jobs: false,
             platforms: Vec::new(),
         },

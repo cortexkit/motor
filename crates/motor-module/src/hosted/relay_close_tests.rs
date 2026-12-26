@@ -169,9 +169,6 @@ async fn hosted_relay(scratch: &Path) -> HostedRelay {
     config.max_weight = 2;
     config.workspace_roots = vec![remote.join("worktrees")];
     config.owned_workspace_roots = vec![remote.clone()];
-    // A base command that builds nothing, so the runner's cached build
-    // directory stays empty and the test needs no reflink-capable fixture.
-    config.base_commands = vec!["true".into()];
     let runner = motor_runner::Runner::open(config).unwrap();
     let vm = Arc::new(TenantVm {
         runner: runner.clone(),

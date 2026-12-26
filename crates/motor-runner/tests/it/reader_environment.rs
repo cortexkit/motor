@@ -6,7 +6,7 @@ use super::{
     connect::SocketScratch,
     javascript::{
         checked_restore_command, drain_fixture_runner, git, snapshot_bundle, snapshot_run,
-        submit_with_capability,
+        submit_with_output,
     },
 };
 use motor_protocol::{Outcome, Uuid};
@@ -76,15 +76,7 @@ struct ClientFixture {
 }
 
 impl ClientFixture {
-    fn writer_diagnostics(&self) -> String {
-        fs::read_to_string(self.runner.config().state_dir().join("catalog.json"))
-            .unwrap_or_else(|e| format!("cannot read writer catalog: {e}"))
-    }
     async fn new() -> Self {
-        Self::with_warm_command("true").await
-    }
-
-    async fn with_warm_command(warm: &str) -> Self {
         let mut scratch = OperatorScratch::new("rust-reader-public");
         let source = scratch.join("source");
         fs::create_dir_all(&source).unwrap();
@@ -94,7 +86,6 @@ impl ClientFixture {
         config.owned_workspace_roots = vec![scratch.path().to_path_buf()];
         config.free_space_floor_bytes = 0;
         config.isolate_jobs = true;
-        config.base_commands = vec![warm.into()];
         config.build_slot_root = scratch.join("slots");
         config.rustc_slots = 1;
         config.sccache_size_gib = std::env::var("MOTOR_READER_SCCACHE_SIZE_GIB")
@@ -120,16 +111,6 @@ impl ClientFixture {
     }
 
     async fn run(&mut self, name: &str, command: &str, expected: i32) -> String {
-        self.run_capable(name, command, expected, false).await
-    }
-
-    async fn run_capable(
-        &mut self,
-        name: &str,
-        command: &str,
-        expected: i32,
-        capable: bool,
-    ) -> String {
         git(&self.source, &["add", "."]);
         git(
             &self.source,
@@ -150,7 +131,7 @@ impl ClientFixture {
         let workspace = self.scratch.join("workspaces").join(name);
         let run = snapshot_run(&workspace, &self.source, &commit, &tree, command, &bundle);
         self.jobs.push(run.job_id);
-        let (terminal, output) = submit_with_capability(&self.socket, run, &bundle, capable).await;
+        let (terminal, output) = submit_with_output(&self.socket, run, &bundle).await;
         eprintln!("{name}: {:?}\n{output}", terminal.outcome);
         assert_eq!(
             terminal.outcome,
@@ -349,80 +330,5 @@ async fn isolated_public_non_rust_job_has_no_sccache_environment() {
         0,
     )
     .await;
-    f.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires motor-cache, motor-job, sccache 0.20.0, sudo, ACLs and systemd"]
-async fn isolated_public_reader_exported_incremental_keeps_dependency_hits() {
-    let mut f = ClientFixture::with_warm_command("cargo build --locked && cargo build --release --locked && test \"$CARGO_INCREMENTAL\" = 1 && test -n \"$(find \"$CARGO_TARGET_DIR/bd\" -path '*/release/incremental/*' -print -quit)\" && sccache --show-stats").await;
-    write(f.source.join("Cargo.toml"), "[package]\nname='incremental-reader'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nitoa='=1.0.18'\n");
-    write(
-        f.source.join("src/lib.rs"),
-        "pub fn value() -> String { itoa::Buffer::new().format(42).to_owned() }\n",
-    );
-    let generated = Command::new("cargo")
-        .args(["generate-lockfile", "--offline"])
-        .current_dir(&f.source)
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_KEY_0")
-        .env_remove("GIT_CONFIG_VALUE_0")
-        .output()
-        .unwrap();
-    assert!(
-        generated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&generated.stderr)
-    );
-    f.run_capable("prime-writer", "true", 0, true).await;
-    tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        loop {
-            let status = f.runner.status();
-            if status
-                .repositories
-                .first()
-                .is_some_and(|r| r.last_rebuild_result == Some(motor_protocol::RebuildResult::Ok))
-            {
-                break;
-            }
-            if status.repositories.first().is_some_and(|r| {
-                r.last_rebuild_result == Some(motor_protocol::RebuildResult::Failed)
-            }) {
-                panic!("writer fill failed: {}", f.writer_diagnostics());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("writer did not complete");
-    for variable in ["CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"] {
-        // Cargo's config boolean accepts true/false, while CARGO_INCREMENTAL
-        // uses 1/0. sccache rejects literal 1; both exports must still hit with
-        // the shim removing incremental variables from dependency cache keys.
-        let value = if variable == "CARGO_BUILD_INCREMENTAL" {
-            "true"
-        } else {
-            "1"
-        };
-        let output = f.run(&format!("export-{variable}"), &format!("export {variable}={value}; cargo build --locked && sccache --show-stats && test -n \"$(find \"$CARGO_TARGET_DIR/bd\" -path '*/debug/incremental/*' -print -quit)\""), 0).await;
-        let hits = output
-            .lines()
-            .find(|l| l.starts_with("Cache hits "))
-            .unwrap();
-        let misses = output
-            .lines()
-            .find(|l| l.starts_with("Cache misses "))
-            .unwrap();
-        assert!(
-            hits.split_whitespace()
-                .last()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-                > 0,
-            "{output}"
-        );
-        assert_eq!(misses.split_whitespace().last().unwrap(), "0", "{output}");
-    }
     f.finish().await;
 }

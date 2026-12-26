@@ -1784,8 +1784,7 @@ async fn hosted_client_wire_exchange_accepts_pinned_runner_hello_and_runs_after_
     config.tenant_vm = true;
     config.isolate_jobs = true;
     config.return_chunked_max_bytes = Some(134217728);
-    let pinned =
-        serde_json::to_value(motor_runner::runner_hello(&config, true, true, true)).unwrap();
+    let pinned = serde_json::to_value(motor_runner::runner_hello(&config, true, true)).unwrap();
     *storage.pinned_hello.lock().unwrap() = Some(pinned.clone());
     *fake.hello.lock().unwrap() = Some(pinned);
     hold_boot(&fake, "boot");

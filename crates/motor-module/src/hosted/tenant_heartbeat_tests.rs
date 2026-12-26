@@ -66,8 +66,6 @@ async fn hosted_channel_heartbeats_keep_a_tenant_job_streaming_to_its_terminal()
     config.max_weight = 2;
     config.workspace_roots = vec![remote.join("worktrees")];
     config.owned_workspace_roots = vec![remote.clone()];
-    // No generated artifacts: an empty warm target needs no reflink fixture.
-    config.base_commands = vec!["true".into()];
     let runner = motor_runner::Runner::open(config).unwrap();
 
     let (commit, tree, bundle) = repository(scratch.path());

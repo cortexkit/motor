@@ -303,7 +303,7 @@ async fn real_guest_upload(chunks: u64, release_at: impl Fn(u64) -> u64) -> Valu
     config.workspace_roots = vec![root.join("remote/worktrees")];
     config.owned_workspace_roots = vec![root.join("remote")];
     *storage.pinned_hello.lock().unwrap() =
-        Some(serde_json::to_value(motor_runner::runner_hello(&config, true, true, true)).unwrap());
+        Some(serde_json::to_value(motor_runner::runner_hello(&config, true, true)).unwrap());
     let runner = motor_runner::Runner::open(config).unwrap();
     let (host_end, guest_end) = UnixStream::pair().unwrap();
     guest_end.set_nonblocking(true).unwrap();
