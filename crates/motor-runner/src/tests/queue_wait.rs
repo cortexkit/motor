@@ -101,6 +101,10 @@ async fn started_job_rejects_move_withdrawal() {
 }
 
 async fn start_holder(f: &Fixture, runner: &Runner) -> (Uuid, ReleaseWriter) {
+    start_holder_with(f, runner, 4).await
+}
+
+async fn start_holder_with(f: &Fixture, runner: &Runner, permits: u32) -> (Uuid, ReleaseWriter) {
     let release = f.scratch.join("release");
     let release_writer = ReleaseWriter::new(release.clone());
     let (mut holder, bytes) = job_at(
@@ -111,12 +115,62 @@ async fn start_holder(f: &Fixture, runner: &Runner) -> (Uuid, ReleaseWriter) {
             release.display()
         ),
     );
-    holder.weight_hint = Some(4);
+    holder.weight_hint = Some(permits);
     f.submit(runner, &holder, &bytes);
     runner.tick().unwrap();
     until(|| runner.core.inner.lock().unwrap().jobs[&holder.job_id].state == JobState::Running)
         .await;
     (holder.job_id, release_writer)
+}
+
+#[tokio::test]
+async fn zero_wait_job_starts_beside_an_unrelated_job_when_both_fit() {
+    let f = Fixture::new();
+    let runner = test_runner(&f);
+    let (holder, release) = start_holder_with(&f, &runner, 2).await;
+    let (mut beside, bytes) = job_at(&f, "beside", "true");
+    beside.weight_hint = Some(2);
+    beside.queue_wait_limit_s = 0;
+    f.submit(&runner, &beside, &bytes);
+    runner.tick().unwrap();
+    assert_eq!(
+        terminal(&runner, beside.job_id).await.outcome,
+        Outcome::Exit { code: 0 }
+    );
+    assert!(runner.core.inner.lock().unwrap().jobs[&holder]
+        .terminal
+        .is_none());
+    drop(release);
+    terminal(&runner, holder).await;
+}
+
+#[tokio::test]
+async fn zero_wait_job_left_waiting_by_a_full_runner_is_refused_at_its_turn() {
+    let f = Fixture::new();
+    let runner = test_runner(&f);
+    let (holder, release) = start_holder_with(&f, &runner, 4).await;
+    let (mut waiting, bytes) = job_at(&f, "waiting", "true");
+    waiting.weight_hint = Some(2);
+    waiting.queue_wait_limit_s = 0;
+    f.submit(&runner, &waiting, &bytes);
+    runner.tick().unwrap();
+    assert!(runner.core.inner.lock().unwrap().jobs[&waiting.job_id]
+        .terminal
+        .is_none());
+    drop(release);
+    terminal(&runner, holder).await;
+    runner.tick().unwrap();
+    let refused = terminal(&runner, waiting.job_id).await;
+    assert_eq!(
+        refused.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::QueueWaitExceeded
+        }
+    );
+    assert!(refused
+        .refusal_detail()
+        .unwrap()
+        .contains(&format!("holders=[job={holder} ")));
 }
 
 #[tokio::test]

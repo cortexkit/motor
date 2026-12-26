@@ -8183,6 +8183,7 @@ impl Runner {
                     // settled the job may yet stay queued, so it keeps its
                     // place: nothing it would have held back starts, and
                     // neither does it.
+                    Self::remember_held_back(inner, &index, now);
                     return Ok(None);
                 }
                 let job = &inner.jobs[&id];
@@ -8259,6 +8260,7 @@ impl Runner {
                     // conflicts have already been excluded. Running jobs keep
                     // their permits; the fill waits for permits to come free.
                     if job.base || scheduling::foreground_stops_backfill(job, now) {
+                        Self::remember_held_back(inner, &index, now);
                         return Ok(None);
                     }
                     continue;
@@ -8280,6 +8282,7 @@ impl Runner {
             index.started(inner, id);
             self.update_queue_wait_clocks(inner, now, &index);
         }
+        Self::remember_held_back(inner, &index, now);
         Ok(None)
     }
     /// Reserve a queued job's workspace and set it up on its own thread.

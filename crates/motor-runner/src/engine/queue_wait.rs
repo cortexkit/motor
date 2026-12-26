@@ -13,12 +13,13 @@ pub(super) fn expired(job: &Job, now: u64, setup_wait: u64) -> bool {
 /// Whether dispatch should refuse `id` instead of starting it: its queue wait
 /// has reached its limit while it waited behind other work. A job that can
 /// start the first time it is considered still starts, even with a zero
-/// budget: it never waited, so there is no late turn to refuse. Being in the
-/// waiting history is the evidence that it was held back; that history is
-/// in memory only, so after a runner restart the caller's own withdrawal is
-/// what ends an expired job, as before this check existed.
+/// budget and while unrelated jobs run: it never waited, so there is no late
+/// turn to refuse. The evidence that it was held back is that an earlier
+/// dispatch pass left it queued. That is remembered in memory only, so after a
+/// runner restart the caller's own withdrawal is what ends an expired job, as
+/// before this check existed.
 pub(super) fn turn_came_too_late(inner: &Inner, id: Uuid, now: u64) -> bool {
-    expired(&inner.jobs[&id], now, 0) && inner.queue_wait_history.last.borrow().contains_key(&id)
+    expired(&inner.jobs[&id], now, 0) && inner.queue_wait_history.held_back.borrow().contains(&id)
 }
 
 /// The reply to a withdrawal that found nothing left to withdraw. Dispatch can
@@ -44,7 +45,11 @@ pub(super) fn settled_withdraw_reply(job: Option<&Job>) -> WithdrawOutcome {
 
 #[derive(Default)]
 pub(super) struct QueueWaitHistory {
+    /// What each queued job was last seen waiting on. For diagnostics: a job
+    /// gets an entry as soon as any other job runs, even if both fit.
     last: RefCell<BTreeMap<Uuid, QueueWaitDetail>>,
+    /// The jobs that a dispatch pass considered and left waiting.
+    held_back: RefCell<BTreeSet<Uuid>>,
     vm_start: RefCell<BTreeMap<Uuid, String>>,
 }
 
@@ -152,6 +157,7 @@ impl Runner {
         };
         let heads = index.heads(inner, now);
         history.vm_start.borrow_mut().insert(id, reason.clone());
+        history.held_back.borrow_mut().insert(id);
         history.last.borrow_mut().insert(
             id,
             QueueWaitDetail {
@@ -298,6 +304,20 @@ impl Runner {
             String::new()
         };
         (phase, annotations)
+    }
+
+    /// Remember the queued jobs that a finished dispatch pass left waiting
+    /// behind other work. A job that waits only for its own earlier start
+    /// attempt, or whose withdrawal is being saved, is not behind other work.
+    pub(super) fn remember_held_back(inner: &Inner, index: &DispatchIndex, now: u64) {
+        let last = inner.queue_wait_history.last.borrow();
+        let mut held_back = inner.queue_wait_history.held_back.borrow_mut();
+        held_back.retain(|id| last.contains_key(id));
+        held_back.extend(index.queued.values().flatten().copied().filter(|id| {
+            last.contains_key(id)
+                && !inner.terminal_saves.contains(id)
+                && !Self::start_deferred(inner, *id, now)
+        }));
     }
 
     pub(super) fn remember_queue_wait(
