@@ -434,7 +434,7 @@ pub(super) fn utc(ms: u64) -> io::Result<(String, String)> {
 }
 
 fn hosted_place(placement: &motor_lease::Placement) -> String {
-    if let Some(machine) = placement.host.strip_prefix("boat:") {
+    if let Some(machine) = placement.overflow_machine() {
         format!("boat/{machine}")
     } else if let Some(vm) = &placement.vm {
         format!("{}/{vm}", placement.host)

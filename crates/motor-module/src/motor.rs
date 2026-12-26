@@ -951,10 +951,7 @@ impl Motor {
         let runner_refusal = runner_code.is_some();
         let detail = if self.hosted_state(id).is_some() {
             if let Some(state) = self.hosted_state(id).filter(|s| s.booked_or_attempted()) {
-                let boat = state
-                    .placement
-                    .as_ref()
-                    .is_some_and(|p| p.host.starts_with("boat:"));
+                let boat = state.placement.as_ref().is_some_and(|p| p.is_overflow());
                 // This refuses a hosted job before or after its Run frame. Before
                 // the Run frame reaches a runner the job cannot have started, so
                 // neither a lost sandbox nor an admitted lease may turn the
@@ -1332,8 +1329,7 @@ impl Motor {
                     Ok((channel, lease)) => {
                         time_to_wait = crate::hosted::time_to_wait(&lease);
                         time_to_run = crate::hosted::time_to_run(&lease);
-                        registered_host =
-                            lease.ssh.is_none() && !lease.placement.host.starts_with("boat:");
+                        registered_host = !lease.is_overflow();
                         caller_placement = if self
                             .storage
                             .job(id)
@@ -1558,7 +1554,7 @@ impl Motor {
                     if self
                         .hosted_state(id)
                         .and_then(|s| s.placement)
-                        .is_some_and(|p| p.host.starts_with("boat:")) =>
+                        .is_some_and(|p| p.is_overflow()) =>
                 {
                     drop(channel);
                     return self.follow_inner(id, 0, None, tx, wake).await;
@@ -2522,7 +2518,7 @@ impl Motor {
                 && state
                     .placement
                     .as_ref()
-                    .is_some_and(|placement| placement.host.starts_with("boat:"))
+                    .is_some_and(|placement| placement.is_overflow())
         }) {
             let owner = self.hosted_results.lock().unwrap().get(&id).cloned();
             if let Some(owner) = owner {
@@ -2681,11 +2677,7 @@ impl Motor {
                 || owner.as_ref().is_some_and(|owner| owner.has_rewind()));
         if completed_replay
             && self.hosted_state(id).is_some_and(|state| {
-                state.finish_done
-                    && state
-                        .placement
-                        .as_ref()
-                        .is_some_and(|p| p.host.starts_with("boat:"))
+                state.finish_done && state.placement.as_ref().is_some_and(|p| p.is_overflow())
             })
         {
             if let Some(owner) = &owner {
@@ -2704,10 +2696,7 @@ impl Motor {
         }
         if !completed_replay
             && self.hosted_state(id).is_some_and(|state| {
-                state
-                    .placement
-                    .as_ref()
-                    .is_some_and(|p| p.host.starts_with("boat:"))
+                state.placement.as_ref().is_some_and(|p| p.is_overflow())
                     && (state.pending_finish.is_some()
                         || (channel.is_none()
                             && state
@@ -3102,7 +3091,7 @@ impl Motor {
                     }
                     self.log_hosted_failure(id, "hosted_terminal", "timeout waiting for settlement record");
                     let collecting_first_party_usage = owner.is_some() && self.hosted_state(id).is_some_and(|state|
-                        state.has_real_terminal() && state.placement.as_ref().is_some_and(|placement| !placement.host.starts_with("boat:")));
+                        state.has_real_terminal() && state.placement.as_ref().is_some_and(|placement| !placement.is_overflow()));
                     if !collecting_first_party_usage {
                         channel = None;
                     }
@@ -3299,7 +3288,7 @@ impl Motor {
                         && self
                             .hosted_state(id)
                             .and_then(|s| s.placement)
-                            .is_some_and(|p| p.host.starts_with("boat:"));
+                            .is_some_and(|p| p.is_overflow());
                     if boat {
                         if let Some(owner) = &owner {
                             let await_caller = !matches!(
@@ -3345,7 +3334,7 @@ impl Motor {
                         if self
                             .hosted_state(id)
                             .and_then(|s| s.placement)
-                            .is_some_and(|p| p.host.starts_with("boat:"))
+                            .is_some_and(|p| p.is_overflow())
                         {
                             return self.finish_hosted(id, false, tx).await.map(|_| false);
                         }
@@ -3400,10 +3389,7 @@ impl Motor {
                     if owner.is_none()
                         && self.hosted_state(id).is_some_and(|state| {
                             state.pending_finish.is_some()
-                                && state
-                                    .placement
-                                    .as_ref()
-                                    .is_some_and(|p| p.host.starts_with("boat:"))
+                                && state.placement.as_ref().is_some_and(|p| p.is_overflow())
                         })
                     {
                         drop(channel.take());
@@ -3545,7 +3531,7 @@ impl Motor {
         // callers may still be reading a real terminal and own their settlement.
         if self
             .hosted_state(id)
-            .is_some_and(|s| s.placement.is_some_and(|p| p.host.starts_with("boat:")))
+            .is_some_and(|s| s.placement.is_some_and(|p| p.is_overflow()))
         {
             self.recover_hosted(id);
         }
@@ -3567,12 +3553,10 @@ impl Motor {
             owner.wake.send_replace(true);
             return;
         }
-        if self.hosted_state(id).is_some_and(|s| {
-            !s.run_sent()
-                || s.placement
-                    .as_ref()
-                    .is_some_and(|p| p.host.starts_with("boat:"))
-        }) {
+        if self
+            .hosted_state(id)
+            .is_some_and(|s| !s.run_sent() || s.placement.as_ref().is_some_and(|p| p.is_overflow()))
+        {
             self.recover_hosted(id);
             return;
         }

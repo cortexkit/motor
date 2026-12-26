@@ -77,10 +77,7 @@ impl Client {
         };
         if state.finish_done
             || state.pending_finish.is_none()
-                && state
-                    .placement
-                    .as_ref()
-                    .is_none_or(|p| !p.host.starts_with("boat:"))
+                && state.placement.as_ref().is_none_or(|p| !p.is_overflow())
                 && state.hosted_code.as_deref() != Some("hosted_sandbox_lost")
         {
             return Ok(state.hosted_code.as_deref() == Some("hosted_sandbox_lost"));

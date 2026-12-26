@@ -47,7 +47,7 @@ impl Motor {
             state
                 .placement
                 .as_ref()
-                .is_some_and(|placement| placement.host.starts_with("boat:"))
+                .is_some_and(|placement| placement.is_overflow())
         }) {
             self.hosted_client(state)
                 .finish(id, Some(&terminal), &self.storage)
@@ -201,10 +201,7 @@ impl Motor {
             if self.hosted_results.lock().unwrap().contains_key(&id) {
                 return;
             }
-            let direct_settlement = state
-                .placement
-                .as_ref()
-                .is_some_and(|p| p.host.starts_with("boat:"))
+            let direct_settlement = state.placement.as_ref().is_some_and(|p| p.is_overflow())
                 && (state.pending_finish.is_some()
                     || state.cancel_settlement_ready()
                     || state
@@ -220,10 +217,7 @@ impl Motor {
         if active_route
             && state.run_sent()
             && state.pending_finish.is_none()
-            && state
-                .placement
-                .as_ref()
-                .is_some_and(|p| !p.host.starts_with("boat:"))
+            && state.placement.as_ref().is_some_and(|p| !p.is_overflow())
         {
             return; // First-party hosts own settlement after admission.
         }
@@ -414,10 +408,7 @@ impl Motor {
         let Some(state) = job.hosted else {
             return Ok(true);
         };
-        let boat = state
-            .placement
-            .as_ref()
-            .is_some_and(|p| p.host.starts_with("boat:"));
+        let boat = state.placement.as_ref().is_some_and(|p| p.is_overflow());
         if state.settlement_done() && (!state.run_sent() || state.has_real_terminal()) {
             self.storage.record_hosted_settlement_terminal(id)?;
             if active_route && (state.run_sent() || !resume_saved) {

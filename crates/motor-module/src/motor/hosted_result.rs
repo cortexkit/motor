@@ -397,7 +397,7 @@ impl Motor {
                 && state
                     .placement
                     .as_ref()
-                    .is_some_and(|placement| placement.host.starts_with("boat:"))
+                    .is_some_and(|placement| placement.is_overflow())
         }) {
             return;
         }
@@ -732,7 +732,7 @@ impl Motor {
                     _ = async { match delivery_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => {
                         owner.state.lock().unwrap().first_party_delivery_at = None;
                         if let Some(state) = motor.hosted_state(id).filter(|state| state.has_real_terminal()
-                            && state.placement.as_ref().is_some_and(|placement| !placement.host.starts_with("boat:"))) {
+                            && state.placement.as_ref().is_some_and(|placement| !placement.is_overflow())) {
                             // Non-Boat hosts retain replay independently of billing.
                             // Deliver the real result while this same owner keeps
                             // collecting the late usage record on its connection.
@@ -943,7 +943,7 @@ impl Motor {
                         && route
                             .placement
                             .as_ref()
-                            .is_some_and(|placement| !placement.host.starts_with("boat:"))
+                            .is_some_and(|placement| !placement.is_overflow())
                 });
                 if !server_keeps_files
                     && job.return_result.is_none()

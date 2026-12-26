@@ -97,6 +97,20 @@ pub struct Placement {
     pub vm: Option<String>,
 }
 
+impl Placement {
+    /// Saved placements keep the host name but not the connection details.
+    /// On overflow machines the client, not the server, reports the job's
+    /// outcome to the broker. The prefix identifies those jobs after a restart.
+    /// This classifies a placement; it does not validate a lease.
+    pub fn overflow_machine(&self) -> Option<&str> {
+        self.host.strip_prefix("boat:")
+    }
+
+    pub fn is_overflow(&self) -> bool {
+        self.overflow_machine().is_some()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
@@ -741,6 +755,22 @@ pub struct UsageReply {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stored_placement_identifies_overflow_by_host_not_vm() {
+        for (host, vm, machine) in [
+            ("build-1", Some("boat:vm"), None),
+            ("boat-1", None, None),
+            ("boat:vm", Some("vm"), Some("vm")),
+            ("boat:vm", None, Some("vm")),
+        ] {
+            let saved = json!({"host": host, "vm": vm});
+            let placement: Placement = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(placement.overflow_machine(), machine);
+            assert_eq!(placement.is_overflow(), machine.is_some());
+            assert_eq!(serde_json::to_value(placement).unwrap(), saved);
+        }
+    }
 
     #[test]
     fn warm_busy_is_optional_and_sent_only_when_true() {

@@ -1,6 +1,4 @@
-//! Interim mapping of CLOUD's Boat lease fields. Keep provider-specific wire
-//! names here until the broker contract is finalized; first-party leases retain
-//! the closed motor-lease schema.
+//! Map the broker's lease to a connection and a separate display label.
 use super::Error;
 use motor_lease::LeaseResponse;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -148,6 +146,13 @@ impl<'de> Deserialize<'de> for Lease {
     }
 }
 impl Lease {
+    /// SSH details and the host prefix agree on a valid lease. Check both
+    /// because even a booking the client can't use must go back to the broker
+    /// so the machine becomes available again.
+    pub(crate) fn is_overflow(&self) -> bool {
+        self.ssh.is_some() || self.placement.is_overflow()
+    }
+
     pub(crate) fn caller_placement(&self) -> Option<cortexkit_exec_remote_types::Placement> {
         // The broker names a provider only for Boat; a lease without one is a
         // registered first-party host (see the deserializer above).
@@ -200,7 +205,7 @@ fn caller_placement(
 
 /// The runner's settlement label, including the host used to verify a reply.
 pub(crate) fn terminal_placement(placement: &motor_lease::Placement) -> String {
-    if placement.host.starts_with("boat:") {
+    if placement.is_overflow() {
         format!("boat/{}", placement.vm.as_deref().unwrap_or_default())
     } else {
         format!("{FIRST_PARTY}/{}", placement.host)

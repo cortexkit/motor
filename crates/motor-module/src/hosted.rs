@@ -495,7 +495,7 @@ impl HostedJobState {
     }
 
     pub(crate) fn host_deadline_s(&self) -> Option<u64> {
-        if !self.run_sent() || !self.placement.as_ref()?.host.starts_with("boat:") {
+        if !self.run_sent() || !self.placement.as_ref()?.is_overflow() {
             return None;
         }
         self.reattach_deadline_s()
@@ -532,10 +532,7 @@ impl HostedJobState {
                 self.terminal.is_some()
                     && self.billing != BillingStatus::Pending
                     && (self.finish_done
-                        || self
-                            .placement
-                            .as_ref()
-                            .is_none_or(|p| !p.host.starts_with("boat:")))
+                        || self.placement.as_ref().is_none_or(|p| !p.is_overflow()))
             } else {
                 self.finish_done
             }
@@ -1164,7 +1161,7 @@ fn validate_replacement(
         || next.reserved_vcpu_ms != previous.reserved_vcpu_ms
         || next.placement.host == previous.placement.host
         || replaced_hosts.contains(&next.placement.host)
-        || next.placement.host.starts_with("boat:")
+        || next.placement.is_overflow()
         || next.ssh.is_some()
     {
         return Err(Error::Auth);
@@ -1259,10 +1256,7 @@ fn lifetime(lease: &Lease) -> Duration {
 /// the name grammar, optionally with the `boat:` prefix of a Boat placement,
 /// and a vm in the name grammar (never null).
 pub(crate) fn valid_hint(placement: &Placement) -> bool {
-    let host = placement
-        .host
-        .strip_prefix("boat:")
-        .unwrap_or(&placement.host);
+    let host = placement.overflow_machine().unwrap_or(&placement.host);
     motor_lease::valid_name(host) && placement.vm.as_deref().is_some_and(motor_lease::valid_name)
 }
 
@@ -2223,7 +2217,7 @@ impl Client {
             .route
             .placement
             .as_ref()
-            .is_some_and(|p| p.host.starts_with("boat:"))
+            .is_some_and(|p| p.is_overflow())
         {
             return Err(Error::Admitted);
         }
@@ -2660,7 +2654,7 @@ impl Client {
                 }
             };
             recovery_probe = false;
-            let boat = lease.ssh.is_some() || lease.placement.host.starts_with("boat:");
+            let boat = lease.is_overflow();
             // Record the placement before judging the lease. A booked Boat job
             // can only be settled with finish (release answers job_admitted), so
             // whatever is decided next must know where the broker placed it.
@@ -3001,7 +2995,7 @@ impl Client {
                 .route
                 .placement
                 .as_ref()
-                .is_some_and(|p| p.host.starts_with("boat:"))
+                .is_some_and(|p| p.is_overflow())
         {
             // A lease reply may have been lost. The broker knows whether it
             // reserved first-party capacity or already admitted a Boat job.
@@ -3028,7 +3022,7 @@ impl Client {
                     .route
                     .placement
                     .as_ref()
-                    .is_some_and(|p| p.host.starts_with("boat:")))
+                    .is_some_and(|p| p.is_overflow()))
         {
             self.finish_never_ran(id, storage)
                 .await

@@ -527,10 +527,7 @@ impl Job {
     pub(crate) fn hides_hosted_names(&self) -> bool {
         self.hosted_route_ref().is_some_and(|route| {
             crate::hosted::fixed_vm(self.platform().as_ref())
-                && route
-                    .placement
-                    .as_ref()
-                    .is_none_or(|p| !p.host.starts_with("boat:"))
+                && route.placement.as_ref().is_none_or(|p| !p.is_overflow())
         })
     }
 }
@@ -1516,10 +1513,7 @@ impl Storage {
                         && !hosted.has_real_terminal()
                         && !hosted.finish_done
                         && hosted.pending_finish.is_none()
-                        && hosted
-                            .placement
-                            .as_ref()
-                            .is_some_and(|p| p.host.starts_with("boat:"))
+                        && hosted.placement.as_ref().is_some_and(|p| p.is_overflow())
                     {
                         // Booking settlement is known even when execution outcome
                         // is not. Retain its body separately from the caller's
@@ -1745,12 +1739,7 @@ impl Storage {
                 // broker record cannot accept a finish request; an expired Boat job
                 // still needs its normal finish, but never another attach or cancel.
                 hosted.terminal = Some(terminal.clone());
-                if broker_done
-                    || hosted
-                        .placement
-                        .as_ref()
-                        .is_none_or(|p| !p.host.starts_with("boat:"))
-                {
+                if broker_done || hosted.placement.as_ref().is_none_or(|p| !p.is_overflow()) {
                     hosted.finish_done = true;
                     hosted.pending_finish = None;
                     if hosted.billing == crate::BillingStatus::Pending {

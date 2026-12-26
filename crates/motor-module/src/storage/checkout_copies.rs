@@ -80,7 +80,7 @@ fn holds_server(job: &Job) -> bool {
     job.hosted
         .as_ref()
         .and_then(|route| route.placement.as_ref())
-        .is_some_and(|placement| !placement.host.starts_with("boat:"))
+        .is_some_and(|placement| !placement.is_overflow())
 }
 
 /// The copy a waiting build should ask for instead of its own: one that fewer
