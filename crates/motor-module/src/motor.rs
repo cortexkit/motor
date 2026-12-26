@@ -178,8 +178,9 @@ enum GatePolicy {
 
 /// How long a job waits for a machine when its request sets no limit. The line
 /// goes by age, so a job that gives up and is submitted again starts at its end;
-/// a short default would send jobs around in circles on a busy day.
-const DEFAULT_QUEUE_WAIT_S: u64 = 4 * 60 * 60;
+/// a short default would send jobs around in circles on a day when the line is
+/// hours long.
+const DEFAULT_QUEUE_WAIT_S: u64 = 12 * 60 * 60;
 
 impl Motor {
     /// Keep a request's settings through queueing and execution while sharing

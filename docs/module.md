@@ -333,12 +333,12 @@ the running module's launch configuration; `hosted-fence-probe` requires an
 explicit broker URL and takes a `HOST/VM` placement argument.
 
 A job's explicit `queue_wait_limit_s` always wins, for gate jobs (direct runs,
-`--queue-wait`) too. Without one, the budget is 4 hours regardless of the
+`--queue-wait`) too. Without one, the budget is 12 hours regardless of the
 job's execution timeout. The execution timeout limits the command, not the
 wait for it to start. The line goes by age, so a job that is refused and
 submitted again starts at its end. The resolved budget is stored per job and reused after
-restart. Tests: `ordinary_two_vcpu_linux_job_defaults_to_four_hours`,
-`queue_budget_gate_uses_explicit_limit_else_four_hours`.
+restart. Tests: `ordinary_two_vcpu_linux_job_defaults_to_twelve_hours`,
+`queue_budget_gate_uses_explicit_limit_else_twelve_hours`.
 
 The module does not take runner endpoints in its settings; job placement comes
 from the broker. For a Linux operator canary that selects a specific host and
@@ -1040,7 +1040,7 @@ in GiB. On macOS and Windows, it requests a minimum VM size in GiB; the lease
 uses the corresponding size from the table above. Without the flag, the
 platform's default applies.
 
-`--queue-wait N`: seconds the job may wait for a runner before it is refused (default 14400).
+`--queue-wait N`: seconds the job may wait for a runner before it is refused (default 43200).
 
 `--env NAME=VALUE` sets a build variable explicitly; nothing is inherited from
 the local shell. A name outside the [forwarded-variable rules](job-isolation.md#5-environment-from-the-caller)
@@ -1090,7 +1090,7 @@ Tests: `command_line_one_word_is_verbatim`,
 
 Every direct run has a timeout (default 3600 seconds), because a disconnected
 caller may never reconnect. Direct runs get
-a 4-hour queue-wait budget unless `--queue-wait` sets another and, when the runner supports it, run ahead of
+a 12-hour queue-wait budget unless `--queue-wait` sets another and, when the runner supports it, run ahead of
 agent jobs; see [scheduling.md](scheduling.md). Source:
 `crates/motor-module/src/cli.rs`.
 

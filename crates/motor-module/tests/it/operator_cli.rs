@@ -1926,11 +1926,11 @@ async fn only_direct_routes_mark_gates_and_explicit_queue_waits_win() {
         );
     }
     for (channel, override_wait, expected_wait, expected_gate) in [
-        (DIRECT_CHANNEL, None, 14_400, true),
+        (DIRECT_CHANNEL, None, 43_200, true),
         // A direct run's `--queue-wait` is its budget, as for any job.
         (DIRECT_CHANNEL, Some(123), 123, true),
         // An ordinary job's 60 s execution timeout doesn't shorten its wait.
-        (AFT_CHANNEL, None, 14_400, false),
+        (AFT_CHANNEL, None, 43_200, false),
         (AFT_CHANNEL, Some(123), 123, false),
     ] {
         let mut request = timed(&f, "true", 60);

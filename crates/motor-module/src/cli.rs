@@ -3365,7 +3365,7 @@ mod tests {
         let help = Command::Run.help();
         assert!(help.contains("\n  --queue-wait N  "));
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("--queue-wait N seconds the job may wait for a runner before it is refused (default 14400)"));
+        assert!(help.contains("--queue-wait N seconds the job may wait for a runner before it is refused (default 43200)"));
     }
 
     #[tokio::test]
