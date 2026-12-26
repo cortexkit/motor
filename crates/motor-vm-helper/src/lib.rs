@@ -163,6 +163,7 @@ pub struct Response {
     pub fds: Vec<OwnedFd>,
 }
 impl Response {
+    #[cfg(any(target_os = "linux", test))]
     fn new(reply: Reply) -> Self {
         Self {
             reply,

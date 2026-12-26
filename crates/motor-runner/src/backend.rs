@@ -292,7 +292,7 @@ pub(crate) enum ExecutionOutcome {
     },
 }
 impl ExecutionOutcome {
-    #[cfg(any(unix, test))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn success(&self) -> bool {
         match self {
             Self::Unix(status) => status.success(),

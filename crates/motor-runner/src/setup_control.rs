@@ -238,6 +238,7 @@ fn current() -> Option<Arc<SetupControl>> {
 
 /// Runs work that a stop must not end: giving back what the preparation took,
 /// such as stopping a helper unit or reclaiming a private directory.
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn cleanup<T>(work: impl FnOnce() -> T) -> T {
     struct Reset(bool);
     impl Drop for Reset {

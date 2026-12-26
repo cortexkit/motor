@@ -3133,7 +3133,7 @@ impl Runner {
     /// Save the catalog now, with the state lock held. Callers that can
     /// release the lock first take a `catalog_snapshot` under it and pass
     /// that to `write_catalog` afterwards instead.
-    #[cfg(any(unix, test))]
+    #[cfg(any(target_os = "linux", test))]
     fn catalog(&self, inner: &Inner) -> io::Result<()> {
         self.write_catalog(self.catalog_snapshot(inner)?)
     }

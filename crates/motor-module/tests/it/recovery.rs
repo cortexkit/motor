@@ -286,6 +286,14 @@ impl Drop for Fixture {
     }
 }
 impl Fixture {
+    fn runner_config(root: PathBuf) -> RunnerConfig {
+        let mut config = RunnerConfig::new(root, "e2e");
+        // The in-process test runner only handles fixture jobs. As a dependency
+        // it builds without cfg(test), so macOS needs the explicit opt-in.
+        config.development_allow_host_backend = cfg!(target_os = "macos");
+        config
+    }
+
     pub fn use_external_runner_socket(&mut self, socket: PathBuf) {
         self.server.abort();
         fs::remove_file(&self.proxy.socket).unwrap();
@@ -297,7 +305,7 @@ impl Fixture {
         let _ = (&mut self.server).await;
         fs::remove_file(&self.proxy.socket).unwrap();
         let placeholder =
-            Runner::open(RunnerConfig::new(self.scratch.join("placeholder"), "e2e")).unwrap();
+            Runner::open(Self::runner_config(self.scratch.join("placeholder"))).unwrap();
         drop(std::mem::replace(&mut self.runner, placeholder));
         self.runner = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -383,7 +391,7 @@ impl Fixture {
         let key = local.join("worktrees/a");
         fs::create_dir_all(key.parent().unwrap()).unwrap();
         git(&main, &["worktree", "add", "-b", "task", &text(&key)]);
-        let mut runner_config = RunnerConfig::new(scratch.join("runner-state"), "e2e");
+        let mut runner_config = Self::runner_config(scratch.join("runner-state"));
         runner_config.owned_workspace_roots = vec![scratch.path().to_path_buf()];
         runner_config.free_space_floor_bytes = 0;
         runner_config.max_weight = max_weight.max(1);
