@@ -3282,6 +3282,10 @@ impl Sandbox {
         // aliases: the job root has no resolver or host /etc/hosts to inherit.
         let hosts = runtime.0.join("hosts");
         fs::write(&hosts, format!("{JOB_HOSTS}{}", declared_hosts.concat()))?;
+        // Programs on Linux tell computers apart by this file. Each job gets an
+        // identity of its own, 32 lowercase hex digits like a real one.
+        let machine_id = runtime.0.join("machine-id");
+        fs::write(&machine_id, format!("{}\n", id.simple()))?;
         let cargo = home.join("cargo");
         let job_target = job_tree.caller_form(target);
         let mut mount_destinations = vec![
@@ -3339,6 +3343,8 @@ impl Sandbox {
         rust_target_mount(workspace, target, &mut read_write, &mut mount_destinations)?;
         read_only.push(bind(&hosts, &runner_binds.private["hosts"])?);
         mount_destinations.push(runner_binds.private["hosts"].clone());
+        read_only.push(bind(&machine_id, &runner_binds.private["machine-id"])?);
+        mount_destinations.push(runner_binds.private["machine-id"].clone());
         read_only.push(bind(&output, &runner_binds.private["output"])?);
         mount_destinations.push(runner_binds.private["output"].clone());
         for name in &output_names {
@@ -4418,6 +4424,7 @@ impl RunnerBindPlan {
             ("home", "/motor-home"),
             ("tmp", "/tmp"),
             ("hosts", "/etc/hosts"),
+            ("machine-id", "/etc/machine-id"),
             ("output", "/motor-output"),
             ("tools", "/motor-tools"),
             ("slots", "/motor-slots"),

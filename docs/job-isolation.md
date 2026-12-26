@@ -80,6 +80,7 @@ paths below bound in. `ProtectSystem=strict`, `ProtectHome=tmpfs`,
 | `/usr`, `/bin`, `/lib`, `/lib64`, the shared Cargo `bin`, the rustup home, Bun's `bin` if present | Read-only | Host toolchains |
 | `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ld.so.cache`, `/etc/alternatives`, `/etc/ssl/certs`, `/etc/ssl/openssl.cnf`, `/etc/fonts`, `/etc/java-21-openjdk` (each if present) | Read-only | Host files. Fontconfig's cache goes under `HOME` |
 | `/etc/hosts` | Read-only | Generated; see 3.5 |
+| `/etc/machine-id` | Read-only | Generated: the job's id without dashes, so it differs from job to job. Test: `isolated_job_has_a_machine_id_of_its_own` |
 | `/motor-tools` | Read-only | Compiler wrapper, build-slot supervisor and, for a command with a `\|`, the pipeline recorder (4.5.1) |
 | `/motor-slots`, with its existing lock files writable | Read-only directory | Shared build-slot locks, when the build-slot supervisor is in use |
 | `/etc/resolv.conf` | Read-only, outbound jobs only | Generated; see 6.3 |

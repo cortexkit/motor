@@ -1985,6 +1985,24 @@ fn isolated_job_can_read_nonprocess_proc_files() {
 
 #[test]
 #[ignore = "requires the trusted build-server isolation gate; see motor-runner README"]
+fn isolated_job_has_a_machine_id_of_its_own() {
+    let f = Fixture::new();
+    let ids = [(); 2].map(|()| {
+        let sandbox = f.sandbox();
+        let (status, stdout, stderr) = output(
+            &sandbox,
+            "set -eu; cat /etc/machine-id; test ! -w /etc/machine-id",
+            &f.workspace,
+        );
+        assert!(status.success(), "{stdout}\n{stderr}");
+        assert_eq!(stdout, format!("{}\n", sandbox.id.simple()));
+        stdout
+    });
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+#[ignore = "requires the trusted build-server isolation gate; see motor-runner README"]
 fn isolated_job_resolves_localhost_to_loopback() {
     let f = Fixture::new();
     let sandbox = f.sandbox();

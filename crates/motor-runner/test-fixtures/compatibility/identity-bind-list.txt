@@ -16,6 +16,7 @@
 <CARGO_HOME>/registry:<CARGO_HOME>/registry
 <CARGO_HOME>/git:<CARGO_HOME>/git
 <RUNTIME>/hosts:/etc/hosts
+<RUNTIME>/machine-id:/etc/machine-id
 <RUNTIME>/output:/motor-output
 <SCRATCH>/workspace/.git
 <SCRATCH>/libraries/library
