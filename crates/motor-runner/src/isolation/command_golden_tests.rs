@@ -32,7 +32,7 @@ fn render(name: &str, sandbox: &Sandbox, f: &Fixture, durable: bool) -> String {
 }
 
 /// SHA-256 of the rendered argv of every case below.
-const PINNED_SHA256: &str = "358e9430108800331896f1132d292bb3276e158d5057b441fe1f0ccee2f5a131";
+const PINNED_SHA256: &str = "6e873d3bbb683b51a97aa5121c53114d897936973cca35d7d7b5d93f7fca4c19";
 
 #[test]
 fn job_unit_commands_match_the_pinned_argv() {

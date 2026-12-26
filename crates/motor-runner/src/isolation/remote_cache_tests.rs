@@ -134,7 +134,7 @@ fn rendered_argv(
 
 /// SHA-256 of the rendered argv of every remote case below.
 const REMOTE_PINNED_SHA256: &str =
-    "c6840981a37adc99507e51fd61001cbf12e78fd2945fef40bbf9845a312e7f95";
+    "6ff1782093d5a801671a0327f760faf3c117a9793748ca480c2eb898e330a056";
 
 /// Every unit kind, rendered with and without forwarders: only forwarder starts
 /// and active-tool statistics change. Forwarders start right after the gate; with no
