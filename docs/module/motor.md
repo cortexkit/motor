@@ -94,7 +94,7 @@ The remote job itself never changes your checkout. To bring a file the job produ
 ck motor run --return-path "$PWD/Cargo.lock" -- cargo update -p serde
 ```
 
-You can go on working meanwhile. If you change or create that file while the job runs, your version stays, and the job's version is put beside it as `Cargo.lock.returned-` and the first 8 characters of the job ID. `ck motor run` says so when it happens. `ck motor attach` doesn't know what the file looked like before the job, so it leaves every local file with other contents in place this way.
+You can go on working meanwhile. If you change or create that file while the job runs, your version stays, and the job's version is put beside it as `Cargo.lock.returned-` and the last 8 characters of the job ID. `ck motor run` says so when it happens. `ck motor attach` doesn't know what the file looked like before the job, so it leaves every local file with other contents in place this way.
 
 Agents name files to return with `return_paths`, relative to the command's working folder.
 

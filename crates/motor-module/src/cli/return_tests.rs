@@ -668,7 +668,8 @@ async fn cli_return_keeps_a_file_that_changed_while_the_job_ran() {
             };
             let (code, err) = run(&client, paths.clone(), false).await;
             assert_eq!(code, 23, "{err}");
-            let beside = path.with_file_name(format!("out.returned-{}", &id.to_string()[..8]));
+            let beside =
+                path.with_file_name(format!("out.returned-{}", &id.simple().to_string()[24..]));
             let said: Vec<_> = err
                 .lines()
                 .filter(|line| line.contains(&paths[0]))
@@ -718,7 +719,7 @@ async fn cli_return_on_attach_replaces_only_its_own_earlier_file() {
         records: stream(id, &paths, true, b"new"),
         submissions: AtomicUsize::new(0),
     };
-    let beside = root.join(format!("out.returned-{}", &id.to_string()[..8]));
+    let beside = root.join(format!("out.returned-{}", &id.simple().to_string()[24..]));
     fs::write(&path, b"mine").unwrap();
     for earlier in [None, Some("new"), Some("stale")] {
         if let Some(earlier) = earlier {
@@ -801,5 +802,32 @@ async fn missing_older_output_is_announced_once_and_only_if_it_was_not_shown() {
             "{err}"
         );
         assert!(missing.is_none_or(|missing| err.contains(missing)), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn cli_return_of_two_jobs_from_the_same_minute_keeps_both_files() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-two-jobs");
+    let root = canonicalize(scratch.path()).unwrap();
+    let path = root.join("out");
+    fs::write(&path, b"mine").unwrap();
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    let mut expected = vec![(path.clone(), b"mine".to_vec())];
+    for (id, returned) in [
+        ("0199d3f0-1111-7222-8333-4444aaaaaaaa", b"one"),
+        ("0199d3f0-1111-7222-8333-4444bbbbbbbb", b"two"),
+    ] {
+        let client = FakeRunner {
+            root: root.clone(),
+            records: stream(id.parse().unwrap(), &paths, true, returned),
+            submissions: AtomicUsize::new(0),
+        };
+        let (code, err) = run(&client, paths.clone(), true).await;
+        assert_eq!(code, 23, "{err}");
+        let beside = root.join(format!("out.returned-{}", &id[28..]));
+        expected.push((beside, returned.to_vec()));
+    }
+    for (path, bytes) in expected {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
     }
 }

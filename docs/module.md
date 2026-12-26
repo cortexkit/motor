@@ -986,12 +986,13 @@ before.
 
 A returned file never replaces a local file that changed since the job was
 submitted, or that was created since then: the local file stays, and the returned
-one is written beside it as `NAME.returned-` and the first 8 characters of the job
+one is written beside it as `NAME.returned-` and the last 8 characters of the job
 ID, with one line on stderr. `ck motor run` compares size, modification time and
 SHA-256. `ck motor attach` has nothing to compare with and treats every local file
 with other contents as changed. A local file that already has the returned
 contents is left alone. Tests: `cli_return_keeps_a_file_that_changed_while_the_job_ran`,
-`cli_return_on_attach_replaces_only_its_own_earlier_file`
+`cli_return_on_attach_replaces_only_its_own_earlier_file`,
+`cli_return_of_two_jobs_from_the_same_minute_keeps_both_files`
 (`crates/motor-module/src/cli/return_tests.rs`).
 
 `--memory N`: Refused if `memory_sizes` is off. On Linux, it requests a job memory limit

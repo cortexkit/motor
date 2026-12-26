@@ -392,8 +392,10 @@ fn deliver(
             return Ok(None);
         }
         if before.is_none_or(|before| before.sha256 != local) {
+            // Job numbers begin with the time, so jobs started within a minute
+            // differ only towards the end.
             let mut name = path.file_name().unwrap_or_default().to_owned();
-            name.push(format!(".returned-{}", &job.simple().to_string()[..8]));
+            name.push(format!(".returned-{}", &job.simple().to_string()[24..]));
             let beside = path.with_file_name(name);
             let earlier = disk::open(root, relative_path(root, &beside)?)
                 .and_then(|file| file.map(digest).transpose())
