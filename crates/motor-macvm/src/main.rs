@@ -47,15 +47,21 @@ mod native {
         Ok(NSData::with_bytes(&std::fs::read(path)?))
     }
 
+    // The size of the VM in which an operator prepares the image. Jobs never run
+    // in it, so it doesn't follow the size of a job VM.
+    const IMAGE_BUILD_PROCESSORS: usize = 4;
+    const IMAGE_BUILD_MEMORY_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
     // Every framework operation stays on the main queue. Only duplicated socket
     // descriptors and plain Rust messages cross into worker threads.
+
+    /// Everything but the size and the devices, which differ between a job VM and
+    /// the VM that prepares the image.
     unsafe fn base_configuration(
         image: &Path,
     ) -> io::Result<Retained<VZVirtualMachineConfiguration>> {
         unsafe {
             let config = VZVirtualMachineConfiguration::new();
-            config.setCPUCount(4);
-            config.setMemorySize(6 * 1024 * 1024 * 1024);
             config.setBootLoader(Some(&VZMacOSBootLoader::new()));
             let platform = VZMacPlatformConfiguration::new();
             let model = VZMacHardwareModel::initWithDataRepresentation(
@@ -119,17 +125,19 @@ mod native {
     ) -> io::Result<Retained<VZVirtualMachineConfiguration>> {
         unsafe {
             let config = base_configuration(&plan.request().clone)?;
-            apply_job_devices(&config, plan)?;
+            apply_job_plan(&config, plan)?;
             config.validateWithError().map_err(error)?;
             Ok(config)
         }
     }
 
-    unsafe fn apply_job_devices(
+    unsafe fn apply_job_plan(
         config: &VZVirtualMachineConfiguration,
         plan: &JobVmConfig,
     ) -> io::Result<()> {
         unsafe {
+            config.setCPUCount(plan.cpu_count());
+            config.setMemorySize(plan.memory_bytes());
             let disks: Vec<_> = plan
                 .disks()
                 .iter()
@@ -559,6 +567,8 @@ mod native {
         use objc2_foundation::{NSDefaultRunLoopMode, NSPoint, NSRect, NSSize};
         unsafe {
             let config = base_configuration(image)?;
+            config.setCPUCount(IMAGE_BUILD_PROCESSORS);
+            config.setMemorySize(IMAGE_BUILD_MEMORY_BYTES);
             config.setStorageDevices(&NSArray::from_retained_slice(&[disk(
                 &image.join(BOOT_DISK),
                 false,
@@ -657,7 +667,7 @@ mod native {
     mod tests {
         use super::*;
         #[test]
-        fn framework_job_devices_match_portable_plan_without_booting_vm() {
+        fn framework_job_vm_matches_portable_plan_without_booting_vm() {
             let root = cortexkit_test_support::scratch_root()
                 .join(format!("macvm-devices-{}", std::process::id()));
             std::fs::create_dir_all(&root).unwrap();
@@ -683,7 +693,9 @@ mod native {
             }
             unsafe {
                 let config = VZVirtualMachineConfiguration::new();
-                apply_job_devices(&config, &plan).unwrap();
+                apply_job_plan(&config, &plan).unwrap();
+                assert_eq!(config.CPUCount(), plan.cpu_count());
+                assert_eq!(config.memorySize(), plan.memory_bytes());
                 assert_eq!(config.storageDevices().len(), 3);
                 assert_eq!(config.socketDevices().len(), 1);
                 assert_eq!(config.networkDevices().len(), 0);
@@ -691,7 +703,7 @@ mod native {
                 assert_eq!(config.directorySharingDevices().len(), 3);
                 let probe = VZVirtualMachineConfiguration::new();
                 let probe_plan = metal::Mode::Graphics.plan(plan.request().clone()).unwrap();
-                apply_job_devices(&probe, &probe_plan).unwrap();
+                apply_job_plan(&probe, &probe_plan).unwrap();
                 assert_eq!(probe.networkDevices().len(), 0);
                 assert_eq!(probe.graphicsDevices().len(), 1);
                 let graphics = probe
@@ -725,7 +737,7 @@ mod native {
                         .is_ok()
                 );
                 let virtio = VZVirtualMachineConfiguration::new();
-                apply_job_devices(&virtio, &plan.clone().with_build_disk_bus(DiskBus::Virtio))
+                apply_job_plan(&virtio, &plan.clone().with_build_disk_bus(DiskBus::Virtio))
                     .unwrap();
                 assert!(
                     virtio

@@ -278,10 +278,10 @@ impl JobVmConfig {
         self
     }
     pub fn cpu_count(&self) -> usize {
-        4
+        motor_protocol::macos_vm::PROCESSORS as usize
     }
     pub fn memory_bytes(&self) -> u64 {
-        6 * 1024 * 1024 * 1024
+        motor_protocol::macos_vm::MEMORY_MIB * 1024 * 1024
     }
     pub fn request(&self) -> &JobVmRequest {
         &self.request

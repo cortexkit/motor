@@ -16,6 +16,7 @@ required-features = ["framework"]
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+motor-protocol = { path = "../motor-protocol" }
 motor-winagent = { path = "../motor-winagent" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

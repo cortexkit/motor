@@ -710,8 +710,9 @@ time per VM, measured with `script/macos-runner/metal-probe.sh`. With a display,
 the guest's window server starts during boot; the guest agent's build-volume
 guard keeps the guest's disk service from unmounting the build volume while a
 job runs. `job_configuration_has_exact_devices_and_share_access` checks the
-portable plan, and `framework_job_devices_match_portable_plan_without_booting_vm`
-checks its actual framework device arrays on macOS without starting a VM.
+portable plan, and `framework_job_vm_matches_portable_plan_without_booting_vm`
+checks the framework's processors, memory and device arrays on macOS without
+starting a VM. The size itself is in `crates/motor-protocol/src/macos_vm.rs`.
 Workspace and cargo-home shares are read-write; siblings are read-only. Tags and
 guest destinations are retained in the plan and written to the boot metadata
 disk. The root guest agent mounts that mapping before its Hello.
