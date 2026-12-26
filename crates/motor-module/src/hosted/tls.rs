@@ -69,10 +69,13 @@ pub(super) fn claims(
     key: &SigningKey,
     purpose: Purpose,
 ) -> Result<Claims, Error> {
-    let encoded = lease.job_token.split('.').nth(1).ok_or(Error::Auth)?;
-    let claims: Claims =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).map_err(|_| Error::Auth)?)
-            .map_err(|_| Error::Auth)?;
+    // The broker signs what it sends here, so a token of another form, or one that
+    // breaks the rules this ck-motor knows, comes from newer rules.
+    let encoded = lease.job_token.split('.').nth(1);
+    let claims: Claims = encoded
+        .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
+        .and_then(|claims| serde_json::from_slice(&claims).ok())
+        .ok_or(Error::ClientTooOld)?;
     let jwk = motor_lease::RequesterJwk::from_key(&key.verifying_key());
     let now = now_s();
     // Name the first failed binding so a refused lease is diagnosable from the
@@ -110,10 +113,11 @@ pub(super) fn claims(
     if let Some(field) = failed {
         tracing::info!(job_id = %id, field, "hosted lease claims mismatch");
         // Signing in again wouldn't help against a wrong clock, so it's named.
-        return Err(if field == "iat" {
-            Error::ClockBehind((claims.iat - now + 30) / 60)
-        } else {
-            Error::Auth
+        return Err(match field {
+            "iat" => Error::ClockBehind((claims.iat - now + 30) / 60),
+            // This permission has ended, or belongs to another key.
+            "exp" | "cnf" => Error::Auth,
+            _ => Error::ClientTooOld,
         });
     }
     Ok(claims)
@@ -527,7 +531,7 @@ mod mem_burst_claim_tests {
                     );
                     assert!(matches!(
                         claims(id, &lease, &requester, c.purpose),
-                        Err(Error::Auth)
+                        Err(Error::ClientTooOld)
                     ));
                 }
             }

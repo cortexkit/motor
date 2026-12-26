@@ -883,7 +883,7 @@ async fn cloud_boat_provisioning_response_retries_then_parses_booked_lease() {
 }
 
 #[tokio::test]
-async fn cloud_boat_unknown_success_shape_is_a_typed_broker_error() {
+async fn cloud_boat_unknown_success_shape_means_that_ck_motor_is_too_old() {
     let http = Http::new(|_path, _body| (200, serde_json::json!({"status":"unexpected"}))).await;
     let config = Config {
         runner_instance: "boat-invalid-success-test".into(),
@@ -899,7 +899,7 @@ async fn cloud_boat_unknown_success_shape_is_a_typed_broker_error() {
             "token".into(),
         )
         .await;
-    assert!(matches!(result, Err(Error::Broker)));
+    assert!(matches!(result, Err(Error::ClientTooOld)));
 }
 
 #[tokio::test]

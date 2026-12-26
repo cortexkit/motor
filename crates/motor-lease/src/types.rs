@@ -243,6 +243,63 @@ pub struct LeaseRequest {
     /// Tenant-scoped waiter identity shared by successive bookings of one job.
     #[serde(default, deserialize_with = "optional_queue_key")]
     pub queue_key: Option<String>,
+    /// Which client asks. Absent from requests of clients that don't say it.
+    #[serde(default, deserialize_with = "optional_client")]
+    pub client: Option<ClientInfo>,
+}
+
+/// Which client sends a request, and what it can do that the first version of these
+/// requests didn't ask for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClientInfo {
+    version: String,
+    can: Vec<String>,
+}
+
+impl ClientInfo {
+    /// `None` if the broker would refuse it: the version has 1 to 64 printable ASCII
+    /// characters, and there are at most 32 words of 1 to 48 lower-case letters,
+    /// digits or underscores.
+    pub fn new(version: String, can: Vec<String>) -> Option<Self> {
+        let word = |word: &String| {
+            (1..=48).contains(&word.len())
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        let valid = (1..=64).contains(&version.len())
+            && version.bytes().all(|b| (b' '..=b'~').contains(&b))
+            && can.len() <= 32
+            && can.iter().all(word);
+        valid.then_some(Self { version, can })
+    }
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+    pub fn can(&self) -> &[String] {
+        &self.can
+    }
+}
+
+impl<'de> Deserialize<'de> for ClientInfo {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Members {
+            version: String,
+            can: Vec<String>,
+        }
+        let members = Members::deserialize(deserializer)?;
+        Self::new(members.version, members.can)
+            .ok_or_else(|| serde::de::Error::custom("invalid client"))
+    }
+}
+
+/// Present means a client, never `null`.
+fn optional_client<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ClientInfo>, D::Error> {
+    ClientInfo::deserialize(deserializer).map(Some)
 }
 
 impl Serialize for LeaseRequest {
@@ -253,7 +310,8 @@ impl Serialize for LeaseRequest {
             10 + usize::from(self.allow_spill.is_some())
                 + usize::from(self.mem_mib.is_some())
                 + usize::from(self.placement.is_some())
-                + usize::from(self.queue_key.is_some()),
+                + usize::from(self.queue_key.is_some())
+                + usize::from(self.client.is_some()),
         )?;
         body.serialize_field("job_id", &self.job_id)?;
         body.serialize_field("vcpus", &self.vcpus)?;
@@ -284,6 +342,9 @@ impl Serialize for LeaseRequest {
         }
         if let Some(queue_key) = &self.queue_key {
             body.serialize_field("queue_key", queue_key)?;
+        }
+        if let Some(client) = &self.client {
+            body.serialize_field("client", client)?;
         }
         body.end()
     }
@@ -317,6 +378,13 @@ fn optional_memory<'de, D: serde::Deserializer<'de>>(
 #[serde(deny_unknown_fields)]
 pub struct ReattachRequest {
     pub requester_jwk: RequesterJwk,
+    /// Which client asks. Absent from requests of clients that don't say it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_client"
+    )]
+    pub client: Option<ClientInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

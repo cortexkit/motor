@@ -1,6 +1,7 @@
 mod auth;
 mod broker;
 mod cache_write;
+mod client_info;
 mod cloud;
 mod common;
 mod default_memory;

@@ -12,6 +12,7 @@ fn assert_broker_released(
     let path = format!("/v1/leases/{}/reattach", body.job_id);
     let body = serde_json::to_vec(&motor_lease::ReattachRequest {
         requester_jwk: body.requester_jwk.clone(),
+        client: None,
     })
     .unwrap();
     let reply = broker.lock().unwrap().handle(

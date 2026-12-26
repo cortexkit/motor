@@ -2,6 +2,7 @@
 //! connector. Hosted jobs keep their route even after hosted routing is disabled.
 pub(crate) mod account;
 pub(crate) mod check;
+mod client_info;
 pub(crate) mod fence_probe;
 mod finish;
 pub(crate) mod first;
@@ -622,6 +623,9 @@ pub(crate) enum Error {
     StorageFull,
     Connect,
     Broker,
+    /// The broker serves no ck-motor as old as this one, or answered in a form that
+    /// it doesn't know. The same request gets the same answer.
+    ClientTooOld,
     /// A broker connection failed or timed out, rather than refusing the request.
     BrokerTransport,
     /// A reattach returned 404 job_unknown, which can also mean provisioning.
@@ -756,6 +760,7 @@ impl Error {
             Self::ReplacePending(_) => "hosted_replace_pending",
             Self::SandboxLost => "hosted_sandbox_lost",
             Self::BrokerRefused => "hosted_broker_refused",
+            Self::ClientTooOld => "hosted_client_too_old",
             Self::HostFull | Self::BoatHostFull => "hosted_host_full",
             Self::Capacity | Self::NoCapacity(_) | Self::WorkspaceBusy(_) => "hosted_capacity",
             Self::NoHostFits(..) => "hosted_no_host_fits",
@@ -847,6 +852,11 @@ impl Error {
             format!("{}: {detail}", self.code())
         } else if self == Self::AccountAuthRequired {
             format!("{}: a person must run `ck account login`", self.code())
+        } else if self == Self::ClientTooOld {
+            format!(
+                "{}: this ck-motor is too old for the build servers; run `ck upgrade`",
+                self.code()
+            )
         } else if self == Self::AccountClosed {
             format!("{}: hosted account closed", self.code())
         } else if self == Self::Budget {
@@ -1398,11 +1408,13 @@ fn lease_body(
         },
         placement: None,
         queue_key: None,
+        client: client_info::sent(),
     })
 }
 fn reattach_body(key: &SigningKey) -> ReattachRequest {
     ReattachRequest {
         requester_jwk: RequesterJwk::from_key(&key.verifying_key()),
+        client: client_info::sent(),
     }
 }
 
@@ -1952,7 +1964,7 @@ impl Client {
                 return Err(Error::AccountInvalid);
             }
         }
-        Ok(reply)
+        client_info::refused_as_too_old(reply).await
     }
     async fn post_authorized<T: Serialize, R: serde::de::DeserializeOwned>(
         &self,
@@ -1966,7 +1978,7 @@ impl Client {
             self.report_project_order(ProjectOrder::default());
             self.report_account_limit(None);
             self.report_queue(None);
-            let provisioning: ProvisioningReply = reply.json().await.map_err(broker_reply_error)?;
+            let provisioning: ProvisioningReply = client_info::understood(path, reply).await?;
             return if provisioning.status == "provisioning" {
                 Err(Error::Provisioning(provisioning.retry_after_ms))
             } else {
@@ -2161,11 +2173,12 @@ impl Client {
             self.report_account_limit(None);
             self.report_queue(None);
         }
-        reply.json().await.map_err(|error| {
-            *self.broker_failure.lock().unwrap() =
-                Some(format!("invalid broker response: {error}"));
-            broker_reply_error(error)
-        })
+        client_info::understood(path, reply)
+            .await
+            .inspect_err(|error| {
+                *self.broker_failure.lock().unwrap() =
+                    Some(format!("invalid broker response: {}", error.code()));
+            })
     }
     /// Changes the hint of a job for a Linux server, or of one for a macOS or
     /// Windows server.
@@ -2672,7 +2685,7 @@ impl Client {
             if let Some((field, expected, actual)) = resource_mismatch(&claims, &body, boat) {
                 tracing::info!(job_id = %id, field, expected = %expected, actual = %actual,
                     "hosted lease claims mismatch");
-                return Err(Error::Auth);
+                return Err(Error::ClientTooOld);
             }
             storage.history_lease(id, &lease.placement, claims.mem_mib);
             storage

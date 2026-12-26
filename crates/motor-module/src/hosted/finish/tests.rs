@@ -90,6 +90,7 @@ async fn a_resumed_job_finishes_its_old_machine_once_the_broker_answers() {
         mem_mib: None,
         placement: None,
         queue_key: None,
+        client: None,
     });
     storage.hosted_route(id, route.clone()).unwrap();
     Client::new(route)

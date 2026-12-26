@@ -223,6 +223,7 @@ fn real_http_serves_jwks_lease_reattach_heartbeat_usage_and_errors() {
         "/v1/leases/019e4567-89ab-7cde-8012-3456789abcde/reattach",
         &ReattachRequest {
             requester_jwk: lease_request().requester_jwk,
+            client: None,
         },
     );
     assert_eq!(status, 200);
@@ -271,6 +272,7 @@ fn real_http_serves_jwks_lease_reattach_heartbeat_usage_and_errors() {
         "/v1/leases/019e4567-89ab-7cde-8012-3456789abcde/reattach",
         &ReattachRequest {
             requester_jwk: lease_request().requester_jwk,
+            client: None,
         },
     );
     assert_eq!(status, 200, "{body}");
@@ -391,7 +393,8 @@ fn http_release_route_is_idempotent_and_admission_cancels_pending_release() {
         server.post(
             "/v1/leases/019e4567-89ab-7cde-8012-3456789abcde/reattach",
             &ReattachRequest {
-                requester_jwk: lease_request().requester_jwk
+                requester_jwk: lease_request().requester_jwk,
+                client: None,
             }
         ),
         (409, json!({"error":"job_released"}))

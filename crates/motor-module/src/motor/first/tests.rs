@@ -221,6 +221,7 @@ async fn macos_and_windows_builds_go_first_too() {
                 mem_mib: None,
                 placement: None,
                 queue_key: None,
+                client: None,
             })
         });
         rig.answer(200, json!({"result":"first", "ahead_of":2}));

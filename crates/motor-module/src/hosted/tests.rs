@@ -535,6 +535,7 @@ async fn hosted_wrong_spki_sends_no_token_and_does_not_replace() {
                 mem_mib: None,
                 placement: None,
                 queue_key: None,
+                client: None,
             },
         )
         .await

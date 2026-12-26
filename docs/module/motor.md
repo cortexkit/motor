@@ -546,6 +546,8 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`hosted_clock_behind`.** Nothing ran. This computer's clock is more than a minute behind, so it takes a new permission from the broker for one from the future. Set the clock to the right time, then start the job again. Signing in again doesn't help.
 
+**`hosted_client_too_old`.** Nothing ran. The build servers no longer understand the Remote Builds on this computer. Run `ck upgrade`, then start the job again. Signing in again doesn't help. Computers that nobody uses, such as a server with nightly builds, need the update too.
+
 **`hosted_spki_mismatch`.** Nothing ran. Remote Builds knows each build server by its key, and what answered had another one. Usually a proxy or a firewall of your company opens encrypted connections to look inside. Ask its administrator to let the server and port that the sentence names through without inspecting them; there is more than one build server, so connections to port 8443 are the simplest rule.
 
 **The job waits a long time, then is refused with `queue_wait_exceeded`.** No machine became free within the queue wait (12 hours unless the request sets its own limit). Nothing ran, so you can submit it again. If the refusal includes a retry hint, wait that long first. If another of your jobs holds the same checkout, run the new job from a separate checkout.
@@ -588,7 +590,7 @@ A job refused before start never ran. The most common reasons:
 | `network_unsupported` | The job asked for network that isn't available. |
 | `platform_unsupported` | The broker cannot place the requested platform for your account, or the selected runner does not serve it. |
 | `request_rejected` | The request isn't allowed, for example a memory size no server can hold or a direct run without an allowed timeout. |
-| `runner_authentication_failed` | Authentication to the broker or runner failed. |
+| `runner_authentication_failed` | Your sign-in or the permission for the server wasn't accepted, or the vault that keeps your sign-in is locked. |
 | `transfer_interrupted` | The upload was cut off or stalled. |
 | `runner_disk_full` | The runner is low on disk space. |
 | `runner_draining` | The runner is shutting down for maintenance. |

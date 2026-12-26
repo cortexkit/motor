@@ -495,6 +495,26 @@ Tests: `capacity_refusal_carries_the_recent_median_queue_wait_as_its_retry_hint`
 `capacity_refusal_without_recent_starts_carries_no_retry_hint`,
 `spill_withdrawal_carries_no_retry_hint`.
 
+### A broker with newer rules
+
+A ck-motor can be older than the broker's rules, for example on a computer that nobody
+updates. Then a job is refused with `hosted_client_too_old` and the advice to run
+`ck upgrade`, never with a sign-in failure. That covers three cases: the broker answers
+426 `client_too_old` on any route, it answers with JSON of a form that ck-motor doesn't
+know, or it grants a lease that breaks the rules that ck-motor knows, such as another
+amount of memory. None of them is tried again. An answer that isn't JSON at all counts as
+an unreachable broker as before.
+
+Members of a lease reply that ck-motor doesn't know are ignored. Each name is logged once.
+
+New lease and reattach requests can carry `client`, with the version of ck-motor and a
+list of what it can do. It is switched off until the broker accepts it. A saved request is
+always repeated byte for byte, so one without `client` never gets it. Tests:
+`crates/motor-module/src/hosted/client_info.rs`,
+`members_of_a_newer_broker_are_ignored_and_named_once`
+(`crates/motor-module/src/hosted/placement.rs`) and
+`crates/motor-lease/tests/it/client_info.rs`.
+
 ## Storage
 
 The daemon delivers a SQLite storage descriptor, but `ck-motor` never opens

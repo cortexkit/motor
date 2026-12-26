@@ -4,7 +4,7 @@
 use super::Error;
 use motor_lease::LeaseResponse;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{net::SocketAddrV4, ops::Deref};
+use std::{collections::BTreeSet, net::SocketAddrV4, ops::Deref, sync::Mutex};
 
 pub(crate) const FIRST_PARTY: &str = "first_party";
 
@@ -62,12 +62,48 @@ impl Deref for Lease {
         &self.response
     }
 }
+/// The members of a lease reply that this ck-motor knows. A newer broker can send
+/// more.
+const KNOWN: [&str; 12] = [
+    "lease_id",
+    "job_id",
+    "placement",
+    "endpoint",
+    "endpoint_spki_sha256",
+    "job_token",
+    "token_expires_at_ms",
+    "max_s",
+    "reserved_vcpu_ms",
+    "provider",
+    "ssh",
+    "runner_port",
+];
+
+/// Takes out what this ck-motor doesn't know and logs each name once.
+fn drop_unknown(reply: &mut serde_json::Map<String, serde_json::Value>) {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    reply.retain(|name, _| {
+        let known = KNOWN.contains(&name.as_str());
+        let mut logged = LOGGED.lock().unwrap();
+        // The names come from outside, so they and their number have limits.
+        if !known && motor_lease::valid_name(name) && logged.len() < 32 && !logged.contains(name) {
+            tracing::info!(
+                name,
+                "a lease reply has a member that this ck-motor doesn't know"
+            );
+            logged.insert(name.clone());
+        }
+        known
+    });
+}
+
 impl<'de> Deserialize<'de> for Lease {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         let mut value = serde_json::Value::deserialize(de)?;
         let object = value
             .as_object_mut()
             .ok_or_else(|| serde::de::Error::custom("lease object"))?;
+        drop_unknown(object);
         let provider = object.remove("provider");
         let ssh = object.remove("ssh");
         let runner_port = object.remove("runner_port");
@@ -382,5 +418,51 @@ mod tests {
             serde_json::to_vec(&Accepted::new(Uuid::nil(), 0)).unwrap(),
             bytes
         );
+    }
+}
+
+#[cfg(test)]
+mod newer_reply_tests {
+    use super::*;
+
+    fn reply() -> serde_json::Value {
+        serde_json::json!({
+            "lease_id": "lease", "job_id": "job",
+            "placement": {"host": "host-1", "vm": null},
+            "endpoint": "192.0.2.1:8443", "endpoint_spki_sha256": "pin",
+            "job_token": "a.b.c", "token_expires_at_ms": 1, "max_s": 60, "reserved_vcpu_ms": 1,
+        })
+    }
+
+    #[test]
+    fn members_of_a_newer_broker_are_ignored_and_named_once() {
+        let logs = crate::logging::Captured::default();
+        let _guard = crate::logging::scoped(logs.clone());
+        let expected = serde_json::from_value::<Lease>(reply()).unwrap().response;
+        for _ in 0..2 {
+            let mut newer = reply();
+            newer["queue_place_for_test"] = serde_json::json!({"ahead": 3});
+            let read = serde_json::from_value::<Lease>(newer).unwrap().response;
+            assert!(read == expected);
+        }
+        assert_eq!(logs.text().matches("queue_place_for_test").count(), 1);
+        assert!(!logs.text().contains("ahead"));
+        // A member that ck-motor needs can't be missing.
+        let mut without = reply();
+        without.as_object_mut().unwrap().remove("job_token");
+        assert!(serde_json::from_value::<Lease>(without).is_err());
+    }
+
+    #[test]
+    fn every_member_that_ck_motor_reads_is_known() {
+        let response = serde_json::from_value::<Lease>(reply()).unwrap().response;
+        for name in serde_json::to_value(response)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            assert!(KNOWN.contains(&name.as_str()), "{name}");
+        }
     }
 }

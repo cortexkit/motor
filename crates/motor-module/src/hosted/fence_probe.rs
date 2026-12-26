@@ -132,6 +132,7 @@ async fn probe(
         mem_mib: None,
         placement: None,
         queue_key: None,
+        client: None,
     };
     let mut client = Client::new(HostedJobState::new(&config)).with_account_tokens(tokens);
     client.probe_replies = Some(std::sync::Mutex::new(Replies::default()));

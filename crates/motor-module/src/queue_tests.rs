@@ -1389,7 +1389,7 @@ async fn boat_lease_failing_client_checks_refuses_without_direct_fallback() {
     let _log = crate::logging::scoped(captured.clone());
     let records = run_hosted(&motor, id, &repo, 30, Duration::from_secs(60)).await;
     assert!(
-        matches!(records.last(), Some(StreamRecord::Terminal(terminal)) if terminal.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::RunnerAuthenticationFailed } && terminal.refusal_detail.as_deref() == Some("hosted_auth")),
+        matches!(records.last(), Some(StreamRecord::Terminal(terminal)) if terminal.outcome == Outcome::RefusedBeforeStart { reason: RefusalReason::RequestRejected } && terminal.refusal_detail.as_deref().is_some_and(|detail| detail.starts_with("hosted_client_too_old: "))),
         "{records:?}"
     );
     assert!(log.lock().unwrap().runs.is_empty());

@@ -2983,10 +2983,14 @@ impl Motor {
                 if matches!(opened, Err(crate::hosted::Error::SandboxLost)) {
                     return self.lost_sandbox(id, tx).await.map(|_| false);
                 }
-                if let Err(error @ crate::hosted::Error::BrokerRefused) = opened.as_ref() {
+                if let Err(
+                    error @ (crate::hosted::Error::BrokerRefused
+                    | crate::hosted::Error::ClientTooOld),
+                ) = opened.as_ref()
+                {
                     let mut terminal = TerminalRecord::new(id, Outcome::OutcomeUnknown, 0, 0, 0)
                         .with_ran(Ran::Unknown("maybe".into()))
-                        .with_refusal_detail(error.code());
+                        .with_refusal_detail(error.detail());
                     terminal.wall_ms = self.hosted_state(id).map_or(0, |s| s.elapsed_ms());
                     self.storage.hosted_update(id, |s| {
                         s.hosted_code = Some(error.code().into());

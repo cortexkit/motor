@@ -160,7 +160,7 @@ impl Client {
                 Err(error) => {
                     *self.finish_failure.lock().unwrap() = Some(error);
                     tracing::warn!(job_id = %id, step = "finish", cause = error.code(), detail = ?self.broker_failure.lock().unwrap(), attempt, "Boat finish failed; retry remains pending");
-                    if error == Error::AccountInvalid {
+                    if matches!(error, Error::AccountInvalid | Error::ClientTooOld) {
                         break;
                     }
                 }

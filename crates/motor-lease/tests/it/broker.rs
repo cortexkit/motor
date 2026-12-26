@@ -166,6 +166,7 @@ fn release_is_idempotent_blocks_new_tokens_and_settles_unadmitted_jobs_at_zero()
         );
         let reattach = ReattachRequest {
             requester_jwk: lease_request().requester_jwk,
+            client: None,
         };
         let denied = post(
             &mut b,
@@ -264,6 +265,7 @@ fn release_deadline_uses_latest_run_expiry_and_ignores_attach_expiry() {
         "/v1/leases/019e4567-89ab-7cde-8012-3456789abcde/reattach",
         &ReattachRequest {
             requester_jwk: lease_request().requester_jwk,
+            client: None,
         },
         NOW + 3000,
     );
@@ -331,6 +333,7 @@ fn release_then_connect_with_still_valid_run_token_cancels_release_and_bills_nor
             "/v1/leases/019e4567-89ab-7cde-8012-3456789abcde/reattach",
             &ReattachRequest {
                 requester_jwk: lease_request().requester_jwk,
+                client: None,
             },
             at,
         );
@@ -525,6 +528,7 @@ fn admitted_and_started_require_reattach_and_settled_jobs_are_finished() {
             requester_jwk: RequesterJwk::from_key(
                 &SigningKey::from_bytes(&[9; 32]).verifying_key(),
             ),
+            client: None,
         };
         let reply = post(
             &mut b,
@@ -568,6 +572,7 @@ fn usage_settled_job_reattaches_for_a_day_without_changing_its_settlement() {
     assert_eq!(settled.status, 200);
     let reattach = ReattachRequest {
         requester_jwk: RequesterJwk::from_key(&SigningKey::from_bytes(&[9; 32]).verifying_key()),
+        client: None,
     };
     let path = "/v1/leases/019e4567-89ab-7cde-8012-3456789abcde/reattach";
     let last = settled_at + motor_lease::fake::SETTLED_REATTACH_WINDOW_MS - 1;
@@ -622,6 +627,7 @@ fn usage_settled_job_reattaches_for_a_day_without_changing_its_settlement() {
 fn reattach_window_excludes_host_lost_and_released_jobs() {
     let reattach = ReattachRequest {
         requester_jwk: RequesterJwk::from_key(&SigningKey::from_bytes(&[9; 32]).verifying_key()),
+        client: None,
     };
     let path = "/v1/leases/019e4567-89ab-7cde-8012-3456789abcde/reattach";
     let mut lost = broker();
@@ -1013,6 +1019,7 @@ fn heartbeat_elapsed_is_monotonic_capped_and_refreshes_do_not_move_loss_deadline
     issued(&mut b, &request, NOW + 20000);
     let attach = ReattachRequest {
         requester_jwk: request.requester_jwk.clone(),
+        client: None,
     };
     post(
         &mut b,
@@ -1214,6 +1221,7 @@ fn allow_spill_is_required_and_must_be_boolean() {
             &format!("/v1/leases/{}/reattach", parsed.job_id),
             &ReattachRequest {
                 requester_jwk: parsed.requester_jwk.clone(),
+                client: None,
             },
             NOW,
         ),
