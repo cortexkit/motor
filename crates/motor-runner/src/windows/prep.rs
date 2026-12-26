@@ -233,12 +233,12 @@ pub(super) fn prepare(
         },
         std::time::SystemTime::now(),
     )?;
-    build_tar_with_times(staging, &times)?;
+    // Everything the job receives is staged now. This is the only time the
+    // files are packed and checked here; the guest checks what it unpacks.
+    super::prep_error::step("build job archive", staging, || {
+        build_tar_with_times(staging, &times)
+    })?;
     let tar = staging.join("tree.tar");
-    let mut file = File::open(&tar)
-        .map_err(|error| super::vm::path_error("open trusted preparation tree", &tar, error))?;
-    validate_tree(&mut file)
-        .map_err(|error| super::vm::path_error("validate trusted preparation tree", &tar, error))?;
     if selection.unprotected_count > 0 {
         tracing::warn!(job_id = %setup.id, unprotected_count = selection.unprotected_count,
             unprotected_paths = ?selection.unprotected_examples, selected_count = selection.plan.count(),
@@ -702,8 +702,7 @@ pub(crate) fn execute_with_registry(
             )?);
         }
         setup_control::check()?;
-        write_prepared_manifests(&plan.staging, &accepted)?;
-        build_tar(&plan.staging)
+        write_prepared_manifests(&plan.staging, &accepted)
     })
 }
 
@@ -944,9 +943,15 @@ mod security_path_tests {
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_tar(staging: &Path) -> io::Result<()> {
     build_tar_with_times(staging, &BTreeMap::new())
 }
+
+/// How often the transfer archive of each staging folder was built and checked.
+#[cfg(test)]
+pub(crate) static ARCHIVE_WORK: std::sync::Mutex<BTreeMap<PathBuf, (usize, usize)>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 struct CheckedReader<R>(R);
 
@@ -969,7 +974,12 @@ impl<R: io::Seek> io::Seek for CheckedReader<R> {
     }
 }
 
-fn validate_tree(file: &mut File) -> io::Result<()> {
+fn validate_tree(_staging: &Path, file: &mut File) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut work = ARCHIVE_WORK.lock().unwrap();
+        work.entry(_staging.to_path_buf()).or_default().1 += 1;
+    }
     let validated = motor_winagent::validate_tree(&mut CheckedReader(file));
     setup_control::check()?;
     validated
@@ -982,6 +992,11 @@ pub(crate) fn build_tar_with_times(
     times: &BTreeMap<String, u64>,
 ) -> io::Result<()> {
     setup_control::check()?;
+    #[cfg(test)]
+    {
+        let mut work = ARCHIVE_WORK.lock().unwrap();
+        work.entry(staging.to_path_buf()).or_default().0 += 1;
+    }
     let archive = staging.join("tree.tar");
     let temporary = staging.join(format!(".tree-{}.tar", Uuid::now_v7()));
     let mut options = OpenOptions::new();
@@ -1028,7 +1043,7 @@ pub(crate) fn build_tar_with_times(
         .finish()
         .map_err(|error| error_at_path("finish writing transfer archive", &archive, error))?;
     drop(builder);
-    validate_tree(&mut verification)?;
+    validate_tree(staging, &mut verification)?;
     // Replacing a name never truncates a prep-owned symlink or hard-link target.
     fs::rename(&temporary, &archive)
 }

@@ -2684,6 +2684,27 @@ async fn windows_backend_snapshot_io_refusal_names_operation_entry_and_destinati
 }
 
 #[tokio::test]
+async fn windows_backend_builds_and_checks_the_job_archive_once() {
+    let f = Fixture::new();
+    source(&f);
+    let (c, agent) = configure(&f, Fault::None, 0);
+    let runner = Runner::open(c).unwrap();
+    let (r, bytes) = request(&f);
+    f.submit(&runner, &r, &bytes);
+    terminal(&runner, r.job_id).await;
+    assert_eq!(agent.starts.load(Ordering::SeqCst), 1);
+    let id = r.job_id.to_string();
+    let work: Vec<_> = prep::ARCHIVE_WORK
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(staging, _)| staging.ends_with(&id))
+        .map(|(_, work)| *work)
+        .collect();
+    assert_eq!(work, [(1, 1)], "archives built and checked on the host");
+}
+
+#[tokio::test]
 async fn windows_backend_prep_step_failure_reaches_refusal_without_host_paths() {
     let f = Fixture::new();
     source(&f);
@@ -2705,7 +2726,9 @@ async fn windows_backend_prep_step_failure_reaches_refusal_without_host_paths() 
     assert!(matches!(t.outcome, Outcome::RefusedBeforeStart { .. }));
     let detail = t.refusal_detail.unwrap();
     assert!(
-        detail.contains("windows prep: stage dependencies: special file: cargo-home/git-mirrors/dependency/fifo"),
+        detail.contains(
+            "windows prep: build job archive: special file: cargo-home/git-mirrors/dependency/fifo"
+        ),
         "{detail}"
     );
     assert!(
