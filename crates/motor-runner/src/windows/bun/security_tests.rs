@@ -432,7 +432,9 @@ fn uppercase_node_modules_is_not_a_guest_project_input() {
         let source = scratch.join(format!("source-{index}"));
         let ignored = source.join(name).join("hostile");
         fs::create_dir_all(&ignored).unwrap();
+        // Anywhere else these two files would make a project.
         fs::write(ignored.join("bun.lock"), "invalid").unwrap();
+        fs::write(ignored.join("package.json"), "{}").unwrap();
         assert!(bun::prepare_cache(
             &scratch.join("seed"),
             &source,

@@ -1058,12 +1058,22 @@ fn archive_allows_only_the_versioned_bun_seed_members_and_requires_a_manifest() 
     );
 }
 
+/// The guest installs only what the host's list names. A project the host said
+/// nothing about is refused, and a lockfile alone is no project: it names
+/// nothing to install, so nothing is prepared for it either.
 #[test]
 fn missing_seed_is_refused_even_when_a_host_omits_the_bun_namespace() {
     let scratch = ScratchDir::new("bun-seed-missing");
     let source = scratch.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("bun.lock"), "{}").unwrap();
+    assert!(
+        prepare_cache(&scratch.join("seed"), &source, &scratch.join("cache"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!scratch.join("cache").exists());
+    std::fs::write(source.join("package.json"), "{}").unwrap();
     assert_eq!(
         prepare_cache(&scratch.join("seed"), &source, &scratch.join("cache"))
             .unwrap_err()
