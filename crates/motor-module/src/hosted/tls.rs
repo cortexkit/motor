@@ -208,6 +208,8 @@ pub(super) struct ConnectFailure {
     pub step: &'static str,
     pub host_reason: Option<String>,
     /// What the proxy did, or a firewall that inspects connections, for people.
+    /// A sentence for people about what is in between: a proxy, or a network that
+    /// lets nothing through.
     pub proxy_fault: Option<String>,
 }
 impl ConnectFailure {
@@ -287,7 +289,13 @@ pub(super) async fn connect(
         let config = client_config(lease.endpoint_spki_sha256.clone()).map_err(tls_failed)?;
         let stream = super::proxy::connect(&lease.endpoint)
             .await
-            .map_err(ConnectFailure::not_connected)?;
+            .map_err(|fault| {
+                let mut failure = ConnectFailure::not_connected(fault);
+                failure
+                    .proxy_fault
+                    .get_or_insert_with(|| super::proxy::no_way_through(&lease.endpoint));
+                failure
+            })?;
         // SNI is only a TLS routing hint. The verifier above uses neither names
         // nor trust roots: the lease's SPKI is the sole certificate identity.
         let name =
@@ -303,7 +311,12 @@ pub(super) async fn connect(
                     ..*tls_failed(Error::Spki)
                 }))
             }
-            Err(_) => return Err(tls_failed(Error::Connect)),
+            Err(_) => {
+                return Err(Box::new(ConnectFailure {
+                    proxy_fault: Some(super::proxy::no_way_through(&lease.endpoint)),
+                    ..*tls_failed(Error::Connect)
+                }))
+            }
         };
         authenticate(Box::new(tls), lease, key, &claims).await
     })

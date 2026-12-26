@@ -2686,6 +2686,8 @@ impl Client {
             self.progress.hosted_connect(state.workspace_slot);
             let start_by = tokio::time::Instant::now() + time_to_wait(&lease);
             let mut pause = Duration::from_secs(1);
+            let first_try = tokio::time::Instant::now();
+            let mut told = false;
             let (connected, unreachable) = loop {
                 let connected = self
                     .while_placing(self.connect(
@@ -2717,6 +2719,10 @@ impl Client {
                     .min(budget.deadline());
                 tracing::info!(job_id = %id, attempt, host = %lease.placement.host,
                     "hosted server unreachable; trying it again");
+                // A proxy that is in between has a sentence of its own.
+                if matches!(&connected, Err(failure) if failure.step == "tls") {
+                    told |= self.server_unanswered(&lease.endpoint, first_try);
+                }
                 self.while_placing(tokio::time::sleep_until(end.min(now + pause)))
                     .await?;
                 if tokio::time::Instant::now() >= end {
@@ -2724,6 +2730,10 @@ impl Client {
                 }
                 pause = (pause * 2).min(MAX_CONNECT_PAUSE);
             };
+            if told {
+                self.progress.report_hosted_lease_wait(None);
+                self.progress.hosted_connect(state.workspace_slot);
+            }
             if connected.is_ok() && budget.runs() {
                 budget.pause();
                 let saved = budget.saved();

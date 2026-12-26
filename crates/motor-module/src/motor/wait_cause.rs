@@ -5,7 +5,7 @@
 
 use super::restart;
 use crate::hosted::{
-    outage::{UNREACHABLE_LABEL, VAULT_LOCKED_LABEL},
+    outage::{SERVER_UNREACHABLE_LABEL, UNREACHABLE_LABEL, VAULT_LOCKED_LABEL},
     CUT_UPLOAD_LABEL, LEASE_WAIT_LABEL, MACOS_LEASE_WAIT_LABEL, PROJECT_FIRST_LABEL,
     RECONNECTING_LABEL, WINDOWS_LEASE_WAIT_LABEL, WORKSPACE_BUSY_LABEL,
 };
@@ -29,6 +29,8 @@ pub(crate) enum WaitCause {
     Reconnecting,
     /// The broker or the account service, which doesn't answer.
     Unreachable,
+    /// The server that the job was given, to which no connection gets through.
+    ServerUnreachable,
     /// The password of the vault, which nobody has typed since the computer started.
     VaultLocked,
     /// Another server, because its upload was cut before the command started.
@@ -67,6 +69,7 @@ impl WaitCause {
             (WORKSPACE_BUSY_LABEL, Self::Checkout),
             (RECONNECTING_LABEL, Self::Reconnecting),
             (UNREACHABLE_LABEL, Self::Unreachable),
+            (SERVER_UNREACHABLE_LABEL, Self::ServerUnreachable),
             (VAULT_LOCKED_LABEL, Self::VaultLocked),
             (CUT_UPLOAD_LABEL, Self::CutUpload),
             (restart::NOTICE, Self::Restart),
@@ -96,7 +99,11 @@ impl WaitCause {
     pub(crate) fn outweighs_notice(self) -> bool {
         matches!(
             self,
-            Self::Checkout | Self::ProjectFirst | Self::Unreachable | Self::VaultLocked
+            Self::Checkout
+                | Self::ProjectFirst
+                | Self::Unreachable
+                | Self::ServerUnreachable
+                | Self::VaultLocked
         )
     }
 
@@ -112,6 +119,7 @@ impl WaitCause {
             Self::ProjectFirst
             | Self::Reconnecting
             | Self::Unreachable
+            | Self::ServerUnreachable
             | Self::VaultLocked
             | Self::CutUpload
             | Self::Restart

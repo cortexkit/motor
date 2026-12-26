@@ -107,6 +107,17 @@ pub(super) async fn not_the_server(endpoint: &str) -> String {
     )
 }
 
+/// For people, when nothing at `endpoint` answered and no proxy is in between. A
+/// server that restarts looks the same, so the sentence doesn't decide it.
+pub(super) fn no_way_through(endpoint: &str) -> String {
+    let port = endpoint.rsplit_once(':').map_or("8443", |(_, port)| port);
+    format!(
+        "No connection gets through to the build server at {endpoint}. If that stays so, this \
+         network blocks it: ask its administrator to allow connections to the build servers, \
+         such as {endpoint}, on port {port}."
+    )
+}
+
 /// Whether ssh may go straight to a server on the internet. It isn't told of the
 /// proxy: company proxies rarely let through anything but HTTPS.
 pub(super) async fn ssh_is_direct() -> bool {

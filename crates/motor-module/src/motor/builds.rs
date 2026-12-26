@@ -108,6 +108,9 @@ fn reason(platform: &str, cause: Option<WaitCause>) -> String {
         Some(WaitCause::Unreachable) => {
             return "CortexKit can't be reached; trying again".into();
         }
+        Some(WaitCause::ServerUnreachable) => {
+            return "the build server can't be reached; trying again".into();
+        }
         Some(WaitCause::VaultLocked) => {
             return "waiting for the vault, which is locked; run `ck auth unlock`".into();
         }

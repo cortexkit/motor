@@ -1483,6 +1483,7 @@ async fn consume<C: ExecClient + ?Sized>(
                             || waiting.starts_with(crate::hosted::MACOS_LEASE_WAIT_LABEL)
                             || waiting.starts_with(crate::hosted::WINDOWS_LEASE_WAIT_LABEL)
                             || waiting.starts_with(crate::hosted::outage::UNREACHABLE_LABEL)
+                            || waiting.starts_with(crate::hosted::outage::SERVER_UNREACHABLE_LABEL)
                             || waiting.starts_with(crate::hosted::outage::VAULT_LOCKED_LABEL)
                     }) {
                         queue_display.observe(&status, err);

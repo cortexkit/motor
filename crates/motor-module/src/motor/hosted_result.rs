@@ -1043,7 +1043,6 @@ impl Motor {
         // A fresh booking clears the attempt flag and the granted placement,
         // but the new booking ID still identifies a retry of the original job.
         if state.run_sent()
-            || state.placement.is_some()
             || !(state.lease_attempted || state.runner_id(id) != id)
             || state.terminal.is_some()
             || job.local_terminal.is_some()
@@ -1054,7 +1053,14 @@ impl Motor {
         // After a restart there is no placement owner to receive a grant.
         let active = self.health_progress.lock().unwrap();
         let (_, reporter) = active.get(&id)?;
-        let wait = reporter.hosted_lease_wait().unwrap_or_else(|| LeaseWait {
+        let wait = reporter.hosted_lease_wait();
+        // A job that was given a server waits only for the connection to it.
+        if state.placement.is_some()
+            && !matches!(&wait, Some(wait) if wait.cause == WaitCause::ServerUnreachable)
+        {
+            return None;
+        }
+        let wait = wait.unwrap_or_else(|| LeaseWait {
             cause: WaitCause::Capacity,
             text: reporter.hosted_lease_wait_target().into(),
         });

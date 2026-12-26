@@ -9,6 +9,10 @@ pub(crate) const UNREACHABLE_LABEL: &str = "CortexKit (can't be reached";
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 /// How a wait for the vault's password begins.
 pub(crate) const VAULT_LOCKED_LABEL: &str = "the vault, which is locked";
+/// How a wait for a server that this network doesn't reach begins.
+pub(crate) const SERVER_UNREACHABLE_LABEL: &str = "the build server, which can't be reached";
+/// For how long a server may be away before anybody is told. Most only restart.
+const SERVER_PATIENCE: Duration = Duration::from_secs(10);
 /// The longest pause between two requests.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 
@@ -63,6 +67,27 @@ impl Client {
         self.progress
             .hosted_rebook_wait(Some(wait), WaitHint::default());
         pause
+    }
+
+    /// Tells the job's caller that its server hasn't answered since `since`, once that
+    /// takes long. Says whether it did.
+    pub(super) fn server_unanswered(&self, endpoint: &str, since: tokio::time::Instant) -> bool {
+        let away = since.elapsed();
+        if away < SERVER_PATIENCE {
+            return false;
+        }
+        let now_ms = crate::storage::now_ms();
+        let since = wait_hint::utc_since(now_ms.saturating_sub(away.as_millis() as u64), now_ms);
+        let wait = LeaseWait {
+            cause: WaitCause::ServerUnreachable,
+            text: format!(
+                // Short enough for the progress of an agent's job.
+                "{SERVER_UNREACHABLE_LABEL} since {since}; a firewall may block {endpoint}"
+            ),
+        };
+        self.progress
+            .hosted_rebook_wait(Some(wait), WaitHint::default());
+        true
     }
 
     /// Adds since when nobody answers to the detail of a job that ends of it.
