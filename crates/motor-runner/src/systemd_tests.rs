@@ -56,7 +56,7 @@ fn missing_or_unbounded_job_slice_refuses_execution() {
         ("MemoryHigh=0\nMemoryMax=100\n", None),
         (
             "MemoryHigh=75\nMemoryMax=85\n",
-            Some(JobMemoryBudget { max: 85, high: 75 }),
+            Some(JobMemoryBudget { max: 85 }),
         ),
     ] {
         with_process_hook(Box::new(move |_| Ok(output(text))), || {

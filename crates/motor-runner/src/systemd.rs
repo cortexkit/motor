@@ -88,7 +88,7 @@ pub(crate) fn job_memory_budget(output: &Output) -> Option<JobMemoryBudget> {
         .then(|| number("MemoryHigh=").zip(number("MemoryMax=")))
         .flatten()
         .filter(|(high, max)| *high > 0 && high < max && *max < u64::MAX)
-        .map(|(high, max)| JobMemoryBudget { max, high })
+        .map(|(_, max)| JobMemoryBudget { max })
 }
 
 #[cfg(test)]

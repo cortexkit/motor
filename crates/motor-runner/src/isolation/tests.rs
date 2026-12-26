@@ -1097,7 +1097,6 @@ fn job_memory_limit_never_exceeds_the_slice_memory_max() {
     // A 24 GiB slice, separate from any capacity-file Linux minimum.
     let slice = crate::systemd::JobMemoryBudget {
         max: 25_769_803_776,
-        high: 21_474_836_480,
     };
     let memory_max = |vcpus, budget| {
         let sandbox = match budget {
@@ -1125,7 +1124,6 @@ fn job_memory_limit_never_exceeds_the_slice_memory_max() {
     // An undeclared small host can clamp even below the per-job floor.
     let small = crate::systemd::JobMemoryBudget {
         max: 14_249_590_784,
-        high: 12_573_168_640,
     };
     assert_eq!(memory_max(8, Some(small)), 14_249_590_784);
 }

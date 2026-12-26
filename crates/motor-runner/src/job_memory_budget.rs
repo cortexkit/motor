@@ -15,18 +15,12 @@ pub(crate) const NO_JOB_MEMORY_BUDGET: u64 = u64::MAX;
 pub(crate) struct JobMemoryBudget {
     /// The slice's `MemoryMax`: the most memory the slice as a whole may use.
     pub(crate) max: u64,
-    /// The slice's `MemoryHigh`: from here the kernel throttles the whole slice.
-    /// No decision reads it, but it is part of the same reading and the policy
-    /// check requires it to sit strictly below `max`.
-    #[allow(dead_code)]
-    pub(crate) high: u64,
 }
 
 impl JobMemoryBudget {
-    /// The budget with a remembered ceiling. Only the ceiling drives a
-    /// decision, so callers that cache it do not keep the whole reading.
+    /// The budget with a remembered ceiling, or `None` when none was read.
     pub(crate) fn from_max(max: u64) -> Option<Self> {
-        (max != NO_JOB_MEMORY_BUDGET).then_some(Self { max, high: 0 })
+        (max != NO_JOB_MEMORY_BUDGET).then_some(Self { max })
     }
 }
 
