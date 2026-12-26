@@ -24,6 +24,26 @@ fn deadline_ms(start_ms: u64, timeout_s: u64) -> Option<u64> {
     start_ms.checked_add(timeout_s.checked_mul(1_000)?)
 }
 
+/// When a job admitted now ends at the latest, with its setup.
+fn latest_end_ms(request: &Run, now: u64) -> Result<u64, String> {
+    let timeout = request.timeout.ok_or("this job has no time limit")?;
+    deadline_ms(now, timeout)
+        .and_then(|end| end.checked_add(SETUP_MARGIN_MS))
+        .ok_or_else(|| "this job's deadline with setup is out of range".into())
+}
+
+fn leaves_work_margin(latest_end_ms: u64, hold_expires_ms: u64) -> Result<(), String> {
+    if latest_end_ms
+        .checked_add(MACOS_HOLD_WORK_MARGIN_MS)
+        .is_some_and(|end_with_margin| end_with_margin <= hold_expires_ms)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "this job would end less than 30 minutes before the hold expires (latest end {latest_end_ms}, hold expires {hold_expires_ms}; Unix ms)"
+    ))
+}
+
 fn hold_commitments(inner: &Inner) -> Result<(Option<u64>, u32), Option<String>> {
     let mut committed_end_ms = None;
     let mut weight = 0u32;
@@ -110,7 +130,17 @@ impl Runner {
     }
 
     pub(super) fn vm_hold_status(&self, inner: &Inner, now: u64) -> Option<VmHoldStatus> {
-        let (granted, expires_ms) = self.core.hold.as_ref()?.lock().unwrap().granted(now)?;
+        let hold = self.core.hold.as_ref()?.lock().unwrap();
+        // Tell the host which jobs `fleet_turn_fit` lets in, so that it doesn't
+        // send ones that are refused.
+        if let Some((_, expires_ms)) = self.waiting_for_turn(&hold, now) {
+            return Some(VmHoldStatus::Waiting {
+                accept_until_ms: expires_ms
+                    .saturating_sub(MACOS_HOLD_WORK_MARGIN_MS + SETUP_MARGIN_MS),
+                expires_ms,
+            });
+        }
+        let (granted, expires_ms) = hold.granted(now)?;
         Some(if granted {
             VmHoldStatus::Granted { expires_ms }
         } else {
@@ -162,6 +192,18 @@ impl Runner {
         let mut hold = self.core.hold.as_ref()?.lock().unwrap();
         let now = self.now();
         let mut check = RunHoldCheck::default();
+        if let Some((waiting, hold_expires_ms)) = self.waiting_for_turn(&hold, now) {
+            // Don't record this refusal. It would start the turn again, and the
+            // waiting hold would never get its own.
+            let detail = self
+                .fleet_turn_fit(inner, request, now, hold_expires_ms)
+                .err()?;
+            check.detail = Some(format!("runner_draining: {detail}"));
+            if let Some(final_check) = final_check {
+                *final_check = check;
+            }
+            return Some(waiting);
+        }
         let refusal = hold.admission_refusal(now, final_check.is_some(), |hold_expires_ms| {
             match self.pending_hold_fit(inner, request, now, hold_expires_ms) {
                 Ok(fit) => {
@@ -180,6 +222,52 @@ impl Runner {
         refusal
     }
 
+    /// Only a macOS hold needs its last 30 minutes kept free. Elsewhere any job
+    /// may start during a fleet turn.
+    fn waiting_for_turn(&self, hold: &State, now: u64) -> Option<(String, u64)> {
+        self.core
+            .config
+            .macos_instance()
+            .then(|| hold.waiting_for_turn(now))
+            .flatten()
+    }
+
+    /// Whether a job admitted in the turn between two holds leaves the waiting
+    /// one enough time. Unlike [`Self::pending_hold_fit`] it may delay that hold.
+    fn fleet_turn_fit(
+        &self,
+        inner: &Inner,
+        request: &Run,
+        now: u64,
+        hold_expires_ms: u64,
+    ) -> Result<(), String> {
+        leaves_work_margin(latest_end_ms(request, now)?, hold_expires_ms)?;
+        // The end is only known for a job that starts at once.
+        let weight = inner
+            .jobs
+            .values()
+            .filter(|job| job.terminal.is_none())
+            .map(|job| job.weight)
+            .chain(inner.admission_saves.values().map(|_| VM_VCPUS))
+            .fold(0, u32::saturating_add);
+        if self.must_wait(inner, request, weight) {
+            return Err("this job would wait for another one while a hold waits".into());
+        }
+        Ok(())
+    }
+
+    fn must_wait(&self, inner: &Inner, request: &Run, weight: u32) -> bool {
+        let config = &self.core.config;
+        let workspace = paths::request(request).caller_workspace_key.text();
+        weight.saturating_add(VM_VCPUS) > config.max_weight
+            || inner.restoring_reserve
+            || Self::occupied(inner, workspace)
+            || Self::siblings_blocked(inner, &request.siblings)
+            || config.hold_workspace_busy(workspace, request.job_id)
+            || config.hold_blocked_by_backend()
+            || !self.core.quarantined.is_empty()
+    }
+
     fn pending_hold_fit(
         &self,
         inner: &Inner,
@@ -189,39 +277,20 @@ impl Runner {
     ) -> Result<(u64, u64), Option<String>> {
         let (committed_end_ms, weight) = hold_commitments(inner)?;
         let committed_end_ms = committed_end_ms.ok_or(None)?;
-        let timeout = request
-            .timeout
-            .ok_or_else(|| Some("this job has no time limit".into()))?;
-        let latest_end_ms = deadline_ms(now, timeout)
-            .and_then(|end| end.checked_add(SETUP_MARGIN_MS))
-            .ok_or_else(|| Some("this job's deadline with setup is out of range".into()))?;
+        let latest_end_ms = latest_end_ms(request, now).map_err(Some)?;
         if latest_end_ms > committed_end_ms {
             return Err(Some(format!(
                 "this job would end after the running jobs (latest end {latest_end_ms}, committed end {committed_end_ms}; Unix ms)"
             )));
         }
 
-        let config = &self.core.config;
-        if config.macos_instance()
-            && latest_end_ms
-                .checked_add(MACOS_HOLD_WORK_MARGIN_MS)
-                .is_none_or(|end_with_margin| end_with_margin > hold_expires_ms)
-        {
-            return Err(Some(format!(
-                "this job would end less than 30 minutes before the hold expires (latest end {latest_end_ms}, hold expires {hold_expires_ms}; Unix ms)"
-            )));
+        if self.core.config.macos_instance() {
+            leaves_work_margin(latest_end_ms, hold_expires_ms).map_err(Some)?;
         }
 
-        let workspace = paths::request(request).caller_workspace_key.text();
-        if weight.saturating_add(VM_VCPUS) > config.max_weight
-            || !inner.admission_saves.is_empty()
-            || inner.restoring_reserve
+        if !inner.admission_saves.is_empty()
             || !inner.starting.is_empty()
-            || Self::occupied(inner, workspace)
-            || Self::siblings_blocked(inner, &request.siblings)
-            || config.hold_workspace_busy(workspace, request.job_id)
-            || config.hold_blocked_by_backend()
-            || !self.core.quarantined.is_empty()
+            || self.must_wait(inner, request, weight)
         {
             return Err(None);
         }

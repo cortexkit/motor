@@ -449,7 +449,8 @@ fn honoured_hold_refuses_new_run_while_running_job_finishes() {
 #[test]
 fn refused_job_retries_between_holds_and_finishes_before_next_grant() {
     let f = Fixture::new();
-    let retry = macos_request(&f);
+    let mut retry = macos_request(&f);
+    retry.timeout = Some(5 * 60);
     let (finish, receive) = mpsc::channel();
     let backend = HoldBackend(Mutex::new(BTreeMap::from([(retry.job_id, receive)])));
     let runner = Runner::open_with_backend(config(&f), Box::new(backend)).unwrap();
@@ -463,7 +464,8 @@ fn refused_job_retries_between_holds_and_finishes_before_next_grant() {
         Admission::Refused(RefusalReason::RunnerDraining)
     ));
 
-    write_hold_for(&runner, "next-check");
+    // The job ends at 03:40 UTC at the latest, 30 minutes before this expiry.
+    write_hold_expiring(&runner, "next-check", "2026-01-01T04:10:00Z");
     submit(&f, &runner, &retry);
     assert!(!granted(&runner));
     wait_for(&runner, || running(&runner, retry.job_id));
@@ -478,7 +480,7 @@ fn refused_job_retries_between_holds_and_finishes_before_next_grant() {
             .unwrap()
             .admission_blocked
             .as_deref(),
-        Some("held for next-check until 2026-01-01T04:00:00Z (granted: false)")
+        Some("held for next-check until 2026-01-01T04:10:00Z (granted: false)")
     );
 
     finish.send(()).unwrap();
@@ -492,8 +494,83 @@ fn refused_job_retries_between_holds_and_finishes_before_next_grant() {
             .unwrap()
             .admission_blocked
             .as_deref(),
-        Some("held for next-check until 2026-01-01T04:00:00Z (granted: true)")
+        Some("held for next-check until 2026-01-01T04:10:00Z (granted: true)")
     );
+}
+
+/// The 60 seconds after a hold belong to waiting fleet jobs, but a job that
+/// would use up the next hold's time has to stay out.
+#[test]
+fn a_job_between_two_holds_must_leave_the_waiting_one_30_minutes() {
+    let f = Fixture::new();
+    let mut fitting = macos_request(&f);
+    fitting.timeout = Some(5 * 60 + 30);
+    let (finish, receive) = mpsc::channel();
+    let backend = HoldBackend(Mutex::new(BTreeMap::from([(fitting.job_id, receive)])));
+    let runner = Runner::open_with_backend(config(&f), Box::new(backend)).unwrap();
+    write_hold(&runner);
+    runner.tick().unwrap();
+    assert!(granted(&runner));
+    hold_refusal_detail(&runner, other_workspace_request(&f, Some(60)));
+
+    // Half of the 60 seconds pass, so it is 03:30:30 UTC.
+    let expires_ms = 1_767_240_660_000_u64;
+    write_hold_expiring(&runner, "next-check", "2026-01-01T04:11:00Z");
+    runner.tick().unwrap();
+    assert!(!granted(&runner));
+    f.clock.fetch_add(30_000, Ordering::SeqCst);
+    let detail = hold_refusal_detail(&runner, other_workspace_request(&f, Some(5 * 60 + 31)));
+    assert!(
+        detail.contains("less than 30 minutes before the hold expires"),
+        "{detail}"
+    );
+    let detail = hold_refusal_detail(&runner, other_workspace_request(&f, None));
+    assert_eq!(detail, "runner_draining: this job has no time limit");
+    // The host learns the same limit: 30 minutes and 5 minutes of setup.
+    let status = {
+        let inner = runner.core.inner.lock().unwrap();
+        serde_json::to_value(runner.vm_hold_status(&inner, runner.now())).unwrap()
+    };
+    assert_eq!(
+        status,
+        serde_json::json!({
+            "state":"waiting", "accept_until_ms":expires_ms - 35 * 60_000, "expires_ms":expires_ms,
+        })
+    );
+
+    submit(&f, &runner, &fitting);
+    wait_for(&runner, || running(&runner, fitting.job_id));
+    // Its end isn't known, because it has to wait for the other job.
+    let mut second = macos_request(&f);
+    second.timeout = Some(60);
+    assert_eq!(
+        hold_refusal_detail(&runner, second),
+        "runner_draining: this job would wait for another one while a hold waits"
+    );
+    finish.send(()).unwrap();
+    wait_for(&runner, || finished(&runner, fitting.job_id));
+    // The refusals above didn't start the 60 seconds again.
+    f.clock.fetch_add(30_000, Ordering::SeqCst);
+    runner.tick().unwrap();
+    assert!(granted(&runner));
+}
+
+#[test]
+fn any_job_may_start_after_a_hold_if_no_other_one_waits() {
+    let f = Fixture::new();
+    let unlimited = macos_request(&f);
+    let (finish, receive) = mpsc::channel();
+    let backend = HoldBackend(Mutex::new(BTreeMap::from([(unlimited.job_id, receive)])));
+    let runner = Runner::open_with_backend(config(&f), Box::new(backend)).unwrap();
+    write_hold(&runner);
+    runner.tick().unwrap();
+    hold_refusal_detail(&runner, other_workspace_request(&f, Some(60)));
+    let hold = &runner.config().macos_hold_paths.as_ref().unwrap().0;
+    fs::remove_file(hold.join("hold.json")).unwrap();
+    submit(&f, &runner, &unlimited);
+    wait_for(&runner, || running(&runner, unlimited.job_id));
+    finish.send(()).unwrap();
+    wait_for(&runner, || finished(&runner, unlimited.job_id));
 }
 
 #[test]

@@ -57,16 +57,21 @@ reports `held for <owner> until <time> (granted: true/false)` unless a
 qualification requirement or operator drain takes precedence.
 
 If a fleet job is refused while a hold is active, retry it. When that hold ends
-or its owner changes, the runner ignores holds for 60 seconds so retrying fleet
-jobs can start. After those 60 seconds, holds can block new admissions again,
-but a grant waits for running fleet jobs to finish. Refreshing a hold’s
-expiration without changing its owner does not start this turn. If no fleet job
+or its owner changes, no hold is granted for 60 seconds, so retrying fleet jobs
+can start. If the next hold already waits, a job may start in that time only if a
+VM is free for it and its time limit plus the setup allowance ends at least 30
+minutes before that hold expires. The runner then reports the hold as waiting,
+with the matching `accept_until_ms`. Without a waiting hold any job may start.
+After those 60 seconds, holds can block new admissions again, but a grant waits
+for running fleet jobs to finish. Refreshing a hold’s expiration without changing its owner does not start this turn. If no fleet job
 was refused, there is no turn.
 
 Portable coverage: `hold::tests` covers window boundaries, midnight,
 malformed files and grant removal. `tests::platform_refusal::macos_hold` includes
 `honoured_hold_refuses_new_run_while_running_job_finishes`,
 `queued_job_accepted_before_hold_runs_before_grant`,
+`a_job_between_two_holds_must_leave_the_waiting_one_30_minutes`,
+`any_job_may_start_after_a_hold_if_no_other_one_waits`,
 `deleting_hold_reopens_admission_but_never_clears_operator_drain` and
 `restart_rereads_hold_and_removes_stale_grant_when_hold_ends`.
 The installer's `test_hold_directories_have_separate_writers_and_public_read_modes`

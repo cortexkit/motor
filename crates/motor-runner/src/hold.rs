@@ -111,6 +111,13 @@ impl Hold {
         }
         OffsetDateTime::parse(&self.expires_at, &Rfc3339).map_err(invalid)
     }
+
+    fn describe(&self, granted: bool) -> String {
+        format!(
+            "held for {} until {} (granted: {granted})",
+            self.owner, self.expires_at,
+        )
+    }
 }
 
 pub(crate) struct State {
@@ -218,6 +225,20 @@ impl State {
         if now < self.fleet_turn_until {
             return None;
         }
+        self.valid(now, snapshot)
+    }
+
+    /// The hold that waits for the end of the current fleet turn, as text, and
+    /// when it expires in Unix milliseconds. None outside such a turn.
+    pub(crate) fn waiting_for_turn(&self, now: u64) -> Option<(String, u64)> {
+        if now >= self.fleet_turn_until {
+            return None;
+        }
+        let (hold, expiry_ms) = self.valid(now, &self.latest)?;
+        Some((hold.describe(false), expiry_ms))
+    }
+
+    fn valid(&self, now: u64, snapshot: &Snapshot) -> Option<(Hold, u64)> {
         let limit = self.window?.expiry_limit(now)?;
         let hold = snapshot.hold.as_ref()?;
         let expiry_ns = hold.expiry().ok()?.unix_timestamp_nanos();
@@ -316,10 +337,7 @@ impl State {
         if record_refusal {
             self.refused_owner = Some(hold.owner.clone());
         }
-        Some(format!(
-            "held for {} until {} (granted: {granted})",
-            hold.owner, hold.expires_at,
-        ))
+        Some(hold.describe(granted))
     }
 
     #[cfg(all(test, unix))]
