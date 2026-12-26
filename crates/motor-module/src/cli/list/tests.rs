@@ -101,3 +101,23 @@ fn the_platform_and_json_options_are_read() {
         assert!(parse(&words(args)).is_err(), "{args:?}");
     }
 }
+
+#[test]
+fn the_help_explains_every_state_that_the_list_shows() {
+    for state in [
+        State::Waiting,
+        State::Uploading,
+        State::Copying,
+        State::Preparing,
+        State::Running,
+        State::Returning,
+    ] {
+        let build = Build {
+            state,
+            first: false,
+            ..builds().builds.remove(0)
+        };
+        let line = format!("\n  {:<11}", super::state(&build));
+        assert!(DETAILS.contains(&line), "{line}");
+    }
+}

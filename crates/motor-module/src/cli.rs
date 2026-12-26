@@ -2223,7 +2223,7 @@ fn connection_error(error: CallError) -> SubmitError {
 /// A route.open the daemon refused because the module was changing state, for
 /// example `target_unavailable` while a new ck-motor build is placed. The SDK
 /// retries these only within its own route deadline, which can end before the
-/// new placement is up, so the caller keeps waiting within its 60 s window.
+/// new placement is up, so the caller keeps waiting within its own limit.
 fn route_open_refusal_is_transient(cause: Option<subc_client_rs::NotSentCause>) -> bool {
     matches!(
         cause,

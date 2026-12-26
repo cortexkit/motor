@@ -14,10 +14,12 @@ those that have a server, then the waiting ones by platform, in the order they
 were asked for. A build that `ck motor first` put first is marked \"first\".
 
 States:
+  copying    its files are being copied here; it isn't in the line yet
   waiting    it waits for a server or for an earlier job; REASON says which
   uploading  it has a server, and its files are being sent
-  preparing  its files are being copied here, or its checkout is being set up
+  preparing  its checkout is being set up on the server
   running    its command runs
+  returning  its command has ended, and the files it returns are on their way
 FOR is how long the build has been in that state. A waiting build counts from
 when it was asked for. LIMIT is the time its command may run.
 

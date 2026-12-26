@@ -373,7 +373,7 @@ Main options:
 
 One word after `--` is run as a bash command line; two or more words are passed as separate arguments.
 
-If the connection drops, `ck motor run` tries to reattach for up to 60 seconds without resubmitting the job. Ctrl-C cancels the job and waits for its outcome; a second Ctrl-C stops waiting.
+If the connection drops, `ck motor run` tries to reattach for up to 10 minutes without resubmitting the job. Ctrl-C cancels the job and waits for its outcome; a second Ctrl-C stops waiting.
 
 Exit status:
 
