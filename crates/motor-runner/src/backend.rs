@@ -44,13 +44,12 @@ impl std::error::Error for SetupError {
 
 /// How this runner instance runs jobs; each instance serves one platform.
 /// Host runs Linux jobs on the build server in a sandboxed systemd unit as the
-/// unprivileged job account. Vm, WindowsVm and MacosVm run each job inside a VM
+/// unprivileged job account. WindowsVm and MacosVm run each job inside a VM
 /// instead; WindowsVm runs only on Windows, where Hyper-V hosts the VMs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BackendKind {
     #[default]
     Host,
-    Vm,
     WindowsVm,
     MacosVm,
 }
@@ -61,11 +60,10 @@ impl FromStr for BackendKind {
     fn from_str(value: &str) -> io::Result<Self> {
         match value {
             "host" => Ok(Self::Host),
-            "vm" => Ok(Self::Vm),
             "windows-vm" => Ok(Self::WindowsVm),
             "macos-vm" => Ok(Self::MacosVm),
             _ => Err(invalid(
-                "unknown backend; expected host, vm, windows-vm or macos-vm",
+                "unknown backend; expected host, windows-vm or macos-vm",
             )),
         }
     }
@@ -74,13 +72,6 @@ impl FromStr for BackendKind {
 pub(crate) fn select(config: &Config) -> io::Result<Box<dyn Backend>> {
     match config.backend {
         BackendKind::Host => Ok(Box::new(HostBackend)),
-        BackendKind::Vm if config.vm_config.is_none() => {
-            Err(invalid("--backend vm requires --vm-config <file>"))
-        }
-        BackendKind::Vm => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "VM backend is not available in this build; use --backend host",
-        )),
         #[cfg(any(windows, test))]
         BackendKind::WindowsVm if config.vm_config.is_none() => {
             Err(invalid("--backend windows-vm requires --vm-config <file>"))

@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn other_backends_keep_real_host_figures() {
-        for backend in [BackendKind::Host, BackendKind::Vm, BackendKind::MacosVm]
+        for backend in [BackendKind::Host, BackendKind::MacosVm]
             .into_iter()
             .chain(cfg!(windows).then_some(BackendKind::WindowsVm))
         {

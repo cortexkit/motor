@@ -82,7 +82,7 @@ mod hello_tests {
             let hello = serde_json::to_value(runner_hello(&config, true, false)).unwrap();
             assert_eq!(hello["job_vm_memory_mib"], memory);
         }
-        for backend in [BackendKind::Host, BackendKind::Vm, BackendKind::MacosVm] {
+        for backend in [BackendKind::Host, BackendKind::MacosVm] {
             config.backend = backend;
             let hello = serde_json::to_value(runner_hello(&config, true, false)).unwrap();
             assert!(hello.get("job_vm_memory_mib").is_none(), "{hello}");

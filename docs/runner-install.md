@@ -333,7 +333,7 @@ stay up (`loginctl enable-linger <operator>`).
 | `--workspace-root PATH` | `/Users` | Adds a root under which idle workspaces may be evicted. |
 | `--owned-workspace-root PATH` | `/Users` | Adds a root under which caller workspaces may be created. |
 | `--caller-root PREFIX=HOST` | absent | Maps caller paths beneath `PREFIX` onto runner-owned `HOST`. Repeatable, for isolated Linux jobs. See [section 9](#9-optional-caller-roots-for-home-checkouts). |
-| `--backend NAME` | `host` | Job backend: `host`, `windows-vm` (Windows only, needs Hyper-V) or `macos-vm` (macOS only). `vm` is parsed but refused at startup. |
+| `--backend NAME` | `host` | Job backend: `host`, `windows-vm` (Windows only, needs Hyper-V) or `macos-vm` (macOS only). |
 | `--vm-config FILE` | absent | Windows instance configuration. |
 | `--job-network veth` | absent | Allow outbound networking for jobs that request it. |
 | `--reserve-daemon-core false` | true | Let a dedicated Linux sandbox use all available CPUs. |

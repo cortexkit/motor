@@ -62,8 +62,6 @@ fn served_platform_is_derived_from_backend_kind() {
     let f = Fixture::new();
     let mut config = f.config();
     assert_eq!(config.served_platform(), Platform::Linux);
-    config.backend = BackendKind::Vm;
-    assert_eq!(config.served_platform(), Platform::Linux);
     config.backend = BackendKind::WindowsVm;
     assert_eq!(config.served_platform(), Platform::Windows);
     config.backend = BackendKind::Host;
@@ -620,7 +618,7 @@ async fn macos_hello_advertises_only_macos_and_accepted_echoes_it() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_backend_guard_requires_explicit_development_override() {
-    for kind in [BackendKind::Host, BackendKind::Vm, BackendKind::WindowsVm] {
+    for kind in [BackendKind::Host, BackendKind::WindowsVm] {
         let mut config = Config::new("unused", "guard");
         config.backend = kind;
         // Exercise production's default rather than the library fixture opt-in.

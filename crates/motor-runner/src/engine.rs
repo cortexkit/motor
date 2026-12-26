@@ -778,7 +778,7 @@ impl Config {
     /// The execution backend, not the runner host OS, determines the platform.
     pub fn served_platform(&self) -> Platform {
         match self.backend {
-            BackendKind::Host | BackendKind::Vm => Platform::Linux,
+            BackendKind::Host => Platform::Linux,
             BackendKind::WindowsVm => Platform::Windows,
             BackendKind::MacosVm => Platform::Macos,
         }

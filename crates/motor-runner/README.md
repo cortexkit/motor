@@ -38,8 +38,7 @@ before relaying the client's `hello`. The runner restricts operations to that
 purpose and job, and matches Run's CPU, network, platform and timeout against
 those limits. Admission expires at the lease's
 `exp`; admitted work survives a client disconnect. The ordinary mode-0600
-Unix socket and SSH hello exchange are unchanged. `--backend vm` remains
-unavailable.
+Unix socket and SSH hello exchange are unchanged.
 
 Lifecycle events live in `tenant-events.json` under the runner's instance
 state directory. Port 53 replays the oldest unacknowledged event and advances

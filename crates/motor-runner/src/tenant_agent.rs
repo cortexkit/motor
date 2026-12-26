@@ -1324,7 +1324,7 @@ mod tests {
         for invalid in [
             TEST_ARGS.replace("--tenant-vm", ""),
             TEST_ARGS.replace("--max-weight 2", "--max-weight 0"),
-            TEST_ARGS.replace("--backend host", "--backend vm"),
+            TEST_ARGS.replace("--backend host", "--backend macos-vm"),
             TEST_ARGS.replace("/Users", "/tmp"),
             TEST_ARGS.replace("--sccache-size-gib 5", ""),
             TEST_ARGS.replace("--free-space-floor-bytes 2147483648", ""),

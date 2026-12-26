@@ -5221,27 +5221,6 @@ async fn engine_routes_all_five_operations_through_the_backend() {
     );
 }
 
-#[test]
-fn vm_selection_fails_before_creating_host_state_and_never_falls_back() {
-    let scratch = ScratchDir::new("motor-backend-selection");
-    let mut config = Config::new(scratch.join("state"), "main");
-    assert_eq!(config.backend, BackendKind::Host);
-    config.backend = BackendKind::Vm;
-    let error = Runner::open(config.clone())
-        .err()
-        .expect("missing VM config must fail");
-    assert!(error
-        .to_string()
-        .contains("--backend vm requires --vm-config"));
-    assert!(!config.state_dir().exists());
-    config.vm_config = Some(scratch.join("vm.toml"));
-    let error = Runner::open(config.clone())
-        .err()
-        .expect("unavailable VM backend must fail");
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert!(!config.state_dir().exists());
-}
-
 // The privileged isolation tests reuse these engine fixtures to exercise real
 // Run admission, materialization and recovery rather than launching only a sandbox.
 #[path = "tests/network.rs"]

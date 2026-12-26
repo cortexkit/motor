@@ -381,11 +381,7 @@ mod tests {
         config.boat_profile = true;
         assert!(!file_cache_reclaim_enabled(&config), "Boat sandbox");
         config.boat_profile = false;
-        for backend in [
-            crate::BackendKind::Vm,
-            crate::BackendKind::WindowsVm,
-            crate::BackendKind::MacosVm,
-        ] {
+        for backend in [crate::BackendKind::WindowsVm, crate::BackendKind::MacosVm] {
             config.backend = backend;
             assert!(!file_cache_reclaim_enabled(&config), "{backend:?}");
         }

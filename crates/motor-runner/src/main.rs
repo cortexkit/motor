@@ -371,7 +371,7 @@ async fn run(args: Vec<String>) -> io::Result<()> {
             Ok(())
         }
         _ => Err(io::Error::other(
-              "usage: motor-runner serve|connect|drain|resume|metrics-key|metrics-push|tenant-agent|forget-caller-root --prefix PREFIX [--instance NAME] [--drain-timeout-s SECONDS] [--backend host|vm|windows-vm|macos-vm] [--tenant-vm] [--vm-config FILE] [--development-allow-host-backend] [--remote-cache true|false] [--metrics-push --metrics-endpoint HTTPS_ORIGIN --metrics-host-id ID]",
+              "usage: motor-runner serve|connect|drain|resume|metrics-key|metrics-push|tenant-agent|forget-caller-root --prefix PREFIX [--instance NAME] [--drain-timeout-s SECONDS] [--backend host|windows-vm|macos-vm] [--tenant-vm] [--vm-config FILE] [--development-allow-host-backend] [--remote-cache true|false] [--metrics-push --metrics-endpoint HTTPS_ORIGIN --metrics-host-id ID]",
         )),
     }
 }
@@ -875,7 +875,7 @@ mod tenant_options {
         let mut config = Config::new("unused", "test");
         assert!(configure_options(
             &mut config,
-            ["--tenant-vm", "--backend", "vm"]
+            ["--tenant-vm", "--backend", "macos-vm"]
                 .into_iter()
                 .map(str::to_owned)
         )
@@ -892,7 +892,12 @@ fn boat_profile_is_an_explicit_linux_host_option() {
     let mut config = Config::new("/unused", "boat");
     assert!(configure_options(
         &mut config,
-        ["--boat-profile".into(), "--backend".into(), "vm".into()].into_iter()
+        [
+            "--boat-profile".into(),
+            "--backend".into(),
+            "macos-vm".into()
+        ]
+        .into_iter()
     )
     .is_err());
     let mut config = Config::new("/unused", "boat");
@@ -1341,12 +1346,12 @@ mod tests {
         configure_options(&mut config, ["--backend".into(), "host".into()].into_iter()).unwrap();
         assert_eq!(config.backend, BackendKind::Host);
         for flags in [
-            ["--backend", "vm", "--vm-config", "vm.toml"],
-            ["--vm-config", "vm.toml", "--backend", "vm"],
+            ["--backend", "macos-vm", "--vm-config", "vm.toml"],
+            ["--vm-config", "vm.toml", "--backend", "macos-vm"],
         ] {
             let mut config = Config::new("unused", "main");
             configure_options(&mut config, flags.map(String::from).into_iter()).unwrap();
-            assert_eq!(config.backend, BackendKind::Vm);
+            assert_eq!(config.backend, BackendKind::MacosVm);
             assert_eq!(config.vm_config, Some("vm.toml".into()));
         }
     }
@@ -1384,16 +1389,26 @@ mod tests {
     #[test]
     fn backend_options_defer_config_validation_and_reject_unknown_backend() {
         let mut config = Config::new("unused", "main");
-        configure_options(&mut config, ["--backend".into(), "vm".into()].into_iter()).unwrap();
+        let native = if cfg!(windows) {
+            "windows-vm"
+        } else {
+            "macos-vm"
+        };
+        configure_options(&mut config, ["--backend".into(), native.into()].into_iter()).unwrap();
         let error = motor_runner::Runner::open(config.clone())
             .err()
             .expect("VM configuration is required at backend selection");
         assert!(error.to_string().contains("--vm-config"));
-        let error = configure_options(&mut config, ["--backend".into(), "typo".into()].into_iter())
+        for unknown in ["typo", "vm"] {
+            let error = configure_options(
+                &mut config,
+                ["--backend".into(), unknown.into()].into_iter(),
+            )
             .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("expected host, vm, windows-vm or macos-vm"));
+            assert!(error
+                .to_string()
+                .contains("expected host, windows-vm or macos-vm"));
+        }
     }
 
     #[test]

@@ -2,21 +2,23 @@ use cortexkit_test_support::ScratchDir;
 use std::process::Command;
 
 #[test]
-fn vm_without_configuration_exits_with_an_actionable_message() {
-    let scratch = ScratchDir::new("motor-vm-cli");
-    let state = scratch.join("state");
-    let output = Command::new(env!("CARGO_BIN_EXE_motor-runner"))
-        .args(["serve", "--backend", "vm", "--state-root"])
-        .arg(&state)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("--backend vm requires --vm-config <file>"),
-        "{stderr}"
-    );
-    assert!(!state.exists());
+fn unknown_backends_are_refused_before_any_state_is_created() {
+    for backend in ["vm", "typo"] {
+        let scratch = ScratchDir::new("motor-backend-cli");
+        let state = scratch.join("state");
+        let output = Command::new(env!("CARGO_BIN_EXE_motor-runner"))
+            .args(["serve", "--backend", backend, "--state-root"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("unknown backend; expected host, windows-vm or macos-vm"),
+            "{stderr}"
+        );
+        assert!(!state.exists());
+    }
 }
 
 #[cfg(unix)]
