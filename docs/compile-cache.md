@@ -15,11 +15,9 @@ Test: `materialization_logs_identity_waits_and_failure_without_paths`
 
 ## Reading
 
-A Rust job can use the runner's rustc wrapper. A repository's
-`build.rustc-wrapper` takes precedence; an empty value turns wrapping off. A
-cache failure falls back to the compiler, but a genuine compiler failure is not
-retried. Tests: `cargo_wrapper_configuration_obeys_ancestor_and_legacy_precedence`,
-`unavailable_cache_server_runs_compiler_once`, and
+With a remote cache, `RUSTC_WRAPPER` names the runner's wrapper around sccache.
+A cache failure falls back to the compiler, but a genuine compiler failure is not
+retried. Tests: `unavailable_cache_server_runs_compiler_once` and
 `genuine_cached_compiler_failure_is_not_retried`.
 
 sccache keys Rust results on compiler arguments, the working directory and
@@ -65,9 +63,9 @@ sccache sees them, because by default it refuses to start when either is `1`. Te
 On a registered Linux host running one VM per job, the runner reaches
 the account's remote compile cache, an S3-compatible object store, through a
 gateway that holds the account's keys. A job never sees a key: it gets a Unix
-socket and dummy credentials. By default every job's socket is read-only and
-only trusted fills write. An account can also let its jobs save their own
-compiler results, so a cache miss in one job becomes a hit for the next.
+socket and dummy credentials. By default every job's socket is read-only.
+Nothing else fills the cache: until an account lets its jobs save their own
+compiler results, its cache gets no new entries and every miss stays a miss.
 
 ### Setting and eligibility
 
@@ -101,7 +99,7 @@ Every job of a write-enabled account can store any bytes under any sccache key
 in that account's part of the store, including a key another repository of
 the same account will ask for later. Create-only writes stop a job from
 replacing an existing entry, not from planting a bad new one. An account that
-needs a cache only trusted builds can fill leaves the setting off.
+doesn't trust all its jobs leaves the setting off.
 
 Tests: `eligibility_requires_host_permission_isolation_tenant_role_and_account_key`,
 `first_job_record_fixes_access_despite_later_run_or_attach_tokens`,
@@ -126,9 +124,8 @@ the socket is.
 Every upload a job sends is signed with the write key, and the gateway adds
 `If-None-Match: *` to it, so the store creates the object only if no object of
 that name exists. Conditional headers sent by the job are dropped, never
-forwarded. Fills keep unconditional uploads, because they repair entries. The
-socket refuses listing, deleting, and any other tool's or account's part of the
-store, as every cache socket does.
+forwarded. The socket refuses listing, deleting, and any other tool's or
+account's part of the store, as every cache socket does.
 
 The store's answer to a job upload decides what the job sees:
 
@@ -169,20 +166,18 @@ The runner limits each write-enabled job's uploads. Each limit is a runner
 | `--remote-cache-max-job-put-bytes` | 8589934592 (8 GiB) | Bytes a job may upload |
 | `--remote-cache-max-job-puts` | 16 | Uploads a job may have in flight at once |
 
-The defaults never refuse an ordinary build but stop a runaway job. Tenant
-The helper supplies cache credentials; these budgets apply to each ordinary job.
+The defaults never refuse an ordinary build but stop a runaway job.
 
-Before any byte goes to the store, an upload reserves one object and its
-stated length. An upload that would pass either total, or the in-flight limit,
-gets 503 without contacting the store and counts as refused. Duplicates and
-failures keep their reservation, so repeated duplicates stay bounded; an
-in-flight slot frees when its upload ends. The budget belongs to the job id
-and holds across all of the job's sockets, connections and key rotations.
-sccache's `.sccache_check` test object does not use up the object or byte
-budget, but is still create-only and still subject to the block. Fills have no
-job budget. After a refusal the job keeps reading the cache and compiles the
-entry itself, uncached. These are per-job limits; there is no per-account write
-budget.
+Before any byte goes to the store, an upload reserves one object and its stated
+length. An upload that would pass either total, or the in-flight limit, gets 503
+without contacting the store and counts as refused. Duplicates and failures keep
+their reservation, so repeated duplicates stay bounded; an in-flight slot frees
+when its upload ends. The budget belongs to the job id and holds across all of
+the job's sockets, connections and key rotations. sccache's `.sccache_check`
+test object does not use up the object or byte budget, but is still create-only
+and still subject to the block. After a refusal the job keeps reading the cache
+and compiles the entry itself, uncached. These are per-job limits; there is no
+per-account write budget.
 
 Tests (`crates/motor-runner/src/remote_cache/gateway/write_budget_tests.rs`):
 `runner_settings_supply_gateway_write_limits`,
@@ -191,8 +186,7 @@ Tests (`crates/motor-runner/src/remote_cache/gateway/write_budget_tests.rs`):
 `duplicates_and_failures_keep_object_and_byte_reservations`,
 `simultaneous_puts_never_overshoot_object_or_byte_budgets`,
 `concurrent_put_cap_spans_sockets_and_rotation_and_releases_on_completion`,
-`sccache_check_is_create_only_but_exempt_from_object_and_byte_budgets`,
-`fill_puts_ignore_all_job_write_limits`.
+`sccache_check_is_create_only_but_exempt_from_object_and_byte_budgets`.
 
 ### Emergency write block
 
@@ -204,8 +198,8 @@ set, new admissions are read-only, and every running job VM's runner
 is told to refuse job uploads. From the moment a runner acknowledges, its job
 uploads get 503 without contacting the store and count as refused. An upload
 still sending its body is aborted before the last byte, so no partial object
-becomes visible; an upload already fully sent completes. Reads and fills carry
-on. Clearing the block restores writes for jobs that were admitted with them.
+becomes visible; an upload already fully sent completes. Reads carry on.
+Clearing the block restores writes for jobs that were admitted with them.
 
 Tests: `block_between_keepalive_puts_denies_checks_and_clearing_restores_writes`,
 `acknowledgement_closes_partial_upload_before_last_byte_and_never_publishes`,

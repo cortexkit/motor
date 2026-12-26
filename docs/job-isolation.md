@@ -80,11 +80,10 @@ paths below bound in. `ProtectSystem=strict`, `ProtectHome=tmpfs`,
 | `/usr`, `/bin`, `/lib`, `/lib64`, the shared Cargo `bin`, the rustup home, Bun's `bin` if present | Read-only | Host toolchains |
 | `/etc/passwd`, `/etc/group`, `/etc/nsswitch.conf`, `/etc/ld.so.cache`, `/etc/alternatives`, `/etc/ssl/certs`, `/etc/ssl/openssl.cnf`, `/etc/fonts`, `/etc/java-21-openjdk` (each if present) | Read-only | Host files. Fontconfig's cache goes under `HOME` |
 | `/etc/hosts` | Read-only | Generated; see 3.5 |
-| `/motor-cache` | Read-only, optional | The shared compile cache |
 | `/motor-tools` | Read-only | Compiler wrapper, build-slot supervisor and, for a command with a `\|`, the pipeline recorder (4.5.1) |
 | `/motor-slots`, with its existing lock files writable | Read-only directory | Shared build-slot locks, when the build-slot supervisor is in use |
 | `/etc/resolv.conf` | Read-only, outbound jobs only | Generated; see 6.3 |
-| `/motor-output/{stdout,stderr,exit,cache-stats,pipestatus}` | Write to existing files only | The job's durable output. Cache fills have no `pipestatus` |
+| `/motor-output/{stdout,stderr,exit,cache-stats,pipestatus}` | Write to existing files only | The job's durable output |
 
 Sibling snapshot paths may be in a different allowed workspace root. The
 runner authorizes their resolved destinations just as it does the workspace;
@@ -97,8 +96,7 @@ Test for the command shape: `systemd_job_command_preserves_shell_source_and_forc
 The complete mount list is not covered by one test; the
 `systemd_job_command_enforces_recorded_cpu_set_and_memory` test asserts that
 `/dev/shm` is sized to `MemoryMax`, and the rules below name tests for other
-properties. A Rust job also gets `CARGO_TARGET_DIR=/run/motor/target` and
-`SCCACHE_DIR=/motor-cache`.
+properties.
 
 Boat sandboxes and Linux job VMs use the workspace-local build output.
 A Rust job builds in the fixed `CARGO_TARGET_DIR=/run/motor/target`, bound to
@@ -357,7 +355,7 @@ second; a renamed tree is purged at once, and leftovers are purged at the next
 start. Nothing lands in the state directory's `trash`. Tests:
 `mapped_drop_renames_into_h_trash_even_on_states_mount_then_purges`,
 `mapped_expiry_and_pressure_use_host_paths_and_private_trash`,
-`only_caller_root_flag_warms_drops_expires_and_pressure_evicts`,
+`only_caller_root_flag_drops_expires_and_pressure_evicts`,
 `mapped_trash_requires_runner_private_mode_and_never_falls_back`
 (`crates/motor-runner/src/tests/caller_trash.rs`).
 
@@ -411,7 +409,7 @@ for other prefixes are parsed and ignored.
   runner that still refuses to start and a rerun that converges: every child of
   the host directory except its trash and marker is renamed into the trash; every
   tree outside it owned by a pinning `caller-catalog.json` entry alone (a
-  workspace, a warm-build fill checkout, a legacy checkout) goes through the
+  workspace or a legacy checkout) goes through the
   normal deletion path into the trash of the host directory that holds it; the
   trashes are purged synchronously; and only then are the pinning
   `caller-catalog.json` entries and job records removed, after clearing
@@ -778,16 +776,14 @@ unset. Tests: `either_submitted_debug_variable_suppresses_both_defaults`,
 `package_debug_overrides_do_not_suppress_profile_defaults`,
 `unparsable_cargo_files_keep_debug_defaults`.
 
-Only regular files of at most 1 MiB from the job or fill snapshot tree are
+Only regular files of at most 1 MiB from the job's snapshot tree are
 inspected; symlinks and oversized files count as unset. Tests:
 `symlinked_cargo_profiles_keep_defaults_without_following_targets`,
 `symlinked_cargo_directory_keeps_defaults_without_following_targets`,
 `oversized_cargo_profiles_keep_defaults`.
 
-Cache fills use the same repository-aware default as jobs. Changing the default
-costs one rebuild of every warm workspace and one round of cache refills because
-Cargo's environment is part of the cache key. Test:
-`isolated_fill_and_job_have_identical_hashed_cargo_inputs`.
+Changing the default costs one rebuild of every warm workspace and new cache
+entries, because Cargo's environment is part of the cache key.
 
 Linux jobs on registered servers also find OpenJDK 21 and the Android SDK,
 NDK and CMake, read-only, with `ANDROID_HOME`, `ANDROID_NDK_HOME` and
@@ -918,7 +914,7 @@ the memory cap and the host's own limits. Not covered by a test.
 limit of 65536 and hard limit of 524288 (`LimitNOFILE=65536:524288`). macOS jobs
 start with a soft `RLIMIT_NOFILE` of `min(65536, hard)`, leaving the inherited
 hard limit unchanged. Windows jobs have no POSIX open-file limit. Tests:
-`job_and_fill_units_raise_nofile_soft_limit_and_keep_the_hard_limit`,
+`job_units_raise_nofile_soft_limit_and_keep_the_hard_limit`,
 `isolated_job_starts_with_65536_nofile_soft_limit_and_524288_hard_limit`
 (operator-only), and
 `execution::tests::job_nofile_soft_limit_is_capped_by_the_inherited_hard_limit`

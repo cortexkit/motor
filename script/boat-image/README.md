@@ -578,8 +578,7 @@ TasksMax=4096. They have no CPUQuota and no AllowedCPUs: a job is alone on its m
 all of its cores, also when it asked for fewer vCPUs. No pressure workload is used to test limits:
 the live job reads its own `memory.max`, `cpu.max` and `pids.max`.
 
-Boat jobs have no shared compile cache (no sccache, no `/motor-cache`), but a
-Rust job builds in the same fixed folder as on the build server:
+A Rust job builds in the same fixed folder as on the build server:
 `CARGO_TARGET_DIR=/run/motor/target`, bound to the workspace's own `target/`, so
 `./target` and `/run/motor/target` are one directory. The live Rust job runs its
 binary from `$CARGO_TARGET_DIR`, and the isolation job checks both facts.
@@ -599,8 +598,7 @@ another generation leaves the cache unavailable: the runner logs
 `cache_unavailable`, never delays `/run/motor/endpoint-ready` and never refuses a
 job, which then builds uncached. Boat only ever reads: the job environment is a
 read-only store client (`SCCACHE_S3_RW_MODE=READ_ONLY`, `RUSTC_WRAPPER` is the
-runner's trusted sccache), and the fill path stays refused for `--boat-profile`,
-so no job or unit can write the cache. The image ships sccache in the shared
+runner's trusted sccache), so no job can write the cache. The image ships sccache in the shared
 Cargo bin and the runner drops a keyless loopback forwarder into the job's
 `/motor-tools`; neither needs an image-side configuration change.
 
@@ -875,9 +873,7 @@ that lease's project, so delayed A cleanup cannot unquota successor B. Durable
 pending/active/releasing phases and missing-record recovery make interrupted
 setup and double release idempotent. Launch independently requires the active
 lease, matching kernel limits, and owned writable roots.
-Boat refuses dependency-writer jobs before setup, including recovered fills,
-and independently refuses writer-unit construction. Shared writer-cache mounts
-must never bypass the job project. The unit mount test enumerates every writable
+The unit mount test enumerates every writable
 bind's host source against the quota roots rather than accepting known destinations.
 
 Quota walking is iterative and descriptor-relative, validates all physical
@@ -1041,8 +1037,7 @@ pass.
 
 The key is read-only and confined to the cache tenant's prefix, the same one
 CLOUD delivers to every fleet sandbox; never use an operator or production
-write key here. The store has to be warm for the seed's crates, which the fleet
-build server's own fills provide.
+write key here. The store has to be warm for the seed's crates.
 
 Core's required plain control is recorded under `runner_host.core_stop_resume`,
 including accepted-response-to-completed timing and pre-stop disk allocation.

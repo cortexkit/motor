@@ -134,9 +134,9 @@ On the build server, as the account that owns the runner's user units:
 script/runner/deploy.sh /absolute/path/to/new/motor-runner <instance>
 ```
 
-The instance is required: use `windows` for the Windows runner or `e2e` for
-the operator test instance. `main` is refused. Linux jobs from `ck-motor` run on
-hosted server VMs, not these user units. The script:
+The instance is required: use `e2e`, the operator test instance. `main` is
+refused. Linux jobs from `ck-motor` run on hosted server VMs, not these user
+units. The script:
 
 1. Runs the candidate's `--version` and stages it next to the live binary as
    `<live>.new`, without touching the running executable.
@@ -145,8 +145,7 @@ hosted server VMs, not these user units. The script:
 3. If the drain times out, runs `script/runner/drain_survivors.py` over the
    instance's job records. It proceeds only if every unfinished job is safe to
    restart: proven not started, backed by a recorded Linux unit, or an exited
-   process. A started Windows job, an unreadable record, or an uncertain job
-   aborts the deploy.
+   process. An unreadable record or an uncertain job aborts the deploy.
 4. Copies the live binary to `<live>.rollback-<UTC timestamp>`, stops the unit,
    moves the candidate into place, starts the unit, and checks it is active.
 5. Prints `deployed <unit>; rollback executable: <path>`.
@@ -157,13 +156,11 @@ copies the rollback binary back and starts the unit. If either recovery fails,
 it prints the manual step.
 
 Environment overrides: `RUNNER_LIVE_BINARY` (the live executable path),
-`RUNNER_STATE_ROOT`, `RUNNER_DRAIN_TIMEOUT_S`. The `windows` instance uses its
-own state root by default; see `deploy.sh`.
+`RUNNER_STATE_ROOT`, `RUNNER_DRAIN_TIMEOUT_S`.
 
 Tests: `python3 -m unittest -v script/runner/test_deploy.py`, including
 `test_failed_swap_start_rolls_back_and_reopens`,
-`test_timeout_unsafe_survivor_reopens_admission`,
-`test_timeout_started_windows_unit_reopens_admission` and
+`test_timeout_unsafe_survivor_reopens_admission` and
 `test_unacknowledged_drain_reopens_admission`.
 
 ## Verify
@@ -184,10 +181,9 @@ script/runner/deploy.sh <live>.rollback-<timestamp> [instance]
 ```
 
 A rollback swaps the binary only; it does not restore the runner's state on
-disk. The newer binary may have migrated that state at startup
-(`crates/motor-runner/src/migration.rs`). `scripts/mixed-version.py` proves
-wire compatibility between versions; that an older runner reads state written
-by a newer one is not covered by a test.
+disk. The newer binary may have changed that state. `scripts/mixed-version.py`
+proves wire compatibility between versions; that an older runner reads state
+written by a newer one is not covered by a test.
 
 
 ## SUBC module rollback is a separate storage handoff

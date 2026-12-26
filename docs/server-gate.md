@@ -26,9 +26,7 @@ relates to hosted CI.
 The script sets its own environment: `TMPDIR` (default `/srv/build/tmp`),
 `CARGO_HOME`, `RUSTUP_HOME`, `PATH`, and `CARGO_TARGET_DIR` (default `target/`
 in the checkout). It clears `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` and
-`GIT_CONFIG_VALUE_0`. It sets `MOTOR_READER_SCCACHE_SIZE_GIB` to the compile
-cache size the runner is deployed with, because the cache-reader tests compare
-against it. The paths are fixed in the script; read its first lines before
+`GIT_CONFIG_VALUE_0`. The paths are fixed in the script; read its first lines before
 running it on a host laid out differently.
 
 Before privileged isolation fixtures, the gate builds the ordinary runner binary
@@ -36,7 +34,7 @@ and runs `check-permissions-helper`. An administrator must first install the
 matching root-owned helper and narrow sudo fragment with
 `script/runner/install-permissions-helper.sh`. Test harness executables are never
 run under sudo as helpers. The fixed helper path, ownership/modes, code digest
-and both delegated command forms are checked before the operator lanes.
+and the delegated command forms are checked before the operator lanes.
 
 ## Run it
 

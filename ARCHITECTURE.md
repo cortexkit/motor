@@ -88,8 +88,8 @@ does not start background builds.
 ## State
 
 - **Runner.** An instance's own state lives under its state root: the job
-  table, retained output, Git mirrors, the workspace catalog, sandbox runtime
-  directories and the compile cache. Workspaces live at the caller paths on a
+  table, retained output, Git mirrors, the workspace catalog and sandbox runtime
+  directories. Workspaces live at the caller paths on a
   reflink-capable filesystem. In a Linux job VM, the workspace disk retains
   mirrors, the workspace catalog, snapshot ref
   pins and retirement metadata; per-execution history is cleared before the

@@ -570,14 +570,6 @@ The effective checkpoint plus journal holds:
   `direct_secret_hash` (SHA-256 of a direct job's secret, never the secret itself);
 - `snapshots`, keyed by workspace: the commits the runner has accepted, used to
   send only missing history next time.
-- `verified_tips`, keyed by canonical Git common directory: only the last
-  successfully checked origin URL, branch and commit per repository, with its
-  verification time. At most 256 repositories survive for at most 24 hours;
-  hits do not extend their age. Failed checks are not stored as successes. See
-  [compile-cache.md](compile-cache.md#verifying-the-fill-tip) for the credential
-  environment, timeout, warning fields and remaining trust in this local store.
-  Tests: `successful_verification_survives_storage_reopen`,
-  `verified_tips_keep_only_256_repositories_and_one_tip_each`.
 
 `ck-motor` appends one JSON line per finished job to
 `history/jobs-YYYY-MM-DD.jsonl` under the store, using the UTC finish date.
@@ -592,13 +584,6 @@ metadata needed to write history after a restart. History and its sidecars
 contain job IDs and project folder names, but no commands, output, environment
 values, or paths beyond the repository folder name. A history write failure
 does not change the job result.
-
-Failed tip checks are cached only in memory for 60 seconds, keyed by repository,
-effective origin URL, branch and local commit, with at most 256 entries. Hits
-return no tip without another remote query or warning, and do not extend the
-TTL. A changed key or an expired entry rechecks. These entries never enter
-`state.json`; restarting the module forgets them. Tests:
-`negative_cache_is_not_persisted`, `negative_cache_rechecks_after_ttl`.
 
 The legacy record fields remain compatible. The optional `_journal` checkpoint
 metadata identifies format version 1, epoch, sequence and checkpoint time; old
@@ -641,7 +626,7 @@ the unchanged `222d833` module for rollback. Tests
 `rollback_clean_shutdown_exports_every_transition_for_222d833` and
 `rollback_offline_checkpoint_exports_crash_suffix_for_222d833` compare all job fields except the renewed `retain_until_ms` through an actual old
 reader/writer, including `pending_cancel`, `run_sent`,
-secret hashes, pending finishes, snapshots and verified tips. The offline command's
+secret hashes, pending finishes and snapshots. The offline command's
 lease and failure behavior is covered by
 `offline_checkpoint_takes_the_lease_and_fails_closed_on_export_error`.
 

@@ -43,7 +43,7 @@ must not overlap, including siblings with colliding directory names. Tests:
 After an in-place sibling checkout is retired, its worktree alias can remain a
 dangling host symlink. Snapshot mounts do not need that host checkout. A dangling
 alias is accepted only when its target resolves to the declared sibling path;
-the virtual alias mount node still receives root, overlap and writer-storage
+the virtual alias mount node still receives root, overlap and runner-storage
 checks. Other dangling host paths remain refused. Tests:
 `snapshot_worktree_with_a_dangling_legacy_sibling_alias_is_admitted`,
 `snapshot_worktree_rejects_unrelated_dangling_aliases_and_alias_root_escapes`.
@@ -291,7 +291,7 @@ must be in canonical spelling: absolute, with no `.` or `..` component, repeated
 separator or trailing slash. Tests:
 `mapped_run_executes_in_the_host_checkout_and_returns_files_at_caller_paths`,
 `mapped_prepare_materializes_and_records_the_host_checkout`,
-`mapped_writer_and_catalog_checks_accept_only_authorized_host_paths`
+`mapped_storage_and_catalog_checks_accept_only_authorized_host_paths`
 (`crates/motor-runner/src/tests/caller_authorization.rs`); the wire carries the
 same fields for both, as the `/home` vectors in
 [the protocol corpus](../test-vectors/exec-remote-v1/README.md) show.
@@ -371,14 +371,13 @@ Tests: `an_empty_mirror_ref_file_is_removed_after_the_fetch_it_breaks`,
 `startup_removes_unusable_mirror_refs` (same file).
 
 7.1.3. The have reply lists only the newest held commits: a held commit whose
-child is also held is left out, so a default-branch tip behind a held snapshot,
-or a snapshot behind a later held commit, is not named. `ck-motor` therefore
-sends a repository's bundle only when its snapshot commit or tip is not
-reachable from the reported commits. When everything is reachable it sends no
-bundle for that repository, because the runner needs the commits as objects in
-its mirror, not a bundle for each repository; an empty bundle would be refused
-by Git. Tests: `no_bundle_when_runner_holds_a_snapshot_with_the_tip_behind_it`,
-`no_bundle_when_runner_holds_a_descendant_of_snapshot_and_tip`,
+child is also held is left out, so a snapshot behind a later held commit is not
+named. `ck-motor` therefore sends a repository's bundle only when its snapshot
+commit is not reachable from the reported commits. When it is reachable it sends
+no bundle for that repository, because the runner already has the commit, and
+Git would refuse an empty bundle. Tests:
+`no_bundle_when_runner_holds_the_snapshot_but_one_when_it_holds_only_head`,
+`no_bundle_when_runner_holds_a_descendant_of_the_snapshot`,
 `sibling_and_main_bundles_are_skipped_independently`
 (`crates/motor-module/src/snapshot.rs`).
 
@@ -386,30 +385,25 @@ by Git. Tests: `no_bundle_when_runner_holds_a_snapshot_with_the_tip_behind_it`,
 the runner advertises support; older runners receive none. `ck-motor` uses
 commits the runner already holds or bundles them from the caller's Cargo Git
 cache or ck-motor Git cache. If a required commit is missing from both caches
-and the job has no network access, `ck-motor` fetches it on the caller's computer
-before it requests a lease or connects to the runner.
-It accepts HTTPS and SSH URLs and gives each fetch up to 120 seconds. Bare
-repositories live in `git-deps/` under ck-motor's storage root. At startup,
-`ck-motor` removes entries unused for 30 days, except ones a job is using at
-that moment. If the fetch fails or the URL is unsupported, the job is refused
-before upload. The refusal names the dependency and suggests running `cargo fetch`
-in the checkout or running the job with network access. A missing commit needed
-only for the default-branch tip never triggers a fetch or blocks the job. For
-jobs with network access, missing commits are left to the job's Cargo to fetch.
-A `git+file://` source in a captured `Cargo.lock` refuses the job before a lease
-is requested or anything is uploaded, even when the job has network access.
-The refusal names the package and source; use an HTTPS or SSH Git URL, or a
-path dependency.
-When the runner fills its cache for the default-branch tip, it uses the Git
-dependencies locked at that tip. A runner that doesn't fill receives neither
-that tip's history nor dependencies only the tip needs. Tests:
+and the job has no network access, `ck-motor` fetches it on the caller's
+computer before it requests a lease or connects to the runner. It accepts HTTPS
+and SSH URLs and gives each fetch up to 120 seconds. Bare repositories live in
+`git-deps/` under ck-motor's storage root. At startup, `ck-motor` removes
+entries unused for 30 days, except ones a job is using at that moment. If the
+fetch fails or the URL is unsupported, the job is refused before upload. The
+refusal names the dependency and suggests running `cargo fetch` in the checkout
+or running the job with network access. For jobs with network access, missing
+commits are left to the job's Cargo to fetch. A `git+file://` source in a
+captured `Cargo.lock` refuses the job before a lease is requested or anything is
+uploaded, even when the job has network access. The refusal names the package
+and source; use an HTTPS or SSH Git URL, or a path dependency. Tests:
 `transfer_bundles_twice_with_git_dependency` (`snapshot.rs`),
 `run_lockfile_source_is_commit_not_worktree`,
 `old_runner_without_capability_receives_no_dependency_chunks`,
-`cached_tip_dependency_is_offered_without_changing_snapshot`,
-`missing_tip_only_dependency_does_not_block_job`, and
+`cached_dependency_is_offered_without_changing_snapshot`, and
 `locked_git_fetch_failure_refuses_before_upload` (`git_dependencies.rs`);
-`local_git_dependency_refuses_before_requesting_a_lease` (`snapshot_detail_tests.rs`);
+`local_git_dependency_refuses_before_requesting_a_lease`
+(`snapshot_detail_tests.rs`);
 `offline_locked_git_dependency_is_fetched_and_reused` (`snapshot.rs`).
 
 7.2.1. When the runner's `hello` advertises `dependency_deltas`, `ck-motor`

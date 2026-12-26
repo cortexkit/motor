@@ -453,8 +453,6 @@ workspace's incremental directories.
   `mapped_pressure_protects_active_host_claims_and_collects_fresh_trash_garbage`
   (`crates/motor-runner/src/tests/caller_trash.rs`); see
   [job-isolation.md](job-isolation.md#38-caller-root-mapping).
-- The compile cache is evicted as a whole, and not while a fill is running;
-  single entries are never deleted.
 
 ## Retention
 

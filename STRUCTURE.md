@@ -47,7 +47,7 @@ test-vectors/exec-remote-v1/
 - `isolation.rs`, `isolation/`, `systemd.rs`, `network*.rs`, `permissions/`:
   the Linux job sandbox.
 - `cpu.rs`, `disk.rs`: vCPU claims and pinning; disk admission and cleanup.
-- `compile_cache.rs`, `remote_cache*`: local and remote compile caches and the
+- `compile_cache.rs`, `remote_cache*`: build settings, the remote compile cache and the
   remote cache gateway.
 - `source_seal.rs`, `source_seal/`: read-only tracked source on Linux.
   `source_mtimes.rs`: unchanged files keep their times between jobs on Windows

@@ -205,8 +205,7 @@ installer's build-only directories live inside the disposable chroot; only
 `/usr/local/lib/motor/cargo/bin`, `/usr/local/lib/motor/rustup`, the parity
 checker/manifest and sccache build receipts enter the image. Bun lives at
 `/usr/local/lib/motor/bun/bin` (the manifest's `tools.bun.path_by_role.tenant`),
-The job VM installs its tools under root-owned paths, not under `/home`.
-anything the image put there disappears before the runner starts. The recipe
+The job VM installs its tools under root-owned paths, not under `/home`. The recipe
 removes `/home/ubuntu` after moving the Rust toolchain out and refuses the image
 if anything remains under `/home` or `/Users`. Required packages and Git build
 dependencies come from the shared manifest in addition to the tenant OS packages.
