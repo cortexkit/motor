@@ -424,7 +424,7 @@ mod tests {
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
                 .collect();
-        let expected = locked[..2]
+        let expected: std::collections::BTreeSet<_> = locked[..2]
             .iter()
             .map(|commit| commit[..7].to_owned())
             .collect();
