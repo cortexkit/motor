@@ -506,6 +506,7 @@ fn disk_limit_note_replays_once_on_stderr_before_the_terminal() {
         FullReplay,
     }
     const BYTES: &str = "\nrunner: the job used up the disk space it may use here (96 GiB); clean target/, or build fewer targets at once\n";
+    const HIDDEN: &str = "\nrunner: the job used up the disk space it may use here (96 GiB), and a step may have failed because of that although the command ended with 0; clean target/, or build fewer targets at once\n";
     const INODES: &str = "\nrunner: the job used up the number of files it may create here (65536); clean target/, or build fewer targets at once\n";
     const STALL: &str = "\nrunner: the job waited for memory during 41% of its run; ask for more memory (linux,8c,<N>gb) or run less at once\n";
     const OOM_PREFIX: &str = "runner: out of memory: the job reached its 14181 MiB limit;";
@@ -550,7 +551,14 @@ fn disk_limit_note_replays_once_on_stderr_before_the_terminal() {
             OtherEvidence::None,
             &[BYTES][..],
         ),
-        ("success", 0, None, (0, 0), OtherEvidence::None, &[][..]),
+        (
+            "success",
+            0,
+            None,
+            (0, 0),
+            OtherEvidence::None,
+            &[HIDDEN][..],
+        ),
         (
             "memory stall",
             1 << 8,

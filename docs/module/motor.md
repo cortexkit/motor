@@ -193,7 +193,7 @@ On Windows and macOS, when another job of yours holds the checkout, the line can
 - **CPUs.** `--vcpus` reserves CPUs; the command can't use more than it reserved.
 - **Memory.** A job can ask for memory in whole GiB, unless you turn off [`/memory_sizes`](#/memory_sizes). A request no server can hold is refused before start. A job that goes over its memory is stopped and reported as killed at its own limit, so you know to ask for more next time. Size a job by its working memory: file cache is reclaimed before anything is killed. `ck motor run` ends with a line that names the most the job used, for example "used at most 4.2 of 16 GiB of memory". Asking for much more than that makes a job wait longer for a server.
 - **Timeout.** The timeout counts from the moment the command starts. When it runs out, the whole job is stopped.
-- **Disk.** There is no per-job disk quota.
+- **Disk.** The checkout and everything the job writes share one disk: 96 GiB on the build servers, where it stays for the checkout's next job, and about 68 GiB on an overflow sandbox. When it is full, programs fail with "No space left on device", and the job's last lines say so, also if the command ended with 0. The build folder is usually what fills it: build fewer targets at once, or leave out Rust's debug data with `CARGO_PROFILE_DEV_DEBUG=0`.
 
 ### Windows
 
@@ -278,7 +278,7 @@ Remote Builds doesn't ask for approval per job. Instead, these widen what a job 
 
 - **The job sandbox shares a kernel.** Inside a job's virtual machine, the sandbox is a filesystem, credential and network boundary, not a separate machine; the virtual machine is the boundary between jobs. Overflow sandboxes can be kept briefly and reused for your later jobs, so there the job sandbox is what separates one of your jobs from the next.
 - **Network means exfiltration is possible.** A job allowed to use the internet can send anything it can read, including your checkout, anywhere on the internet. Only allow network for code you trust.
-- **No per-job disk quota on Linux.** A job can fill its disk while it runs.
+- **A Linux job can fill its disk while it runs.** The disk belongs to that checkout, so other checkouts aren't affected.
 - **Direct callers are one caller.** Every `ck motor` command run by your user on one computer counts as the same caller and can read the same saved secrets. `ck motor cancel`'s check that you are in the job's checkout prevents accidents; it is not a security boundary.
 - **Any direct caller can end any job of this computer.** `ck motor cancel --any` needs no secret, so every program that runs as your user can end a job that an agent or another program started. In the shell of an agent's worker the command refuses to run, which prevents mistakes and not misuse. The caller of the job is told that `ck motor cancel --any` ended it, but not who used it.
 - **macOS runner setup.** motor's macOS runner installer turns off FileVault and makes the dedicated `motor` account log in automatically, because Apple's virtualization needs a logged-in session. Anyone with physical access to that Mac after a restart reaches that account.

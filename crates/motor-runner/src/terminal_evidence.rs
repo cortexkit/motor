@@ -152,7 +152,9 @@ enum DiskLimit {
 
 #[cfg(target_os = "linux")]
 impl DiskLimit {
-    fn detail(self, quota: Option<(u64, u64)>) -> String {
+    /// `hidden` says that the command ended with 0 all the same. A script or a
+    /// pipe can hide the failed step, so the line then has to stand out.
+    fn detail(self, quota: Option<(u64, u64)>, hidden: bool) -> String {
         let limit = match self {
             Self::Bytes(total) => {
                 let bytes = quota.map_or(total, |(bytes, _)| bytes);
@@ -165,7 +167,12 @@ impl DiskLimit {
                 format!("the number of files it may create here ({inodes})")
             }
         };
-        format!("the job used up {limit}; clean target/, or build fewer targets at once")
+        let hidden = if hidden {
+            ", and a step may have failed because of that although the command ended with 0"
+        } else {
+            ""
+        };
+        format!("the job used up {limit}{hidden}; clean target/, or build fewer targets at once")
     }
 }
 
@@ -485,9 +492,6 @@ impl Runner {
                 .exit_statuses
                 .get(&job.id)
                 .is_some_and(|exit| !exit.success());
-        if !failed {
-            return;
-        }
         let quota = if self.core.config.boat_profile {
             // XFS clamps statvfs totals to the filesystem as well as the
             // project. Name the lease limit even when it is the larger one.
@@ -499,7 +503,7 @@ impl Runner {
         } else {
             None
         };
-        self.output_terminal_note(job, &limit.detail(quota));
+        self.output_terminal_note(job, &limit.detail(quota, !failed));
     }
 
     fn output_terminal_note(&self, job: &Job, detail: &str) {
@@ -647,11 +651,11 @@ mod tests {
     fn disk_advice_names_boat_lease_limits_instead_of_clamped_volume_totals() {
         let lease = Some((81 << 29, 90_000));
         assert_eq!(
-            DiskLimit::Bytes(20 << 30).detail(lease),
+            DiskLimit::Bytes(20 << 30).detail(lease, false),
             "the job used up the disk space it may use here (40.5 GiB); clean target/, or build fewer targets at once",
         );
         assert_eq!(
-            DiskLimit::Inodes(50_000).detail(lease),
+            DiskLimit::Inodes(50_000).detail(lease, false),
             "the job used up the number of files it may create here (90000); clean target/, or build fewer targets at once",
         );
     }
