@@ -328,6 +328,11 @@ Access once in System Settings → Privacy & Security; an administrator can do
 this from their own session, and the grant survives updates signed by the same
 team.
 
+An update checks copies of the new programs before it stops the installed ones:
+their signatures, the helper's entitlement, and whether the new `motor-host`
+accepts its settings. If a check fails, the installed runner keeps running
+unchanged.
+
 The selected Volume UUID is recorded in `install.json`; updates and `--check`
 use it even when the flag is omitted. A different UUID (including adding one to
 an internal-storage installation) requires uninstalling first. Installation sets

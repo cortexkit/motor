@@ -1019,7 +1019,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(len(signed), 2)
         for call in signed:
             self.assertEqual(call.args, ("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements",
-                                         HERE / "virtualization.entitlements", self.config / "motor-macvm"))
+                                         HERE / "virtualization.entitlements", self.config / "staging/motor-macvm"))
+        self.assertEqual((self.config / "motor-macvm").read_bytes(), b"helper")
+        self.assertFalse((self.config / "staging").exists())
         self.assertEqual(install.plist_errors(plistlib.loads(self.plist.read_bytes())), [])
         argv = plistlib.loads(self.plist.read_bytes())["ProgramArguments"]
         self.assertEqual(install.metrics_settings(argv), ['https://metrics.example', 'monitor-1'])
@@ -1045,14 +1047,15 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(output.getvalue().splitlines().count("Per-job ceiling: 4 vCPU / 6144 MiB"), 2)
 
     def install_for_metrics(self, endpoint=None, host_id=None, data_volume=None, operator_account: Optional[str] = "operator",
-                            signing_team=None, job_vms=None):
+                            signing_team=None, job_vms=None, version=""):
         manifest_path = self.root / "reviewed.json"
         manifest_path.write_text(json.dumps(self.manifest))
         bundle = self.root / "bundle"
         bundle.mkdir(exist_ok=True)
         runner, helper = self.root / "runner", self.root / "helper"
-        runner.write_bytes(b"runner")
-        helper.write_bytes(b"helper")
+        runner.write_text("runner" + version)
+        helper.write_text("helper" + version)
+        self.host_binary.write_text("host" + version)
         args = SimpleNamespace(state_root=self.state, image=self.image, tool_bundle=bundle, manifest=manifest_path,
                                runner=runner, vm_helper=helper, instance="macos",
                                data_volume=data_volume, operator_account=operator_account, signing_team=signing_team,
@@ -1085,6 +1088,60 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "signing team cannot change on update"):
                 self.install_for_metrics(operator_account=None, signing_team="TEAM2")
             self.install_for_metrics(operator_account=None)
+
+    def installed_files(self):
+        return {path: path.read_bytes() for path in (self.plist, self.host_plist, *(self.config / name for name in (
+            "motor-runner", "motor-macvm", "motor-host", "host.json", "vm.toml", "toolchain.json", "install.json")))}
+
+    def test_refused_update_leaves_the_installed_programs_running(self):
+        (self.config / "install.json").unlink()
+        teams = {"motor-runner": "TEAM1", "motor-macvm": "TEAM1"}
+        entitled, accepted = [True], [True]
+
+        def command(*args):
+            if args[:4] == ("/usr/bin/sudo", "-n", "-u", "motorhost") and args[6] == "check-config" and not accepted[0]:
+                self.assertEqual(args[5].read_text(), "host 2")
+                raise subprocess.CalledProcessError(1, args)
+            return self.command(*args)
+
+        def no_team():
+            teams["motor-runner"] = None
+
+        def no_entitlement():
+            teams["motor-runner"] = "TEAM1"
+            entitled[0] = False
+
+        def unusable_settings():
+            entitled[0] = True
+            accepted[0] = False
+
+        with patch.object(install, "team_identifier", side_effect=lambda binary: teams[Path(binary).name]), \
+                patch.object(install, "entitlement", side_effect=lambda binary: entitled[0]), \
+                patch.object(install, "run", side_effect=command):
+            self.install_for_metrics(signing_team="TEAM1")
+            before = self.installed_files()
+            for refuse, error in ((no_team, ValueError), (no_entitlement, ValueError),
+                                  (unusable_settings, subprocess.CalledProcessError)):
+                refuse()
+                with self.subTest(refuse=refuse.__name__), patch.object(install, "stop_jobs") as stop, \
+                        patch.object(install.hosted, "stop") as stop_host:
+                    with self.assertRaises(error):
+                        self.install_for_metrics(operator_account=None, version=" 2")
+                    stop.assert_not_called()
+                    stop_host.assert_not_called()
+                    self.assertEqual(self.installed_files(), before)
+                    self.assertFalse((self.config / "staging").exists())
+
+    def test_accepted_update_replaces_the_programs_only_after_stopping_the_old_ones(self):
+        self.install_for_metrics()
+        installed = [self.config / name for name in ("motor-runner", "motor-macvm", "motor-host")]
+        at_stop = []
+        with patch.object(install, "stop_jobs", side_effect=lambda account: at_stop.extend(p.read_text() for p in installed)):
+            self.install_for_metrics(version=" 2")
+        self.assertEqual(at_stop, ["runner", "helper", "host"])
+        self.assertEqual([p.read_text() for p in installed], ["runner 2", "helper 2", "host 2"])
+        for path in installed:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
 
     def test_reinstall_without_metrics_flags_keeps_installed_pair(self):
         installed = plistlib.loads(self.plist.read_bytes())

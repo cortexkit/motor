@@ -154,20 +154,26 @@ def key_paths(config):
     return [Path(config[field]) for field in ("host_signing_key", "private_key", "certificate")]
 
 
-def install(root, source, runner, config, run, private_write):
-    trusted_directory(root, create=True)
+def stage(staging, source, config, run, private_write):
+    """Have the new motor-host check its new settings while the installed one still runs."""
     host, group = create_account(run)
+    binary, path = staging / "motor-host", staging / "host.json"
+    private_write(binary, source.read_bytes())
+    binary.chmod(0o755)
+    private_write(path, (json.dumps(config, indent=2) + "\n").encode())
+    path.chmod(0o644)
+    run("/usr/bin/sudo", "-n", "-u", ACCOUNT, "--", binary, "check-config", path)
+    return host, group
+
+
+def install(root, staging, host, group, runner, config, run, private_write):
     stop(run)
     owned_directory(channels(root), runner.pw_uid, group, 0o750)
     owned_directory(Path(config["storage"]), host.pw_uid, host.pw_gid, 0o700)
     binary, path = root / "motor-host", root / "host.json"
-    if source.resolve() != binary.resolve():
-        private_write(binary, source.read_bytes())
-    binary.chmod(0o755)
-    private_write(path, (json.dumps(config, indent=2) + "\n").encode())
-    path.chmod(0o644)
+    os.replace(staging / "motor-host", binary)
+    os.replace(staging / "host.json", path)
     as_host = ("/usr/bin/sudo", "-n", "-u", ACCOUNT, "--", binary)
-    run(*as_host, "check-config", path)
     present = [os.path.lexists(key) for key in key_paths(config)]
     if all(present):
         registration = run(*as_host, "show-enrollment", path, "--endpoint", config["listen"])

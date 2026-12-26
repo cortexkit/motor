@@ -43,6 +43,7 @@ END = "# END motor macos runner"
 FLOOR = 20 * 1024 ** 3
 DEFAULT_JOB_VMS = 2
 ENTITLEMENT = "com.apple.security.virtualization"
+PROGRAMS = ("motor-runner", "motor-macvm")
 HOLD_DIRECTORY = Path("/Users/Shared/motor-macos-hold")
 GRANT_DIRECTORY = Path("/Users/Shared/motor-macos-grant")
 
@@ -736,6 +737,33 @@ def configure_hold_directories(runner_account):
             os.close(descriptor)
 
 
+def stage_programs(args, staging):
+    """Copy the new runner and VM helper into `staging`, and refuse unusable ones."""
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir()
+    # The motorhost account runs its own staged program from here.
+    staging.chmod(0o755)
+    for name, source in zip(PROGRAMS, (args.runner, args.vm_helper)):
+        shutil.copyfile(source, staging / name)
+        (staging / name).chmod(0o755)
+    if args.signing_team:
+        # macOS ties privacy approvals, such as access to the external data
+        # volume, to the program's signature. Binaries signed by one team keep
+        # that approval across updates; an ad-hoc signature changes on every
+        # build and asks again at the screen. So keep the team signature and
+        # refuse binaries that lack it rather than re-signing them ad hoc.
+        for name in PROGRAMS:
+            team = team_identifier(staging / name)
+            if team != args.signing_team:
+                raise ValueError(name + " must be signed by team " + args.signing_team + ", not " + str(team))
+    else:
+        # Sign the copy that gets installed, on updates as well as the first install.
+        run("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", HERE / "virtualization.entitlements", staging / "motor-macvm")
+    if not entitlement(staging / "motor-macvm"):
+        raise ValueError("signed helper lacks virtualization entitlement")
+
+
 def install(args, manifest):
     pinlock.require_ready(manifest)
     require_filevault_off()
@@ -776,27 +804,18 @@ def install(args, manifest):
     args.state_root.mkdir(parents=True, exist_ok=True)
     os.chown(args.state_root, account.pw_uid, account.pw_gid)
     args.state_root.chmod(0o700)
+    # Every check that can refuse the new programs runs on copies beside the
+    # installed ones. A refused update then leaves the runner working as it was.
+    staging = CONFIG / "staging"
+    try:
+        stage_programs(args, staging)
+        host, host_group = hosted.stage(staging, args.motor_host, host_config, run, private_write)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     stop_jobs(account)
-    for name, source in (("motor-runner", args.runner), ("motor-macvm", args.vm_helper)):
-        destination = CONFIG / name
-        if source.resolve() != destination.resolve():
-            shutil.copyfile(source, destination)
-        destination.chmod(0o755)
-    if args.signing_team:
-        # macOS ties privacy approvals, such as access to the external data
-        # volume, to the program's signature. Binaries signed by one team keep
-        # that approval across updates; an ad-hoc signature changes on every
-        # build and asks again at the screen. So keep the team signature and
-        # refuse binaries that lack it rather than re-signing them ad hoc.
-        for name in ("motor-runner", "motor-macvm"):
-            team = team_identifier(CONFIG / name)
-            if team != args.signing_team:
-                raise ValueError(name + " must be signed by team " + args.signing_team + ", not " + str(team))
-    else:
-        # Re-sign the actual installed VM creator on updates as well as first install.
-        run("/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", HERE / "virtualization.entitlements", CONFIG / "motor-macvm")
-    if not entitlement(CONFIG / "motor-macvm"):
-        raise ValueError("signed helper lacks virtualization entitlement")
+    for name in PROGRAMS:
+        os.replace(staging / name, CONFIG / name)
     tools = args.state_root / "tools"
     if tools.exists():
         shutil.rmtree(tools)
@@ -828,7 +847,7 @@ def install(args, manifest):
     login_changed = configure_login(account)
     if login_changed:
         print("Restart required: the auto-login user changed to motor. The installer will not restart the host.")
-    host_uid, registration = hosted.install(CONFIG, args.motor_host, account, host_config, run, private_write)
+    host_uid, registration = hosted.install(CONFIG, staging, host, host_group, account, host_config, run, private_write)
     private_write(PLIST, plistlib.dumps(agent(CONFIG / "motor-runner", args.state_root, args.instance, CONFIG / "vm.toml",
                                             *current_metrics, data_volume=args.data_volume, tenant_host_uid=host_uid)))
     os.chown(PLIST, 0, 0)
@@ -841,6 +860,7 @@ def install(args, manifest):
     else:
         print("motor has no Aqua login session; restart for auto-login to start the LaunchAgent.")
     run("/bin/launchctl", "bootstrap", "system", hosted.PLIST)
+    shutil.rmtree(staging)
     print(registration)
     print("Per-job ceiling: 4 vCPU / 6144 MiB")
     print("Installed VM runner. Run --check after launchd creates the socket; no VM qualification is implied.")
