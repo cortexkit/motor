@@ -67,7 +67,7 @@ pub(super) fn restrict_directories(
         masks.entry(acl).or_default().push(path);
     }
     let foreign: Vec<_> = tree.foreign.iter().map(PathBuf::as_path).collect();
-    in_batches(&foreign, |paths| super::grant_paths(paths))?;
+    in_batches(&foreign, super::grant_paths)?;
     in_batches(&ownership, |paths| {
         checked(
             crate::privilege::command("/usr/bin/chown")
@@ -107,8 +107,8 @@ pub(super) fn restrict_directories(
     Ok(())
 }
 
-fn in_batches(paths: &[&Path], mut work: impl FnMut(&[&Path]) -> io::Result<()>) -> io::Result<()> {
-    paths.chunks(BATCH).try_for_each(|paths| work(paths))
+fn in_batches(paths: &[&Path], work: impl FnMut(&[&Path]) -> io::Result<()>) -> io::Result<()> {
+    paths.chunks(BATCH).try_for_each(work)
 }
 
 /// Whether a directory's mode already is what `directory_acl` would make it:
@@ -250,6 +250,15 @@ mod tests {
         let root = scratch.join("target");
         fs::create_dir_all(root.join("debug/deps")).unwrap();
         fs::write(root.join("debug/deps/artifact"), "built").unwrap();
+        // New directories can take over an access list from the scratch folder.
+        match std::process::Command::new("setfacl")
+            .args(["-R", "-b", "-k"])
+            .arg(&root)
+            .status()
+        {
+            Ok(status) => assert!(status.success()),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        }
         for path in ["", "debug", "debug/deps"] {
             fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
         }

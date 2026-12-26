@@ -571,7 +571,7 @@ impl Trees {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub fn dependency_routes(
         &self,
         dependencies: &[GitDependency],
