@@ -954,7 +954,8 @@ const LEASE_TIMEOUT_S: std::ops::RangeInclusive<u64> = 10..=21600;
 pub(crate) const BOAT_MAX_TIMEOUT_S: u64 = 7200;
 const LEASE_VCPUS: std::ops::RangeInclusive<u32> = 1..=64;
 const FIXED_VM_VCPUS: u32 = 4;
-const MACOS_MEMORY_MIB: u64 = 6144;
+/// The macOS job VM has one size, so a lease always asks for exactly that.
+const MACOS_MEMORY_MIB: u64 = motor_protocol::macos_vm::MEMORY_MIB;
 /// The smallest and the largest memory a Windows job VM can be installed with.
 const WINDOWS_MEMORY_MIB: std::ops::RangeInclusive<u64> = 8192..=16384;
 
