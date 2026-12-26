@@ -153,10 +153,13 @@ Explicit repository routes still take precedence. Gates have a 4-hour
 queue budget; `no_host_fits` returns a typed refusal rather than sending the job
 to a direct runner.
 Hosted Linux jobs from one checkout run on up to four server-side copies of the
-checkout and wait for a checkout copy only when all four are busy. Waiting for
+checkout and wait for a checkout copy only when all four are busy. macOS and
+Windows jobs of the same checkout don't count, because their machines keep only
+one copy. Waiting for
 the broker to report that a busy checkout copy is free again does not spend the
 job's queue-wait budget, whether the limit is explicit or the 4-hour default.
 Tests: `fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark`,
+`macos_and_windows_jobs_keep_the_first_hash_and_take_no_linux_copy`,
 `fleet_gate_allow_spill_keeps_gate_priority_and_respects_network_veto`,
 `linux_exec_refusals_and_followups_never_reach_a_direct_runner`.
 

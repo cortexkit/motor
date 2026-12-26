@@ -20,12 +20,18 @@ pub(crate) fn workspace_hashes(salt: &[u8; 32], path: &str) -> Hashes {
     DOMAINS.map(|domain| crate::hosted::keyed_hash(salt, domain, path))
 }
 
+/// Only the Linux servers keep several copies of a checkout. A macOS or Windows
+/// machine has one, under the first hash, and says nothing about theirs.
+fn has_copies(body: &LeaseRequest) -> bool {
+    body.platform == "linux-x64"
+}
+
 fn occupied_copy(job: &Job, workspace_key: &str) -> Option<usize> {
     let hosted = job.hosted.as_ref()?;
     // The body marks assignment even when the copy is implicit, including
     // jobs written by older clients. A route without a body has no copy yet.
     if job.workspace_key.as_deref() != Some(workspace_key)
-        || hosted.lease_request.is_none()
+        || !hosted.lease_request.as_ref().is_some_and(has_copies)
         || job.local_terminal.is_some()
         || job.remote_terminal.is_some()
         || hosted.terminal.is_some()
@@ -61,7 +67,11 @@ impl Storage {
                         counts[copy] += 1;
                     }
                 }
-                let (index, _) = counts.iter().enumerate().min_by_key(|(_, n)| *n).unwrap();
+                let index = if has_copies(body) {
+                    (0..counts.len()).min_by_key(|&copy| counts[copy]).unwrap()
+                } else {
+                    0
+                };
                 let copy = u8::try_from(index + 1).expect("checkout copy fits in a byte");
                 // Persist the body and its copy together before a lease can be
                 // sent. A concurrent submission sees this assignment under

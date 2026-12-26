@@ -25,6 +25,10 @@ pub(crate) fn lease_body(id: Uuid) -> LeaseRequest {
 }
 
 fn assign(storage: &Storage, checkout: &str, expected: Option<u8>) -> Uuid {
+    assign_on(storage, "linux-x64", checkout, expected)
+}
+
+fn assign_on(storage: &Storage, platform: &str, checkout: &str, expected: Option<u8>) -> Uuid {
     let id = Uuid::now_v7();
     storage.create(id, 30, None, None, false).unwrap();
     storage
@@ -32,6 +36,7 @@ fn assign(storage: &Storage, checkout: &str, expected: Option<u8>) -> Uuid {
         .unwrap();
     let hashes = workspace_hashes(&[4; 32], checkout);
     let mut body = lease_body(id);
+    body.platform = platform.into();
     storage
         .assign_checkout_copy(id, checkout, hashes.clone(), &mut body)
         .unwrap();
@@ -95,6 +100,21 @@ fn checkout_copies_choose_lowest_least_loaded_and_free_at_terminal() {
     assert_eq!(rows[0]["checkout_copy"], 2);
     assert_eq!(rows[1]["job_id"], first.to_string());
     assert!(rows[1].get("checkout_copy").is_none());
+}
+
+#[test]
+fn macos_and_windows_jobs_keep_the_first_hash_and_take_no_linux_copy() {
+    let scratch = ScratchDir::new("checkout-copies-platforms");
+    let storage = Storage::open(&scratch.join("state")).unwrap();
+    let checkout = scratch.path().to_str().unwrap();
+    assign_on(&storage, "macos-arm64", checkout, None);
+    assign_on(&storage, "windows-x64", checkout, None);
+    // The first Linux job still gets the copy that its last one left warm.
+    assign(&storage, checkout, None);
+    assign(&storage, checkout, Some(2));
+    assign_on(&storage, "macos-arm64", checkout, None);
+    assign_on(&storage, "windows-x64", checkout, None);
+    assign(&storage, checkout, Some(3));
 }
 
 #[test]
