@@ -237,7 +237,8 @@ impl Job {
     /// of ending it. The terminal must prove that nothing started. A restart of
     /// ck-motor cut the upload itself, so it always recovers. An upload cut
     /// while ck-motor kept running recovers a limited number of times, within
-    /// the queue-wait budget. A cancelled job never goes back to the queue.
+    /// the queue-wait budget, which what the job waited on that server also
+    /// spends. A cancelled job never goes back to the queue.
     pub(crate) fn rebooks_cut_upload(&self, terminal: &TerminalRecord, now: u64) -> bool {
         let Some(route) = self
             .hosted_route_ref()
@@ -254,10 +255,24 @@ impl Job {
         let Some(resume) = &self.resume else {
             return false;
         };
+        let in_time = match route.queue_budget {
+            Some(budget) => budget.left_ms(self.queue_wait_limit_s, now) > terminal.queue_wait_ms,
+            None => resume["submitted_at_ms"].as_u64().is_some_and(|submitted| {
+                now.saturating_sub(submitted) < self.queue_wait_limit_s.saturating_mul(1000)
+            }),
+        };
         route.upload_rebooks.unwrap_or(0) < MAX_UPLOAD_REBOOKS
             && !resume["capture"].is_null()
-            && resume["submitted_at_ms"].as_u64().is_some_and(|submitted| {
-                now.saturating_sub(submitted) < self.queue_wait_limit_s.saturating_mul(1000)
+            && in_time
+    }
+    /// How long the job may wait on the server it has: what its Run said.
+    pub(crate) fn server_queue_wait_s(&self) -> u64 {
+        self.hosted_route_ref()
+            .and_then(|route| route.queue_budget)
+            .map_or(self.queue_wait_limit_s, |budget| {
+                budget
+                    .left_ms(self.queue_wait_limit_s, now_ms())
+                    .div_ceil(1000)
             })
     }
     /// Whether this job still waits or runs, as far as the store knows.
@@ -1143,10 +1158,18 @@ impl Storage {
     }
     /// Saves the proof that this job's upload was cut before the command
     /// started, so a crash before the new booking still recovers the job.
-    pub(crate) fn save_interrupted_upload(&self, id: Uuid) -> io::Result<()> {
+    /// `queue_wait_ms` is what the job waited on that server for its turn.
+    pub(crate) fn save_interrupted_upload(&self, id: Uuid, queue_wait_ms: u64) -> io::Result<()> {
         self.update(|state| {
             let job = Arc::make_mut(state.jobs.get_mut(&id).expect("recovered job exists"));
             if !job.interrupted_upload() {
+                if let Some(budget) = job
+                    .hosted
+                    .as_mut()
+                    .and_then(|route| route.queue_budget.as_mut())
+                {
+                    budget.spend(queue_wait_ms);
+                }
                 if let Some(route) = job
                     .hosted
                     .as_mut()

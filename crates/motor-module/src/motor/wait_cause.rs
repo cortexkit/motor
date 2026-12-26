@@ -75,6 +75,15 @@ impl WaitCause {
         matches!(self, Self::Capacity | Self::Memory | Self::ProjectFirst)
     }
 
+    /// Whether an earlier job on the checkout or on a sibling of it is in the way.
+    /// Such a wait spends none of the job's queue-wait limit.
+    pub(crate) fn is_checkout(self) -> bool {
+        matches!(
+            self,
+            Self::Checkout | Self::SiblingCheckout | Self::CheckoutDisk
+        )
+    }
+
     /// Whether this says more to a caller than that the job is placed again
     /// after a restart or a cut upload.
     pub(crate) fn outweighs_notice(self) -> bool {

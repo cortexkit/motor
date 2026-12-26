@@ -176,7 +176,8 @@ async fn a_new_job_is_stored_complete_and_once_before_its_work_starts() {
     let saved: crate::storage::Job =
         serde_json::from_value(saved["jobs"][id.to_string()].clone()).unwrap();
     assert_eq!(saved.submission.unwrap().key, KEY);
-    assert!(saved.hosted.unwrap().fleet_routed);
+    let hosted = saved.hosted.unwrap();
+    assert!(hosted.fleet_routed && hosted.queue_budget.is_some());
     assert_eq!(saved.resume.unwrap()["request"]["command"], "exit 7");
     assert_eq!(saved.return_requested.unwrap(), ["./out"]);
     assert_eq!(

@@ -467,6 +467,139 @@ async fn fleet_workspace_busy_preserves_capacity_budget_across_rebooking() {
     assert_eq!(h.runs.load(Ordering::SeqCst), 0);
 }
 
+/// The queue-wait limits of the `Run` frames sent so far.
+fn run_limits(h: &Harness) -> Vec<u64> {
+    let frames = h.frames.lock().unwrap();
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Run(run) => Some(run.queue_wait_limit_s),
+            _ => None,
+        })
+        .collect()
+}
+
+fn full_reply(retry_after: &'static str) -> (u16, serde_json::Value, &'static str) {
+    (503, serde_json::json!({"error":"no_capacity"}), retry_after)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_granted_server_gets_only_what_is_left_of_the_queue_limit() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies
+        .lock()
+        .unwrap()
+        .extend([busy_reply(), busy_reply(), full_reply("4")]);
+    let (scratch, repo) = committed_repo();
+    let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let motor = test_motor(config(&h), &scratch.0.join("state"), ssh).unwrap();
+    let mut run_request = request(&repo);
+    run_request.queue_wait_limit_s = Some(5);
+    let job = tokio::spawn(records(motor.run(run_request).unwrap()));
+    let gives_up_at_ms = || {
+        let builds = motor.builds(&Default::default()).builds;
+        assert_eq!(builds.len(), 1);
+        builds[0].gives_up_at_ms
+    };
+    for (replies, retry_ms) in [(1, 10_000), (2, 10_000), (3, 4_000)] {
+        until_retry_wait(&waits, replies).await;
+        if replies < 3 {
+            assert_eq!(gives_up_at_ms(), None, "the clock stands still");
+        } else {
+            let end = gives_up_at_ms().expect("the clock runs");
+            assert!(end <= crate::storage::now_ms() + 5_000);
+        }
+        no_request_until(&h, retry_ms).await;
+    }
+    assert_eq!(
+        terminal_without_more_time(job).await.outcome,
+        Outcome::Exit { code: 23 }
+    );
+    assert_eq!(run_limits(&h), [1]);
+    motor.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_booking_continues_the_queue_limit_of_the_first() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::RefuseFirstRun("runner_full")).await;
+    let (scratch, repo) = committed_repo();
+    let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let motor = test_motor(config(&h), &scratch.0.join("state"), ssh).unwrap();
+    let mut run_request = request(&repo);
+    run_request.queue_wait_limit_s = Some(5);
+    let stream = motor.run(run_request).unwrap();
+    let id = stream.job_id;
+    let job = tokio::spawn(records(stream));
+    until("persisted capacity re-book", || {
+        motor.hosted_state(id).unwrap().runner_id(id) != id
+    })
+    .await;
+    h.lease_replies
+        .lock()
+        .unwrap()
+        .extend([busy_reply(), full_reply("2")]);
+    // Two seconds before it asks again, ten for the checkout, two for room.
+    no_request_until(&h, 2_000).await;
+    until_retry_wait(&waits, 1).await;
+    no_request_until(&h, 10_000).await;
+    until_retry_wait(&waits, 2).await;
+    no_request_until(&h, 2_000).await;
+    assert_eq!(
+        terminal_without_more_time(job).await.outcome,
+        Outcome::Exit { code: 23 }
+    );
+    assert_eq!(run_limits(&h), [5, 1]);
+    motor.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_continues_the_queue_limit_without_the_checkout_wait() {
+    let _clock = HeldClock::new();
+    let waits = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(waits.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies
+        .lock()
+        .unwrap()
+        .extend([full_reply("2"), busy_reply()]);
+    let (scratch, repo) = committed_repo();
+    let root = scratch.0.join("state");
+    let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
+    let before = test_motor(config(&h), &root, ssh.clone()).unwrap();
+    let mut run_request = request(&repo);
+    run_request.queue_wait_limit_s = Some(5);
+    let stream = before.run(run_request).unwrap();
+    let id = stream.job_id;
+    until_retry_wait(&waits, 1).await;
+    no_request_until(&h, 2_000).await;
+    until_retry_wait(&waits, 2).await;
+    // As if the job had been submitted long ago and waited for its checkout.
+    let mut resume = before.storage.job(id).unwrap().resume.unwrap();
+    resume["submitted_at_ms"] = crate::storage::now_ms().saturating_sub(60_000).into();
+    before.storage.save_resume(id, Some(resume)).unwrap();
+    drop(stream);
+    before.close().await;
+
+    h.lease_replies.lock().unwrap().push_back(full_reply("2"));
+    let after = test_motor(config(&h), &root, ssh).unwrap();
+    after.resume_finishes().await;
+    let job = tokio::spawn(records(after.attach(AttachRequest::new(id, 0)).unwrap()));
+    until_retry_wait(&waits, 3).await;
+    no_request_until(&h, 2_000).await;
+    assert_eq!(
+        terminal_without_more_time(job).await.outcome,
+        Outcome::Exit { code: 23 }
+    );
+    assert_eq!(run_limits(&h), [1]);
+    after.close().await;
+}
+
 /// Broker capacity waits before or after a host refusal share one queue budget.
 /// The host refusal adds a two-second re-book wait, while fresh-lease broker
 /// refusals still honor their exact two- and three-second Retry-After values.

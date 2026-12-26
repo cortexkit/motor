@@ -1214,7 +1214,7 @@ async fn rollback_ignores_restart_request_and_upload_interruption_marker() {
             })),
         )
         .unwrap();
-    storage.save_interrupted_upload(id).unwrap();
+    storage.save_interrupted_upload(id, 0).unwrap();
     storage.shutdown().unwrap();
     drop(storage);
     let disk: Value = serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();

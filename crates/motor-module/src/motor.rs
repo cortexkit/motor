@@ -567,6 +567,7 @@ impl Motor {
             (self.test_fixture_direct_route && !fleet).then(|| self.config.runner_instance.clone());
         let mut route = crate::HostedJobState::new(&self.config);
         route.hosted_no_fallback = true;
+        route.queue_budget = Some(Default::default());
         let mut pinned = false;
         let route = if wsl_refusal.is_none() && hosted_test {
             route.hosted_test = true;
@@ -1246,9 +1247,7 @@ impl Motor {
         progress: &progress::Reporter,
     ) -> io::Result<bool> {
         let (mut request, returns) = submission;
-        let resume_deadline = resume_placement.map(|saved| saved.deadline);
-        let expired_probe = resume_placement.is_some_and(|saved| saved.probe);
-        let mut try_recovery_probe = expired_probe;
+        let mut try_recovery_probe = resume_placement.is_some_and(|saved| saved.probe);
         // Routing back to the build server can change the stored queue budget.
         // Use the remaining budget saved with that routing decision.
         let wait = match self.storage.job(id) {
@@ -1273,7 +1272,7 @@ impl Motor {
         };
         let mut caller_placement = None;
         // A fresh broker booking still belongs to the same submission.
-        let mut hosted_deadline = resume_deadline;
+        let mut budget = resume_placement.map(|saved| saved.budget);
         let (admission, channel, upload) = loop {
             let state = self.hosted_state(id);
             let runner_full_rebook = state.as_ref().is_some_and(|s| s.runner_full_rebook);
@@ -1291,7 +1290,7 @@ impl Motor {
                         &request,
                         &self.storage,
                         caller,
-                        &mut hosted_deadline,
+                        &mut budget,
                         std::mem::take(&mut try_recovery_probe),
                     )
                     .await
@@ -1326,8 +1325,7 @@ impl Motor {
                         // A retry after an interrupted upload also spends the
                         // original queue budget, even in a fresh process.
                         if resume_placement.is_some_and(|saved| !saved.only_waiting)
-                            && hosted_deadline
-                                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                            && budget.is_some_and(|budget| budget.is_spent())
                         {
                             return self
                                 .restart_wait_expired(
@@ -1595,44 +1593,9 @@ impl Motor {
                         .map(|_| false);
                 }
             };
-            let wire_wait = if let Some(deadline) = resume_deadline.and(hosted_deadline) {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() && !expired_probe {
-                    drop(channel);
-                    return self
-                        .restart_wait_expired(
-                            id,
-                            client
-                                .as_ref()
-                                .and_then(|client| client.queue_wait_expiry_detail(None)),
-                            tx,
-                        )
-                        .await
-                        .map(|_| false);
-                }
-                (remaining.as_millis().div_ceil(1000) as u64).min(wait)
-            } else if let Some(deadline) = hosted_deadline.filter(|_| runner_full_rebook) {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    drop(channel);
-                    let client = client.as_ref().expect("hosted capacity retry");
-                    let error = client.wait_expired(crate::hosted::Error::HostFull);
-                    return self
-                        .refused_with_retry(
-                            id,
-                            client.refusal_reason(error),
-                            Some(hash),
-                            Some(client.refusal_detail(error, error.detail())),
-                            error.retry_after_ms(),
-                            tx,
-                        )
-                        .await
-                        .map(|_| false);
-                }
-                (remaining.as_millis().div_ceil(1000) as u64).min(wait)
-            } else {
-                wait
-            };
+            // Even a job that has waited its whole limit gets the start its server
+            // offers at once: it was granted this server within the limit.
+            let wire_wait = budget.map_or(wait, |budget| budget.left_s());
             let run = Run {
                 return_chunked: returns.return_chunked && !returns.return_paths.is_empty(),
                 return_paths: returns.return_paths,
@@ -1675,7 +1638,7 @@ impl Motor {
             // A cancellation recorded while the lease was provisioning belongs to
             // the destination job too, including a newly minted resubmission ID.
             // Install the cancellation marker before Run so an empty upload cannot race it.
-            let cancel_wins = resume_deadline.is_some() || runner_full_rebook;
+            let cancel_wins = resume_placement.is_some() || runner_full_rebook;
             if !cancel_wins && self.pending(id) {
                 match self
                     .send_cancel(id)
@@ -1726,6 +1689,11 @@ impl Motor {
                 return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
             }
             let runner_id = run.job_id;
+            if let Some(budget) = &mut budget {
+                // A server that turns Run away as full kept the job waiting for
+                // room until then. One that accepts it counts for itself.
+                budget.run();
+            }
             if let Err(error) = channel.send(Frame::Run(run)).await {
                 self.log_hosted_failure(id, "run_send", &error);
                 drop(channel);
@@ -1748,7 +1716,11 @@ impl Motor {
                 drop(channel);
                 let state = self.hosted_state(id).expect("hosted Run has a booking");
                 self.hosted_client(state)
-                    .rebook_after_runner_full(id, &self.storage)
+                    .rebook_after_runner_full(
+                        id,
+                        &self.storage,
+                        budget.map(|budget| budget.saved()),
+                    )
                     .map_err(|error| io::Error::other(error.detail()))?;
                 continue;
             }
@@ -2653,7 +2625,7 @@ impl Motor {
         let wait = self
             .storage
             .job(id)
-            .map(|j| j.queue_wait_limit_s)
+            .map(|j| j.server_queue_wait_s())
             .unwrap_or(30 * 60);
         let mut backoff = 1;
         let mut withdraw_sent = false;

@@ -192,6 +192,21 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   budget. If the budget runs out with capacity as the final cause, `ck-motor`
   reports `refused_before_start` / `queue_wait_exceeded`, the same reason as
   for an expired wait in a machine's queue.
+- The limit covers all waits for capacity together. `ck-motor` stores what a job
+  has spent whenever its clock starts or stops, so another booking or a restart
+  of `ck-motor` continues it. The clock stands still while the broker reports a
+  busy checkout, and stops when a server is granted. That server gets only the
+  seconds that are left, also when there are none: then the job starts only if it
+  can start at once. `ck motor list` shows the same end, and none while the clock
+  stands still. For a job stored by an older `ck-motor`, all the time since its
+  submission counts after a restart. When nothing is left after a restart, a job
+  that was never sent still asks the broker once. Tests:
+  `a_granted_server_gets_only_what_is_left_of_the_queue_limit`,
+  `another_booking_continues_the_queue_limit_of_the_first`,
+  `a_restart_continues_the_queue_limit_without_the_checkout_wait`
+  (`crates/motor-module/src/motor/fleet_capacity_tests.rs`),
+  `expired_hosted_restart_probes_and_waits_for_a_busy_checkout`
+  (`crates/motor-module/src/motor/restart.rs`).
 - While a macOS or Windows job waits at the broker, its wait text names the
   builds ahead of it and the end of a reservation that keeps every suitable
   server busy, when the broker reports them. Neither affects the queue-wait

@@ -468,17 +468,17 @@ JOB            STATE           PLATFORM  PROJECT  FOR     LIMIT  FOLDER         
 - **PROJECT** and **FOLDER:** the name of the repository's folder, and the checkout the job came from.
 - **FOR:** how long the job has been in that state. A waiting job counts from when it was asked for.
 - **LIMIT:** how long its command may run.
-- **REASON:** why a waiting job waits, and when it gives up if no server becomes free. A job through your agent's `runon` waits as long as its `timeout`, at least one and at most six hours, and four hours without a `timeout`. For `ck motor run` it's `--queue-wait`.
+- **REASON:** why a waiting job waits, and when it gives up if no server becomes free. While it waits for an earlier job on its own checkout, its waiting time stands still and no end is shown. A job through your agent's `runon` waits as long as its `timeout`, at least one and at most six hours, and four hours without a `timeout`. For `ck motor run` it's `--queue-wait`.
 
 The list never shows a job's command, output or environment, and it says nothing about servers or how many jobs wait elsewhere. When there is nothing to show, it prints `No builds are waiting or running.`
 
 `--json` prints one object instead, with every job in `builds`:
 
 ```json
-{"builds":[{"job_id":"01a2a1b4-0011-7000-8000-000000000002","state":"waiting","platform":"macos","project":"my-lib","folder":"/home/me/work/my-lib","asked_at_ms":1798000000000,"since_ms":1798000000000,"time_limit_s":3600,"first":true,"reason":"waiting for a free macOS server"}]}
+{"builds":[{"job_id":"01a2a1b4-0011-7000-8000-000000000002","state":"waiting","platform":"macos","project":"my-lib","folder":"/home/me/work/my-lib","asked_at_ms":1798000000000,"since_ms":1798000000000,"time_limit_s":3600,"first":true,"reason":"waiting for a free macOS server","gives_up_at_ms":1798014400000}]}
 ```
 
-`folder` is the full path. `asked_at_ms` and `since_ms` are Unix times in milliseconds: when the job was asked for, and when its state began. A value that isn't known is `null`, and `reason` is `null` unless the job waits. An empty list is `{"builds":[]}`.
+`folder` is the full path. `asked_at_ms` and `since_ms` are Unix times in milliseconds: when the job was asked for, and when its state began. A value that isn't known is `null`, and `reason` is `null` unless the job waits. `gives_up_at_ms` is when a waiting job gives up, or `null` while its waiting time stands still. An empty list is `{"builds":[]}`.
 
 Exit status 0 means the list was printed, also when it is empty; 200 means Remote Builds couldn't answer, with the reason on stderr; 204 means bad arguments.
 

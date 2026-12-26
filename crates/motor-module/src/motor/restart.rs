@@ -1,4 +1,5 @@
 use super::*;
+use crate::hosted::queue_budget::QueueBudget;
 use tokio::time::Instant;
 
 pub(super) const NOTICE: &str = "resuming after a Remote Builds restart";
@@ -56,7 +57,7 @@ pub(super) struct Restored {
 
 #[derive(Clone, Copy)]
 pub(super) struct PlacementBudget {
-    pub deadline: Instant,
+    pub budget: QueueBudget,
     pub probe: bool,
     pub only_waiting: bool,
 }
@@ -233,7 +234,8 @@ impl Motor {
             self.restart_submission(id)
                 .ok_or_else(|| io::Error::other("upload recovery already owns this job"))?
         };
-        self.storage.save_interrupted_upload(id)?;
+        self.storage
+            .save_interrupted_upload(id, terminal.queue_wait_ms)?;
         if self.storage.job(id).is_some_and(|job| job.resume.is_none()) {
             let mut cause = "ck-motor restarted before this job's upload finished; the command never started; the saved run request is missing".to_owned();
             if let Some(detail) = &terminal.refusal_detail {
@@ -350,12 +352,20 @@ impl Motor {
                 .restart_refusal(id, "the saved run request is unreadable", tx)
                 .await;
         };
-        let remaining = job
-            .queue_wait_limit_s
-            .saturating_mul(1000)
-            .saturating_sub(crate::storage::now_ms().saturating_sub(submitted_at_ms));
-        // A checkout wait does not spend the queue budget, but its duration is
-        // not saved. Ask the broker before expiring an unsent hosted job.
+        let now = crate::storage::now_ms();
+        let limit_ms = job.queue_wait_limit_s.saturating_mul(1000);
+        // An older ck-motor didn't save what the job spent of its limit. All the
+        // time since its submission counts then, a wait for its checkout too.
+        let remaining = hosted
+            .as_ref()
+            .and_then(|route| route.queue_budget)
+            .map_or_else(
+                || limit_ms.saturating_sub(now.saturating_sub(submitted_at_ms)),
+                |budget| budget.left_ms(job.queue_wait_limit_s, now),
+            );
+        // Ask the broker once before giving up on a hosted job that was never
+        // sent: that count can be too high, and nobody asked for a server for the
+        // job while ck-motor was stopped.
         let probe = remaining == 0
             && hosted
                 .as_ref()
@@ -363,11 +373,15 @@ impl Motor {
         if remaining == 0 && !probe {
             return self.restart_wait_expired(id, None, tx).await;
         }
-        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(remaining)) else {
+        if Instant::now()
+            .checked_add(Duration::from_millis(limit_ms))
+            .is_none()
+        {
             return self
                 .restart_refusal(id, "the saved queue-wait deadline is out of range", tx)
                 .await;
-        };
+        }
+        let budget = QueueBudget::new(job.queue_wait_limit_s, limit_ms - remaining);
         let Some(capture) = capture else {
             return self
                 .restart_refusal(id, "the saved snapshot is missing", tx)
@@ -407,7 +421,7 @@ impl Motor {
                 return self.restart_refusal(id, &detail, tx).await;
             }
         };
-        if self.pending(id) || (!probe && Instant::now() >= deadline) {
+        if self.pending(id) {
             return self.restart_wait_expired(id, None, tx).await;
         }
         if let Some(state) = hosted {
@@ -415,7 +429,7 @@ impl Motor {
             let cleanup_deadline = if probe {
                 Instant::now() + crate::hosted::BROKER_TRANSPORT_BUDGET
             } else {
-                deadline
+                budget.deadline()
             };
             match tokio::time::timeout_at(
                 cleanup_deadline,
@@ -447,7 +461,7 @@ impl Motor {
                 Some(Restored {
                     snapshots,
                     placement: PlacementBudget {
-                        deadline,
+                        budget,
                         probe,
                         only_waiting,
                     },
@@ -674,10 +688,12 @@ mod tests {
                 waits.text().matches("hosted broker retry wait").count() == 1
             })
             .await;
-            // Restart recovery measures the time since submission from wall time.
-            let mut resume = before.storage.job(id).unwrap().resume.unwrap();
-            resume["submitted_at_ms"] = crate::storage::now_ms().saturating_sub(40_000).into();
-            before.storage.save_resume(id, Some(resume)).unwrap();
+            before
+                .storage
+                .hosted_update(id, |route| {
+                    route.queue_budget.as_mut().unwrap().spend(40_000);
+                })
+                .unwrap();
             drop(stream);
             before.close().await;
 
@@ -802,6 +818,12 @@ mod tests {
             .unwrap();
         drop(connection);
         before.storage.run_sent(id, true).unwrap();
+        before
+            .storage
+            .hosted_update(id, |route| {
+                route.queue_budget.as_mut().unwrap().spend(1_000);
+            })
+            .unwrap();
         before.storage.shutdown().unwrap();
         drop(before);
 
@@ -834,7 +856,7 @@ mod tests {
         // the upload was cut before the command started, that process saved the
         // proof and finished the old booking, then stopped before saving the new
         // booking.
-        before.storage.save_interrupted_upload(id).unwrap();
+        before.storage.save_interrupted_upload(id, 0).unwrap();
         before
             .hosted_client(before.hosted_state(id).unwrap())
             .finish_never_ran(id, &before.storage)

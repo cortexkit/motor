@@ -59,6 +59,8 @@ pub(crate) struct Build {
     /// Only for a waiting build.
     pub(crate) reason: Option<String>,
     /// When a waiting build ends without having run if no server is free until then.
+    /// `None` while its clock stands still, because an earlier build holds its
+    /// checkout.
     pub(crate) gives_up_at_ms: Option<u64>,
 }
 
@@ -199,8 +201,29 @@ impl Motor {
             first: job.went_first,
             reason: (state == State::Waiting).then(|| reason(platform, cause)),
             gives_up_at_ms: (state == State::Waiting)
-                .then(|| asked_at_ms.saturating_add(job.queue_wait_limit_s.saturating_mul(1000))),
+                .then(|| self.gives_up_at_ms(id, job, cause))
+                .flatten(),
         }
+    }
+
+    fn gives_up_at_ms(&self, id: Uuid, job: &Job, cause: Option<WaitCause>) -> Option<u64> {
+        let route = job.hosted_route_ref();
+        let Some(budget) = route.and_then(|route| route.queue_budget) else {
+            // An older ck-motor didn't save when the clock ran.
+            return Some(
+                asked_at_ms(id).saturating_add(job.queue_wait_limit_s.saturating_mul(1000)),
+            );
+        };
+        if !route.is_some_and(|route| route.run_sent()) || job.interrupted_upload() {
+            return budget.gives_up_at_ms(job.queue_wait_limit_s);
+        }
+        // The server counts now, and stops its clock for the checkout as well.
+        if cause.is_some_and(|cause| cause.is_checkout()) {
+            return None;
+        }
+        let waited_ms = self.last_hosted_reply(id)?.queue_wait_ms?;
+        let left_ms = job.server_queue_wait_s().saturating_mul(1000);
+        Some(crate::storage::now_ms().saturating_add(left_ms.saturating_sub(waited_ms)))
     }
 
     /// The state of a job whose command hasn't started and, while it waits,

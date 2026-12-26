@@ -1,4 +1,6 @@
-use super::pinned_routing_tests::{control_placement, lease_bodies, request, DirectPeer};
+use super::pinned_routing_tests::{
+    control_placement, lease_bodies, request, DirectPeer, HeldClock,
+};
 use super::*;
 use crate::hosted::{
     boat_tests::{committed_repo, records},
@@ -246,8 +248,10 @@ async fn fleet_workspace_with_a_recorded_placement_leaves_affinity_to_the_broker
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fleet_gate_takes_a_host_only_lease_and_sends_the_gate_mark() {
+    // Time spent waiting for a server would come off the limit that Run carries.
+    let _clock = HeldClock::new();
     let h = Harness::new(Behavior::CompleteRun).await;
     let (scratch, repo) = committed_repo();
     let peer = Arc::new(DirectPeer(AtomicUsize::new(0)));
