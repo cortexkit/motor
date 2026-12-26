@@ -1353,6 +1353,8 @@ async fn hosted_finished_replay_says_at_the_end_that_the_server_is_out_of_reach(
         assert!(error.contains(part), "{error}");
     }
     assert!(caller.records.recv().await.is_none());
+    // The stream holds the store, which has to close at the end.
+    drop(caller);
     tokio::time::resume();
     // The next attach gets everything.
     motor
