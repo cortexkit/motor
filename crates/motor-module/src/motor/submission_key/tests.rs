@@ -149,6 +149,69 @@ async fn known_key_replays_exclusively_and_does_not_recapture_checkout() {
     assert_eq!(log.lock().unwrap().runs.len(), 1);
 }
 
+/// Work that starts before everything is stored can lose what a restart, a second
+/// submission or the caller's returned files need.
+#[tokio::test]
+async fn a_new_job_is_stored_complete_and_once_before_its_work_starts() {
+    let scratch = ScratchDir::new("key-one-transaction");
+    let repo = fixture_repo(scratch.path());
+    let root = scratch.join("state");
+    // Without the test fixture's direct route this is a hosted job.
+    let config = Config {
+        runner_instance: "test".into(),
+        ..Config::default()
+    };
+    let motor = Motor::with_connector(config, &root, Arc::new(ResubmitPeer::new())).unwrap();
+    let mut value = serde_json::to_value(request(&repo)).unwrap();
+    value["return_paths"] = serde_json::json!(["./out"]);
+    value["return_chunked"] = serde_json::json!(true);
+    let request: RunRequest = serde_json::from_value(value).unwrap();
+    let before = motor.storage.journal_syncs();
+    let stream = motor.submit_agent(request, None, PRINCIPAL).await.unwrap();
+    // A new job is answered without a pause and the test has one thread, so its
+    // work has not begun yet.
+    assert_eq!(motor.storage.journal_syncs(), before + 1);
+    let id = stream.job_id;
+    let saved = crate::storage::durable_value(&root).unwrap();
+    let saved: crate::storage::Job =
+        serde_json::from_value(saved["jobs"][id.to_string()].clone()).unwrap();
+    assert_eq!(saved.submission.unwrap().key, KEY);
+    assert!(saved.hosted.unwrap().fleet_routed);
+    assert_eq!(saved.resume.unwrap()["request"]["command"], "exit 7");
+    assert_eq!(saved.return_requested.unwrap(), ["./out"]);
+    assert_eq!(
+        saved.return_cap_bytes,
+        Some(cortexkit_exec_remote_types::RETURN_CHUNKED_MAX_BYTES_CAP)
+    );
+    assert!(saved.return_cwd.is_some() && saved.workspace_key.is_some());
+    assert!(saved.retain_until_ms.is_some() && saved.health_deadline_ms.is_some());
+}
+
+#[tokio::test]
+async fn a_job_that_could_not_be_stored_starts_no_work() {
+    let scratch = ScratchDir::new("key-store-broken");
+    let repo = fixture_repo(scratch.path());
+    let peer = ResubmitPeer::new();
+    let log = peer.log.clone();
+    let motor = motor(&scratch.join("state"), peer);
+    let mut value = serde_json::to_value(request(&repo)).unwrap();
+    value["return_paths"] = serde_json::json!(["out"]);
+    let request: RunRequest = serde_json::from_value(value).unwrap();
+    motor.storage.break_journal();
+    let tasks = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    assert!(motor.submit_agent(request, None, PRINCIPAL).await.is_err());
+    assert_eq!(
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks(),
+        tasks
+    );
+    assert!(motor.storage.jobs_starting_with("").is_empty());
+    assert!(log.lock().unwrap().runs.is_empty());
+}
+
 #[tokio::test]
 async fn unknown_key_with_cursor_starts_a_fresh_submission() {
     let scratch = ScratchDir::new("key-unknown");

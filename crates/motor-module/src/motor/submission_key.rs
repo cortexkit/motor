@@ -36,8 +36,8 @@ fn digest(request: &RunRequest) -> io::Result<String> {
 impl Motor {
     /// Compare the caller request's digest to the stored digest before
     /// take_return_request translates paths or run_job snapshots the checkout.
-    /// keyed_admissions serializes lookup through record_submission's durable
-    /// write and run_classified's insertion into the submissions attach fence.
+    /// keyed_admissions serializes lookup through the durable write of the new
+    /// job with its key and the job's insertion into the submissions attach fence.
     pub(crate) async fn submit_agent(
         &self,
         mut request: RunRequest,

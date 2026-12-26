@@ -3,7 +3,7 @@ use crate::{
     caller_paths::CALLER,
     diagnostics::{record_unreachable, UnreachableStep},
     snapshot::{self, Snapshots},
-    storage::{JobAttribution, JobLease, Storage},
+    storage::{Job, JobAttribution, JobLease, Storage},
     transport::{Channel, Incoming, InstanceConnector},
     Config, Connector,
 };
@@ -354,7 +354,7 @@ impl Motor {
             false,
             None,
             returns,
-            (None, "direct".into()),
+            agent_run::Submitter::direct(),
         )
     }
     fn effective_network(&self, request: &RunRequest) -> Option<Network> {
@@ -409,7 +409,7 @@ impl Motor {
             false,
             Some(placement),
             returns,
-            (None, "direct".into()),
+            agent_run::Submitter::direct(),
         )
     }
 
@@ -433,7 +433,7 @@ impl Motor {
             true,
             None,
             returns,
-            (None, "direct".into()),
+            agent_run::Submitter::direct(),
         )
     }
 
@@ -489,7 +489,7 @@ impl Motor {
             false,
             None,
             returns,
-            (None, "direct".into()),
+            agent_run::Submitter::direct(),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -502,8 +502,13 @@ impl Motor {
         boat_only: bool,
         placement: Option<motor_lease::Placement>,
         mut returns: crate::ReturnOptions,
-        (key, caller): (Option<submission_key::KeyRecord>, String),
+        submitter: agent_run::Submitter,
     ) -> io::Result<JobStream> {
+        let agent_run::Submitter {
+            name: caller,
+            key,
+            agent_returns,
+        } = submitter;
         CALLER.settle(&mut request, &mut returns.return_paths);
         let submitted_at_ms = crate::storage::now_ms();
         let gate_job = gate != GatePolicy::Ordinary;
@@ -559,59 +564,76 @@ impl Motor {
         #[cfg(any(test, feature = "operator-direct-probe"))]
         let instance =
             (self.test_fixture_direct_route && !fleet).then(|| self.config.runner_instance.clone());
-        let submission = self.submission(id);
-        self.storage
-            .create_authorized(id, wait, attribution, instance, gate_job, secret_hash)?;
-        self.storage.history_pending(
-            id,
-            crate::storage::history::Pending::new(&request, &caller, submitted_at_ms),
-        );
-        self.storage.health_deadline(id, request.timeout)?;
-        if let Some(key) = key {
-            self.storage.record_submission(id, key)?;
-        }
-        if wsl_refusal.is_none() && hosted_test {
-            let mut route = crate::HostedJobState::new(&self.config);
+        let mut route = crate::HostedJobState::new(&self.config);
+        route.hosted_no_fallback = true;
+        let mut pinned = false;
+        let route = if wsl_refusal.is_none() && hosted_test {
             route.hosted_test = true;
             route.boat_only = boat_only;
-            route.hosted_no_fallback = true;
-            self.storage.hosted_route(id, route)?;
+            Some(route)
         } else if let Some(placement) = placement.filter(|_| wsl_refusal.is_none()) {
-            let mut route = crate::HostedJobState::new(&self.config);
             route.repository_routed = true;
-            route.hosted_no_fallback = true;
             route.repository_placement_hint = Some(placement);
-            self.storage.hosted_route(id, route)?;
-            tracing::info!(job_id = %id, "routed to a pinned hosted placement");
+            pinned = true;
+            Some(route)
         } else if fleet {
-            let mut route = crate::HostedJobState::new(&self.config);
             route.fleet_routed = true;
             // Opting in to overflow does not remove a job's priority in the tenant's queue.
             route.fleet_no_spill =
                 fixed_vm || gate == GatePolicy::HostOnly || request.network.is_some();
-            route.hosted_no_fallback = true;
-            self.storage.hosted_route(id, route)?;
-        }
-        self.storage
-            .retain_job(id, Some(request.workspace_key.clone()))?;
-        if gate_job && !returns.return_paths.is_empty() {
-            self.storage
-                .return_requested(id, returns.return_paths.clone())?;
-        }
-        if !returns.return_paths.is_empty() {
-            self.storage.return_cap(id, returns.return_max_bytes)?;
-        }
-        if self.hosted_state(id).is_some() {
-            self.storage.save_resume(
-                id,
-                Some(serde_json::to_value(restart::ResumeData {
-                    request: &request,
-                    returns: &returns,
-                    caller: &caller,
-                    submitted_at_ms,
-                    capture: None,
-                })?),
-            )?;
+            Some(route)
+        } else {
+            None
+        };
+        let resume = match &route {
+            Some(_) => Some(serde_json::to_value(restart::ResumeData {
+                request: &request,
+                returns: &returns,
+                caller: &caller,
+                submitted_at_ms,
+                capture: None,
+            })?),
+            None => None,
+        };
+        let (return_cwd, return_requested) = match agent_returns {
+            Some(agent) => (Some(agent.cwd), agent.requested),
+            None => (
+                None,
+                (gate_job && !returns.return_paths.is_empty())
+                    .then(|| returns.return_paths.clone()),
+            ),
+        };
+        let now = crate::storage::now_ms();
+        let job = Job {
+            gate_job,
+            queue_wait_limit_s: wait,
+            attribution,
+            runner_instance: instance,
+            direct_secret_hash: secret_hash,
+            health_deadline_ms: Some(crate::storage::health_deadline_ms(
+                wait,
+                request.timeout,
+                now,
+            )),
+            submission: key,
+            hosted: route,
+            retain_until_ms: Some(crate::storage::retain_until_ms(now)),
+            workspace_key: Some(request.workspace_key.clone()),
+            return_cwd,
+            return_requested,
+            return_cap_bytes: (!returns.return_paths.is_empty())
+                .then_some(returns.return_max_bytes),
+            resume,
+            ..Job::default()
+        };
+        let submission = self.submission(id);
+        self.storage.insert_job(id, job)?;
+        self.storage.history_pending(
+            id,
+            crate::storage::history::Pending::new(&request, &caller, submitted_at_ms),
+        );
+        if pinned {
+            tracing::info!(job_id = %id, "routed to a pinned hosted placement");
         }
         let (mut stream, caller_tx, caller_wake) = self.stream(id);
         let owner = self

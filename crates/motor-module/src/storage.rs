@@ -54,6 +54,27 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Until when a job is kept after an access at `now`. Rounded up, so that even a
+/// skipped renewal has a durable deadline at least one full retention horizon
+/// after the access, including after a crash.
+pub(crate) fn retain_until_ms(now: u64) -> u64 {
+    now.saturating_add(RETENTION_MS)
+        .div_ceil(RETENTION_RENEWAL_MS)
+        .saturating_mul(RETENTION_RENEWAL_MS)
+}
+
+/// See [`Job::health_deadline_ms`]. A job without a timeout has no deadline.
+pub(crate) fn health_deadline_ms(queue_wait_s: u64, timeout: Option<u64>, now: u64) -> u64 {
+    timeout.map_or(u64::MAX, |timeout| {
+        now.saturating_add(
+            queue_wait_s
+                .saturating_add(timeout)
+                .saturating_add(600)
+                .saturating_mul(1000),
+        )
+    })
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Job {
     // Keep bad resume data from making the job (or the rest of the store) unreadable.
@@ -721,20 +742,16 @@ impl Storage {
             Arc::make_mut(state.jobs.entry(id).or_default()).return_result = Some(result);
         })
     }
+    #[cfg(test)]
     pub(crate) fn return_cwd(&self, id: Uuid, cwd: String) -> io::Result<()> {
         self.update(|state| {
             Arc::make_mut(state.jobs.entry(id).or_default()).return_cwd = Some(cwd);
         })
     }
+    #[cfg(test)]
     pub(crate) fn return_requested(&self, id: Uuid, paths: Vec<String>) -> io::Result<()> {
         self.update(|state| {
             Arc::make_mut(state.jobs.entry(id).or_default()).return_requested = Some(paths);
-        })
-    }
-
-    pub(crate) fn return_cap(&self, id: Uuid, cap: u64) -> io::Result<()> {
-        self.update(|state| {
-            Arc::make_mut(state.jobs.entry(id).or_default()).return_cap_bytes = Some(cap);
         })
     }
     pub(crate) fn hosted_update(
@@ -857,6 +874,14 @@ impl Storage {
             .map(|(id, job)| (*id, job.as_ref().clone()))
             .collect()
     }
+    /// Stores a new job in one transaction with everything its work needs, so a
+    /// stop at any moment leaves either the whole job or none.
+    pub(crate) fn insert_job(&self, id: Uuid, job: Job) -> io::Result<()> {
+        self.update(|s| {
+            s.jobs.insert(id, Arc::new(job));
+        })
+    }
+    #[cfg(test)]
     pub(crate) fn hosted_route(
         &self,
         id: Uuid,
@@ -946,6 +971,22 @@ impl Storage {
             storage.update(|_| {})?;
         }
         Ok(storage)
+    }
+    /// How many transactions the journal has flushed since the store was opened.
+    #[cfg(test)]
+    pub(crate) fn journal_syncs(&self) -> u64 {
+        self.persistence
+            .metrics
+            .syncs
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Makes every later write fail, as a full or broken disk does.
+    #[cfg(test)]
+    pub(crate) fn break_journal(&self) {
+        match &mut *self.persistence.backend.lock().unwrap() {
+            journal::Backend::Journal(journal) => journal.set_append_readonly(true),
+            journal::Backend::Legacy => panic!("the store has no journal"),
+        }
     }
     fn update(&self, f: impl FnOnce(&mut State)) -> io::Result<()> {
         self.update_when(|_| true, f)
@@ -1090,6 +1131,7 @@ impl Storage {
             Arc::make_mut(state.jobs.entry(id).or_default()).submission = Some(record)
         })
     }
+    #[cfg(test)]
     pub(crate) fn save_resume(
         &self,
         id: Uuid,
@@ -1274,12 +1316,7 @@ impl Storage {
         self.retain_job_at(id, key, now_ms())
     }
     fn retain_job_at(&self, id: Uuid, key: Option<String>, now: u64) -> io::Result<()> {
-        // Round up so even a skipped renewal has a durable deadline at least
-        // one full retention horizon after this access, including after a crash.
-        let until = now
-            .saturating_add(RETENTION_MS)
-            .div_ceil(RETENTION_RENEWAL_MS)
-            .saturating_mul(RETENTION_RENEWAL_MS);
+        let until = retain_until_ms(now);
         self.update_when(
             |s| {
                 s.jobs.get(&id).is_some_and(|job| {
@@ -1358,6 +1395,7 @@ impl Storage {
     ) -> io::Result<()> {
         self.create_authorized(id, wait, attribution, runner_instance, gate_job, None)
     }
+    #[cfg(test)]
     pub fn create_authorized(
         &self,
         id: Uuid,
@@ -1569,17 +1607,15 @@ impl Storage {
             job.terminal_observed_at_ms.get_or_insert(now_ms());
         })
     }
+    #[cfg(test)]
     pub(crate) fn health_deadline(&self, id: Uuid, timeout: Option<u64>) -> io::Result<()> {
         self.update(|s| {
             let job = Arc::make_mut(s.jobs.entry(id).or_default());
-            job.health_deadline_ms = Some(timeout.map_or(u64::MAX, |timeout| {
-                now_ms().saturating_add(
-                    job.queue_wait_limit_s
-                        .saturating_add(timeout)
-                        .saturating_add(600)
-                        .saturating_mul(1000),
-                )
-            }));
+            job.health_deadline_ms = Some(health_deadline_ms(
+                job.queue_wait_limit_s,
+                timeout,
+                now_ms(),
+            ));
         })
     }
     pub(crate) fn retire_health_job(&self, id: Uuid, cause: &str, now: u64) -> io::Result<bool> {

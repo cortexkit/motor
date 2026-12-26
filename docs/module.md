@@ -535,7 +535,10 @@ With the journal backend, each synchronous mutation appends the complete changed
 records and deleted keys
 as one SHA-256-checked transaction and fsyncs it before returning. Cancellation,
 Run bindings, resubmission bindings, pending broker finishes, and direct-secret
-creation are not deferred. Legacy fallback synchronously writes JSON snapshots;
+creation are not deferred. A new job is stored with its key, route, return paths and
+request in one transaction, before its work starts. Test:
+`a_new_job_is_stored_complete_and_once_before_its_work_starts`.
+Legacy fallback synchronously writes JSON snapshots;
 no background worker writes the store then. Test:
 `only_changes_write_the_store_while_it_has_no_journal`.
 A partial or checksum-invalid final journal frame is

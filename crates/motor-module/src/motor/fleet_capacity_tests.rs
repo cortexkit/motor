@@ -1046,7 +1046,7 @@ async fn twenty_one_vcpu_canary_qualifies_against_the_78_gib_guest_advertisement
                 false,
                 Some(control_placement()),
                 Default::default(),
-                (None, "direct".into()),
+                agent_run::Submitter::direct(),
             )
             .unwrap();
         let id = stream.job_id;
