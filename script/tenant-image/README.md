@@ -199,7 +199,7 @@ The toolchain includes empty Cargo `registry` and `git` directories; it seeds
 no crate sources. The helper supplies runner arguments on each VM's boot line,
 not in either image.
 
-The image contains systemd, `motor-job`/`motor-cache` nologin accounts, sudo/ACL
+The image contains systemd, `motor-job`/`motor-cache`/`motor-setup` nologin accounts, sudo/ACL
 and namespace prerequisites, Python 3 and `motor-runner`. The existing tools
 installer's build-only directories live inside the disposable chroot; only
 `/usr/local/lib/motor/cargo/bin`, `/usr/local/lib/motor/rustup`, the parity
@@ -211,7 +211,10 @@ if anything remains under `/home` or `/Users`. Required packages and Git build
 dependencies come from the shared manifest in addition to the tenant OS packages.
 Both images create `motor-job` with the manifest's exact UID and primary GID;
 numeric collisions refuse the build and name the existing owner. `motor-cache`
-remains an image-local, non-job account with a system-assigned identity.
+remains an image-local, non-job account with a system-assigned identity. So
+does `motor-setup`, as which the runner installs a project's JavaScript packages
+before its job. It shares no group with the runner or the job, and the build and
+the check inside the booted guest refuse one that does.
 Registry, Git, build and compile caches are not baked into the shared image.
 Firecracker/jailer and the kernel compiler are host-only prerequisites from
 `tools.txt`, not guest VM-launching tools.

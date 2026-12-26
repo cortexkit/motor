@@ -190,7 +190,7 @@ On the server:
 sh crates/motor-runner/setup-accounts.sh
 ```
 
-It creates `motor-job` and `motor-cache` as system accounts with no home and
+It creates `motor-job`, `motor-cache` and `motor-setup` as system accounts with no home and
 `/usr/sbin/nologin`, if they do not exist, and prints their entries. It never
 changes an existing account. At startup the runner checks `motor-job` and
 refuses an unsafe one (for example root, the runner's own account, or an

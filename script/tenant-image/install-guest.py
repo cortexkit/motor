@@ -312,12 +312,13 @@ def configure(pins):
     spec = importlib.util.spec_from_file_location("job_account", BUILD / "script/runner/job-account.py")
     if spec is None or spec.loader is None:
         raise ImportError("cannot load the shared job identity installer")
-    account = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(account)
-    account.ensure(json.loads((BUILD / "script/runner/toolchain.json").read_text())['job_identity_by_role']['tenant'], run)
+    job_account = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(job_account)
+    job_account.ensure(json.loads((BUILD / "script/runner/toolchain.json").read_text())['job_identity_by_role']['tenant'], run)
     for account in ("motor-cache",):
         run("useradd", "--system", "--user-group", "--home-dir", "/nonexistent",
             "--shell", "/usr/sbin/nologin", account)
+    job_account.ensure_setup(run)
     for directory in ("tenant", "Users", "home", "overlay", ".lower", "usr/local/libexec", "etc/nftables.d"):
         Path("/", directory).mkdir(parents=True, exist_ok=True)
     normalize_agent_paths(Path("/"))

@@ -198,6 +198,64 @@ class JobAccountTests(unittest.TestCase):
                 self.account.ensure('system-assigned', run)
             run.assert_not_called()
 
+    def setup_account(self, users, groups, memberships, run=None):
+        """Run ensure_setup against account tables given as dictionaries."""
+        def by_number(table, field):
+            def lookup(number):
+                for entry in table.values():
+                    if getattr(entry, field) == number:
+                        return entry
+                raise KeyError(number)
+            return lookup
+
+        with patch.object(self.account.pwd, 'getpwnam', side_effect=users.__getitem__), \
+             patch.object(self.account.pwd, 'getpwuid', side_effect=by_number(users, 'pw_uid')), \
+             patch.object(self.account.grp, 'getgrgid', side_effect=by_number(groups, 'gr_gid')), \
+             patch.object(self.account.os, 'getgrouplist', side_effect=lambda name, gid: memberships):
+            self.account.ensure_setup(run or self.fail)
+
+    @staticmethod
+    def setup_tables(**changes):
+        user = {'pw_name': 'motor-setup', 'pw_uid': 995, 'pw_gid': 994, 'pw_shell': '/usr/sbin/nologin'}
+        user.update(changes)
+        return ({'motor-setup': SimpleNamespace(**user)},
+                {'motor-setup': SimpleNamespace(gr_name='motor-setup', gr_gid=994, gr_mem=[]),
+                 'motor-job': SimpleNamespace(gr_name='motor-job', gr_gid=986, gr_mem=[])})
+
+    def test_setup_account_is_created_without_login_and_checked(self):
+        users, groups = {}, {}
+        commands = []
+
+        def run(*args):
+            commands.append(args)
+            made_users, made_groups = self.setup_tables()
+            users.update(made_users)
+            groups.update(made_groups)
+
+        self.setup_account(users, groups, [994], run)
+        self.assertEqual([('useradd', '--system', '--user-group', '--home-dir', '/nonexistent',
+                           '--shell', '/usr/sbin/nologin', 'motor-setup')], commands)
+        # A second run finds the account and creates nothing.
+        self.setup_account(users, groups, [994])
+
+    def test_setup_account_that_reaches_others_or_logs_in_is_refused(self):
+        for changes, memberships, message in (
+                ({'pw_uid': 0}, [994], 'user id of its own'),
+                ({'pw_shell': '/bin/bash'}, [994], 'login shell'),
+                ({'pw_gid': 986}, [986], 'primary group of its own'),
+                ({}, [994, 986], r'no other group: \[986\]')):
+            users, groups = self.setup_tables(**changes)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.setup_account(users, groups, memberships)
+        users, groups = self.setup_tables()
+        groups['motor-setup'].gr_mem.append('motor-job')
+        with self.assertRaisesRegex(ValueError, 'primary group of its own'):
+            self.setup_account(users, groups, [994])
+        users, groups = self.setup_tables()
+        users = {'alias': SimpleNamespace(pw_name='alias', pw_uid=995), **users}
+        with self.assertRaisesRegex(ValueError, 'user id of its own'):
+            self.setup_account(users, groups, [994])
+
 
 class CaptureTests(unittest.TestCase):
     def test_host_capture_measures_declared_policy_and_records_its_removal(self):

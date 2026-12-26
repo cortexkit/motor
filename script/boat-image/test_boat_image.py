@@ -91,9 +91,11 @@ class RecipeTests(unittest.TestCase):
 
     def test_accounts_use_boats_system_assigned_rule(self):
         with patch.object(install.job_account, 'ensure') as ensure, \
+             patch.object(install.job_account, 'ensure_setup') as ensure_setup, \
              patch.object(install.subprocess, 'run', return_value=Mock(returncode=0)):
             install.accounts()
         ensure.assert_called_once_with('system-assigned', install.run)
+        ensure_setup.assert_called_once_with(install.run)
 
     def test_wrong_input_hash_is_refused(self):
         pins = copy.deepcopy(self.pins)

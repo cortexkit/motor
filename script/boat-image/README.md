@@ -653,6 +653,9 @@ options. Production's independent token endpoint supplies admission control.
 immediately before snapshot capture. The broker writes the actual root-owned
 0444 tenant identity on every create. The runner and admission endpoint run as root because the trusted tenant channels
 must be root-owned in `/run/motor-tenant` (0700); jobs still run as `motor-job`.
+The recipe also creates `motor-setup`, as which the runner installs a project's
+JavaScript packages before its job, and refuses the image if that account can
+log in or shares a user or group with another account.
 The runner uses `--tenant-vm --tenant-socket-dir /run/motor-tenant`, never vsock in
 the Boat profile. Readiness requires the daemon PID to own its ordinary socket
 and all three root-0600 `jobs.sock`, `events.sock` and `admin.sock` listeners.

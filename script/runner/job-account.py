@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Create a role's job account without changing existing numeric identities."""
+"""Create a role's sandbox accounts without changing existing numeric identities."""
 
 import grp
+import os
 import pwd
+
+# Installs a project's JavaScript packages before the project's job starts.
+SETUP = 'motor-setup'
+NOLOGIN = '/usr/sbin/nologin'
 
 
 def ensure(identity, run):
@@ -54,3 +59,32 @@ def ensure_system(run):
         # Boat base images own their system IDs; let shadow choose unused ones.
         run('useradd', '--system', '--gid', 'motor-job', '--home-dir', '/nonexistent',
             '--shell', '/usr/sbin/nologin', 'motor-job')
+
+
+def ensure_setup(run):
+    """Create the package installer's account. An existing one is only checked."""
+    try:
+        pwd.getpwnam(SETUP)
+    except KeyError:
+        run('useradd', '--system', '--user-group', '--home-dir', '/nonexistent', '--shell', NOLOGIN, SETUP)
+    verify_setup()
+
+
+def verify_setup():
+    """Refuse an account that can log in or shares a user or group with anyone.
+
+    A package manager runs as this account on files that a stranger may have
+    written. A group in common with the runner or the job would let it reach
+    their files.
+    """
+    user = pwd.getpwnam(SETUP)
+    group = grp.getgrgid(user.pw_gid)
+    if user.pw_uid == 0 or pwd.getpwuid(user.pw_uid).pw_name != SETUP:
+        raise ValueError(f'{SETUP} must have a user id of its own, not {user.pw_uid}')
+    if user.pw_shell != NOLOGIN:
+        raise ValueError(f'{SETUP} must not have a login shell: {user.pw_shell}')
+    if user.pw_gid == 0 or group.gr_name != SETUP or [name for name in group.gr_mem if name != SETUP]:
+        raise ValueError(f'{SETUP} must have a primary group of its own, not {group.gr_name}')
+    groups = set(os.getgrouplist(SETUP, user.pw_gid))
+    if groups != {user.pw_gid}:
+        raise ValueError(f'{SETUP} must be in no other group: {sorted(groups - {user.pw_gid})}')

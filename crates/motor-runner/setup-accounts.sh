@@ -3,7 +3,7 @@
 # Startup validation refuses unsafe existing accounts instead of repairing them.
 set -eu
 
-for account in motor-job motor-cache; do
+for account in motor-job motor-cache motor-setup; do
   if ! getent passwd "$account" >/dev/null; then
     sudo useradd --system --user-group --home-dir /nonexistent \
       --shell /usr/sbin/nologin "$account"

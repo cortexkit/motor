@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -941,6 +942,36 @@ class ImageTests(unittest.TestCase):
                             "20 19 8:0 / /.lower ro,relatime - ext4 /dev/vda ro\n")
         self.assertEqual(table["/"][0], "overlay")
         self.assertIn("ro", table["/.lower"][1])
+
+    def test_live_check_refuses_a_setup_account_that_shares_an_identity(self):
+        def user(uid, gid, shell="/usr/sbin/nologin"):
+            return SimpleNamespace(pw_uid=uid, pw_gid=gid, pw_shell=shell)
+
+        def check(memberships=(994,), members=(), **changes):
+            users = {"motor-job": user(999, 986), "motor-cache": user(998, 985),
+                     "motor-setup": user(995, 994)}
+            users.update({name.replace("_", "-"): value for name, value in changes.items()})
+            names = {994: "motor-setup", 986: "motor-job"}
+            with mock.patch.object(live.pwd, "getpwnam", side_effect=users.__getitem__), \
+                 mock.patch.object(live.grp, "getgrgid", side_effect=lambda gid: SimpleNamespace(
+                     gr_name=names[gid], gr_mem=list(members))), \
+                 mock.patch.object(live.os, "getgrouplist", return_value=list(memberships)):
+                live.check_accounts()
+
+        check()
+        for message, arguments in (
+                ("unsafe job/cache/setup account", {"motor_setup": user(995, 994, "/bin/sh")}),
+                ("share a user id", {"motor_setup": user(999, 994)}),
+                ("primary group of its own", {"motor_setup": user(995, 986)}),
+                ("primary group of its own", {"members": ["motor-job"]}),
+                ("no other group", {"memberships": [994, 986]})):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                check(**arguments)
+
+    def test_image_build_creates_the_setup_account(self):
+        import inspect
+
+        self.assertIn("job_account.ensure_setup(run)", inspect.getsource(guest.configure))
 
     def rootfs_shell(self, fail_chroot=False, mirror=None):
         stage, bins = self.root / ".work", self.root / "bin"

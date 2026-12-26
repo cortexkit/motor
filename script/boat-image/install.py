@@ -706,6 +706,7 @@ def accounts():
         if subprocess.run(["id", "-u", account], capture_output=True).returncode:
             run("useradd", "--system", "--user-group", "--home-dir", "/nonexistent",
                 "--shell", "/usr/sbin/nologin", account)
+    job_account.ensure_setup(run)
 
 
 # Boat's base image (the provider's Ubuntu image the prepared image is built
