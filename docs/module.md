@@ -1256,6 +1256,10 @@ jobs without saved checkout metadata). The JSON includes `checkout` when known.
 It exits 0 while running or with the terminal exit code when complete. Ctrl-C
 or SIGTERM requests cancellation and waits for the terminal (203); a second
 interrupt stops waiting (201). A lost connection does not cancel the job.
+While `attach` still waits for ck-motor to answer, no cancel can be sent: Ctrl-C
+then ends the command at once with 201, and the job goes on. Tests:
+`an_interrupt_ends_an_attach_that_waits_for_ck_motor`,
+`an_attach_without_a_daemon_ends_on_an_interrupt`.
 
 When ck-motor restarts, a job whose command provably never started continues as
 the same job: ck-motor queues it again and uploads the snapshot it captured at

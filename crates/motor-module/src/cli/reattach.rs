@@ -1,4 +1,4 @@
-use super::{CallError, Duration, Instant, SubmitError, Write};
+use super::{mpsc, AttachArgs, CallError, Duration, Instant, SubmitError, Write, EXIT_UNKNOWN};
 use subc_client_rs::{ConsumerError, NotSentCause};
 
 const WAIT: Duration = Duration::from_secs(10 * 60);
@@ -52,6 +52,35 @@ impl Wait {
             delay = (delay * 2).min(Duration::from_secs(2));
         }
     }
+}
+
+/// What `wait` gives, or `None` if the person presses Ctrl-C first. `ck motor
+/// attach` has taken over the signal, so each of its waits has to listen for it.
+pub(super) async fn or_interrupted<T>(
+    interrupts: &mut mpsc::Receiver<()>,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        Some(()) = interrupts.recv() => None,
+        result = wait => Some(result),
+    }
+}
+
+/// Ends an attach before it reached ck-motor. A cancel couldn't be sent, and
+/// the person may only want the terminal back.
+pub(super) fn interrupted(args: &AttachArgs, err: &mut dyn Write) -> u8 {
+    let _ = writeln!(
+        err,
+        "ck motor attach: stopped waiting for ck-motor; no cancel was sent, so the job goes on"
+    );
+    super::reattach_hint(
+        Some(args.job_id),
+        args.secret_file.as_deref(),
+        "attach",
+        err,
+    );
+    EXIT_UNKNOWN
 }
 
 pub(super) fn unavailable_code(code: &str) -> bool {

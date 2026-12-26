@@ -402,3 +402,29 @@ async fn hosted_json_aliases_reach_the_daemon_like_the_default_mode() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_attach_without_a_daemon_ends_on_an_interrupt() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let cli = Cli::new().await;
+    std::fs::remove_file(cli.scratch.path().join("connection.json")).unwrap();
+    let secret = cli.scratch.path().join("secret");
+    std::fs::write(&secret, "private").unwrap();
+    let mut attach = cli
+        .command(&["attach", JOB, "--secret-file", secret.to_str().unwrap()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(attach.stderr.take().unwrap()).lines();
+    let limit = Duration::from_secs(10);
+    let waiting = tokio::time::timeout(limit, lines.next_line()).await;
+    let waiting = waiting.unwrap().unwrap().unwrap();
+    assert!(waiting.contains("waiting for ck-motor"), "{waiting}");
+    let pid = attach.id().unwrap().to_string();
+    let sent = Command::new("kill").args(["-INT", &pid]).status().await;
+    assert!(sent.unwrap().success());
+    let ended = tokio::time::timeout(limit, attach.wait()).await;
+    assert_eq!(ended.unwrap().unwrap().code(), Some(201));
+}

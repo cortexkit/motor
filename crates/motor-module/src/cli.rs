@@ -54,6 +54,8 @@ mod queue_display;
 #[cfg(test)]
 mod queue_tests;
 mod reattach;
+#[cfg(test)]
+mod reattach_tests;
 mod records;
 #[cfg(test)]
 mod return_tests;
@@ -1154,7 +1156,11 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
 ) -> u8 {
     let default_secret_file = found.default_file;
     if args.status {
-        return match wait_for_motor(|| client.status_json(args.job_id, &found.secret), err).await {
+        let status = wait_for_motor(|| client.status_json(args.job_id, &found.secret), err);
+        let Some(status) = reattach::or_interrupted(interrupts, status).await else {
+            return reattach::interrupted(args, err);
+        };
+        return match status {
             Ok(value) => {
                 let status: JobStatusReply = match serde_json::from_value(value.clone()) {
                     Ok(status) => status,
@@ -1186,12 +1192,11 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
             Err(failure) => attach_failure(failure, "attach", err),
         };
     }
-    let stream = match recovery
-        .retry(|| client.attach(args.job_id, &found.secret), "attach", err)
-        .await
-    {
-        Ok(stream) => stream,
-        Err(failure) => return initial_reattach_failure(failure, args, &recovery, err),
+    let attach = recovery.retry(|| client.attach(args.job_id, &found.secret), "attach", err);
+    let stream = match reattach::or_interrupted(interrupts, attach).await {
+        None => return reattach::interrupted(args, err),
+        Some(Ok(stream)) => stream,
+        Some(Err(failure)) => return initial_reattach_failure(failure, args, &recovery, err),
     };
     consume(
         client,
@@ -2614,21 +2619,27 @@ pub async fn attach_main(args: &[String]) -> u8 {
         }
     };
     let mut recovery = reattach::Wait::new();
+    let mut err = std::io::stderr();
     let client = if args.status {
-        match SubcClient::connect_for_attach(&workspace).await {
-            Ok(client) => client,
-            Err(failure) => return attach_failure(failure, "attach", &mut std::io::stderr()),
+        let connect = SubcClient::connect_for_attach(&workspace);
+        match reattach::or_interrupted(&mut interrupts, connect).await {
+            None => return reattach::interrupted(&args, &mut err),
+            Some(Ok(client)) => client,
+            Some(Err(failure)) => return attach_failure(failure, "attach", &mut err),
         }
     } else {
-        let mut err = std::io::stderr();
         let connect = || async {
             SubcConsumer::connect_default(ConsumerOptions::default())
                 .await
                 .map_err(reattach::daemon_connect_error)
         };
-        match recovery.retry(connect, "attach", &mut err).await {
-            Ok(consumer) => SubcClient::with_consumer(&workspace, consumer),
-            Err(failure) => return initial_reattach_failure(failure, &args, &recovery, &mut err),
+        let connect = recovery.retry(connect, "attach", &mut err);
+        match reattach::or_interrupted(&mut interrupts, connect).await {
+            None => return reattach::interrupted(&args, &mut err),
+            Some(Ok(consumer)) => SubcClient::with_consumer(&workspace, consumer),
+            Some(Err(failure)) => {
+                return initial_reattach_failure(failure, &args, &recovery, &mut err)
+            }
         }
     };
     drive_attach_inner(
