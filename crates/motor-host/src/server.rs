@@ -97,7 +97,7 @@ pub fn unix_ms() -> u64 {
 pub enum Side {
     /// The requester (ck-motor) at the far end of the TLS or forwarded stream.
     Client,
-    /// The tenant runner behind the vsock or local job relay.
+    /// The runner behind the vsock or local job relay.
     Guest,
     /// motor-host itself: its journal, helper calls or internal tasks.
     Host,
@@ -1985,7 +1985,7 @@ where
                         continue;
                     }
                     if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::NotConnected) {
-                        // The tenant runner closes a job stream as soon as it
+                        // The runner closes a job stream as soon as it
                         // has written the terminal, without reading what the
                         // client sent since (its one-per-second heartbeats).
                         // Frames it wrote before closing are still queued for

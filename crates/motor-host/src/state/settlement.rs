@@ -631,7 +631,7 @@ pub(crate) fn settle_failure(next: &mut Snapshot, job: &str, now_ms: u64) {
     let b = next.billing.entry(job.into()).or_default();
     crate::billing::settle_lost(lease, b, now_ms, now_ms);
     // A lost job is billed for the time it was observed running, up to when
-    // the host gave it up, exactly as tenant mode bills one: never for its
+    // the host gave it up: never for its
     // whole requested runtime, which charged callers for our own failures
     // (a 16-vCPU job lost after about 90 s was billed 86,400 vCPU-s). With no
     // observed start nothing is billed.

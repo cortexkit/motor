@@ -557,9 +557,8 @@ async fn collect(
         }
         let mut forwarded_logged = upload.complete();
         // The guest runner closes its channel after 60 s without a byte from
-        // the host ("wire inactivity"). In tenant mode ck-motor's heartbeats
-        // pass through; here the host answers client heartbeats itself and the
-        // client may detach, so the host keeps the guest channel alive on its
+        // the host ("wire inactivity"). The host answers client
+        // heartbeats itself and the client may detach, so the host keeps the guest channel alive on its
         // own. A failed heartbeat only stops heartbeats: a guest that closed
         // its input must not fail the stream before its terminal is read.
         let mut last_write = tokio::time::Instant::now();

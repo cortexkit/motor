@@ -502,7 +502,7 @@ impl Control for Helper {
 }
 
 /// How long the host waits for the guest's reply to a control request. A
-/// fresh attach starts the tenant runner, so its deadline is derived from the
+/// fresh attach starts the runner, so its deadline is derived from the
 /// guest's runner-readiness wait; recovery also checks the checkout disk.
 pub fn control_read_deadline(request: &Value) -> Duration {
     if request["op"] == "job_status" {

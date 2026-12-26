@@ -685,11 +685,8 @@ fn write_diff(tx: &Transaction<'_>, old: &Snapshot, new: &Snapshot) -> rusqlite:
 
 // Keep job-VM state out of host_entries: older binaries reject unknown kinds.
 // The additive job_vm_entries table deliberately does not advance the schema
-// version, so a tenant-mode rollback can still open and update its own
-// unchanged records, and it is created only once a job-VM row is written.
-// Fill-source metadata is likewise kept in its own table, which older hosts
-// never query, so a rollback can still load and update its job and lease
-// records.
+// version, so an older binary can still open the store and update its own
+// records, and the table is created only once a job-VM row is written.
 fn execute(tx: &Transaction<'_>, writes: &[Write]) -> rusqlite::Result<()> {
     let uses = |wanted: Rows| {
         writes
@@ -900,7 +897,7 @@ mod rollback_tests {
         journal.store(&snapshot).unwrap();
         drop(journal);
         let conn = Connection::open(dir.path().join("store.db")).unwrap();
-        // load is the unchanged tenant loader from before job-VM state existed.
+        // `load` reads what every host version stores, without job-VM state.
         // It still rejects unknown legacy kinds, but never visits the new table.
         assert_eq!(load(&conn).unwrap(), legacy);
         assert_eq!(load_snapshot(&conn).unwrap(), snapshot);
@@ -942,7 +939,7 @@ mod rollback_tests {
     }
 
     #[test]
-    fn tenant_journal_updates_never_create_or_write_job_vm_rows() {
+    fn updates_without_job_vm_changes_never_create_or_write_job_vm_rows() {
         let dir = tempfile::tempdir_in(cortexkit_test_support::scratch_root()).unwrap();
         let (mut journal, mut snapshot) = SqliteJournal::open(dir.path()).unwrap();
         snapshot.counter = 18;
@@ -958,7 +955,6 @@ mod rollback_tests {
             .unwrap();
         assert_eq!(tables, 0);
         drop(conn);
-        // A tenant-mode rollback preserves the ledger without updating it.
         let (mut journal, mut snapshot) = SqliteJournal::open(dir.path()).unwrap();
         snapshot.per_job.disks.insert(
             "ws-rollback".into(),
@@ -983,7 +979,7 @@ mod rollback_tests {
         let conn = Connection::open(dir.path().join("store.db")).unwrap();
         conn.execute_batch(
             "CREATE TRIGGER forbid_job_vm_update BEFORE UPDATE ON job_vm_entries
-            BEGIN SELECT RAISE(ABORT, 'tenant wrote job VM state'); END;",
+            BEGIN SELECT RAISE(ABORT, 'unchanged job VM state was written'); END;",
         )
         .unwrap();
         drop(conn);

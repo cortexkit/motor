@@ -1,6 +1,6 @@
 # motor-host
 
-Unprivileged TLS admission for broker-leased jobs. In tenant and per-job modes
+Unprivileged TLS admission for broker-leased jobs. In per-job mode
 the helper owns VM paths, disks, cgroups, TAPs and cache credentials; this process
 sends bounded identities and helper operations, never key bytes. In local-runner
 mode it relays jobs to a runner on the same host without a helper.
@@ -18,17 +18,19 @@ Configuration is a closed JSON object. The shared fields include:
   registered with the broker (separate from the TLS key);
 - `journal_dir`, the durable host journal directory.
 
-Tenant mode is the default. Its additional fields are:
+`mode` is required: `per_job` on a Linux server, or `local_runner`. The host
+refuses to start without it, or with any other value. The additional fields of
+per-job mode are:
 
 - `helper_socket` (normally `/run/motor-vm-helper.sock`);
-- `bindings` (normally `/etc/motor-host/tenants.json`), the provisioner's VM to
-  `{tenant, sub}` map;
-- `registry_dir` (normally `/etc/motor-vm-helper/tenants`), readable root-managed
-  helper registry files supplying ceilings, sizes, tap indices and idle policy;
-- `resolvers`, an array of public IPv4 strings matching provisioning;
-- `storage`, the filesystem path whose available bytes cover suspend snapshots
+- `resolvers`, an array of public IPv4 strings that every job VM gets as its DNS
+  servers;
+- `storage`, the filesystem path whose free bytes the storage refusal measures
   (use the root-trusted `/var/lib/motor-vm` bind view, not `/srv/build/vm`);
 - `admin_socket`, in a private directory writable by the host user.
+
+`bindings` and `registry_dir`, which older versions needed, are accepted and
+ignored.
 
 ## Keys and enrollment
 
@@ -58,12 +60,6 @@ certificate whose pin OpenSSL computed.
 after and requiring `motor-vm-helper.service`. `script/hosted-host/install.sh`
 installs it with the configs; see [docs/hosted-host.md](../../docs/hosted-host.md).
 
-The agent derives the guest address and gateway from the registered tap index.
-Guest hostnames use that index, and machine IDs derive from host, subject and VM
-identity. Fresh starts receive `attach_tenant`; restored guests receive only
-`post_restore`, with fresh host time and entropy. Adoption of an already initialized
-generation skips initialization and rebuilds its CPU quota from the journal.
-
 ## Local-runner mode
 
 Use `mode: "local_runner"` with the required `local_runner` object. Every field
@@ -91,7 +87,7 @@ is required with no default, except `report_reservation`:
   accepts both members. Turn it off again before rolling back to a broker that
   does not.
 
-There is no helper or tenant binding in this mode. The runner supplies a fixed
+There is no helper in this mode. The runner supplies a fixed
 VM size per slot, and each new job takes one slot. The lease's vCPU count must
 equal the runner's VM size and its memory must fit. There is no memory burst.
 
@@ -109,27 +105,17 @@ settings; see [Installing the runner](../../docs/runner-install.md#macos-and-win
 
 ## Per-job mode
 
-The host config defaults to `mode: "tenant"`, but a host whose journal holds
-per-job state refuses to start in any mode other than `per_job`. `mode: "per_job"` requires the
-complete `per_job` object documented in
-[hosted-host.md](../../docs/hosted-host.md#per-job-mode-settings). The executable
-currently refuses per-job startup. The image recipe does not yet produce the
-job `rootfs.ext4`/`toolchain.ext4`, and no production path writes the guest's
-`/run/motor/runner-args`; the library/runtime implementation below is not an
-end-to-end deployment procedure.
+`mode: "per_job"` requires the complete `per_job` object documented in
+[hosted-host.md](../../docs/hosted-host.md#per-job-mode-settings). A host whose
+journal holds per-job state refuses to start in any other mode.
 
 The scheduler durably binds each execution to an account/workspace disk and
 image generation before boot. Permit, memory and disk reservations precede
 `lease_ok`; same-workspace jobs queue behind the attached disk. Attach never
-creates a disk or execution. `run_claim` logs each authenticated Run claim in
-both modes, while `job_host_stop` records pressure/OOM causes even before
+creates a disk or execution. `run_claim` logs each authenticated Run claim,
+while `job_host_stop` records pressure/OOM causes even before
 `started`. The [claim log and rate tool](../../docs/hosted-host.md#claim-log-and-rate-comparison)
 describe collection and comparison.
-
-Rollback keeps placement drained while retained tenant disks recover and the
-helper installs its current account credentials into each tenant VM. Installation
-failure keeps the pending rollback and drain durable. See
-[hosted-host.md](../../docs/hosted-host.md#per-job-mode-rollback).
 
 ### Account image preparation
 
@@ -144,8 +130,7 @@ publication still prepares all accounts already known to the host.
 
 ### Per-job replay store
 
-These rules apply to the per-job implementation, not the tenant runner's own
-history store:
+These rules apply to per-job mode, not to the runner's own history store:
 
 1. **Persist before publication.** `motor-host` holds the single runner
    connection and stores `started`, output, returned-file records/chunks,
@@ -198,13 +183,11 @@ and its fixed wire formats and cryptography come from `motor-lease`. The host
 fetches the pinned issuer's JWKS at startup, every ten minutes, and at most once a
 minute after authentication fails. An empty or failed JSON Web Key Set (JWKS)
 fetch preserves the last successfully fetched broker public-key set. No public
-keys means no admission. Tenant binding and requester-key binding precede
-the challenge; signature verification precedes every wake and disk operation.
+keys means no admission. Requester-key binding precedes the
+challenge; signature verification precedes every disk operation and VM start.
 
 Job tokens follow the mirrored CLOUD contract and use the full `linux-x64`
-platform name, lowercase UUIDv7 job IDs and nullable placement VM field. In
-tenant mode, a null or unknown VM has no provisioned tenant binding and is refused
-with `auth`; the host does not invent a tenant placement for it. In per-job mode,
+platform name, lowercase UUIDv7 job IDs and nullable placement VM field. In per-job mode,
 workspace disks are bound to the token's account and workspace hash; a placement
 hint never grants access to another workspace's disk.
 
@@ -227,8 +210,7 @@ back to an older motor-host, stop motor-host, run
 database, and start the older binary; the next start of this version imports
 that file again.
 
-Every run token checks the tenant ceiling, including while the VM is warm. RAM
-kill caps are not summed for admission. Strictly newer pre-admission tokens close
+Strictly newer pre-admission tokens close
 the older connection and wait for its lifecycle refusal before taking over its
 single share. An admission event received while replacement or expiry is pending
 keeps the original job admitted: the replacement is refused and no zero-expiry
@@ -237,8 +219,8 @@ Disconnection alone never proves that a delivered lease did not start.
 
 Connections wait on retained watch notifications for admission, refusal,
 replacement and closure, not a periodic mutex poll. A separate expiry timer
-bounds pre-admission waiting and is disarmed after admission. Capacity, host-full
-and expiry refusals keep their actual wire reasons; a replacement whose original
+bounds pre-admission waiting and is disarmed after admission. Host-full and
+expiry refusals keep their actual wire reasons; a replacement whose original
 job was admitted gets `auth`. Missing lease records are checked without panicking
 under the shared host lock.
 
@@ -250,7 +232,7 @@ below the watermark are replay: started is stamped at host restart and terminal
 at the previous `last_alive`. Without a watermark, all events are conservatively
 replay. A wholly unobserved run settles zero, never guest-reported elapsed time.
 
-At the runtime cap the watchdog journals a cancel and removes the CPU share.
+At the runtime cap the watchdog journals a cancel.
 After another 60 seconds without a runner result on the job relay (port 52) or
 a terminal lifecycle event on the event stream (port 53), the watchdog records
 the job as lost. Receiving the job-relay result prevents that lost outcome. If
@@ -263,8 +245,7 @@ using its stored run-token claims.
 Lost jobs have a stored empty output truncation marker and unsequenced
 `outcome_unknown` terminal, followed by the immutable `hosted_terminal` billing
 record. The synthesized empty output uses exec-remote/v1's `bytes` field. Reattaches replay
-these records without waking a guest. A pending VM stop rejects new runs with
-`capacity`, lets other jobs finish, then stops the VM without a snapshot.
+these records without reaching a guest.
 
 Real terminals are held until their integer billing record is durable, then
 written before `hosted_terminal`. Usage is enqueued after that write or after a
@@ -288,7 +269,7 @@ clock, and heartbeats go on meanwhile; a failed heartbeat pauses both. Test:
 days an entry is archived under `journal_dir/outbox-expired` and the queue moves
 on. A 401 emits a key-retirement alert for an operator to check clock reversal.
 
-In tenant mode, a finished job's records are kept for one hour
+On a host with its own runner, a finished job's records are kept for one hour
 (`RECORD_RETENTION_MS`) after the job finished, then deleted; the broker keeps
 each settled job's billing record for 13 months, so the host holds no billing
 history. Deleted are the
@@ -306,15 +287,13 @@ The broker's heartbeat reply lists closed accounts as `closed_subjects`: always
 present from the broker, sorted, empty when none of the reported tenants is
 closed. A reply without the member (a broker older than account closure)
 closes nothing and still confirms the heartbeat.
-In shared-tenant VM mode, the host closes only tenants its binding map binds to
-a listed subject. It refuses new jobs for a closed tenant and removes the
-tenant through the helper once its last job has drained. In one-VM-per-job
-mode it deletes the account's checkout disks instead. `docs/hosted-host.md`
-describes both.
+The host refuses new jobs for a closed account. In per-job mode it then deletes
+the account's checkout disks; [hosted-host.md](../../docs/hosted-host.md)
+describes that.
 
 A job in a heartbeat reply's `ignored` list no longer belongs to this host.
 The host records its revocation before acknowledging the heartbeat, refuses
-the old run token with `auth`, and queues a durable cancel for the tenant
+the old run token with `auth`, and queues a durable cancel for the
 runner. The revocation survives restarts and in-flight delivery. A later usage
 report refused with `409 job_conflict` is expected after a replacement: the
 host logs it once and removes the report from the outbox instead of retrying.
@@ -322,65 +301,8 @@ host logs it once and removes the report from the outbox instead of retrying.
 `heartbeat_ignored_reserved_job_refuses_old_token_and_inflight_delivery` cover
 the two races.
 
-The read-only `tenant_metrics` helper operation samples the VM's
-`memory.current` and its own nftables forward-rule byte counter at start, end and
-periodic heartbeats. VM-lifetime `memory.peak` cannot be scoped to one lease
-without resetting shared state, so memory is a sampled peak: spikes between the
-15-second samples can be missed. Both measurements are null after overlap with
-another Reserved, Admitted or Started lease; otherwise they are integer values.
-Missing initial samples are not fabricated as zero. All helper and broker I/O
-runs outside the host-state mutex.
-The helper preserves each registered tenant's named egress counter across other
-tenants' enable/disable transactions and across helper reconciliation, so a solo
-job's byte delta does not reset when another tenant starts.
-
-CPU quota remains one vCPU until guest initialization replies, then uses the
-current share (at least one). Started leases past their runtime cap leave the
-share even after restart. Idle suspension requires a runner idle event, no
-Reserved/admitted/started lease, no relay or prelude, continuous idle time and
-available bytes at least `guest_ram_mib * 1048576 + host_floor_bytes`. The helper
-rechecks space and quiesces the guest before snapshotting.
-
-Helper work is serialized per tenant, never while holding the shared host-state
-mutex. Tick, lifecycle and connection-cleanup paths plan quota updates under that
-mutex, then apply them outside it. Each quota plan carries a host-side generation;
-the per-tenant worker coalesces old plans to the latest desired value and records
-the applied generation. These counters are independent of disk generations and
-do not add arguments to the privileged `set_cpu_max` RPC.
-
-Suspend candidates are rechecked after the free-space read and after obtaining
-the tenant's operation lock. A `suspending` marker makes new admissions for that
-tenant return retryable `capacity` without creating a lease. Other tenants can
-still admit and close connections during the snapshot. Completion rechecks
-idleness and preserves new activity; a successful snapshot clears VM readiness,
-so a later connection restores it. Async connection cleanup runs in the blocking
-pool rather than issuing helper calls from a destructor on a runtime thread.
-
-The helper's stop and suspend replies have a separate **600-second** bound
-because flushing dirty guest pages, and writing guest memory and its durable
-snapshot record on suspend, can take minutes. The guest flush limit is 10–300 s,
-scaled from `Dirty` plus `Writeback` at 64 MiB/s with 10 s overhead; the helper's
-prepare budget is 400 s, below the host's 600 s reply deadline. Suspend shares
-a 540 s budget between prepare, pause and memory-image creation, leaving 60 s
-for durable metadata and cleanup. Ordinary helper replies and control writes
-retain their 60-second bounds. The reply budget also
-limits continuation reads, so a partial response cannot restart the full wait.
-Helper failures log operation, tenant, budget and elapsed time; `host_tick_failed`
-includes the error chain. Heartbeat publication skips busy/suspending tenant
-operations instead of queueing an adopt behind a long snapshot or interpreting
-the paused VM as lost. A skipped probe retains prior health rather than claiming
-an unverified recovery.
-
-New leases retain the typed retryable `capacity` refusal during suspension.
-The current first-party TLS connector budgets 60 seconds for authentication and
-runner hello, so waiting through a large snapshot can outlast the client even
-when the token's admission window is longer. Host-only deployment therefore does
-not promise that wait; callers retry once the snapshot completes. A portable
-slow-suspend test verifies the refusal and that a later connection restores the
-tenant, while other tenants can still admit and close connections.
-
 The mode-0600 admin socket uses four-byte big-endian length-prefixed JSON. A
-request combines `tenant` with one guest control operation: `drain` with
+request names its runner or job in `tenant`, with one guest control operation: `drain` with
 `deadline_s` and `exit_after`, `resume`, `cancel` with `job_id`, `status`, or
 `diagnostics` with an optional fixed HTTPS probe. Only
 those typed requests are forwarded on port 54; none is accepted on the TLS job
@@ -398,49 +320,15 @@ its group nor other users can write. The host re-reads it on every probe.
 
 Before every admission and every heartbeat the host measures the capacity file
 and `statvfs` free bytes (`f_bavail * f_frsize`) of `storage`. The storage
-threshold is the largest per-tenant `host_floor_bytes` plus the suspend reserve
-(the guest RAM when `idle_suspend_s` is above 0, otherwise 0), plus
-`storage_margin_bytes`. Below it, or when the probe fails or the capacity file is
+threshold is `storage_margin_bytes`. Below it, or when the probe fails or the capacity file is
 unusable, a latch sets: new runs are refused with `host_full`, heartbeats still go
 out with `free_vcpus: 0`, and `host_storage_low` is logged once per transition.
 The latch clears only on a successful probe at or above the threshold plus
 `storage_margin_bytes` (`host_storage_recovered`). The host starts latched, so a
 restart cannot skip that margin. Only new work is refused: a lease already
 delivered to the runner may still be replaced, and admitted jobs keep running and
-allocating. The reserve keeps an idle suspend possible at the threshold.
-
-Heartbeat `free_vcpus` is, per tenant, the permit budget (`max_weight`, or
-`vcpu_ceiling` without it) minus the counted claims, whether the VM is running,
-stopped, suspended or waking. A tenant runner that fills its own remote compile
-cache reports the fill's permits as `fill_permits` in the same `status` health
-reply. The guest is root-controlled, so that report may only lower what the
-host offers the reporting tenant: while the sample is fresh (30 seconds), those
-permits are also subtracted from that tenant's `free_vcpus`, saturating at 0.
-The report never raises the VM's CPU quota, which stays at the leases' claims
-(one vCPU when idle), and never changes admission, usage or billing. A job
-that runs beside its tenant's fill keeps its VM-wide memory peak and egress,
-which include the fill: that is the tenant's own usage on its own VM. A wake
-or stop discards the fill sample. Giving fills more CPU would need a billed,
-host-authorized fill lease from the broker. `free_mem_mib` is, per tenant, memory the guest
-can give a job, not the host's: a tenant that is not running advertises its guest
-RAM, so the broker can place the lease that wakes it; a running tenant
-advertises the `mem_available_bytes` its runner reports in the `status` health
-reply, sampled every 15 seconds. Both are floored to MiB and reduced by
-`tenant_memory_reserve_bytes` (rounded up to whole MiB), saturating at 0. A running tenant whose reply
-lacks the field, whose probe failed, or whose sample is older than 30 seconds
-advertises 0 and logs `tenant_memory_unavailable` naming the case. Without a
-valid capacity file no memory is advertised. Each heartbeat field is the maximum
-over the host's tenants; admission binds a job to its own tenant and stays the
-real gate.
-
-When the helper refuses to start a tenant (a typed `start_refused` reply for an
-invalid capacity file, a memory misfit, the jobs-slice cap, a resize journal or
-activation, and similar host policy), the lease ends before Run with retryable
-`host_full`, not `internal_failure`, and `tenant_start_refused` is logged with
-the case. The tenant then advertises `free_vcpus: 0` and `free_mem_mib: 0`, and
-its leases are refused without calling the helper. The host retries the start
-itself at most once every 60 seconds; a successful start restores the
-advertisement.
+allocating. The threshold in use is logged once at start
+(`host_storage_floor`).
 
 ## Sandbox admission mode
 
@@ -460,7 +348,7 @@ The broker installs the sandbox identity as a root-owned mode-0444 regular file.
 Each connection reads it afresh, fails closed if it cannot be read safely, and
 requires the signed token's audience and placement to name that sandbox. The
 same broker key cache, platform checks, run/attach purpose binding and typed
-refusals apply as on tenant VM hosts. A changed identity applies to subsequent
+refusals apply as on other hosts. A changed identity applies to subsequent
 connections, not to a connection already authenticated.
 
 One token rule differs. CLOUD's contract makes a Boat token's `mem_mib` the
@@ -486,7 +374,7 @@ The runner starts with `--tenant-vm --tenant-socket-dir <directory>` and exposes
 directory. Those are the three configured endpoint socket paths. The directory's
 ancestors must be root-owned and not group/other-writable. Socket nodes are mode
 0600; only an owned dead socket is replaced. Without the explicit directory
-option, tenant VMs keep their existing vsock listeners.
+option, the runner inside a job VM listens on vsock.
 
 The watchdog sends per-job cancellation through the runner's admin socket at
 `max_s`, including after a client disconnect. There is no outside CPU-cutoff
@@ -503,28 +391,9 @@ private socket bindings, stale-node policy and tenant-only handlers.
 
 `cargo test -p motor-host` runs the portable admission, durable-journal, TLS,
 framed relay and helper descriptor tests. `tests/it/` is folded into library tests.
-Actual Firecracker restore, cgroup enforcement, root-owned registry permissions
-and free-space accounting on the operator filesystem require the dedicated
-hosted VM qualification lane; portable tests are not that qualification.
-
-The operator-only fixture
-`isolated_sparse_disk_on_loop_filesystem_trips_the_latch_before_the_direct_runner_floor`
-(ignored by default; it needs passwordless `sudo` for a loop mount, the root-owned
-capacity file, and `mkfs.xfs`) fills a sparse tenant disk on a 512 MiB loop XFS
-volume under an admitted lease and checks that new leases are refused below the
-storage threshold while free space is still above the direct runner's floor. Run it
-by hand on a trusted operator host with
-`cargo test -p motor-host --lib -- --ignored isolated_sparse_disk`.
-
-The image qualification must also exercise an unclean stop during a Git write:
-verify that the durable host `unclean-stop.json` survives agent/helper restart;
-that new work is refused until the guest mounts XFS to replay its log, unmounts,
-runs `xfs_repair -n`, remounts and runs `git fsck --full --no-dangling` on retained
-bare stores; and that only a successful initialized guest clears the flag.
-Inject an XFS-check failure and an unreachable guest and verify the flag stays
-set and no Run reaches the runner. A clean start must run none of these checks.
-The image needs `xfs_repair` and Git. No tenant filesystem is ever mounted by the
-host kernel, and recovery never uses `xfs_repair -L` or deletes disk data.
+Actual VM starts, cgroup enforcement, root-owned file permissions and free-space
+accounting on the operator filesystem require the dedicated hosted VM
+qualification lane; portable tests are not that qualification.
 
 ## Qualification-only broker transport
 
@@ -536,12 +405,11 @@ its ancestors must be root-owned, non-symlink and not writable by group/other;
 Redirects are refused, and token `iss` verification remains pinned to the normal
 broker identity used by the fake broker's fixtures. Without this field the
 production broker/JWKS URLs are unchanged. Never enable this field for a
-customer-serving host. `script/tenant-image/qualify.py` uses it only with an
-isolated journal and disposable tenant for operator qualification.
+customer-serving host.
 
-Guest initialization, quota I/O and job-relay failures are `lease_refused` with
+Guest initialization and job-relay failures are `lease_refused` with
 `reason: "internal_failure"`, not retryable capacity. Host logs retain the exact
-guest/helper error and stage-specific wake/quota/relay records; clients receive
+guest/helper error; clients receive
 only the generic typed reason. Actual capacity/host-full/expiry/auth refusals keep
 their previous meanings. The hosted client recognizes internal failure both in
 the lease prelude and after lease acceptance while awaiting the runner Hello,

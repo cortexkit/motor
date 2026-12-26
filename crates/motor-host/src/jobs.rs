@@ -35,11 +35,11 @@ pub(crate) fn guest_attach_request(
     request["seed"] = json!(motor_lease::base64url(&rand::random::<[u8; 32]>()));
     request["address"] = json!(format!("10.200.{tap}.2/30"));
     request["gateway"] = json!(format!("10.200.{tap}.1"));
-    // Recovery never belongs to a job or fill boot; only a recovery VM's own
+    // Recovery never belongs to a job boot; only a recovery VM's own
     // request may carry it.
     ensure!(
         request.get("recovery_required").is_none() && request.get("recovery_budget_ms").is_none(),
-        "job or fill boot cannot recover disks"
+        "a job boot cannot recover disks"
     );
     Ok(request)
 }

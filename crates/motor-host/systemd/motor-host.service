@@ -1,6 +1,6 @@
 [Unit]
-Description=Motor hosted-runners host agent (TLS admission for tenant VMs)
-# Every tenant operation goes through the helper's socket, so the agent starts
+Description=Motor hosted-runners host agent (TLS admission for job VMs)
+# Every VM operation goes through the helper's socket, so the agent starts
 # after it and is stopped or restarted with it.
 After=network-online.target motor-vm-helper.service
 Wants=network-online.target

@@ -1180,7 +1180,7 @@ fn timeout_after_delivery_keeps_delivery_and_lost_usage_and_releases_once() {
     );
     let usage = billing.usage.as_ref().unwrap();
     assert_eq!(usage.outcome, motor_lease::UsageOutcome::Lost);
-    // Never observed running: nothing is billed, as in tenant mode.
+    // Never observed running: nothing is billed.
     assert_eq!(usage.ended_at_ms, usage.started_at_ms);
     drop(host);
     assert_eq!(
