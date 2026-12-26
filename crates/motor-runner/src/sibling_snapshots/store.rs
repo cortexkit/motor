@@ -999,9 +999,11 @@ const DISSOCIATE_PIN_REF: &str = "refs/motor/snapshot-tree";
 
 /// Copies every object the snapshot's Git directory borrows from the mirror
 /// into its own pack and drops the link to the mirror. Jobs cannot read the
-/// mirror, so Git inside a job needs the snapshot to stand alone. Both a
-/// fresh clone (`clone --shared`) and a copied predecessor (re-linked by the
-/// sync) borrow from the mirror at this point.
+/// mirror, so Git inside a job needs the snapshot to stand alone. A fresh
+/// clone (`clone --shared`) borrows from the mirror at this point, and so does a
+/// copied predecessor whose caller commit changed. With an unchanged caller
+/// commit the copy already owns that history, and computing its tree to verify
+/// it wrote the other objects, so nothing is left to do.
 ///
 /// `tree_hash`, the tree the snapshot was verified to hold, is copied too.
 /// `repack -a` copies only objects reachable from the snapshot's refs,
