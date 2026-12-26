@@ -100,7 +100,7 @@ fn sha256sums_covers_every_corpus_file() {
         );
     }
     let mut actual = BTreeSet::from(["README.md".to_owned()]);
-    for folder in ["frames", "outcomes", "replies"] {
+    for folder in ["frames", "outcomes", "records", "replies"] {
         for entry in fs::read_dir(root().join(folder)).unwrap() {
             actual.insert(format!(
                 "{folder}/{}",
@@ -109,9 +109,10 @@ fn sha256sums_covers_every_corpus_file() {
         }
     }
     assert_eq!(listed, actual, "missing or unchecked corpus checksums");
-    // Each of 146 cases has .json, .jcs and .sha256 files. Eleven published
-    // cases have only .jcs/.sha256 pairs; README.md adds one file.
-    assert_eq!(listed.len(), 461);
+    // Each of 147 cases has .json, .jcs and .sha256 files. Eleven published
+    // cases have only .jcs/.sha256 pairs. The 16 payload records have a .bin
+    // file each, and the four that a reader accepts a .json. README.md adds one.
+    assert_eq!(listed.len(), 484);
 }
 
 #[test]
