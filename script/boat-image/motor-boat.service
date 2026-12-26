@@ -6,6 +6,8 @@ After=network-online.target motor-boat-restored.service motor-boat-storage.servi
 [Service]
 OOMScoreAdjust=-900
 OOMPolicy=continue
+# An install holds a file open for each member of a workspace.
+LimitNOFILE=65536:524288
 User=root
 Group=root
 RuntimeDirectory=motor-tenant

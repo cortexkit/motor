@@ -436,9 +436,13 @@ impl View {
                 read_only.join(" ")
             ));
         }
-        if !read_write.is_empty() {
-            properties.push(format!("--property=BindPaths={}", read_write.join(" ")));
-        }
+        // One argument each, because Linux limits a single argument to 128 KiB and
+        // a workspace can have a thousand members.
+        properties.extend(
+            read_write
+                .iter()
+                .map(|bind| format!("--property=BindPaths={bind}")),
+        );
         Ok(properties)
     }
 }

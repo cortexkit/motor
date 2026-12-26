@@ -440,6 +440,49 @@ fn a_mapped_checkout_is_installed_at_the_callers_path_behind_the_walls() {
     assert_eq!(property(version.unwrap(), "WorkingDirectory"), Some("/tmp"));
 }
 
+/// One odd folder, such as an example, costs only its own packages.
+#[test]
+fn a_project_whose_path_a_unit_cannot_take_is_named_in_a_warning() {
+    let c = Confined::new("mkdir node_modules/dep member/node_modules/dep");
+    c.write("package.json", r#"{"workspaces":["member"]}"#);
+    c.write("package-lock.json", "{}");
+    c.write("member/package.json", "{}");
+    c.write("examples/what's-new/package.json", "{}");
+    c.write("examples/what's-new/package-lock.json", "{}");
+    let tree = tracked_tree(&c.f.workspace);
+    let warnings = c.prepare(&tree).unwrap().warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(r#"packages in the folder "examples/what's-new""#),
+        "{warnings:?}"
+    );
+    assert!(c.exists("node_modules/dep"));
+    assert!(!c.exists("examples/what's-new/node_modules"));
+}
+
+#[test]
+fn a_unit_that_cannot_start_ends_in_a_warning() {
+    let mut c = Confined::new("true");
+    let start = c.config.snapshot_helper_launcher.clone().unwrap();
+    c.config.snapshot_helper_launcher = Some(Arc::new(move |arguments| {
+        if arguments.last().unwrap() == "--version" {
+            start(arguments)
+        } else {
+            Err(io::Error::other("argument list too long"))
+        }
+    }));
+    c.write("package.json", "{}");
+    c.write("package-lock.json", "{}");
+    let tree = tracked_tree(&c.f.workspace);
+    let warnings = c.prepare(&tree).unwrap().warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("argument list too long"),
+        "{warnings:?}"
+    );
+    assert!(!c.exists("node_modules"));
+}
+
 #[test]
 fn a_link_in_place_of_the_enclosing_modules_is_never_followed() {
     let c = Confined::new("true");
@@ -454,7 +497,7 @@ fn a_link_in_place_of_the_enclosing_modules_is_never_followed() {
     symlink(&outside, c.f.workspace.join("node_modules")).unwrap();
     let warnings = c.prepare(&tree).unwrap().warnings;
     assert!(
-        warnings.concat().contains("prepare node_modules"),
+        warnings.concat().contains("hand over node_modules"),
         "{warnings:?}"
     );
     assert!(c.installs().is_empty());

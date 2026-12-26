@@ -326,6 +326,7 @@ class RecipeTests(unittest.TestCase):
         self.assertIn('--free-space-eviction-bytes 42949672960', unit)
         self.assertIn('--return-chunked-max-bytes 134217728 --return-budget-bytes 2147483648', unit)
         self.assertIn('RuntimeDirectoryMode=0700', unit)
+        self.assertIn('LimitNOFILE=65536:524288', unit)
         # systemd removes the quotes and expands no wildcard, so the runner gets a
         # bare *. The image is the same for every account and must name none.
         command = next(line for line in unit.splitlines() if line.startswith('ExecStart='))

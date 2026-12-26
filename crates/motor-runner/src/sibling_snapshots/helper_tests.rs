@@ -333,11 +333,8 @@ fn confined_helper_gets_its_account_its_walls_and_only_named_variables() {
             config.state_root.display()
         ),
         // Not the runner's state, which other helpers keep.
-        format!(
-            "--property=BindPaths={} {}",
-            bind(&modules, &modules).unwrap(),
-            bind(&store, &store).unwrap()
-        ),
+        format!("--property=BindPaths={}", bind(&modules, &modules).unwrap()),
+        format!("--property=BindPaths={}", bind(&store, &store).unwrap()),
     ] {
         assert!(
             arguments.contains(&expected),

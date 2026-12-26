@@ -974,6 +974,8 @@ fn runner_command(
         "--property=OOMScoreAdjust=-900",
         "--property=OOMPolicy=continue",
         "--property=LimitCORE=0",
+        // An install holds a file open for each member of a workspace.
+        "--property=LimitNOFILE=65536:524288",
         "--property=StandardOutput=journal",
         "--property=StandardError=journal",
         "--setenv=CARGO_HOME=/tenant/cargo-home",
@@ -1268,6 +1270,7 @@ mod tests {
             .collect();
         assert!(words.contains(&"--property=PrivateMounts=yes"));
         assert!(words.contains(&"--property=OOMScoreAdjust=-900"));
+        assert!(words.contains(&"--property=LimitNOFILE=65536:524288"));
         assert!(words.contains(&"--property=OOMPolicy=continue"));
         assert!(words.contains(&"--property=LimitCORE=0"));
         assert!(words.contains(&"--property=StandardOutput=journal"));

@@ -373,13 +373,21 @@ fn confined_install(
         .collect();
     let mut folders = Vec::new();
     let view = (|| -> io::Result<View> {
+        for directory in &directories {
+            if word(&tree.caller.join(directory)).is_err() {
+                return Err(io::Error::other(format!(
+                    "Motor can't install packages in the folder {directory:?}, because its path \
+                     isn't UTF-8 or has a quote, a colon, a backslash or a control character"
+                )));
+            }
+        }
         let_others_read(&root, tracked)?;
         let store = cache.join(STORE);
         let mut view = View::default()
             .read_only(checkout, tree.caller)
             .read_write(&store, &store)
             .confined(confinement(config, account)?);
-        for directory in directories {
+        for directory in directories.iter().cloned() {
             folders.push(ModulesFolder::open(&root, directory, tracked, install)?);
         }
         for folder in &folders {
@@ -406,6 +414,14 @@ fn confined_install(
             command,
             &view,
         )
+        .map_err(|error| {
+            if UnsettledHelper::is(&error) || crate::setup_control::check().is_err() {
+                error
+            } else {
+                // Also if the unit couldn't start: the job can do without packages.
+                failed(error)
+            }
+        })
     });
     if matches!(&result, Err(error) if UnsettledHelper::is(error)) {
         // The manager may still be running, so its files aren't settled either.
@@ -455,8 +471,9 @@ fn node_options(script: &Path) -> io::Result<OsString> {
 struct ModulesFolder {
     /// The folder with the manifest, relative to the checkout.
     directory: PathBuf,
+    /// The only descriptor that is held for a folder, as there can be thousands.
+    /// Only the runner may change the names in it.
     parent: File,
-    modules: File,
     /// The runner made it for this install, so it's removed if it stays empty.
     created: bool,
     /// It holds files of the repository, which nobody could restore.
@@ -481,8 +498,6 @@ impl ModulesFolder {
         };
         let parent = owner::directory_at(root, &directory).map_err(named)?;
         let created = make_directory(&parent, MODULES, 0o755).map_err(named)?;
-        let modules =
-            open_at(&parent, MODULES, libc::O_RDONLY | libc::O_DIRECTORY).map_err(named)?;
         Ok(Self {
             created,
             tracked: tracked
@@ -490,13 +505,20 @@ impl ModulesFolder {
                 .contains(&directory.join("node_modules")),
             enclosing: !directory.starts_with(&install.directory),
             parent,
-            modules,
             directory,
         })
     }
 
+    /// Gives the folder and all in it to `account`. A link in its place is
+    /// refused.
+    fn give_to(&self, account: Account) -> io::Result<()> {
+        let modules = open_at(&self.parent, MODULES, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        own_tree(&modules, account)
+    }
+
     fn hand_over(&self, account: Account) -> io::Result<()> {
-        own_tree(&self.modules, account).map_err(|error| self.named("hand over", &error))
+        self.give_to(account)
+            .map_err(|error| self.named("hand over", &error))
     }
 
     /// Makes the folder and all in it the runner's again, or removes it.
@@ -512,7 +534,7 @@ impl ModulesFolder {
                     .map_err(|error| self.named("remove", &error));
             }
         }
-        let Err(error) = own_tree(&self.modules, Account::runner()) else {
+        let Err(error) = self.give_to(Account::runner()) else {
             return Ok(());
         };
         let error = self.named("take back", &error);
