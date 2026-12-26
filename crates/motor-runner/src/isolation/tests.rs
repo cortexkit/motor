@@ -4044,3 +4044,58 @@ fn fetch_failure_keeps_cargo_error_ahead_of_route_list() {
     );
     assert!(detail.ends_with(&routes), "{detail}");
 }
+
+/// The checkout can hold tens of thousands of files, so the steps of one
+/// preparation share the listing of its snapshot.
+#[test]
+fn steps_of_one_preparation_list_a_snapshot_once() {
+    let scratch = cortexkit_test_support::ScratchDir::new("shared-tree-listing");
+    let checkout = scratch.join("checkout");
+    fs::create_dir_all(checkout.join("tools/helper")).unwrap();
+    workspace::git(&checkout, &["init", "-q"]).unwrap();
+    for path in ["Cargo.lock", "tools/helper/Cargo.lock"] {
+        fs::write(checkout.join(path), "version = 4\n").unwrap();
+    }
+    fs::write(
+        checkout.join("tools/helper/Cargo.toml"),
+        "[package]\nname='helper'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    workspace::git(&checkout, &["add", "."]).unwrap();
+    let tree = workspace::git(&checkout, &["write-tree"]).unwrap();
+    let steps = || {
+        let files = workspace::snapshot_tree(&checkout, &tree).unwrap();
+        let locks = cargo_lockfiles(&checkout, &tree, &mut |path, error| {
+            panic!("{}: {error}", path.display())
+        })
+        .unwrap();
+        let packages = javascript_tracked_paths(&checkout, &tree).unwrap();
+        (files, locks, packages)
+    };
+    let listed = |work: &dyn Fn()| {
+        workspace::TREES_LISTED.set(0);
+        work();
+        workspace::TREES_LISTED.get()
+    };
+    let expected = steps();
+    assert_eq!(expected.1, [PathBuf::from("tools/helper/Cargo.lock")]);
+    assert_eq!(expected.2.len(), 3);
+    assert_eq!(
+        String::from_utf8(expected.0.clone())
+            .unwrap()
+            .trim_end_matches('\0'),
+        workspace::git(&checkout, &["ls-tree", "-rz", &tree])
+            .unwrap()
+            .trim_end_matches('\0')
+    );
+    let run = || {
+        workspace::sharing_tree_listings(|| {
+            assert!(steps() == expected);
+            assert!(steps() == expected);
+        })
+    };
+    assert_eq!(listed(&run), 1);
+    // The next preparation lists again, and so does everything outside one.
+    assert_eq!(listed(&run), 1);
+    assert_eq!(listed(&|| drop(steps())), 3);
+}

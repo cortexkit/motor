@@ -373,11 +373,60 @@ fn snapshot_entries(
     Ok(entries)
 }
 
-/// Enumerate the entire snapshot from the trusted object repository, never
-/// from Git configuration or an index in a job-owned checkout.
+thread_local! {
+    static TREE_LISTINGS: std::cell::RefCell<Option<BTreeMap<String, Arc<Vec<u8>>>>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    pub(crate) static TREES_LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps every tree that `work` lists until it ends. The steps of a job's
+/// preparation run on one thread, and most of them need the names in the same
+/// snapshot.
+pub(crate) fn sharing_tree_listings<T>(work: impl FnOnce() -> T) -> T {
+    struct Reset(Option<BTreeMap<String, Arc<Vec<u8>>>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TREE_LISTINGS.replace(self.0.take());
+        }
+    }
+    let _reset = Reset(TREE_LISTINGS.replace(Some(BTreeMap::new())));
+    work()
+}
+
+/// Every file and directory in `tree` as `git ls-tree -r -t -z` prints them. A
+/// tree's ID determines what it contains, so it doesn't matter which repository
+/// a kept listing came from. A name such as `HEAD` is always looked up.
+pub(crate) fn tree_entries(objects: &Path, tree: &str) -> io::Result<Arc<Vec<u8>>> {
+    let kept = TREE_LISTINGS.with_borrow(|kept| kept.as_ref()?.get(tree).cloned());
+    if let Some(entries) = kept {
+        return Ok(entries);
+    }
+    #[cfg(test)]
+    TREES_LISTED.set(TREES_LISTED.get() + 1);
+    let entries = Arc::new(change_scan_git(
+        objects,
+        &["ls-tree", "-r", "-t", "-z", "--full-tree", tree],
+    )?);
+    if matches!(tree.len(), 40 | 64) && tree.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        TREE_LISTINGS.with_borrow_mut(|kept| {
+            if let Some(kept) = kept {
+                kept.insert(tree.to_owned(), entries.clone());
+            }
+        });
+    }
+    Ok(entries)
+}
+
+/// Enumerate the files of the entire snapshot from the trusted object
+/// repository, never from Git configuration or an index in a job-owned checkout.
 #[cfg(unix)]
 pub(crate) fn snapshot_tree(objects: &Path, tree: &str) -> io::Result<Vec<u8>> {
-    change_scan_git(objects, &["ls-tree", "-rz", "--full-tree", tree])
+    Ok(tree_entries(objects, tree)?
+        .split_inclusive(|byte| *byte == 0)
+        .filter(|entry| !entry.starts_with(b"040000 tree "))
+        .collect::<Vec<_>>()
+        .concat())
 }
 
 #[cfg(target_os = "linux")]

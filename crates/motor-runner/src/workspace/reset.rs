@@ -172,7 +172,7 @@ pub(super) fn remove_nested_git_metadata(
     workspace: &Path,
     tree: &str,
 ) -> io::Result<bool> {
-    let directories = git_bytes(objects, &["ls-tree", "-drz", "--full-tree", tree])?;
+    let directories = tree_entries(objects, tree)?;
     let mut removed = false;
     for entry in directories.split(|b| *b == 0).filter(|s| !s.is_empty()) {
         let tab = entry

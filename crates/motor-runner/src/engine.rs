@@ -6799,8 +6799,10 @@ impl Runner {
             }
             let events = runner.core.tenant_events.clone();
             let launched = crate::setup_log::summarized(id, events, || {
-                let prepared = runner.controlled_setup(&mut setup);
-                runner.launch(setup, prepared, &mut pending)
+                workspace::sharing_tree_listings(|| {
+                    let prepared = runner.controlled_setup(&mut setup);
+                    runner.launch(setup, prepared, &mut pending)
+                })
             });
             if let Err(error) = launched {
                 tracing::error!(job_id = %id, %error, "job launch failed");

@@ -352,19 +352,10 @@ struct JavascriptTree {
 
 fn javascript_tracked_tree(workspace: &Path, tree: &str) -> io::Result<JavascriptTree> {
     use std::os::unix::ffi::OsStringExt;
-    // -t includes directory object IDs as well as blobs, so local dependency
-    // subtrees need neither another Git traversal nor a process per file.
-    let entries = javascript_git(
-        workspace,
-        &[
-            "ls-tree".as_ref(),
-            "-r".as_ref(),
-            "-t".as_ref(),
-            "-z".as_ref(),
-            tree.as_ref(),
-        ],
-    )
-    .map_err(|error| {
+    // The listing includes directory object IDs as well as blobs, so local
+    // dependency subtrees need neither another Git traversal nor a process per
+    // file.
+    let entries = workspace::tree_entries(workspace, tree).map_err(|error| {
         // Git's "not a tree object" names no object, so say which tree and
         // which command; the checkout's host path stays out of the message.
         io::Error::new(
@@ -2333,10 +2324,7 @@ fn cargo_lockfiles(
     skip: &mut impl FnMut(&Path, &str),
 ) -> io::Result<Vec<PathBuf>> {
     use std::os::unix::ffi::OsStringExt;
-    let entries = javascript_git(
-        workspace,
-        &["ls-tree".as_ref(), "-rz".as_ref(), tree.as_ref()],
-    )?;
+    let entries = workspace::snapshot_tree(workspace, tree)?;
     let mut files = BTreeMap::new();
     for entry in entries
         .split(|byte| *byte == 0)

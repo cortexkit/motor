@@ -898,7 +898,7 @@ impl Backend for HostBackend {
         let sandbox = if config.isolate_jobs {
             let lockfiles = trees.checkout_dependency_lockfiles(
                 paths::request(r).caller_repository_root.text(),
-                &r.snapshot_commit,
+                &r.tree_hash,
                 &r.siblings,
             );
             let network = r.network == Some(Network::Outbound);

@@ -79,7 +79,8 @@ pub(crate) fn undeclared_locked_git_commits(
 
 #[cfg(target_os = "linux")]
 fn snapshot_lockfiles(repository: &Path, commit: &str) -> io::Result<Vec<String>> {
-    let entries = git(repository, &["ls-tree", "-rz", commit])?;
+    let entries = super::snapshot_tree(repository, commit)?;
+    let entries = String::from_utf8_lossy(&entries);
     let files: BTreeMap<_, _> = entries
         .split('\0')
         .filter_map(|entry| {
@@ -334,6 +335,7 @@ fn borrow_objects(repository: &Path, mirror: &Path) -> io::Result<()> {
 }
 
 impl Trees {
+    /// `commit` can also be the ID of the snapshot's tree.
     #[cfg(target_os = "linux")]
     pub(crate) fn checkout_dependency_lockfiles(
         &self,
@@ -345,7 +347,7 @@ impl Trees {
             .chain(siblings.iter().map(|s| {
                 (
                     crate::caller_path::sibling(s).caller.text().as_str(),
-                    s.commit.as_str(),
+                    s.tree_hash.as_str(),
                 )
             }))
             .flat_map(|(repository, commit)| {
