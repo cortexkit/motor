@@ -342,8 +342,7 @@ of waiting time ([scheduling.md](scheduling.md#queue-wait)). Tests: `ordinary_tw
 `queue_budget_gate_uses_explicit_limit_else_twelve_hours`.
 
 The module does not take runner endpoints in its settings; job placement comes
-from the broker. For a Linux operator canary that selects a specific host and
-VM through the broker, see [pinned hosted runs](#pinned-hosted-runs).
+from the broker. For a Linux operator canary, see [placement hints](#placement-hints).
 
 Source: `crates/motor-module/src/config.rs`.
 
@@ -1477,17 +1476,22 @@ file. CLI unit tests: `secret_file_is_private_new_and_never_overwrites`,
 `cancel_never_accepts_an_argv_secret_or_echoes_it`,
 `cancel_line_names_each_way_a_job_can_have_ended`.
 
-## Pinned hosted runs
+## Placement hints
 
 For an operator canary, use `ck motor run --placement HOST/VM -- COMMAND...`.
-The flag applies to one Linux run. The job requests a hosted lease with that
-exact `{host, vm}` placement hint and `allow_spill: false`; it cannot overflow
-or fall back to another runner. Other jobs in the same checkout use normal fleet
-placement. The broker name grammar applies to both names.
+The flag sends `{host, vm}` as a preference for one Linux run and disables
+overflow (`allow_spill: false`). The broker can select another registered host
+if the requested placement is unavailable. Check the reported placement before
+counting a canary as evidence for a particular host.
+
+If the named host is registered as `explicit_only`, the broker must use that
+host or refuse the request. Even then the VM name is a preference. Registered
+host and VM names each use 1–64 ASCII letters, digits, dots, underscores or
+hyphens. See the [broker's naming rules](../crates/motor-lease/contracts/cloud/runners-contract.md#common-wire-rules).
 
 The hint is saved with the job before leasing. Capacity and provisioning replies
-retry the same booking within the queue-wait budget, and a pinned placement never
-becomes a warm hint for other jobs. A `no_host_fits` reply refuses the run before
+retry the same booking within the queue-wait budget. Other jobs in the same
+checkout do not inherit the hint. A `no_host_fits` reply refuses the run before
 it starts. The request's network flag must still match the signed lease, and
 outbound network requests require `network_routing`.
 

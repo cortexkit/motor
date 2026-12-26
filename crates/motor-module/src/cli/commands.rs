@@ -169,7 +169,7 @@ const COMMANDS: &[Spec] = &[
             flag(O::AllowSpill, "--allow-spill", "allow this gate job to use overflow capacity without giving up gate priority"),
             flag(O::Hosted, "--hosted", "run only on a hosted runner; requires a configured broker"),
             flag(O::BoatOnly, "--boat-only", "send one spill-eligible Linux job to Boat; requires an account allowed Boat-only leases"),
-            value(O::Placement, "--placement", "HOST/VM", "pin a Linux job to this hosted placement"),
+            value(O::Placement, "--placement", "HOST/VM", "request a preferred Linux host and VM without overflow; check the reported placement"),
         ],
         details: RUN_DETAILS,
         ..Spec::new(Command::Run, "run", "[OPTIONS] -- COMMAND...", "Submit a job and stream its output.")

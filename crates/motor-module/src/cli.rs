@@ -96,11 +96,15 @@ Runs COMMAND on the remote build server against a snapshot of the git checkout
 that contains --cwd (default: the current directory), and streams its stdout
 and stderr here as they arrive.
 
+Source files in the snapshot are read-only by default. Write generated output
+to a new file, or use --return-path with the file's absolute path to make it
+writable in the job and bring the result back to this computer.
+
 Nothing is inherited from this shell. With --env, ck-motor forwards only build
 variables (RUST_*, CARGO_*, NEXTEST_*, CI, NO_COLOR, ...), plus RUSTUP_TOOLCHAIN
 (no other RUSTUP_*). Names containing TOKEN, SECRET, PASSWORD, KEY or CREDENTIAL
-are not forwarded. A name that would be dropped refuses the run before submission
-or upload; set it inside the command instead.
+are not forwarded. An unsupported name stops the run before upload. Do not put
+secrets in the command or in files sent to the server.
 
 With --hosted, if the lease can't be granted or connected, the job is refused
 (exit 200). If the broker is not configured, the exit status is 204.
@@ -3608,6 +3612,16 @@ mod tests {
             assert!(!secret_file.exists());
             assert!(!record_file.exists());
         }
+    }
+
+    #[test]
+    fn run_help_explains_generated_files_and_keeps_secrets_out_of_the_job() {
+        let help = Command::Run.help();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("Source files in the snapshot are read-only by default"));
+        assert!(help.contains("--return-path with the file's absolute path to make it writable"));
+        assert!(help.contains("Do not put secrets in the command"));
+        assert!(!help.contains("set it inside the command instead"));
     }
 
     #[test]
