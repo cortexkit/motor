@@ -9,7 +9,7 @@ permissions:
 
 # Host-isolation and root-helper lanes need dedicated trusted infrastructure
 # and privileges; macOS tests need a real macOS host. They are not hosted CI lanes.
-# See AGENTS.md for operator build-server and local macOS instructions.
+# See AGENTS.md for operator build-server and macOS build-machine instructions.
 jobs:
   linux-ordinary:
     name: Linux ordinary

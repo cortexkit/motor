@@ -42,7 +42,7 @@ root=$(pwd -P)
 
 usage() {
   echo 'Usage: scripts/gate.sh [--fast | --lane NAME ...] [--serial]'
-  echo 'Default: fast, then all available lanes in parallel.'
+  echo 'Default: fast, then all lanes in parallel.'
   echo 'Lanes: linux-lint linux-tests mixed-version windows-clippy musl script-tests macos-clippy'
   echo '--lane always runs fast first; --fast submits no jobs and builds nothing.'
   echo '--serial runs the Linux lanes in one job from this checkout (no side checkouts).'
@@ -188,32 +188,14 @@ command_for() {
 
 mkdir -p .cortexkit/internal-docs/gate
 logs=$(mktemp -d "$root/.cortexkit/internal-docs/gate/run.XXXXXX")
-pids=()
 locked=false
 finished=false
-# Ends the lanes and waits for them, so that the next gate doesn't reset a
-# checkout whose job still runs. Each lane is a process group: the shell that
-# leads it would not pass the signal on to `ck motor run`, which cancels its job
-# on the first signal and waits for the outcome.
-stop_lanes() {
-  local pid signal waited
-  for signal in TERM TERM KILL; do
-    waited=0
-    for pid in "${pids[@]+${pids[@]}}"; do kill "-$signal" -- "-$pid" 2>/dev/null || true; done
-    for pid in "${pids[@]+${pids[@]}}"; do
-      while kill -0 -- "-$pid" 2>/dev/null; do
-        [ "$waited" -lt 300 ] || break 2
-        waited=$((waited + 1))
-        sleep 0.2
-      done
-    done
-    [ "$waited" -ge 300 ] || return 0
-  done
-}
+# Before exec below no lanes have started yet, so the shell's cleanup releases
+# .lock on early exit or signal. After exec, gate-lanes.py owns cancellation and
+# removes .lock only once its lanes have been reaped.
 cleanup() {
   local status=$?
   trap '' INT TERM
-  stop_lanes
   if $locked; then
     rm -f "$lane_root/.lock/pid"
     rmdir "$lane_root/.lock"
@@ -322,10 +304,10 @@ lane_vcpus() {
   esac
 }
 
-# On a busy night a lane can wait longer than the default 30 minutes for a
-# server, and one expired wait throws away the whole gate run. Lanes that only
-# compile may also run on overflow machines; the lanes that run tests stay on
-# the registered servers, where their results are comparable.
+# Lanes wait up to 3 hours for a server (--queue-wait 10800), not ck motor run's
+# 12-hour default. Lanes that only compile may also run on overflow machines;
+# the lanes that run tests stay on the registered servers, where their results
+# are comparable.
 lane_placement() {
   echo --queue-wait 10800
   case "$1" in
@@ -336,44 +318,19 @@ lane_placement() {
 }
 
 echo "gate logs: $logs"
-# Job control gives each lane its own process group, see stop_lanes.
-set -m
-# lane_placement prints separate arguments on purpose.
-# shellcheck disable=SC2046
+# Per lane: its name, its ck argument count, then each ck argument and body.
+lane_jobs=()
 for lane in "${lanes[@]}"; do
-  (
-    start=$SECONDS
-    code=0
-    body=$(body_for "$lane")
-    # Serial mode makes no lane checkouts, so lane_root is unset there.
-    if $serial; then cwd=$root; else cwd="$lane_root/$lane"; fi
-    if [ "$lane" = remote-serial ]; then body=$serial_body; fi
-    ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$cwd" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
-    echo "$code $((SECONDS - start))" >"$logs/$lane.result"
-  ) </dev/null &
-  pids+=("$!")
+  body=$(body_for "$lane")
+  # Serial mode makes no lane checkouts, so lane_root is unset there.
+  if $serial; then cwd=$root; else cwd="$lane_root/$lane"; fi
+  if [ "$lane" = remote-serial ]; then body=$serial_body; fi
+  # lane_placement prints separate arguments on purpose.
+  # shellcheck disable=SC2046
+  lane_command=(ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$cwd" -- "$body")
+  lane_jobs+=("$lane" "${#lane_command[@]}" "${lane_command[@]}")
 done
-set +m
 
-failed=0
-for index in "${!lanes[@]}"; do
-  lane=${lanes[$index]}
-  wait "${pids[$index]}" || true
-  if [ "$lane" = remote-serial ]; then
-    grep '^gate ' "$logs/$lane.log" || true
-  fi
-  if [ -f "$logs/$lane.result" ]; then
-    read -r code elapsed <"$logs/$lane.result"
-  else
-    code=1; elapsed=unknown
-  fi
-  if [ "$code" -eq 0 ]; then
-    echo "gate $lane PASS (${elapsed}s)"
-  else
-    echo "gate $lane FAIL exit=$code (${elapsed}s); log: $logs/$lane.log"
-    failed=1
-  fi
-done
-pids=()
-finished=true
-exit "$failed"
+lock_dir=
+if $locked; then lock_dir="$lane_root/.lock"; fi
+exec "$python" "$root/scripts/gate-lanes.py" "$logs" "$lock_dir" "${lane_jobs[@]}"

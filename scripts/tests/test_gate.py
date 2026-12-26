@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,7 @@ class GateTests(unittest.TestCase):
         )
         self.put(".gitignore", (ROOT / ".gitignore").read_text())
         self.put("scripts/gate.sh", (ROOT / "scripts/gate.sh").read_text())
+        self.put("scripts/gate-lanes.py", (ROOT / "scripts/gate-lanes.py").read_text())
         self.put("scripts/check-cortexkit-layout.sh", (ROOT / "scripts/check-cortexkit-layout.sh").read_text())
         for name in ("no-build-scripts", "source-file-size", "test-binary-fold", "unreachable-modules", "test-dev-binaries", "test-scratch", "subc-daemon-env"):
             self.put(f"scripts/{name}.py", "print('safety check')\n")
@@ -53,6 +55,24 @@ print('cargo fixture')
 if os.environ.get('FAIL_CARGO') and os.environ['FAIL_CARGO'] in ' '.join(sys.argv[1:]):
     sys.exit(7)
 """)
+        self.tool("bystander", """#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+name, folder = sys.argv[1], pathlib.Path(sys.argv[2])
+stop = folder / 'bystander-stop'
+def note(signum, _):
+    with open(os.environ['GATE_TRACE'], 'a') as out:
+        out.write(json.dumps(['bystander-signal', name, signum]) + '\\n')
+signal.signal(signal.SIGTERM, note)
+signal.signal(signal.SIGINT, note)
+(folder / (name + '.bystander-ready')).touch()
+# Leave on our own once told to stop, at the deadline, or if the test folder goes.
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline and folder.is_dir():
+    if stop.exists():
+        (folder / (name + '.bystander-ack')).write_text('survived')
+        break
+    time.sleep(.05)
+""")
         self.tool("ck", """#!/usr/bin/env python3
 import json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
@@ -67,6 +87,14 @@ if expected:
         if time.monotonic() > deadline:
             sys.exit(9)
         time.sleep(.01)
+if cwd.name in os.environ.get('WATCH_LANES', '').split():
+    # The gate starts ck in its own session, so our pgid is our pid (we are
+    # already a session leader and must not setpgid). Keep a bystander in our
+    # group to catch any group signal aimed at this lane's process.
+    subprocess.Popen(['bystander', cwd.name, str(cwd.parent)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if cwd.name in os.environ.get('EXIT_EARLY_LANES', '').split():
+    sys.exit(0)
 if os.environ.get('RUN_UNTIL_STOPPED'):
     def cancel(*_):
         # Cancelling takes a moment; the gate must keep its lock meanwhile.
@@ -176,6 +204,69 @@ if os.environ.get('EXECUTE_REMOTE'):
         self.assertEqual(sorted(self.commands("cancelled")),
                          [["cancelled", "linux-lint", True], ["cancelled", "musl", True]])
         self.assertFalse((self.lanes / ".lock").exists())
+
+    def test_termination_signals_only_still_running_children(self):
+        gate = subprocess.Popen(
+            ["bash", "scripts/gate.sh", "--lane", "linux-lint", "--lane", "musl"], cwd=self.root,
+            env={**self.env, "RUN_UNTIL_STOPPED": "1", "WATCH_LANES": "linux-lint musl",
+                 "EXIT_EARLY_LANES": "linux-lint"},
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        self.addCleanup(gate.kill)
+        gate_dir = self.root / ".cortexkit/internal-docs/gate"
+        deadline = time.monotonic() + 20
+        while True:
+            linux_exited = bool(list(gate_dir.glob("run.*/linux-lint.result")))
+            if (linux_exited and (self.lanes / "linux-lint.bystander-ready").exists()
+                    and (self.lanes / "musl.bystander-ready").exists()
+                    and (self.lanes / "musl.ready").exists()):
+                break
+            self.assertLess(time.monotonic(), deadline, "lanes did not reach expected state")
+            self.assertIsNone(gate.poll(), "gate exited before the test signalled it")
+            time.sleep(.05)
+        gate.terminate()
+        output, _ = gate.communicate(timeout=30)
+        self.assertEqual(gate.returncode, 143, output)
+        # Both group bystanders confirm they survived, then we read the signal log.
+        (self.lanes / "bystander-stop").touch()
+        deadline = time.monotonic() + 5
+        while not all((self.lanes / f"{lane}.bystander-ack").exists()
+                      for lane in ("linux-lint", "musl")):
+            self.assertLess(time.monotonic(), deadline, "bystanders did not acknowledge stop")
+            time.sleep(.05)
+        self.assertEqual(self.commands("bystander-signal"), [])
+        # The exited lane is never cancelled again; only the running one is.
+        self.assertEqual(self.commands("cancelled"), [["cancelled", "musl", True]])
+        self.assertFalse((self.lanes / ".lock").exists())
+
+    def test_interrupting_gate_exits_130_after_cancelling_lanes(self):
+        gate = subprocess.Popen(
+            ["bash", "scripts/gate.sh", "--lane", "linux-lint"], cwd=self.root,
+            env={**self.env, "RUN_UNTIL_STOPPED": "1"}, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(gate.kill)
+        deadline = time.monotonic() + 20
+        while not list(self.lanes.glob("*.ready")):
+            self.assertLess(time.monotonic(), deadline, "the lane did not start")
+            self.assertIsNone(gate.poll())
+            time.sleep(.05)
+        gate.send_signal(signal.SIGINT)
+        output, _ = gate.communicate(timeout=30)
+        self.assertEqual(gate.returncode, 130, output)
+        self.assertEqual(self.commands("cancelled"), [["cancelled", "linux-lint", True]])
+        self.assertFalse((self.lanes / ".lock").exists())
+
+    def test_cancellation_uses_no_process_groups_or_signal_names(self):
+        gate = (ROOT / "scripts/gate.sh").read_text()
+        helper = (ROOT / "scripts/gate-lanes.py").read_text()
+        for source in (gate, helper):
+            self.assertNotIn("killpg", source)
+            self.assertNotIn("pkill", source)
+            self.assertNotIn("killall", source)
+        self.assertNotIn("set -m", gate)
+        self.assertNotIn("stop_lanes", gate)
+        self.assertNotIn("os.kill", helper)
+        self.assertNotIn("shell=True", helper)
 
     def test_selected_lane_keeps_source_history_and_reuses_checkout(self):
         self.put("tracked", "original")
