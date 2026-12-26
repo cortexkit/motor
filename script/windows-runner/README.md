@@ -467,6 +467,25 @@ removes the login and discards any previous payload that still requires it, so
 `-Rollback` cannot restore that payload. On a clean installation this command
 changes nothing.
 
+## Windows updates of the host
+
+Windows must not restart the host while it runs jobs. The installer turns off
+automatic updates with the policy "Configure Automatic Updates"
+(`NoAutoUpdate`), and every `update.ps1` run, also a rollback, checks it, turns
+it off again if it was changed, and says so. Updates and restarts then happen
+only when an operator starts them.
+
+Once a week, in a window announced beforehand:
+
+1. Pause incoming fleet work and wait for running jobs to finish.
+2. Install the updates in Settings, under Windows Update.
+3. Restart the host in the same window, also if Windows offers to do it later.
+   Repeat until no update is left.
+4. Check that `MotorRunner` and `MotorHost` run and that the runner reports
+   ready, then resume fleet work.
+
+The uninstaller restores the setting the host had before the installation.
+
 ## One removal
 
 Before uninstalling, copy any evidence you need to retain from the runner root to a location

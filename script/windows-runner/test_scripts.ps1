@@ -108,6 +108,7 @@ $count++
 if ($MemoryOnly) { Write-Host "PASS $count PowerShell parser/VM size checks"; return }
 & "$PSScriptRoot\test_hosted.ps1"
 & "$PSScriptRoot\test_isolation_monitor.ps1"
+& "$PSScriptRoot\test_windows_updates.ps1"
 $count += 3
 
 function New-PeerHelloFixture([string]$Nonce, [int]$Version = 10) {

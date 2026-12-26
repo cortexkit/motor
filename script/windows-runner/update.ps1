@@ -62,4 +62,8 @@ if ($PSBoundParameters.ContainsKey('Accounts') -or $PSBoundParameters.ContainsKe
     . "$PSScriptRoot\hosted.ps1"
     $hostSettings = New-MotorHostSettings $Accounts $Endpoint $HostId
 }
+Assert-RunnerPrivateDirectory $Root
+if (Disable-RunnerAutomaticUpdates $Root) {
+    Write-Warning 'Windows could install updates and restart by itself on this host; that is turned off now. Install updates by hand in the weekly window, see README.md.'
+}
 Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics -HostSettings $hostSettings @sizeOptions

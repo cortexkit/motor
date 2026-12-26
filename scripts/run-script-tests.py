@@ -95,6 +95,7 @@ OPERATOR_TESTS = {
     "script/windows-runner/test_hold.ps1": "requires elevation and Windows account identities",
     "script/windows-runner/test_isolation_monitor.ps1": "invoked by the Windows PowerShell suite for job monitor fixtures",
     "script/windows-runner/test_slot_cleanup.ps1": "Windows PowerShell fixture uses local Windows job disk paths",
+    "script/windows-runner/test_windows_updates.ps1": "invoked by the Windows PowerShell suite, uses the current user's registry",
     "script/windows-vm/test_provisioning.ps1": "PowerShell baseline provisioning fixtures run separately from Python",
     "script/windows-vm/test_pipestatus.ps1": "runs the actual Git Bash installed on Windows",
     "script/windows-vm/test_link_targets.ps1": "PowerShell qualification fixture compares Windows link targets",

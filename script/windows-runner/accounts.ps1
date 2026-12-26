@@ -382,3 +382,41 @@ function Remove-RunnerSshInstallState {
     if ($account) { Remove-LocalUser motor-ssh }
     return $removedBlock
 }
+
+# The value of the policy "Configure Automatic Updates": 1 turns them off, so
+# that Windows neither installs updates nor restarts by itself. An operator can
+# still install them by hand. Without a value Windows decides.
+$script:RunnerWindowsUpdateKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+function Get-RunnerWindowsUpdatePolicy([string]$Key) {
+    if (-not (Test-Path -LiteralPath $Key)) { return $null }
+    return (Get-Item -LiteralPath $Key).GetValue('NoAutoUpdate', $null)
+}
+
+# Returns whether this call had to turn automatic updates off. The first call
+# records the machine's own setting for the uninstaller.
+function Disable-RunnerAutomaticUpdates([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
+    $before = Get-RunnerWindowsUpdatePolicy $Key
+    $record = "$Root\windows-update-before.json"
+    if (-not (Test-Path -LiteralPath $record)) {
+        @{no_auto_update=$before} | ConvertTo-Json -Compress | Set-Content -LiteralPath $record -Encoding UTF8
+    }
+    # A text value "1" is not the number that Windows expects.
+    if ($before -is [int] -and $before -eq 1) { return $false }
+    # -Force would empty an existing key, which can hold other policies.
+    if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
+    New-ItemProperty -LiteralPath $Key -Name NoAutoUpdate -PropertyType DWord -Value 1 -Force | Out-Null
+    $now = Get-RunnerWindowsUpdatePolicy $Key
+    if ($now -isnot [int] -or $now -ne 1) { throw "Cannot turn off automatic Windows updates in $Key" }
+    return $true
+}
+
+function Restore-RunnerAutomaticUpdates([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
+    $record = "$Root\windows-update-before.json"
+    if (-not (Test-Path -LiteralPath $record)) { return }
+    # Leave a value alone that somebody else has set since.
+    $now = Get-RunnerWindowsUpdatePolicy $Key
+    if ($now -isnot [int] -or $now -ne 1) { return }
+    $before = (Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).no_auto_update
+    if ($null -eq $before) { Remove-ItemProperty -LiteralPath $Key -Name NoAutoUpdate }
+    else { New-ItemProperty -LiteralPath $Key -Name NoAutoUpdate -PropertyType DWord -Value ([int]$before) -Force | Out-Null }
+}
