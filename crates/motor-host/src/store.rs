@@ -1020,6 +1020,7 @@ fn legacy_loader_opens_job_claim_lease_and_ignores_boot_timestamp() {
             ended_at_ms: None,
             highest_seq: 0,
             refusal: None,
+            ignored: false,
         },
     );
     let legacy = snapshot.clone();

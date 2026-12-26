@@ -377,6 +377,7 @@ fn warm_hashes_are_scoped_to_attributable_accounts_in_runner_order() {
                     ended_at_ms: (state == LeaseState::Ended).then_some(at),
                     highest_seq: 0,
                     refusal: None,
+                    ignored: false,
                 },
             );
         }

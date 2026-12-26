@@ -3,7 +3,7 @@ use anyhow::Result;
 use motor_host::{
     helper::Control,
     server::Runtime,
-    state::{Error, Refusal},
+    state::{ConnectionState, Error, LeaseState, Refusal},
 };
 use serde_json::{json, Value};
 
@@ -278,4 +278,67 @@ fn heartbeat_ignored_reserved_job_refuses_old_token_and_inflight_delivery() {
         Err(Error::Refused(Refusal::Auth))
     ));
     assert!(h.claim(claims(JOB2), NOW * 1000 + 1000).is_ok());
+}
+
+/// Whether a connection of each kind is accepted for this job: Run, then Attach.
+fn accepted(h: &mut Host, job: &str) -> [bool; 2] {
+    [Purpose::Run, Purpose::Attach].map(|purpose| {
+        let mut c = claims(job);
+        // A later token, as the broker would issue it.
+        c.iat += 1;
+        c.exp += 1;
+        c.purpose = purpose;
+        match h.claim(c, NOW * 1000 + 300) {
+            Ok((id, _)) => {
+                h.close(id).unwrap();
+                true
+            }
+            Err(Error::Refused(Refusal::Auth)) => false,
+            Err(error) => panic!("{error}"),
+        }
+    })
+}
+
+#[test]
+fn an_ignored_job_never_runs_again_but_its_output_can_be_fetched() {
+    let scratch = scratch();
+    let path = scratch.path().join("journal");
+    let mut h = disk_host(&path);
+    super::billing::started(&mut h, JOB, 1);
+    let mut attach = claims(JOB);
+    attach.purpose = Purpose::Attach;
+    let (id, _) = h.claim(attach, NOW * 1000).unwrap();
+    let reader = h.watch_connection(id).unwrap();
+    ignored(&mut h, JOB);
+    let end = event(3, TenantEventKind::Terminal, Some(JOB), None);
+    h.event(RUNNER, &end, NOW * 1000 + 200).unwrap();
+    // Whoever was reading goes on, and gets the end as well.
+    assert_eq!(*reader.borrow(), ConnectionState::Live(LeaseState::Ended));
+    h.close(id).unwrap();
+    assert_eq!(accepted(&mut h, JOB), [false, true]);
+    drop(h);
+    assert_eq!(accepted(&mut disk_host(&path), JOB), [false, true]);
+}
+
+#[test]
+fn a_revoked_job_refuses_every_connection_also_after_its_fence() {
+    for also_ignored in [None, Some("before"), Some("after")] {
+        let scratch = scratch();
+        let path = scratch.path().join("journal");
+        let mut h = disk_host(&path);
+        super::billing::started(&mut h, JOB, 1);
+        if also_ignored == Some("before") {
+            ignored(&mut h, JOB);
+        }
+        revoked(&mut h, JOB, (NOW + 300) * 1000);
+        if also_ignored == Some("after") {
+            ignored(&mut h, JOB);
+        }
+        let end = event(3, TenantEventKind::Terminal, Some(JOB), None);
+        h.event(RUNNER, &end, NOW * 1000 + 200).unwrap();
+        assert_eq!(accepted(&mut h, JOB), [false, false]);
+        // Only the job's own record is left once the fence has expired.
+        h.snapshot.revocations.remove(JOB);
+        assert_eq!(accepted(&mut h, JOB), [false, false], "{also_ignored:?}");
+    }
 }

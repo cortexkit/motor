@@ -23,6 +23,7 @@ fn lease(job: &str, state: LeaseState) -> Lease {
         ended_at_ms: (state == LeaseState::Ended).then_some(2),
         highest_seq: 7,
         refusal: None,
+        ignored: true,
     }
 }
 

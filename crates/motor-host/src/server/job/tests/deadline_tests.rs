@@ -1244,3 +1244,60 @@ fn restarted_prestart_without_boot_timestamp_falls_back_to_claim_issue_time() {
     );
     assert!(fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
 }
+
+#[tokio::test]
+async fn the_end_of_an_ignored_job_can_be_fetched_and_a_revoked_one_refuses_everything() {
+    for revoked in [false, true] {
+        let (runtime, _, _) = fixture();
+        let c = claims(JOB);
+        let id = claim(&runtime, &c);
+        let now = unix_ms();
+        let reply = if revoked {
+            let until_ms = (now + 600_000).to_string();
+            json!({"ignored":[],"revoked":[{"job_id":JOB,"until_ms":until_ms}]})
+        } else {
+            json!({"ignored":[JOB]})
+        };
+        {
+            let mut host = runtime.host.lock().unwrap();
+            host.begin_job_boot(JOB).unwrap().unwrap();
+            host.job_runner_hello(JOB).unwrap();
+            host.delivered(id).unwrap();
+            host.job_started(JOB, now).unwrap();
+            let heartbeat = crate::billing::Request {
+                path: "/v1/hosts/test/heartbeat".into(),
+                body: vec![],
+                created_ms: now,
+                job: None,
+            };
+            host.finish_request_at(&heartbeat, 200, &reply, now)
+                .unwrap();
+            host.close(id).unwrap();
+        }
+        runtime.tick_jobs(now + 1000).unwrap();
+        assert!(runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].ended);
+        let mut attach = c.clone();
+        attach.purpose = Purpose::Attach;
+        let claimed = runtime.host.lock().unwrap().claim(attach.clone(), now);
+        if revoked {
+            assert!(claimed.is_err());
+            assert!(runtime.host.lock().unwrap().claim(c, now).is_err());
+            continue;
+        }
+        let (mut client, task) = start(runtime.clone(), attach, claimed.unwrap().0).await;
+        next_type(&mut client, "lease_ok").await;
+        write_frame(&mut client, &hello()).await.unwrap();
+        next_type(&mut client, "hello").await;
+        let from_start = json!({"type":"attach","job_id":JOB,"from_seq":0});
+        write_frame(&mut client, &from_start).await.unwrap();
+        let mut frames = Vec::new();
+        while frames
+            .last()
+            .is_none_or(|f: &Value| f["type"] != "terminal")
+        {
+            frames.push(read_frame(&mut client).await.unwrap());
+        }
+        assert_eq!(frames.last().unwrap()["outcome"]["type"], "outcome_unknown");
+        task.await.unwrap().unwrap();
+    }
+}

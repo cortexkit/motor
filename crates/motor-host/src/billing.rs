@@ -831,6 +831,7 @@ impl Host {
                 }
                 if let Some(lease) = next.leases.get_mut(&revoked.job_id) {
                     lease.refusal = Some(Refusal::Auth);
+                    lease.ignored = false;
                     if lease.state != LeaseState::Ended {
                         next.pending_cancels
                             .insert(revoked.job_id, lease.tenant.clone());
@@ -847,7 +848,9 @@ impl Host {
             {
                 if let Some(lease) = next.leases.get_mut(job) {
                     // Keep the revocation with the lease, beyond the run token's
-                    // lifetime, so a restart cannot admit the old placement.
+                    // lifetime, so a restart cannot admit the old placement. A
+                    // revoked job can be listed here too and stays revoked.
+                    lease.ignored |= lease.refusal != Some(Refusal::Auth);
                     lease.refusal = Some(Refusal::Auth);
                     if lease.state != LeaseState::Ended {
                         next.pending_cancels

@@ -45,6 +45,19 @@ pub struct Lease {
     pub highest_seq: u64,
     #[serde(default)]
     pub refusal: Option<Refusal>,
+    /// `refusal` is `Auth` only because the broker listed this job as ignored: it
+    /// counts the job no longer, and the job must not run here. Its output may
+    /// still be fetched. A revoked job has no such mark and refuses everything, also
+    /// once its entry in `revocations` has expired.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignored: bool,
+}
+
+impl Lease {
+    /// Whether the broker withdrew this job from connections of this kind.
+    fn withdrawn(&self, purpose: Purpose) -> bool {
+        self.refusal == Some(Refusal::Auth) && !(self.ignored && purpose == Purpose::Attach)
+    }
 }
 
 impl Record for Lease {
@@ -481,7 +494,7 @@ impl Host {
                 .snapshot
                 .leases
                 .get(&connection.job)
-                .is_some_and(|lease| lease.refusal == Some(Refusal::Auth))
+                .is_some_and(|lease| lease.withdrawn(connection.purpose))
             {
                 finish_connection(connection, ConnectionState::Refused(Refusal::Auth));
                 continue;
@@ -675,10 +688,7 @@ impl Host {
         let old = self.snapshot.leases.get(&claims.jti).cloned();
         // A heartbeat can revoke this host's placement while the old run token
         // is still valid. Its signature no longer authorizes admission here.
-        if old
-            .as_ref()
-            .is_some_and(|l| l.refusal == Some(Refusal::Auth))
-        {
+        if old.as_ref().is_some_and(|l| l.withdrawn(claims.purpose)) {
             return Err(Refusal::Auth.into());
         }
         if claims.purpose == Purpose::Attach {
@@ -787,6 +797,7 @@ impl Host {
                     ended_at_ms: None,
                     highest_seq: old.as_ref().map_or(0, |l| l.highest_seq),
                     refusal: None,
+                    ignored: false,
                 },
             );
             self.save(next)?;

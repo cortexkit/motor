@@ -433,6 +433,9 @@ to two times. The detail names the time that the upload took or the job waited.
 
 The host also stops a job that the broker lists as `ignored` in its heartbeat reply,
 because it has settled the job or placed it elsewhere (`job_disowned_by_broker`).
+Such a job never runs here again, but its output can still be fetched with an attach
+token. A job that the broker revoked refuses every connection as long as the
+revocation lasts.
 Tests: `crates/motor-host/src/server/job/tests/deadline_tests.rs`.
 
 #### When the host was down as a job ended
