@@ -72,18 +72,20 @@ impl Runner {
             mirror,
             &[
                 "for-each-ref",
-                "--format=%(refname)",
+                "--format=%(refname) %(objectname)",
                 "refs/snapshots",
                 "refs/tips",
                 workspace::HELD_REFS,
             ],
         )?;
-        let stale: Vec<_> = refs
-            .lines()
-            .filter(|reference| !held.contains(*reference))
-            .map(str::to_owned)
-            .collect();
-        self.report_retired_refs(mirror, &stale)?;
+        let (kept, stale): (Vec<_>, Vec<_>) = mirror_reports::refs_with_commits(&refs)
+            .into_iter()
+            .partition(|(reference, _)| held.contains(reference));
+        if stale.is_empty() {
+            return Ok(());
+        }
+        self.report_retired_refs(mirror, &stale, &kept)?;
+        let stale: Vec<_> = stale.into_iter().map(|(reference, _)| reference).collect();
         workspace::delete_refs(mirror, &stale)
     }
 

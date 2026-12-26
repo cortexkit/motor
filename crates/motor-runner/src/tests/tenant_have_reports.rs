@@ -126,6 +126,67 @@ async fn verified_import_reports_each_repository_dependency_pin_and_pruned_ref_d
 }
 
 #[tokio::test]
+async fn an_expired_have_reply_retires_no_commit_that_a_snapshot_or_tip_still_pins() {
+    let f = Fixture::new();
+    let runner = runner(&f, true, true);
+    let (request, bytes) = f.run("true");
+    f.submit(&runner, &request, &bytes);
+    runner.tick().unwrap();
+    assert_eq!(
+        terminal(&runner, request.job_id).await.outcome,
+        Outcome::Exit { code: 0 }
+    );
+    let held = runner.have(vec![RepositoryCandidates {
+        repository: f.root.clone(),
+        commits: vec![],
+    }]);
+    assert!(held[0].commits.contains(&request.snapshot_commit));
+    let mirror = runner.core.trees.mirror(&f.root);
+    let refs = |namespace: &str| git(&mirror, &["for-each-ref", "--format=%(refname)", namespace]);
+    assert!(!refs("refs/held").is_empty());
+    let reports = || {
+        pending(&runner)
+            .into_iter()
+            .filter_map(|event| event.mirror_refs)
+            .collect::<Vec<_>>()
+    };
+    reports();
+
+    // The next start remembers no have reply, so its temporary refs go while
+    // the workspace's snapshot stays.
+    runner.core.held_offers.lock().unwrap().clear();
+    runner.prune_refs().unwrap();
+    assert!(refs("refs/held").is_empty());
+    let snapshot = format!("refs/snapshots/{}", request.snapshot_commit);
+    assert_eq!(refs("refs/snapshots"), snapshot);
+    assert!(
+        reports().is_empty(),
+        "motor-host would forget commits the disk still pins"
+    );
+
+    // While an offer is open the snapshot's own ref can go. The offer's ref
+    // is no lasting pin, so the host must hear of it now.
+    runner.have(vec![RepositoryCandidates {
+        repository: f.root.clone(),
+        commits: vec![],
+    }]);
+    {
+        let mut inner = runner.core.inner.lock().unwrap();
+        inner.jobs.clear();
+        inner.catalog.workspaces.clear();
+        inner.catalog.transferred.clear();
+        inner.catalog.repositories.clear();
+    }
+    runner.prune_refs().unwrap();
+    assert!(refs("refs/snapshots").is_empty());
+    assert!(!refs("refs/held").is_empty());
+    let retired: Vec<_> = reports().into_iter().flat_map(|r| r.refs).collect();
+    assert!(retired.iter().any(|r| r.reference == snapshot
+        && r.commit == request.snapshot_commit
+        && r.repository.as_deref() == Some(f.root.as_str())));
+}
+
+#[tokio::test]
 async fn legacy_leases_and_tenant_mode_never_persist_new_report_event_kinds() {
     for (per_job, opted_in) in [(false, false), (false, true), (true, false)] {
         let f = Fixture::new();
