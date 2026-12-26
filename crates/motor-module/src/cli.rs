@@ -2085,6 +2085,8 @@ pub struct SubcClient {
     boat_only: bool,
     placement: Option<motor_lease::Placement>,
     offer_gate_spill: bool,
+    /// The name its routes are opened under.
+    harness: &'static str,
 }
 
 struct ClientRoute {
@@ -2126,6 +2128,7 @@ impl SubcClient {
             boat_only: false,
             placement: None,
             offer_gate_spill: false,
+            harness: "ck-motor-run",
         }
     }
 
@@ -2140,7 +2143,7 @@ impl SubcClient {
             .await
             .map_err(classify)?;
         let identity =
-            BindIdentity::new("ck-motor-run", format!("ck-motor-run-{}", Uuid::now_v7()));
+            BindIdentity::new(self.harness, format!("{}-{}", self.harness, Uuid::now_v7()));
         let handle = self
             .consumer
             .open_route(

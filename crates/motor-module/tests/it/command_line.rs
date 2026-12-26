@@ -1,6 +1,9 @@
 use std::{path::Path, process::Output, time::Duration};
 
 use cortexkit_test_support::{ckdev_binary, ScratchDir};
+use serde_json::{json, Value};
+use subc_protocol::{Flags, Frame, FrameType, Priority};
+use subc_transport::{authenticate_server, read_frame, write_frame};
 use tokio::{net::TcpListener, process::Command};
 
 const JOB: &str = "00000000-0000-4000-8000-000000000001";
@@ -8,6 +11,7 @@ const JOB: &str = "00000000-0000-4000-8000-000000000001";
 struct Cli {
     scratch: ScratchDir,
     listener: TcpListener,
+    connection: subc_transport::ConnectionInfo,
 }
 
 impl Cli {
@@ -24,7 +28,8 @@ impl Cli {
             key: subc_transport::generate_key().unwrap(),
             daemon_id: subc_transport::generate_daemon_id().unwrap(),
             pid: std::process::id(),
-            daemon_ver: "motor-cli-test".into(),
+            // The SDK opens routes without a project only from this version on.
+            daemon_ver: "0.39.0".into(),
         };
         let path = scratch.path().join("connection.json");
         #[cfg(unix)]
@@ -40,7 +45,11 @@ impl Cli {
         let connection = subc_os::windows_acl::create_private_file(&path);
         let connection = connection.unwrap();
         serde_json::to_writer(connection, &info).unwrap();
-        Self { scratch, listener }
+        Self {
+            scratch,
+            listener,
+            connection: info,
+        }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -67,6 +76,107 @@ impl Cli {
                 output.unwrap_or_else(|_| panic!("{args:?} did not exit")).unwrap()
             }
         }
+    }
+}
+
+/// A CortexKit service whose ck-motor has `admit_direct_exec` off: it opens a
+/// route only for the list. Runs until it is dropped.
+async fn serve_with_direct_runs_off(cli: &Cli, refusal: &str) {
+    loop {
+        let (mut stream, _) = cli.listener.accept().await.unwrap();
+        let connection = &cli.connection;
+        authenticate_server(
+            &mut stream,
+            &connection.key,
+            &connection.daemon_id,
+            &connection.daemon_ver,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        while let Ok(Some(frame)) = read_frame(&mut stream).await {
+            if frame.header.ty != FrameType::Request {
+                continue;
+            }
+            let request: Value = serde_json::from_slice(&frame.body).unwrap();
+            let op = request["op"].as_str().unwrap();
+            let reply = match op {
+                "server.describe" => Ok(json!({
+                    "op":op, "protocol_ver":1, "subc_ops":[], "capabilities":[],
+                    "connected_clients":1
+                })),
+                "catalog.list" => Ok(json!({
+                    "op":op, "generation":1, "subc_ops":[],
+                    "modules":[{
+                        "module_id":"motor", "module_version":"1.0.0", "ready":true,
+                        "roles":[], "control_ops":[],
+                        "capabilities":{
+                            "provides":["exec-remote/v1"], "requires":[], "must_never_reach":[]
+                        },
+                    }]
+                })),
+                "route.open" if request["identity"]["harness"] == "ck-motor-list" => {
+                    Ok(json!({"op":op, "route_channel":7, "route_epoch":1}))
+                }
+                "route.open" => Err(json!({"code":"motor_direct_refused", "message":refusal})),
+                "hosted.list" => Ok(json!({"builds":[]})),
+                _ => panic!("unexpected {request}"),
+            };
+            let (ty, body) = match reply {
+                Ok(body) => (FrameType::Response, body),
+                Err(body) => (FrameType::Error, body),
+            };
+            let reply = Frame::build(
+                ty,
+                Flags::new(false, Priority::Interactive, false),
+                frame.header.channel,
+                frame.header.epoch,
+                frame.header.corr,
+                serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap();
+            // The command may be gone after its last answer.
+            if write_frame(&mut stream, &reply).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_list_works_while_direct_runs_are_off_and_other_commands_name_the_setting() {
+    let cli = Cli::new().await;
+    let refusal = "set `admit_direct_exec` to `true`";
+    for (args, code, out, err) in [
+        (
+            &["list"][..],
+            0,
+            "No builds are waiting or running.\n",
+            String::new(),
+        ),
+        (
+            &["cancel", JOB, "--any"],
+            200,
+            "",
+            format!("ck motor cancel: {refusal}\n"),
+        ),
+        (
+            &["first", JOB],
+            200,
+            "",
+            format!("ck motor first: {refusal}\n"),
+        ),
+    ] {
+        let output = tokio::select! {
+            () = serve_with_direct_runs_off(&cli, refusal) => unreachable!(),
+            output = tokio::time::timeout(
+                Duration::from_secs(60),
+                cli.command(args).env_remove("AFT_GH_SHIM_WORKER").output(),
+            ) => output.unwrap().unwrap(),
+        };
+        assert_eq!(String::from_utf8_lossy(&output.stderr), err, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), out, "{args:?}");
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
     }
 }
 

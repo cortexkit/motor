@@ -241,7 +241,9 @@ A job can reach:
 
 Only Agent Foundational Toolkit and, if you turn on [`/admit_direct_exec`](#/admit_direct_exec), direct local callers such as `ck motor run`. Only the agent tools can follow an agent's job. A direct caller can follow only jobs it started, or jobs whose secret it holds.
 
-A direct caller can also list this computer's waiting and running jobs, and end any of them, with [`ck motor list`](#ck-motor-list) and [`ck motor cancel --any`](#ck-motor-cancel). Neither needs a secret, and neither shows a job's command or output.
+A direct caller can also end any job of this computer that waits or runs, with [`ck motor cancel --any`](#ck-motor-cancel). It needs no secret and doesn't see the job's command or output.
+
+Any program running as your user can list this computer's waiting and running jobs with [`ck motor list`](#ck-motor-list), also when `/admit_direct_exec` is off. The list shows no job's command or output, and it can't start or end anything.
 
 When `/admit_direct_exec` is on, any program running as your user on your computer counts as a direct caller, including commands your agents run in their shells.
 
@@ -298,7 +300,7 @@ An example that turns on direct runs and network jobs:
 
 ### `/admit_direct_exec`
 
-Lets local programs that aren't agents start jobs, which is what `ck motor run`, `ck motor attach` and `ck motor cancel` need. A direct caller can follow only the jobs it started, or jobs whose secret it holds. It can list and end every job of this computer.
+Lets local programs that aren't agents start jobs, which is what `ck motor run`, `ck motor attach` and `ck motor cancel` need. A direct caller can follow only the jobs it started, or jobs whose secret it holds. It can end every job of this computer. [`ck motor list`](#ck-motor-list) works without this setting.
 
 Default: `false`.
 
@@ -346,7 +348,7 @@ Change it if your agents or tools create worktrees somewhere else. It doesn't ch
 
 ## Commands
 
-All commands need [`/admit_direct_exec`](#/admit_direct_exec) turned on. `ck motor help` (or `ck motor --help`) prints a summary, and each command accepts `--help`.
+[`ck motor list`](#ck-motor-list) always works. The other commands need [`/admit_direct_exec`](#/admit_direct_exec) turned on; while it is off, they are refused, and the refusal names the setting and says how to turn it on. `ck motor help` (or `ck motor --help`) prints a summary, and each command accepts `--help`.
 
 ### `ck motor run`
 
@@ -466,7 +468,7 @@ Whoever waits for the job gets the usual cancelled outcome, with the text "ended
 
 ### `ck motor list`
 
-Shows the jobs of this computer that wait, upload or run, whoever started them. It reads only Remote Builds' own records and asks no server.
+Shows the jobs of this computer that wait, upload or run, whoever started them. It reads only Remote Builds' own records and asks no server. It works without [`/admit_direct_exec`](#/admit_direct_exec).
 
 ```text
 ck motor list [--platform linux|windows|macos] [--json]
@@ -532,7 +534,7 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **`hosted_platform_unsupported` or `hosted_no_host_fits`.** The broker could not place the requested platform for your account, or no eligible host fits the requested size. These refusals happen before upload. The detail retains the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or fall back to SSH.
 
-**`ck motor run` is refused straight away.** Direct runs are off by default, and the refusal says so with `motor_direct_refused`. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
+**`ck motor run` or `ck motor cancel --any` is refused straight away.** Direct runs are off by default, and the refusal says so with `motor_direct_refused`. Set [`/admit_direct_exec`](#/admit_direct_exec) to `true`.
 
 **`hosted_connect_failed` or `hosted_broker_unreachable`, with a sentence about the proxy.** Nothing ran. The sentence says what your company's proxy did: it didn't answer, wants a sign-in, or refused a server. If it refused one, ask its administrator to allow the server and port that the sentence names.
 

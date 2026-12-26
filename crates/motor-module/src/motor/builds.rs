@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 /// on direct local routes only and is not listed in the module manifest.
 pub(crate) const OPERATION: &str = "hosted.list";
 
+/// What `ck motor list` calls itself when it opens its route. While
+/// `admit_direct_exec` is off, a local program gets no route at all, except one
+/// opened under this name, which then serves only [`OPERATION`]. Any program
+/// may use the name, so it must never allow more than that.
+pub(crate) const HARNESS: &str = "ck-motor-list";
+
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -385,13 +385,17 @@ impl Daemon {
     /// claim (here it even names AFT's harness); admission must depend only on
     /// the daemon-attested principal.
     async fn bind(&self, channel: u16, principal: Value) -> Frame {
+        self.bind_as(channel, principal, "aft").await
+    }
+
+    async fn bind_as(&self, channel: u16, principal: Value, harness: &str) -> Frame {
         let mut reply = self
             .send(
                 0,
                 json!({
                     "op":"route.bind", "route_channel":channel, "epoch":1,
                     "target":{"kind":"management_surface", "module_id":"ck-motor"},
-                    "identity":{"project_root":"/repo", "harness":"aft", "session":"s"},
+                    "identity":{"project_root":"/repo", "harness":harness, "session":"s"},
                     "principal":principal, "scope":null
                 }),
             )
@@ -1508,6 +1512,59 @@ async fn direct_bind_is_refused_as_before_while_the_switch_is_off() {
         daemon.bind(AFT_CHANNEL, aft()).await.header.ty,
         FrameType::Response
     );
+}
+
+/// The list starts and ends nothing, so it needs no setting. The route it opens
+/// must not become a way around the setting for anything else.
+#[tokio::test]
+async fn a_list_route_serves_the_list_and_nothing_else_while_the_switch_is_off() {
+    let f = Fixture::new(Cut::None, 28).await;
+    let daemon = Daemon::start_with_module_id(&f, f.config.clone(), "motor").await;
+    let list_name = "ck-motor-list";
+    assert_eq!(
+        daemon
+            .bind_as(DIRECT_CHANNEL, direct(), list_name)
+            .await
+            .header
+            .ty,
+        FrameType::Response
+    );
+    let list = daemon
+        .request(DIRECT_CHANNEL, "hosted.list", json!({}))
+        .await;
+    assert_eq!(list.header.ty, FrameType::Response, "{}", body(&list));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(&list)).unwrap(),
+        json!({"builds":[]})
+    );
+    for op in [
+        "exec.run",
+        "exec.attach",
+        "exec.cancel",
+        "exec.status",
+        "hosted.first",
+        "hosted.cancel_any",
+        "hosted.check",
+        "hosted.fence_probe",
+        "remote_builds.eligibility",
+        "unknown",
+    ] {
+        let refused = error(&daemon.request(DIRECT_CHANNEL, op, json!({})).await);
+        assert_eq!(refused["code"], "motor_direct_refused", "{op}");
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains("set `admit_direct_exec` to `true`"),
+            "{op}: {message}"
+        );
+    }
+    // The name opens nothing for a caller that isn't an ordinary local program.
+    let unverified = json!({"kind":"unverified"});
+    let refused = error(
+        &daemon
+            .bind_as(OTHER_DIRECT_CHANNEL, unverified, list_name)
+            .await,
+    );
+    assert_eq!(refused["code"], "motor_unverified_refused");
 }
 
 #[tokio::test]

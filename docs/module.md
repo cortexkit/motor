@@ -363,7 +363,10 @@ the beginning of a text, so keep it when you change the rest:
 | `admit_direct_exec` | `motor_direct_refused` | `motor refuses direct binds` |
 
 A route that was bound before `admit_direct_exec` was turned off gets
-`motor_route_not_admitted` with the same advice. A macOS or Windows job that asks
+`motor_route_not_admitted` with the same advice. `ck motor list` works while the
+setting is off: it opens its route with the harness name `ck-motor-list`, which
+any local program may use. That route is bound, but serves only `hosted.list`;
+everything else on it gets `motor_direct_refused` with the same text. A macOS or Windows job that asks
 for network gets the `network_unsupported` text without a setting, because those
 jobs never get network. Tests:
 `a_terminal_shows_the_setting_and_where_to_turn_it_on`,
@@ -371,6 +374,8 @@ jobs never get network. Tests:
 `direct_net_runs_still_require_network_routing`,
 `direct_bind_is_refused_as_before_while_the_switch_is_off`,
 `a_bound_terminal_route_is_told_which_setting_was_turned_off`,
+`a_list_route_serves_the_list_and_nothing_else_while_the_switch_is_off`,
+`the_list_works_while_direct_runs_are_off_and_other_commands_name_the_setting`,
 `vm_network_refusal_names_no_setting_because_none_helps`.
 
 ## Who may call it
@@ -383,6 +388,7 @@ operation separately. Binding to the module grants nothing by itself.
 | AFT, the agent tool (`reserved:aft`) | `exec.run`, `exec.attach`, `exec.cancel`, `exec.status`, `remote_builds.eligibility` |
 | The CortexKit core (`reserved:prefrontal`) | None |
 | A direct local caller, when `admit_direct_exec` is on | `remote_builds.eligibility`, `exec.run`, and `exec.attach`, `exec.cancel`, `exec.status` for jobs its route started or whose secret it holds; the operator checks `hosted.check` and `hosted.fence_probe`; `hosted.first` for any waiting job in the store; `hosted.list` and `hosted.cancel_any` for every job in the store |
+| A direct local caller whose route uses the harness name `ck-motor-list`, when `admit_direct_exec` is off | `hosted.list` only |
 | A direct connection the daemon verified as the CortexKit desktop app, when `admit_direct_exec` is off | `remote_builds.eligibility` only |
 | Any other reserved principal, including the core's retired id `reserved:prefrontal-core`, and any other direct, unverified or absent principal | Nothing; refused by name |
 

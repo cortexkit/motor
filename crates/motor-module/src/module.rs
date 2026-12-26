@@ -841,6 +841,13 @@ fn is_desktop_route(request: &RouteBindRequest) -> bool {
             .is_some_and(|stamp| stamp.app == "alfonso-desktop")
 }
 
+/// A local program that only wants the list of builds, see
+/// [`crate::motor::builds::HARNESS`].
+fn is_list_route(request: &RouteBindRequest) -> bool {
+    matches!(request.principal, Some(Principal::Direct))
+        && request.identity.harness == crate::motor::builds::HARNESS
+}
+
 fn direct_job_not_found(module_id: &str) -> HandlerOutcome {
     HandlerOutcome::Error {
         code: "motor_job_not_found".into(),
@@ -1329,7 +1336,9 @@ impl ModuleHandler for Handler {
             Some(Principal::Reserved { module_id })
                 if module_id == "aft" || is_prefrontal(module_id) => {}
             Some(Principal::Direct)
-                if self.current_config().admit_direct_exec || is_desktop_route(request) => {}
+                if self.current_config().admit_direct_exec
+                    || is_desktop_route(request)
+                    || is_list_route(request) => {}
             Some(Principal::Direct) => {
                 return BindDecision::reject(
                     "motor_direct_refused",
@@ -1420,14 +1429,17 @@ impl ModuleHandler for Handler {
         let result = async {
             let envelope: Envelope = serde_json::from_slice(&body).map_err(io::Error::other)?;
             let config = self.current_config();
-            let (principal, desktop) = self
-                .routes
-                .lock()
-                .unwrap()
-                .get(&ctx.route_handle())
-                .map_or((None, false), |route| {
-                    (route.principal.clone(), is_desktop_route(route))
-                });
+            let (principal, desktop, list_only) =
+                self.routes.lock().unwrap().get(&ctx.route_handle()).map_or(
+                    (None, false, false),
+                    |route| {
+                        (
+                            route.principal.clone(),
+                            is_desktop_route(route),
+                            is_list_route(route),
+                        )
+                    },
+                );
             if envelope.op == ELIGIBILITY_OP
                 && match principal.as_ref() {
                     Some(Principal::Reserved { module_id }) => module_id == "aft",
@@ -1440,12 +1452,16 @@ impl ModuleHandler for Handler {
             let module_id = match principal {
                 Some(Principal::Reserved { module_id }) => module_id,
                 // Only an enabled switch admits direct requests beyond the
-                // Desktop eligibility query, even on an already bound route.
-                Some(Principal::Direct) if config.admit_direct_exec => {
+                // Desktop eligibility query and the list of builds, even on an
+                // already bound route. The list starts, changes and ends nothing.
+                Some(Principal::Direct)
+                    if config.admit_direct_exec
+                        || (list_only && envelope.op == crate::motor::builds::OPERATION) =>
+                {
                     self.record_pool_fallback(&envelope.op, &body);
                     return self.handle_direct(ctx, envelope, config).await;
                 }
-                Some(Principal::Direct) if desktop => {
+                Some(Principal::Direct) if desktop || list_only => {
                     return Ok(HandlerOutcome::Error {
                         code: "motor_direct_refused".into(),
                         message: self.direct_refusal(),

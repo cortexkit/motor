@@ -2,7 +2,8 @@
 //! list`, `ck motor first` and `ck motor cancel --any`. They name no job
 //! secret, so they skip the attach machinery of the other commands.
 
-use super::{direct_envelope, SubcClient};
+use super::{direct_envelope, SubcClient, SubmitError};
+use crate::motor::builds;
 use std::time::Duration;
 use subc_client_rs::{CallError, CallOptions};
 
@@ -34,6 +35,21 @@ fn failure(error: &CallError, what: &str) -> String {
     }
 }
 
+/// Why no route opened. ck-motor's own refusal, for example because terminal
+/// commands are turned off, says what to do, so it stands alone.
+fn route_failure(error: CallError) -> SubmitError {
+    match error.route_open_refusal() {
+        Some(refusal) if refusal.code.starts_with("motor_") => {
+            SubmitError::NotSent(refusal.message.clone())
+        }
+        _ => unreachable(&error),
+    }
+}
+
+fn unreachable(error: &impl std::fmt::Display) -> SubmitError {
+    SubmitError::Unknown(format!("ck-motor can't be reached: {error}"))
+}
+
 /// Sends one operation to ck-motor. `what` completes "is too old to ...".
 pub(super) async fn call<T: serde::de::DeserializeOwned>(
     operation: &str,
@@ -42,9 +58,18 @@ pub(super) async fn call<T: serde::de::DeserializeOwned>(
 ) -> Result<T, String> {
     let workspace =
         std::env::current_dir().map_err(|_| "the current directory is unavailable".to_owned())?;
-    let client = SubcClient::connect(&workspace)
+    let text = |failure| match failure {
+        SubmitError::NotSent(message)
+        | SubmitError::CapabilityUnavailable(message)
+        | SubmitError::Unknown(message) => message,
+    };
+    let mut client = SubcClient::connect_for_attach(&workspace)
         .await
-        .map_err(|message| format!("ck-motor can't be reached: {message}"))?;
+        .map_err(|failure| text(unreachable(&text(failure))))?;
+    if operation == builds::OPERATION {
+        client.harness = builds::HARNESS;
+    }
+    client.open_route(route_failure).await.map_err(text)?;
     let route = client.route.lock().await;
     let bytes = client
         .consumer
