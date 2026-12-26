@@ -115,6 +115,48 @@ fn removing_a_tree_follows_no_link_and_ends_at_any_depth() {
     remove_tree(&parent, MODULES).unwrap();
 }
 
+/// A walk that goes on after its preparation was stopped would keep the runner
+/// from accepting other jobs.
+#[test]
+fn a_stopped_preparation_ends_every_walk() {
+    use crate::setup_control::{scope, SetupControl, StopReason};
+    let scratch = ScratchDir::new("js-walk-stop");
+    let tree = scratch.join("node_modules");
+    fs::create_dir_all(tree.join("dep")).unwrap();
+    fs::write(tree.join("dep/index.js"), "x").unwrap();
+    let parent = owner::directory(&scratch).unwrap();
+    let modules = owner::directory(&tree).unwrap();
+    let tracked = JavascriptTree {
+        paths: Vec::new(),
+        tracked_node_modules: BTreeSet::new(),
+        objects: BTreeMap::from([(
+            PathBuf::from("file"),
+            JavascriptObject {
+                mode: "100644".into(),
+                kind: "blob".into(),
+                id: String::new(),
+            },
+        )]),
+        manifests: BTreeMap::new(),
+        pnpm_workspaces: BTreeMap::new(),
+        logical_root: None,
+    };
+    let control = std::sync::Arc::new(SetupControl::new());
+    control.stop(StopReason::Limit);
+    scope(control, || {
+        for walk in [
+            own_tree(&modules, Account::runner()),
+            remove_tree(&parent, MODULES),
+            let_others_read(&parent, &tracked),
+        ] {
+            assert_eq!(walk.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        }
+    });
+    assert!(tree.join("dep/index.js").exists());
+    remove_tree(&parent, MODULES).unwrap();
+    assert!(!tree.exists());
+}
+
 #[test]
 fn tracked_files_become_readable_for_others_and_links_are_left_alone() {
     let scratch = ScratchDir::new("js-readable");

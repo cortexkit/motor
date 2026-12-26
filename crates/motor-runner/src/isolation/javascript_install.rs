@@ -638,12 +638,10 @@ fn descriptor_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-/// The names in a folder. Reading all of them first keeps one descriptor open
-/// per folder instead of two, and lets the caller change the folder.
-fn names(folder: &File) -> io::Result<Vec<OsString>> {
-    fs::read_dir(descriptor_path(folder))?
-        .map(|entry| Ok(entry?.file_name()))
-        .collect()
+/// Reads the entries of an open folder one after the other, as there can be too
+/// many of them to keep in memory.
+fn entries(folder: &File) -> io::Result<fs::ReadDir> {
+    fs::read_dir(descriptor_path(folder))
 }
 
 /// Gives `tree` and everything in it to `account`, without following a link and
@@ -657,7 +655,7 @@ fn names(folder: &File) -> io::Result<Vec<OsString>> {
 fn own_tree(tree: &File, account: Account) -> io::Result<()> {
     struct Level {
         folder: File,
-        names: std::vec::IntoIter<OsString>,
+        entries: fs::ReadDir,
         path: PathBuf,
     }
     let device = tree.metadata()?.dev();
@@ -667,15 +665,19 @@ fn own_tree(tree: &File, account: Account) -> io::Result<()> {
     };
     own_entry(tree, &tree.metadata()?, account)?;
     let mut levels = vec![Level {
-        names: names(tree)?.into_iter(),
+        entries: entries(tree)?,
         folder: tree.try_clone()?,
         path: PathBuf::new(),
     }];
     while let Some(level) = levels.last_mut() {
-        let Some(name) = level.names.next() else {
+        // An install can leave millions of files, and a preparation that goes on
+        // for a minute after its stop makes the runner accept no more jobs.
+        crate::setup_control::check()?;
+        let Some(name) = level.entries.next() else {
             levels.pop();
             continue;
         };
+        let name = name?.file_name();
         let path = level.path.join(&name);
         let entry = open_at(&level.folder, &c_name(&name)?, libc::O_PATH)?;
         let metadata = entry.metadata()?;
@@ -699,7 +701,7 @@ fn own_tree(tree: &File, account: Account) -> io::Result<()> {
             }
             let folder = open_at(&entry, c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
             levels.push(Level {
-                names: names(&folder)?.into_iter(),
+                entries: entries(&folder)?,
                 folder,
                 path,
             });
@@ -734,6 +736,7 @@ fn let_others_read(root: &File, tracked: &JavascriptTree) -> io::Result<()> {
     // The files of one folder follow each other, except for its subfolders'.
     let mut last: Option<(PathBuf, File)> = None;
     for (path, object) in &tracked.objects {
+        crate::setup_control::check()?;
         let others = match (object.kind.as_str(), object.mode.as_str()) {
             ("tree", _) => 0o005,
             ("blob", "100755") => 0o005,
@@ -805,7 +808,8 @@ pub(crate) fn remove_store(cache: &Path) -> io::Result<()> {
 /// Removes the folder `name` of `parent` with everything in it, or a link or
 /// file of that name. No depth of nesting can exhaust the runner's descriptors
 /// or stack, which would let a repository stop it: each folder's subfolders are
-/// moved up into the tree's own top folder before it goes.
+/// moved up into the tree's own top folder before it goes. If the preparation is
+/// stopped, the rest stays for the next one.
 pub(super) fn remove_tree(parent: &File, name: &CStr) -> io::Result<()> {
     let directory = libc::O_RDONLY | libc::O_DIRECTORY;
     let root = match open_at(parent, name, directory) {
@@ -816,52 +820,64 @@ pub(super) fn remove_tree(parent: &File, name: &CStr) -> io::Result<()> {
         }
         Err(error) => return Err(error),
     };
-    let is_folder =
-        |error: &io::Error| matches!(error.raw_os_error(), Some(libc::EISDIR | libc::EPERM));
     // Nobody could have guessed these names and made one already.
     let prefix = Uuid::now_v7();
     let mut moved = 0u64;
     loop {
-        let before = moved;
-        for name in names(&root)? {
-            let name = c_name(&name)?;
-            match unlink(&root, &name, 0) {
-                Ok(()) => continue,
-                Err(error) if is_folder(&error) => {}
-                Err(error) => return Err(error),
+        // Entries that are removed or added while a folder is read can be left
+        // out, so it's read again until a pass finds nothing.
+        let (mut found, mut removed) = (false, false);
+        for entry in entries(&root)? {
+            crate::setup_control::check()?;
+            found = true;
+            let name = c_name(&entry?.file_name())?;
+            if remove_unless_full(&root, &name)? {
+                removed = true;
+                continue;
             }
             let folder = open_at(&root, &name, directory)?;
-            for inner in names(&folder)? {
-                let inner = c_name(&inner)?;
-                match unlink(&folder, &inner, 0) {
-                    Ok(()) => continue,
-                    Err(error) if is_folder(&error) => {}
-                    Err(error) => return Err(error),
+            for inner in entries(&folder)? {
+                crate::setup_control::check()?;
+                let inner = c_name(&inner?.file_name())?;
+                if !remove_unless_full(&folder, &inner)? {
+                    moved += 1;
+                    let target = CString::new(format!(".{prefix}-{moved}"))?;
+                    // SAFETY: both names end in NUL.
+                    succeeded(unsafe {
+                        libc::renameat(
+                            folder.as_raw_fd(),
+                            inner.as_ptr(),
+                            root.as_raw_fd(),
+                            target.as_ptr(),
+                        )
+                    })?;
                 }
-                match unlink(&folder, &inner, libc::AT_REMOVEDIR) {
-                    Ok(()) => continue,
-                    Err(error) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {}
-                    Err(error) => return Err(error),
-                }
-                moved += 1;
-                let target = CString::new(format!(".{prefix}-{moved}"))?;
-                // SAFETY: both names end in NUL.
-                succeeded(unsafe {
-                    libc::renameat(
-                        folder.as_raw_fd(),
-                        inner.as_ptr(),
-                        root.as_raw_fd(),
-                        target.as_ptr(),
-                    )
-                })?;
+                removed = true;
             }
-            unlink(&root, &name, libc::AT_REMOVEDIR)?;
         }
-        if moved == before {
-            break;
+        if !found {
+            return unlink(parent, name, libc::AT_REMOVEDIR);
+        }
+        if !removed {
+            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
         }
     }
-    unlink(parent, name, libc::AT_REMOVEDIR)
+}
+
+/// Removes the entry `name` of `parent`, and says whether that was possible. It
+/// isn't for a folder with something in it.
+fn remove_unless_full(parent: &File, name: &CStr) -> io::Result<bool> {
+    match unlink(parent, name, 0) {
+        Ok(()) => return Ok(true),
+        // It's a folder.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => {}
+        Err(error) => return Err(error),
+    }
+    match unlink(parent, name, libc::AT_REMOVEDIR) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::ENOTEMPTY) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
