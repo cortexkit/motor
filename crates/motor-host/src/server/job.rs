@@ -348,25 +348,37 @@ impl Runtime {
             }
             let assignment = self.job_resources.acquire(&execution)?;
             remove_spool(&assignment.spool)?;
+            // The host saves `delivered` before it sends the first byte of
+            // the Run. Only the connection that uploaded the Run can send
+            // it, and that ended with the previous process. So a job
+            // without the mark never started and never will: end it now,
+            // rather than hold its VM and checkout for its whole time limit.
+            let undelivered = {
+                let mut host = self.host.lock().expect("host lock");
+                let undelivered = host
+                    .snapshot
+                    .leases
+                    .get(job)
+                    .is_some_and(|lease| !lease.delivered && lease.started_at_ms.is_none());
+                if undelivered {
+                    // ck-motor takes this reason, with `ran: none`, as leave to
+                    // ask for another server and send its upload again. A lease
+                    // that ended before the restart keeps its own result.
+                    let cut = refusal(
+                        job,
+                        "transfer_interrupted",
+                        "the server's agent restarted before the command was sent",
+                    );
+                    host.job_refused(job, cut, unix_ms())?;
+                }
+                undelivered
+            };
             if !execution.boot_started {
                 self.stop_job(job, true, false)?;
             } else {
                 // Never issue start_job for a boot-marked execution, including
                 // one whose host died before the helper's reply arrived.
                 let running = self.control.adopt_job(job)?;
-                // The host saves `delivered` before it sends the first byte of
-                // the Run. Only the connection that uploaded the Run can send
-                // it, and that ended with the previous process. So a job
-                // without the mark never started and never will: end it now,
-                // rather than hold its VM and checkout for its whole time limit.
-                let undelivered = self
-                    .host
-                    .lock()
-                    .expect("host lock")
-                    .snapshot
-                    .leases
-                    .get(job)
-                    .is_some_and(|lease| !lease.delivered && lease.started_at_ms.is_none());
                 if undelivered {
                     if running {
                         // Like a cancel before delivery, this stop leaves the

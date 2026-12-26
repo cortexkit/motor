@@ -911,13 +911,22 @@ async fn detached_caller_retains_raw_output_returns_terminal_and_one_usage_acros
 
 #[tokio::test]
 async fn a_restart_ends_a_booted_job_whose_run_was_never_sent_and_spares_a_delivered_one() {
-    for (runner_hello, delivered) in [(false, false), (true, false), (true, true)] {
+    let reports = |runtime: &Arc<Runtime>| {
+        let host = runtime.host.lock().unwrap();
+        let outbox = host.snapshot.outbox.iter();
+        outbox.filter(|r| r.job.as_deref() == Some(JOB)).count()
+    };
+    for state in ["queued", "booting", "ready", "vm gone", "delivered"] {
         let (runtime, fake, storage) = fixture();
         let id = claim(&runtime, &claims(JOB));
-        let disk = {
+        let delivered = state == "delivered";
+        let disk = if state == "queued" {
+            let host = runtime.host.lock().unwrap();
+            host.snapshot.per_job.executions[JOB].disk_id.clone()
+        } else {
             let mut host = runtime.host.lock().unwrap();
             let execution = host.begin_job_boot_at(JOB, unix_ms()).unwrap().unwrap();
-            if runner_hello {
+            if state != "booting" {
                 host.job_runner_hello(JOB).unwrap();
             }
             if delivered {
@@ -925,6 +934,9 @@ async fn a_restart_ends_a_booted_job_whose_run_was_never_sent_and_spares_a_deliv
             }
             execution.disk_id
         };
+        if state == "vm gone" {
+            fake.gone.lock().unwrap().insert(JOB.into());
+        }
         let restarted = reopen(&runtime, fake.clone(), storage.clone());
         drop(runtime);
         restarted.recover().unwrap();
@@ -936,21 +948,50 @@ async fn a_restart_ends_a_booted_job_whose_run_was_never_sent_and_spares_a_deliv
             restarted.stop_job(JOB, true, true).unwrap();
             continue;
         }
-        assert!(calls.contains(&format!("stop:{JOB}")), "{calls:?}");
-        {
+        let stops = calls.contains(&format!("stop:{JOB}"));
+        assert_eq!(stops, matches!(state, "booting" | "ready"), "{calls:?}");
+        if state != "vm gone" {
             let host = restarted.host.lock().unwrap();
             assert!(host.snapshot.per_job.executions[JOB].ended);
             let disk = &host.snapshot.per_job.disks[&disk];
             assert_eq!(disk.attached_job, None);
             assert!(!disk.quarantined, "no command wrote to this disk");
+            assert_eq!(storage.releases.lock().unwrap()[JOB], 1);
         }
-        assert_eq!(storage.releases.lock().unwrap()[JOB], 1);
+        // The caller attaches again and learns that it may ask elsewhere.
         let frames = replayed(&restarted).await;
         let terminal = crate::replay::decode(frames.last().unwrap()).unwrap();
-        assert_eq!(terminal["outcome"]["type"], "refused_before_start");
+        assert_eq!(terminal["type"], "terminal");
+        assert_eq!(
+            terminal["outcome"],
+            json!({"type":"refused_before_start","reason":"transfer_interrupted"}),
+            "{state}"
+        );
         assert_eq!(terminal["ran"], "none");
+        assert_eq!(
+            terminal["refusal_detail"],
+            "the server's agent restarted before the command was sent"
+        );
+        // Past the time that the host waits for a lost VM's exit report. The
+        // disk of a lost VM then needs a recovery, which this fixture lacks.
+        let settle = |runtime: &Arc<Runtime>| {
+            let ticked = runtime.tick_jobs(unix_ms() + 2_000);
+            assert!(ticked.is_ok() || state == "vm gone", "{ticked:?}");
+        };
+        settle(&restarted);
+        assert_eq!(reports(&restarted), 1, "{state}");
+        let again = reopen(&restarted, fake.clone(), storage.clone());
+        drop(restarted);
+        again.recover().unwrap();
+        settle(&again);
+        assert_eq!(reports(&again), 1, "{state}");
+        let billed: Value = serde_json::from_slice(&usage(&again)).unwrap();
+        assert_eq!(billed["started_at_ms"], billed["ended_at_ms"]);
+        if state == "vm gone" {
+            continue;
+        }
         // Another job in the same workspace gets the same disk and boots.
-        let mut host = restarted.host.lock().unwrap();
+        let mut host = again.host.lock().unwrap();
         host.record_host_resources(HostResources {
             at_ms: unix_ms(),
             job_vm_headroom_mib: u64::MAX,

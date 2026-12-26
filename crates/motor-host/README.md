@@ -142,7 +142,8 @@ These rules apply to per-job mode, not to the runner's own history store:
    returned-file chunks share one sync; every later record waits for it. Host restart
    resumes the runner stream from that watermark and drops duplicates. A job
    whose Run the host had not begun to send is ended as refused before start,
-   and its VM is stopped. Tests:
+   and its VM is stopped. The reason is `transfer_interrupted`, so ck-motor asks
+   for another server and sends the job there. Tests:
    `a_restart_ends_a_booted_job_whose_run_was_never_sent_and_spares_a_delivered_one`,
    `detached_caller_retains_raw_output_returns_terminal_and_one_usage_across_poweroff_and_restart`
    and `host_down_while_command_finishes_resumes_last_sequence_and_drops_duplicate_output`
