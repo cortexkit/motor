@@ -990,9 +990,10 @@ one is written beside it as `NAME.returned-` and the last 8 characters of the jo
 ID, with one line on stderr. `ck motor run` compares size, modification time and
 SHA-256. `ck motor attach` has nothing to compare with and treats every local file
 with other contents as changed. A local file that already has the returned
-contents is left alone. Tests: `cli_return_keeps_a_file_that_changed_while_the_job_ran`,
+contents is left alone, unless the job changed its executable bit. Tests: `cli_return_keeps_a_file_that_changed_while_the_job_ran`,
 `cli_return_on_attach_replaces_only_its_own_earlier_file`,
-`cli_return_of_two_jobs_from_the_same_minute_keeps_both_files`
+`cli_return_of_two_jobs_from_the_same_minute_keeps_both_files`,
+`cli_return_of_a_file_that_became_executable_sets_the_bit`
 (`crates/motor-module/src/cli/return_tests.rs`).
 
 `--memory N`: Refused if `memory_sizes` is off. On Linux, it requests a job memory limit

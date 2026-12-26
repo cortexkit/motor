@@ -831,3 +831,41 @@ async fn cli_return_of_two_jobs_from_the_same_minute_keeps_both_files() {
         assert_eq!(fs::read(&path).unwrap(), bytes, "{}", path.display());
     }
 }
+
+// Windows has no executable bit.
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_return_of_a_file_that_became_executable_sets_the_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let some_day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for chunked in [false, true] {
+        for attach in [false, true] {
+            let scratch = cortexkit_test_support::ScratchDir::new("cli-return-chmod");
+            let root = canonicalize(scratch.path()).unwrap();
+            let path = root.join("script");
+            fs::write(&path, b"same").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let paths = vec![path.to_str().unwrap().to_owned()];
+            // The job ran `chmod +x` and changed nothing else.
+            let mut records = stream(Uuid::now_v7(), &paths, chunked, b"same");
+            let result = records.len() - 2;
+            let key = if chunked { "files" } else { "returned_files" };
+            records[result][key][0]["executable"] = json!(true);
+            let client = FakeRunner {
+                root: root.clone(),
+                records,
+                submissions: AtomicUsize::new(0),
+            };
+            for already in [false, true] {
+                crate::local_files::set_modified(&path, some_day).unwrap();
+                let (code, err) = run(&client, paths.clone(), attach).await;
+                assert_eq!(code, 23, "{err}");
+                assert_ne!(file_mode(&path) & 0o100, 0, "{err}");
+                assert_eq!(fs::read(&path).unwrap(), b"same");
+                let written = fs::metadata(&path).unwrap().modified().unwrap() != some_day;
+                assert_eq!(written, !already);
+            }
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        }
+    }
+}

@@ -1,10 +1,10 @@
 use std::{
     ffi::CString,
-    fs::File,
+    fs::{File, Metadata},
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
     },
     path::{Component, Path},
 };
@@ -102,6 +102,12 @@ pub(super) fn open(root: &Path, relative: &Path) -> io::Result<Option<File>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether a file is as executable as the job reported. The other permissions
+/// come from this computer.
+pub(super) fn has_mode(file: &Metadata, reported: Option<u32>) -> bool {
+    reported.is_none_or(|mode| (file.permissions().mode() ^ mode) & 0o100 == 0)
 }
 
 /// Puts `data` at `relative` below `root` in one step, and creates missing

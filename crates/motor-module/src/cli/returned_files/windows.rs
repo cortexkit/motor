@@ -55,6 +55,11 @@ pub(super) fn open(root: &Path, relative: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// Windows has no executable bit that could differ.
+pub(super) fn has_mode(_: &fs::Metadata, _reported: Option<u32>) -> bool {
+    true
+}
+
 /// Puts `data` at `relative` below `root` in one step, and creates missing
 /// folders. Nothing outside `root` is touched, whatever happens to the folders
 /// meanwhile. Windows has no executable bit to set, and a new file takes its

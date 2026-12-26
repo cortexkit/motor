@@ -375,6 +375,7 @@ fn deliver(
     let refused = |error: io::Error| format!("read_error (local write refused: {error})");
     let relative = relative_path(root, path)?;
     let returned = format!("{:x}", staged.hash.clone().finalize());
+    let mode = shared::returned_file_mode(staged.executable, relative);
     if let Some(file) = disk::open(root, relative).map_err(refused)? {
         let metadata = file.metadata().map_err(refused)?;
         let local = match &before {
@@ -389,18 +390,22 @@ fn deliver(
             _ => digest(file).map_err(refused)?,
         };
         if local == returned {
-            return Ok(None);
-        }
-        if before.is_none_or(|before| before.sha256 != local) {
+            if disk::has_mode(&metadata, mode) {
+                return Ok(None);
+            }
+        } else if before.is_none_or(|before| before.sha256 != local) {
             // Job numbers begin with the time, so jobs started within a minute
             // differ only towards the end.
             let mut name = path.file_name().unwrap_or_default().to_owned();
             name.push(format!(".returned-{}", &job.simple().to_string()[24..]));
             let beside = path.with_file_name(name);
+            let same = |file: File| -> io::Result<bool> {
+                Ok(disk::has_mode(&file.metadata()?, mode) && digest(file)? == returned)
+            };
             let earlier = disk::open(root, relative_path(root, &beside)?)
-                .and_then(|file| file.map(digest).transpose())
+                .and_then(|file| file.map(same).transpose())
                 .map_err(refused)?;
-            if earlier.as_ref() != Some(&returned) {
+            if earlier != Some(true) {
                 install(root, &beside, &mut staged.file, staged.executable)?;
             }
             return Ok(Some(beside));
