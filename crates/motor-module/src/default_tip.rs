@@ -70,7 +70,7 @@ fn verify(
     timeout: Duration,
     clock: &impl Fn() -> Instant,
 ) -> Result<Option<String>, Failure> {
-    let common = snapshot::git(
+    let common = snapshot::git_path(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )

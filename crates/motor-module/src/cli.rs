@@ -443,12 +443,12 @@ fn workspace_root(cwd: Option<&Path>) -> Result<PathBuf, String> {
         || std::env::current_dir().map_err(|error| format!("current directory: {error}")),
         Ok,
     )?;
-    let root = crate::snapshot::git(
+    let root = crate::snapshot::git_path(
         &cwd,
         &["rev-parse", "--path-format=absolute", "--show-toplevel"],
     )
     .map_err(|error| format!("{} is not in a git checkout: {error}", cwd.display()))?;
-    canonical(Path::new(&root), "workspace")
+    canonical(&root, "workspace")
 }
 
 fn validate_return_args(args: &RunArgs) -> Result<(), String> {
@@ -653,15 +653,15 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     };
     let cwd = canonical(&cwd, "--cwd")?;
     let git_path = |path: &Path, flag: &str| {
-        crate::snapshot::git(path, &["rev-parse", "--path-format=absolute", flag])
-            .map(PathBuf::from)
-            .map_err(|e| {
+        crate::snapshot::git_path(path, &["rev-parse", "--path-format=absolute", flag]).map_err(
+            |e| {
                 format!(
                     "{} is not in a git checkout: {}",
                     path.display(),
                     e.to_string().trim()
                 )
-            })
+            },
+        )
     };
     let workspace = workspace_root(Some(&cwd))?;
     let common = canonical(&git_path(&workspace, "--git-common-dir")?, "git common dir")?;
@@ -3839,6 +3839,31 @@ mod tests {
             &request.cwd,
         )
         .unwrap();
+    }
+
+    // Windows takes a space off the end of a folder's name.
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_whose_name_ends_in_a_space_is_found() {
+        let scratch = cortexkit_test_support::ScratchDir::new("cli-spaces");
+        for name in ["pro ject", "project "] {
+            let main = canonicalize(scratch.path()).unwrap().join(name);
+            fs::create_dir(&main).unwrap();
+            crate::snapshot::git(&main, &["init", "--quiet"]).unwrap();
+            let request = build_request(&RunArgs {
+                cwd: Some(main.clone()),
+                ..RunArgs::default()
+            })
+            .unwrap();
+            assert_eq!(request.workspace_key, main.to_str().unwrap());
+            assert_eq!(request.repository_root, main.to_str().unwrap());
+            crate::snapshot::validate(
+                &request.workspace_key,
+                &request.repository_root,
+                &request.cwd,
+            )
+            .unwrap();
+        }
     }
 
     #[test]

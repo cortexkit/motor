@@ -96,6 +96,16 @@ fn git_input(cmd: &mut Command, input: &[u8]) -> io::Result<std::process::Output
 pub(crate) fn git(path: &Path, args: &[&str]) -> io::Result<String> {
     output(command(path).args(args))
 }
+/// The one path that Git prints for `args`. Only the end of the line is taken
+/// off: outside Windows a folder's name can end in a space.
+pub(crate) fn git_path(path: &Path, args: &[&str]) -> io::Result<PathBuf> {
+    let mut line =
+        String::from_utf8(output_bytes(command(path).args(args))?).map_err(io::Error::other)?;
+    if line.ends_with('\n') {
+        line.pop();
+    }
+    Ok(line.into())
+}
 fn text(path: &Path) -> io::Result<&str> {
     path.to_str()
         .ok_or_else(|| io::Error::other("non-UTF8 repository path"))
@@ -121,7 +131,7 @@ pub(crate) fn validate(key: &str, root: &str, cwd: &str) -> io::Result<()> {
         ));
     }
     let canonical_git_path = |path: &Path, flag: &str, check: &str| {
-        git(path, &["rev-parse", "--path-format=absolute", flag])
+        git_path(path, &["rev-parse", "--path-format=absolute", flag])
             .and_then(canonicalize)
             .map_err(|_| io::Error::other(check.to_string()))
     };
@@ -295,7 +305,7 @@ fn common_git_dir(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(io::Error::other("repository path is not absolute"));
     }
-    let common = git(
+    let common = git_path(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
@@ -1042,10 +1052,10 @@ fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
         .flat_map(|p| [p.join(".gitignore"), p.join(".gitattributes")])
         .collect();
     paths.extend(controls);
-    let common = PathBuf::from(git(
+    let common = git_path(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
+    )?;
     paths.extend([
         common.join("config"),
         common.join("info/exclude"),
@@ -1104,7 +1114,7 @@ pub(crate) fn snapshot_with_hook(
 }
 
 fn index_lock_path(path: &Path) -> io::Result<PathBuf> {
-    let lock = PathBuf::from(git(path, &["rev-parse", "--git-path", "index.lock"])?);
+    let lock = git_path(path, &["rev-parse", "--git-path", "index.lock"])?;
     Ok(if lock.is_absolute() {
         lock
     } else {
