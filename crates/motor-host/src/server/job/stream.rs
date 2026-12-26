@@ -20,8 +20,7 @@ pub(super) const GUEST_HEARTBEAT: Duration = Duration::from_secs(5);
 /// 60-second read inactivity limit. Heartbeats are live-only, not replay records.
 pub(super) const CLIENT_HEARTBEAT: Duration = Duration::from_secs(10);
 
-// Replay writers hold a job-wide lock. A lost client must not hold that lock
-// indefinitely and prevent other connections from replaying or sending heartbeats.
+// A lost client must not keep its connection and the returned files it reads.
 // It counts as lost when it takes no byte for this long. A slow one may finish its
 // frame: after a reconnect the frame starts over, and would never get through.
 const REPLAY_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,6 +96,91 @@ struct Input {
     reply: Option<oneshot::Sender<Vec<u8>>>,
 }
 
+/// One request of a caller. `reply` is set once the runner has been asked.
+struct Request {
+    frame: Raw,
+    reply: Option<oneshot::Receiver<Vec<u8>>>,
+}
+
+/// Requests that arrived while the host was still writing replay to their
+/// caller. A slow caller can take minutes to read it all, and its cancel must
+/// not wait for that.
+#[derive(Default)]
+struct Intake {
+    requests: std::collections::VecDeque<Request>,
+    failed: Option<anyhow::Error>,
+}
+impl Intake {
+    /// Reading stops at this many. They are answered after the current frame.
+    const LIMIT: usize = 4;
+
+    async fn next(
+        &mut self,
+        reader: &mut Reader,
+        read: &mut (impl AsyncRead + Unpin),
+    ) -> Result<Request> {
+        if let Some(request) = self.requests.pop_front() {
+            return Ok(request);
+        }
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
+        let frame = reader.next(read).await?;
+        Ok(Request { frame, reply: None })
+    }
+
+    /// Runs `write`, and meanwhile reads requests. One for which `runner` names
+    /// the runner's input is passed on at once; its answer waits its turn.
+    async fn during<T>(
+        &mut self,
+        reader: &mut Reader,
+        read: &mut (impl AsyncRead + Unpin),
+        runner: impl Fn(&Value) -> Option<mpsc::Sender<Input>>,
+        write: impl Future<Output = T>,
+    ) -> T {
+        tokio::select! {
+            biased;
+            never = self.fill(reader, read, runner) => match never {},
+            result = write => result,
+        }
+    }
+
+    /// Never returns, and can be dropped at any await without losing a request.
+    async fn fill(
+        &mut self,
+        reader: &mut Reader,
+        read: &mut (impl AsyncRead + Unpin),
+        runner: impl Fn(&Value) -> Option<mpsc::Sender<Input>>,
+    ) -> std::convert::Infallible {
+        while self.failed.is_none() && self.requests.len() < Self::LIMIT {
+            let frame = match reader.next(read).await {
+                Ok(frame) => frame,
+                Err(error) => {
+                    // A caller may close its side and still read.
+                    self.failed = Some(error);
+                    break;
+                }
+            };
+            if frame.value["type"] == "heartbeat" {
+                continue;
+            }
+            let runner = runner(&frame.value);
+            self.requests.push_back(Request { frame, reply: None });
+            let Some(runner) = runner else { continue };
+            if let Ok(slot) = runner.reserve().await {
+                let request = self.requests.back_mut().expect("queued request");
+                let (reply, response) = oneshot::channel();
+                slot.send(Input {
+                    frame: request.frame.clone(),
+                    reply: Some(reply),
+                });
+                request.reply = Some(response);
+            }
+        }
+        std::future::pending().await
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CallerUpload {
     waiting_on: &'static str,
@@ -115,6 +199,9 @@ pub(crate) struct Stream {
     upload_detached: AtomicBool,
     caller_upload: Mutex<CallerUpload>,
     terminal_delivered: AtomicBool,
+    /// Held to choose what a caller gets next, and to replace an interrupted
+    /// upload's terminal by a cancelled one. Never held while writing to a
+    /// caller, who may be slow.
     terminal_delivery: tokio::sync::Mutex<()>,
     /// Connections that are reading returned files. Changed under the store
     /// lock when one begins, so that an expiry sees every reader before it
@@ -229,6 +316,24 @@ impl Stream {
                 .job_replay_closed(&self.job, completion)?;
         }
         result
+    }
+    #[cfg(test)]
+    /// Stands in for the runner's connection: yields each control request with
+    /// the channel for its answer.
+    pub(super) fn runner_for_test(
+        &self,
+    ) -> mpsc::UnboundedReceiver<(Value, oneshot::Sender<Vec<u8>>)> {
+        let (sender, mut requests) = mpsc::channel::<Input>(1);
+        *self.input.lock().unwrap() = Some(sender);
+        let (forward, received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(Input { frame, reply }) = requests.recv().await {
+                if let Some(reply) = reply {
+                    let _ = forward.send((frame.value, reply));
+                }
+            }
+        });
+        received
     }
     #[cfg(test)]
     pub(super) fn crash_for_test(&self) {
@@ -1321,6 +1426,30 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
     // (started, output, returned files) comes after that.
     let mut started = false;
     let mut returns_reader: Option<ReturnsReader> = None;
+    let mut intake = Intake::default();
+    // The runner's input for a control request that it answers itself, as the
+    // handling of requests below decides too.
+    let runner = |request: &Value| {
+        if !matches!(
+            request["type"].as_str(),
+            Some("cancel" | "withdraw" | "job_status")
+        ) || request["job_id"] != claims.jti
+        {
+            return None;
+        }
+        {
+            let host = runtime.host.lock().expect("host lock");
+            let ended = host
+                .snapshot
+                .billing
+                .get(&claims.jti)
+                .is_some_and(|b| b.terminal.is_some());
+            if ended || !host.snapshot.leases[&claims.jti].delivered {
+                return None;
+            }
+        }
+        stream.input.lock().expect("job input").clone()
+    };
     loop {
         note_input("terminal_delivery", &liveness);
         let delivery = stream.terminal_delivery.lock().await;
@@ -1329,10 +1458,15 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
         store_changed.mark_unchanged();
         let s = stream.clone();
         let reading_returns = returns_reader.is_some();
+        // Requests that came during the last write go before the next frame.
+        let requested = !intake.requests.is_empty();
         let frame = tokio::task::spawn_blocking(move || {
             s.with_store(|store| {
                 if reading_returns && store.returns_expired() {
                     return Ok((None, None, true));
+                }
+                if requested {
+                    return Ok((None, None, false));
                 }
                 let frame = store.cursor_value(position, minimum)?;
                 let begun = (frame.is_some() && !reading_returns && store.returns_readable())
@@ -1351,6 +1485,7 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
             }
             Err(_) if !attached => None,
             Err(_) => {
+                drop(delivery);
                 note_input("caller_output", &liveness);
                 if !replay_before_ordered(&mut liveness, &mut write, progress).await?
                     || !replay_json_frame(
@@ -1393,9 +1528,22 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                         .expect("host lock")
                         .terminal_delivered(&claims.jti, unix_ms())?;
                 }
+                if value["type"] == "terminal" {
+                    // From here on this terminal stands, so no cancel has to
+                    // wait until the caller has read it.
+                    stream.terminal_delivered.store(true, Ordering::Release);
+                }
+                drop(delivery);
                 note_input("caller_output", &liveness);
-                if !replay_before_ordered(&mut liveness, &mut write, progress).await?
-                    || !replay_frame(&mut write, &bytes, progress).await?
+                let sending = async {
+                    Ok::<_, anyhow::Error>(
+                        replay_before_ordered(&mut liveness, &mut write, progress).await?
+                            && replay_frame(&mut write, &bytes, progress).await?,
+                    )
+                };
+                if !intake
+                    .during(&mut reader, &mut read, runner, sending)
+                    .await?
                 {
                     return Ok(ConnectionEnd::ReplayWriteTimedOut);
                 }
@@ -1405,7 +1553,6 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                     progress.last_delivered_seq = Some(seq);
                 }
                 if value["type"] == "terminal" {
-                    stream.terminal_delivered.store(true, Ordering::Release);
                     // Billing acknowledgements are host metadata, not runner
                     // output. Reuse their durable record after the stored
                     // terminal on live streams and reattached streams alike.
@@ -1430,8 +1577,8 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
         drop(delivery);
         note_input("caller_read", &liveness);
         tokio::select! {
-            request = reader.next(&mut read) => {
-                let request = match request {
+            request = intake.next(&mut reader, &mut read) => {
+                let Request { frame: request, reply: asked } = match request {
                     Ok(request) => request,
                     Err(error) if hello && error.downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) => return Ok(ConnectionEnd::Disconnected),
@@ -1505,9 +1652,16 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                             let reply = stored_reply(&kind, &claims.jti, terminal)?;
                             liveness.before_ordered(&mut write).await?;
                             write_frame(&mut write, &reply).await?;
-                        } else if let Some(tx) = tx {
-                            let (reply, response) = oneshot::channel();
-                            tx.send(Input { frame: request, reply: Some(reply) }).await?;
+                        } else if asked.is_some() || tx.is_some() {
+                            let response = match (asked, tx) {
+                                (Some(response), _) => response,
+                                (None, Some(tx)) => {
+                                    let (reply, response) = oneshot::channel();
+                                    tx.send(Input { frame: request, reply: Some(reply) }).await?;
+                                    response
+                                }
+                                (None, None) => unreachable!(),
+                            };
                             let response = response.await;
                             liveness.before_ordered(&mut write).await?;
                             match response {

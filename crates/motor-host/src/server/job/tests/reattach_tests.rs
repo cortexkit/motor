@@ -275,8 +275,8 @@ async fn blackholed_run(
     next_type(&mut run_client, "hello").await;
     blackhole.active.store(true, Ordering::Release);
     attach(&mut run_client, 0).await;
-    // The Run relay polls the ordered replay write with terminal_delivery
-    // held. Keep the peer open so only a host-side detach can free it.
+    // The Run relay now waits inside a replay write. Keep the peer open so
+    // only a host-side detach can free it.
     blackhole.blocked.notified().await;
     (run_client, run_task)
 }
@@ -334,7 +334,7 @@ async fn blackholed_replay_write_times_out_without_ending_job() {
     tokio::time::resume();
     tokio::time::timeout(Duration::from_secs(2), task)
         .await
-        .expect("a replay write held terminal_delivery beyond its 30 s timeout")
+        .expect("a replay write went on beyond its 30 s timeout")
         .unwrap()
         .unwrap();
     assert_eq!(run_client.read(&mut [0]).await.unwrap(), 0);
@@ -365,6 +365,96 @@ async fn a_slow_caller_that_keeps_reading_gets_its_whole_frame() {
     assert!(started.elapsed() > Duration::from_secs(60));
     assert_eq!(crate::replay::decode(&bytes).unwrap(), frame);
     server.abort();
+}
+
+/// Checks that a cancel reaches the runner although a caller has read almost
+/// none of a long replay: that caller's own cancel, or another connection's.
+async fn cancel_during_a_long_replay(from_another_connection: bool) {
+    const OUTPUTS: u64 = 40;
+    let (runtime, _, _) = fixture();
+    let mut c = claims(JOB);
+    let id = claim(&runtime, &c);
+    c.purpose = Purpose::Attach;
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.begin_job_boot(JOB).unwrap().unwrap();
+        host.job_runner_hello(JOB).unwrap();
+        host.delivered(id).unwrap();
+    }
+    append(&runtime, json!({"type":"started","job_id":JOB,"seq":0})).await;
+    let bytes = "A".repeat(64 * 1024);
+    for seq in 1..=OUTPUTS {
+        append(
+            &runtime,
+            json!({"type":"output","seq":seq,"stream":"stdout","bytes":bytes}),
+        )
+        .await;
+    }
+    let mut runner = runtime.job_stream(JOB).unwrap().runner_for_test();
+    let connect = || {
+        let (runtime, c) = (runtime.clone(), c.clone());
+        let (client, mut server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move {
+            serve_stream(&runtime, &c, &mut server, true, Reader::default(), false).await
+        });
+        (client, task)
+    };
+    let (mut slow, slow_task) = connect();
+    request_replay(&mut slow, 0).await;
+    // The first frame shows that the replay has begun. The rest of it waits
+    // for this caller to read on.
+    assert_eq!(read_frame(&mut slow).await.unwrap()["seq"], 0);
+    let cancel = json!({"type":"cancel","job_id":JOB});
+    let other = if from_another_connection {
+        let (mut other, other_task) = connect();
+        request_replay(&mut other, OUTPUTS + 1).await;
+        write_frame(&mut other, &cancel).await.unwrap();
+        Some((other, other_task))
+    } else {
+        write_frame(&mut slow, &cancel).await.unwrap();
+        None
+    };
+    let (request, reply) = tokio::time::timeout(Duration::from_secs(20), runner.recv())
+        .await
+        .expect("a cancel waits for a slow caller to read its replay")
+        .unwrap();
+    assert_eq!(request, cancel);
+    let answer = json!({"type":"cancel_reply","job_id":JOB});
+    let mut answer_bytes = Vec::new();
+    write_frame(&mut answer_bytes, &answer).await.unwrap();
+    reply.send(answer_bytes).unwrap();
+    if let Some((mut other, other_task)) = other {
+        assert_eq!(next_type(&mut other, "cancel_reply").await, answer);
+        other_task.abort();
+    }
+    // The slow caller still gets every frame whole and in order.
+    let mut seen = Vec::new();
+    let mut answered_after = None;
+    while seen.len() < OUTPUTS as usize {
+        let frame = read_frame(&mut slow).await.unwrap();
+        match frame["type"].as_str() {
+            Some("output") => seen.push(frame["seq"].as_u64().unwrap()),
+            Some("cancel_reply") => answered_after = Some(seen.len()),
+            other => assert_eq!(other, Some("heartbeat")),
+        }
+    }
+    assert_eq!(seen, (1..=OUTPUTS).collect::<Vec<_>>());
+    if from_another_connection {
+        assert_eq!(answered_after, None);
+    } else {
+        assert!(answered_after.is_some_and(|frames| frames <= 2));
+    }
+    slow_task.abort();
+}
+
+#[tokio::test]
+async fn a_slow_callers_cancel_does_not_wait_until_it_has_read_the_replay() {
+    cancel_during_a_long_replay(false).await;
+}
+
+#[tokio::test]
+async fn a_slow_caller_does_not_hold_up_the_cancel_of_another_connection() {
+    cancel_during_a_long_replay(true).await;
 }
 
 #[tokio::test]

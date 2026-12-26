@@ -164,10 +164,13 @@ These rules apply to per-job mode, not to the runner's own history store:
 3. **No VM needed for ended attaches.** The guest powers off only after the
    terminal is stored and acknowledged. Live `cancel`, `withdraw` and
    `job_status` use the single runner connection; after the terminal they are
-   answered from the store. Attach creates no execution and sends no second
+   answered from the store. They reach the runner at once, even while a slow
+   caller still has a long replay to read. Attach creates no execution and sends no second
    usage report. Tests:
    `live_controls_use_the_single_runner_connection_and_ended_controls_use_the_store`
-   (`src/server/job/tests/replay_tests.rs`) and
+   (`src/server/job/tests/replay_tests.rs`),
+   `a_slow_callers_cancel_does_not_wait_until_it_has_read_the_replay`
+   (`src/server/job/tests/reattach_tests.rs`) and
    `attach_never_creates_disk_or_execution_live_ended_or_after_restart`
    (`tests/it/job_admission.rs`).
 4. **Retain through attach eligibility.** Output, `started`, manifest, terminal,
