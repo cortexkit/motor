@@ -61,6 +61,11 @@ function Owned-VM([string]$Id, [switch]$MustAnswer) {
 function Evidence([string]$Id, [string]$Event, $Detail) {
     @{utc=[DateTime]::UtcNow.ToString('o'); job=$Id; event=$Event; detail=$Detail} | ConvertTo-Json -Compress -Depth 8 | Add-Content -LiteralPath "$Root\evidence\$Id.jsonl" -Encoding UTF8
 }
+# Whether the monitor writes this sample: the first, every change, and one a
+# minute as a sign that it was still watching.
+function Test-SampleDue([string]$State, $Last, [DateTime]$Now) {
+    return (-not $Last) -or $Last.state -cne $State -or ($Now - $Last.utc).TotalSeconds -ge 60
+}
 $enhancedSessionRefusal = 'Enhanced Session Mode is turned on in the Hyper-V settings of this host; jobs need it off (Set-VMHost -EnableEnhancedSessionMode $false)'
 # Returns why the VM may not run a job, or nothing. A question that Hyper-V
 # doesn't answer is an error, not a reason.
@@ -357,10 +362,16 @@ switch ($Operation) {
                 try { Evidence $Job 'start-failed' $detail.Substring(0, [Math]::Min($detail.Length, 512)) } catch { [Console]::Error.WriteLine("VM start evidence write failed: $_") }
                 throw $startFailure
             }
+            $sampled = $null
             do {
                 $vm = Get-IsolatedJobVM $Job
                 if ((Get-Item "$directory\os.vhdx").Length -gt $metadata.quota) { throw 'Overlay growth quota exceeded' }
-                Evidence $Job 'host-isolation-sample' @{vm_id=$vm.Id.Guid; state=[string]$vm.State; adapters=0; integration_services=0; enhanced_session=$false}
+                $state = [string]$vm.State
+                $now = [DateTime]::UtcNow
+                if (Test-SampleDue $state $sampled $now) {
+                    Evidence $Job 'host-isolation-sample' @{vm_id=$vm.Id.Guid; state=$state; adapters=0; integration_services=0; enhanced_session=$false}
+                    $sampled = @{state=$state; utc=$now}
+                }
                 Start-Sleep -Milliseconds 250
             } while ($vm.State -ne 'Off')
             $null = Get-IsolatedJobVM $Job

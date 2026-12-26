@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'hyperv.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "Hyper-V script parse failed: $errors" }
-foreach ($name in @('Owned-VM','Get-IsolationRefusal','Get-IsolatedJobVM')) {
+foreach ($name in @('Owned-VM','Get-IsolationRefusal','Get-IsolatedJobVM','Test-SampleDue')) {
     $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (-not $function) { throw "Missing production function $name" }
     . ([scriptblock]::Create($function.Extent.Text))
@@ -61,3 +61,15 @@ $script:enhanced = $false; $script:notes = 'someone else'; $script:questions = 0
 $failure = Get-Failure { Get-IsolatedJobVM $id }
 if ($failure -notmatch 'ownership mismatch' -or $script:questions -ne 1) { throw "FAIL ownership: $failure" }
 Write-Host 'PASS a-foreign-vm-ends-the-job-at-once'
+
+$start = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+$last = $null; $written = 0
+# An hour of samples, four a second, with one change of state on the way.
+foreach ($sample in 0..14399) {
+    $now = $start.AddMilliseconds(250 * $sample)
+    $state = 'Running'
+    if ($sample -eq 7001) { $state = 'Paused' }
+    if (Test-SampleDue $state $last $now) { $written++; $last = @{state=$state; utc=$now} }
+}
+if ($written -lt 60 -or $written -gt 63) { throw "FAIL an hour wrote $written samples" }
+Write-Host 'PASS an-hour-of-samples-writes-changes-and-one-line-a-minute'

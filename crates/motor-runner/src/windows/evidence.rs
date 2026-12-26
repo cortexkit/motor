@@ -10,7 +10,7 @@ use std::{
 
 // Keep logs long enough to inspect a failed job the next day, even after the
 // 24-hour job history has expired.
-const GUEST_EVIDENCE_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
+const EVIDENCE_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
 
 pub(super) fn start_failure(layout_root: &Path, id: Uuid, memory_mib: u64) -> Option<io::Error> {
     use std::io::{BufRead, BufReader, Read};
@@ -97,14 +97,15 @@ pub(super) struct GuestEvidence {
 
 impl GuestEvidence {
     pub(super) fn prune(&self, layout_root: &Path, held: &BTreeSet<Uuid>, now: SystemTime) {
-        let (folders, bytes_freed) =
-            self.prune_with(layout_root, held, now, |path| fs::remove_dir_all(path));
-        if folders != 0 {
-            tracing::info!(
-                folders,
-                bytes_freed,
-                "pruned expired Windows guest evidence"
-            );
+        let (removed, bytes_freed) = self.prune_with(layout_root, held, now, |path| {
+            if fs::symlink_metadata(path)?.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            }
+        });
+        if removed != 0 {
+            tracing::info!(removed, bytes_freed, "pruned expired Windows job evidence");
         }
     }
 
@@ -135,15 +136,14 @@ impl GuestEvidence {
                 }
             };
             let name = entry.file_name();
-            if !name
-                .to_str()
-                .and_then(guest_job_id)
-                .is_some_and(|id| !held.contains(&id))
-            {
+            let Some((id, folder)) = name.to_str().and_then(evidence_job_id) else {
+                continue;
+            };
+            if held.contains(&id) {
                 continue;
             }
             let path = entry.path();
-            let result = match expired_bytes(&path, now, failed_removals.contains(&name)) {
+            let result = match expired_bytes(&path, folder, now, failed_removals.contains(&name)) {
                 Ok(Some(bytes)) => match remove(&path) {
                     Ok(()) => {
                         failed_removals.remove(&name);
@@ -170,12 +170,21 @@ impl GuestEvidence {
     }
 }
 
-fn guest_job_id(name: &str) -> Option<Uuid> {
-    let id = name.strip_suffix("-guest")?;
+/// The job whose evidence `name` holds, and whether that is a folder: the logs
+/// harvested from its guest, or else one of the host's record files. Files that
+/// belong to no job, such as the parent disk's verifications, are kept.
+fn evidence_job_id(name: &str) -> Option<(Uuid, bool)> {
+    let (id, folder) = match name.strip_suffix("-guest") {
+        Some(id) => (id, true),
+        None => {
+            let id = name.strip_suffix(".jsonl")?;
+            (id.strip_suffix("-qualification").unwrap_or(id), false)
+        }
+    };
     if id.len() != uuid::fmt::Hyphenated::LENGTH {
         return None;
     }
-    Uuid::parse_str(id).ok()
+    Some((Uuid::parse_str(id).ok()?, folder))
 }
 
 fn read_evidence(layout_root: &Path, evidence: &Path) -> io::Result<fs::ReadDir> {
@@ -201,16 +210,29 @@ fn refuse_link(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn expired_bytes(path: &Path, now: SystemTime, retry: bool) -> io::Result<Option<u64>> {
+fn expired_bytes(
+    path: &Path,
+    folder: bool,
+    now: SystemTime,
+    retry: bool,
+) -> io::Result<Option<u64>> {
     let metadata = fs::symlink_metadata(path)?;
     refuse_link(path, &metadata)?;
-    if !metadata.is_dir()
+    let expected = if folder {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !expected
         || (!retry
             && !now
                 .duration_since(metadata.modified()?)
-                .is_ok_and(|age| age > GUEST_EVIDENCE_RETENTION))
+                .is_ok_and(|age| age > EVIDENCE_RETENTION))
     {
         return Ok(None);
+    }
+    if !folder {
+        return Ok(Some(metadata.len()));
     }
 
     // Skip the entire folder if it contains a link. Check entries before

@@ -481,7 +481,8 @@ See [drain-and-rollback.md](drain-and-rollback.md).
 
 After a job VM is removed, the runner keeps the guest logs it collected from
 that VM for 72 hours, then deletes them; logs of a job the runner still holds
-are kept.
+are kept. The host's own record of each job, a `.jsonl` file in the `evidence`
+folder, is deleted after the same time.
 
 ## Cache disks
 

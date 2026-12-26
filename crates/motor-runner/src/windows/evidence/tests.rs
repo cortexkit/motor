@@ -59,6 +59,44 @@ fn prunes_only_old_unheld_uuid_guest_directories() {
 }
 
 #[test]
+fn job_records_expire_like_the_guest_folders() {
+    let root = ScratchDir::new("host-evidence");
+    let evidence = root.join("evidence");
+    fs::create_dir_all(&evidence).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let cutoff = now - Duration::from_secs(72 * 60 * 60);
+    let old = cutoff - Duration::from_secs(1);
+    let held = Uuid::now_v7();
+    let write = |name: String, modified: SystemTime| {
+        let path = evidence.join(name);
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(5).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        path
+    };
+    let expired = [
+        write(format!("{}.jsonl", Uuid::now_v7()), old),
+        write(format!("{}-qualification.jsonl", Uuid::now_v7()), old),
+    ];
+    let kept = [
+        write(format!("{}.jsonl", Uuid::now_v7()), cutoff),
+        write(format!("{held}.jsonl"), old),
+        write("parent-verification.jsonl".into(), old),
+        write(format!("{}.json", Uuid::now_v7()), old),
+    ];
+
+    GuestEvidence::default().prune(&root, &BTreeSet::from([held]), now);
+
+    for path in expired {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in kept {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
+#[test]
 fn partial_deletion_is_retried_even_if_it_refreshed_the_folder_age() {
     let root = ScratchDir::new("guest-evidence-retry");
     let evidence = root.join("evidence");

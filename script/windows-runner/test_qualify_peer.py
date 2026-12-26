@@ -138,6 +138,9 @@ class PeerQualificationTests(unittest.TestCase):
         self.assertEqual(monitor.count("Get-IsolatedJobVM $Job"), 2)
         self.assertNotIn("Assert-Isolated", monitor)
         self.assertNotIn("Owned-VM", monitor)
+        sample = monitor.split("Test-SampleDue $state $sampled $now", 1)[1]
+        self.assertLess(sample.index("'host-isolation-sample'"), sample.index("Start-Sleep"))
+        self.assertEqual(monitor.count("'host-isolation-sample'"), 1)
         questions = script.split("function Get-IsolationRefusal(", 1)[1].split("function Assert-Isolated(", 1)[0]
         asked = [line for line in questions.splitlines() if "(Get-VM" in line]
         self.assertEqual(len(asked), 4)

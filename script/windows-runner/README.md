@@ -89,7 +89,8 @@ the host.
   shutdown. A failed check ends the job at once. If Hyper-V doesn't answer, for
   example while its management service restarts, the job ends only after 5
   seconds without an answer. If Enhanced Session Mode was turned on, the refusal
-  says so. The creation-time VM configuration checks and later samples are
+  says so. The monitor records the first sample, every change and otherwise one
+  sample a minute. The creation-time VM configuration checks and later samples are
   evidence, not a claim that a privileged operator cannot attach a device between samples. Additional
   host hvsock registrations fail preflight for review; none are silently removed.
 - Shipping capacity is **one job that books 4 vCPUs**, in a VM with 4 processors
