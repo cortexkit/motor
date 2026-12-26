@@ -162,8 +162,8 @@ mod workspace_claim_tests {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ConnectFailure {
     pub error: Error,
-    /// One of `claims`, `proxy`, `tls`, `ssh`, `lease_hello`, `challenge`, `lease_ok`,
-    /// `runner_hello` or `timeout`.
+    /// One of `claims`, `proxy_refused`, `proxy_unreachable`, `tls`, `ssh`,
+    /// `lease_hello`, `challenge`, `lease_ok`, `runner_hello` or `timeout`.
     pub step: &'static str,
     pub host_reason: Option<String>,
     /// What the proxy did, or a firewall that inspects connections, for people.
@@ -173,7 +173,20 @@ impl ConnectFailure {
     /// Whether there was no encrypted connection to the server at all, and no
     /// proxy that refused one. Nothing of the lease has left this computer then.
     pub(super) fn server_unreachable(&self) -> bool {
-        self.step == "tls" && self.error == Error::Connect && self.proxy_fault.is_none()
+        matches!(self.step, "tls" | "proxy_unreachable") && self.error == Error::Connect
+    }
+    /// There was no connection to the server. `fault` is what the proxy did, if it
+    /// was the proxy's fault.
+    pub(super) fn not_connected(fault: Option<super::proxy::ProxyFault>) -> Box<Self> {
+        let step = match &fault {
+            None => "tls",
+            Some(fault) if fault.refused => "proxy_refused",
+            Some(_) => "proxy_unreachable",
+        };
+        Box::new(Self {
+            proxy_fault: fault.map(|fault| fault.sentence),
+            ..*Self::at(step, Error::Connect)
+        })
     }
     pub(super) fn at(step: &'static str, error: Error) -> Box<Self> {
         Box::new(Self {
@@ -233,17 +246,7 @@ pub(super) async fn connect(
         let config = client_config(lease.endpoint_spki_sha256.clone()).map_err(tls_failed)?;
         let stream = super::proxy::connect(&lease.endpoint)
             .await
-            .map_err(|proxy_fault| {
-                let step = if proxy_fault.is_some() {
-                    "proxy"
-                } else {
-                    "tls"
-                };
-                Box::new(ConnectFailure {
-                    proxy_fault,
-                    ..*ConnectFailure::at(step, Error::Connect)
-                })
-            })?;
+            .map_err(ConnectFailure::not_connected)?;
         // SNI is only a TLS routing hint. The verifier above uses neither names
         // nor trust roots: the lease's SPKI is the sole certificate identity.
         let name =

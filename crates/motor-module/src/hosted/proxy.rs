@@ -49,9 +49,20 @@ pub(super) fn request_fault(
     Some(sentence(&fault, &format!("{}:{port}", url.host_str()?)))
 }
 
-/// Opens the connection to a server at `HOST:PORT`. The error is the sentence for
-/// people if it was the proxy's fault.
-pub(super) async fn connect(endpoint: &str) -> Result<ProxyStream, Option<String>> {
+/// What a proxy did to a connection to a build server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProxyFault {
+    /// For people.
+    pub sentence: String,
+    /// The proxy answered that it doesn't connect to this server, or not with this
+    /// name and password. Asking again gives the same answer. Without it the proxy
+    /// gave no answer that counts, for example because the network just changed.
+    pub refused: bool,
+}
+
+/// Opens the connection to a server at `HOST:PORT`. The error says what the proxy
+/// did if it was the proxy's fault.
+pub(super) async fn connect(endpoint: &str) -> Result<ProxyStream, Option<ProxyFault>> {
     let (host, port) = endpoint.rsplit_once(':').ok_or(None)?;
     ConnectOptions::new()
         .proxy_tls(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -59,7 +70,15 @@ pub(super) async fn connect(endpoint: &str) -> Result<ProxyStream, Option<String
         .await
         .map_err(|error| {
             let servers = format!("the build servers, such as {endpoint}");
-            error.proxy().map(|_| sentence(&error, &servers))
+            error.proxy().map(|_| ProxyFault {
+                sentence: sentence(&error, &servers),
+                refused: matches!(
+                    error.code(),
+                    ProxyErrorCode::Refused
+                        | ProxyErrorCode::SignInRequired
+                        | ProxyErrorCode::SignInUnsupported
+                ),
+            })
         })
 }
 
@@ -118,10 +137,12 @@ mod tests {
     const CHILD: &str = "MOTOR_TEST_PROXY_CHILD";
     /// The server behind the proxy. The name never resolves outside of it.
     const SERVER: &str = "server.example:7443";
+    const SIGN_IN: &str = "sign-in.example:7443";
 
     /// Runs `test` again in a process of its own, with a proxy in its environment:
     /// the variables count for a whole process. The proxy lets through `SERVER`,
-    /// where something answers `hello`, and refuses everything else.
+    /// where something answers `hello`, wants a password for `SIGN_IN`, and refuses
+    /// everything else.
     async fn run_child(test: &str, no_proxy: &str) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -144,6 +165,12 @@ mod tests {
                         if stream.read_line(&mut line).await.unwrap() == 0 {
                             return;
                         }
+                    }
+                    if first == format!("CONNECT {SIGN_IN} HTTP/1.1\r\n") {
+                        let sign_in = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                            proxy-authenticate: Basic realm=\"proxy\"\r\ncontent-length: 0\r\n\r\n";
+                        let _ = stream.write_all(sign_in).await;
+                        return;
                     }
                     if first != format!("CONNECT {SERVER} HTTP/1.1\r\n") {
                         let refusal = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
@@ -191,6 +218,7 @@ mod tests {
         assert_eq!(&hello, b"hello");
 
         let refused = connect("other.example:7443").await.unwrap_err().unwrap();
+        let refused = refused.sentence;
         assert!(refused.contains(&proxy), "{refused}");
         assert!(
             refused.ends_with(
@@ -239,6 +267,31 @@ mod tests {
         let address = unused.local_addr().unwrap().to_string();
         drop(unused);
         assert_eq!(connect(&address).await.unwrap_err(), None);
+    }
+
+    #[tokio::test]
+    async fn only_a_proxy_that_refuses_ends_the_attempts_at_a_server() {
+        use super::super::tls::ConnectFailure;
+        if !is_child() {
+            let test =
+                "hosted::proxy::tests::only_a_proxy_that_refuses_ends_the_attempts_at_a_server";
+            return run_child(test, "").await;
+        }
+        for server in ["other.example:7443", SIGN_IN] {
+            let fault = connect(server).await.unwrap_err();
+            let failure = ConnectFailure::not_connected(fault);
+            assert!(failure.proxy_fault.is_some(), "{failure:?}");
+            assert!(!failure.server_unreachable(), "{failure:?}");
+        }
+        // The computer woke up in a network where nobody answers for the proxy yet.
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = unused.local_addr().unwrap();
+        drop(unused);
+        std::env::set_var("HTTPS_PROXY", format!("http://{address}"));
+        let failure = ConnectFailure::not_connected(connect(SERVER).await.unwrap_err());
+        assert!(failure.server_unreachable(), "{failure:?}");
+        let sentence = failure.proxy_fault.unwrap();
+        assert!(sentence.ends_with("didn't answer."), "{sentence}");
     }
 
     #[tokio::test]
