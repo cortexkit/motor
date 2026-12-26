@@ -271,8 +271,6 @@ pub struct Host {
     observed_at_ms: u64,
     pub(crate) restart_ms: u64,
     pub(crate) prior_alive_ms: u64,
-    /// Started jobs that this process has seen running.
-    jobs_seen_running: std::collections::BTreeSet<String>,
     pub(crate) provider_managed: bool,
     /// When the next billing-record retention pass is due; see `retention_tick`.
     pub(crate) retention_due_ms: u64,
@@ -334,7 +332,6 @@ impl Host {
             observed_at_ms: 0,
             restart_ms: 0,
             prior_alive_ms: 0,
-            jobs_seen_running: Default::default(),
             provider_managed: false,
             retention_due_ms: 0,
             storage: Default::default(),
@@ -965,6 +962,9 @@ impl Host {
             }
         } else if let Some(job) = event.jti.map(|j| j.to_string()) {
             let per_job = matches!(self.settings, crate::config::HostSettings::PerJob(_));
+            if live_event {
+                settlement::forget_last_known(&mut next, &job);
+            }
             // A lifecycle reconnect can replay events even though the host
             // continuously owned this VM. Only an adopted VM may have run
             // while the host was down.
@@ -1039,10 +1039,8 @@ impl Host {
                             lease.state = LeaseState::Ended;
                             lease.ended_at_ms = Some(if live_event {
                                 now_ms
-                            } else if per_job && self.prior_alive_ms == 0 {
-                                // No stored heartbeat proves any runtime before
-                                // recovery. Don't charge time in that gap.
-                                lease.started_at_ms.filter(|at| *at != 0).unwrap_or(now_ms)
+                            } else if per_job {
+                                self.job_end_ms(&job, now_ms)
                             } else {
                                 self.prior_alive_ms
                             });

@@ -200,31 +200,128 @@ fn a_second_restart_does_not_move_the_last_known_moment() {
     assert_eq!(billed(&runtime), (200, LAST_ALIVE));
 }
 
+/// What the guest reports of a job that has ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Report {
+    Result,
+    Lifecycle,
+}
+
+fn report(runtime: &Runtime, report: Report, wall_ms: u64, at: u64) {
+    let mut host = runtime.host.lock().unwrap();
+    match report {
+        Report::Result => {
+            let mut frame = terminal(JOB);
+            frame["wall_ms"] = json!(wall_ms);
+            host.receive_terminal(JOB, frame, at).unwrap();
+        }
+        Report::Lifecycle => {
+            let end = event(JOB, 3, TenantEventKind::Terminal);
+            host.event_observed(JOB, &end, at, false).unwrap();
+        }
+    }
+}
+
 #[test]
-fn a_result_after_an_outage_is_billed_by_its_own_run_time_within_what_is_known() {
-    let day: u64 = 24 * 60 * 60 * 1000;
-    for (wall_ms, end) in [
-        // It ended during the outage and says when.
-        (25_000, 25_200),
-        // The host knows that it still ran then.
-        (100, LAST_ALIVE),
-        (0, LAST_ALIVE),
-        // Nobody can bill more than the time limit of 30 s.
-        (100 * 365 * day, 30_200),
-    ] {
-        let (_storage, directory) = job_during_outage();
-        let (runtime, _) = after_outage(&directory);
-        let mut frame = terminal(JOB);
-        frame["wall_ms"] = json!(wall_ms);
+fn a_job_that_ended_in_an_outage_costs_the_same_whatever_its_guest_says_and_in_any_order() {
+    let year = 365 * 24 * 60 * 60 * 1000;
+    let orders = [
+        [Report::Result, Report::Lifecycle],
+        [Report::Lifecycle, Report::Result],
+    ];
+    for restarts in [1, 2] {
+        for order in orders {
+            for wall_ms in [0, 100, 25_000, 100 * year] {
+                let (_storage, directory) = job_during_outage();
+                let (mut runtime, _) = after_outage(&directory);
+                if restarts == 2 {
+                    // Alive for a while without an answer from the guest, whose VM
+                    // still runs.
+                    let alive = unix_ms();
+                    let mut host = runtime.host.lock().unwrap();
+                    let beat = host.heartbeat_unlogged(alive, 0, true);
+                    host.queue_heartbeat("host", &beat, alive).unwrap();
+                    drop(host);
+                    drop(runtime);
+                    runtime = after_outage(&directory).0;
+                    let host = runtime.host.lock().unwrap();
+                    assert_eq!(host.prior_alive_ms, alive);
+                }
+                let now = unix_ms();
+                for (index, kind) in order.into_iter().enumerate() {
+                    report(&runtime, kind, wall_ms, now + index as u64);
+                }
+                let mut host = runtime.host.lock().unwrap();
+                host.job_exit_received(&exit(JOB, 0), now + 2).unwrap();
+                drop(host);
+                assert_eq!(
+                    billed(&runtime),
+                    (200, LAST_ALIVE),
+                    "{restarts} {order:?} {wall_ms}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_end_seen_before_the_outage_stays_when_only_the_result_comes_later() {
+    let (_storage, directory) = job_during_outage();
+    {
+        let (runtime, _, _) = fixture();
+        reopen(&runtime, &directory);
         let mut host = runtime.host.lock().unwrap();
-        let now = unix_ms();
-        host.receive_terminal(JOB, frame, now).unwrap();
-        // The lifecycle report of the same end changes nothing any more.
-        let late = event(JOB, 3, TenantEventKind::Terminal);
-        host.event_observed(JOB, &late, now + 1, false).unwrap();
-        host.job_exit_received(&exit(JOB, 0), now + 2).unwrap();
+        let end = event(JOB, 3, TenantEventKind::Terminal);
+        host.event_observed(JOB, &end, 15_000, true).unwrap();
+    }
+    let (runtime, _) = after_outage(&directory);
+    let now = unix_ms();
+    report(&runtime, Report::Result, 100, now);
+    let mut host = runtime.host.lock().unwrap();
+    host.job_exit_received(&exit(JOB, 0), now + 1).unwrap();
+    drop(host);
+    assert_eq!(billed(&runtime), (200, 15_000));
+}
+
+#[test]
+fn a_job_whose_start_was_not_seen_before_the_outage_costs_nothing_in_any_order() {
+    for result_first in [false, true] {
+        let storage = Storage::new();
+        let directory = storage.root.path().join("journal");
+        {
+            let (runtime, _, _) = fixture();
+            reopen(&runtime, &directory);
+            record_resources(&runtime);
+            running(&runtime, JOB, true, false);
+            let mut host = runtime.host.lock().unwrap();
+            let beat = host.heartbeat_unlogged(LAST_ALIVE, 0, true);
+            host.queue_heartbeat("host", &beat, LAST_ALIVE).unwrap();
+        }
+        let (runtime, _) = after_outage(&directory);
+        let now = unix_ms() + 5000;
+        let started = || {
+            let mut host = runtime.host.lock().unwrap();
+            if result_first {
+                host.job_started(JOB, now).unwrap();
+            } else {
+                let start = event(JOB, 2, TenantEventKind::Started);
+                host.event_observed(JOB, &start, now, false).unwrap();
+            }
+        };
+        started();
+        let order = if result_first {
+            [Report::Result, Report::Lifecycle]
+        } else {
+            [Report::Lifecycle, Report::Result]
+        };
+        for (index, kind) in order.into_iter().enumerate() {
+            report(&runtime, kind, 25_000, now + 1000 + index as u64);
+        }
+        let mut host = runtime.host.lock().unwrap();
+        host.job_exit_received(&exit(JOB, 0), now + 2000).unwrap();
         drop(host);
-        assert_eq!(billed(&runtime), (200, end), "{wall_ms}");
+        let (start, end) = billed(&runtime);
+        assert_eq!(start, end, "{result_first}");
     }
 }
 
@@ -235,11 +332,17 @@ fn a_job_seen_running_after_an_outage_is_billed_to_the_end_the_host_sees() {
     let (host_end, guest) = UnixStream::pair().unwrap();
     *fake.lifecycle.lock().unwrap() = Some(host_end);
     runtime.start_job_events(JOB.into());
-    // The guest has nothing to tell from the time of the outage.
     let mut guest = guest;
-    crate::helper::write_json(&mut guest, &json!({"type":"event_replay","through_seq":2})).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !runtime.host.lock().unwrap().job_was_seen_running(JOB) {
+    let unobserved = || {
+        let host = runtime.host.lock().unwrap();
+        let evidence = host.snapshot.per_job.executions[JOB].evidence.clone();
+        evidence.is_some_and(|evidence| evidence.last_known_ms.is_some())
+    };
+    assert!(unobserved());
+    // The guest has nothing to tell from the time of the outage.
+    crate::helper::write_json(&mut guest, &json!({"type":"event_replay","through_seq":2})).unwrap();
+    while unobserved() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }

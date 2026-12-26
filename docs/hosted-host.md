@@ -440,18 +440,16 @@ Tests: `crates/motor-host/src/server/job/tests/deadline_tests.rs`.
 
 #### When the host was down as a job ended
 
-`motor-host` stores at least every 15 seconds that it is alive. If a job from before
-a restart has ended and the host hasn't seen it running since, the bill runs to the
-last of those moments, never to the restart:
+`motor-host` stores at least every 15 seconds that it is alive. At its start it
+notes the last of those moments for every job that it finds undecided. If such a job
+has ended and the host hasn't seen it running since, that moment is the end on the
+bill. It doesn't matter whether its VM is gone, the helper reports its exit, or the
+guest's result or lifecycle report comes first. The run time that the guest reports
+is never used for the bill. A job whose start the host didn't see costs nothing.
 
-- Its VM is gone, or the helper reports its exit: the last moment alive.
-- The guest's result comes first: the start plus the run time in that result, but no
-  earlier than the last moment alive and no later than now.
-- The guest's lifecycle report comes first: the last moment alive. The result that
-  follows doesn't change it.
-
-If the guest's reports show that the job still runs after the restart, its end is
-billed as the host sees it, as usual. Tests:
+The note survives further restarts. It goes when the guest's lifecycle reports show
+that the job hasn't ended yet. From then on, its end is billed as the host sees it, as
+usual. Tests:
 `crates/motor-host/src/server/job/tests/settlement_tests.rs`.
 
 #### After the result

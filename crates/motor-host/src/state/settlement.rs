@@ -20,8 +20,10 @@ pub struct Evidence {
     pub acknowledged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gone_at_ms: Option<u64>,
-    /// When the job was last known to run, if its VM was found gone after a
-    /// restart of the host. Another restart must not move that moment.
+    /// The last moment at which an earlier motor-host observed this job, or the
+    /// end that it observed. Set at the start of motor-host and removed once the
+    /// job is seen running again. While it is there, nobody knows what the job did
+    /// since, and it is the end to bill. Heartbeats and restarts don't move it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_known_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,52 +125,42 @@ impl Receipt {
 }
 
 impl Host {
-    /// Records that a started job runs now, in this process's own time.
-    pub(crate) fn job_seen_running(&mut self, job: &str) {
-        let started = |lease: &super::Lease| lease.state == LeaseState::Started;
-        if self.snapshot.leases.get(job).is_some_and(started) {
-            let leases = &self.snapshot.leases;
-            self.jobs_seen_running
-                .retain(|job| leases.get(job).is_some_and(started));
-            self.jobs_seen_running.insert(job.into());
+    /// The guest has told everything from the time before this connection, and the
+    /// job hasn't ended. So the host observes it again, and its end is billed as the
+    /// host sees it.
+    #[cfg(unix)]
+    pub(crate) fn job_observed_again(&mut self, job: &str) -> Result<(), Error> {
+        let open = self
+            .snapshot
+            .leases
+            .get(job)
+            .is_some_and(|lease| lease.state != LeaseState::Ended);
+        let bounded = self
+            .snapshot
+            .per_job
+            .executions
+            .get(job)
+            .and_then(|execution| execution.evidence.as_ref())
+            .is_some_and(|evidence| evidence.last_known_ms.is_some());
+        if !open || !bounded {
+            return Ok(());
         }
+        let mut next = self.snapshot.clone();
+        forget_last_known(&mut next, job);
+        self.save(next)
     }
 
-    #[cfg(test)]
-    pub(crate) fn job_was_seen_running(&self, job: &str) -> bool {
-        self.jobs_seen_running.contains(job)
-    }
-
-    /// The end to bill for a job whose end the host learns of at `now_ms`.
-    ///
-    /// The host can have been down when the job ended, and its own outage is not
-    /// billed. For a job that an earlier process started and this one hasn't seen
-    /// running, only the last moment at which that process was alive is known. The
-    /// guest's own run time counts from there up to now, so a guest can neither
-    /// take back time the host knows of nor add any.
-    fn job_end_ms(&self, job: &str, now_ms: u64, guest_run_ms: Option<u64>) -> u64 {
-        let execution = &self.snapshot.per_job.executions[job];
-        let earlier = self.restart_ms > 0
-            && execution
-                .boot_started_at_ms
-                .is_none_or(|boot| boot < self.restart_ms);
-        if !earlier || self.jobs_seen_running.contains(job) {
-            return now_ms;
-        }
-        let started = self.snapshot.leases.get(job).and_then(|l| l.started_at_ms);
-        let Some(started) = started else {
-            return now_ms;
-        };
-        let known = execution
-            .evidence
-            .as_ref()
+    /// The end to bill for a job whose end the host learns of at `now_ms`. What the
+    /// guest says about its run time is never an input to the bill, so this is the
+    /// same whichever of its reports comes first.
+    pub(super) fn job_end_ms(&self, job: &str, now_ms: u64) -> u64 {
+        self.snapshot
+            .per_job
+            .executions
+            .get(job)
+            .and_then(|execution| execution.evidence.as_ref())
             .and_then(|evidence| evidence.last_known_ms)
-            .unwrap_or(self.prior_alive_ms)
-            .max(started)
-            .min(now_ms);
-        guest_run_ms.map_or(known, |run| {
-            started.saturating_add(run).clamp(known, now_ms)
-        })
+            .map_or(now_ms, |known| known.min(now_ms))
     }
 
     pub fn job_started(&mut self, job: &str, now_ms: u64) -> anyhow::Result<()> {
@@ -255,7 +247,7 @@ impl Host {
             .executions
             .get_mut(job)
             .ok_or(Error::Refused(Refusal::Auth))?;
-        let end_ms = self.job_end_ms(job, now_ms, None);
+        let end_ms = self.job_end_ms(job, now_ms);
         let evidence = execution.evidence.get_or_insert_with(Default::default);
         if evidence.stop.is_none() {
             evidence.stop = Some(Stop {
@@ -298,7 +290,7 @@ impl Host {
         evidence.unclean_stop = Some(true);
         if evidence.winner.is_none() {
             evidence.winner = Some(Winner::HostStop);
-            settle_failure(&mut next, job, self.job_end_ms(job, now_ms, None), now_ms);
+            settle_failure(&mut next, job, self.job_end_ms(job, now_ms), now_ms);
             let billing = next.billing.entry(job.into()).or_default();
             let terminal = billing.terminal.get_or_insert_with(|| {
                 json!({"type":"terminal","job_id":job,
@@ -322,7 +314,7 @@ impl Host {
         let Some(execution) = next.per_job.executions.get_mut(&report.job_id) else {
             return Ok(false);
         };
-        let end_ms = self.job_end_ms(&report.job_id, now_ms, None);
+        let end_ms = self.job_end_ms(&report.job_id, now_ms);
         let evidence = execution.evidence.get_or_insert_with(Default::default);
         if let Some(receipt) = &evidence.exit {
             return Ok(receipt.report() == *report);
@@ -413,13 +405,10 @@ impl Host {
             .executions
             .get_mut(job)
             .ok_or(Error::Refused(Refusal::Auth))?;
-        let end_ms = self.job_end_ms(job, now_ms, None);
+        let end_ms = self.job_end_ms(job, now_ms);
         let evidence = execution.evidence.get_or_insert_with(Default::default);
         if evidence.exit.is_some() {
             return Ok(());
-        }
-        if evidence.gone_at_ms.is_none() && end_ms < now_ms {
-            evidence.last_known_ms = Some(end_ms);
         }
         let first = *evidence.gone_at_ms.get_or_insert(now_ms);
         let expired = now_ms >= first.saturating_add(bound);
@@ -502,16 +491,8 @@ impl Host {
             .leases
             .get_mut(job)
             .ok_or(Error::Refused(Refusal::Auth))?;
-        // The lifecycle report of this end can have come first, after an outage of
-        // the host. It has set the last moment known then.
-        let replayed = lease.state == LeaseState::Ended
-            && next.billing.get(job).is_some_and(|b| {
-                b.ended_observed_ms.is_some() && b.terminal.is_none() && !b.terminal_live
-            });
         lease.state = LeaseState::Ended;
-        if !replayed || lease.ended_at_ms.is_none() {
-            lease.ended_at_ms = Some(self.job_end_ms(job, now_ms, frame["wall_ms"].as_u64()));
-        }
+        lease.ended_at_ms = Some(self.job_end_ms(job, now_ms));
         let memory = evidence.memory.as_ref();
         if frame["mem_over_mib_ms"].as_u64().is_none() {
             if let Some(over) = memory.and_then(|s| s.mem_over_mib_ms).flatten() {
@@ -533,6 +514,53 @@ impl Host {
         defer_usage(&mut next, job);
         finalize_usage(&mut next, job);
         self.save(next)
+    }
+}
+
+pub(super) fn forget_last_known(next: &mut Snapshot, job: &str) {
+    if let Some(evidence) = next
+        .per_job
+        .executions
+        .get_mut(job)
+        .and_then(|execution| execution.evidence.as_mut())
+    {
+        evidence.last_known_ms = None;
+    }
+}
+
+/// Fixes, for each job that an earlier motor-host left undecided, the last moment
+/// it was observed. A bound that is already there comes from an earlier outage in
+/// which nobody has seen the job since, and stays.
+pub(crate) fn bound_unobserved_jobs(next: &mut Snapshot, prior_alive_ms: u64, now_ms: u64) {
+    let jobs: Vec<String> = next
+        .per_job
+        .executions
+        .open()
+        .filter(|(job, execution)| {
+            execution.boot_started
+                && next.leases.get(job).is_some_and(|lease| lease.delivered)
+                && execution.evidence.as_ref().is_none_or(|evidence| {
+                    evidence.winner.is_none() && evidence.last_known_ms.is_none()
+                })
+        })
+        .map(|(job, _)| job.clone())
+        .collect();
+    for job in jobs {
+        let lease = &next.leases[&job];
+        let known = if lease.state == LeaseState::Ended {
+            // The end itself was observed. Only the result is missing.
+            lease.ended_at_ms
+        } else {
+            // Without a stored heartbeat no run time before now is proven.
+            Some(prior_alive_ms)
+                .filter(|at| *at != 0)
+                .or(lease.started_at_ms)
+        };
+        let execution = next.per_job.executions.get_mut(&job).expect("listed job");
+        execution
+            .evidence
+            .get_or_insert_with(Default::default)
+            .last_known_ms = Some(known.unwrap_or(now_ms));
     }
 }
 

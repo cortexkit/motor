@@ -281,6 +281,7 @@ impl Host {
             .counter
             .saturating_add(1)
             .max(now_ms.saturating_mul(1000));
+        crate::state::settlement::bound_unobserved_jobs(&mut next, self.prior_alive_ms, now_ms);
         let unrecorded = end_unrecorded_usage(&mut next, now_ms);
         self.save(next)?;
         if unrecorded > 0 {

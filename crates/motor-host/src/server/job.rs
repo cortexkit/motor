@@ -542,7 +542,7 @@ impl Runtime {
                             let mut host = runtime.host.lock().expect("host lock");
                             let seq = host.snapshot.vms.get(&job).map_or(0, |vm| vm.event_seq);
                             if observation.caught_up(seq) {
-                                host.job_seen_running(&job);
+                                host.job_observed_again(&job)?;
                             }
                             continue;
                         }
@@ -561,7 +561,7 @@ impl Runtime {
                                 observation.is_live(event.event_seq),
                             )?;
                             if observation.caught_up(event.event_seq) {
-                                host.job_seen_running(&job);
+                                host.job_observed_again(&job)?;
                             }
                         }
                         runtime.observe_overdue_setup(&job, &event, unix_ms());
