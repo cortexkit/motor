@@ -2250,23 +2250,24 @@ fn output_splits_large_appends_at_page_boundaries_with_committed_offsets() {
             Some(2 * 1024 * 1024 + 219),
         )
         .unwrap();
-    for sequence in 0..2 {
+    // A chunk from the output log is at most 512 KiB, so that it fits a frame
+    // once it is encoded. Two of them fill a page of 1 MiB.
+    for sequence in [0, 2] {
         let page = runner.replay(id, sequence).unwrap();
         assert!(
-            matches!(page.as_slice(), [Frame::Output(output)] if output.seq == sequence && output.bytes.0.len() == 1024 * 1024)
+            matches!(page.as_slice(), [Frame::Output(first), Frame::Output(second)]
+                if first.seq == sequence && first.bytes.0.len() == 512 * 1024
+                    && second.seq == sequence + 1 && second.bytes.0.len() == 512 * 1024)
         );
     }
-    let tail = runner.replay(id, 2).unwrap();
+    let tail = runner.replay(id, 4).unwrap();
     assert!(
-        matches!(tail.as_slice(), [Frame::Output(output), Frame::Terminal(_)] if output.seq == 2 && output.bytes.0 == [b'a'; 19])
+        matches!(tail.as_slice(), [Frame::Output(output), Frame::Terminal(_)] if output.seq == 4 && output.bytes.0 == [b'a'; 19])
     );
     let legacy: Job = serde_json::from_reader(File::open(runner.record_path(id)).unwrap()).unwrap();
-    assert_eq!(legacy.next_seq, 3);
+    assert_eq!(legacy.next_seq, 5);
     assert_eq!(legacy.stdout_offset, 2 * 1024 * 1024 + 219);
-    assert!(legacy
-        .chunks
-        .iter()
-        .all(|chunk| chunk.length <= 1024 * 1024));
+    assert!(legacy.chunks.iter().all(|chunk| chunk.length <= 512 * 1024));
 }
 
 fn rewrite_rules() -> Vec<crate::output_rewrite::Rewrite> {
