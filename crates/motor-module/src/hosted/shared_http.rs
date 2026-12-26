@@ -114,10 +114,26 @@ mod tests {
         }
     }
 
-    /// Reads the answer to its end and gives the connection time to go back.
-    async fn finish(reply: reqwest::Response) {
-        assert_eq!(reply.bytes().await.unwrap(), "{}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    /// Sends requests until one arrives on a connection that was open before. A
+    /// connection returns to the client only a moment after its answer was read.
+    async fn until_reused<F: std::future::Future<Output = ()>>(
+        server: &Server,
+        mut send: impl FnMut(usize) -> F,
+    ) {
+        let started = tokio::time::Instant::now();
+        for number in 1.. {
+            let open = server.requests().len();
+            send(number).await;
+            if server.requests().len() == open {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "every request opened a connection: {:?}",
+                server.requests()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
@@ -127,39 +143,53 @@ mod tests {
             broker_url: Some(broker.url.clone()),
             ..Config::default()
         };
-        for bearer in ["one", "two"] {
+        let config = &config;
+        let job = |number: usize| async move {
             // Each job has a client of its own.
-            let client = Client::new(HostedJobState::new(&config));
-            let reply = client
-                .post_once("/v1/leases", &serde_json::json!({}), bearer)
+            let reply = Client::new(HostedJobState::new(config))
+                .post_once(
+                    "/v1/leases",
+                    &serde_json::json!({}),
+                    &format!("job-{number}"),
+                )
                 .await
                 .unwrap();
-            finish(reply).await;
-        }
+            assert_eq!(reply.bytes().await.unwrap(), "{}");
+        };
+        job(0).await;
+        until_reused(&broker, job).await;
         let requests = broker.requests();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0].len(), 2, "{requests:?}");
-        for (request, bearer) in requests[0].iter().zip(["one", "two"]) {
+        let shared = requests.iter().find(|requests| requests.len() > 1).unwrap();
+        for request in shared {
             assert!(request.starts_with("POST /v1/leases "), "{request}");
-            assert!(
-                request.ends_with(&format!("Bearer {bearer}\n")),
-                "{request}"
-            );
+            assert_eq!(request.matches("Bearer job-").count(), 1, "{request}");
         }
+        assert_ne!(shared[0], shared[1]);
     }
 
     #[tokio::test]
     async fn a_changed_proxy_setting_takes_a_new_connection_through_it() {
         let (broker, proxy) = (Server::new().await, Server::new().await);
-        let url = format!("{}/v1/leases", broker.url);
-        for setting in [None, Some(&proxy.url), Some(&proxy.url), None] {
-            let client = client_via(&broker.url, setting.cloned());
-            finish(client.post(&url).body("{}").send().await.unwrap()).await;
-        }
+        let address = &format!("{}/v1/leases", broker.url);
+        let (broker_url, proxy_url) = (&broker.url, &proxy.url);
+        let send = |proxy: Option<String>| async move {
+            let request = client_via(broker_url, proxy).post(address).body("{}");
+            let reply = request.send().await.unwrap();
+            assert_eq!(reply.bytes().await.unwrap(), "{}");
+        };
+        send(None).await;
+        assert_eq!(broker.requests().len(), 1);
+        send(Some(proxy_url.clone())).await;
+        until_reused(&proxy, |_| send(Some(proxy_url.clone()))).await;
+        assert_eq!(broker.requests().len(), 1);
+        send(None).await;
+        assert_eq!(broker.requests().len(), 2);
         // Through a proxy the request names the whole address.
-        let whole = format!("POST {url} HTTP/1.1\n");
-        assert_eq!(proxy.requests(), [[whole.clone(), whole]]);
-        let direct = vec!["POST /v1/leases HTTP/1.1\n".to_owned()];
-        assert_eq!(broker.requests(), [direct.clone(), direct]);
+        for request in proxy.requests().iter().flatten() {
+            assert_eq!(*request, format!("POST {address} HTTP/1.1\n"));
+        }
+        for request in broker.requests().iter().flatten() {
+            assert_eq!(request, "POST /v1/leases HTTP/1.1\n");
+        }
     }
 }
