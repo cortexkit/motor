@@ -333,7 +333,7 @@ impl Backend for LinuxTenants {
         let path = registry.generation.with_file_name("unclean-stop.json");
         match fs::trusted_file(&path) {
             Ok(file) => {
-                let _: Value = serde_json::from_reader(file)
+                let _: Value = serde_json::from_reader(BufReader::new(file))
                     .map_err(|e| Error(format!("invalid unclean-stop record: {e}")))?;
                 Ok(true)
             }
@@ -397,17 +397,18 @@ impl Backend for LinuxTenants {
         crate::tenant::validate_name(tenant)?;
         // Validate before even opening the registry directory. trusted_file
         // rejects symlinks in every component as well as writable ancestors.
-        let r: Registry = serde_json::from_reader(fs::trusted_file(
+        let r: Registry = serde_json::from_reader(BufReader::new(fs::trusted_file(
             &Path::new(REGISTRY).join(format!("{tenant}.json")),
-        )?)
+        )?))
         .map_err(|e| Error(e.to_string()))?;
         r.validate(tenant)?;
         Ok(r)
     }
     fn key(&mut self, r: &Registry) -> Result<SnapshotKey> {
-        let mut key: SnapshotKey =
-            serde_json::from_reader(fs::trusted_file(&r.image().join("manifest.json"))?)
-                .map_err(|e| Error(e.to_string()))?;
+        let mut key: SnapshotKey = serde_json::from_reader(BufReader::new(fs::trusted_file(
+            &r.image().join("manifest.json"),
+        )?))
+        .map_err(|e| Error(e.to_string()))?;
         if key.version != r.image_version {
             return Err(Error("tenant image manifest version mismatch".into()));
         }
@@ -429,8 +430,10 @@ impl Backend for LinuxTenants {
             return Ok(None);
         }
         Ok(Some(
-            serde_json::from_reader(fs::trusted_file(&r.suspend.join("key.json"))?)
-                .map_err(|e| Error(e.to_string()))?,
+            serde_json::from_reader(BufReader::new(fs::trusted_file(
+                &r.suspend.join("key.json"),
+            )?))
+            .map_err(|e| Error(e.to_string()))?,
         ))
     }
     fn running(&mut self, tenant: &str) -> bool {
@@ -836,7 +839,8 @@ impl Backend for LinuxTenants {
         let paths = crate::removal::Paths::live();
         let _lock = crate::removal::lock(&paths)?;
         crate::removal::refuse_reassigned_tap(&paths, tenant, registry, true, |path| {
-            serde_json::from_reader(fs::trusted_file(path)?).map_err(|e| Error(e.to_string()))
+            serde_json::from_reader(BufReader::new(fs::trusted_file(path)?))
+                .map_err(|e| Error(e.to_string()))
         })?;
         let unix_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -856,7 +860,8 @@ impl Backend for LinuxTenants {
             &paths,
             tenant,
             |path| {
-                serde_json::from_reader(fs::trusted_file(path)?).map_err(|e| Error(e.to_string()))
+                serde_json::from_reader(BufReader::new(fs::trusted_file(path)?))
+                    .map_err(|e| Error(e.to_string()))
             },
             tenant_network::remove,
         )?

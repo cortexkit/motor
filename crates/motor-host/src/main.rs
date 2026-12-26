@@ -205,7 +205,7 @@ fn main() -> Result<()> {
                 args.len() == 2,
                 "usage: motor-host select-job-images <config.json> <generation> [--replace-idle]"
             );
-            let config: Config = serde_json::from_reader(File::open(&args[0])?)?;
+            let config: Config = serde_json::from_reader(BufReader::new(File::open(&args[0])?))?;
             ensure!(
                 config.mode == HostMode::PerJob,
                 "select-job-images requires per_job mode"
@@ -255,7 +255,7 @@ fn main() -> Result<()> {
         let path = std::env::args_os()
             .nth(2)
             .context("usage: motor-host --sandbox <config.json>")?;
-        let config = serde_json::from_reader(File::open(path)?)?;
+        let config = serde_json::from_reader(BufReader::new(File::open(path)?))?;
         return tokio_runtime()?.block_on(motor_host::sandbox::run(config));
     }
     let path = std::env::args_os()
@@ -280,7 +280,7 @@ async fn run_host(
 ) -> Result<()> {
     #[cfg(windows)]
     let protected = motor_host::windows_state::Tree::for_config(&path)?;
-    let config: Config = serde_json::from_reader(File::open(&path)?)?;
+    let config: Config = serde_json::from_reader(BufReader::new(File::open(&path)?))?;
     #[cfg(windows)]
     if service.is_some() && config.mode == HostMode::LocalRunner {
         service_logging::init(&path, &protected)?;
@@ -490,7 +490,8 @@ fn configure_tenant_helper(
         .bindings
         .as_ref()
         .context("missing field `bindings`")?;
-    let bindings: BTreeMap<String, Binding> = serde_json::from_reader(File::open(bindings)?)?;
+    let bindings: BTreeMap<String, Binding> =
+        serde_json::from_reader(BufReader::new(File::open(bindings)?))?;
     let mut tenants = BTreeMap::new();
     for (vm, binding) in bindings {
         ensure!(
@@ -498,9 +499,9 @@ fn configure_tenant_helper(
             "duplicate tenant or empty VM binding"
         );
         validate_name(&binding.tenant)?;
-        let registry: Registry = serde_json::from_reader(File::open(
+        let registry: Registry = serde_json::from_reader(BufReader::new(File::open(
             registry_dir.join(format!("{}.json", binding.tenant)),
-        )?)?;
+        )?))?;
         registry.validate(&binding.tenant)?;
         helper.pressure_cgroups.insert(
             binding.tenant.clone(),
@@ -572,7 +573,7 @@ fn configured_runtime(
 // Validate settings without opening keys, journals or sockets. Installation can
 // check a staged configuration even before those resources exist.
 fn check_config(path: &std::path::Path) -> Result<()> {
-    let config: Config = serde_json::from_reader(File::open(path)?)?;
+    let config: Config = serde_json::from_reader(BufReader::new(File::open(path)?))?;
     if config.mode == HostMode::LocalRunner {
         config.local_settings()?;
     } else {
@@ -710,7 +711,7 @@ fn show_enrollment(args: Vec<String>) -> Result<enroll::Enrollment> {
 }
 
 fn enrollment_config(path: &str) -> Result<Config> {
-    let config: Config = serde_json::from_reader(File::open(path)?)?;
+    let config: Config = serde_json::from_reader(BufReader::new(File::open(path)?))?;
     ensure!(
         config.fake_broker_url.is_none(),
         "a config with fake_broker_url is qualification-only and cannot be enrolled"

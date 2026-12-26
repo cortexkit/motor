@@ -388,7 +388,7 @@ pub fn send_response(stream: &mut UnixStream, response: Response) -> Result<()> 
 pub fn load_config(path: &Path) -> Result<crate::config::Config> {
     let file: File = fs::trusted_file(path)?;
     let config: crate::config::Config =
-        serde_json::from_reader(file).map_err(|e| Error(e.to_string()))?;
+        serde_json::from_reader(BufReader::new(file)).map_err(|e| Error(e.to_string()))?;
     config.validate_resources()?;
     config.warn_deprecated_slot_fields();
     Ok(config)

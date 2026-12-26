@@ -88,7 +88,7 @@ pub(super) fn open_disk(root: &Path, account: &str, disk_id: &str) -> Result<(Wo
         return Err(Error("insecure workspace registry".into()));
     }
     let registry: Workspace =
-        serde_json::from_reader(registry).map_err(|e| Error(e.to_string()))?;
+        serde_json::from_reader(BufReader::new(registry)).map_err(|e| Error(e.to_string()))?;
     if registry.account != account || registry.workspace_disk_id != disk_id {
         return Err(Error("workspace identity mismatch".into()));
     }
@@ -198,9 +198,10 @@ pub(super) fn delete(root: &Path, account: &str, disk_id: &str) -> Result<()> {
     let trash = root.join(format!(".trash-{disk_id}"));
     if path.try_exists()? {
         trusted_directory(&path)?;
-        let registry: Workspace =
-            serde_json::from_reader(fs::trusted_file(&path.join("registry.json"))?)
-                .map_err(|e| Error(e.to_string()))?;
+        let registry: Workspace = serde_json::from_reader(BufReader::new(fs::trusted_file(
+            &path.join("registry.json"),
+        )?))
+        .map_err(|e| Error(e.to_string()))?;
         if registry.account != account || registry.workspace_disk_id != disk_id {
             return Err(Error("workspace deletion identity mismatch".into()));
         }

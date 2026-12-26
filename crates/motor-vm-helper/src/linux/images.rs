@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     fs::{File, OpenOptions, Permissions},
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -61,9 +61,10 @@ fn lock(root: &Path, id: &str) -> Result<File> {
 }
 
 fn manifest(root: &Path) -> Result<Manifest> {
-    let manifest: Manifest =
-        serde_json::from_reader(fs::trusted_file(&root.join("manifest.json"))?)
-            .map_err(|e| Error(format!("invalid image manifest: {e}")))?;
+    let manifest: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(
+        &root.join("manifest.json"),
+    )?))
+    .map_err(|e| Error(format!("invalid image manifest: {e}")))?;
     manifest.validate()?;
     Ok(manifest)
 }
@@ -74,8 +75,8 @@ fn pin(staging: &Path, root: &Path, id: &str) -> Result<Manifest> {
     directory(&pins)?;
     let path = pins.join(format!("{id}.json"));
     if path.try_exists()? {
-        let previous: Manifest =
-            serde_json::from_reader(fs::trusted_file(&path)?).map_err(|e| Error(e.to_string()))?;
+        let previous: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(&path)?))
+            .map_err(|e| Error(e.to_string()))?;
         if previous != staged {
             return Err(Error("pinned generation manifest changed".into()));
         }
@@ -300,12 +301,13 @@ fn published_generations(root: &Path) -> Result<Vec<String>> {
         let verified = (|| -> Result<()> {
             let _lock = lock(root, &id)?;
             let manifest = manifest(&entry.path())?;
-            let source: Manifest =
-                serde_json::from_reader(fs::trusted_file(&entry.path().join("source.json"))?)
-                    .map_err(|e| Error(e.to_string()))?;
-            let pinned: Manifest = serde_json::from_reader(fs::trusted_file(
+            let source: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(
+                &entry.path().join("source.json"),
+            )?))
+            .map_err(|e| Error(e.to_string()))?;
+            let pinned: Manifest = serde_json::from_reader(BufReader::new(fs::trusted_file(
                 &root.join("pins").join(format!("{id}.json")),
-            )?)
+            )?))
             .map_err(|e| Error(e.to_string()))?;
             source.validate()?;
             if source != pinned
@@ -371,7 +373,7 @@ fn publish(
     let dest = root.join(id);
     if dest.try_exists()? {
         let previous: Manifest =
-            serde_json::from_reader(fs::trusted_file(&dest.join("source.json"))?)
+            serde_json::from_reader(BufReader::new(fs::trusted_file(&dest.join("source.json"))?))
                 .map_err(|e| Error(e.to_string()))?;
         if previous != pinned {
             return Err(Error("generation identities cannot be reused".into()));

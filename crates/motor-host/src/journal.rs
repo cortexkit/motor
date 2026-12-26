@@ -97,7 +97,7 @@ impl Journal for FileJournal {
                         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
                     }
                     let mut file = options.open(path)?;
-                    serde_json::to_writer(&mut file, request).map_err(io::Error::other)?;
+                    file.write_all(&serde_json::to_vec(request).map_err(io::Error::other)?)?;
                     file.sync_all()?;
                 }
             }
@@ -113,7 +113,9 @@ impl Journal for FileJournal {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&temporary)?;
-        serde_json::to_writer(&mut file, snapshot).map_err(io::Error::other)?;
+        // Serializing into the file itself would make one system call for
+        // every few bytes.
+        file.write_all(&serde_json::to_vec(snapshot).map_err(io::Error::other)?)?;
         file.flush()?;
         file.sync_all()?;
         #[cfg(unix)]

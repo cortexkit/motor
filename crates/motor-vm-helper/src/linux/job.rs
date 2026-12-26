@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
+    io::BufReader,
     os::{
         fd::AsRawFd,
         unix::{
@@ -1085,9 +1086,10 @@ impl LinuxJobs {
             ));
         }
         let workspace = self.workspaces.join(&start.workspace_disk_id);
-        let registry: Workspace =
-            serde_json::from_reader(fs::trusted_file(&workspace.join("registry.json"))?)
-                .map_err(|e| Error(format!("invalid workspace registry: {e}")))?;
+        let registry: Workspace = serde_json::from_reader(BufReader::new(fs::trusted_file(
+            &workspace.join("registry.json"),
+        )?))
+        .map_err(|e| Error(format!("invalid workspace registry: {e}")))?;
         job::validate_account(&registry.account)?;
         job::validate_id(&registry.workspace_disk_id)?;
         if registry.account != start.account
@@ -1113,9 +1115,10 @@ impl LinuxJobs {
         // records exclude concurrent use by both workspace id and device/inode.
         // A local flock would expire when start returns, not when the VM exits.
         let image = Path::new(job::IMAGES).join(&start.image_generation_id);
-        let hashes: crate::images::Manifest =
-            serde_json::from_reader(fs::trusted_file(&image.join("manifest.json"))?)
-                .map_err(|e| Error(format!("invalid sealed image manifest: {e}")))?;
+        let hashes: crate::images::Manifest = serde_json::from_reader(BufReader::new(
+            fs::trusted_file(&image.join("manifest.json"))?,
+        ))
+        .map_err(|e| Error(format!("invalid sealed image manifest: {e}")))?;
         hashes.validate()?;
         let inputs = [
             (fs::trusted_file(&image.join("kernel"))?, "kernel", true),

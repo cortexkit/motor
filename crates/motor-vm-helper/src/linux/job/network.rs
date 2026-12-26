@@ -78,7 +78,7 @@ fn tenant_taps(root: &Path) -> Result<Vec<Tap>> {
             .and_then(|s| s.to_str())
             .ok_or_else(|| Error("invalid tenant registry name".into()))?;
         let registry: crate::tenant::Registry =
-            serde_json::from_reader(fs::trusted_file(&path)?)
+            serde_json::from_reader(BufReader::new(fs::trusted_file(&path)?))
                 .map_err(|error| Error(format!("invalid tenant registry: {error}")))?;
         registry.validate(name)?;
         taps.push(Tap::from(&registry));
