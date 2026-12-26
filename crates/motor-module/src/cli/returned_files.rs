@@ -173,18 +173,20 @@ impl Returns {
         if self.invalid.is_some() {
             return;
         }
-        let assembler = self
-            .assembler
-            .take()
-            .unwrap_or_else(|| motor_protocol::ReturnAssembler::new(&self.requested, self.cap));
+        let started = self.assembler.take();
+        let assembler = || motor_protocol::ReturnAssembler::new(&self.requested, self.cap);
         let verified = if manifest
             .files
             .iter()
             .any(|entry| entry.cause() == Some(&shared::ReturnPathsFailureCause::Expired))
         {
-            assembler.finish_expired_replay(manifest, last_output_seq)
+            // The runner keeps returned files for an hour, which can end between
+            // two pieces of a replay. The pieces that came before are no use then,
+            // and the manifest still has to account for all of them.
+            self.chunks.clear();
+            assembler().finish_expired_replay(manifest, last_output_seq)
         } else {
-            assembler.finish(manifest)
+            started.unwrap_or_else(assembler).finish(manifest)
         };
         match verified {
             Ok(verified) => {
@@ -568,6 +570,22 @@ mod tests {
         assert!(returns.chunks.is_empty());
         returns.delivery(id).install();
         assert!(!destination.exists());
+        // The first of three pieces came before the runner deleted the file.
+        for (seq, cause) in [(4, "expired"), (3, "read_error")] {
+            returns.restart();
+            returns.chunk(&chunk);
+            let entry = shared::ReturnManifestEntry::failed(
+                path.clone(),
+                shared::ReturnPathsFailureCause::Expired,
+            )
+            .with_size(1_500_000)
+            .with_chunks(3);
+            let manifest = shared::ReturnManifest::new(id, seq, vec![entry], 0, 134_217_728);
+            returns.manifest(&manifest, 0);
+            let lines = returns.delivery(id).install();
+            assert!(lines[0].contains(&format!(": {cause} (")), "{lines:?}");
+            assert!(!destination.exists());
+        }
         returns.restart();
         returns.chunk(&chunk);
         let bad = shared::ReturnManifest::new(
