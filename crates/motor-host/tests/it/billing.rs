@@ -9,7 +9,7 @@ const MS: u64 = NOW * 1000;
 
 mod lost_guest;
 
-fn lost_tick(host: &mut Host, now_ms: u64) {
+pub(super) fn lost_tick(host: &mut Host, now_ms: u64) {
     host.billing_tick(now_ms - motor_host::billing::LOST_GUEST_CHECK_MS)
         .unwrap();
     host.billing_tick(now_ms).unwrap();

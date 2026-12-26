@@ -12,21 +12,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Default)]
 struct Fake {
-    running: AtomicBool,
     admin_reply: Mutex<Option<Value>>,
-    fail: Mutex<Option<&'static str>>,
-    quota_ceiling: Mutex<Option<u32>>,
+    fail_relay: AtomicBool,
     calls: Mutex<Vec<String>>,
     peers: Mutex<Vec<UnixStream>>,
     lifecycle: Mutex<Option<UnixStream>>,
-    /// The helper refuses every start with this case.
-    refuse_start: Mutex<Option<&'static str>>,
-    recovery_timeout: Mutex<bool>,
-    wake_gate: Mutex<Option<WakeGate>>,
-}
-struct WakeGate {
-    entered: tokio::sync::oneshot::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
 }
 impl Control for Fake {
     fn host_available_mib(&self) -> anyhow::Result<u64> {
@@ -35,47 +25,9 @@ impl Control for Fake {
     fn online_cpus(&self) -> anyhow::Result<u32> {
         Ok(4)
     }
-    fn adopt(&self, _: &str) -> Result<bool> {
-        Ok(self.running.load(Ordering::Acquire))
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        self.calls.lock().unwrap().push("wake".into());
-        if *self.recovery_timeout.lock().unwrap() {
-            return Err(motor_host::helper::RecoveryTimeout {
-                step: "xfs_check".into(),
-                elapsed_ms: 590_000,
-            }
-            .into());
-        }
-        if let Some(gate) = self.wake_gate.lock().unwrap().take() {
-            let _ = gate.entered.send(());
-            let _ = gate.release.recv();
-        }
-        if *self.fail.lock().unwrap() == Some("wake") {
-            bail!("unsafe guest /usr/local/lib");
-        }
-        if let Some(case) = *self.refuse_start.lock().unwrap() {
-            return Err(motor_host::helper::StartRefused {
-                case: case.into(),
-                message: "injected start refusal".into(),
-            }
-            .into());
-        }
-        Ok(1)
-    }
-    fn quota(&self, _: &str, vcpus: u32) -> Result<()> {
-        self.calls.lock().unwrap().push(format!("quota:{vcpus}"));
-        if let Some(ceiling) = *self.quota_ceiling.lock().unwrap() {
-            anyhow::ensure!((1..=ceiling).contains(&vcpus), "helper refused CPU quota");
-        }
-        if *self.fail.lock().unwrap() == Some("quota") {
-            bail!("quota control I/O failure");
-        }
-        Ok(())
-    }
     fn relay(&self, _: &str, port: u32) -> Result<UnixStream> {
         self.calls.lock().unwrap().push(format!("relay:{port}"));
-        if port == 52 && *self.fail.lock().unwrap() == Some("relay") {
+        if port == 52 && self.fail_relay.load(Ordering::Acquire) {
             bail!("vsock connect failed: diagnostic canary");
         }
         if port == 53 {
@@ -103,60 +55,40 @@ impl Control for Fake {
             }
         }))
     }
-    fn suspend(&self, _: &str) -> Result<()> {
-        self.calls.lock().unwrap().push("suspend".into());
-        if *self.fail.lock().unwrap() == Some("suspend-stopped") {
-            bail!("suspend_create_failed_vm_stopped: PUT /snapshot/create step=read_status api_timeout");
-        }
-        Ok(())
-    }
     fn available_bytes(&self) -> Result<u64> {
         Ok(u64::MAX)
     }
 }
 
 mod cache_write;
-mod create_only_probe;
 mod write_block;
 
 /// A drained host whose leases have all ended is idle, even while the ended
 /// leases are still kept as usage evidence; an unended one keeps it busy.
 #[test]
-fn remote_cache_idle_check_counts_only_unended_leases() {
-    let (runtime, fake, _, _, c) = fixture();
+fn host_status_counts_only_unended_leases() {
+    let (runtime, _, _, _, c) = fixture();
     let now = unix_ms();
     {
         let mut host = runtime.host.lock().unwrap();
-        host.guest_ready("tenant", 1).unwrap();
         let (id, _) = host.claim(c, now).unwrap();
         host.delivered(id).unwrap();
         host.event(
-            "tenant",
+            RUNNER,
             &event(1, TenantEventKind::Admitted, Some(JOB), None),
             now,
         )
         .unwrap();
         host.set_draining(true).unwrap();
     }
-    // Setup wakes the tenant; only the admin calls below matter here.
-    fake.calls.lock().unwrap().clear();
     let status = |runtime: &Runtime| runtime.host_admin(&json!({"op":"host_status"})).unwrap();
     assert_eq!(status(&runtime)["active_leases"], 1);
-    let probe = json!({"op":"remote_cache_probe"});
-    assert_eq!(
-        runtime.admin("tenant", &probe).unwrap()["error"],
-        "remote_cache_host_not_idle"
-    );
-    assert!(
-        fake.calls.lock().unwrap().is_empty(),
-        "a busy host sends nothing"
-    );
     runtime
         .host
         .lock()
         .unwrap()
         .event(
-            "tenant",
+            RUNNER,
             &event(2, TenantEventKind::Terminal, Some(JOB), None),
             now,
         )
@@ -167,213 +99,8 @@ fn remote_cache_idle_check_counts_only_unended_leases() {
         "ended lease is kept"
     );
     assert_eq!(status(&runtime)["active_leases"], 0);
-    runtime.admin("tenant", &probe).unwrap();
-    assert_eq!(
-        fake.calls.lock().unwrap().last().map(String::as_str),
-        Some("admin:remote_cache_probe"),
-        "the idle host forwards the probe to the guest"
-    );
 }
 
-#[test]
-fn remote_cache_admin_requires_idle_host_and_redacts_every_refusal() {
-    let (runtime, fake, _, _, _) = fixture();
-    let request = json!({"op":"set_remote_cache","config":"configuration", "read_key":"READ-SECRET", "write_key":"WRITE-SECRET"});
-    assert_eq!(
-        runtime.admin("tenant", &request).unwrap()["error"],
-        "remote_cache_host_not_idle"
-    );
-    assert!(fake.calls.lock().unwrap().is_empty());
-    runtime.host.lock().unwrap().set_draining(true).unwrap();
-    assert_eq!(
-        runtime.host_admin(&json!({"op":"host_status"})).unwrap()["active_leases"],
-        0
-    );
-    *fake.admin_reply.lock().unwrap() =
-        Some(json!({"ok":false,"error":"READ-SECRET WRITE-SECRET"}));
-    assert_eq!(
-        runtime
-            .admin("tenant", &json!({"op":"remote_cache_probe"}))
-            .unwrap()["error"],
-        "remote_cache_unsupported"
-    );
-    let reply = runtime.admin("tenant", &request).unwrap();
-    assert_eq!(
-        reply,
-        json!({"ok":false,"error":"remote_cache_busy_or_failed","runner_drained":true})
-    );
-    let reply = runtime.admin("tenant", &json!({"op":"set_remote_cache","config":"ok","read_key":{"READ-SECRET":"WRITE-SECRET"}})).unwrap();
-    assert_eq!(reply["error"], "remote_cache_invalid_request");
-    *fake.admin_reply.lock().unwrap() = Some(
-        json!({"ok":false,"error":"remote_cache_installed_cleanup_failed",
-        "directory":"READ-SECRET WRITE-SECRET","installed":true,"runner_healthy":true,"runner_drained":false}),
-    );
-    let reply = runtime.admin("tenant", &request).unwrap();
-    assert_eq!(reply["error"], "remote_cache_installed_cleanup_failed");
-    assert_eq!(reply["installed"], true);
-    assert!(!reply.to_string().contains("SECRET"));
-    assert!(!fake.calls.lock().unwrap().join(" ").contains("SECRET"));
-}
-
-#[tokio::test]
-async fn pending_runner_readiness_keeps_capacity_withdrawn_and_new_leases_retryable() {
-    pending_readiness_refuses_lease(false).await;
-}
-
-#[tokio::test]
-async fn repeated_recovery_timeouts_latch_stuck_in_health_and_stop_automatic_wakes() {
-    let (runtime, fake, broker, requester, claims) = fixture();
-    *fake.recovery_timeout.lock().unwrap() = true;
-    let now = unix_ms();
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .start_refused("tenant", "initialization", now);
-    for attempt in 1..=2 {
-        let due = runtime
-            .host
-            .lock()
-            .unwrap()
-            .start_retry_at("tenant")
-            .unwrap();
-        assert!(runtime.retry_refused_starts(due).is_err());
-        let host = runtime.host.lock().unwrap();
-        assert_eq!(host.recovery_failure("tenant").unwrap().attempts, attempt);
-        assert_eq!(host.recovery_stuck("tenant"), attempt == 2);
-    }
-    runtime
-        .retry_refused_starts(now + 10 * motor_host::state::START_RETRY_MS)
-        .unwrap();
-    assert_eq!(*fake.calls.lock().unwrap(), ["wake", "wake"]);
-    let status = runtime.admin("tenant", &json!({"op":"status"})).unwrap();
-    assert_eq!(
-        status,
-        json!({"ok":false,"error":"tenant_recovery_stuck",
-        "health":{"tenant_recovery_stuck":{"step":"xfs_check","elapsed_ms":590_000,"attempts":2,"stuck":true}}})
-    );
-    {
-        let host = runtime.host.lock().unwrap();
-        assert_eq!(
-            host.start_refusal_case("tenant"),
-            Some("tenant_recovery_stuck")
-        );
-        let heartbeat = host.heartbeat(now, 0, true);
-        assert_eq!((heartbeat.free_vcpus, heartbeat.free_mem_mib), (0, 0));
-    }
-    let (mut client, server) = tokio::io::duplex(8192);
-    let task = tokio::spawn(serve(runtime, server));
-    let challenge = hello(&mut client, &broker, &requester, &claims).await;
-    assert_eq!(
-        respond(&mut client, &requester, &claims, challenge).await,
-        json!({"type":"lease_refused","reason":"host_full"})
-    );
-    task.await.unwrap().unwrap();
-    assert_eq!(*fake.calls.lock().unwrap(), ["wake", "wake"]);
-}
-
-#[test]
-fn recovery_timeout_streak_resets_after_other_failure_or_success() {
-    let (runtime, fake, _, _, _) = fixture();
-    let now = unix_ms();
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .start_refused("tenant", "initialization", now);
-    for failure in ["timeout", "wake", "timeout", "success"] {
-        *fake.recovery_timeout.lock().unwrap() = failure == "timeout";
-        *fake.fail.lock().unwrap() = (failure == "wake").then_some("wake");
-        let due = runtime
-            .host
-            .lock()
-            .unwrap()
-            .start_retry_at("tenant")
-            .unwrap();
-        assert_eq!(
-            runtime.retry_refused_starts(due).is_ok(),
-            failure == "success"
-        );
-        let host = runtime.host.lock().unwrap();
-        assert!(!host.recovery_stuck("tenant"));
-        assert_eq!(
-            host.recovery_failure("tenant").map(|f| f.attempts),
-            (failure == "timeout").then_some(1)
-        );
-    }
-    assert!(runtime.host.lock().unwrap().is_ready("tenant"));
-    assert!(fake
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|call| call == "quota:1"));
-}
-
-#[tokio::test]
-async fn lease_admitted_before_wake_is_refused_without_waiting_for_readiness() {
-    pending_readiness_refuses_lease(true).await;
-}
-
-async fn pending_readiness_refuses_lease(admitted_before_wake: bool) {
-    let (runtime, fake, broker, requester, claims) = fixture();
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let (release, gate) = std::sync::mpsc::channel();
-    *fake.wake_gate.lock().unwrap() = Some(WakeGate {
-        entered,
-        release: gate,
-    });
-    let (mut client, server) = tokio::io::duplex(8192);
-    let task = tokio::spawn(serve(runtime.clone(), server));
-    let challenge = hello(&mut client, &broker, &requester, &claims).await;
-    assert_eq!(
-        respond(&mut client, &requester, &claims, challenge).await,
-        json!({"type":"lease_ok"})
-    );
-    let mut second = claims.clone();
-    second.jti = JOB2.into();
-    let (mut other, server) = tokio::io::duplex(8192);
-    let other_task = tokio::spawn(serve(runtime.clone(), server));
-    let challenge = hello(&mut other, &broker, &requester, &second).await;
-    if admitted_before_wake {
-        assert_eq!(
-            respond(&mut other, &requester, &second, challenge.clone()).await,
-            json!({"type":"lease_ok"})
-        );
-    }
-    write_frame(&mut client, &json!({"type":"hello","protocol_version":1}))
-        .await
-        .unwrap();
-    waiting.await.unwrap();
-    {
-        let host = runtime.host.lock().unwrap();
-        assert!(!host.is_ready("tenant"));
-        assert_eq!(host.start_refusal_case("tenant"), None);
-        let heartbeat = host.heartbeat(unix_ms(), 0, true);
-        assert_eq!((heartbeat.free_vcpus, heartbeat.free_mem_mib), (0, 0));
-    }
-    let refused = if admitted_before_wake {
-        write_frame(&mut other, &json!({"type":"hello","protocol_version":1}))
-            .await
-            .unwrap();
-        read_frame(&mut other).await.unwrap()
-    } else {
-        respond(&mut other, &requester, &second, challenge).await
-    };
-    assert_eq!(
-        refused,
-        json!({"type":"lease_refused","reason":"host_full"})
-    );
-    assert_eq!(other_task.await.unwrap().is_err(), admitted_before_wake);
-    assert_eq!(*fake.calls.lock().unwrap(), ["wake"]);
-    release.send(()).unwrap();
-    let guest = peer(&fake).await;
-    assert!(runtime.host.lock().unwrap().is_ready("tenant"));
-    drop(guest);
-    drop(client);
-    let _ = task.await.unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
-}
 fn fixture() -> (Arc<Runtime>, Arc<Fake>, SigningKey, SigningKey, Claims) {
     let fake = Arc::new(Fake::default());
     let (runtime, broker, requester, c) = fixture_with_control(fake.clone());
@@ -405,17 +132,11 @@ fn optional_burst_tokens_are_checked_without_changing_stated_memory() {
 }
 
 #[tokio::test]
-async fn default_burst_is_accepted_before_capacity_probe_but_overbound_connect_is_refused() {
+async fn default_burst_is_accepted_but_overbound_connect_is_refused() {
     let (runtime, fake, broker, requester, mut c) = fixture();
     c.vcpus = 8;
     c.mem_mib = 12_288;
     c.mem_burst_mib = Some(12_288);
-    {
-        let host = runtime.host.lock().unwrap();
-        assert!(host
-            .stated_memory_ceiling_mib(&host.tenants["vm"])
-            .is_none());
-    }
     let jwk = RequesterJwk::from_key(&requester.verifying_key());
     let token = motor_lease::sign_token(&c, "key", &broker).unwrap();
     assert_eq!(runtime.authenticate(&token, &jwk, c.iat).unwrap(), c);
@@ -462,7 +183,6 @@ async fn burst_token_keeps_verified_job_memory_limit_at_mem_mib() {
     drop(guest);
     drop(client);
     let _ = task.await.unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 #[tokio::test]
@@ -519,60 +239,12 @@ async fn lifecycle_memory_sample_between_events_keeps_channel_and_acknowledgment
             .count(),
         1
     );
-    runtime.host.lock().unwrap().guest_unready("tenant");
     drop(events);
     drop(guest);
     drop(client);
     let _ = task.await.unwrap();
 }
 
-#[test]
-fn stated_token_memory_uses_the_placed_tenants_ram_minus_heartbeat_reserve() {
-    let (runtime, _, signer, requester, mut c) = fixture();
-    let jwk = RequesterJwk::from_key(&requester.verifying_key());
-    {
-        let mut host = runtime.host.lock().unwrap();
-        host.tenants.get_mut("vm").unwrap().guest_ram_mib = 77_313;
-        host.observe_storage(
-            Ok(motor_host::capacity::Capacity {
-                windows_vm_bytes: 0,
-                host_reserve_bytes: 0,
-                jobs_min_bytes: 1,
-                storage_margin_bytes: 0,
-                growth_allowance_bytes: 0,
-                tenant_memory_reserve_bytes: 2048 * 1_048_576 + 1,
-            }),
-            Ok(u64::MAX),
-        );
-        // Round the byte reserve up: the ceiling is 75,264 MiB, not whole GiB.
-        assert_eq!(
-            host.stated_memory_ceiling_mib(&host.tenants["vm"]),
-            Some(75_264)
-        );
-    }
-    for vcpus in 1..=16 {
-        c.vcpus = vcpus;
-        for (memory, accepted) in [
-            (2048 * u64::from(vcpus), true),
-            (motor_lease::job_memory_mib(vcpus), true),
-            (motor_lease::memory_max_mib(vcpus), true),
-            (74_752, true),
-            (75_776, false),
-            (motor_lease::first_party_mem_floor_mib(vcpus), true),
-            (motor_lease::first_party_mem_floor_mib(vcpus) - 1024, false),
-            (2048 * u64::from(vcpus) + 1, false),
-        ] {
-            c.mem_mib = memory;
-            let token = motor_lease::sign_token(&c, "key", &signer).unwrap();
-            let result = runtime.authenticate(&token, &jwk, c.iat);
-            assert_eq!(
-                result.map(|_| ()).map_err(|r| r.check),
-                if accepted { Ok(()) } else { Err("mem_mib") },
-                "{vcpus} vCPUs, {memory} MiB"
-            );
-        }
-    }
-}
 pub(super) fn fixture_with_control(
     control: Arc<dyn Control>,
 ) -> (Arc<Runtime>, SigningKey, SigningKey, Claims) {
@@ -597,211 +269,24 @@ pub(super) fn fixture_with_control(
 }
 
 #[tokio::test]
-async fn failed_suspend_reconciles_readiness_and_the_next_lease_can_start_a_job() {
-    let (runtime, fake, broker, requester, c) = fixture();
-    let now = unix_ms();
-    {
-        let mut h = runtime.host.lock().unwrap();
-        h.guest_ready("tenant", 1).unwrap();
-        h.event("tenant", &event(1, TenantEventKind::Idle, None, None), now)
-            .unwrap();
-    }
-    runtime.tick(now).unwrap();
-    *fake.fail.lock().unwrap() = Some("suspend-stopped");
-    assert!(runtime.tick(now + 60_000).is_err());
-    assert!(!runtime.host.lock().unwrap().is_ready("tenant"));
-    *fake.fail.lock().unwrap() = None;
-    let (mut client, server) = tokio::io::duplex(8192);
-    let task = tokio::spawn(serve(runtime.clone(), server));
-    let challenge = hello(&mut client, &broker, &requester, &c).await;
-    respond(&mut client, &requester, &c, challenge).await;
-    write_frame(&mut client, &json!({"type":"hello"}))
-        .await
-        .unwrap();
-    let guest = peer(&fake).await;
-    guest.set_nonblocking(true).unwrap();
-    let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
-    assert_eq!(
-        read_frame(&mut guest).await.unwrap()["type"],
-        "verified_lease"
-    );
-    assert_eq!(read_frame(&mut guest).await.unwrap()["type"], "hello");
-    write_frame(
-        &mut guest,
-        &json!({"type":"started", "seq":0, "job_id":JOB}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(read_frame(&mut client).await.unwrap()["type"], "started");
-    assert!(fake.calls.lock().unwrap().contains(&"wake".into()));
-    drop(guest);
-    let _ = read_frame(&mut client).await;
-    drop(client);
-    let _ = task.await.unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
-}
-
-#[tokio::test]
-async fn wake_quota_and_relay_failures_are_internal_not_capacity() {
-    for stage in ["wake", "quota", "relay"] {
-        let (runtime, fake, broker, requester, claims) = fixture();
-        *fake.fail.lock().unwrap() = Some(stage);
-        let (mut client, server) = tokio::io::duplex(8192);
-        let task = tokio::spawn(serve(runtime, server));
-        let challenge = hello(&mut client, &broker, &requester, &claims).await;
-        assert_eq!(
-            respond(&mut client, &requester, &claims, challenge).await,
-            json!({"type":"lease_ok"})
-        );
-        write_frame(&mut client, &json!({"type":"hello","protocol_version":1}))
-            .await
-            .unwrap();
-        assert_eq!(
-            read_frame(&mut client).await.unwrap(),
-            json!({"type":"lease_refused","reason":"internal_failure"}),
-            "{stage}"
-        );
-        assert!(task.await.unwrap().is_err());
-    }
-}
-#[tokio::test]
-async fn helper_start_refusal_is_host_full_before_run_and_holds_the_tenant_until_a_start_succeeds()
-{
-    for case in [
-        "capacity_json",
-        "fit",
-        "live_cap",
-        "drop_in",
-        "resize_journal",
-        "activation",
-        "post_grow_space",
-    ] {
-        let (runtime, fake, broker, requester, claims) = fixture();
-        let capacity = motor_host::capacity::Capacity {
-            windows_vm_bytes: 1,
-            host_reserve_bytes: 1,
-            jobs_min_bytes: 1,
-            storage_margin_bytes: 1,
-            growth_allowance_bytes: 1,
-            tenant_memory_reserve_bytes: 2048 << 20,
-        };
-        runtime
-            .host
-            .lock()
-            .unwrap()
-            .observe_storage(Ok(capacity), Ok(u64::MAX));
-        *fake.refuse_start.lock().unwrap() = Some(case);
-        let (mut client, server) = tokio::io::duplex(8192);
-        let task = tokio::spawn(serve(runtime.clone(), server));
-        let challenge = hello(&mut client, &broker, &requester, &claims).await;
-        assert_eq!(
-            respond(&mut client, &requester, &claims, challenge).await,
-            json!({"type":"lease_ok"})
-        );
-        write_frame(&mut client, &json!({"type":"hello","protocol_version":1}))
-            .await
-            .unwrap();
-        // Retryable host_full, never internal_failure, and no Run: the job
-        // relay was never opened.
-        assert_eq!(
-            read_frame(&mut client).await.unwrap(),
-            json!({"type":"lease_refused","reason":"host_full"}),
-            "{case}"
-        );
-        assert!(task.await.unwrap().is_err());
-        assert_eq!(
-            *fake.calls.lock().unwrap(),
-            vec!["wake".to_owned()],
-            "{case}"
-        );
-        let now = unix_ms();
-        let retry_at = {
-            let mut h = runtime.host.lock().unwrap();
-            assert_eq!(h.start_refusal_case("tenant"), Some(case));
-            let memory = h.free_mem_mib(now);
-            let heartbeat = h.heartbeat(now, memory, true);
-            assert_eq!(
-                (heartbeat.free_vcpus, heartbeat.free_mem_mib),
-                (0, 0),
-                "{case}"
-            );
-            assert_eq!(h.share("tenant", now), 0);
-            h.start_retry_at("tenant").unwrap()
-        };
-        assert!(retry_at >= now + motor_host::state::START_RETRY_MS - 5_000);
-        // Another lease is refused at admission without asking the helper.
-        let mut second = claims.clone();
-        second.jti = JOB2.into();
-        let (mut client, server) = tokio::io::duplex(8192);
-        let task = tokio::spawn(serve(runtime.clone(), server));
-        let challenge = hello(&mut client, &broker, &requester, &second).await;
-        assert_eq!(
-            respond(&mut client, &requester, &second, challenge).await,
-            json!({"type":"lease_refused","reason":"host_full"})
-        );
-        task.await.unwrap().unwrap();
-        assert_eq!(fake.calls.lock().unwrap().len(), 1);
-        // motor-host retries the start itself, at most once per minute.
-        runtime.retry_refused_starts(retry_at - 1).unwrap();
-        assert_eq!(fake.calls.lock().unwrap().len(), 1);
-        assert!(runtime.retry_refused_starts(retry_at).is_err());
-        assert_eq!(fake.calls.lock().unwrap().len(), 2);
-        let next = runtime
-            .host
-            .lock()
-            .unwrap()
-            .start_retry_at("tenant")
-            .unwrap();
-        assert_eq!(next, retry_at + motor_host::state::START_RETRY_MS);
-        runtime.retry_refused_starts(next - 1).unwrap();
-        assert_eq!(fake.calls.lock().unwrap().len(), 2);
-        // A successful start restores the advertisement.
-        *fake.refuse_start.lock().unwrap() = None;
-        runtime.retry_refused_starts(next).unwrap();
-        {
-            let mut h = runtime.host.lock().unwrap();
-            assert!(h.is_ready("tenant"));
-            assert_eq!(h.start_retry_at("tenant"), None);
-            assert_eq!(h.heartbeat(now, 0, true).free_vcpus, 2);
-            h.record_memory("tenant", now, Ok(Some(10 << 30)));
-            assert_eq!(h.free_mem_mib(now), 10_240 - 2_048);
-            h.guest_unready("tenant");
-        }
-        assert!(fake
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|call| call != "relay:52"));
-    }
-}
-#[tokio::test]
-async fn lease_admitted_before_a_start_refusal_is_refused_at_delivery_without_a_helper_call() {
+async fn relay_failure_is_internal_not_capacity() {
     let (runtime, fake, broker, requester, claims) = fixture();
+    fake.fail_relay.store(true, Ordering::Release);
     let (mut client, server) = tokio::io::duplex(8192);
-    let task = tokio::spawn(serve(runtime.clone(), server));
+    let task = tokio::spawn(serve(runtime, server));
     let challenge = hello(&mut client, &broker, &requester, &claims).await;
     assert_eq!(
         respond(&mut client, &requester, &claims, challenge).await,
         json!({"type":"lease_ok"})
     );
-    // Another lease's start was refused after this one was admitted: its
-    // delivery must not ask the helper again before the retry time.
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .start_refused("tenant", "fit", unix_ms());
     write_frame(&mut client, &json!({"type":"hello","protocol_version":1}))
         .await
         .unwrap();
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut client))
-        .await
-        .expect("delivery answered without waking the tenant")
-        .unwrap();
-    assert_eq!(reply, json!({"type":"lease_refused","reason":"host_full"}));
+    assert_eq!(
+        read_frame(&mut client).await.unwrap(),
+        json!({"type":"lease_refused","reason":"internal_failure"})
+    );
     assert!(task.await.unwrap().is_err());
-    assert!(fake.calls.lock().unwrap().is_empty());
 }
 pub(super) async fn hello(
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -877,7 +362,7 @@ async fn host_run_and_attach_require_workspace_hash_before_challenge() {
 }
 
 #[tokio::test]
-async fn invalid_signature_never_wakes_or_attaches_and_refuses_before_lease_ok() {
+async fn invalid_signature_never_reaches_the_runner_and_refuses_before_lease_ok() {
     let (runtime, fake, broker, requester, c) = fixture();
     let (mut client, server) = tokio::io::duplex(8192);
     let task = tokio::spawn(serve(runtime, server));
@@ -890,7 +375,7 @@ async fn invalid_signature_never_wakes_or_attaches_and_refuses_before_lease_ok()
 }
 
 #[tokio::test]
-async fn tombstoned_job_connect_is_auth_refused_before_admission_or_wake() {
+async fn tombstoned_job_connect_is_auth_refused_before_admission_or_delivery() {
     let (runtime, fake, broker, requester, c) = fixture();
     {
         let mut host = runtime.host.lock().unwrap();
@@ -921,21 +406,12 @@ async fn tombstoned_job_connect_is_auth_refused_before_admission_or_wake() {
     assert!(host.snapshot.zero_usage.is_empty());
 }
 #[tokio::test]
-async fn unknown_vm_wrong_sub_and_wrong_requester_are_auth_before_challenge_with_no_usage() {
-    // A cold placement (`vm: null`) is not refused here: the contract allows
-    // it, and binding by subject is covered in admission.rs.
-    for case in [0, 1, 2, 4] {
+async fn wrong_requester_and_platform_are_auth_before_challenge_with_no_usage() {
+    for wrong_requester in [true, false] {
         let (runtime, fake, broker, requester, mut c) = fixture();
-        if case == 0 {
-            c.placement.vm = Some("unknown".into());
-        }
-        if case == 1 {
-            c.sub = "org:01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
-        }
-        if case == 2 {
+        if wrong_requester {
             c.cnf.jkt = motor_lease::base64url(&[4; 32]);
-        }
-        if case == 4 {
+        } else {
             c.platform = "linux".into();
         }
         let (mut client, server) = tokio::io::duplex(8192);
@@ -978,7 +454,7 @@ async fn close_after_lease_ok_before_delivery_releases_without_refused_event() {
     drop(client);
     assert!(task.await.unwrap().is_err());
     let host = runtime.host.lock().unwrap();
-    assert_eq!(host.share("tenant", unix_ms()), 0);
+    assert_eq!(host.checked_share(RUNNER, unix_ms()), Some(0));
     assert!(host.snapshot.zero_usage.is_empty());
     assert!(fake.calls.lock().unwrap().is_empty());
 }
@@ -1026,7 +502,6 @@ async fn verified_lease_is_first_and_watermark_is_durable_before_output_is_visib
     assert_eq!(journal.leases[JOB].highest_seq, 17);
     drop(client);
     task.await.unwrap().unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 #[tokio::test]
 async fn journal_failure_blocks_sequenced_client_frame() {
@@ -1041,7 +516,7 @@ async fn journal_failure_blocks_sequenced_client_frame() {
     }
     let (runtime, fake, broker, requester, c) = fixture();
     *runtime.host.lock().unwrap() =
-        Host::new(tenants(), Snapshot::default(), Box::new(FailWatermark));
+        Host::new(settings(), Snapshot::default(), Box::new(FailWatermark));
     let (mut client, server) = tokio::io::duplex(8192);
     let task = tokio::spawn(serve(runtime.clone(), server));
     let challenge = hello(&mut client, &broker, &requester, &c).await;
@@ -1062,7 +537,6 @@ async fn journal_failure_blocks_sequenced_client_frame() {
         runtime.host.lock().unwrap().snapshot.leases[JOB].highest_seq,
         0
     );
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 #[test]
 fn admin_only_relays_four_closed_control_operations() {
@@ -1073,13 +547,10 @@ fn admin_only_relays_four_closed_control_operations() {
         json!({"op":"cancel","job_id":JOB}),
         json!({"op":"status"}),
     ] {
-        assert_eq!(
-            runtime.admin("tenant", &request).unwrap(),
-            json!({"ok":true})
-        );
+        assert_eq!(runtime.admin(RUNNER, &request).unwrap(), json!({"ok":true}));
     }
     assert!(runtime
-        .admin("tenant", &json!({"op":"attach_tenant"}))
+        .admin(RUNNER, &json!({"op":"attach_tenant"}))
         .is_err());
     assert!(runtime.admin("unknown", &json!({"op":"status"})).is_err());
     assert_eq!(fake.calls.lock().unwrap().len(), 4);
@@ -1131,7 +602,7 @@ async fn host_drain_admin_socket_ops_are_host_level_and_durable() {
     assert_eq!(no_op["no_op"], "fully_drained; use undrain-host");
     assert_eq!(no_op["draining"], true);
     for invalid in [
-        json!({"op":"drain_host","tenant":"tenant"}),
+        json!({"op":"drain_host","tenant":RUNNER}),
         json!({"op":"drain_host","extra":true}),
         json!({"op":"begin_bounded_drain","extra":true}),
         json!({"op":"cancel_bounded_drain","extra":true}),
@@ -1217,7 +688,7 @@ async fn tls_listener_runs_the_pinned_requester_bound_prelude() {
 }
 
 #[tokio::test]
-async fn warm_admission_applies_share_before_relay_and_third_run_keeps_quota_unchanged() {
+async fn a_run_beyond_the_vcpu_ceiling_is_host_full_and_never_reaches_the_runner() {
     let (runtime, fake, broker, requester, c) = fixture();
     let mut clients = Vec::new();
     let mut tasks = Vec::new();
@@ -1243,16 +714,6 @@ async fn warm_admission_applies_share_before_relay_and_third_run_keeps_quota_unc
         );
         clients.push((client, guest));
     }
-    let quotas = || {
-        fake.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|s| s.starts_with("quota:"))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(quotas(), ["quota:1", "quota:2"]);
     let mut third = c.clone();
     third.jti = JOB3.into();
     let (mut client, server) = tokio::io::duplex(8192);
@@ -1263,7 +724,6 @@ async fn warm_admission_applies_share_before_relay_and_third_run_keeps_quota_unc
         json!({"type":"lease_refused","reason":"host_full"})
     );
     task.await.unwrap().unwrap();
-    assert_eq!(quotas(), ["quota:1", "quota:2"]);
     assert_eq!(
         fake.calls
             .lock()
@@ -1284,114 +744,6 @@ async fn warm_admission_applies_share_before_relay_and_third_run_keeps_quota_unc
         task.await.unwrap().unwrap();
     }
     drop(guests);
-    runtime.host.lock().unwrap().guest_unready("tenant");
-}
-
-#[tokio::test]
-async fn permit_quota_stays_within_vcpu_ceiling_across_wakes_and_last_claim_end() {
-    let (runtime, fake, broker, requester, c) = fixture();
-    *fake.quota_ceiling.lock().unwrap() = Some(24);
-    {
-        let mut h = runtime.host.lock().unwrap();
-        let tenant = h.tenants.get_mut("vm").unwrap();
-        tenant.vcpu_ceiling = 24;
-        tenant.max_weight = Some(64);
-        assert_eq!(tenant.budget(), 64);
-    }
-    let now = unix_ms();
-    let mut clients = Vec::new();
-    let mut tasks = Vec::new();
-    let mut seq = 0;
-    for (n, weight, total) in [(1, 1, 1), (2, 24, 24), (3, 6, 30), (4, 24, 54), (5, 10, 64)] {
-        if n == 4 {
-            // The next lease must re-enter the wake path with an oversubscribed
-            // share, as it would after a saved VM is restored.
-            runtime.host.lock().unwrap().guest_unready("tenant");
-        }
-        let mut c = c.clone();
-        c.jti = format!("00000000-0000-7000-8000-{n:012x}");
-        c.vcpus = weight;
-        c.mem_mib = 16_384.max(3584 * u64::from(weight));
-        let (mut client, server) = tokio::io::duplex(8192);
-        tasks.push(tokio::spawn(serve(runtime.clone(), server)));
-        let challenge = hello(&mut client, &broker, &requester, &c).await;
-        assert_eq!(
-            respond(&mut client, &requester, &c, challenge).await["type"],
-            "lease_ok"
-        );
-        write_frame(&mut client, &json!({"type":"hello"}))
-            .await
-            .unwrap();
-        let guest = peer(&fake).await;
-        guest.set_nonblocking(true).unwrap();
-        let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
-        assert_eq!(
-            read_frame(&mut guest).await.unwrap()["type"],
-            "verified_lease"
-        );
-        assert_eq!(read_frame(&mut guest).await.unwrap()["type"], "hello");
-        clients.push((client, guest));
-        {
-            let mut h = runtime.host.lock().unwrap();
-            assert_eq!(h.share("tenant", now), total);
-            assert_eq!(h.quota("tenant", now), total.clamp(1, 24));
-            if n == 1 {
-                seq += 1;
-                h.event(
-                    "tenant",
-                    &event(
-                        seq,
-                        TenantEventKind::Refused,
-                        Some(&c.jti),
-                        Some(RefusedCause::Disconnect),
-                    ),
-                    now,
-                )
-                .unwrap();
-                assert_eq!(h.share("tenant", now), 0);
-            }
-        }
-        runtime.tick(now).unwrap();
-    }
-    {
-        let mut h = runtime.host.lock().unwrap();
-        for n in 2..=5 {
-            let job = format!("00000000-0000-7000-8000-{n:012x}");
-            for kind in [
-                TenantEventKind::Admitted,
-                TenantEventKind::Started,
-                TenantEventKind::Terminal,
-            ] {
-                seq += 1;
-                h.event("tenant", &event(seq, kind, Some(&job), None), now)
-                    .unwrap();
-            }
-        }
-        assert_eq!(h.share("tenant", now), 0);
-    }
-    runtime.tick(now).unwrap();
-    let calls = fake.calls.lock().unwrap().clone();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|s| s.starts_with("quota:"))
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["quota:1", "quota:24", "quota:24", "quota:1"]
-    );
-    assert_eq!(calls.iter().filter(|s| s.as_str() == "wake").count(), 2);
-    let guests: Vec<_> = clients
-        .into_iter()
-        .map(|(client, guest)| {
-            drop(client);
-            guest
-        })
-        .collect();
-    for task in tasks {
-        task.await.unwrap().unwrap();
-    }
-    drop(guests);
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 async fn waiting_session(
@@ -1443,7 +795,7 @@ async fn waiting_refusal_transition_wakes_admission_without_advancing_clock() {
         .lock()
         .unwrap()
         .event(
-            "tenant",
+            RUNNER,
             &event(
                 1,
                 TenantEventKind::Refused,
@@ -1471,11 +823,10 @@ async fn waiting_refusal(reason: motor_host::state::Refusal) {
     {
         let mut host = runtime.host.lock().unwrap();
         match reason {
-            Refusal::Capacity => host.set_stop_pending("tenant", true).unwrap(),
             Refusal::HostFull => {
-                host.tenants.get_mut("vm").unwrap().vcpu_ceiling = 1;
+                host.settings = HostSettings::Sandbox { vcpu_ceiling: 1 };
                 host.event(
-                    "tenant",
+                    RUNNER,
                     &event(
                         1,
                         TenantEventKind::Refused,
@@ -1491,12 +842,13 @@ async fn waiting_refusal(reason: motor_host::state::Refusal) {
             }
             Refusal::Auth => {
                 host.event(
-                    "tenant",
+                    RUNNER,
                     &event(1, TenantEventKind::Admitted, Some(JOB), None),
                     unix_ms(),
                 )
                 .unwrap();
             }
+            Refusal::Capacity => panic!("a waiting job never sees a missing runner"),
             Refusal::InternalFailure => {
                 panic!("internal failures occur during delivery, not admission waiting")
             }
@@ -1513,10 +865,6 @@ async fn waiting_refusal(reason: motor_host::state::Refusal) {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn waiting_capacity_refusal_preserves_retryable_reason_without_polling() {
-    waiting_refusal(motor_host::state::Refusal::Capacity).await;
-}
 #[tokio::test]
 async fn waiting_host_full_refusal_preserves_retryable_reason_without_polling() {
     waiting_refusal(motor_host::state::Refusal::HostFull).await;
@@ -1609,343 +957,10 @@ async fn live_relay_replacement_closes_without_advancing_clock() {
     task.await.unwrap().unwrap();
     assert_eq!(tokio::time::Instant::now(), before);
     runtime.host.lock().unwrap().close(replacement).unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
-}
-
-#[derive(Default)]
-struct SlowSuspend {
-    inner: Fake,
-    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    release: Mutex<bool>,
-    released: std::sync::Condvar,
-    suspended: std::sync::atomic::AtomicBool,
-    quota_writes: Mutex<Vec<(String, u32)>>,
-    probes_while_suspended: std::sync::atomic::AtomicUsize,
-}
-impl SlowSuspend {
-    fn release(&self) {
-        *self.release.lock().unwrap() = true;
-        self.released.notify_all();
-    }
-}
-impl Control for SlowSuspend {
-    fn host_available_mib(&self) -> anyhow::Result<u64> {
-        Ok(100_000)
-    }
-    fn online_cpus(&self) -> anyhow::Result<u32> {
-        Ok(4)
-    }
-    fn adopt(&self, tenant: &str) -> Result<bool> {
-        if tenant == "tenant" && self.suspended.load(std::sync::atomic::Ordering::SeqCst) {
-            self.probes_while_suspended
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.inner.adopt(tenant)
-    }
-    fn wake(&self, tenant: &str, generation: Option<u64>) -> Result<u64> {
-        self.inner.wake(tenant, generation)
-    }
-    fn quota(&self, tenant: &str, vcpus: u32) -> Result<()> {
-        self.quota_writes
-            .lock()
-            .unwrap()
-            .push((tenant.into(), vcpus));
-        self.inner.quota(tenant, vcpus)
-    }
-    fn relay(&self, tenant: &str, port: u32) -> Result<UnixStream> {
-        self.inner.relay(tenant, port)
-    }
-    fn admin(&self, tenant: &str, request: &Value) -> Result<Value> {
-        self.inner.admin(tenant, request)
-    }
-    fn available_bytes(&self) -> Result<u64> {
-        self.inner.available_bytes()
-    }
-    fn suspend(&self, _: &str) -> Result<()> {
-        self.suspended
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(entered) = self.entered.lock().unwrap().take() {
-            let _ = entered.send(());
-        }
-        let release = self.release.lock().unwrap();
-        let _ = self
-            .released
-            .wait_timeout_while(release, std::time::Duration::from_secs(4), |release| {
-                !*release
-            })
-            .unwrap();
-        self.suspended
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-}
-// Heartbeats read host memory from /proc/meminfo, which only Linux hosts have.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn heartbeat_publication_does_not_queue_helper_probes_behind_suspend() {
-    let mut host = host();
-    let now = unix_ms();
-    host.start_billing(now).unwrap();
-    host.guest_ready("tenant", 1).unwrap();
-    host.event("tenant", &event(1, TenantEventKind::Idle, None, None), now)
-        .unwrap();
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let control = Arc::new(SlowSuspend {
-        entered: Mutex::new(Some(entered)),
-        ..Default::default()
-    });
-    let _release_on_failure = ReleaseSuspend(control.clone());
-    let runtime = Runtime::new("host".into(), host, control.clone());
-    runtime.tick(now).unwrap();
-    let ticker = runtime.clone();
-    let tick = tokio::task::spawn_blocking(move || ticker.tick(now + 60_001));
-    tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut heartbeat = motor_host::broker::Heartbeats::new(runtime.clone());
-    heartbeat.step(now + 60_002).unwrap();
-    assert_eq!(
-        control
-            .probes_while_suspended
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0
-    );
-    assert!(runtime.host.lock().unwrap().is_ready("tenant"));
-    assert_eq!(
-        runtime.host.lock().unwrap().snapshot.last_alive,
-        now + 60_002
-    );
-    control.release();
-    tick.await.unwrap().unwrap();
-    assert!(!runtime.host.lock().unwrap().is_ready("tenant"));
-}
-// Unblock a failed test before Tokio waits for its blocking tasks at shutdown.
-struct ReleaseSuspend(Arc<SlowSuspend>);
-impl Drop for ReleaseSuspend {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slow_suspend_does_not_block_other_tenant_admission_or_connection_close() {
-    let (_, _, broker, requester, c) = fixture();
-    let mut host = host();
-    let mut other = tenants()["vm"].clone();
-    other.tenant = "tenant-b".into();
-    other.sub = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
-    host.tenants.insert("vm-b".into(), other.clone());
-    host.guest_ready("tenant", 1).unwrap();
-    host.guest_ready("tenant-b", 1).unwrap();
-    let now = unix_ms();
-    host.event("tenant", &event(1, TenantEventKind::Idle, None, None), now)
-        .unwrap();
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let control = Arc::new(SlowSuspend {
-        entered: Mutex::new(Some(entered)),
-        ..Default::default()
-    });
-    let _release_on_failure = ReleaseSuspend(control.clone());
-    let runtime = Runtime::new("host".into(), host, control.clone());
-    runtime
-        .keys
-        .write()
-        .unwrap()
-        .refresh(Ok(Jwks {
-            keys: vec![JwksKey::from_key("key", &broker.verifying_key())],
-        }))
-        .unwrap();
-    let mut old = c.clone();
-    old.sub = other.sub.clone();
-    old.placement.vm = Some("vm-b".into());
-    old.vcpus = 2;
-    let (mut old_client, server) = tokio::io::duplex(8192);
-    let old_task = tokio::spawn(serve(runtime.clone(), server));
-    let challenge = hello(&mut old_client, &broker, &requester, &old).await;
-    assert_eq!(
-        respond(&mut old_client, &requester, &old, challenge).await["type"],
-        "lease_ok"
-    );
-    let ticker = runtime.clone();
-    tokio::task::spawn_blocking(move || ticker.tick(now))
-        .await
-        .unwrap()
-        .unwrap();
-    let ticker = runtime.clone();
-    let tick = tokio::task::spawn_blocking(move || ticker.tick(now + 60_001));
-    tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap();
-    let before = std::time::Instant::now();
-    drop(old_client);
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(1), old_task).await;
-    assert!(
-        closed.is_ok(),
-        "connection cleanup blocked behind another tenant's suspend"
-    );
-    assert!(closed.unwrap().unwrap().is_err());
-    assert!(control
-        .quota_writes
-        .lock()
-        .unwrap()
-        .contains(&("tenant-b".into(), 1)));
-    let mut fresh = old.clone();
-    fresh.jti = JOB3.into();
-    fresh.vcpus = 1;
-    let (mut client, server) = tokio::io::duplex(8192);
-    let task = tokio::spawn(serve(runtime.clone(), server));
-    let challenge = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        hello(&mut client, &broker, &requester, &fresh),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        respond(&mut client, &requester, &fresh, challenge).await["type"],
-        "lease_ok"
-    );
-    write_frame(&mut client, &json!({"type":"hello"}))
-        .await
-        .unwrap();
-    let guest = peer(&control.inner).await;
-    guest.set_nonblocking(true).unwrap();
-    let mut guest = tokio::net::UnixStream::from_std(guest).unwrap();
-    assert_eq!(read_frame(&mut guest).await.unwrap()["jti"], JOB3);
-    assert!(
-        before.elapsed() < std::time::Duration::from_secs(2),
-        "other tenant's admission or close waited for suspend"
-    );
-    assert!(control.suspended.load(std::sync::atomic::Ordering::SeqCst));
-    let mut retry = c;
-    retry.jti = JOB2.into();
-    let (mut retry_client, retry_server) = tokio::io::duplex(8192);
-    let retry_task = tokio::spawn(serve(runtime.clone(), retry_server));
-    let challenge = hello(&mut retry_client, &broker, &requester, &retry).await;
-    assert_eq!(
-        respond(&mut retry_client, &requester, &retry, challenge).await,
-        json!({"type":"lease_refused","reason":"capacity"})
-    );
-    retry_task.await.unwrap().unwrap();
-    assert!(!runtime
-        .host
-        .lock()
-        .unwrap()
-        .snapshot
-        .leases
-        .contains_key(JOB2));
-    tokio::time::timeout(std::time::Duration::from_secs(6), tick)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(!runtime.host.lock().unwrap().is_ready("tenant"));
-    let (mut retry_client, retry_server) = tokio::io::duplex(8192);
-    let retry_task = tokio::spawn(serve(runtime.clone(), retry_server));
-    let challenge = hello(&mut retry_client, &broker, &requester, &retry).await;
-    assert_eq!(
-        respond(&mut retry_client, &requester, &retry, challenge).await["type"],
-        "lease_ok"
-    );
-    drop(retry_client);
-    assert!(retry_task.await.unwrap().is_err());
-    drop(client);
-    task.await.unwrap().unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant-b");
-}
-
-#[test]
-fn starting_a_workspace_waiter_refreshes_the_applied_vm_quota() {
-    let (runtime, fake, _, _, c) = fixture();
-    let now = unix_ms();
-    {
-        let mut host = runtime.host.lock().unwrap();
-        host.tenants.get_mut("vm").unwrap().vcpu_ceiling = 24;
-        host.guest_ready("tenant", 1).unwrap();
-        for (job, weight, seq) in [(JOB, 8, 1), (JOB2, 12, 3)] {
-            let mut c = c.clone();
-            c.jti = job.into();
-            c.vcpus = weight;
-            c.mem_mib = 3584 * u64::from(weight);
-            let (id, _) = host.claim(c, now).unwrap();
-            host.delivered(id).unwrap();
-            host.event(
-                "tenant",
-                &event(seq, TenantEventKind::Admitted, Some(job), None),
-                now,
-            )
-            .unwrap();
-            if job == JOB {
-                host.event(
-                    "tenant",
-                    &event(2, TenantEventKind::Started, Some(JOB), None),
-                    now,
-                )
-                .unwrap();
-            }
-        }
-        assert_eq!(host.quota("tenant", now), 8);
-    }
-    runtime.tick(now).unwrap();
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .event(
-            "tenant",
-            &event(4, TenantEventKind::Started, Some(JOB2), None),
-            now,
-        )
-        .unwrap();
-    runtime.tick(now).unwrap();
-    let writes: Vec<_> = fake
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|call| call.starts_with("quota:"))
-        .cloned()
-        .collect();
-    assert_eq!(writes, ["quota:8", "quota:20"]);
-}
-
-#[test]
-fn superseded_quota_generation_cannot_override_a_newer_write() {
-    let (runtime, fake, _, _, mut c) = fixture();
-    let (older, newer, id) = {
-        let mut host = runtime.host.lock().unwrap();
-        host.guest_ready("tenant", 1).unwrap();
-        let older = host.quota_update("tenant", unix_ms()).unwrap().unwrap();
-        c.vcpus = 2;
-        let (id, _) = host.claim(c, unix_ms()).unwrap();
-        let newer = host.quota_update("tenant", unix_ms()).unwrap().unwrap();
-        assert!(newer.generation > older.generation);
-        (older, newer, id)
-    };
-    runtime.apply_quota(newer.clone()).unwrap();
-    runtime.apply_quota(older).unwrap();
-    let released = {
-        let mut host = runtime.host.lock().unwrap();
-        host.close(id).unwrap();
-        host.quota_update("tenant", unix_ms()).unwrap().unwrap()
-    };
-    assert!(released.generation > newer.generation);
-    runtime.apply_quota(released).unwrap();
-    runtime.apply_quota(newer).unwrap();
-    let writes: Vec<_> = fake
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|call| call.starts_with("quota:"))
-        .cloned()
-        .collect();
-    assert_eq!(writes, ["quota:2", "quota:1"]);
 }
 
 #[tokio::test]
-async fn host_settled_attach_replays_identically_without_waking_or_relaying_vm() {
+async fn host_settled_attach_replays_identically_without_reaching_the_runner() {
     let (runtime, fake, broker, requester, mut c) = fixture();
     {
         let mut h = runtime.host.lock().unwrap();
@@ -1953,27 +968,19 @@ async fn host_settled_attach_replays_identically_without_waking_or_relaying_vm()
         let (id, _) = h.claim(c.clone(), now).unwrap();
         h.delivered(id).unwrap();
         h.event(
-            "tenant",
+            RUNNER,
             &event(1, TenantEventKind::Admitted, Some(JOB), None),
             now,
         )
         .unwrap();
         h.event(
-            "tenant",
+            RUNNER,
             &event(2, TenantEventKind::Started, Some(JOB), None),
             now,
         )
         .unwrap();
-        h.sample(
-            "tenant",
-            motor_host::billing::Metrics {
-                memory_bytes: 1048576,
-                egress_bytes: 0,
-            },
-        )
-        .unwrap();
         h.watermark(JOB, 7).unwrap();
-        h.lose_tenant("tenant", now + 3000).unwrap();
+        super::billing::lost_tick(&mut h, now + 360_000);
         h.close(id).unwrap();
     }
     c.purpose = motor_lease::Purpose::Attach;
@@ -2055,23 +1062,15 @@ async fn terminal_delivery_with_optional_guest_input_close(close_input: bool) {
     {
         let mut h = runtime.host.lock().unwrap();
         h.event(
-            "tenant",
+            RUNNER,
             &event(1, TenantEventKind::Admitted, Some(JOB), None),
             now,
         )
         .unwrap();
         h.event(
-            "tenant",
+            RUNNER,
             &event(2, TenantEventKind::Started, Some(JOB), None),
             now,
-        )
-        .unwrap();
-        h.sample(
-            "tenant",
-            motor_host::billing::Metrics {
-                memory_bytes: 1048576,
-                egress_bytes: 0,
-            },
         )
         .unwrap();
     }
@@ -2119,7 +1118,7 @@ async fn terminal_delivery_with_optional_guest_input_close(close_input: bool) {
         .lock()
         .unwrap()
         .event(
-            "tenant",
+            RUNNER,
             &event(3, TenantEventKind::Terminal, Some(JOB), None),
             now + 3000,
         )
@@ -2134,54 +1133,6 @@ async fn terminal_delivery_with_optional_guest_input_close(close_input: bool) {
     drop(client);
     task.await.unwrap().unwrap();
     assert_eq!(runtime.host.lock().unwrap().snapshot.outbox.len(), 1);
-}
-
-#[tokio::test]
-async fn restart_withdrawal_delivers_typed_no_start_terminal_even_after_guest_closes() {
-    let (runtime, fake, broker, requester, c) = fixture();
-    let (mut client, server) = tokio::io::duplex(8192);
-    let task = tokio::spawn(serve(runtime.clone(), server));
-    let challenge = hello(&mut client, &broker, &requester, &c).await;
-    assert_eq!(
-        respond(&mut client, &requester, &c, challenge).await["type"],
-        "lease_ok"
-    );
-    write_frame(&mut client, &json!({"type":"hello","protocol_version":1}))
-        .await
-        .unwrap();
-    let mut guest = peer(&fake).await;
-    guest = tokio::task::spawn_blocking(move || {
-        read_json(&mut guest).unwrap();
-        read_json(&mut guest).unwrap();
-        write_json(&mut guest, &json!({"type":"hello","protocol_version":1})).unwrap();
-        guest
-    })
-    .await
-    .unwrap();
-    assert_eq!(read_frame(&mut client).await.unwrap()["type"], "hello");
-    {
-        let mut host = runtime.host.lock().unwrap();
-        host.event(
-            "tenant",
-            &event(1, TenantEventKind::Admitted, Some(JOB), None),
-            unix_ms(),
-        )
-        .unwrap();
-        host.set_stop_pending("tenant", true).unwrap();
-        host.restart_withdrawn(JOB, unix_ms()).unwrap();
-    }
-    drop(guest);
-    let terminal = read_frame(&mut client).await.unwrap();
-    assert_eq!(
-        terminal["outcome"],
-        json!({"type":"refused_before_start","reason":"queue_wait_exceeded"})
-    );
-    assert_eq!(terminal["ran"], "none");
-    let hosted = read_frame(&mut client).await.unwrap();
-    assert_eq!(hosted["type"], "hosted_terminal");
-    assert_eq!(hosted["billed_vcpu_ms"], 0);
-    drop(client);
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -2211,27 +1162,19 @@ async fn host_loss_sends_stored_frames_even_when_guest_eof_wins_the_relay_race()
     {
         let mut h = runtime.host.lock().unwrap();
         h.event(
-            "tenant",
+            RUNNER,
             &event(1, TenantEventKind::Admitted, Some(JOB), None),
             now,
         )
         .unwrap();
         h.event(
-            "tenant",
+            RUNNER,
             &event(2, TenantEventKind::Started, Some(JOB), None),
             now,
         )
         .unwrap();
-        h.sample(
-            "tenant",
-            motor_host::billing::Metrics {
-                memory_bytes: 1048576,
-                egress_bytes: 0,
-            },
-        )
-        .unwrap();
         h.watermark(JOB, 7).unwrap();
-        h.lose_tenant("tenant", now + 1000).unwrap();
+        super::billing::lost_tick(&mut h, now + 360_000);
     }
     drop(guest);
     let output = read_frame(&mut client).await.unwrap();
@@ -2305,7 +1248,6 @@ async fn a_guest_that_closes_after_accepted_is_reported_as_a_guest_eof_in_the_re
         (report.side, report.step, report.jti),
         ("client", "lease_hello", None)
     );
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2399,23 +1341,15 @@ async fn started_relay(
     assert_eq!(read_frame(client).await.unwrap()["type"], "hello");
     let mut h = runtime.host.lock().unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(1, TenantEventKind::Admitted, Some(JOB), None),
         now,
     )
     .unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(2, TenantEventKind::Started, Some(JOB), None),
         now,
-    )
-    .unwrap();
-    h.sample(
-        "tenant",
-        motor_host::billing::Metrics {
-            memory_bytes: 1048576,
-            egress_bytes: 0,
-        },
     )
     .unwrap();
     guest
@@ -2586,7 +1520,6 @@ async fn client_heartbeats_reach_guest_while_watermark_store_is_blocked() {
         1
     );
     cleanup.unwrap().unwrap().unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2657,7 +1590,6 @@ async fn guest_heartbeats_reach_client_while_output_waits_for_its_durable_waterm
         1
     );
     cleanup.unwrap().unwrap().unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 struct SlowWatermarkJournal {
@@ -2771,7 +1703,6 @@ async fn client_heartbeats_reach_guest_during_ready_output_burst() {
         "output order or durability-before-visibility was lost"
     );
     cleanup.unwrap().unwrap().unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 /// A burst the guest has already delivered goes out behind one durable
@@ -2857,7 +1788,6 @@ async fn queued_output_burst_is_forwarded_behind_one_watermark_store() {
     assert!(stores.len() <= 3, "watermark stores per frame: {stores:?}");
     assert_eq!(stores.last(), Some(&64));
     cleanup.unwrap().unwrap().unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 fn exit_terminal() -> Value {
@@ -2947,7 +1877,7 @@ async fn slow_client_through_job_end(runner_closes_after_terminal: bool) {
         .lock()
         .unwrap()
         .event(
-            "tenant",
+            RUNNER,
             &event(3, TenantEventKind::Terminal, Some(JOB), None),
             now + 3000,
         )
@@ -3018,7 +1948,7 @@ async fn host_never_resets_a_client_with_unread_data_at_lease_end() {
         .lock()
         .unwrap()
         .event(
-            "tenant",
+            RUNNER,
             &event(3, TenantEventKind::Terminal, Some(JOB), None),
             now + 3000,
         )
@@ -3069,7 +1999,7 @@ async fn a_client_that_never_closes_is_released_at_the_drain_deadline_without_de
         .lock()
         .unwrap()
         .event(
-            "tenant",
+            RUNNER,
             &event(3, TenantEventKind::Terminal, Some(JOB), None),
             now + 3000,
         )
@@ -3108,17 +2038,9 @@ async fn attach_after_the_job_ended_replays_the_rest_through_the_hosted_terminal
             (2, TenantEventKind::Started, now),
             (3, TenantEventKind::Terminal, now + 3000),
         ] {
-            h.event("tenant", &event(seq, kind, Some(JOB), None), at)
+            h.event(RUNNER, &event(seq, kind, Some(JOB), None), at)
                 .unwrap();
         }
-        h.sample(
-            "tenant",
-            motor_host::billing::Metrics {
-                memory_bytes: 1048576,
-                egress_bytes: 0,
-            },
-        )
-        .unwrap();
         h.watermark(JOB, 4).unwrap();
         h.receive_terminal(JOB, exit_terminal(), now + 3100)
             .unwrap();
@@ -3175,57 +2097,14 @@ async fn attach_after_the_job_ended_replays_the_rest_through_the_hosted_terminal
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn untyped_wake_failure_withdraws_cold_capacity_and_refreshes_the_retry_deadline() {
-    let (runtime, fake, broker, requester, claims) = fixture();
-    *fake.fail.lock().unwrap() = Some("wake");
-    let (mut client, server) = tokio::io::duplex(8192);
-    let task = tokio::spawn(serve(runtime.clone(), server));
-    let challenge = hello(&mut client, &broker, &requester, &claims).await;
-    assert_eq!(
-        respond(&mut client, &requester, &claims, challenge).await,
-        json!({"type":"lease_ok"})
-    );
-    write_frame(&mut client, &json!({"type":"hello","protocol_version":1}))
-        .await
-        .unwrap();
-    assert_eq!(
-        read_frame(&mut client).await.unwrap(),
-        json!({"type":"lease_refused","reason":"internal_failure"})
-    );
-    assert!(task.await.unwrap().is_err());
-    let retry_at = {
-        let host = runtime.host.lock().unwrap();
-        assert!(!host.is_ready("tenant"));
-        assert_eq!(host.start_refusal_case("tenant"), Some("initialization"));
-        assert_eq!(host.heartbeat(unix_ms(), 0, true).free_vcpus, 0);
-        host.start_retry_at("tenant").unwrap()
-    };
-    assert!(runtime.retry_refused_starts(retry_at).is_err());
-    let next = runtime
-        .host
-        .lock()
-        .unwrap()
-        .start_retry_at("tenant")
-        .unwrap();
-    assert_eq!(next, retry_at + motor_host::state::START_RETRY_MS);
-    *fake.fail.lock().unwrap() = None;
-    runtime.retry_refused_starts(next).unwrap();
-    let host = runtime.host.lock().unwrap();
-    assert!(host.is_ready("tenant"));
-    assert_eq!(host.start_retry_at("tenant"), None);
-    assert_eq!(host.heartbeat(unix_ms(), 0, true).free_vcpus, 2);
-}
-
 /// CLOUD's `default-memory-lease.json`: four broker replies with the reduced
 /// default, burst emission and workspace hashes on, plus one hand-signed
 /// overbound token. Each `job_token` is fed to connect-time verification
-/// exactly as recorded, with the vector's broker key, host id and registry
-/// ceiling. All four cases are accepted, and the enforced limit is the
+/// exactly as recorded, with the vector's broker key and host id. All four cases are accepted, and the enforced limit is the
 /// token's stated memory plus its burst. The overbound token is refused for
 /// its allowance instead.
 #[test]
-fn default_memory_lease_vectors_authenticate_with_registry_ceiling() {
+fn default_memory_lease_vectors_authenticate() {
     use base64::Engine;
     let vector: Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/default-memory-lease.json"
@@ -3237,25 +2116,12 @@ fn default_memory_lease_vectors_authenticate_with_registry_ceiling() {
     }));
     let kid = vector["key_id"].as_str().unwrap();
     let host_id = vector["host"]["host_id"].as_str().unwrap();
-    let ceiling = vector["host_registry"]["max_job_mem_mib"].as_u64().unwrap();
-    let account = format!("acct:{}", vector["account"].as_str().unwrap());
-    let mut tenants = BTreeMap::new();
-    tenants.insert(
-        "warm-vm-1".into(),
-        Tenant {
-            tenant: "tenant".into(),
-            sub: account,
-            vcpu_ceiling: vector["host_registry"]["max_job_vcpus"].as_u64().unwrap() as u32,
-            max_weight: None,
-            guest_ram_mib: ceiling + 2048,
-            idle_suspend_s: 60,
-            host_floor_bytes: 2147483648,
-        },
-    );
     let runtime = Runtime::new(
         host_id.into(),
         Host::new(
-            tenants,
+            HostSettings::Sandbox {
+                vcpu_ceiling: vector["host_registry"]["max_job_vcpus"].as_u64().unwrap() as u32,
+            },
             Snapshot::default(),
             Box::<MemoryJournal>::default(),
         ),
@@ -3269,27 +2135,6 @@ fn default_memory_lease_vectors_authenticate_with_registry_ceiling() {
             keys: vec![JwksKey::from_key(kid, &broker.verifying_key())],
         }))
         .unwrap();
-    runtime.host.lock().unwrap().observe_storage(
-        Ok(motor_host::capacity::Capacity {
-            windows_vm_bytes: 1,
-            host_reserve_bytes: 1,
-            jobs_min_bytes: 1,
-            storage_margin_bytes: 1,
-            growth_allowance_bytes: 1,
-            tenant_memory_reserve_bytes: 2048 * 1024 * 1024,
-        }),
-        Ok(u64::MAX),
-    );
-    // The placed tenant's ceiling is the registry bound the broker clamped the
-    // unstated 20-vCPU default to. The unstated cases match the broker's retained
-    // default formula; the two stated-memory figures must fit under the ceiling.
-    {
-        let host = runtime.host.lock().unwrap();
-        assert_eq!(
-            host.stated_memory_ceiling_mib(&host.tenants["warm-vm-1"]),
-            Some(ceiling)
-        );
-    }
     let now = vector["clock_ms"].as_u64().unwrap() / 1000;
     let cases = vector["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 4);

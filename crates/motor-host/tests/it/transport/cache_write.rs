@@ -27,6 +27,5 @@ async fn verified_lease_carries_only_the_saved_host_permission_ceiling() {
         drop(guest);
         drop(client);
         let _ = task.await.unwrap();
-        runtime.host.lock().unwrap().guest_unready("tenant");
     }
 }

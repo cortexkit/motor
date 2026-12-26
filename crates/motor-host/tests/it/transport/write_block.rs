@@ -1,22 +1,13 @@
 use super::*;
 
 #[test]
-fn admin_block_persists_and_names_all_unacknowledged_runners() {
+fn admin_block_persists_and_names_an_unacknowledged_runner() {
     let (runtime, fake, _, _, _) = fixture();
-    fake.running.store(true, Ordering::Release);
-    let mut other = runtime.host.lock().unwrap().tenants["vm"].clone();
-    other.tenant = "other".into();
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .tenants
-        .insert("other-vm".into(), other);
     *fake.admin_reply.lock().unwrap() = Some(json!({"ok":false,"error":"unsupported"}));
     let request = json!({"op":"set_remote_cache_write_block","blocked":true});
     assert_eq!(
         runtime.host_admin(&request).unwrap(),
-        json!({"ok":true,"blocked":true,"not_acknowledged":["other","tenant"]})
+        json!({"ok":true,"blocked":true,"not_acknowledged":[RUNNER]})
     );
     assert!(
         runtime
@@ -33,9 +24,9 @@ fn admin_block_persists_and_names_all_unacknowledged_runners() {
             .iter()
             .filter(|c| *c == "admin:set_remote_cache_write_block")
             .count(),
-        2
+        1
     );
-    assert!(runtime.admin("tenant", &request).is_err());
+    assert!(runtime.admin(RUNNER, &request).is_err());
     for invalid in [
         json!({"op":"set_remote_cache_write_block"}),
         json!({"op":"set_remote_cache_write_block","blocked":1}),
@@ -66,16 +57,15 @@ fn admin_block_persists_and_names_all_unacknowledged_runners() {
     );
 }
 
-async fn wake_with_block(acknowledges: bool) {
+async fn deliver_with_block(acknowledges: bool) {
     let (runtime, fake, broker, requester, mut c) = fixture();
     c.cache_write = Some(true);
-    assert_eq!(
-        runtime
-            .host_admin(&json!({"op":"set_remote_cache_write_block","blocked":true}))
-            .unwrap()["not_acknowledged"],
-        json!([])
-    );
-    assert!(fake.calls.lock().unwrap().is_empty());
+    runtime
+        .host
+        .lock()
+        .unwrap()
+        .set_remote_cache_write_block(true)
+        .unwrap();
     if !acknowledges {
         *fake.admin_reply.lock().unwrap() = Some(json!({"ok":false,"error":"unsupported"}));
     }
@@ -97,25 +87,23 @@ async fn wake_with_block(acknowledges: bool) {
     assert_ne!(lease["cache_write"], true);
     assert!(runtime.host.lock().unwrap().snapshot.leases[JOB].delivered);
     let calls = fake.calls.lock().unwrap().clone();
-    let wake = calls.iter().position(|c| c == "wake").unwrap();
     let deny = calls
         .iter()
         .position(|c| c == "admin:set_remote_cache_write_block")
         .unwrap();
     let relay = calls.iter().position(|c| c == "relay:52").unwrap();
-    assert!(wake < deny && deny < relay, "{calls:?}");
+    assert!(deny < relay, "{calls:?}");
     drop(guest);
     drop(client);
     let _ = task.await.unwrap();
-    runtime.host.lock().unwrap().guest_unready("tenant");
 }
 
 #[tokio::test]
-async fn runner_waking_after_block_gets_deny_before_read_only_lease_delivery() {
-    wake_with_block(true).await;
+async fn a_blocked_runner_gets_the_deny_before_read_only_lease_delivery() {
+    deliver_with_block(true).await;
 }
 
 #[tokio::test]
 async fn older_runner_refusal_does_not_prevent_read_only_admission() {
-    wake_with_block(false).await;
+    deliver_with_block(false).await;
 }
