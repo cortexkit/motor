@@ -9,10 +9,7 @@ use subc_client_rs::config::{
     ConfigDeclareRequest, ConfigLayerSnapshot, ConfigReviewRefusal, ConfigReviewReply,
     ConfigReviewRequest,
 };
-use subc_config::{
-    ApplyKind, FieldChange, Layer, LayerValue, RecordedValue, ReviewedTuple, Schema,
-    ValidationContext,
-};
+use subc_config::{Layer, LayerValue, ReviewedTuple, Schema, ValidationContext};
 
 use crate::{config::SettingsError, Config};
 
@@ -96,17 +93,18 @@ impl Declaration {
                 .filter_map(|layer| layer.bytes.as_ref().map(|bytes| parse_layer(layer, bytes)))
                 .collect::<Result<Vec<_>, _>>()?;
             let tuple = self.tuple(module, &layers)?;
-            config(tuple.effective.clone(), launch).map_err(|error| {
+            config(tuple.effective, launch).map_err(|error| {
                 ConfigReviewRefusal::new(
                     "value_invalid",
                     error.paths.into_iter().map(str::to_owned).collect(),
                     vec![error.reason.to_string()],
                 )
             })?;
-            Ok(review_fields(module, request, &tuple))
+            Ok(())
         })();
         match result {
-            Ok(fields) => ConfigReviewReply::new(fields, vec![]),
+            // The daemon works out what changed by itself and reads only refusals.
+            Ok(()) => ConfigReviewReply::new(vec![], vec![]),
             Err(error) => ConfigReviewReply::new(vec![], vec![error]),
         }
     }
@@ -183,54 +181,11 @@ fn parse_layer(
     Ok(LayerValue::new(layer, value))
 }
 
-fn review_fields(
-    module: &str,
-    request: &ConfigReviewRequest,
-    tuple: &ReviewedTuple,
-) -> Vec<FieldChange> {
-    use ApplyKind::Live;
-    // Arrays are replaced as one field.
-    let paths = [
-        ("/admit_direct_exec", Live),
-        ("/direct_exec_max_timeout_secs", Live),
-        ("/network_routing", Live),
-        ("/memory_sizes", Live),
-        ("/allow_named_ignored_files", Live),
-        ("/worktree_roots", Live),
-    ];
-    paths
-        .into_iter()
-        .filter_map(|(path, apply)| {
-            let base = request.base.as_ref();
-            let old = base.and_then(|base| base.effective.pointer(path));
-            let new = tuple.effective.pointer(path);
-            let old_source = base
-                .and_then(|base| base.sources.get(path))
-                .copied()
-                .unwrap_or(Layer::Default);
-            let new_source = tuple.sources.get(path).copied().unwrap_or(Layer::Default);
-            if old == new && old_source == new_source {
-                return None;
-            }
-            let mut field = FieldChange::new(
-                module,
-                path,
-                RecordedValue::new(old.cloned().unwrap_or(Value::Null)),
-                RecordedValue::new(new.cloned().unwrap_or(Value::Null)),
-                apply,
-            );
-            field.old_source = old_source;
-            field.new_source = new_source;
-            Some(field)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use subc_client_rs::config::{ConfigLayer, ConfigStatus, ConfigView};
+    use subc_client_rs::config::ConfigLayer;
 
     /// A path counts as absolute only in the form of the system it is read on.
     const WORKTREES: &str = if cfg!(windows) {
@@ -243,11 +198,7 @@ mod tests {
         Declaration::new("/config/cortexkit/motor.jsonc".into(), &[WORKTREES.into()]).unwrap()
     }
 
-    fn review(
-        declaration: &Declaration,
-        user: Value,
-        base: Option<ConfigView>,
-    ) -> ConfigReviewReply {
+    fn review(declaration: &Declaration, user: Value) -> ConfigReviewReply {
         declaration.review(
             "motor",
             &ConfigReviewRequest::new(
@@ -258,7 +209,7 @@ mod tests {
                     &declaration.user_file,
                     Some(serde_json::to_vec(&user).unwrap()),
                 )],
-                base,
+                None,
             ),
             &Config::default(),
         )
@@ -352,37 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn review_reports_live_settings_and_their_sources() {
-        let declaration = declaration();
-        let default = declaration.tuple("motor", &[]).unwrap();
-        assert_eq!(default.effective["worktree_roots"], json!([WORKTREES]));
-        let base = ConfigView::new(
-            0,
-            default.effective,
-            default.sources,
-            vec![],
-            ConfigStatus::Unstamped,
-        );
-        let response = review(
-            &declaration,
-            json!({
-                "allow_named_ignored_files":false,
-            }),
-            Some(base),
-        );
-        assert!(response.refusals.is_empty(), "{:?}", response.refusals);
-        let these: Vec<_> = response
-            .fields
-            .iter()
-            .map(|field| (field.path.as_str(), field.apply, field.new_source))
-            .collect();
-        assert_eq!(
-            these,
-            [("/allow_named_ignored_files", ApplyKind::Live, Layer::User)]
-        );
-    }
-
-    #[test]
     fn check_file_accepts_managed_keys_and_refuses_a_left_over_key() {
         let scratch = cortexkit_test_support::ScratchDir::new("motor-check-settings");
         let file = scratch.join("motor.jsonc");
@@ -406,7 +326,7 @@ mod tests {
     fn review_and_apply_reject_the_same_unknown_key() {
         let declaration = declaration();
         let settings = json!({"broker_url":"https://example.invalid"});
-        let response = review(&declaration, settings.clone(), None);
+        let response = review(&declaration, settings.clone());
         assert!(response.fields.is_empty());
         assert_eq!(response.refusals.len(), 1);
         assert_eq!(response.refusals[0].paths, ["/broker_url"]);
