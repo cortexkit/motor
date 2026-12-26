@@ -260,6 +260,35 @@ fn a_missing_setup_account_is_named_and_one_with_other_groups_is_refused() {
     assert_eq!((account.uid, account.gid), (setup, setup));
 }
 
+/// A machine image can number the account differently from the one that filled
+/// the store on a kept disk.
+#[test]
+fn a_store_of_another_account_is_emptied_before_use() {
+    let scratch = ScratchDir::new("js-store-owner");
+    let config = Config::new(scratch.join("state"), "main");
+    // The store belongs to whoever runs the tests. Without root it can't be given
+    // to someone else afterwards, so that step fails, after the emptying.
+    let installer = |account: Account| JavascriptInstaller::Confined {
+        config: &config,
+        account,
+    };
+    let cache = scratch.join("cache");
+    fs::create_dir(&cache).unwrap();
+    let own = Account::runner();
+    let store = installer(own).prepare_store(&cache).unwrap();
+    assert_eq!(store, cache.join("store"));
+    fs::write(store.join("package"), "x").unwrap();
+    installer(own).prepare_store(&cache).unwrap();
+    assert!(store.join("package").exists(), "the same account keeps it");
+
+    let other = Account {
+        uid: 4_000_001,
+        gid: 4_000_001,
+    };
+    let _ = installer(other).prepare_store(&cache);
+    assert!(!store.join("package").exists());
+}
+
 /// Runs the script that lets npm and pnpm work on a read-only checkout, with a
 /// Node whose every chmod fails with a chosen error.
 #[test]

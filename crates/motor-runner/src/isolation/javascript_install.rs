@@ -220,6 +220,11 @@ impl<'a> JavascriptInstaller<'a> {
             return Ok(store);
         };
         let cache = owner::directory(cache)?;
+        // The images let the system choose the account's number. After a new image
+        // the old number can be another account's, so its files aren't given on.
+        if fs::symlink_metadata(&store).is_ok_and(|found| found.uid() != account.uid) {
+            remove_tree(&cache, &c_name(OsStr::new(STORE))?)?;
+        }
         let store_folder = make_folder(&cache, &c_name(OsStr::new(STORE))?, 0o700)?;
         // Below the store nothing is the runner's any more. The name may even be
         // a link by now, which then stays the manager's own problem.
