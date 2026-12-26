@@ -1048,6 +1048,18 @@ async fn workspace_refusals_log_each_failed_check_without_changing_reason() {
     let nongit = f.scratch.join("nongit");
     fs::create_dir(&subdir).unwrap();
     fs::create_dir(&nongit).unwrap();
+    // Git's wording depends on its version and language. Both checks must
+    // include its first error line, but keep their own distinct labels.
+    let error = snapshot::git(
+        &nongit,
+        &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+    )
+    .unwrap_err()
+    .to_string();
+    let reason = error.lines().next().unwrap().trim();
+    assert!(!reason.is_empty());
+    let key_error = format!("key has no repository toplevel (Git: {reason})");
+    let root_error = format!("repository_root has no repository toplevel (Git: {reason})");
     let text = |p: &Path| p.to_str().unwrap().to_string();
     let cases = [
         (
@@ -1096,13 +1108,13 @@ async fn workspace_refusals_log_each_failed_check_without_changing_reason() {
             text(&nongit),
             text(&f.main),
             text(&nongit),
-            "key has no repository toplevel",
+            key_error.as_str(),
         ),
         (
             text(&f.main),
             text(&nongit),
             text(&f.main),
-            "repository_root has no repository toplevel",
+            root_error.as_str(),
         ),
         (
             text(&f.key),
