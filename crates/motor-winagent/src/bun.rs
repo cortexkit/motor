@@ -1157,6 +1157,10 @@ pub fn source_projects(
             refuse(RefusalKind::BunProjectionInvalid, "", "", "")
                 .detail(path_detail(step, source, path))
         };
+        // Compare listed names: a Windows disk ignores case, so asking it for
+        // `package.json` would also find a `Package.json`, which the host
+        // doesn't take for one.
+        let (mut lockfile, mut manifest) = (false, false);
         for entry in std::fs::read_dir(path)
             .map_err(|_| invalid("open source for Bun project discovery", path))?
         {
@@ -1180,19 +1184,22 @@ pub fn source_projects(
             }
             if metadata.is_dir() {
                 walk(&entry_path, source, projects, budget)?;
-            } else if entry.file_name() == "bun.lock" && path.join("package.json").is_file() {
-                let relative = path
-                    .strip_prefix(source)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let project = if relative.is_empty() {
-                    "m".into()
-                } else {
-                    format!("m/{relative}")
-                };
-                projects.insert(project, None);
             }
+            lockfile |= metadata.is_file() && entry.file_name() == "bun.lock";
+            manifest |= metadata.is_file() && entry.file_name() == "package.json";
+        }
+        if lockfile && manifest {
+            let relative = path
+                .strip_prefix(source)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let project = if relative.is_empty() {
+                "m".into()
+            } else {
+                format!("m/{relative}")
+            };
+            projects.insert(project, None);
         }
         Ok(())
     }

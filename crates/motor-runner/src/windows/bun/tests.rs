@@ -1598,6 +1598,10 @@ fn projects_without_a_usable_bun_lock_warn_and_the_rest_still_installs() {
         ("m/tools/tests/orphan/bun.lock", "not a lockfile"),
         ("m/tools/tests/binary/bun.lockb", "binary"),
         ("m/tools/tests/binary/package.json", "{}"),
+        // A disk that ignores case, as Windows and the Mac have, would also
+        // open this manifest as `package.json`.
+        ("m/tools/tests/spelling/bun.lock", "not a lockfile"),
+        ("m/tools/tests/spelling/Package.json", "{}"),
     ] {
         let path = staging.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1615,11 +1619,12 @@ fn projects_without_a_usable_bun_lock_warn_and_the_rest_still_installs() {
     )
     .unwrap();
     let lines: Vec<_> = warnings.lines().collect();
-    assert_eq!(lines.len(), 3, "{warnings}");
+    assert_eq!(lines.len(), 4, "{warnings}");
     for file in [
         "\"package.json\"",
         "\"tests/orphan/bun.lock\"",
         "\"tests/binary/bun.lockb\"",
+        "\"tests/spelling/bun.lock\"",
     ] {
         assert!(
             lines.iter().any(|line| line.starts_with(&format!(
