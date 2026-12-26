@@ -369,6 +369,101 @@ fn dependency_delta_on_held_history_builds_offline() {
     assert_eq!(refs.lines().collect::<Vec<_>>(), expected);
 }
 
+/// A root project and a nested one can lock one branch at different commits when
+/// only one of them was updated.
+#[test]
+fn two_lock_files_with_one_branch_at_two_commits_both_resolve_offline() {
+    let f = Fixture::new();
+    let source = dependency_source(&f);
+    let base = dependency_revision(&source, None, 1);
+    let later = dependency_revision(&source, Some(&base), 2);
+    // The branch was rewritten: neither of these two reaches the other.
+    let rewritten = dependency_revision(&source, Some(&base), 3);
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let mut dependencies = Vec::new();
+    for (index, commit) in [&base, &later, &rewritten].into_iter().enumerate() {
+        let (dependency, bytes) = dep_bundle(&f, &source, commit, index as u32, &[]);
+        import(
+            &runner,
+            &stage(&f, &dependency, &bytes),
+            std::slice::from_ref(&dependency),
+        );
+        dependencies.push(dependency);
+    }
+    let rustup = PathBuf::from(std::env::var_os("RUSTUP_HOME").unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".rustup")
+            .into_os_string()
+    }));
+    let trees = &runner.core.trees;
+    let mut case = 0;
+    for (query, selector) in [("", ""), ("?branch=main", ", branch = \"main\"")] {
+        for commits in [
+            [&base, &later],
+            [&later, &base],
+            [&later, &rewritten],
+            [&rewritten, &later],
+        ] {
+            case += 1;
+            let projects = commits.map(|commit| {
+                let workspace = f.scratch.join(format!("pinned-{case}-{commit}"));
+                fs::create_dir_all(workspace.join("src")).unwrap();
+                fs::write(workspace.join("src/lib.rs"), "").unwrap();
+                fs::write(workspace.join("Cargo.toml"), format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ntiny_dep = {{ git = \"{URL}\"{selector} }}\n")).unwrap();
+                let lock = format!("version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"tiny_dep\"]\n[[package]]\nname = \"tiny_dep\"\nversion = \"0.1.0\"\nsource = \"git+{URL}{query}#{commit}\"\n");
+                fs::write(workspace.join("Cargo.lock"), &lock).unwrap();
+                (workspace, lock)
+            });
+            let locks = projects.each_ref().map(|(_, lock)| lock.as_str());
+            let (routes, missing) = trees
+                .dependency_fetch_routes(&dependencies, locks[0])
+                .unwrap();
+            assert!(missing.is_empty(), "{missing:?}");
+            trees
+                .refresh_dependency_aliases_for_lockfiles(&locks, &routes)
+                .unwrap();
+            // A job fetches every graph into one Cargo home.
+            let cargo = f.scratch.join(format!("pinned-cargo-{case}"));
+            fs::create_dir_all(&cargo).unwrap();
+            for ((workspace, lock), commit) in projects.iter().zip(commits) {
+                let fetch = fetch_command(&trees.state, workspace, &routes, &cargo, &rustup)
+                    .unwrap()
+                    .env("CARGO_NET_OFFLINE", "false")
+                    .output()
+                    .unwrap();
+                assert!(
+                    fetch.status.success(),
+                    "{query} {commit}: {}",
+                    String::from_utf8_lossy(&fetch.stderr)
+                );
+                let metadata = Command::new("cargo")
+                    .args(["metadata", "--locked", "--offline", "--format-version", "1"])
+                    .current_dir(workspace)
+                    .env("CARGO_HOME", &cargo)
+                    .env("RUSTUP_HOME", &rustup)
+                    .output()
+                    .unwrap();
+                assert!(
+                    metadata.status.success(),
+                    "{query} {commit}: {}",
+                    String::from_utf8_lossy(&metadata.stderr)
+                );
+                let metadata = String::from_utf8_lossy(&metadata.stdout);
+                assert!(
+                    metadata.contains(&format!("git+{URL}{query}#{commit}")),
+                    "{query} {commit}: {metadata}"
+                );
+                assert_eq!(
+                    &fs::read_to_string(workspace.join("Cargo.lock")).unwrap(),
+                    lock
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn dependency_prerequisite_without_a_dependency_ref_is_missing_history() {
     let f = Fixture::new();

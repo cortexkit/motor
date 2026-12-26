@@ -237,6 +237,52 @@ fn require_checked_history(mirror: &Path, url: &str, prerequisites: &[String]) -
     }
 }
 
+/// A commit whose history contains every one of `commits`.
+///
+/// For a dependency locked to a branch, Cargo may fetch only that branch and
+/// then look for the locked commit in what arrived, so the branch must reach the
+/// commit of every lock file that names it. Usually the newest one reaches the
+/// others. When the branch was rewritten between two updates none does; a merge
+/// that exists only in this mirror then joins them. Cargo checks out the locked
+/// commit, never the merge.
+fn alias_target(mirror: &Path, commits: &BTreeSet<String>) -> io::Result<String> {
+    let independent: BTreeSet<String> = if commits.len() == 1 {
+        commits.clone()
+    } else {
+        let mut arguments = vec!["merge-base", "--independent"];
+        arguments.extend(commits.iter().map(String::as_str));
+        git(mirror, &arguments)?
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let first = independent
+        .first()
+        .ok_or_else(|| invalid("git dependency alias without a commit"))?;
+    if independent.len() == 1 {
+        return Ok(first.clone());
+    }
+    let mut command = super::git_command(mirror);
+    // A fixed author and date give the same merge for the same commits.
+    for role in ["AUTHOR", "COMMITTER"] {
+        command
+            .env(format!("GIT_{role}_NAME"), "ck-motor")
+            .env(format!("GIT_{role}_EMAIL"), "ck-motor@example.invalid")
+            .env(format!("GIT_{role}_DATE"), "2000-01-01T00:00:00Z");
+    }
+    command
+        .args(["commit-tree", "-m", "ck-motor dependency alias"])
+        .arg(format!("{first}^{{tree}}"));
+    for parent in &independent {
+        command.args(["-p", parent]);
+    }
+    let merged = output(&mut command)?;
+    if !merged.status.success() {
+        return Err(invalid(String::from_utf8_lossy(&merged.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&merged.stdout).trim().to_owned())
+}
+
 /// Let `repository` read the objects of `mirror` without copying them.
 fn borrow_objects(repository: &Path, mirror: &Path) -> io::Result<()> {
     let objects = std::path::absolute(mirror.join("objects"))?;
@@ -741,13 +787,18 @@ impl Trees {
         lockfiles: &[impl AsRef<str>],
         routes: &BTreeMap<String, PathBuf>,
     ) -> io::Result<()> {
-        let mut aliases: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut aliases: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let mut pinned: BTreeMap<(usize, String, String), String> = BTreeMap::new();
         let mut heads: BTreeMap<String, String> = BTreeMap::new();
         let sources = lockfiles
             .iter()
             .map(|lockfile| locked_sources(lockfile.as_ref()))
             .collect::<io::Result<Vec<_>>>()?;
-        for (url, commit, alias) in sources.into_iter().flatten() {
+        for (lockfile, (url, commit, alias)) in sources
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, sources)| sources.into_iter().map(move |source| (index, source)))
+        {
             let Some(mirror) = routes.get(&url) else {
                 continue;
             };
@@ -766,14 +817,10 @@ impl Trees {
                 )));
             }
             let revision_alias = format!("refs/heads/ck-motor-rev/{commit}");
-            if aliases
-                .insert((url.clone(), revision_alias.clone()), commit.clone())
-                .is_some_and(|previous| previous != commit)
-            {
-                return Err(invalid(format!(
-                    "git dependency {url} conflicting ref {revision_alias}"
-                )));
-            }
+            aliases
+                .entry((url.clone(), revision_alias.clone()))
+                .or_default()
+                .insert(commit.clone());
             heads
                 .entry(url.clone())
                 .and_modify(|head| {
@@ -786,14 +833,21 @@ impl Trees {
                 git(mirror, &["check-ref-format", &alias]).map_err(|e| {
                     invalid(format!("git dependency {url} invalid ref {alias}: {e}"))
                 })?;
-                if aliases
-                    .insert((url.clone(), alias.clone()), commit.clone())
+                // Cargo writes one commit per branch into a lock file. Another
+                // lock file of the checkout, such as a nested project's, may
+                // have been updated at another time and pin another commit.
+                if pinned
+                    .insert((lockfile, url.clone(), alias.clone()), commit.clone())
                     .is_some_and(|previous| previous != commit)
                 {
                     return Err(invalid(format!(
                         "git dependency {url} conflicting ref {alias}"
                     )));
                 }
+                aliases
+                    .entry((url.clone(), alias.clone()))
+                    .or_default()
+                    .insert(commit);
                 if alias == "refs/heads/ck-motor-default" {
                     heads.insert(url, alias);
                 }
@@ -814,9 +868,10 @@ impl Trees {
             }
             crate::filesystem::set_directory_modified(mirror, std::time::SystemTime::now())?;
         }
-        for ((url, alias), commit) in aliases {
+        for ((url, alias), commits) in aliases {
             let mirror = &routes[&url];
-            git(mirror, &["update-ref", &alias, &commit])?;
+            let target = alias_target(mirror, &commits)?;
+            git(mirror, &["update-ref", &alias, &target])?;
         }
         // Cargo 1.99 requests HEAD even for an explicit branch, tag or rev.
         // Without a default source, choose the lexicographically smallest locked
