@@ -476,6 +476,58 @@ fn a_confined_unit_that_fills_the_disk_is_stopped() {
     }
 }
 
+/// Link-local addresses are denied, but names must resolve wherever the machine
+/// has its resolver.
+#[test]
+fn a_confined_unit_reaches_no_link_local_address_but_its_name_server() {
+    assert_eq!(
+        denied_name_servers(
+            "# nameserver 169.254.1.1\nsearch example.test\nnameserver 169.254.169.253\n\
+             nameserver\t1.1.1.1\nnameserver 127.0.0.53\nnameserver fe80::1%eth0\n\
+             nameserver fd00:ec2::253\nnameserver nonsense\nnameserver\n"
+        ),
+        ["169.254.169.253", "fe80::1"]
+    );
+    let scratch = ScratchDir::new("confined-network");
+    let mut config = Config::new(&*scratch, "main");
+    fs::create_dir_all(config.state_dir()).unwrap();
+    config.tenant_vm = true;
+    let marker = scratch.join("generation");
+    let directory = scratch.join("dns");
+    fs::write(&marker, "1\n").unwrap();
+    fs::create_dir(&directory).unwrap();
+    for (server, allowed) in [("1.1.1.1", false), ("169.254.169.253", true)] {
+        fs::write(
+            directory.join("resolv.conf"),
+            format!("nameserver {server}\n"),
+        )
+        .unwrap();
+        let arguments = arguments(
+            &config,
+            "motor-snaphelper-main-test.service",
+            Duration::from_secs(120),
+            &shell(Path::new("/tmp")),
+            &View::default().confined(Confinement {
+                uid: 4_000_001,
+                gid: 4_000_001,
+                hidden: Vec::new(),
+                environment: Vec::new(),
+                unset_environment: Vec::new(),
+            }),
+            &Files::new(&config, Uuid::now_v7()),
+            TenantResolver::under(true, false, &marker, &directory),
+        )
+        .unwrap();
+        let denied = "--property=IPAddressDeny=169.254.0.0/16 fe80::/10 fd00:ec2::254/128";
+        assert!(arguments.iter().any(|argument| argument == denied));
+        let exception = "--property=IPAddressAllow=169.254.169.253";
+        assert_eq!(
+            arguments.iter().any(|argument| argument == exception),
+            allowed
+        );
+    }
+}
+
 /// Two confined units would share an account, and so reach each other.
 #[test]
 fn confined_units_of_concurrent_preparations_run_one_after_the_other() {

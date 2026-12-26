@@ -643,6 +643,7 @@ json.dump({{
     "signal": attempt(lambda: os.kill({runner}, 0)),
     "proc": os.path.exists("/proc/{runner}"),
     "vsock": attempt(lambda: socket.socket(40, socket.SOCK_STREAM)),
+    "link-local": attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("169.254.169.254", 80))),
     "tracked": attempt(lambda: open("package.json", "a")),
     "tracked mode": attempt(lambda: os.chmod("package.json", 0o666)),
     "beside": attempt(lambda: open("new", "w")),
@@ -686,6 +687,8 @@ json.dump({{
     assert_eq!(probe["signal"], libc::EPERM);
     assert_eq!(probe["proc"], false);
     assert_eq!(probe["vsock"], libc::EAFNOSUPPORT);
+    // A machine without a network has no route to it.
+    assert!(probe["link-local"] == libc::EPERM || probe["link-local"] == libc::ENETUNREACH);
     for name in ["tracked mode", "beside", "member beside", "system"] {
         assert_eq!(probe[name], libc::EROFS, "{name}");
     }

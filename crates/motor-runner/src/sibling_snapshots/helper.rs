@@ -55,6 +55,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs, io,
+    net::{IpAddr, Ipv6Addr},
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::MutexGuard,
@@ -157,7 +158,7 @@ pub(crate) struct Confinement {
 
 /// What a confined unit may not do, whichever command it runs. `AF_VSOCK` is
 /// missing from the address families, because the server listens there.
-const CONFINED_PROPERTIES: [&str; 13] = [
+const CONFINED_PROPERTIES: [&str; 14] = [
     "--property=NoNewPrivileges=yes",
     "--property=CapabilityBoundingSet=",
     "--property=RestrictSUIDSGID=yes",
@@ -165,6 +166,9 @@ const CONFINED_PROPERTIES: [&str; 13] = [
     "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
     // The address family can't be checked for 32-bit system calls.
     "--property=SystemCallArchitectures=native",
+    // Where cloud providers answer with a machine's credentials. No package
+    // registry is there.
+    "--property=IPAddressDeny=169.254.0.0/16 fe80::/10 fd00:ec2::254/128",
     "--property=ProtectSystem=strict",
     "--property=ProtectKernelTunables=yes",
     "--property=ProtectControlGroups=yes",
@@ -1017,6 +1021,29 @@ fn program(command: &Command) -> io::Result<PathBuf> {
         })
 }
 
+/// The name servers in a resolver file that [`CONFINED_PROPERTIES`] would cut
+/// off. A provider can have its resolver there, and without names no package can
+/// be fetched, so exactly these addresses are allowed again.
+fn denied_name_servers(resolver: &str) -> Vec<String> {
+    resolver
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .filter_map(|rest| {
+            let address = rest.split_whitespace().next()?;
+            // A link-local address can name its interface after a percent sign.
+            address.split('%').next()?.parse::<IpAddr>().ok()
+        })
+        .filter(|address| match address {
+            IpAddr::V4(address) => address.is_link_local(),
+            IpAddr::V6(address) => {
+                address.segments()[0] & 0xffc0 == 0xfe80
+                    || *address == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+            }
+        })
+        .map(|address| address.to_string())
+        .collect()
+}
+
 /// The arguments after `systemd-run` that run `command` as unit `unit`.
 fn arguments(
     config: &Config,
@@ -1099,6 +1126,13 @@ fn arguments(
     arguments.extend(crate::systemd::JOB_MEMORY_PROPERTIES.map(str::to_owned));
     if let Some(confinement) = &confinement {
         arguments.extend(CONFINED_PROPERTIES.map(str::to_owned));
+        let resolver = tenant_resolver
+            .resolver()?
+            .unwrap_or_else(|| "/etc/resolv.conf".into());
+        let servers = denied_name_servers(&fs::read_to_string(resolver).unwrap_or_default());
+        if !servers.is_empty() {
+            arguments.push(format!("--property=IPAddressAllow={}", servers.join(" ")));
+        }
         if !confinement.unset_environment.is_empty() {
             arguments.push(format!(
                 "--property=UnsetEnvironment={}",

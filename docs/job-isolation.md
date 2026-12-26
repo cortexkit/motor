@@ -258,7 +258,8 @@ of its own, as `motor-setup`:
   checkout finds nothing there, so the install fails and the job runs with the
   usual warning.
 - It has no capabilities, can't gain any, and can't open a vsock connection. It
-  can reach package registries.
+  can reach package registries, but no link-local address, where a cloud provider
+  can offer a machine's credentials. The machine's own name server is excepted.
 - It gets only the environment variables that select dependencies or tell it how
   to reach a registry.
 - It is stopped when half of the disk space is used up that the runner keeps free.
