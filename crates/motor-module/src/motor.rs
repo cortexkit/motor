@@ -60,6 +60,7 @@ pub struct Motor {
     connector: Option<Arc<dyn Connector>>,
     spool_root: PathBuf,
     git_dependency_cache: crate::git_dependency_cache::Cache,
+    packing: crate::packing::Packing,
     account_tokens: Option<Arc<crate::AccountTokens>>,
     /// Build-server jobs whose cancel `cancel` is delivering on its own
     /// connection right now. The job's stream leaves that delivery alone and
@@ -90,6 +91,8 @@ pub(crate) mod cancel_any;
 mod direct_placement;
 pub(crate) mod first;
 mod health;
+#[cfg(test)]
+mod packing_tests;
 #[cfg(test)]
 mod placement_cancel_tests;
 pub(crate) mod progress;
@@ -213,6 +216,7 @@ impl Motor {
             connector,
             spool_root,
             git_dependency_cache,
+            packing: crate::packing::Packing::default(),
             account_tokens: None,
             cancels_in_flight: Arc::default(),
             hosted_cancels: Arc::default(),
@@ -1284,6 +1288,8 @@ impl Motor {
                     .with_cancellation(id, self.storage.clone(), wake.clone())
             });
             let mut registered_host = false;
+            // Without a lease nothing limits the time until Run.
+            let mut time_to_wait = Duration::from_secs(60 * 60);
             let opened = if let Some(client) = &client {
                 match client
                     .run_for_caller(
@@ -1300,6 +1306,7 @@ impl Motor {
                         return Err(io::Error::other("hosted booking stopped during shutdown"));
                     }
                     Ok((channel, lease)) => {
+                        time_to_wait = crate::hosted::time_to_wait(&lease);
                         registered_host =
                             lease.ssh.is_none() && !lease.placement.host.starts_with("boat:");
                         caller_placement = if self
@@ -1407,6 +1414,7 @@ impl Motor {
                         .map(|_| false);
                 }
             };
+            let connected = tokio::time::Instant::now();
             // Bundle bytes move only after Accepted. Preparing local manifests
             // is not an upload phase and must not extend the connect phase.
             progress.clear();
@@ -1557,21 +1565,34 @@ impl Motor {
             let network = request.network == Some(Network::Outbound);
             let git_dependency_cache = self.git_dependency_cache.clone();
             let dependency_deltas = channel.dependency_deltas;
+            let packing = self.packing.clone();
+            let ended = self.cancelled_or_stopping(id, wake.clone());
+            let runtime = tokio::runtime::Handle::current();
+            let patience = connected + time_to_wait;
             let bundles = tokio::task::spawn_blocking(move || {
-                transfer_snapshots.transfer_bundles(
-                    id,
-                    &held.0,
-                    held.1.as_deref(),
-                    dependency_deltas,
-                    &git_dependency_cache,
-                    network,
-                )
+                packing.run(patience, runtime, ended, || {
+                    transfer_snapshots.transfer_bundles(
+                        id,
+                        &held.0,
+                        held.1.as_deref(),
+                        dependency_deltas,
+                        &git_dependency_cache,
+                        network,
+                    )
+                })
             })
             .await
             .map_err(io::Error::other)
             .and_then(|bundles| bundles);
             let (bundles, git_dependencies, upload) = match bundles {
                 Ok(b) => b,
+                Err(_)
+                    if self.pending(id)
+                        && self.hosted_state(id).is_some_and(|state| !state.run_sent()) =>
+                {
+                    drop(channel);
+                    return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
+                }
                 Err(error) => {
                     self.log_hosted_failure(id, "transfer_bundles", &error);
                     let detail = error

@@ -20,6 +20,7 @@ pub mod logging;
 mod managed_settings;
 pub mod module;
 mod motor;
+mod packing;
 mod return_paths;
 mod setting_refusals;
 mod snapshot;

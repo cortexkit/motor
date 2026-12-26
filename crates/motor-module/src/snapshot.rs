@@ -77,6 +77,11 @@ pub(crate) fn output_bytes(cmd: &mut Command) -> io::Result<Vec<u8>> {
     }
     Ok(result.stdout)
 }
+/// Runs a command that packs objects, once it is this job's turn.
+fn packing_output(cmd: &mut Command) -> io::Result<String> {
+    let _turn = crate::packing::turn()?;
+    output(cmd)
+}
 fn output(cmd: &mut Command) -> io::Result<String> {
     Ok(String::from_utf8(output_bytes(cmd)?)
         .map_err(io::Error::other)?
@@ -1809,7 +1814,7 @@ impl Snapshots {
             // Without this Git looks for files with the names of the refs, and on
             // Windows it gives up where such a path would be too long.
             cmd.arg("--");
-            output(&mut cmd)?;
+            packing_output(&mut cmd)?;
             drop(refs);
             let mut file = File::open(path)?;
             let length = file.metadata()?.len();
@@ -2305,8 +2310,8 @@ fn dependency_bundle(
     let temporary = dependency_repository(spool, commit)?;
     let reference = format!("refs/ck-motor/dep/{commit}");
     // Fetch into our own repository; even refs and gc metadata in Cargo's
-    // cache must remain untouched.
-    output(
+    // cache must remain untouched. The fetch packs the whole history too.
+    packing_output(
         command(&temporary)
             .args([
                 "-c",
@@ -2318,7 +2323,7 @@ fn dependency_bundle(
             .arg(cache)
             .arg(format!("{commit}:{reference}")),
     )?;
-    output(
+    packing_output(
         command(&temporary)
             .args(["bundle", "create", "bundle"])
             .args([&reference, "--"]),
@@ -2459,7 +2464,7 @@ fn dependency_delta(
     }
     let reference = format!("refs/ck-motor/dep/{commit}");
     git(&temporary, &["update-ref", &reference, commit])?;
-    output(
+    packing_output(
         command(&temporary)
             .args(["bundle", "create", "bundle", &reference])
             .args(&excluded)

@@ -60,6 +60,37 @@ impl Motor {
         emit(tx, StreamRecord::Terminal(terminal)).await
     }
 
+    /// Makes futures that complete when the job is cancelled or ck-motor stops.
+    pub(super) fn cancelled_or_stopping(
+        &self,
+        id: Uuid,
+        wake: watch::Receiver<bool>,
+    ) -> impl Fn() -> crate::packing::Ended + Send + 'static {
+        let storage = self.storage.clone();
+        let shutdown = self.hosted_cleanup.shutdown.subscribe();
+        move || {
+            let (storage, mut wake) = (storage.clone(), wake.clone());
+            let mut shutdown = shutdown.clone();
+            Box::pin(async move {
+                let cancelled = async {
+                    loop {
+                        wake.borrow_and_update();
+                        if storage.pending_cancel(id) {
+                            return;
+                        }
+                        if wake.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = cancelled => {},
+                    _ = shutdown.wait_for(|stopping| *stopping) => {},
+                }
+            })
+        }
+    }
+
     pub(super) fn retire_unstarted_hosted(&self, id: Uuid, now: u64) -> io::Result<bool> {
         // Keep ownership gates closed until the terminal is durable. In
         // particular, settlement recovery and a submission waiting for capacity

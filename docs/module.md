@@ -869,6 +869,16 @@ the manifest at its original seq, with each returned entry turned into
 before the manifest; callers that set `return_chunked` accept it. The job
 record itself still lives for the usual 24 hours.
 
+All jobs of one ck-motor share a budget for packing their uploads: two Git commands
+that pack objects run at once, and the next job waits for its turn. Commands that
+only look something up don't count, so a job whose server has everything already
+never waits. The wait comes after the job got its server and shows no progress of
+its own. A cancel ends it. The server takes a job only for five minutes after the
+lease; two minutes before that, a job starts to pack without its turn. Tests:
+`two_jobs_pack_at_once_and_the_others_wait_for_their_turn`,
+`a_job_whose_server_would_not_wait_longer_packs_without_a_turn`,
+`a_job_waits_for_its_turn_to_pack_and_a_cancel_ends_the_wait`.
+
 When ck-motor starts and a job has ended meanwhile, it fetches only the job's result
 from the server. The output and the files returned in pieces stay there until a
 caller attaches. A file record of an older server, which ck-motor has to store, and
