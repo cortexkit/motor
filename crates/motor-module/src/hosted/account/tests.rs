@@ -114,6 +114,62 @@ async fn account_token_concurrent_callers_share_one_refresh() {
     assert_eq!(vault.requests.lock().unwrap().len(), 1);
 }
 
+/// Holds back the vault's answers, so that callers can wait for one together.
+struct HeldVault {
+    vault: Arc<FakeVault>,
+    answers: tokio::sync::Semaphore,
+}
+impl Target for HeldVault {
+    fn request(&self, request: Value) -> Reply<'_> {
+        let reply = self.vault.request(request);
+        Box::pin(async move {
+            self.answers.acquire().await.unwrap().forget();
+            reply.await
+        })
+    }
+}
+
+#[tokio::test]
+async fn account_token_waiting_callers_share_one_transient_failure() {
+    let vault = FakeVault::new(vec![
+        Ok(refusal("transient")),
+        Ok(refusal("transient")),
+        Ok(token("recovered.jwt.fixture")),
+    ]);
+    let held = Arc::new(HeldVault {
+        vault: vault.clone(),
+        answers: tokio::sync::Semaphore::new(0),
+    });
+    let client = Arc::new(AccountTokens::with_target(held.clone()));
+    let asked = || vault.requests.lock().unwrap().len();
+    let mut calls = tokio::task::JoinSet::new();
+    for number in 0..100 {
+        let client = client.clone();
+        // The last one is the health check, which always asks for itself.
+        calls.spawn(async move { (number, client.fetch(number == 99).await.1) });
+        // This test has one thread, so every caller waits for the first one's
+        // request before that is answered.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_eq!(asked(), 1);
+    held.answers.add_permits(2);
+    while let Some(call) = calls.join_next().await {
+        let (number, answer) = call.unwrap();
+        assert_eq!(
+            answer,
+            Err(Error::AccountTransient(Some(4321))),
+            "caller {number}"
+        );
+    }
+    assert_eq!(asked(), 2, "one for the waiting jobs, one for the check");
+    // The failure isn't kept for anyone who asks later.
+    held.answers.add_permits(1);
+    assert_eq!(client.bearer().await.unwrap(), "recovered.jwt.fixture");
+    assert_eq!(asked(), 3);
+}
+
 #[tokio::test]
 async fn account_token_failed_fetch_is_not_cached() {
     for failure in [

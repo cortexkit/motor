@@ -28,10 +28,21 @@ pub(crate) trait Target: Send + Sync {
 pub struct AccountTokens {
     target: Arc<dyn Target>,
     cached: Mutex<Option<Token>>,
+    /// Written while `cached` is locked.
+    transient: std::sync::Mutex<LastTransient>,
     identity: watch::Sender<AccountIdentity>,
     /// Until when a `not_found` can mean the vault hasn't recognised ck-motor
     /// yet. Cleared by the first token, which proves that it has.
     starting: std::sync::Mutex<Option<Instant>>,
+}
+
+/// The transient failures so far, for the callers that waited for the request
+/// that failed. A later caller asks again.
+#[derive(Clone, Copy, Default)]
+struct LastTransient {
+    count: u64,
+    /// The retry delay that the vault named in the latest.
+    hint: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +68,7 @@ impl AccountTokens {
         Self {
             target,
             cached: Mutex::new(None),
+            transient: std::sync::Mutex::default(),
             identity: watch::Sender::default(),
             starting: std::sync::Mutex::new(starting),
         }
@@ -106,10 +118,19 @@ impl AccountTokens {
     // The operator health check refreshes even a cached bearer, so a revoked
     // grant can't look healthy until that bearer expires.
     pub(super) async fn fetch(&self, refresh: bool) -> (AccountIdentity, Result<String, Error>) {
+        let failures_before = self.transient.lock().unwrap().count;
         // Hold the lock through refresh so concurrent callers share one fetch.
         let mut cached = self.cached.lock().await;
         if let Some(token) = cached.as_ref().filter(|token| !refresh && token.fresh()) {
             return (self.identity.borrow().clone(), Ok(token.jwt.clone()));
+        }
+        // They share its transient failure too. Otherwise each of many waiting
+        // jobs would ask a vault that isn't ready, one after the other. A health
+        // check wants an answer of its own.
+        let transient = *self.transient.lock().unwrap();
+        if !refresh && transient.count > failures_before {
+            let error = Error::AccountTransient(transient.hint);
+            return (self.identity.borrow().clone(), Err(error));
         }
         *cached = None;
         let token = self
@@ -147,6 +168,11 @@ impl AccountTokens {
                 Err(error)
             }
         };
+        if let Err(Error::AccountTransient(hint)) = bearer {
+            let mut transient = self.transient.lock().unwrap();
+            transient.count += 1;
+            transient.hint = hint;
+        }
         (self.identity.borrow().clone(), bearer)
     }
 

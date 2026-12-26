@@ -534,6 +534,11 @@ account that isn't signed in is reported at once. Tests:
 `a_vault_that_never_recognises_the_module_gives_the_refusal_after_the_window`,
 `a_refused_connection_is_replaced_before_the_next_request`.
 
+Jobs that need an account token at the same moment share one request to the vault,
+whether it brings a token or fails for the moment. The failure isn't kept: whoever
+asks later asks the vault again. Test:
+`account_token_waiting_callers_share_one_transient_failure`.
+
 With the journal backend, each synchronous mutation appends the complete changed
 records and deleted keys
 as one SHA-256-checked transaction and fsyncs it before returning. Cancellation,
