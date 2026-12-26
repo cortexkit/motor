@@ -12,6 +12,17 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 const WORKSPACE_EVICTION_BUDGET: Duration = Duration::from_secs(10);
 
+/// A checkout disk that no job has used for this long is deleted, so that source
+/// nobody builds any more doesn't stay on the server. A runner that lives on
+/// between jobs does the same with its repositories.
+#[cfg(unix)]
+pub(crate) const UNUSED_DISK_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// A last use this far ahead of the clock was written by a wrong clock. Less is
+/// only a job that ended while a tick was under way.
+#[cfg(unix)]
+const CLOCK_SLACK_MS: u64 = 60_000;
+
 pub const REPLAY_BYTES: u64 = 64 * 1024 * 1024;
 pub const RETURN_BYTES: u64 = 128 * 1024 * 1024;
 /// Space for both copies of the atomic index, terminal frames and block rounding.
@@ -420,16 +431,7 @@ impl Host {
             .filter(|(id, disk)| {
                 id.as_str() != protected
                     && !attempted.contains(id.as_str())
-                    && disk.workspace_deletion_pending()
-                    && disk.workspace_deletion_idle()
-                    && !disk.storage.as_ref().is_some_and(|s| s.closure_deletion)
-                    && !disk.quarantined
-                    && !self
-                        .snapshot
-                        .per_job
-                        .executions
-                        .values()
-                        .any(|e| !e.ended && e.disk_id == **id)
+                    && self.disk_deletable(id, disk)
             })
             .min_by_key(|(id, disk)| (disk.storage.as_ref().map_or(0, |s| s.last_used_ms), *id));
         let Some((id, _)) = idle else {
@@ -462,6 +464,109 @@ impl Host {
         *zero_byte_evictions += usize::from(bytes_freed == 0);
         tracing::info!(disk_id = id, bytes_freed, "workspace_disk_evicted");
         Ok(true)
+    }
+
+    /// Whether nothing uses this checkout disk or waits for it, so that its
+    /// files may go. A closed account's disks go with the account instead.
+    #[cfg(unix)]
+    fn disk_deletable(&self, id: &str, disk: &WorkspaceDisk) -> bool {
+        disk.workspace_deletion_pending()
+            && disk.workspace_deletion_idle()
+            && !disk.storage.as_ref().is_some_and(|s| s.closure_deletion)
+            && !disk.quarantined
+            && !self
+                .snapshot
+                .per_job
+                .executions
+                .open()
+                .any(|(_, e)| !e.ended && e.disk_id == id)
+    }
+
+    /// Moves the last use of every idle disk forward by the time in which this
+    /// host did not see it idle. An unknown last use, or one in the future,
+    /// becomes now.
+    #[cfg(unix)]
+    pub(crate) fn correct_last_disk_use(
+        &mut self,
+        unseen_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let HostSettings::PerJob(settings) = &self.settings else {
+            return Ok(());
+        };
+        let cap = settings.workspace_disk_cap_bytes;
+        let corrections: Vec<_> = self
+            .snapshot
+            .per_job
+            .disks
+            .iter()
+            .filter(|(_, disk)| disk.workspace_deletion_pending() && disk.workspace_deletion_idle())
+            .filter_map(|(id, disk)| {
+                let last = disk.storage.as_ref().map_or(0, |s| s.last_used_ms);
+                let moved = last.saturating_add(unseen_ms);
+                let corrected = if last == 0 || moved > now_ms.saturating_add(CLOCK_SLACK_MS) {
+                    now_ms
+                } else {
+                    moved
+                };
+                (corrected != last).then(|| (id.clone(), corrected))
+            })
+            .collect();
+        if corrections.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.snapshot.clone();
+        for (id, last_used_ms) in corrections {
+            let disk = next.per_job.disks.get_mut(&id).expect("listed disk");
+            disk.storage
+                .get_or_insert_with(|| Disk {
+                    growth_reservation_bytes: 0,
+                    ..Disk::new(cap, last_used_ms)
+                })
+                .last_used_ms = last_used_ms;
+        }
+        self.save(next)
+    }
+
+    /// How long ago a job last used this disk, if that is long enough for the
+    /// disk to go and nothing needs it, not even a copy being made from it.
+    #[cfg(unix)]
+    fn unused_disk_age_ms(&self, id: &str, now_ms: u64) -> Option<u64> {
+        let disk = self.snapshot.per_job.disks.get(id)?;
+        let last = disk.storage.as_ref()?.last_used_ms;
+        let age = now_ms.saturating_sub(last);
+        (last != 0
+            && age >= UNUSED_DISK_MS
+            && !self.fork_holds.contains_key(id)
+            && self.disk_deletable(id, disk))
+        .then_some(age)
+    }
+
+    /// The disks that no job has used for `UNUSED_DISK_MS`, oldest first.
+    #[cfg(unix)]
+    pub(crate) fn unused_disks(&self, now_ms: u64) -> Vec<String> {
+        let mut unused: Vec<_> = self
+            .snapshot
+            .per_job
+            .disks
+            .keys()
+            .filter_map(|id| Some((self.unused_disk_age_ms(id, now_ms)?, id)))
+            .collect();
+        unused.sort_by(|(a_age, a), (b_age, b)| b_age.cmp(a_age).then_with(|| a.cmp(b)));
+        unused.into_iter().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// Fences the disk from every job if it is still unused, and returns its age.
+    #[cfg(unix)]
+    pub(crate) fn begin_unused_workspace_deletion(
+        &mut self,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<Option<(WorkspaceDeletion, u64)>, Error> {
+        let Some(age) = self.unused_disk_age_ms(id, now_ms) else {
+            return Ok(None);
+        };
+        Ok(Some((self.begin_workspace_deletion(id, false)?, age)))
     }
 
     #[cfg(unix)]

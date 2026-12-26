@@ -484,6 +484,28 @@ copy holds, and the caller uploads only what is missing.
 The log line `workspace_forked` has `step="have"` or `step="boot"`. Tests:
 `crates/motor-host/src/server/job/tests/have_copy_tests.rs`.
 
+### How long unused checkouts stay
+
+A checkout disk that no job has used for 30 days is deleted, with the source, the
+Git history and the build caches on it. Source that nobody builds any more
+shouldn't stay on a server. A shortage of space can delete an idle disk earlier.
+The next job of that worktree starts on a new disk.
+
+- A disk that a job uses or waits for, that is being recovered or copied, stays.
+- Only time counts in which motor-host was running. A server that was off for a
+  week keeps its disks a week longer, and a clock that jumps ahead deletes
+  nothing: `unused_disk_clock_corrected` logs the time that was left out. A last
+  use that is unknown or lies in the future counts from now on.
+- At most two disks go every ten seconds. Each one logs
+  `unused_workspace_disk_deleted` with its age in `unused_days`. If a deletion
+  fails, `unused_workspace_disk_kept` is logged and it is tried again after an
+  hour.
+
+On a machine whose runner lives on between jobs, the runner deletes a repository
+and everything made from it after the same 30 days. Neither time can be set.
+Tests: `crates/motor-host/src/server/job/tests/unused_disk_tests.rs` and
+`crates/motor-runner/src/tests/repository_retirement.rs`.
+
 ### Root remote-cache credential command
 
 Install or replace the helper's complete set for an account as root:

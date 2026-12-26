@@ -422,6 +422,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unused_disk_goes_only_if_nothing_needs_it() {
+        const LAST_USE: u64 = 1_000;
+        let due = LAST_USE + super::storage::UNUSED_DISK_MS;
+        fn its_disk(host: &mut Host) -> &mut WorkspaceDisk {
+            host.snapshot.per_job.disks.get_mut("disk").unwrap()
+        }
+        let unused_host = || {
+            let mut host = host();
+            let mut disk = disk(false);
+            disk.storage = Some(super::storage::Disk::new(1024, LAST_USE));
+            host.snapshot.per_job.disks.insert("disk".into(), disk);
+            host
+        };
+        assert_eq!(unused_host().unused_disks(due - 1), [""; 0]);
+        assert_eq!(unused_host().unused_disks(due), ["disk"]);
+        type Change = fn(&mut Host);
+        let keep: &[(&str, Change)] = &[
+            ("attached", |h| its_disk(h).attached_job = Some(JOB.into())),
+            ("queued for", |h| its_disk(h).queue.push(JOB.into())),
+            ("quarantined", |h| its_disk(h).quarantined = true),
+            ("in recovery", |h| {
+                let recovery = json!({
+                    "id": NEWER, "memory_debit_mib": 1, "guest_ram_mib": 1,
+                    "started_at_ms": null, "phase": "reserved"
+                });
+                its_disk(h).recovery = Some(serde_json::from_value(recovery).unwrap());
+            }),
+            ("its job has not ended", |h| {
+                let executions = &mut h.snapshot.per_job.executions;
+                executions.get_mut(JOB).unwrap().ended = false;
+            }),
+            ("a copy is being made from it", |h| {
+                h.fork_holds.insert("disk".into(), Default::default());
+            }),
+            ("deleted already", |h| its_disk(h).deleted = true),
+            ("goes with its closed account", |h| {
+                its_disk(h).storage.as_mut().unwrap().closure_deletion = true;
+            }),
+            ("last use unknown", |h| its_disk(h).storage = None),
+        ];
+        for (reason, change) in keep {
+            let mut host = unused_host();
+            change(&mut host);
+            assert_eq!(host.unused_disks(due), [""; 0], "{reason}");
+            // It can have come into use after the list was made.
+            let begun = host.begin_unused_workspace_deletion("disk", due).unwrap();
+            assert!(begun.is_none(), "{reason}");
+        }
+    }
+
     fn forget(host: &mut Host, jobs: &[&str]) -> (usize, usize) {
         let jobs: Vec<String> = jobs.iter().map(|job| (*job).into()).collect();
         let forgotten = host.forget_finished(&jobs, 10, &BTreeSet::new()).unwrap();

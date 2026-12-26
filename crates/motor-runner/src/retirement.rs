@@ -10,9 +10,10 @@
 //! compile cache) are not touched.
 use super::*;
 
-/// How long a repository mirror may go unused before it is retired. The
-/// public privacy page promises that a repository's git mirror is deleted
-/// after 30 days in which no job used it.
+/// How long a repository mirror may go unused before it is retired, so that
+/// source nobody builds any more doesn't stay here. On a server that gives each
+/// job its own VM no runner lives long enough to count this; there motor-host
+/// deletes unused checkout disks after the same time.
 pub(crate) const MIRROR_UNUSED_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// What the runner knows about one mirror's use while it decides.

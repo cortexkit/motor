@@ -249,6 +249,8 @@ pub struct Runtime {
     exit_work: job_locks::JobLocks,
     #[cfg(unix)]
     finished_jobs: Mutex<job::FinishedJobs>,
+    #[cfg(unix)]
+    unused_disks: job::unused_disks::UnusedDisks,
     /// When the helper was last asked for exit reports.
     #[cfg(unix)]
     job_exits: Mutex<Option<u64>>,
@@ -543,6 +545,8 @@ impl Runtime {
             exit_work: Default::default(),
             #[cfg(unix)]
             finished_jobs: Mutex::new(Default::default()),
+            #[cfg(unix)]
+            unused_disks: Default::default(),
             #[cfg(unix)]
             job_exits: Mutex::new(None),
             #[cfg(unix)]

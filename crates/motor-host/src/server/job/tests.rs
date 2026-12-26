@@ -22,6 +22,7 @@ mod residency_tests;
 mod retention_tests;
 mod scale_tests;
 mod startup_tests;
+mod unused_disk_tests;
 #[path = "upload_tests.rs"]
 mod upload_tests;
 mod write_block_tests;

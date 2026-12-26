@@ -955,6 +955,11 @@ impl Runtime {
                 "remove_images",
                 self.job_resources.remove_unused(),
             );
+            tick_step(
+                &mut failure,
+                "unused_disks",
+                self.delete_unused_disks(now_ms),
+            );
         }
         tick_step(&mut failure, "recoveries", self.tick_recoveries(now_ms));
         tick_step(
@@ -2630,3 +2635,4 @@ mod retention;
 pub(super) mod stream;
 #[cfg(test)]
 mod tests;
+pub(super) mod unused_disks;
