@@ -298,7 +298,31 @@ fn ssh_of_the_person(path: &Path) -> String {
     )
 }
 
+/// Fetch the pinned commit with its history, which the bundle for the runner needs
+/// whole. Some servers give out only branches and tags; then all of them are fetched.
 fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::Result<()> {
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    match fetch_refs(path, url, &[commit], protocols, deadline) {
+        // Git ends with the same status whether the server refused the commit or
+        // wasn't there, so a server that can't be reached is asked twice.
+        Err(error) if error.kind() != io::ErrorKind::TimedOut => {
+            let all = [
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/tags/*:refs/tags/*",
+            ];
+            fetch_refs(path, url, &all, protocols, deadline)
+        }
+        result => result,
+    }
+}
+
+fn fetch_refs(
+    path: &Path,
+    url: &str,
+    wanted: &[&str],
+    protocols: &str,
+    deadline: Instant,
+) -> io::Result<()> {
     let mut command = command(path);
     never_ask(&mut command, &ssh_of_the_person(path))
         .args([
@@ -309,9 +333,8 @@ fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::R
             "--no-recurse-submodules",
             "--",
             url,
-            "+refs/heads/*:refs/remotes/origin/*",
-            commit,
         ])
+        .args(wanted)
         // Git configuration can rewrite URLs. Apply the same restriction to
         // the transport Git actually opens, not just the lockfile string.
         .env("GIT_ALLOW_PROTOCOL", protocols)
@@ -324,14 +347,13 @@ fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::R
         command.env("https_proxy", proxy);
     }
     let mut group = GitGroup::spawn(&mut command)?;
-    let started = Instant::now();
     let failure = loop {
         match group.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
                 return Err(io::Error::other(format!("git fetch failed ({status})")))
             }
-            Ok(None) if started.elapsed() >= FETCH_TIMEOUT => {
+            Ok(None) if Instant::now() >= deadline => {
                 break io::Error::new(
                     io::ErrorKind::TimedOut,
                     "git fetch timed out after 120 seconds",
@@ -399,6 +421,40 @@ mod tests {
         let called = fs::read_to_string(&called).unwrap();
         assert!(called.starts_with("-i key -o BatchMode=yes "), "{called}");
         assert!(called.contains("git@example.invalid"), "{called}");
+    }
+
+    #[test]
+    fn only_the_pinned_commit_is_fetched_unless_the_server_refuses_it() {
+        let scratch = ScratchDir::new("motor-dependency-pinned");
+        let source = scratch.join("source");
+        fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q", "-b", "main"]).unwrap();
+        let commit = |message: &str| {
+            let identity = [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ];
+            let commit = ["commit", "-q", "--allow-empty", "-m", message];
+            git(&source, &[&identity[..], &commit[..]].concat()).unwrap();
+            git(&source, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let before = commit("before");
+        let pinned = commit("pinned");
+        let newer = commit("newer");
+        let url = reqwest::Url::from_file_path(&source).unwrap();
+        // With the oldest protocol, Git's server gives out only what a branch or a
+        // tag points at.
+        for (protocol, whole) in [("2", false), ("0", true)] {
+            let cache = scratch.join(format!("cache-{protocol}.git"));
+            fs::create_dir(&cache).unwrap();
+            git(&cache, &["init", "-q", "--bare"]).unwrap();
+            git(&cache, &["config", "protocol.version", protocol]).unwrap();
+            fetch_history(&cache, url.as_str(), &pinned, "file").unwrap();
+            assert!(has_commit(&cache, &pinned) && has_commit(&cache, &before));
+            assert_eq!(has_commit(&cache, &newer), whole, "protocol {protocol}");
+        }
     }
 
     #[test]

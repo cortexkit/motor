@@ -398,7 +398,9 @@ commits the runner already holds or bundles them from the caller's Cargo Git
 cache or ck-motor Git cache. If a required commit is missing from both caches
 and the job has no network access, `ck-motor` fetches it on the caller's
 computer before it requests a lease or connects to the runner. It accepts HTTPS
-and SSH URLs and gives each fetch up to 120 seconds. For SSH it takes the program
+and SSH URLs and gives each fetch up to 120 seconds. It asks for the pinned
+commit, which comes with its own history. Only if the server refuses that does it
+fetch all branches and tags. For SSH it takes the program
 that the person set for Git (`core.sshCommand`, `GIT_SSH_COMMAND` or `GIT_SSH`)
 and adds the option that keeps OpenSSH or PuTTY's `plink` from asking questions.
 Git and its helpers have no terminal there. The cache folder of Cargo is found
