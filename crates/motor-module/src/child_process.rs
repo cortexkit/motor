@@ -92,9 +92,55 @@ pub(crate) fn low_priority_git() -> Command {
     }
 }
 
+/// How the person's own Git starts SSH, with the option that keeps it from asking.
+/// The parts come from Git's settings, in Git's order: `command` is a line for the
+/// shell, `program` only the path of a program, and `variant` names its kind if the
+/// name of the program doesn't.
+pub(crate) fn quiet_ssh(
+    command: Option<String>,
+    program: Option<String>,
+    variant: Option<String>,
+) -> String {
+    let command = command
+        .or_else(|| program.map(|program| format!("'{}'", program.replace('\'', r"'\''"))))
+        .unwrap_or_else(|| "ssh".into());
+    let kind = variant
+        .map(|variant| variant.to_lowercase())
+        .filter(|variant| variant != "auto")
+        .unwrap_or_else(|| program_name(&command));
+    // Git puts its own arguments behind the line, so an option can go there too. A
+    // program of another kind may not know either option, and gets none.
+    let quiet = match kind.as_str() {
+        "ssh" => " -o BatchMode=yes",
+        "plink" | "putty" | "tortoiseplink" => " -batch",
+        _ => "",
+    };
+    format!("{}{quiet}", command.trim_end())
+}
+
+/// The name of the program that a shell line starts, in lower case and without its
+/// folder and `.exe`.
+fn program_name(line: &str) -> String {
+    let (mut word, mut quote) = (String::new(), None);
+    let mut characters = line.trim_start().chars();
+    while let Some(character) = characters.next() {
+        match (quote, character) {
+            (Some(open), _) if open == character => quote = None,
+            (None, '\'' | '"') => quote = Some(character),
+            (None, ' ' | '\t' | '\n') => break,
+            // Only outside of quotes does the shell take every backslash away.
+            (None, '\\') => word.extend(characters.next()),
+            _ => word.push(character),
+        }
+    }
+    let name = word.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name = name.to_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+}
+
 /// Stops Git and its helpers from asking for a password. Nobody would see the
-/// question, and Git would wait for the answer.
-pub(crate) fn never_ask(command: &mut Command) -> &mut Command {
+/// question, and Git would wait for the answer. `ssh` comes from [`quiet_ssh`].
+pub(crate) fn never_ask<'a>(command: &'a mut Command, ssh: &str) -> &'a mut Command {
     // Git runs the program named here instead of asking in the terminal. One
     // that always fails ends the question on Unix. Git for Windows doesn't bring
     // one, but takes an empty name as "nobody to ask"; unlike a missing name, it
@@ -106,7 +152,7 @@ pub(crate) fn never_ask(command: &mut Command) -> &mut Command {
         .env("GIT_ASKPASS", NOBODY)
         .env("SSH_ASKPASS", NOBODY)
         .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env("GIT_SSH_COMMAND", ssh)
 }
 
 /// A running Git together with everything it started, such as its SSH and
@@ -123,7 +169,16 @@ impl GitGroup {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let child = command.process_group(0).spawn()?;
+            // A session of its own has no terminal. So no program that Git starts can
+            // ask there, whatever its settings are.
+            // SAFETY: setsid is safe between fork and exec, and touches no memory.
+            unsafe {
+                command.pre_exec(|| match libc::setsid() {
+                    -1 => Err(io::Error::last_os_error()),
+                    _ => Ok(()),
+                });
+            }
+            let child = command.spawn()?;
             Ok(Self { child })
         }
         #[cfg(windows)]
@@ -229,7 +284,7 @@ mod tests {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             if quiet {
-                never_ask(&mut command);
+                never_ask(&mut command, "ssh");
             }
             let mut child = command.spawn().unwrap();
             io::Write::write_all(
@@ -246,6 +301,69 @@ mod tests {
         let output = fill(false);
         assert!(output.status.success(), "{output:?}");
         assert!(scratch.join("asked").exists());
+    }
+
+    #[test]
+    fn ssh_stays_as_the_person_set_it_and_never_asks() {
+        let quiet = |command: Option<&str>, program: Option<&str>, variant: Option<&str>| {
+            let own = |text: Option<&str>| text.map(str::to_owned);
+            quiet_ssh(own(command), own(program), own(variant))
+        };
+        for (command, expected) in [
+            (None, "ssh -o BatchMode=yes"),
+            (Some("ssh -i ~/k "), "ssh -i ~/k -o BatchMode=yes"),
+            (
+                Some("C:/Windows/System32/OpenSSH/ssh.exe"),
+                "C:/Windows/System32/OpenSSH/ssh.exe -o BatchMode=yes",
+            ),
+            (
+                Some(r#""C:\Program Files\OpenSSH\SSH.EXE" -v"#),
+                r#""C:\Program Files\OpenSSH\SSH.EXE" -v -o BatchMode=yes"#,
+            ),
+            (
+                Some(r"C:\\tools\\plink.exe -load work"),
+                r"C:\\tools\\plink.exe -load work -batch",
+            ),
+            // Nobody knows what a program of one's own understands.
+            (Some("my-ssh-wrapper --fast"), "my-ssh-wrapper --fast"),
+            (Some("/opt/ssh/run"), "/opt/ssh/run"),
+        ] {
+            assert_eq!(quiet(command, None, None), expected);
+        }
+        let plink = r"C:\Program Files\PuTTY\plink.exe";
+        assert_eq!(quiet(None, Some(plink), None), format!("'{plink}' -batch"));
+        assert_eq!(
+            quiet(None, Some("/it's/ssh"), None),
+            r"'/it'\''s/ssh' -o BatchMode=yes"
+        );
+        // A line wins over a program, and a stated kind over the name.
+        assert_eq!(
+            quiet(Some("a/ssh"), Some("plink"), None),
+            "a/ssh -o BatchMode=yes"
+        );
+        assert_eq!(
+            quiet(Some("wrap"), None, Some("ssh")),
+            "wrap -o BatchMode=yes"
+        );
+        assert_eq!(quiet(Some("ssh"), None, Some("simple")), "ssh");
+        assert_eq!(
+            quiet(Some("ssh"), None, Some("auto")),
+            "ssh -o BatchMode=yes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_and_its_helpers_have_no_terminal() {
+        let mut command = low_priority_git();
+        command
+            .args(["-c", "alias.wait=!sleep 5", "wait"])
+            .stdin(Stdio::null());
+        let group = GitGroup::spawn(&mut command).unwrap();
+        let pid = group.child.id() as i32;
+        // SAFETY: the call only takes a number.
+        assert_eq!(unsafe { libc::getsid(pid) }, pid);
+        group.kill();
     }
 
     #[test]

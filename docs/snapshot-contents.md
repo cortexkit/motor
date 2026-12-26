@@ -398,7 +398,11 @@ commits the runner already holds or bundles them from the caller's Cargo Git
 cache or ck-motor Git cache. If a required commit is missing from both caches
 and the job has no network access, `ck-motor` fetches it on the caller's
 computer before it requests a lease or connects to the runner. It accepts HTTPS
-and SSH URLs and gives each fetch up to 120 seconds. Bare repositories live in
+and SSH URLs and gives each fetch up to 120 seconds. For SSH it takes the program
+that the person set for Git (`core.sshCommand`, `GIT_SSH_COMMAND` or `GIT_SSH`)
+and adds the option that keeps OpenSSH or PuTTY's `plink` from asking questions.
+Git and its helpers have no terminal there. The cache folder of Cargo is found
+whatever the letter case of the dependency's name; the commit decides. Bare repositories live in
 `git-deps/` under ck-motor's storage root. At startup, `ck-motor` removes
 entries unused for 30 days, except ones a job is using at that moment. If the
 fetch fails or the URL is unsupported, the job is refused before upload. The

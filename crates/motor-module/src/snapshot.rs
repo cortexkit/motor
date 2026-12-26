@@ -2156,14 +2156,17 @@ fn cached_commits<'a>(
     repositories.sort();
     for (url, commits) in sources {
         let name = url.trim_end_matches('/').rsplit('/').next();
+        // Cargo writes some addresses in lower case before it names the folder. The
+        // name only narrows the search: the repository is asked for the commit.
         let prefix = format!("{}-", name.unwrap_or_default().trim_end_matches(".git"));
+        let prefix = prefix.to_lowercase();
         let mut missing: Vec<&str> = commits.iter().map(String::as_str).collect();
         for repository in &repositories {
             if missing.is_empty() {
                 break;
             }
             let name = repository.file_name().unwrap_or_default();
-            if !name.to_string_lossy().starts_with(&prefix) {
+            if !name.to_string_lossy().to_lowercase().starts_with(&prefix) {
                 continue;
             }
             let query: String = missing
@@ -2582,6 +2585,8 @@ impl Drop for Refs {
     }
 }
 
+#[cfg(test)]
+mod cargo_cache_tests;
 #[cfg(test)]
 mod validate_tests;
 

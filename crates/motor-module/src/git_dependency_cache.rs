@@ -1,5 +1,5 @@
 use crate::{
-    child_process::{never_ask, GitGroup},
+    child_process::{never_ask, quiet_ssh, GitGroup},
     local_files::{is_locked, set_modified},
     snapshot::{command, git},
 };
@@ -282,9 +282,25 @@ fn expired(path: &Path, now: SystemTime) -> io::Result<bool> {
     }
 }
 
+/// How the person's own Git reaches a server over SSH: their key can be known only
+/// to the program that they set there.
+fn ssh_of_the_person(path: &Path) -> String {
+    let variable = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let setting = |name| {
+        git(path, &["config", "--get", name])
+            .ok()
+            .filter(|value| !value.is_empty())
+    };
+    quiet_ssh(
+        variable("GIT_SSH_COMMAND").or_else(|| setting("core.sshCommand")),
+        variable("GIT_SSH"),
+        variable("GIT_SSH_VARIANT").or_else(|| setting("ssh.variant")),
+    )
+}
+
 fn fetch_history(path: &Path, url: &str, commit: &str, protocols: &str) -> io::Result<()> {
     let mut command = command(path);
-    never_ask(&mut command)
+    never_ask(&mut command, &ssh_of_the_person(path))
         .args([
             "--git-dir=.",
             "fetch",
@@ -359,6 +375,30 @@ mod tests {
             assert!(!cache.root.exists(), "git cache was opened for {url}");
         }
         assert!(!captured.text().contains("fetching locked git dependency"));
+    }
+
+    #[test]
+    fn a_fetch_over_ssh_takes_the_program_that_the_person_set() {
+        let scratch = ScratchDir::new("motor-dependency-ssh");
+        let folder = scratch.join("my keys");
+        let repository = scratch.join("cache.git");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&repository).unwrap();
+        let shell = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+        let (ssh, called) = (folder.join("ssh"), scratch.join("called"));
+        let script = format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", shell(&called));
+        fs::write(&ssh, script).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        git(&repository, &["init", "-q", "--bare"]).unwrap();
+        // A setting of this repository stands for one in the person's own file.
+        let own = format!("'{}' -i key", shell(&ssh));
+        git(&repository, &["config", "core.sshCommand", &own]).unwrap();
+        let url = "ssh://git@example.invalid/Acme/Shared-Lib.git";
+        fetch_history(&repository, url, &"1".repeat(40), "https:ssh").unwrap_err();
+        let called = fs::read_to_string(&called).unwrap();
+        assert!(called.starts_with("-i key -o BatchMode=yes "), "{called}");
+        assert!(called.contains("git@example.invalid"), "{called}");
     }
 
     #[test]
