@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     backend::{self, Backend, Execution, ExecutionOutcome, Launch, Prepared, Setup},
+    channel_reader::reader,
     engine::Config,
     platform,
     storage::{invalid, Job},
@@ -13,7 +14,6 @@ use crate::{
 use motor_macvm::{HelperReport, JobVmConfig, JobVmRequest, ShareLocation};
 use motor_winagent::{Frame, Peer, Profile, Protocol, Stream};
 use std::{
-    collections::VecDeque,
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
@@ -706,34 +706,6 @@ impl Execution for VmExecution {
             let _ = thread.join();
         }
     }
-}
-struct ChannelReader {
-    receiver: mpsc::Receiver<Vec<u8>>,
-    pending: VecDeque<u8>,
-}
-impl Read for ChannelReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        if self.pending.is_empty() {
-            match self.receiver.recv() {
-                Ok(bytes) => self.pending.extend(bytes),
-                Err(_) => return Ok(0),
-            }
-        }
-        let n = out.len().min(self.pending.len());
-        for byte in &mut out[..n] {
-            *byte = self.pending.pop_front().unwrap();
-        }
-        Ok(n)
-    }
-}
-fn reader(receiver: mpsc::Receiver<Vec<u8>>) -> Box<dyn Read + Send> {
-    Box::new(ChannelReader {
-        receiver,
-        pending: VecDeque::new(),
-    })
 }
 fn forward(sender: &SyncSender<Vec<u8>>, mut bytes: Vec<u8>, entry: &Entry) -> io::Result<()> {
     loop {

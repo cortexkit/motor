@@ -2,6 +2,7 @@
 use super::hvsock::Stream as UnixStream;
 use super::*;
 use crate::backend;
+use crate::channel_reader::reader;
 use crate::setup_control;
 use motor_winagent::{Bounds, Frame, Peer, Phase, Protocol, Stream};
 #[cfg(not(windows))]
@@ -418,28 +419,6 @@ impl Control {
     fn abandon(&self) {
         self.abandoned.store(true, Ordering::Release);
         self.wake();
-    }
-}
-struct ChannelReader {
-    receiver: mpsc::Receiver<Vec<u8>>,
-    pending: VecDeque<u8>,
-}
-impl Read for ChannelReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        if self.pending.is_empty() {
-            match self.receiver.recv() {
-                Ok(bytes) => self.pending.extend(bytes),
-                Err(_) => return Ok(0),
-            }
-        }
-        let n = buffer.len().min(self.pending.len());
-        for byte in &mut buffer[..n] {
-            *byte = self.pending.pop_front().unwrap();
-        }
-        Ok(n)
     }
 }
 
@@ -1196,14 +1175,8 @@ fn materialize_attempt(
         _registration: None,
         control,
         output: Mutex::new(Some(backend::Output {
-            stdout: Box::new(ChannelReader {
-                receiver: stdout_rx,
-                pending: VecDeque::new(),
-            }),
-            stderr: Box::new(ChannelReader {
-                receiver: stderr_rx,
-                pending: VecDeque::new(),
-            }),
+            stdout: reader(stdout_rx),
+            stderr: reader(stderr_rx),
         })),
         completion: result_rx,
         thread: Mutex::new(Some(thread)),
