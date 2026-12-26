@@ -89,6 +89,17 @@ impl DirectoryStream {
     fn fd(&self) -> libc::c_int {
         unsafe { libc::dirfd(self.0) }
     }
+    /// Moves the directory `name` to `top`, the root of the tree being walked,
+    /// under a new name. A walk keeps every folder on its path open, so it can
+    /// go only so deep; what lies deeper is walked from the top again.
+    fn lift(&self, name: &std::ffi::OsStr, top: libc::c_int) -> io::Result<OsString> {
+        // Moving a folder needs write access to it, which the guest can have
+        // taken away. Opening it restores that.
+        drop(Self::owned_child(self.fd(), name)?);
+        let lifted = OsString::from(format!(".motor-deep-{}", uuid::Uuid::now_v7()));
+        cv(unsafe { libc::renameat(self.fd(), c(name)?.as_ptr(), top, c(&lifted)?.as_ptr()) })?;
+        Ok(lifted)
+    }
     fn next(&mut self) -> io::Result<Option<OsString>> {
         loop {
             #[cfg(target_os = "linux")]
@@ -250,7 +261,8 @@ impl Dir {
     }
 
     /// Stopped-tree recovery restores directory traversal without following
-    /// guest links. Stream entries so wide/deep output trees cannot exhaust fds.
+    /// guest links. Stream entries so wide output trees cannot exhaust fds, and
+    /// move folders below the depth limit up to `path` so deep ones cannot.
     pub(super) fn visit_owned_files(
         path: &Path,
         mut visit: impl FnMut(&Dir, &std::ffi::OsStr, &libc::stat) -> io::Result<()>,
@@ -267,18 +279,32 @@ impl Dir {
                 Err(e) => return Err(e),
             };
         let mut stack = vec![stream];
+        let mut lifted: Vec<OsString> = Vec::new();
         while let Some(stream) = stack.last_mut() {
             let Some(name) = stream.next()? else {
+                if stack.len() == 1 {
+                    if let Some(name) = lifted.pop() {
+                        let top = stack[0].fd();
+                        stack.push(DirectoryStream::owned_child(top, &name)?);
+                        continue;
+                    }
+                }
                 stack.pop();
                 continue;
             };
+            if stack.len() == 1 && lifted.contains(&name) {
+                continue;
+            }
+            let stream = stack.last().unwrap();
             let fd = cv(unsafe { libc::fcntl(stream.fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
             let dir = Self(unsafe { File::from_raw_fd(fd) });
             let stat = dir.stat(&name)?;
             match stat.st_mode & libc::S_IFMT {
                 libc::S_IFDIR => {
                     if stack.len() >= MAX_TREE_DEPTH {
-                        return Err(invalid("guest tree depth limit exceeded"));
+                        let name = stream.lift(&name, stack[0].fd())?;
+                        lifted.push(name);
+                        continue;
                     }
                     stack.push(DirectoryStream::owned_child(dir.0.as_raw_fd(), &name)?);
                 }
@@ -349,8 +375,13 @@ impl Dir {
             name.to_os_string(),
             DirectoryStream::owned_child(self.0.as_raw_fd(), name)?,
         )];
+        let mut lifted: Vec<OsString> = Vec::new();
         while let Some((_, stream)) = stack.last_mut() {
             if let Some(name) = stream.next()? {
+                if stack.len() == 1 && lifted.contains(&name) {
+                    continue;
+                }
+                let stream = &stack.last().unwrap().1;
                 let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
                 cv(unsafe {
                     libc::fstatat(
@@ -362,14 +393,23 @@ impl Dir {
                 })?;
                 if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR {
                     if stack.len() >= MAX_TREE_DEPTH {
-                        return Err(invalid("guest tree depth limit exceeded"));
+                        let name = stream.lift(&name, stack[0].1.fd())?;
+                        lifted.push(name);
+                        continue;
                     }
-                    let parent = stack.last().unwrap().1.fd();
-                    stack.push((name.clone(), DirectoryStream::owned_child(parent, &name)?));
+                    let child = DirectoryStream::owned_child(stream.fd(), &name)?;
+                    stack.push((name, child));
                 } else {
                     unlink_file(stream.fd(), &name, job)?;
                 }
             } else {
+                if stack.len() == 1 {
+                    if let Some(name) = lifted.pop() {
+                        let child = DirectoryStream::owned_child(stack[0].1.fd(), &name)?;
+                        stack.push((name, child));
+                        continue;
+                    }
+                }
                 let (name, stream) = stack.pop().unwrap();
                 drop(stream);
                 let parent = stack

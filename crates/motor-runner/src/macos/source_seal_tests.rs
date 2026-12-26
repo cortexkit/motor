@@ -509,6 +509,32 @@ fn unseal_finds_target_moves_and_detached_quarantine_without_following_links() {
 }
 
 #[test]
+fn unseal_reaches_a_file_far_below_the_open_folder_limit() {
+    let tree = Tree::new();
+    tree.file("job/src/source");
+    let journal = tree.0.join("seals/job.json");
+    let flags = TestFlags::default();
+    seal_with(
+        &journal,
+        &tree.0.join("job"),
+        &["src/source".into()],
+        &flags,
+    )
+    .unwrap();
+    let file = File::open(tree.0.join("job/src/source")).unwrap();
+    let mut deep = Dir::open(&tree.0.join("job"), false).unwrap();
+    for _ in 0..(super::super::fs::MAX_TREE_DEPTH * 2 + 6) {
+        deep = deep.child("d".as_ref(), true).unwrap();
+    }
+    Dir::open(&tree.0.join("job"), false)
+        .unwrap()
+        .move_to("src".as_ref(), &deep, "src".as_ref())
+        .unwrap();
+    unseal_with(&journal, &[&tree.0.join("job")], &flags).unwrap();
+    assert_eq!(flags.inspect(&file).unwrap().1, 0);
+}
+
+#[test]
 fn remounted_state_volume_unseals_relocated_quarantine_tree() {
     let tree = Tree::new();
     tree.file("jobs/job/src/source");

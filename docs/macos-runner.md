@@ -641,14 +641,18 @@ parked while releasing ownership, rather than relying on that child to exec.
 An unproven stop retains both the record and VM slot. Once disk release is proven,
 the runner fsyncs `slot: null` before releasing that slot. Filesystem cleanup is
 separate: it restores owner rwx on owned directories through no-follow directory
-capabilities, streams an iterative deletion walk, and caps depth at 64. Input
-projection also uses explicit heap stacks with that depth limit; the input-copy
-buffer is one heap allocation, never a recursive frame.
-Unremovable/deep trees are moved under
+capabilities and streams an iterative deletion walk that keeps at most 64 folders
+open. Folders nested deeper are moved up to the top of the tree and deleted from
+there. Input projection also uses explicit heap stacks and refuses trees deeper
+than 64; the input-copy buffer is one heap allocation, never a recursive frame.
+Trees that can't be removed are moved under
 the job's recorded `quarantine/<job_id>` path (or remain at the recorded original
 path if relocation fails). Their inventory remains for retry/operator attention,
-but they hold neither a VM slot nor the workspace lock. Quarantine remains visible
-as degraded status and a warning; direct runner admission can still use free slots.
+but they hold neither a VM slot nor the workspace lock. The runner reports itself
+degraded and tries again during maintenance. After three failed attempts it sets
+the files aside: one warning names the folder to delete by hand, the runner is no
+longer degraded because of it, and only a runner restart tries again. An unproven
+VM stop is never set aside.
 Recovery ignores unrelated/temp record-directory entries, while valid ownership
 records with invalid resource paths still fail closed.
 

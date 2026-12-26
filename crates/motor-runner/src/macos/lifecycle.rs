@@ -22,6 +22,10 @@ use std::{
 use uuid::Uuid;
 
 const MAX_JOB_VMS: u32 = 2;
+/// After this many failed attempts to delete a stopped job's files, they are
+/// left for the operator: they hold no VM slot and are no reason to call the
+/// machine degraded.
+const MAX_CLEANUP_FAILURES: u8 = 3;
 pub(crate) const DISK_FLOOR_BYTES: u64 = 20 << 30;
 
 pub(crate) fn eviction_target(free_slots: u32) -> u64 {
@@ -130,6 +134,17 @@ pub(super) struct Record {
     pub quarantined: bool,
     #[serde(default)]
     pub source_read_only: bool,
+    /// Failed attempts to delete the job's files after its VM stopped.
+    #[serde(default, skip_serializing_if = "no_failures")]
+    pub cleanup_failures: u8,
+}
+impl Record {
+    fn set_aside(&self) -> bool {
+        self.quarantined && self.cleanup_failures >= MAX_CLEANUP_FAILURES
+    }
+}
+fn no_failures(count: &u8) -> bool {
+    *count == 0
 }
 pub(super) struct Owned {
     pub record: Record,
@@ -450,6 +465,7 @@ impl Runtime {
             proof_version: RELEASE_PROOF_VERSION,
             quarantined: false,
             source_read_only: false,
+            cleanup_failures: 0,
         };
         // This durable inventory precedes staging, including the first job directory.
         Self::save(root, &record)?;
@@ -815,6 +831,23 @@ impl Runtime {
                 if let Err(quarantine_error) = self.quarantine(root, entry) {
                     tracing::warn!(%quarantine_error,"stopped job quarantine relocation incomplete; inventory retained");
                 }
+                let (before, record) = {
+                    let mut owned = entry.owned.lock().unwrap();
+                    let before = owned.record.set_aside();
+                    owned.record.cleanup_failures = owned.record.cleanup_failures.saturating_add(1);
+                    if let Err(save_error) = Self::save(root, &owned.record) {
+                        tracing::warn!(job_id = %id, %save_error, "cannot record a failed macOS cleanup");
+                    }
+                    (before, owned.record.clone())
+                };
+                if record.set_aside() {
+                    if !before {
+                        tracing::warn!(job_id = %id, %error, attempts = record.cleanup_failures, path = %record.paths.quarantine.display(),
+                            "macOS job files could not be deleted and are set aside; delete the folder by hand, the runner tries again only when it restarts");
+                    }
+                    entry.failed.store(false, Ordering::Release);
+                    return;
+                }
             }
             entry.failed.store(true, Ordering::Release);
             tracing::warn!(%error, stopped, "macOS cleanup failed; record retained, VM slots retained only for unproven stops");
@@ -853,7 +886,9 @@ impl Runtime {
             .lock()
             .unwrap()
             .values()
-            .filter(|e| !e.active.load(Ordering::Acquire))
+            .filter(|e| {
+                !e.active.load(Ordering::Acquire) && !e.owned.lock().unwrap().record.set_aside()
+            })
             .cloned()
             .collect();
         for entry in entries {

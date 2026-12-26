@@ -1107,7 +1107,8 @@ fn nonroot_cleanup_repairs_guest_modes_without_following_links_across_restart() 
     std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 #[test]
-fn deep_guest_tree_is_bounded_and_quarantined_without_slot_loss_after_restart() {
+fn deep_guest_tree_is_cleaned_in_parts() {
+    use std::os::unix::fs::PermissionsExt;
     assert_ne!(unsafe { libc::geteuid() }, 0);
     let scratch = ScratchDir::new("macos-deep-cleanup");
     let root = scratch.join("state");
@@ -1116,52 +1117,72 @@ fn deep_guest_tree_is_bounded_and_quarantined_without_slot_loss_after_restart() 
     let entry = begin(&runtime, &root, 0);
     assert!(runtime.admit(&root, &entry, MAX_JOB_VMS).unwrap());
     make_paths(&entry);
-    let record = entry.owned.lock().unwrap().record.clone();
-    let mut dir = Dir::open(&record.paths.tree, false).unwrap();
-    for _ in 0..(super::super::fs::MAX_TREE_DEPTH + 64) {
-        dir = dir.child("d".as_ref(), true).unwrap();
+    let paths = entry.owned.lock().unwrap().record.paths.clone();
+    let mut dir = Dir::open(&paths.tree, false).unwrap();
+    for depth in 0..(super::super::fs::MAX_TREE_DEPTH * 3) {
+        let child = dir.child("d".as_ref(), true).unwrap();
+        child.file("file".as_ref(), true).unwrap();
+        child.child("sibling".as_ref(), true).unwrap();
+        // The folder just below the limit must be made writable to be moved.
+        if depth + 2 == super::super::fs::MAX_TREE_DEPTH {
+            let path = PathBuf::from("d/".repeat(depth + 1));
+            std::fs::set_permissions(
+                paths.tree.join(path).join("sibling"),
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+        }
+        dir = child;
     }
     drop(dir);
-    drop(entry);
+    runtime.finish(&root, &entry);
+    assert!(host.delete_errors.lock().unwrap().is_empty());
+    assert!(!runtime.degraded());
+    assert!(runtime
+        .entry(entry.owned.lock().unwrap().record.id)
+        .is_none());
+    assert_gone(&entry);
+}
+
+#[test]
+fn files_that_cannot_be_deleted_are_set_aside_and_stop_degrading_the_machine() {
+    let scratch = ScratchDir::new("macos-set-aside");
+    let root = scratch.join("state");
+    let host = Arc::new(Fake::default());
+    let runtime = new_runtime(host.clone());
+    let entry = begin(&runtime, &root, 0);
+    make_paths(&entry);
+    let id = entry.owned.lock().unwrap().record.id;
+    let config = Config::new(&root, "macos");
+    host.delete_failure.store(true, Ordering::Release);
+    runtime.finish(&root, &entry);
+    assert!(runtime.degraded());
+    runtime.retry_cleanups(&config);
+    assert!(runtime.degraded());
+    runtime.retry_cleanups(&config);
+    assert!(!runtime.degraded());
+    // Maintenance leaves the files alone from here on.
+    host.delete_failure.store(false, Ordering::Release);
+    runtime.retry_cleanups(&config);
+    let quarantine = entry.owned.lock().unwrap().record.paths.quarantine.clone();
+    assert!(quarantine.is_dir());
+
+    // The state survives a restart, which also makes one more attempt.
+    host.delete_failure.store(true, Ordering::Release);
     drop(runtime);
     let runtime = new_runtime(host.clone());
     runtime.recover(&root).unwrap();
-    // Assert the traversal's work bound, not recovery speed on a busy disk.
-    // Quarantine alone could also result from an unrelated cleanup failure.
-    assert_eq!(
-        *host.delete_errors.lock().unwrap(),
-        vec![(
-            record.paths.tree.clone(),
-            "guest tree depth limit exceeded".into()
-        )]
-    );
-    let record = runtime
-        .entry(record.id)
-        .unwrap()
-        .owned
-        .lock()
-        .unwrap()
-        .record
-        .clone();
-    assert!(record.quarantined);
-    assert!(record.slot.is_none());
-    assert!(record.paths.quarantine.is_dir());
-    let next = begin(&runtime, &root, 1);
-    assert!(runtime.admit(&root, &next, MAX_JOB_VMS).unwrap());
-    drop(next);
+    assert!(!runtime.degraded());
+    assert!(!runtime.cleanup_pending(id));
+    assert!(quarantine.is_dir());
+    host.delete_failure.store(false, Ordering::Release);
     drop(runtime);
     let runtime = new_runtime(host);
     runtime.recover(&root).unwrap();
-    assert!(runtime
-        .entry(record.id)
-        .unwrap()
-        .owned
-        .lock()
-        .unwrap()
-        .record
-        .slot
-        .is_none());
+    assert!(runtime.entry(id).is_none());
+    assert!(!quarantine.exists());
 }
+
 #[test]
 fn opened_gate_without_service_identity_still_requires_disk_holder_scan() {
     let scratch = ScratchDir::new("macos-no-service-proof");
