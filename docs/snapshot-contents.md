@@ -74,7 +74,9 @@ current state:
 
 2.1. Every tracked file, with its working-tree content, including uncommitted
 and unstaged changes and deletions. The caller's staged index is not used as
-the base; it only contributes rules 2.3 and 2.1.1.
+the base; it only contributes rules 2.3 and 2.1.1. A file may also have taken the
+place of a whole folder. Test: `a_file_in_place_of_a_committed_folder_is_captured`
+(`snapshot.rs`).
 
 2.1.1. A staged rename that changes only upper and lower case reaches the job
 under its new name, and new files in a folder renamed that way land in the new
