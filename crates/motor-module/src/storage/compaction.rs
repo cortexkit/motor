@@ -160,7 +160,11 @@ pub(super) fn start(
             // Also advance the idle timer on an empty log; otherwise an old
             // checkpoint with no mutations would busy-loop at a zero timeout.
             if requested || due || !failed {
-                let result = persistence.checkpoint(&state);
+                // Without a journal every change writes the whole store itself.
+                // A second writer here would share its temporary file and could
+                // put an older copy over a change that was already confirmed.
+                let legacy = matches!(*persistence.backend.lock().unwrap(), Backend::Legacy);
+                let result = if legacy { Ok(()) } else { persistence.checkpoint(&state) };
                 failed = result.is_err();
                 let error = result.err().map(|e| e.to_string());
                 if let Some(error) = &error {

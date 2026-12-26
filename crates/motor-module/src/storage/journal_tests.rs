@@ -505,6 +505,33 @@ fn migration_failure_is_nonfatal_and_old_writer_state_is_authoritative() {
 }
 
 #[test]
+fn only_changes_write_the_store_while_it_has_no_journal() {
+    let root = ScratchDir::new("motor-legacy-one-writer");
+    // A folder in the place of the temporary file makes the move to a journal fail.
+    fs::create_dir(root.join("state.tmp")).unwrap();
+    let storage = Storage::open(&root).unwrap();
+    assert!(matches!(
+        *storage.persistence.backend.lock().unwrap(),
+        journal::Backend::Legacy
+    ));
+    fs::remove_dir(root.join("state.tmp")).unwrap();
+    let id = Uuid::now_v7();
+    storage.create(id, 60, None, None, false).unwrap();
+    let state = root.join("state.json");
+    fs::remove_file(&state).unwrap();
+    // Returns when the background worker has finished one round.
+    storage.persistence.wait_for_compaction().unwrap();
+    assert!(!state.exists(), "the background worker wrote the store");
+    storage.cancel(id, true).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(saved["jobs"][id.to_string()]["pending_cancel"], true);
+    // A stop still writes it once more, when no change can come any more.
+    fs::remove_file(&state).unwrap();
+    storage.shutdown().unwrap();
+    assert!(state.exists());
+}
+
+#[test]
 fn checkpoint_age_triggers_at_five_minutes_even_below_byte_threshold() {
     let root = ScratchDir::new("motor-journal-age");
     let storage = Storage::open(&root).unwrap();
