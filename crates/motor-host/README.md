@@ -392,8 +392,8 @@ private socket bindings, stale-node policy and tenant-only handlers.
 `cargo test -p motor-host` runs the portable admission, durable-journal, TLS,
 framed relay and helper descriptor tests. `tests/it/` is folded into library tests.
 Actual VM starts, cgroup enforcement, root-owned file permissions and free-space
-accounting on the operator filesystem require the dedicated hosted VM
-qualification lane; portable tests are not that qualification.
+accounting on the operator filesystem need a test on a real server; the portable
+tests do not cover them.
 
 ## Qualification-only broker transport
 

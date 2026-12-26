@@ -1,8 +1,7 @@
 use crate::{Error, Result};
 use std::{
-    fs, io,
+    io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::Path,
 };
 
 pub fn refuse_passwd_entries(base: u32, count: usize) -> Result<()> {
