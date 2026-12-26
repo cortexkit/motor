@@ -1138,8 +1138,11 @@ fn read_bounded(path: &std::path::Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Directories holding a lockfile, keyed by project path, each with the
-/// enclosing project whose own lockfile lists it as a workspace member.
+/// Directories holding a `bun.lock` and a `package.json`, keyed by project path,
+/// each with the enclosing project whose own lockfile lists it as a workspace
+/// member. Host and guest must agree on this list. A lockfile without a manifest
+/// and the binary `bun.lockb` name nothing that can be installed here, so they
+/// are left out and the job runs without them.
 pub fn source_projects(
     source: &std::path::Path,
     budget: &ExpansionBudget,
@@ -1177,7 +1180,7 @@ pub fn source_projects(
             }
             if metadata.is_dir() {
                 walk(&entry_path, source, projects, budget)?;
-            } else if entry.file_name() == "bun.lock" || entry.file_name() == "bun.lockb" {
+            } else if entry.file_name() == "bun.lock" && path.join("package.json").is_file() {
                 let relative = path
                     .strip_prefix(source)
                     .unwrap()
@@ -1188,10 +1191,6 @@ pub fn source_projects(
                 } else {
                     format!("m/{relative}")
                 };
-                if entry.file_name() == "bun.lockb" {
-                    return Err(refuse(RefusalKind::BunLockInvalid, &project, "", "")
-                        .detail("unsupported binary lockfile bun.lockb"));
-                }
                 projects.insert(project, None);
             }
         }
@@ -1222,9 +1221,9 @@ pub fn source_projects(
                 };
                 let bytes = read_bounded(&manifest, MAX_LOCK_BYTES as u64)
                     .map_err(|_| invalid("read enclosing workspace manifest"))?;
-                let value: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| invalid("parse enclosing workspace manifest"))?;
-                value.get("workspaces").is_some()
+                // A template that is not JSON declares no workspace.
+                serde_json::from_slice::<Value>(&bytes)
+                    .is_ok_and(|value| value.get("workspaces").is_some())
             } else {
                 false
             };
@@ -1297,9 +1296,13 @@ fn lists_member(
     let manifest = member.join("package.json");
     let bytes = read_bounded(&manifest, MAX_LOCK_BYTES as u64)
         .map_err(|_| invalid("read workspace member manifest", &manifest))?;
-    let manifest: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| invalid("parse workspace member manifest", &manifest))?;
-    Ok(manifest.get("name").and_then(Value::as_str) == Some(name))
+    // The enclosing install reads this manifest. Leave a broken one to it: Bun
+    // then fails, and the job runs with a warning instead of being refused.
+    Ok(
+        serde_json::from_slice::<Value>(&bytes).map_or(true, |manifest| {
+            manifest.get("name").and_then(Value::as_str) == Some(name)
+        }),
+    )
 }
 
 /// Report a lockfile that an enclosing workspace project already installs. Bun

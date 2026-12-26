@@ -295,6 +295,28 @@ so no later job reuses it, and a later job retries the install. Unsafe layouts,
 missing tracked inputs and dependency
 paths that escape the checkout still refuse the job before it starts.
 
+A JavaScript project that has no usable lockfile is skipped with the same kind
+of warning, and the job runs: a `package.json` at the root of a checkout
+without `bun.lock`, `bun.lockb`, `package-lock.json` or `pnpm-lock.yaml` beside
+it (for example a Yarn repository), and a lockfile without a `package.json`
+beside it. Jobs on Windows do the same; they also skip a project whose only Bun
+lockfile is the binary `bun.lockb`.
+
+Only the manifests that take part in an install are read: the project's own,
+those of its workspace members, that of an enclosing workspace that lists the
+project, and those of its local dependencies. A test fixture or template
+elsewhere in the checkout can hold anything. If a manifest that takes part
+can't be read, the install is skipped with a warning that names it.
+
+Tests: `javascript_project_without_a_usable_lockfile_warns_and_the_job_runs`,
+`javascript_install_ignores_manifests_that_take_no_part`,
+`javascript_unreadable_participating_manifest_skips_the_install` and
+`javascript_participating_manifest_symlink_still_refuses`
+(`crates/motor-runner/src/isolation/javascript_tests.rs`);
+`projects_without_a_usable_bun_lock_warn_and_the_rest_still_installs` and
+`unreadable_project_manifest_skips_only_that_install`
+(`crates/motor-runner/src/windows/bun/tests.rs`).
+
 3.7. A caller root never changes what a job sees at `/Users`. Caller paths under
 a configured prefix keep their own spelling, and paths outside it are served
 exactly as before; see 3.8.

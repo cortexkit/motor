@@ -62,6 +62,8 @@ pub(super) struct PreparedTree {
     pub(super) mtimes: super::source_mtimes::Record,
     pub path: PathBuf,
     pub lease: super::bun::Lease,
+    /// Lines for the start of the job's error output.
+    pub warnings: String,
     pub source_plan: motor_winagent::source_seal::Plan,
     pub source_read_only: bool,
 }
@@ -194,6 +196,7 @@ pub(super) fn prepare(
             mapped(&snapshot.destination).map(|path| staging.join(path))
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let mut warnings = String::new();
     let lease = super::bun::prepare(
         config,
         setup.id,
@@ -202,6 +205,7 @@ pub(super) fn prepare(
             .caller_repository_root
             .text(),
         &checkouts,
+        &mut warnings,
     )?;
     let caches = config.windows.as_ref().unwrap().caches();
     let regular_files: BTreeSet<String> = read_json(&staging.join("source-regular.json"))?;
@@ -244,6 +248,7 @@ pub(super) fn prepare(
         mtimes,
         path: tar,
         lease,
+        warnings,
         source_read_only: selection.unprotected_count == 0,
         source_plan: selection.plan,
     })

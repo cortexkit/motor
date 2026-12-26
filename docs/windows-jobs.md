@@ -397,7 +397,10 @@ Windows instance and is refused before any work. Test:
 
 5.5. Offline Bun install. Local `.tgz` and `.tar.gz` dependencies are supported
 when the tarball is a tracked file inside the project directory and its
-`bun.lock` entry includes a matching SHA-512 integrity hash.
+`bun.lock` entry includes a matching SHA-512 integrity hash. A project without a
+usable `bun.lock` or with a `package.json` that can't be read is skipped with a
+warning on the job's stderr, and the job runs; see
+[job isolation](job-isolation.md).
 
 ## 6. Exit status
 

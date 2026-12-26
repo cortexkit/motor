@@ -1583,3 +1583,94 @@ fn unused_workspace_member_lockfile_is_not_parsed_in_any_preparation_path() {
     assert_eq!(warnings.len(), 2);
     assert!(warnings.iter().any(|warning| warning == "bun.lock unused at repo/packages/member/bun.lock: inside workspace member of repo; Bun installs it from there\n"));
 }
+
+/// Projects that no `bun.lock` can install neither refuse the job on the host
+/// nor in the guest, which looks for lockfiles itself.
+#[cfg(unix)]
+#[test]
+fn projects_without_a_usable_bun_lock_warn_and_the_rest_still_installs() {
+    let scratch = ScratchDir::new("bun-unusable-projects");
+    let config = config(scratch.path());
+    let staging = scratch.join("staging");
+    let project = stage_workspace(&staging);
+    for (path, text) in [
+        ("m/tools/package.json", "{}"),
+        ("m/tools/tests/orphan/bun.lock", "not a lockfile"),
+        ("m/tools/tests/binary/bun.lockb", "binary"),
+        ("m/tools/tests/binary/package.json", "{}"),
+    ] {
+        let path = staging.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let mut warnings = String::new();
+    prepare_impl(
+        &config,
+        None,
+        &staging,
+        "/repo",
+        &[project, staging.join("m/tools")],
+        &mut warnings,
+        |_| panic!("nothing to download"),
+    )
+    .unwrap();
+    let lines: Vec<_> = warnings.lines().collect();
+    assert_eq!(lines.len(), 3, "{warnings}");
+    for file in [
+        "\"package.json\"",
+        "\"tests/orphan/bun.lock\"",
+        "\"tests/binary/bun.lockb\"",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.starts_with(&format!(
+                "warning: JavaScript install skipped for \"/tools\" at {file}; "
+            ))),
+            "{file}: {warnings}"
+        );
+    }
+    let manifest = bun::prepare_cache(
+        &staging.join("bun-seed"),
+        &staging.join("m"),
+        &scratch.join("cache"),
+    )
+    .unwrap()
+    .unwrap();
+    let paths: Vec<_> = manifest.projects.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(paths, ["m/repo"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_project_manifest_skips_only_that_install() {
+    let scratch = ScratchDir::new("bun-unreadable-manifest");
+    let config = config(scratch.path());
+    let staging = scratch.join("staging");
+    let checkout = staging.join("m/repo");
+    for (path, text) in [
+        ("package.json", "{{template}}"),
+        ("web/package.json", "{ not json"),
+        (
+            "web/bun.lock",
+            r#"{"lockfileVersion":1,"workspaces":{"":{}},"packages":{}}"#,
+        ),
+    ] {
+        let path = checkout.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    prepare_with_fetch(&config, &staging, "/repo", &[checkout], |_| panic!()).unwrap();
+    let manifest = bun::prepare_cache(
+        &staging.join("bun-seed"),
+        &staging.join("m"),
+        &scratch.join("cache"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(manifest.projects.len(), 1);
+    let warning = manifest.projects[0].skipped.as_ref().unwrap().warning();
+    assert!(
+        warning.starts_with("bun install skipped for m/repo/web: ")
+            && warning.contains("package.json is not valid JSON"),
+        "{warning}"
+    );
+}

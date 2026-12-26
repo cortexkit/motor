@@ -307,7 +307,10 @@ fn optional_regular_file(path: &Path) -> io::Result<bool> {
     }
 }
 
-use crate::javascript::{discover_javascript_installs, JavascriptInstall};
+use crate::javascript::{
+    discover_javascript_installs, install_failure_warning, install_skipped_warning,
+    is_workspace_member, package_workspaces, pnpm_workspaces, JavascriptInstall,
+};
 
 fn javascript_git(workspace: &Path, args: &[&std::ffi::OsStr]) -> io::Result<Vec<u8>> {
     let output = crate::setup_control::output(
@@ -341,7 +344,11 @@ struct JavascriptTree {
     /// retained here so dependency cleanup cannot delete tracked content.
     tracked_node_modules: std::collections::BTreeSet<PathBuf>,
     objects: BTreeMap<PathBuf, JavascriptObject>,
+    /// A manifest that can't be read or parsed holds an install failure, so an
+    /// install that needs it is skipped. Any other error refuses the job.
     manifests: BTreeMap<PathBuf, io::Result<serde_json::Value>>,
+    /// The text of each tracked `pnpm-workspace.yaml`, by its directory.
+    pnpm_workspaces: BTreeMap<PathBuf, io::Result<String>>,
     /// The path at which the install sees this checkout, when that is not
     /// the checkout's own path: a sibling snapshot built in a temporary
     /// directory is installed as it will be seen, at the sibling's path.
@@ -378,6 +385,7 @@ fn javascript_tracked_tree(workspace: &Path, tree: &str) -> io::Result<Javascrip
     );
     let mut paths = Vec::new();
     let mut manifests = BTreeMap::new();
+    let mut pnpm_workspaces = BTreeMap::new();
     let mut tracked_node_modules = std::collections::BTreeSet::new();
     'entries: for entry in entries.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
         let tab = entry
@@ -406,16 +414,29 @@ fn javascript_tracked_tree(workspace: &Path, tree: &str) -> io::Result<Javascrip
         if object.kind != "tree" {
             paths.push(path.clone());
         }
-        if object.kind == "blob" && path.file_name().is_some_and(|name| name == "package.json") {
-            // Read the materialized manifests before any install can alter the
-            // checkout. Defer errors for manifests outside an install's inputs.
-            let manifest = (|| {
-                if !optional_regular_file(&workspace.join(&path))? {
-                    return Err(io::Error::other("tracked manifest is missing"));
-                }
-                serde_json::from_slice(&fs::read(workspace.join(&path))?).map_err(io::Error::other)
-            })();
-            manifests.insert(path.clone(), manifest);
+        // Read the materialized manifests before any install can alter the
+        // checkout. Defer errors for manifests outside an install's inputs.
+        let read = || {
+            if !optional_regular_file(&workspace.join(&path))? {
+                return Err(io::Error::other("tracked manifest is missing"));
+            }
+            fs::read(workspace.join(&path)).map_err(javascript_install_failure)
+        };
+        let unreadable = |error| javascript_install_failure(io::Error::other(error));
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("package.json") if object.kind == "blob" => {
+                let manifest =
+                    read().and_then(|bytes| serde_json::from_slice(&bytes).map_err(unreadable));
+                manifests.insert(path.clone(), manifest);
+            }
+            Some("pnpm-workspace.yaml") if object.kind == "blob" => {
+                let text = read().and_then(|bytes| {
+                    String::from_utf8(bytes)
+                        .map_err(|error| javascript_install_failure(io::Error::other(error)))
+                });
+                pnpm_workspaces.insert(path.parent().unwrap_or(Path::new("")).into(), text);
+            }
+            _ => {}
         }
         objects.insert(path, object);
     }
@@ -424,6 +445,7 @@ fn javascript_tracked_tree(workspace: &Path, tree: &str) -> io::Result<Javascrip
         tracked_node_modules,
         objects,
         manifests,
+        pnpm_workspaces,
         logical_root: None,
     })
 }
@@ -648,6 +670,12 @@ pub(crate) fn javascript_install_failure(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), JavascriptInstallFailure(error.to_string()))
 }
 
+fn is_javascript_install_failure(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|e| e.is::<JavascriptInstallFailure>())
+}
+
 fn prepare_javascript_advisory(
     workspace: &Path,
     repository: &str,
@@ -655,46 +683,52 @@ fn prepare_javascript_advisory(
     tools: &JavascriptTools,
     mut install: impl FnMut(&JavascriptInstall, &mut Command) -> io::Result<()>,
 ) -> io::Result<JavascriptPreparation> {
-    let installs = discover_javascript_installs(&tracked.paths)?;
+    let found = discover_javascript_installs(&tracked.paths);
     let mut prepared = JavascriptPreparation::default();
-    for entry in installs {
-        // Only manager availability and execution failures are advisory: jobs
-        // can read sources without dependencies. Validate tracked inputs and
-        // containment even when the manager is missing; unsafe layouts and a
-        // cleanup that cannot remove partial dependencies must still refuse.
+    for skip in found.skipped {
+        prepared
+            .warnings
+            .push(install_skipped_warning(repository, &skip.file, skip.reason));
+    }
+    for entry in found.installs {
+        // Only an unreadable manifest and the manager's absence or failure are
+        // advisory: jobs can read sources without dependencies. Validate
+        // tracked inputs and containment even when the manager is missing;
+        // unsafe layouts and a cleanup that cannot remove partial dependencies
+        // must still refuse.
         validate_javascript_install(workspace, &entry)?;
-        javascript_cache_inputs(workspace, tracked, &entry)?;
+        let inputs = match javascript_cache_inputs(workspace, tracked, &entry) {
+            Err(error) if !is_javascript_install_failure(&error) => return Err(error),
+            inputs => inputs,
+        };
+        let attempted = inputs.is_ok();
         remove_javascript_node_modules(workspace, tracked, &entry)?;
-        let result = javascript_install_command(workspace, &entry, tools)
+        let result = inputs
+            .and_then(|_| javascript_install_command(workspace, &entry, tools))
             .and_then(|mut command| install(&entry, &mut command));
         match result {
             Ok(()) => {}
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|e| e.is::<JavascriptInstallFailure>()) =>
-            {
+            Err(error) if is_javascript_install_failure(&error) => {
                 // Cleanup preserves tracked node_modules content. Without a
                 // pristine copy to restore it from, keep refusing a failed
                 // install that could have modified that tracked content.
-                if std::iter::once(entry.directory.clone())
-                    .chain(javascript_member_directories(tracked, &entry))
-                    .any(|directory| {
-                        tracked
-                            .tracked_node_modules
-                            .contains(&directory.join("node_modules"))
-                    })
+                if attempted
+                    && std::iter::once(entry.directory.clone())
+                        .chain(javascript_member_directories(tracked, &entry))
+                        .any(|directory| {
+                            tracked
+                                .tracked_node_modules
+                                .contains(&directory.join("node_modules"))
+                        })
                 {
                     return Err(error);
                 }
                 remove_javascript_node_modules(workspace, tracked, &entry)?;
-                prepared
-                    .warnings
-                    .push(crate::javascript::install_failure_warning(
-                        repository,
-                        &entry.directory.join(entry.lockfile),
-                        &error.to_string(),
-                    ));
+                prepared.warnings.push(install_failure_warning(
+                    repository,
+                    &entry.directory.join(entry.lockfile),
+                    &error.to_string(),
+                ));
             }
             Err(error) => return Err(error),
         }
@@ -766,7 +800,7 @@ fn prepare_javascript_with(
     tools: &JavascriptTools,
     mut install: impl FnMut(&JavascriptInstall, &mut Command) -> io::Result<()>,
 ) -> io::Result<Vec<PathBuf>> {
-    let installs = discover_javascript_installs(paths)?;
+    let installs = discover_javascript_installs(paths).installs;
     for entry in &installs {
         let result = javascript_install_command(workspace, entry, tools)
             .and_then(|mut command| install(entry, &mut command));
@@ -1140,6 +1174,67 @@ pub(crate) fn javascript_selection_environment() -> Vec<(std::ffi::OsString, std
     environment
 }
 
+/// Names the manifest in the error stored for it, and keeps whether the error
+/// skips the install or refuses the job.
+fn javascript_manifest_error(path: &Path, error: &io::Error) -> io::Error {
+    let named = io::Error::other(format!("JavaScript manifest {}: {error}", path.display()));
+    if is_javascript_install_failure(error) {
+        javascript_install_failure(named)
+    } else {
+        named
+    }
+}
+
+/// The tracked `package.json` files that take part in an install before local
+/// dependencies are followed: the project's own, its workspace members', and
+/// that of an enclosing workspace that lists the project. The rest of the
+/// checkout, such as test fixtures, can hold manifests no package manager reads.
+fn javascript_participants(
+    tracked: &JavascriptTree,
+    install: &JavascriptInstall,
+) -> io::Result<Vec<PathBuf>> {
+    let pnpm = javascript_manager(install.lockfile) == "pnpm";
+    let patterns = |directory: &Path| -> io::Result<Vec<String>> {
+        if pnpm {
+            return match tracked.pnpm_workspaces.get(directory) {
+                Some(Ok(text)) => Ok(pnpm_workspaces(text)),
+                Some(Err(error)) => Err(javascript_manifest_error(
+                    &directory.join("pnpm-workspace.yaml"),
+                    error,
+                )),
+                None => Ok(Vec::new()),
+            };
+        }
+        let manifest = directory.join("package.json");
+        match tracked.manifests.get(&manifest) {
+            Some(Ok(value)) => Ok(package_workspaces(value)),
+            Some(Err(error)) => Err(javascript_manifest_error(&manifest, error)),
+            None => Ok(Vec::new()),
+        }
+    };
+    let mut participants = vec![install.directory.join("package.json")];
+    let members = patterns(&install.directory)?;
+    for manifest in tracked.manifests.keys() {
+        let directory = manifest.parent().unwrap_or(Path::new(""));
+        if is_workspace_member(&members, &install.directory, directory) {
+            participants.push(manifest.clone());
+        }
+    }
+    for directory in install.directory.ancestors().skip(1) {
+        let listed = match patterns(directory) {
+            Ok(patterns) => is_workspace_member(&patterns, directory, &install.directory),
+            // A manifest that doesn't parse declares no workspace.
+            Err(error) if is_javascript_install_failure(&error) => false,
+            Err(error) => return Err(error),
+        };
+        let manifest = directory.join("package.json");
+        if listed && tracked.manifests.contains_key(&manifest) {
+            participants.push(manifest);
+        }
+    }
+    Ok(participants)
+}
+
 fn javascript_cache_inputs(
     workspace: &Path,
     tracked: &JavascriptTree,
@@ -1152,11 +1247,8 @@ fn javascript_cache_inputs(
         .filter(|path| javascript_key_input(path, install))
         .cloned()
         .collect();
-    let mut pending: Vec<_> = inputs
-        .iter()
-        .filter(|path| path.file_name().is_some_and(|name| name == "package.json"))
-        .cloned()
-        .collect();
+    let mut pending = javascript_participants(tracked, install)?;
+    inputs.extend(pending.iter().cloned());
     let mut visited = std::collections::BTreeSet::new();
     // Local packages can refer to siblings outside their own subtree. Follow
     // their manifests too, and visit each path once so dependency cycles finish.
@@ -1174,9 +1266,7 @@ fn javascript_cache_inputs(
                 ))
             })?
             .as_ref()
-            .map_err(|error| {
-                io::Error::other(format!("JavaScript manifest {}: {error}", path.display()))
-            })?;
+            .map_err(|error| javascript_manifest_error(&path, error))?;
         let mut specs = Vec::new();
         for section in [
             "dependencies",
@@ -1539,10 +1629,7 @@ fn run_javascript_install_via(
             "locked {manager} install using {lockfile} failed in {}: {detail}",
             workspace.display()
         );
-        if error
-            .get_ref()
-            .is_some_and(|e| e.is::<JavascriptInstallFailure>())
-        {
+        if is_javascript_install_failure(&error) {
             javascript_install_failure(io::Error::other(message))
         } else {
             io::Error::other(message)

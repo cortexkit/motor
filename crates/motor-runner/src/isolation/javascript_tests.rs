@@ -376,30 +376,19 @@ fn isolated_prepare_installs_npm_lock_without_lifecycle_scripts() {
 
 #[test]
 #[ignore = "requires the trusted build-server isolation gate; see motor-runner README"]
-fn isolated_prepare_refuses_an_unlocked_js_workspace_by_name() {
+fn isolated_prepare_runs_an_unlocked_js_workspace_with_a_warning() {
     let f = Fixture::new();
     fs::write(
         f.workspace.join("package.json"),
         r#"{"name":"runner-unlocked-fixture","version":"1.0.0","private":true}"#,
     )
     .unwrap();
-    let error = match sandbox_result(&f) {
-        Ok(sandbox) => {
-            drop(sandbox);
-            panic!("workspace without a JavaScript lockfile was accepted")
-        }
-        Err(error) => error.to_string(),
-    };
-    assert!(
-        error.contains(
-            "workspace directory . has package.json but no supported JavaScript lockfile"
-        ),
-        "{error}"
-    );
-    assert!(
-        error.contains("refusing an unlocked JavaScript install"),
-        "{error}"
-    );
+    let sandbox = sandbox_result(&f).unwrap();
+    let (status, stdout, stderr) = output(&sandbox, "test ! -e node_modules", &f.workspace);
+    assert!(status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.contains("JavaScript install skipped"), "{stderr}");
+    drop(sandbox);
+    restore_runner_access(&f.scratch).unwrap();
 }
 
 fn tracked_tree(workspace: &Path) -> String {
@@ -448,7 +437,7 @@ fn javascript_discovery_uses_job_tree_and_ignores_untracked_and_node_modules() {
     .unwrap();
     let installs =
         discover_javascript_installs(&javascript_tracked_paths(&f.workspace, &tree).unwrap())
-            .unwrap();
+            .installs;
     assert_eq!(
         installs,
         [JavascriptInstall {
@@ -458,27 +447,156 @@ fn javascript_discovery_uses_job_tree_and_ignores_untracked_and_node_modules() {
     );
 }
 
-#[test]
-fn javascript_discovery_refuses_nested_orphan_lock_and_unlocked_root() {
-    let f = Fixture::new();
-    fs::create_dir_all(f.workspace.join("nested")).unwrap();
-    fs::write(f.workspace.join("nested/package-lock.json"), "{}").unwrap();
+/// Runs the setup of `f.workspace` and requires that nothing was installed and
+/// one line warns about `file`.
+fn assert_skipped_install(f: &Fixture, manager: &FakeJavascriptManager, file: &str) -> String {
     let tree = tracked_tree(&f.workspace);
-    let error =
-        discover_javascript_installs(&javascript_tracked_paths(&f.workspace, &tree).unwrap())
-            .unwrap_err()
-            .to_string();
+    let prepared = manager.prepare_checkout(f, &f.workspace, &tree).unwrap();
+    assert_eq!(prepared.warnings.len(), 1, "{:?}", prepared.warnings);
+    let warning = prepared.warnings[0].clone();
     assert!(
-        error.contains("nested/package-lock.json") && error.contains("no package.json"),
-        "{error}"
+        warning.starts_with("warning: JavaScript install "),
+        "{warning}"
     );
-    let error = discover_javascript_installs(&["package.json".into()])
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("workspace directory .") && error.contains("refusing an unlocked"),
-        "{error}"
+    assert!(warning.contains(file), "{warning}");
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.ends_with('\n'), "{warning}");
+    warning
+}
+
+#[test]
+fn javascript_project_without_a_usable_lockfile_warns_and_the_job_runs() {
+    let f = Fixture::new();
+    let manager = FakeJavascriptManager::new(&f);
+    fs::write(f.workspace.join("package.json"), "not JSON either").unwrap();
+    fs::write(f.workspace.join("yarn.lock"), "").unwrap();
+    let warning = assert_skipped_install(&f, &manager, "\"package.json\"");
+    assert!(warning.contains("no lockfile"), "{warning}");
+    assert_eq!(
+        run_warning_job(&f, std::slice::from_ref(&warning), true),
+        format!("{warning}job stderr\n")
     );
+
+    let f = Fixture::new();
+    let fixture = f.workspace.join("tests/fixture");
+    fs::create_dir_all(&fixture).unwrap();
+    fs::write(fixture.join("package-lock.json"), "{}").unwrap();
+    let warning = assert_skipped_install(&f, &manager, "tests/fixture/package-lock.json");
+    assert!(warning.contains("no package.json"), "{warning}");
+    assert_eq!(manager.count(), 0);
+}
+
+#[test]
+fn javascript_install_ignores_manifests_that_take_no_part() {
+    let f = Fixture::new();
+    write_js_pair(&f.workspace, "", "package-lock.json");
+    fs::write(
+        f.workspace.join("package.json"),
+        r#"{"workspaces":["packages/*","!packages/excluded"]}"#,
+    )
+    .unwrap();
+    for (directory, manifest) in [
+        ("packages/app", r#"{"name":"app"}"#),
+        ("packages/app/tests/broken", "{{name}}"),
+        (
+            "packages/app/tests/missing",
+            r#"{"dependencies":{"x":"file:../not-tracked"}}"#,
+        ),
+        ("packages/excluded", "{{name}}"),
+    ] {
+        fs::create_dir_all(f.workspace.join(directory)).unwrap();
+        fs::write(f.workspace.join(directory).join("package.json"), manifest).unwrap();
+    }
+    let tree = tracked_tree(&f.workspace);
+    let manager = FakeJavascriptManager::new(&f);
+    let prepared = manager.prepare_checkout(&f, &f.workspace, &tree).unwrap();
+    assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+    assert_eq!(manager.count(), 1);
+}
+
+#[test]
+fn javascript_unreadable_participating_manifest_skips_the_install() {
+    for (lockfile, member) in [
+        ("package-lock.json", "packages/app"),
+        ("pnpm-lock.yaml", "packages/app"),
+        ("bun.lock", "local"),
+        ("bun.lock", ""),
+    ] {
+        let f = Fixture::new();
+        write_js_pair(&f.workspace, "", lockfile);
+        fs::write(
+            f.workspace.join("package.json"),
+            r#"{"workspaces":["packages/*"],"dependencies":{"local":"file:local"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            f.workspace.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n",
+        )
+        .unwrap();
+        for directory in ["packages/app", "local"] {
+            fs::create_dir_all(f.workspace.join(directory)).unwrap();
+            fs::write(f.workspace.join(directory).join("package.json"), "{}").unwrap();
+        }
+        let manifest = Path::new(member).join("package.json");
+        fs::write(f.workspace.join(&manifest), "{ not json").unwrap();
+        let tree = tracked_tree(&f.workspace);
+        // Dependencies an earlier job left behind must not stay either.
+        fs::create_dir_all(f.workspace.join("node_modules/old")).unwrap();
+        let manager = FakeJavascriptManager::new(&f);
+        let prepared = manager.prepare_checkout(&f, &f.workspace, &tree).unwrap();
+        assert_eq!(prepared.warnings.len(), 1, "{lockfile} {member}");
+        let warning = &prepared.warnings[0];
+        assert!(
+            warning.contains(&format!("JavaScript manifest {}: ", manifest.display())),
+            "{warning}"
+        );
+        assert_eq!(manager.count(), 0);
+        assert!(!f.workspace.join("node_modules").exists());
+    }
+}
+
+#[test]
+fn javascript_participating_manifest_symlink_still_refuses() {
+    let f = Fixture::new();
+    write_js_pair(&f.workspace, "", "package-lock.json");
+    fs::write(
+        f.workspace.join("package.json"),
+        r#"{"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(f.workspace.join("packages/app")).unwrap();
+    std::os::unix::fs::symlink(
+        f.scratch.join("outside.json"),
+        f.workspace.join("packages/app/package.json"),
+    )
+    .unwrap();
+    let tree = tracked_tree(&f.workspace);
+    let manager = FakeJavascriptManager::new(&f);
+    let error = manager.prepare(&f, &tree).unwrap_err().to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert_eq!(manager.count(), 0);
+}
+
+#[test]
+fn javascript_enclosing_workspace_takes_part_only_when_it_lists_the_project() {
+    let f = Fixture::new();
+    write_js_pair(&f.workspace, "apps/web", "package-lock.json");
+    let manager = FakeJavascriptManager::new(&f);
+    for (workspaces, refused) in [("libs/*", false), ("apps/*", true)] {
+        let manifest = serde_json::json!({
+            "workspaces": [workspaces],
+            "dependencies": {"outside": "file:../outside"},
+        });
+        fs::write(f.workspace.join("package.json"), manifest.to_string()).unwrap();
+        let tree = tracked_tree(&f.workspace);
+        let result = manager.prepare(&f, &tree);
+        assert_eq!(result.is_err(), refused, "{workspaces}: {result:?}");
+        let modules = f.workspace.join("apps/web/node_modules");
+        if modules.exists() {
+            fs::remove_dir_all(modules).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -499,7 +617,7 @@ fn javascript_discovery_order_is_shallowest_then_path_with_one_lock_per_director
     .into_iter()
     .map(PathBuf::from)
     .collect();
-    let installs = discover_javascript_installs(&paths).unwrap();
+    let installs = discover_javascript_installs(&paths).installs;
     assert_eq!(
         installs
             .iter()
@@ -519,8 +637,9 @@ fn root_install_command(
     tools: &JavascriptTools,
 ) -> io::Result<Option<(&'static str, &'static str, Command)>> {
     let tree = tracked_tree(workspace);
-    let installs = discover_javascript_installs(&javascript_tracked_paths(workspace, &tree)?)?;
-    let Some(install) = installs
+    let found = discover_javascript_installs(&javascript_tracked_paths(workspace, &tree)?);
+    let Some(install) = found
+        .installs
         .into_iter()
         .find(|i| i.directory.as_os_str().is_empty())
     else {
@@ -1051,7 +1170,7 @@ fn javascript_cache_key_covers_manifests_configs_lockfile_and_tool_versions() {
     }
     let tree = tracked_tree(&f.workspace);
     let tracked = javascript_tracked_tree(&f.workspace, &tree).unwrap();
-    let install = &discover_javascript_installs(&tracked.paths).unwrap()[0];
+    let install = &discover_javascript_installs(&tracked.paths).installs[0];
     let key = javascript_cache_key(
         &f.workspace,
         &f.workspace.to_string_lossy(),
@@ -1440,7 +1559,7 @@ fn javascript_root_cache_hits_across_unrelated_source_commits() {
     fs::write(f.workspace.join("source.rs"), "first source").unwrap();
     let first_tree = commit_javascript_tree(&f.workspace);
     let first = javascript_tracked_tree(&f.workspace, &first_tree).unwrap();
-    let install = &discover_javascript_installs(&first.paths).unwrap()[0];
+    let install = &discover_javascript_installs(&first.paths).installs[0];
     let first_key = javascript_cache_key(
         &f.workspace,
         &f.workspace.to_string_lossy(),
@@ -1491,6 +1610,11 @@ fn javascript_root_cache_hits_across_unrelated_source_commits() {
 fn javascript_file_dependency_directory_changes_miss_relative_to_member_manifest() {
     let f = Fixture::new();
     write_js_pair(&f.workspace, "install", "package-lock.json");
+    fs::write(
+        f.workspace.join("install/package.json"),
+        r#"{"workspaces":["member"]}"#,
+    )
+    .unwrap();
     write_local_package_fixture(&f.workspace);
     fs::create_dir_all(f.workspace.join("install/member")).unwrap();
     fs::write(
@@ -1501,7 +1625,7 @@ fn javascript_file_dependency_directory_changes_miss_relative_to_member_manifest
     fs::write(f.workspace.join("install/source.rs"), "unrelated source").unwrap();
     let tree = tracked_tree(&f.workspace);
     let first = javascript_tracked_tree(&f.workspace, &tree).unwrap();
-    let install = &discover_javascript_installs(&first.paths).unwrap()[0];
+    let install = &discover_javascript_installs(&first.paths).installs[0];
     let key = javascript_cache_key(
         &f.workspace,
         &f.workspace.to_string_lossy(),
@@ -1582,7 +1706,7 @@ fn javascript_local_dependency_blob_ids_cover_file_link_and_portal_specs() {
         .unwrap();
         let tree = tracked_tree(&f.workspace);
         let tracked = javascript_tracked_tree(&f.workspace, &tree).unwrap();
-        let install = &discover_javascript_installs(&tracked.paths).unwrap()[0];
+        let install = &discover_javascript_installs(&tracked.paths).installs[0];
         let key = javascript_cache_key(
             &f.workspace,
             &f.workspace.to_string_lossy(),
@@ -1731,7 +1855,7 @@ fn javascript_transitive_local_dependency_changes_miss_without_keying_unrelated_
     write_transitive_javascript_fixture(&f);
     let tree = tracked_tree(&f.workspace);
     let first = javascript_tracked_tree(&f.workspace, &tree).unwrap();
-    let install = &discover_javascript_installs(&first.paths).unwrap()[0];
+    let install = &discover_javascript_installs(&first.paths).installs[0];
     let key = javascript_cache_key(
         &f.workspace,
         &f.workspace.to_string_lossy(),
@@ -1812,7 +1936,7 @@ fn javascript_local_dependency_cycle_terminates_and_reuses_cache() {
     .unwrap();
     let tree = tracked_tree(&f.workspace);
     let tracked = javascript_tracked_tree(&f.workspace, &tree).unwrap();
-    let install = &discover_javascript_installs(&tracked.paths).unwrap()[0];
+    let install = &discover_javascript_installs(&tracked.paths).installs[0];
     let key = javascript_cache_key(
         &f.workspace,
         &f.workspace.to_string_lossy(),
@@ -1965,7 +2089,7 @@ fn javascript_manager_caches_ignore_inherited_locations() {
         write_js_pair(&checkout, "", lockfile);
         let tree = tracked_tree(&checkout);
         let tracked = javascript_tracked_tree(&checkout, &tree).unwrap();
-        let install = &discover_javascript_installs(&tracked.paths).unwrap()[0];
+        let install = &discover_javascript_installs(&tracked.paths).installs[0];
         let mut command = Command::new(&manager.executable);
         command
             .args(
@@ -2079,7 +2203,7 @@ fn javascript_bun_same_path_changed_tarball_installs_changed_bytes() {
         .unwrap();
         let tree = tracked_tree(&f.workspace);
         let tracked = javascript_tracked_tree(&f.workspace, &tree).unwrap();
-        let install = &discover_javascript_installs(&tracked.paths).unwrap()[0];
+        let install = &discover_javascript_installs(&tracked.paths).installs[0];
         let mut command =
             javascript_install_command(&f.workspace, install, &installed_tools()).unwrap();
         // Reuse one scratch Bun cache for both tarball versions to reproduce
@@ -2198,7 +2322,7 @@ fn javascript_snapshot_local_dependencies_resolve_inside_the_snapshot() {
     .unwrap();
     let tree = tracked_tree(&f.workspace);
     let mut tracked = javascript_tracked_tree(&f.workspace, &tree).unwrap();
-    let install = &discover_javascript_installs(&tracked.paths).unwrap()[0];
+    let install = &discover_javascript_installs(&tracked.paths).installs[0];
     let error = javascript_cache_inputs(&f.workspace, &tracked, install)
         .unwrap_err()
         .to_string();
@@ -2240,7 +2364,7 @@ fn javascript_snapshot_local_dependency_links_cannot_escape() {
         let tree = tracked_tree(&f.workspace);
         let mut tracked = javascript_tracked_tree(&f.workspace, &tree).unwrap();
         tracked.logical_root = Some(sibling.clone());
-        let install = &discover_javascript_installs(&tracked.paths).unwrap()[0];
+        let install = &discover_javascript_installs(&tracked.paths).installs[0];
         let error = javascript_cache_inputs(&f.workspace, &tracked, install)
             .unwrap_err()
             .to_string();

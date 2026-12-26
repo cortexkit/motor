@@ -897,6 +897,10 @@ fn materialize_attempt(
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let (stdout_tx, stdout_rx) = mpsc::sync_channel(32);
     let (stderr_tx, stderr_rx) = mpsc::sync_channel(32);
+    if !prepared_tree.warnings.is_empty() {
+        // The channel is empty, so this neither blocks nor fails.
+        let _ = stderr_tx.send(prepared_tree.warnings.into_bytes());
+    }
     let command = job_command(&config.instance, trees, &setup.request);
     let return_request = setup.request.clone();
     let thread_control = control.clone();

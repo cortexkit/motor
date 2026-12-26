@@ -543,14 +543,25 @@ fn validate_registry_inputs(
 
 /// Runs in the runner's own account after trusted Cargo preparation. It reads
 /// bounded lock inputs without starting repository executables or scripts.
+/// `warnings` receives a line for each project whose install is skipped here;
+/// the guest reports the others itself.
 pub(super) fn prepare(
     config: &crate::engine::Config,
     job_id: uuid::Uuid,
     staging: &Path,
     repository: &str,
     checkouts: &[PathBuf],
+    warnings: &mut String,
 ) -> io::Result<Lease> {
-    prepare_impl(config, Some(job_id), staging, repository, checkouts, fetch)
+    prepare_impl(
+        config,
+        Some(job_id),
+        staging,
+        repository,
+        checkouts,
+        warnings,
+        fetch,
+    )
 }
 
 #[cfg(test)]
@@ -561,7 +572,15 @@ fn prepare_with_fetch(
     checkouts: &[PathBuf],
     download: impl FnMut(&FetchTarget<'_>) -> Result<Vec<u8>, RefusalKind>,
 ) -> io::Result<Lease> {
-    prepare_impl(config, None, staging, repository, checkouts, download)
+    prepare_impl(
+        config,
+        None,
+        staging,
+        repository,
+        checkouts,
+        &mut String::new(),
+        download,
+    )
 }
 
 fn prepare_impl(
@@ -570,6 +589,7 @@ fn prepare_impl(
     staging: &Path,
     repository: &str,
     checkouts: &[PathBuf],
+    warnings: &mut String,
     mut download: impl FnMut(&FetchTarget<'_>) -> Result<Vec<u8>, RefusalKind>,
 ) -> io::Result<Lease> {
     use crate::setup_control::check;
@@ -594,18 +614,29 @@ fn prepare_impl(
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if paths
-            .iter()
-            .any(|p| p.file_name().is_some_and(|p| p == "bun.lockb"))
-        {
-            return Err(bun::refuse(RefusalKind::BunLockInvalid, &project, "", "").into());
+        let found = crate::javascript::discover_javascript_installs(&paths);
+        let mut skip = |file: &Path, reason: &str| {
+            // Staged sources lie below `m`, which stands for the job's root.
+            warnings.push_str(&crate::javascript::install_skipped_warning(
+                project.strip_prefix('m').unwrap_or(&project),
+                file,
+                reason,
+            ));
+        };
+        for skipped in &found.skipped {
+            skip(&skipped.file, skipped.reason);
         }
-        for install in crate::javascript::discover_javascript_installs(&paths)
-            .map_err(|_| bun::refuse(RefusalKind::BunLockInvalid, &project, "", ""))?
-        {
+        for install in found.installs {
             check()?;
-            if install.lockfile == "bun.lock" {
-                locks.insert(checkout.join(install.directory).join("bun.lock"));
+            match install.lockfile {
+                "bun.lock" => {
+                    locks.insert(checkout.join(install.directory).join("bun.lock"));
+                }
+                "bun.lockb" => skip(
+                    &install.directory.join("bun.lockb"),
+                    "Windows jobs can't read the binary lockfile; run `bun install --save-text-lockfile` and commit bun.lock",
+                ),
+                _ => {}
             }
         }
     }
@@ -682,7 +713,14 @@ fn prepare_impl(
             bounded_file(&directory.join("package.json"), bun::MAX_LOCK_BYTES as u64)
                 .map_err(|_| invalid())?;
         let metadata: serde_json::Value =
-            serde_json::from_slice(&package_json).map_err(|_| invalid())?;
+            serde_json::from_slice(&package_json).unwrap_or_else(|_| {
+                skipped = Some(
+                    bun::refuse(RefusalKind::BunOfflineInstallFailed, &project, "", "")
+                        .at(bun::Check::Source)
+                        .detail("package.json is not valid JSON"),
+                );
+                serde_json::Value::Null
+            });
         let name = metadata
             .get("name")
             .and_then(serde_json::Value::as_str)

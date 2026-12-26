@@ -1,7 +1,7 @@
 //! Platform-independent discovery of tracked JavaScript install roots.
 use std::path::Path;
 #[cfg(any(target_os = "linux", windows, test))]
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const JAVASCRIPT_LOCKFILES: [&str; 4] = [
@@ -17,10 +17,24 @@ pub(crate) struct JavascriptInstall {
     pub lockfile: &'static str,
 }
 
+/// A tracked lockfile or manifest that names no project Motor can install.
 #[cfg(any(target_os = "linux", windows, test))]
-pub(crate) fn discover_javascript_installs(
-    paths: &[PathBuf],
-) -> io::Result<Vec<JavascriptInstall>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct JavascriptSkip {
+    /// The file that made the directory look like a project.
+    pub file: PathBuf,
+    pub reason: &'static str,
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct JavascriptDiscovery {
+    pub installs: Vec<JavascriptInstall>,
+    pub skipped: Vec<JavascriptSkip>,
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn discover_javascript_installs(paths: &[PathBuf]) -> JavascriptDiscovery {
     let mut directories: BTreeMap<PathBuf, (bool, [bool; 4])> = BTreeMap::new();
     for path in paths {
         let name = path.file_name().unwrap_or_default();
@@ -35,33 +49,237 @@ pub(crate) fn discover_javascript_installs(
             }
         }
     }
-    let mut installs = Vec::new();
+    let mut found = JavascriptDiscovery::default();
     for (directory, (manifest, locks)) in directories {
         let lockfile = locks
             .iter()
             .position(|present| *present)
             .map(|i| JAVASCRIPT_LOCKFILES[i]);
-        let label = if directory.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            &directory
-        };
         match (manifest, lockfile) {
-            (false, Some(lockfile)) => return Err(io::Error::other(format!(
-                "workspace directory {} has {} but no package.json; refusing an unlocked JavaScript install", label.display(), directory.join(lockfile).display()
-            ))),
-            (true, None) if directory.as_os_str().is_empty() => return Err(io::Error::other(
-                "workspace directory . has package.json but no supported JavaScript lockfile (expected bun.lock, bun.lockb, package-lock.json, or pnpm-lock.yaml); refusing an unlocked JavaScript install"
-            )),
-            (true, Some(lockfile)) => installs.push(JavascriptInstall { directory, lockfile }),
+            // Motor installs only what a lockfile fixes, so these are left
+            // alone. The job still runs, because its command may need none of it.
+            (false, Some(lockfile)) => found.skipped.push(JavascriptSkip {
+                file: directory.join(lockfile),
+                reason: "there is no package.json next to this lockfile",
+            }),
+            (true, None) if directory.as_os_str().is_empty() => found.skipped.push(JavascriptSkip {
+                file: "package.json".into(),
+                reason: "there is no lockfile next to it that Motor can install from (bun.lock, bun.lockb, package-lock.json or pnpm-lock.yaml)",
+            }),
+            (true, Some(lockfile)) => found.installs.push(JavascriptInstall { directory, lockfile }),
             _ => {}
         }
     }
-    installs.sort_by(|a, b| {
+    found.installs.sort_by(|a, b| {
         (a.directory.components().count(), &a.directory)
             .cmp(&(b.directory.components().count(), &b.directory))
     });
-    Ok(installs)
+    found
+}
+
+/// The one-line warning, ending in a newline, for a project whose install was
+/// not attempted. `file` is relative to `repository`.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn install_skipped_warning(repository: &str, file: &Path, reason: &str) -> String {
+    format!(
+        "warning: JavaScript install skipped for {repository:?} at {file:?}; running without installed dependencies: {reason}\n"
+    )
+}
+
+/// The member patterns a package manager reads from the `workspaces` field of
+/// a project's `package.json`.
+#[cfg(unix)]
+pub(crate) fn package_workspaces(manifest: &serde_json::Value) -> Vec<String> {
+    manifest
+        .get("workspaces")
+        .and_then(|value| {
+            value
+                .as_array()
+                .or_else(|| value.get("packages")?.as_array())
+        })
+        .into_iter()
+        .flatten()
+        .filter_map(|pattern| Some(pattern.as_str()?.to_owned()))
+        .collect()
+}
+
+/// The member patterns in a `pnpm-workspace.yaml`. Only plain lists of strings
+/// are understood; any other `packages` value counts as naming every directory,
+/// so that no member escapes the checks on its manifest.
+#[cfg(target_os = "linux")]
+pub(crate) fn pnpm_workspaces(text: &str) -> Vec<String> {
+    fn scalar(text: &str) -> Option<String> {
+        let text = text.trim();
+        let quote = text.chars().next()?;
+        if matches!(quote, '"' | '\'') {
+            let (value, rest) = text[1..].split_once(quote)?;
+            let rest = rest.trim();
+            return ((rest.is_empty() || rest.starts_with('#')) && !value.contains('\\'))
+                .then(|| value.to_owned());
+        }
+        let value = text.split(" #").next().unwrap_or(text).trim();
+        (!value.is_empty() && !value.starts_with(['&', '*', '|', '>', '[', '{', '#', '%', '@']))
+            .then(|| value.to_owned())
+    }
+    let everything = || vec!["**".to_owned()];
+    let mut lines = text
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+    while let Some(line) = lines.next() {
+        if line.starts_with('{') {
+            return if text.contains("packages") {
+                everything()
+            } else {
+                Vec::new()
+            };
+        }
+        let Some(value) = ["packages", "\"packages\"", "'packages'"]
+            .iter()
+            .find_map(|key| line.strip_prefix(key)?.trim_start().strip_prefix(':'))
+        else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() || value.starts_with('#') {
+            let mut patterns = Vec::new();
+            for line in lines {
+                let item = line.trim_start();
+                if let Some(item) = item.strip_prefix('-') {
+                    match scalar(item) {
+                        Some(pattern) => patterns.push(pattern),
+                        None => return everything(),
+                    }
+                } else if item.len() == line.len() {
+                    break;
+                } else {
+                    return everything();
+                }
+            }
+            return patterns;
+        }
+        let Some(list) = value
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        else {
+            return everything();
+        };
+        let list = list.trim().trim_end_matches(',');
+        if list.is_empty() {
+            return Vec::new();
+        }
+        return list
+            .split(',')
+            .map(scalar)
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_else(everything);
+    }
+    Vec::new()
+}
+
+/// Whether workspace `patterns` declared in the directory `base` name
+/// `directory`; both paths are relative to the same checkout. The last matching
+/// pattern decides, so `!` leaves out what an earlier pattern named. Syntax
+/// beyond `*`, `?` and `**` counts as a match, and never as an exclusion, so
+/// that a manifest the package manager may read is never overlooked.
+#[cfg(unix)]
+pub(crate) fn is_workspace_member(patterns: &[String], base: &Path, directory: &Path) -> bool {
+    let names = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let (base, directory) = (names(base), names(directory));
+    let mut member = false;
+    for pattern in patterns {
+        let (negated, pattern) = match pattern.strip_prefix('!') {
+            Some(pattern) => (true, pattern),
+            None => (false, pattern.as_str()),
+        };
+        let mut parts: Vec<&str> = base.iter().map(String::as_str).collect();
+        let mut literal = parts.len();
+        for part in pattern.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                    literal = literal.min(parts.len());
+                }
+                part => parts.push(part),
+            }
+        }
+        if pattern_matches(&parts, literal, &directory, negated) {
+            member = !negated;
+        }
+    }
+    member
+}
+
+/// Matches path components against a pattern whose first `literal` components
+/// are plain names. Where package managers differ, a `negated` pattern doesn't
+/// match and any other does: syntax this doesn't model, and wildcards against
+/// names that start with a dot.
+#[cfg(unix)]
+fn pattern_matches(pattern: &[&str], literal: usize, path: &[String], negated: bool) -> bool {
+    // reached[n]: the pattern so far can match the first n path components.
+    let mut reached = vec![false; path.len() + 1];
+    reached[0] = true;
+    for (index, part) in pattern.iter().enumerate() {
+        let mut next = vec![false; path.len() + 1];
+        if index >= literal && *part == "**" {
+            let mut any = false;
+            for (n, reached) in reached.iter().enumerate() {
+                if n > 0 && negated && path[n - 1].starts_with('.') {
+                    any = false;
+                }
+                any |= *reached;
+                next[n] = any;
+            }
+        } else if index >= literal && part.contains(['[', '{', '(', '\\']) {
+            return !negated && reached.contains(&true);
+        } else {
+            for (n, name) in path.iter().enumerate() {
+                next[n + 1] = reached[n]
+                    && if index < literal {
+                        part == name
+                    } else {
+                        name_matches(part, name)
+                            && !(negated && name.starts_with('.') && !part.starts_with('.'))
+                    };
+            }
+        }
+        reached = next;
+    }
+    reached[path.len()]
+}
+
+/// `*` and `?` within one path component.
+#[cfg(unix)]
+fn name_matches(pattern: &str, name: &str) -> bool {
+    let (pattern, name): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), name.chars().collect());
+    let (mut p, mut n) = (0, 0);
+    let mut star = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(c) if *c == '?' || *c == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((at, from)) = star else {
+                    return false;
+                };
+                star = Some((at, from + 1));
+                p = at + 1;
+                n = from + 1;
+            }
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
 }
 
 /// The one-line warning, ending in a newline, for a job that starts without the
@@ -92,4 +310,53 @@ pub(crate) fn failure_tail(detail: &str, max_bytes: usize) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_patterns_name_members_and_leave_out_fixtures() {
+        let member = |patterns: &[&str], base: &str, directory: &str| {
+            let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            is_workspace_member(&patterns, Path::new(base), Path::new(directory))
+        };
+        assert!(member(&["packages/*"], "", "packages/a"));
+        assert!(!member(&["packages/*"], "", "packages/a/tests/fixture"));
+        assert!(member(&["./packages/**"], "", "packages/a/deep"));
+        assert!(member(&["a?-*x"], "web", "web/ab-yx"));
+        assert!(!member(&["a?-*x"], "web", "ab-yx"));
+        assert!(member(&["../shared/*"], "web", "shared/lib"));
+        assert!(!member(
+            &["packages/**", "!**/test/**"],
+            "",
+            "packages/a/test/x"
+        ));
+        assert!(member(&["!packages/a", "packages/a"], "", "packages/a"));
+        // Syntax this doesn't model never hides a member.
+        assert!(member(&["packages/{a,b}"], "", "packages/c"));
+        assert!(member(&["packages/*", "!packages/{a,b}"], "", "packages/a"));
+        assert!(member(&["*", "!*"], "", ".config"));
+        // A directory name in the checkout is not a pattern.
+        assert!(!member(&["*"], "we*b", "weeeb/a"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pnpm_member_lists_are_read_and_anything_unusual_names_everything() {
+        for (text, expected) in [
+            ("packages:\n  # apps\n  - 'apps/*' # all\n  - \"libs/**\"\n  - tools\nonlyBuilt:\n  - x\n", &["apps/*", "libs/**", "tools"][..]),
+            ("catalog:\n  react: 1\npackages: ['a', \"b\"]\n", &["a", "b"]),
+            ("packages:\n- a\n- '!b'\n", &["a", "!b"]),
+            ("catalog:\n  packages: 1\n", &[]),
+            ("{}", &[]),
+            ("packages: &list\n  - a\n", &["**"]),
+            ("packages:\n  - *alias\n", &["**"]),
+            ("{packages: [a]}", &["**"]),
+            ("packages: [a,\n  b]\n", &["**"]),
+        ] {
+            assert_eq!(pnpm_workspaces(text), expected, "{text}");
+        }
+    }
 }
