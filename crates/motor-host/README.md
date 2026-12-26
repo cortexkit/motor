@@ -170,13 +170,18 @@ These rules apply to per-job mode, not to the runner's own history store:
    (`tests/it/job_admission.rs`).
 4. **Retain through attach eligibility.** Output, `started`, manifest, terminal,
    lease and billing records remain for 24 hours plus the 300-second attach-token
-   lifetime after the later of job end and the saved broker usage acceptance.
-   Missing usage acceptance does not start deletion. Existing open-lease,
+   lifetime after the later of job end and the end of the job's usage report.
+   A report ends when the broker accepts it, or when the host will never send it
+   again: a final error, a request the broker calls malformed, or 30 days of
+   failed attempts. An unreadable reply or a failed connection ends nothing. A
+   report that an earlier version dropped without recording why counts as ended
+   when this version first starts. Existing open-lease,
    unqueued-usage, retry and unexpired-token holds still apply. Returned-file
    chunks expire one hour after job end; subsequent replay retains the manifest
    with those entries `expired`. The end-of-job reservation becomes retained
    replay bytes until deletion. Test:
    `fake_clock_chunk_expiry_and_delayed_usage_acceptance_survive_restart_without_rebilling_attach`
+   and `a_finally_refused_usage_report_starts_the_retention_of_its_job`
    (`src/server/job/tests/replay_tests.rs`).
 
 ## Admission and durability

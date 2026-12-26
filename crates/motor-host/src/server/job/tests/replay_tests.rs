@@ -2050,6 +2050,119 @@ async fn fake_clock_chunk_expiry_and_delayed_usage_acceptance_survive_restart_wi
     );
 }
 
+/// A job that ran, whose VM has stopped and whose usage report is queued.
+fn finished_with_queued_usage(runtime: &Arc<Runtime>) -> (u64, crate::billing::Request) {
+    let id = claim(runtime, &claims(JOB));
+    let end = unix_ms();
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.begin_job_boot_at(JOB, end).unwrap().unwrap();
+        host.job_runner_hello(JOB).unwrap();
+        host.delivered(id).unwrap();
+        host.job_started(JOB, end).unwrap();
+        let terminal = crate::replay::decode(records().last().unwrap()).unwrap();
+        host.receive_terminal(JOB, terminal, end).unwrap();
+    }
+    runtime.stop_job(JOB, false, false).unwrap();
+    let mut host = runtime.host.lock().unwrap();
+    host.terminal_delivered(JOB, end).unwrap();
+    let queued = |r: &&crate::billing::Request| r.job.as_deref() == Some(JOB);
+    let request = host.snapshot.outbox.iter().find(queued).unwrap().clone();
+    assert!(host.snapshot.per_job.executions[JOB].ended);
+    (end, request)
+}
+
+#[test]
+fn a_finally_refused_usage_report_starts_the_retention_of_its_job() {
+    use crate::billing::REPLAY_RETENTION_MS;
+    for (status, reply, ends) in [
+        (409, json!({"error":"job_settled"}), true),
+        (409, json!({"error":"job_conflict"}), true),
+        (404, json!({"error":"job_unknown"}), true),
+        (503, json!({"error":"unavailable"}), false),
+        (200, Value::Null, false),
+    ] {
+        let (runtime, fake, storage) = fixture();
+        let (end, request) = finished_with_queued_usage(&runtime);
+        // The answer comes long after the job, as it does after an outage.
+        let answered = end + 2 * 24 * 60 * 60 * 1000;
+        let finished = runtime
+            .host
+            .lock()
+            .unwrap()
+            .finish_request_at(&request, status, &reply, answered)
+            .unwrap();
+        assert_eq!(finished, ends, "{status} {reply}");
+        let restarted = reopen(&runtime, fake, storage);
+        let mut host = restarted.host.lock().unwrap();
+        assert_eq!(host.snapshot.outbox.iter().any(|r| *r == request), !ends);
+        let execution = &host.snapshot.per_job.executions[JOB];
+        assert_eq!(execution.usage_accepted_at_ms, None);
+        assert_eq!(
+            execution
+                .usage_refused
+                .as_ref()
+                .map(|r| (json!(r.code), r.at_ms)),
+            ends.then(|| (reply["error"].clone(), answered)),
+        );
+        let boundary = answered + REPLAY_RETENTION_MS;
+        assert_eq!(host.prune_retention(boundary).unwrap(), 0);
+        assert_eq!(
+            host.prune_retention(boundary + 1).unwrap(),
+            usize::from(ends),
+            "{status} {reply}"
+        );
+        // The host keeps the last execution of every disk that still exists.
+        // With the disk gone, only the usage report can hold this one back.
+        for disk in host.snapshot.per_job.disks.values_mut() {
+            disk.deleted = true;
+        }
+        let released = [JOB.to_owned()].into();
+        let forgettable = host.forgettable_executions(None, 10, &released);
+        assert_eq!(forgettable.len(), usize::from(ends), "{status} {reply}");
+    }
+}
+
+#[test]
+fn a_usage_report_dropped_by_an_earlier_version_ends_at_the_first_start() {
+    use crate::billing::REPLAY_RETENTION_MS;
+    for dropped in [true, false] {
+        let (runtime, fake, storage) = fixture();
+        finished_with_queued_usage(&runtime);
+        {
+            // An earlier version removed the report and noted nothing.
+            let mut host = runtime.host.lock().unwrap();
+            let mut next = host.snapshot.clone();
+            if dropped {
+                next.outbox.clear();
+            }
+            host.save(next).unwrap();
+        }
+        let ended = |runtime: &Arc<Runtime>| {
+            runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].usage_ended_at_ms()
+        };
+        assert_eq!(ended(&runtime), None);
+        let restarted = reopen(&runtime, fake.clone(), storage.clone());
+        restarted.recover().unwrap();
+        let at = ended(&restarted);
+        assert_eq!(at.is_some(), dropped);
+        let again = reopen(&restarted, fake, storage);
+        again
+            .host
+            .lock()
+            .unwrap()
+            .start_billing(unix_ms() + 60_000)
+            .unwrap();
+        assert_eq!(ended(&again), at, "a later start must not extend it");
+        if let Some(at) = at {
+            let mut host = again.host.lock().unwrap();
+            let boundary = at + REPLAY_RETENTION_MS;
+            assert_eq!(host.prune_retention(boundary).unwrap(), 0);
+            assert_eq!(host.prune_retention(boundary + 1).unwrap(), 1);
+        }
+    }
+}
+
 /// The jobs this process keeps an open replay, launch state or stop lock for.
 fn loaded_jobs(runtime: &Runtime) -> BTreeSet<String> {
     let mut jobs: BTreeSet<_> = runtime

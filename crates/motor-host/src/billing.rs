@@ -281,7 +281,12 @@ impl Host {
             .counter
             .saturating_add(1)
             .max(now_ms.saturating_mul(1000));
-        self.save(next)
+        let unrecorded = end_unrecorded_usage(&mut next, now_ms);
+        self.save(next)?;
+        if unrecorded > 0 {
+            tracing::warn!(jobs = unrecorded, "usage_report_end_assumed_at_start");
+        }
+        Ok(())
     }
     pub fn reserve_counter(&mut self) -> Result<u64, Error> {
         let mut next = self.snapshot.clone();
@@ -700,6 +705,7 @@ impl Host {
         {
             let entry = next.outbox.remove(0);
             tracing::warn!(job_id = entry.job, "usage_outbox_expired");
+            refuse_usage(&mut next, entry.job.as_deref(), "expired", now_ms);
             next.expired_outbox.push(entry);
         }
         if next.expired_outbox.len() != self.snapshot.expired_outbox.len() {
@@ -796,6 +802,11 @@ impl Host {
             {
                 execution.usage_accepted_at_ms.get_or_insert(now_ms);
             }
+        } else {
+            // Only a final error gets here, and its report leaves the outbox
+            // in this same save.
+            let code = reply["error"].as_str().unwrap_or_default();
+            refuse_usage(&mut next, request.job.as_deref(), code, now_ms);
         }
         if let Some(revocations) = revocations {
             for fence in next.revocations.values_mut() {
@@ -894,10 +905,11 @@ impl Host {
     /// report is still inside its `OUTBOX_MAX_AGE_MS` retry window. It is also
     /// kept while its job token has not expired, because the lease record is
     /// what refuses a replay of that token.
-    /// Per-job VM records also wait until a successful broker reply to their
-    /// usage report is saved as `usage_accepted_at_ms`. They remain alongside
-    /// replay files for 24 hours plus the attach-token lifetime after the later
-    /// of that acceptance and the job's end. This pass empties their replay but
+    /// Per-job VM records also wait until their usage report has ended: the
+    /// broker accepted it, or it will never be sent again (see
+    /// `Execution::usage_ended_at_ms`). They remain alongside replay files for
+    /// 24 hours plus the attach-token lifetime after the later of that moment
+    /// and the job's end. This pass empties their replay but
     /// leaves the execution record and the replay's folder; the runtime deletes
     /// both once nothing needs them (see `Host::forgettable_executions`).
     ///
@@ -940,7 +952,7 @@ impl Host {
             .max()
             .and_then(|end| {
                 if let Some(execution) = snapshot.per_job.executions.get(job) {
-                    let anchor = end.max(execution.usage_accepted_at_ms?);
+                    let anchor = end.max(execution.usage_ended_at_ms()?);
                     (now_ms > anchor.saturating_add(REPLAY_RETENTION_MS)).then_some(end)
                 } else {
                     Some(end)
@@ -1062,6 +1074,8 @@ impl Host {
         next.outbox
             .retain(|r| r.path != request.path || r.body != request.body);
         next.rejected_outbox.push(request.clone());
+        let now_ms = crate::server::unix_ms();
+        refuse_usage(&mut next, request.job.as_deref(), "rejected", now_ms);
         let excess = next
             .rejected_outbox
             .len()
@@ -1109,6 +1123,53 @@ pub(crate) fn settle_lost(
         "wall_ms":0, "queue_wait_ms":0, "bundle_bytes":0, "ran":"remote", "tree_hash":null, "workspace_changes":null}),
     );
 }
+/// Records that the usage report of `job` will not be sent again. The caller
+/// removes it from the outbox in the same save.
+fn refuse_usage(next: &mut Snapshot, job: Option<&str>, code: &str, now_ms: u64) {
+    let Some(execution) = job.and_then(|job| next.per_job.executions.get_mut(job)) else {
+        return;
+    };
+    if execution.usage_ended_at_ms().is_none() {
+        execution.usage_refused = Some(crate::state::jobs::UsageRefused {
+            code: code.to_owned(),
+            at_ms: now_ms,
+        });
+    }
+}
+
+/// Ends the usage reports that left the outbox without a record of why, as
+/// an earlier motor-host left them after a final error. Nothing will send
+/// them again, so without an end these jobs would stay on the disk for good.
+/// When they ended is unknown; counting from now keeps them no shorter than
+/// any other job. Returns how many it found.
+fn end_unrecorded_usage(next: &mut Snapshot, now_ms: u64) -> usize {
+    let queued: std::collections::BTreeSet<&str> = next
+        .outbox
+        .iter()
+        .filter_map(|request| request.job.as_deref())
+        .collect();
+    let jobs: Vec<String> = next
+        .per_job
+        .executions
+        .iter()
+        .filter(|(job, execution)| {
+            execution.ended
+                && execution.usage_ended_at_ms().is_none()
+                && !queued.contains(job.as_str())
+                && match next.billing.get(job) {
+                    // Not queued yet: the next billing tick queues it.
+                    Some(billing) => billing.enqueued,
+                    None => !next.leases.contains_key(job),
+                }
+        })
+        .map(|(job, _)| job.clone())
+        .collect();
+    for job in &jobs {
+        refuse_usage(next, Some(job.as_str()), "unrecorded", now_ms);
+    }
+    jobs.len()
+}
+
 fn enqueue_usage(next: &mut Snapshot, now_ms: u64) {
     let due: Vec<String> = next
         .billing

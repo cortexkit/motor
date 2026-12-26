@@ -135,6 +135,9 @@ pub struct Execution {
     pub relayed_return_paths: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_accepted_at_ms: Option<u64>,
+    /// Set when the usage report ended without being accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_refused: Option<UsageRefused>,
     pub claims: Claims,
     pub disk_id: String,
     pub memory_debit_mib: u64,
@@ -149,6 +152,25 @@ pub struct Execution {
     pub have_invalidated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<super::settlement::Evidence>,
+}
+
+/// Why a usage report will never be sent again although the broker did not
+/// accept it, and when that was settled.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct UsageRefused {
+    /// The broker's error code, or the host's own word for a report it gave up.
+    pub code: String,
+    pub at_ms: u64,
+}
+
+impl Execution {
+    /// When the host was done with the job's usage report, whether or not the
+    /// broker accepted it. The time a finished job stays readable starts here
+    /// at the earliest. `None` while the report can still be sent.
+    pub fn usage_ended_at_ms(&self) -> Option<u64> {
+        self.usage_accepted_at_ms
+            .or(self.usage_refused.as_ref().map(|refused| refused.at_ms))
+    }
 }
 
 impl super::Record for Execution {
@@ -602,6 +624,7 @@ impl Host {
                 replay_completion: None,
                 relayed_return_paths: None,
                 usage_accepted_at_ms: None,
+                usage_refused: None,
                 claims: claims.clone(),
                 disk_id: disk_id.clone(),
                 memory_debit_mib: debit,

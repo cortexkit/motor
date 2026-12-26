@@ -80,7 +80,7 @@ impl Host {
             .filter(|(job, execution)| {
                 after.is_none_or(|after| job.as_str() > after)
                     && !crate::state::Record::is_open(*execution)
-                    && execution.usage_accepted_at_ms.is_some()
+                    && execution.usage_ended_at_ms().is_some()
                     && !snapshot.leases.contains_key(job)
                     && !snapshot.billing.contains_key(job)
                     && !snapshot.zero_usage.contains_key(job)
@@ -306,7 +306,9 @@ mod tests {
             ("exit receipt after the wait for it", |h| {
                 job(h).evidence.as_mut().unwrap().evidence_expired = true;
             }),
-            ("usage not accepted", |h| job(h).usage_accepted_at_ms = None),
+            ("usage report still open", |h| {
+                job(h).usage_accepted_at_ms = None;
+            }),
             ("lease", |h| {
                 let lease = json!({
                     "claims": claims(JOB), "tenant": JOB, "state": "Ended", "delivered": true,
