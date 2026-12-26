@@ -915,3 +915,40 @@ async fn cli_return_of_a_file_that_became_executable_sets_the_bit() {
         }
     }
 }
+
+#[tokio::test]
+async fn cli_return_to_a_renamed_folder_says_where_it_was_and_works_after_moving_it_back() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-return-moved");
+    let base = canonicalize(scratch.path()).unwrap();
+    let (root, moved) = (base.join("project"), base.join("renamed"));
+    fs::create_dir(&root).unwrap();
+    crate::snapshot::git(&root, &["init", "-q"]).unwrap();
+    let path = root.join("target/app");
+    let paths = vec![path.to_str().unwrap().to_owned()];
+    let id = Uuid::now_v7();
+    let mut records = stream(id, &paths, true, b"built");
+    records[0]["return_workspace"] = json!(root.to_str().unwrap());
+    fs::rename(&root, &moved).unwrap();
+    let client = FakeRunner {
+        // The attach is started somewhere else.
+        root: base.clone(),
+        records,
+        submissions: AtomicUsize::new(0),
+    };
+    let (code, err) = run(&client, paths.clone(), true).await;
+    assert_eq!(code, 23, "{err}");
+    assert!(!err.contains("escape"), "{err}");
+    assert!(err.contains(&format!("not returned {}\n", path.display())));
+    let advice = format!(
+        "the job's folder {} isn't there any more. Move it back and run `ck motor attach {}` once",
+        root.display(),
+        id
+    );
+    assert_eq!(err.matches(&advice).count(), 1, "{err}");
+    assert!(err.contains("for an hour after the job's end"), "{err}");
+
+    fs::rename(&moved, &root).unwrap();
+    let (_, err) = run(&client, paths, true).await;
+    assert!(err.contains("returned"), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), b"built");
+}

@@ -66,6 +66,8 @@ fn digest(mut file: File) -> io::Result<String> {
 
 pub(super) struct Returns {
     root: Option<PathBuf>,
+    /// The folder of the job, also if it isn't there any more.
+    folder: Option<PathBuf>,
     before: Before,
     requested: Vec<String>,
     from_run: bool,
@@ -80,6 +82,7 @@ pub(super) struct Returns {
 impl Returns {
     pub(super) fn new(root: Option<PathBuf>, requested: Option<Vec<String>>, cap: u64) -> Self {
         Self {
+            folder: root.clone(),
             root,
             before: Before::new(),
             from_run: requested.is_some(),
@@ -117,6 +120,7 @@ impl Returns {
             return;
         }
         self.workspace_from_job = true;
+        self.folder = Some(workspace.into());
         self.root = super::workspace_root(Some(Path::new(workspace)))
             .ok()
             .filter(|root| root == Path::new(workspace));
@@ -302,6 +306,7 @@ impl Returns {
             .collect();
         Delivery {
             root: self.root.clone(),
+            folder: self.folder.clone(),
             job,
             files,
         }
@@ -312,6 +317,7 @@ impl Returns {
 /// the local file from before the job.
 struct Delivery {
     root: Option<PathBuf>,
+    folder: Option<PathBuf>,
     job: Uuid,
     files: Vec<(String, Option<String>, Result<Staged, String>)>,
 }
@@ -319,7 +325,10 @@ struct Delivery {
 impl Delivery {
     /// Returns the lines for stderr.
     fn install(self) -> Vec<String> {
-        let (root, job) = (self.root, self.job);
+        let job = self.job;
+        let Some(root) = self.root.filter(|root| root.is_dir()) else {
+            return folder_gone(self.folder.as_deref(), job, &self.files);
+        };
         // Where the files that were delivered so far are, for a path that was
         // named twice.
         let mut delivered = BTreeMap::<PathBuf, Option<PathBuf>>::new();
@@ -330,11 +339,8 @@ impl Delivery {
                     if let Some(beside) = delivered.get(Path::new(&path)) {
                         return Ok((staged.size, beside.clone()));
                     }
-                    let root = root
-                        .as_deref()
-                        .ok_or_else(|| "escape (local workspace unavailable)".to_string())?;
                     let beside =
-                        deliver(root, Path::new(&path), &mut staged, before, job)?;
+                        deliver(&root, Path::new(&path), &mut staged, before, job)?;
                     delivered.insert(PathBuf::from(&path), beside.clone());
                     Ok((staged.size, beside))
                 });
@@ -367,6 +373,32 @@ impl Delivery {
             })
             .collect()
     }
+}
+
+/// The lines for files that can't be put anywhere, because the folder of the job
+/// was moved or deleted. The server still has them for a while.
+fn folder_gone(
+    folder: Option<&Path>,
+    job: Uuid,
+    files: &[(String, Option<String>, Result<Staged, String>)],
+) -> Vec<String> {
+    let advice = match folder {
+        Some(folder) => format!(
+            "the job's folder {} isn't there any more. Move it back and run `ck motor attach {job}` once",
+            folder.display()
+        ),
+        None => format!(
+            "the job's folder isn't known. Run `ck motor attach {job}` in that folder"
+        ),
+    };
+    let mut lines: Vec<_> = files
+        .iter()
+        .map(|(path, ..)| format!("ck motor run: not returned {path}"))
+        .collect();
+    lines.push(format!(
+        "ck motor run: {advice}; the server keeps the files for an hour after the job's end"
+    ));
+    lines
 }
 
 /// How many edited copies of one returned file are kept side by side.
@@ -441,7 +473,7 @@ struct Staged {
 
 impl Staged {
     fn new(root: Option<&Path>) -> Result<Self, String> {
-        let root = root.ok_or_else(|| "escape (local workspace unavailable)".to_string())?;
+        let root = root.ok_or("read_error (the job's folder isn't there)")?;
         Ok(Self {
             file: disk::stage(root).map_err(|e| format!("read_error ({e})"))?,
             hash: Sha256::new(),
