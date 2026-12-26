@@ -2124,6 +2124,34 @@ fn a_finally_refused_usage_report_starts_the_retention_of_its_job() {
 }
 
 #[test]
+fn a_usage_report_the_broker_calls_malformed_or_that_expired_in_the_queue_has_ended() {
+    use crate::billing::OUTBOX_MAX_AGE_MS;
+    for code in ["rejected", "expired"] {
+        let (runtime, fake, storage) = fixture();
+        let (_, request) = finished_with_queued_usage(&runtime);
+        {
+            let mut host = runtime.host.lock().unwrap();
+            assert_eq!(
+                host.snapshot.per_job.executions[JOB].usage_ended_at_ms(),
+                None
+            );
+            if code == "rejected" {
+                host.reject_request(&request).unwrap();
+            } else {
+                host.expire_outbox(request.created_ms + OUTBOX_MAX_AGE_MS)
+                    .unwrap();
+            }
+        }
+        let restarted = reopen(&runtime, fake, storage);
+        let host = restarted.host.lock().unwrap();
+        let execution = &host.snapshot.per_job.executions[JOB];
+        assert_eq!(execution.usage_refused.as_ref().unwrap().code, code);
+        assert_eq!(execution.usage_accepted_at_ms, None);
+        assert!(execution.usage_ended_at_ms().is_some());
+    }
+}
+
+#[test]
 fn a_usage_report_dropped_by_an_earlier_version_ends_at_the_first_start() {
     use crate::billing::REPLAY_RETENTION_MS;
     for dropped in [true, false] {
