@@ -512,13 +512,17 @@ Exit status 0 means the list was printed, also when it is empty; 200 means Remot
 
 `ck doctor` checks that its program is installed and that it runs healthy. It also reports when Remote Builds lost the main file of its job store. Remote Builds then starts with a new store and no longer knows the earlier jobs of this computer. It keeps what was left in a folder beside the store. `ck doctor` names that folder until you delete it.
 
-For Remote Builds' own health report, run `ck health motor`. The report never contacts a server when you ask for it: Remote Builds checks in the background every 15 seconds, and the report shows the latest result. A typical line looks like this:
+For Remote Builds' own health report, run `ck health motor`. It shows one sentence: "Running normally", or why no build can start now and what you can do. The app shows the same sentence. A build that waits for a free server is normal and isn't mentioned here.
+
+The report never contacts a server when you ask for it. Remote Builds checks your jobs in the background every 15 seconds and your account every five minutes, and the report shows the latest result. So after you signed in or unlocked the vault, the sentence can stay for up to five minutes. Builds start before that.
+
+`ck health motor --verbose` adds the details. A typical line looks like this:
 
 ```text
 my-laptop: CortexKit service running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: available (requests accepted); macos: available (requests accepted)
 ```
 
-It reports:
+The details are:
 
 - **CortexKit service:** whether the module is running and connected to it. In the report's JSON it is called `daemon`.
 - **Broker:** whether CortexKit's broker answers this computer.
@@ -532,11 +536,11 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 ### Common problems
 
-**"sign-in: not signed in; sign in with ck", or a platform is unavailable.** Run `ck account login`, then try again.
+**"Builds need a CortexKit account", or "sign-in: not signed in; sign in with ck" in the details.** Run `ck account login`, then try again.
 
 **"the vault is locked since this computer started", or `hosted_vault_locked`.** Your sign-in is fine. On a computer without an open keyring, the vault that keeps it has a password, which somebody has to type after each restart. Run `ck auth unlock`. Builds that already wait in line go on then. See [On a server, from cron](#on-a-server-from-cron).
 
-**"broker unavailable" or "broker connection not confirmed".** Your computer can't reach CortexKit's broker. Check your network connection and try again.
+**"The build servers can't be reached", or "broker unavailable" in the details.** Your computer can't reach CortexKit's broker. Check your network connection and try again.
 
 **`hosted_platform_unsupported` or `hosted_no_host_fits`.** The broker could not place the requested platform for your account, or no eligible host fits the requested size. These refusals happen before upload. The detail retains the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or fall back to SSH.
 

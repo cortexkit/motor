@@ -20,6 +20,7 @@ pub(crate) fn account_token(account: &str) -> serde_json::Value {
 fn status_only(status: u16) -> Probe {
     Probe {
         status,
+        too_old: false,
         tenant: None,
     }
 }
@@ -244,4 +245,41 @@ async fn eligibility_reads_the_broker_recorded_tenant_replies() {
         let result = sample(Some(&vault.client()), &config, true).await;
         assert_eq!(result.eligible, expected, "token account {token_account}");
     }
+}
+
+#[tokio::test]
+async fn the_check_knows_a_clock_that_is_behind_and_a_ck_motor_that_is_too_old() {
+    use crate::hosted::{now_s, test_http::Http};
+    let ask = async |iat: u64, status: u16, body: serde_json::Value| {
+        let http = Http::new(move |_, _| (status, body.clone())).await;
+        let config = crate::Config {
+            broker_url: Some(http.url.clone()),
+            ..Default::default()
+        };
+        let claims = serde_json::json!({
+            "aud": "cortexkit-runners", "account": "account", "iat": iat, "exp": u64::MAX,
+        });
+        let jwt = format!(
+            "h.{}.s",
+            motor_lease::base64url(claims.to_string().as_bytes())
+        );
+        let mut reply = token(&jwt);
+        reply["result"]["account"] = "account".into();
+        let vault = FakeVault::new(vec![Ok(reply)]);
+        sample(Some(&vault.client()), &config, true).await
+    };
+    let tenant = || serde_json::json!({"tenant_id": "acct:account", "eligible": true});
+    for (iat, expected) in [(now_s(), "ok"), (now_s() + 300, CLOCK_IS_BEHIND)] {
+        let sample = ask(iat, 200, tenant()).await;
+        assert_eq!(sample.check.status, expected);
+        // The settings for Remote Builds don't disappear because of the clock.
+        assert_eq!(sample.eligible, Some(true));
+    }
+    let too_old = serde_json::json!({"error": "client_too_old"});
+    assert_eq!(
+        ask(now_s(), 426, too_old).await.check.status,
+        CLIENT_TOO_OLD
+    );
+    let other = serde_json::json!({"error": "upgrade"});
+    assert_eq!(ask(now_s(), 426, other).await.check.status, "ok");
 }

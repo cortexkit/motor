@@ -2260,7 +2260,11 @@ mod health_tests {
         let report = handler.health().await;
         assert_eq!(report.status, HealthStatus::Ok);
         // Not reaching the account service says nothing about the sign-in.
-        assert_eq!(report.summary, None);
+        let summary = report.summary.unwrap();
+        assert!(
+            summary.starts_with("The account service can't be reached"),
+            "{summary}"
+        );
         assert_eq!(
             report.metrics.unwrap()["connection"]["sign_in"],
             "not confirmed; retry sign-in"

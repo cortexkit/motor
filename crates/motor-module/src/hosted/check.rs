@@ -6,6 +6,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+/// Two values of [`Check::status`] that keep every build from starting although the
+/// account gave a token.
+pub(crate) const CLIENT_TOO_OLD: &str = "client_too_old";
+pub(crate) const CLOCK_IS_BEHIND: &str = "clock_behind";
+
 /// The non-secret claims of the account service's worker token, as the runners
 /// contract defines them: the token names its account in `account` (there is
 /// no `sub`). `device` and `jti` are left out because nothing here needs them.
@@ -38,6 +43,7 @@ impl Check {
                 Error::AccountTransient(_) => "transient",
                 Error::Vault(crate::hosted_salt::Failure::Locked) => "vault_locked",
                 Error::AccountPermanent => "permanent",
+                Error::ClientTooOld => CLIENT_TOO_OLD,
                 _ => "invalid",
             }
             .into(),
@@ -72,18 +78,28 @@ struct Tenant {
 
 struct Probe {
     status: u16,
+    /// The broker serves no ck-motor as old as this one.
+    too_old: bool,
     tenant: Option<Tenant>,
 }
 
 async fn probe_tenant(request: reqwest::RequestBuilder) -> Option<Probe> {
     let response = request.send().await.ok()?;
     let status = response.status().as_u16();
-    let tenant = if status == 200 {
-        response.json().await.ok()
+    let (mut tenant, mut too_old) = (None, false);
+    if status == 200 {
+        tenant = response.json().await.ok();
     } else {
-        None
-    };
-    Some(Probe { status, tenant })
+        too_old = matches!(
+            super::client_info::refused_as_too_old(response).await,
+            Err(Error::ClientTooOld)
+        );
+    }
+    Some(Probe {
+        status,
+        too_old,
+        tenant,
+    })
 }
 
 fn token_claims(token: &str) -> Option<Claims> {
@@ -176,6 +192,12 @@ async fn check_with_probe(
             };
         }
     }
+    if reply.as_ref().is_some_and(|reply| reply.too_old) {
+        return Sample::refused(identity, Error::ClientTooOld);
+    }
+    // The account service stamps its token with its own time. With a clock that is
+    // more than a minute behind, ck-motor refuses every lease the broker grants.
+    let clock_behind = claims.iat > super::now_s().saturating_add(60);
     let eligible = reply
         .as_ref()
         .filter(|reply| reply.status == 200)
@@ -188,7 +210,7 @@ async fn check_with_probe(
         .and_then(|tenant| tenant.eligible);
     Sample {
         check: Check {
-            status: "ok".into(),
+            status: if clock_behind { CLOCK_IS_BEHIND } else { "ok" }.into(),
             retry_after_ms: None,
             claims: Some(claims),
             broker_status: reply.map(|reply| reply.status),

@@ -228,7 +228,7 @@ fn account_summary_excludes_claims_and_distinguishes_auth_from_connection() {
         };
         assert_eq!(
             account_health(check, Some(true)),
-            json!({"sign_in": sign_in, "broker": broker, "enabled": true})
+            json!({"sign_in": sign_in, "broker": broker, "enabled": true, "check": status})
         );
     }
 }
@@ -414,7 +414,7 @@ fn an_account_that_is_not_enabled_is_not_called_available() {
         cache.update(Some(true), now);
         cache.account = Some(account_health(check, enabled));
         let report = cache.report(now);
-        // Only the words change. An update is taken back if the status does.
+        // The text says it, and the status stays ok: this is no fault of the module.
         assert_eq!(report.status, HealthStatus::Ok);
         report.detail.unwrap()
     };
@@ -429,29 +429,158 @@ fn an_account_that_is_not_enabled_is_not_called_available() {
     }
 }
 
+/// Every state in which no build can start has a sentence for a person, and none of
+/// them has another status than before: an update that nobody watches is taken back if
+/// a module that was ok isn't ok after it.
 #[test]
-fn a_locked_vault_asks_for_the_password_and_not_for_a_sign_in() {
-    let now = Instant::now();
-    let mut cache = HealthCache::default();
-    cache.update(Some(true), now);
-    let check = crate::hosted::check::Check {
-        status: "vault_locked".into(),
-        retry_after_ms: None,
-        claims: None,
-        broker_status: None,
+fn every_state_without_builds_has_a_sentence_and_keeps_its_status() {
+    use crate::hosted::check::Check;
+    let checked = |status: &str, broker_status, enabled| {
+        let check = Check {
+            status: status.into(),
+            retry_after_ms: None,
+            claims: None,
+            broker_status,
+        };
+        let now = Instant::now();
+        let mut cache = HealthCache::default();
+        cache.update(Some(true), now);
+        cache.account = Some(account_health(check, enabled));
+        cache.report(now)
     };
-    cache.account = Some(account_health(check, None));
-    let report = cache.report(now);
-    // An update that nobody watches is taken back if the module isn't ok after it.
-    assert_eq!(report.status, HealthStatus::Ok);
-    let (detail, summary) = (report.detail.unwrap(), report.summary.unwrap());
-    for text in [&detail, &summary] {
+    let start = Instant::now();
+    let fresh = HealthCache::default();
+    let mut failing = HealthCache::default();
+    for _ in 0..FAILURE_LIMIT {
+        failing.update(Some(false), start);
+    }
+    let mut stalled = HealthCache::default();
+    stalled.update(Some(true), start);
+    let refused = |reason| fresh.report_with_refusal(start, Some(reason));
+    let (ok, degraded, not_ready) = (
+        HealthStatus::Ok,
+        HealthStatus::Degraded,
+        HealthStatus::Failing,
+    );
+    for (state, report, status, says) in [
+        (
+            "waits for settings",
+            refused("waiting for settings from the daemon"),
+            not_ready,
+            "isn't ready",
+        ),
+        (
+            "storage held",
+            refused("storage_lease_busy"),
+            not_ready,
+            "ck module restart motor",
+        ),
+        (
+            "first check",
+            fresh.report(start),
+            ok,
+            "checking your sign-in",
+        ),
+        (
+            "checks fail",
+            failing.report(start),
+            degraded,
+            "can't check your sign-in",
+        ),
+        (
+            "checks stopped",
+            stalled.report(start + STALE_AFTER),
+            degraded,
+            "can't check your sign-in",
+        ),
+        (
+            "signed out",
+            checked("auth_required", None, None),
+            ok,
+            "ck account login",
+        ),
+        (
+            "no sign-in yet",
+            checked("not_found", None, None),
+            ok,
+            "ck account login",
+        ),
+        (
+            "sign-in refused",
+            checked("ok", Some(403), None),
+            ok,
+            "ck account login",
+        ),
+        (
+            "vault locked",
+            checked("vault_locked", None, None),
+            ok,
+            "ck auth unlock",
+        ),
+        (
+            "no account service",
+            checked("transient", None, None),
+            ok,
+            "account service can't be reached",
+        ),
+        (
+            "no broker",
+            checked("ok", None, None),
+            ok,
+            "build servers can't be reached",
+        ),
+        (
+            "broker fault",
+            checked("ok", Some(503), None),
+            ok,
+            "build servers can't be reached",
+        ),
+        (
+            "not enabled",
+            checked("ok", Some(200), Some(false)),
+            ok,
+            "isn't enabled",
+        ),
+        (
+            "too old",
+            checked("client_too_old", None, None),
+            ok,
+            "ck upgrade",
+        ),
+        (
+            "clock",
+            checked("clock_behind", Some(200), Some(true)),
+            ok,
+            "clock is behind",
+        ),
+    ] {
+        assert_eq!(report.status, status, "{state}");
+        let summary = report
+            .summary
+            .unwrap_or_else(|| panic!("no sentence: {state}"));
+        assert!(summary.contains(says), "{state}: {summary}");
+        // The service drops a sentence that breaks these rules.
+        assert!(summary.chars().count() <= 200, "{state}: {summary}");
+        assert!(!summary.contains(['{', '[', '\n']), "{state}: {summary}");
+        let command = summary.find('`').map(|start| &summary[start..]);
         assert!(
-            text.contains("locked since this computer started"),
-            "{text}"
+            command.is_none_or(|command| {
+                command.starts_with("`ck ")
+                    && command.ends_with('`')
+                    && command.matches('`').count() == 2
+            }),
+            "{state}: {summary}"
         );
-        assert!(text.contains("`ck auth unlock`"), "{text}");
-        assert!(!text.contains("sign in with ck"), "{text}");
-        assert!(!text.contains("account login"), "{text}");
+        let metrics = report.metrics.unwrap();
+        for platform in ["linux", "windows", "macos"] {
+            assert_eq!(
+                metrics["platforms"][platform]["status"], "unavailable",
+                "{state}"
+            );
+        }
+    }
+    for enabled in [Some(true), None] {
+        let working = checked("ok", Some(200), enabled);
+        assert_eq!((working.status, working.summary), (ok, None));
     }
 }

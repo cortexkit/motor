@@ -427,6 +427,17 @@ or a stale sample degrade module health. Busy queues alone do not degrade it.
 Failing detail starts with the machine-readable reason followed by `; `,
 before the caller-machine summary.
 
+A person sees only `summary`: one sentence of at most 200 characters, with at most one
+command at its end. Every state in which no build can start has one: not ready, first
+check, checks that fail, signed out, locked vault, account service or broker out of
+reach, account not enabled, ck-motor too old, and a clock that is behind. The sentence
+never changes the status. Only a module that isn't ready is `failing`, and only failed or
+missing checks are `degraded`; an update that nobody watches is taken back if a module
+that was `ok` isn't `ok` after it. The check knows a clock that is behind from the time
+in the account's token, and doesn't notice one that is ahead. Test:
+`every_state_without_builds_has_a_sentence_and_keeps_its_status`
+(`crates/motor-module/src/health_cache_tests.rs`).
+
 Module metrics contain `daemon`, `connection`, `platforms`, `machine`, plus the
 local `request_pools` and `unreachable_refusals_since_boot` diagnostics in the
 daemon's `HealthReport` envelope (`status`, `detail`, `metrics`). Job samples

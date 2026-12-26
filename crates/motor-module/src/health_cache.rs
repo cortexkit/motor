@@ -1,3 +1,4 @@
+use crate::hosted::check::{CLIENT_TOO_OLD, CLOCK_IS_BEHIND};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -43,12 +44,62 @@ pub(crate) fn availability(status: &str, reason: Option<&str>) -> Value {
 
 const VAULT_LOCKED: &str =
     "not confirmed; the vault is locked since this computer started; run `ck auth unlock`";
-const VAULT_LOCKED_SUMMARY: &str =
-    "The vault is locked since this computer started. Run `ck auth unlock`";
 const NOT_SIGNED_IN: &str = "not signed in; sign in with ck";
-/// Shown to a person instead of "Running normally". Being signed out is no
-/// fault, so the status stays ok, but no build can run until somebody signs in.
-const SIGN_IN_SUMMARY: &str = "Builds need a CortexKit account. Sign in with `ck account login`";
+const NOT_CONFIRMED: &str = "not confirmed; sign in with ck";
+const RETRY_SIGN_IN: &str = "not confirmed; retry sign-in";
+
+/// Why no build can start now: for a platform in the operator's detail, and the one
+/// sentence that `ck health` and the app show instead of "Running normally". The
+/// sentence can be at most 200 characters long and can hold only one command, at its
+/// end, or the service drops it. It never changes the status: being signed out, for
+/// example, is no fault of the module, so the status stays ok.
+#[derive(Clone, Copy)]
+struct Hindrance {
+    reason: &'static str,
+    summary: &'static str,
+}
+
+const NOT_STARTED: Hindrance = Hindrance {
+    reason: "module not ready; check the CortexKit service and retry",
+    summary: "Remote Builds isn't ready, so no build can start. If this stays so, run `ck module restart motor`",
+};
+const FIRST_CHECK: Hindrance = Hindrance {
+    reason: "checking your sign-in; try again shortly",
+    summary: "Remote Builds is checking your sign-in. That takes less than a minute",
+};
+const LOCKED: Hindrance = Hindrance {
+    reason: "unlock the vault with `ck auth unlock`, then retry",
+    summary: "No build can start, because the vault is locked since this computer started. Run `ck auth unlock`",
+};
+const SIGNED_OUT: Hindrance = Hindrance {
+    reason: "sign in with ck, then retry",
+    summary: "Builds need a CortexKit account. Sign in with `ck account login`",
+};
+const NO_ACCOUNT_SERVICE: Hindrance = Hindrance {
+    reason: "account service not reached; check network and retry",
+    summary: "The account service can't be reached, so no new build can start. Check your network; Remote Builds keeps trying",
+};
+const NO_CHECK: Hindrance = Hindrance {
+    reason: "sign-in not confirmed; check network and retry",
+    summary: "Remote Builds can't check your sign-in. Check your network. If this stays so, run `ck module restart motor`",
+};
+const TOO_OLD: Hindrance = Hindrance {
+    reason: "this ck-motor is too old for the build servers; run `ck upgrade`",
+    summary: "No build can start, because Remote Builds is too old for the build servers. Run `ck upgrade`",
+};
+const CLOCK_BEHIND: Hindrance = Hindrance {
+    reason: "this computer's clock is behind; set it to the right time",
+    summary:
+        "No build can start, because this computer's clock is behind. Set it to the right time",
+};
+const NO_BROKER: Hindrance = Hindrance {
+    reason: "broker connection not confirmed; check network and retry",
+    summary: "The build servers can't be reached, so no new build can start. Check your network; Remote Builds keeps trying",
+};
+const NOT_ENABLED: Hindrance = Hindrance {
+    reason: crate::hosted::account::NOT_ENABLED,
+    summary: "This account isn't enabled for Remote Builds. To use another CortexKit account, run `ck account login`",
+};
 
 /// `enabled` is what the broker says about the account, if it says anything.
 pub(crate) fn account_health(check: crate::hosted::check::Check, enabled: Option<bool>) -> Value {
@@ -58,13 +109,16 @@ pub(crate) fn account_health(check: crate::hosted::check::Check, enabled: Option
         .is_some_and(|status| (200..300).contains(&status));
     json!({
         "sign_in": match check.status.as_str() {
+            // The account gave a token.
+            CLIENT_TOO_OLD | CLOCK_IS_BEHIND => "signed in",
             "ok" if !refused => "signed in",
-            "transient" => "not confirmed; retry sign-in",
+            "transient" => RETRY_SIGN_IN,
             "vault_locked" => VAULT_LOCKED,
             _ => NOT_SIGNED_IN,
         },
         "broker": if accepted { "ok" } else { "unavailable" },
         "enabled": enabled,
+        "check": check.status,
     })
 }
 
@@ -105,7 +159,7 @@ impl HealthCache {
         let degraded = stalled || account_stale || self.failures >= FAILURE_LIMIT;
         let mut connection = json!({
             "broker": "unavailable",
-            "sign_in": "not confirmed; sign in with ck",
+            "sign_in": NOT_CONFIRMED,
         });
         let account = self.account.as_ref().filter(|_| fresh && !account_stale);
         // The first check can wait for the vault to recognise ck-motor. Until it
@@ -115,38 +169,39 @@ impl HealthCache {
             && self.failures == 0
             && now.saturating_duration_since(self.created)
                 < crate::vault::startup::WINDOW + SAMPLE_TIMEOUT;
-        connection["sign_in"] = account
-            .map_or(json!("not confirmed; sign in with ck"), |account| {
-                account["sign_in"].clone()
-            });
+        connection["sign_in"] =
+            account.map_or(json!(NOT_CONFIRMED), |account| account["sign_in"].clone());
         connection["broker"] =
             account.map_or(json!("unavailable"), |account| account["broker"].clone());
         if first_check {
             connection["sign_in"] = json!(CHECKING);
         }
-        let hosted = if first_check {
-            availability(
-                "unavailable",
-                Some("checking your sign-in; try again shortly"),
-            )
-        } else if connection["sign_in"] == VAULT_LOCKED {
-            availability(
-                "unavailable",
-                Some("unlock the vault with `ck auth unlock`, then retry"),
-            )
-        } else if connection["sign_in"] != "signed in" {
-            availability("unavailable", Some("sign in with ck, then retry"))
-        } else if connection["broker"] != "ok" {
-            availability(
-                "unavailable",
-                Some("broker connection not confirmed; check network and retry"),
-            )
-        } else if account.is_some_and(|account| account["enabled"] == false) {
-            availability("unavailable", Some(crate::hosted::account::NOT_ENABLED))
+        let checked = account.and_then(|account| account["check"].as_str());
+        let hindrance = if refusal.is_some() {
+            Some(NOT_STARTED)
+        } else if first_check {
+            Some(FIRST_CHECK)
+        } else if checked == Some(CLIENT_TOO_OLD) {
+            Some(TOO_OLD)
+        } else if checked == Some(CLOCK_IS_BEHIND) {
+            Some(CLOCK_BEHIND)
         } else {
-            // The tenant read confirms the bearer, not fleet capacity or lease
-            // admission. Local placement waits show queueing.
-            availability("available", Some("requests accepted"))
+            match connection["sign_in"].as_str() {
+                Some(VAULT_LOCKED) => Some(LOCKED),
+                Some(RETRY_SIGN_IN) => Some(NO_ACCOUNT_SERVICE),
+                Some(NOT_CONFIRMED) => Some(NO_CHECK),
+                Some("signed in") if connection["broker"] != "ok" => Some(NO_BROKER),
+                Some("signed in") => account
+                    .filter(|account| account["enabled"] == false)
+                    .map(|_| NOT_ENABLED),
+                _ => Some(SIGNED_OUT),
+            }
+        };
+        // The tenant read confirms the bearer, not fleet capacity or lease
+        // admission. Local placement waits show queueing.
+        let hosted = match hindrance {
+            Some(hindrance) => availability("unavailable", Some(hindrance.reason)),
+            None => availability("available", Some("requests accepted")),
         };
         let mut platforms = json!({"linux": hosted, "windows": hosted, "macos": hosted});
         let jobs = self.jobs.as_ref().filter(|_| fresh);
@@ -161,12 +216,6 @@ impl HealthCache {
         }
         if let Some(reason) = refusal {
             connection["error"] = json!(reason);
-            for platform in ["linux", "windows", "macos"] {
-                platforms[platform] = availability(
-                    "unavailable",
-                    Some("module not ready; check the CortexKit service and retry"),
-                );
-            }
         }
         let machine = machine_name();
         // Lead with the refusal so failing health summaries expose the cause before context.
@@ -215,13 +264,8 @@ impl HealthCache {
         if jobs.is_none() {
             detail.push_str("; job state not confirmed yet");
         }
-        let summary = match connection["sign_in"].as_str() {
-            Some(NOT_SIGNED_IN) => Some(SIGN_IN_SUMMARY),
-            Some(VAULT_LOCKED) => Some(VAULT_LOCKED_SUMMARY),
-            _ => None,
-        };
         HealthReport {
-            summary: summary.filter(|_| refusal.is_none()).map(Into::into),
+            summary: hindrance.map(|hindrance| hindrance.summary.into()),
             status: if refusal.is_some() {
                 HealthStatus::Failing
             } else if degraded {
