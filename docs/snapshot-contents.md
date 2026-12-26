@@ -373,6 +373,14 @@ Tests: `an_empty_mirror_ref_file_is_removed_after_the_fetch_it_breaks`,
 `a_mirror_ref_at_a_missing_commit_is_removed_after_the_fetch_it_breaks`,
 `startup_removes_unusable_mirror_refs` (same file).
 
+On a server where every job has its own VM, motor-host answers the have question
+from its record of what the checkout disk holds. It forgets that record when an
+upload is cut off or refused, because a missing commit can be the cause, and the
+next job then sends its full history. An upload that is cut off before the job's
+VM was started says nothing about the disk, so the record stays. Test:
+`an_upload_cut_before_its_vm_started_leaves_the_next_job_a_small_upload`
+(`crates/motor-host/tests/it/have_record.rs`).
+
 7.1.3. The have reply lists only the newest held commits: a held commit whose
 child is also held is left out, so a snapshot behind a later held commit is not
 named. `ck-motor` therefore sends a repository's bundle only when its snapshot

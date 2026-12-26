@@ -25,6 +25,22 @@ pub(crate) fn invalidate(snapshot: &mut super::super::Snapshot, job: &str) {
     }
 }
 
+/// Whether this job can have changed its disk, or can know what it lacks. Only
+/// a VM can do either, and `boot_started` is saved before one is asked for. A
+/// disk that is or was being filled as a copy of another counts as changed
+/// until a VM has run on it.
+fn may_have_touched_disk(snapshot: &super::super::Snapshot, job: &str) -> bool {
+    snapshot
+        .per_job
+        .executions
+        .get(job)
+        .and_then(|execution| {
+            let disk = snapshot.per_job.disks.get(&execution.disk_id)?;
+            Some(execution.boot_started || disk.forked)
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) fn transfer_terminal(
     snapshot: &mut super::super::Snapshot,
     job: &str,
@@ -39,6 +55,7 @@ pub(crate) fn transfer_terminal(
             .leases
             .get(job)
             .is_some_and(|l| l.started_at_ms.is_none())
+        && may_have_touched_disk(snapshot, job)
     {
         invalidate(snapshot, job);
     }

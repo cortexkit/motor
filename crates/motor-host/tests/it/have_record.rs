@@ -938,6 +938,56 @@ async fn interrupted_upload_before_delivery_replays_no_start_and_keeps_have_empt
 }
 
 #[tokio::test]
+async fn an_upload_cut_before_its_vm_started_leaves_the_next_job_a_small_upload() {
+    let mut f = Fixture::new();
+    let (_, _, _, terminal, _) = f.submit().await;
+    assert_eq!(terminal["outcome"], json!({"type":"exit","code":0}));
+    let held = f.tips.clone();
+    for (i, path) in f.repositories.iter().enumerate() {
+        f.tips[i] = commit(path, "next");
+    }
+    // The connection drops while the host still prepares this job.
+    let c = f.claims();
+    let (entered, preparing) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    *f.disk.prepare_hold.lock().unwrap() = Some(PrepareHold {
+        entered,
+        release: resume,
+    });
+    let (mut client, task) = f.connect(&c).await;
+    tokio::time::timeout(Duration::from_secs(10), preparing)
+        .await
+        .expect("host begins preparing the job")
+        .unwrap();
+    let have = f.have(&mut client).await;
+    let (request, _) = f.request(&c, &have);
+    write_frame(&mut client, &request).await.unwrap();
+    next(&mut client, "accepted").await;
+    drop(client);
+    assert!(tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("host settles the disconnected queued upload")
+        .unwrap()
+        .is_err());
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.runtime.host.lock().unwrap().snapshot.per_job.executions[&c.jti].ended {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled preparation ends the job");
+    let (_, have, bytes, terminal, started) = f.submit().await;
+    assert_eq!(bytes.len(), 2);
+    for (index, data) in bytes.iter().enumerate() {
+        assert_eq!(have["repositories"][index]["commits"], json!([held[index]]));
+        assert_eq!(bundle_prerequisites(data), [held[index].clone()]);
+    }
+    assert!(started);
+    assert_eq!(terminal["outcome"], json!({"type":"exit","code":0}));
+}
+
+#[tokio::test]
 async fn delivered_and_verified_bundles_without_a_received_pin_report_never_populate_have() {
     let mut f = Fixture::new();
     // Withhold lifecycle delivery to model a host crash before report receipt.
