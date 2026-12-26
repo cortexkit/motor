@@ -93,7 +93,9 @@ fn load(path: &Path) -> Option<Record> {
     if !file.metadata().ok()?.is_file() || file.metadata().ok()?.len() > MAX_BYTES {
         return None;
     }
-    let record: Record = serde_json::from_reader(file.take(MAX_BYTES + 1)).ok()?;
+    // The parser asks for one byte at a time.
+    let file = io::BufReader::new(file.take(MAX_BYTES + 1));
+    let record: Record = serde_json::from_reader(file).ok()?;
     (record.files.len() <= MAX_FILES).then_some(record)
 }
 
