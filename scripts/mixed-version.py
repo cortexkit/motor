@@ -38,9 +38,10 @@ def build_revision(revision, label):
         helper = scratch / "helper"
         helper.mkdir()
         (helper / "main.rs").write_bytes((ROOT / "scripts/compat-client.rs").read_bytes())
-        (helper / "runner.rs").write_bytes((ROOT / "scripts/compat-runner.rs").read_bytes())
-        health_bin = ""
+        extra_bins = ""
+        runner_dep = ""
         if label == "oldest":
+            (helper / "runner.rs").write_bytes((ROOT / "scripts/compat-runner.rs").read_bytes())
             # This decoder links the archived protocol, not a reconstruction of
             # its serde rules or the current protocol in the integration suite.
             (helper / "health.rs").write_text('''fn main() {
@@ -52,10 +53,14 @@ def build_revision(revision, label):
     println!("archived health decoded");
 }
 ''')
-            health_bin = '''[[bin]]
+            extra_bins = '''[[bin]]
+name = "motor-compat-runner"
+path = "runner.rs"
+[[bin]]
 name = "motor-compat-health"
 path = "health.rs"
 '''
+            runner_dep = f'motor-runner = {{ path = {json.dumps(str(old / "crates/motor-runner"))} }}'
         # A separate binary avoids linking two identically named protocol crates
         # and tests the real legacy transport rather than a reconstructed decoder.
         (helper / "Cargo.toml").write_text(f'''[package]
@@ -66,14 +71,11 @@ edition = "2021"
 [[bin]]
 name = "motor-compat-client"
 path = "main.rs"
-[[bin]]
-name = "motor-compat-runner"
-path = "runner.rs"
-{health_bin}
+{extra_bins}
 [dependencies]
 motor-module = {{ path = {json.dumps(str(old / "crates/motor-module"))} }}
 motor-protocol = {{ path = {json.dumps(str(old / "crates/motor-protocol"))} }}
-motor-runner = {{ path = {json.dumps(str(old / "crates/motor-runner"))} }}
+{runner_dep}
 serde_json = "1"
 tokio = {{ version = "1", features = ["rt-multi-thread", "macros", "net", "io-std"] }}
 uuid = "1"
@@ -84,10 +86,11 @@ uuid = "1"
         run("cargo", "build", "--manifest-path", str(helper / "Cargo.toml"),
             "--target-dir", str(target), cwd=ROOT)
         client = build_root / f"{label}-client"
-        runner = build_root / f"{label}-runner"
         shutil.copy2(target / "debug/motor-compat-client", client)
-        shutil.copy2(target / "debug/motor-compat-runner", runner)
+        runner = None
         if label == "oldest":
+            runner = build_root / "oldest-runner"
+            shutil.copy2(target / "debug/motor-compat-runner", runner)
             shutil.copy2(target / "debug/motor-compat-health", build_root / "oldest-health")
         return client, runner
 
