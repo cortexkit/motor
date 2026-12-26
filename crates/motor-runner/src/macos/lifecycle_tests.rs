@@ -301,6 +301,90 @@ fn recovery_finishes_cleared_journal_after_ownership_removal_but_keeps_unresolve
     );
 }
 
+/// What the runner holds for a job whose command wrote the returned file
+/// `artifact`.
+fn finished_job(
+    runtime: &Arc<Runtime>,
+    root: &Path,
+    record: &Record,
+) -> (
+    crate::engine::Config,
+    crate::workspace::Trees,
+    super::super::Prepared,
+    motor_protocol::Run,
+) {
+    let mut config = crate::engine::Config::new(root, "macos");
+    config.macos_runtime = runtime.clone();
+    let tree = record.paths.tree.clone();
+    let workspace = tree.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("artifact"), b"x").unwrap();
+    let trees = crate::workspace::Trees {
+        state: root.join("macos"),
+        mirrors: root.join("mirrors"),
+        compacting: Default::default(),
+        mirror_locks: Default::default(),
+    };
+    let staged = super::super::Prepared {
+        cargo_home: tree.join("cargo-home"),
+        tree,
+        workspace,
+        siblings: vec![],
+        prepared_javascript_directories: vec![],
+        warnings: String::new(),
+        source_files: vec![],
+    };
+    let motor_protocol::Frame::Run(mut request) = serde_json::from_str(include_str!(
+        "../../../../test-vectors/exec-remote-v1/frames/run.json"
+    ))
+    .unwrap() else {
+        unreachable!()
+    };
+    request.job_id = record.id;
+    request.workspace_key = record.workspace.clone();
+    request.return_paths = vec![format!("{}/artifact", record.workspace)];
+    (config, trees, staged, request)
+}
+
+#[test]
+fn returned_files_survive_a_slow_stop_only_after_the_command_ended() {
+    for ended in [true, false] {
+        let scratch = ScratchDir::new("macos-return-slow-stop");
+        let root = scratch.join("state");
+        let host = Arc::new(Fake::default());
+        let runtime = new_runtime(host.clone());
+        let entry = begin(&runtime, &root, 0);
+        let record = entry.owned.lock().unwrap().record.clone();
+        boot(&runtime, &host, &root, &entry, 100);
+        let (config, trees, staged, request) = finished_job(&runtime, &root, &record);
+        host.disk_held.store(true, Ordering::Release);
+        entry.command_ended.store(ended, Ordering::Release);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let completion = scope.spawn(|| {
+                super::super::execution::capture_completion(
+                    &config, &trees, &entry, &request, &staged, true,
+                )
+            });
+            if ended {
+                // Well past the limit for a job that didn't end by itself.
+                std::thread::sleep(runtime.stop_timeout * 4);
+                assert!(!completion.is_finished());
+                host.disk_held.store(false, Ordering::Release);
+            }
+            completion.join().unwrap();
+        });
+        assert!(started.elapsed() < runtime.orderly_timeout / 2);
+        assert_eq!(entry.owned.lock().unwrap().record.stop_proven, ended);
+        let read = runtime
+            .workspace_reads
+            .lock()
+            .unwrap()
+            .contains(&(record.id, "returns"));
+        assert_eq!(read, ended);
+    }
+}
+
 #[test]
 fn returned_files_wait_for_stop_and_saved_proof_then_survive_cleanup() {
     for failure in ["none", "stop", "disk", "proof-save"] {
@@ -309,39 +393,10 @@ fn returned_files_wait_for_stop_and_saved_proof_then_survive_cleanup() {
             let root = scratch.join("state");
             let host = Arc::new(Fake::default());
             let runtime = new_runtime(host.clone());
-            let mut config = crate::engine::Config::new(&root, "macos");
-            config.macos_runtime = runtime.clone();
             let entry = begin(&runtime, &root, 0);
             let record = entry.owned.lock().unwrap().record.clone();
             boot(&runtime, &host, &root, &entry, 100);
-            let tree = record.paths.tree.clone();
-            let workspace = tree.join("workspace");
-            std::fs::create_dir_all(&workspace).unwrap();
-            std::fs::write(workspace.join("artifact"), b"x").unwrap();
-            let trees = crate::workspace::Trees {
-                state: root.join("macos"),
-                mirrors: root.join("mirrors"),
-                compacting: Default::default(),
-                mirror_locks: Default::default(),
-            };
-            let staged = super::super::Prepared {
-                cargo_home: tree.join("cargo-home"),
-                tree,
-                workspace,
-                siblings: vec![],
-                prepared_javascript_directories: vec![],
-                warnings: String::new(),
-                source_files: vec![],
-            };
-            let motor_protocol::Frame::Run(mut request) = serde_json::from_str(include_str!(
-                "../../../../test-vectors/exec-remote-v1/frames/run.json"
-            ))
-            .unwrap() else {
-                unreachable!()
-            };
-            request.job_id = record.id;
-            request.workspace_key = record.workspace.clone();
-            request.return_paths = vec![format!("{}/artifact", record.workspace)];
+            let (config, trees, staged, mut request) = finished_job(&runtime, &root, &record);
             request.return_chunked = chunked;
             match failure {
                 "stop" => host.stop_failure.store(true, Ordering::Release),
