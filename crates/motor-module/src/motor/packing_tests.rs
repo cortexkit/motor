@@ -4,13 +4,14 @@ use crate::hosted::{
     tests::harness::{Behavior, Harness, NoSsh},
 };
 use crate::hosted_salt::tests::{direct_motor, motor as test_motor};
-use crate::motor::pinned_routing_tests::{until, DirectPeer};
+use crate::motor::pinned_routing_tests::until;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn a_job_waits_for_its_turn_to_pack_and_a_cancel_ends_the_wait() {
     for cancelled in [false, true] {
         let h = Harness::new(Behavior::CompleteRun).await;
+        h.has_no_commits.store(true, Ordering::SeqCst);
         let (scratch, repo) = committed_repo();
         let motor = test_motor(
             h.config(),
@@ -48,17 +49,60 @@ async fn a_job_waits_for_its_turn_to_pack_and_a_cancel_ends_the_wait() {
     }
 }
 
+/// A directly configured server that has none of the commits it is asked about.
+struct EmptyPeer;
+
+impl Connector for EmptyPeer {
+    fn connect(
+        &self,
+        _: Uuid,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = io::Result<Box<dyn crate::Duplex>>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let (client, mut peer) = tokio::io::duplex(65536);
+            tokio::spawn(async move {
+                while let Ok(Some(frame)) = read_frame_async(&mut peer).await {
+                    let reply = match frame {
+                        Frame::Hello { .. } => Frame::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            started: true,
+                            default_branch_tip: false,
+                            gate_jobs: true,
+                            platforms: vec!["linux".into()],
+                            return_paths: true,
+                            return_chunked_max_bytes: None,
+                            job_vm_memory_mib: None,
+                            payload_records: false,
+                            return_chunked: false,
+                            queue_move: false,
+                            sibling_paths: false,
+                            dependency_deltas: false,
+                        },
+                        Frame::Have { .. } => Frame::HaveReply {
+                            repositories: Vec::new(),
+                            git_dependencies: Some(Vec::new()),
+                        },
+                        Frame::Run(_) => panic!("the job was sent before its files were packed"),
+                        _ => continue,
+                    };
+                    write_frame_async(&mut peer, &reply).await.unwrap();
+                }
+            });
+            Ok(Box::new(client) as Box<dyn crate::Duplex>)
+        })
+    }
+}
+
 /// A job for a directly configured server, which waits for its turn to pack.
 async fn waiting_direct_job(scratch: &Path, repo: &Path) -> (Motor, JobStream) {
-    // The server says that it has every commit, so only a change needs packing.
-    std::fs::write(repo.join("changed.txt"), "new").unwrap();
     let motor = direct_motor(
         Config {
             runner_instance: "test".into(),
             ..Config::default()
         },
         &scratch.join("state"),
-        Arc::new(DirectPeer(AtomicUsize::new(0))),
+        Arc::new(EmptyPeer),
     )
     .unwrap();
     let busy = motor.packing.occupy();
@@ -107,6 +151,7 @@ async fn a_stop_stores_no_result_for_a_direct_job_that_waits_to_pack() {
 #[tokio::test]
 async fn a_job_that_waited_to_pack_runs_after_a_restart() {
     let h = Harness::new(Behavior::CompleteRun).await;
+    h.has_no_commits.store(true, Ordering::SeqCst);
     let (scratch, repo) = committed_repo();
     let state = scratch.0.join("state");
     let open = || test_motor(h.config(), &state, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();

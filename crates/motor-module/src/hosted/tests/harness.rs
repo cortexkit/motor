@@ -255,6 +255,9 @@ pub struct Harness {
     /// records but never answers, holding its connection open as a broker
     /// that stopped responding would; 0 answers every request.
     pub unanswered_lease: Arc<AtomicUsize>,
+    /// The host has none of the commits that ck-motor offers, so every job has
+    /// something to pack and to upload.
+    pub has_no_commits: Arc<std::sync::atomic::AtomicBool>,
     /// Hold a parsed lease reply after the broker has decided whether to book it.
     pub lease_reply_gate: Arc<tokio::sync::watch::Sender<bool>>,
     /// Delay release acknowledgement after a broker refuses the lease request.
@@ -345,6 +348,7 @@ impl Harness {
         let run_claims = Arc::new(Mutex::new(Vec::new()));
         let frames = Arc::new(Mutex::new(Vec::new()));
         let client_hellos = Arc::new(Mutex::new(Vec::new()));
+        let has_no_commits = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let host_refusals = Arc::new(Mutex::new(VecDeque::<&'static str>::new()));
         let capacity = Arc::new(Mutex::new(None::<TenantCapacity>));
         let run_gate = Arc::new(tokio::sync::watch::Sender::new(true));
@@ -360,6 +364,7 @@ impl Harness {
             let timeline = timeline.clone();
             let broker = broker.clone();
             let host_refusals = host_refusals.clone();
+            let has_no_commits = has_no_commits.clone();
             let capacity = capacity.clone();
             let run_gate = run_gate.clone();
             let after_accepted = after_accepted.clone();
@@ -388,6 +393,7 @@ impl Harness {
                     let frames = frames.clone();
                     let client_hellos = client_hellos.clone();
                     let host_refusals = host_refusals.clone();
+                    let has_no_commits = has_no_commits.clone();
                     let capacity = capacity.clone();
                     let run_gate = run_gate.clone();
                     let after_accepted = after_accepted.clone();
@@ -663,6 +669,7 @@ impl Harness {
                                                             | Behavior::CutUploads(..)
                                                     ) || matches!(behavior, Behavior::CutUploads(cuts, _)
                                                         if runs.load(Ordering::SeqCst) < cuts)
+                                                        || has_no_commits.load(Ordering::SeqCst)
                                                     {
                                                         r.commits.clear();
                                                     }
@@ -1388,6 +1395,7 @@ impl Harness {
             cut_replay,
             drop_follow,
             unanswered_lease,
+            has_no_commits,
             lease_reply_gate,
             release_reply_gate,
             tasks: vec![host_task, http_task],
