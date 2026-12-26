@@ -600,6 +600,30 @@ fn javascript_enclosing_workspace_takes_part_only_when_it_lists_the_project() {
 }
 
 #[test]
+fn javascript_enclosing_manifest_that_only_the_manager_can_read_skips_the_install() {
+    let f = Fixture::new();
+    write_js_pair(&f.workspace, "web", "bun.lock");
+    fs::write(
+        f.workspace.join("package.json"),
+        r#"{ /* apps */ "workspaces": ["web"], "dependencies": {"x": "file:../outside"}, }"#,
+    )
+    .unwrap();
+    let tree = tracked_tree(&f.workspace);
+    let manager = FakeJavascriptManager::new(&f);
+    let prepared = manager.prepare_checkout(&f, &f.workspace, &tree).unwrap();
+    assert_eq!(manager.count(), 0);
+    assert!(
+        prepared
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("web/bun.lock")
+                && warning.contains("JavaScript manifest package.json: ")),
+        "{:?}",
+        prepared.warnings
+    );
+}
+
+#[test]
 fn javascript_discovery_order_is_shallowest_then_path_with_one_lock_per_directory() {
     let paths: Vec<PathBuf> = [
         "z/deep/package.json",

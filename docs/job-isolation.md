@@ -318,7 +318,9 @@ Only the manifests that take part in an install are read: the project's own,
 those of its workspace members, that of an enclosing workspace that lists the
 project, and those of its local dependencies. A test fixture or template
 elsewhere in the checkout can hold anything. If a manifest that takes part
-can't be read, the install is skipped with a warning that names it.
+can't be read, the install is skipped with a warning that names it. The same
+happens if a manifest in a folder above the project can't be read, because it
+could declare such a workspace.
 
 Tests: `javascript_project_without_a_usable_lockfile_warns_and_the_job_runs`,
 `javascript_install_ignores_manifests_that_take_no_part`,

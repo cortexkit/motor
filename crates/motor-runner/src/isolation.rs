@@ -1221,12 +1221,10 @@ fn javascript_participants(
         }
     }
     for directory in install.directory.ancestors().skip(1) {
-        let listed = match patterns(directory) {
-            Ok(patterns) => is_workspace_member(&patterns, directory, &install.directory, false),
-            // A manifest that doesn't parse declares no workspace.
-            Err(error) if is_javascript_install_failure(&error) => false,
-            Err(error) => return Err(error),
-        };
+        // One that Motor can't read may still declare a workspace: Bun accepts
+        // comments and trailing commas in a package.json.
+        let listed =
+            is_workspace_member(&patterns(directory)?, directory, &install.directory, false);
         let manifest = directory.join("package.json");
         if listed && tracked.manifests.contains_key(&manifest) {
             participants.push(manifest);
