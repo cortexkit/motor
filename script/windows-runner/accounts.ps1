@@ -412,16 +412,46 @@ function Test-RunnerWindowsUpdatePolicy([string]$Key) {
     return $true
 }
 
+# Accepts only records holding each of the three names once, with a boolean
+# present flag and a restorable kind (DWord or String) for every present value.
+function Assert-RunnerWindowsUpdateRecord([object[]]$Entries) {
+    $names = @($script:RunnerWindowsUpdateSettings | ForEach-Object { $_.Name })
+    if ($Entries.Count -ne $names.Count) { throw 'Windows update policy record must hold exactly the three policy values' }
+    $seen = @{}
+    foreach ($entry in $Entries) {
+        foreach ($prop in @('name', 'present', 'kind', 'value')) {
+            if ($null -eq $entry -or $null -eq $entry.PSObject.Properties[$prop]) { throw "Malformed Windows update policy record entry (missing $prop)" }
+        }
+        if ($names -notcontains $entry.name -or $seen.ContainsKey($entry.name)) { throw "Unexpected or duplicate entry '$($entry.name)' in Windows update policy record" }
+        $seen[$entry.name] = $true
+        if ($entry.present -isnot [bool]) { throw "Entry '$($entry.name)' in Windows update policy record has a non-boolean present flag" }
+        if ($entry.present -and $entry.kind -notin @('DWord', 'String')) {
+            throw "Cannot restore Windows update policy value '$($entry.name)' of registry type '$($entry.kind)'; only DWord and String are supported"
+        }
+    }
+}
+
 # Returns whether this call had to set or correct the policy. The first call
-# records the machine's own three values (or their absence) for the uninstaller.
+# validates and records the machine's own three values (or their absence)
+# atomically before touching the policy; later calls validate the saved record.
 function Set-RunnerWindowsUpdatePolicy([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
     $record = "$Root\windows-update-policy-before.json"
-    if (-not (Test-Path -LiteralPath $record)) {
-        $before = @(foreach ($setting in $script:RunnerWindowsUpdateSettings) {
+    if (Test-Path -LiteralPath $record) {
+        Assert-RunnerWindowsUpdateRecord @((Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).values)
+    } else {
+        $entries = @(foreach ($setting in $script:RunnerWindowsUpdateSettings) {
             $current = Get-RunnerWindowsUpdateValue $Key $setting.Name
-            @{ name = $setting.Name; present = $current.present; kind = $current.kind; value = $current.value }
+            [pscustomobject]@{ name = $setting.Name; present = $current.present; kind = $current.kind; value = $current.value }
         })
-        @{ values = $before } | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $record -Encoding UTF8
+        # Refuse an original type we cannot restore before writing backup or policy.
+        Assert-RunnerWindowsUpdateRecord $entries
+        $temp = "$record.$([Guid]::NewGuid()).tmp"
+        try {
+            [IO.File]::WriteAllText($temp, (@{ values = $entries } | ConvertTo-Json -Depth 4 -Compress), [Text.Encoding]::UTF8)
+            [IO.File]::Move($temp, $record)
+        } finally {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
+        }
     }
     if (Test-RunnerWindowsUpdatePolicy $Key) { return $false }
     # Create the key only when missing so unrelated policies in it stay intact.
@@ -439,15 +469,9 @@ function Set-RunnerWindowsUpdatePolicy([string]$Root, [string]$Key = $script:Run
 function Restore-RunnerWindowsUpdatePolicy([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
     $record = "$Root\windows-update-policy-before.json"
     if (-not (Test-Path -LiteralPath $record)) { return }
-    if (-not (Test-RunnerWindowsUpdatePolicy $Key)) { return }
     $entries = @((Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).values)
-    # Refuse unsupported types before changing any value, so a refusal never
-    # leaves half of the original values written and half of ours in place.
-    foreach ($entry in $entries) {
-        if ($entry.present -and $entry.kind -notin @('DWord', 'String')) {
-            throw "Cannot restore Windows update policy value $($entry.name) of registry type $($entry.kind); only DWord and String are restored"
-        }
-    }
+    Assert-RunnerWindowsUpdateRecord $entries
+    if (-not (Test-RunnerWindowsUpdatePolicy $Key)) { return }
     foreach ($entry in $entries) {
         if (-not $entry.present) {
             Remove-ItemProperty -LiteralPath $Key -Name $entry.name -ErrorAction Stop

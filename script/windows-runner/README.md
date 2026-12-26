@@ -494,13 +494,20 @@ Once a week, in a window announced beforehand:
 4. Check that `MotorRunner` and `MotorHost` run and that the runner reports
    ready, then resume fleet work.
 
-The first run records the three values and their registry types (or that a value
-was absent) once, before changing anything. The uninstaller restores them only
-while all three values still hold the settings above; if an operator changed any
-of them since, uninstall leaves all three alone. It restores `DWord` and `String`
-values with their original type and removes values that were absent before. If
-an original value has another registry type, it refuses and changes nothing.
-Unrelated values in the key are never touched.
+Before changing anything on the first run, the installer checks that every
+pre-install value among the three is absent or a `DWord` or `String`; if any has
+another registry type it refuses without writing a backup or touching the
+policy. Otherwise it records the three values and their types (or absence) once,
+atomically, before changing policy. Later `update.ps1` runs validate that saved
+record before touching policy and refuse a malformed one.
+
+The uninstaller also validates the record first: it must list exactly the three
+names once each, with a boolean `present` flag and `DWord` or `String` kind for
+every present value. It then restores the originals only while all three values
+still hold the settings above; if an operator changed any of them since,
+uninstall leaves all three alone. It restores `DWord` and `String` values with
+their original type and removes values that were absent before. Unrelated
+values in the key are never touched.
 
 ## One removal
 

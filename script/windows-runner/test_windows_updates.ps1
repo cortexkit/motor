@@ -14,6 +14,7 @@ function New-Root([string]$Name) {
 }
 function Reset-PolicyKey([string]$Key) {
     if (Test-Path -LiteralPath $Key) { Remove-Item -LiteralPath $Key -Recurse -Force }
+    $null = New-Item -Path $Key
 }
 function Assert-Absent([string]$Key, [string]$Name) {
     $item = Get-Item -LiteralPath $Key
@@ -57,7 +58,7 @@ try {
     Assert-Absent $key 'NoAutoUpdate'
     # Without a record, restore leaves the key alone.
     Reset-PolicyKey $key
-    $null = New-ItemProperty -Path $key -Name NoAutoUpdate -PropertyType DWord -Value 0 -Force
+    $null = New-ItemProperty -LiteralPath $key -Name NoAutoUpdate -PropertyType DWord -Value 0
     $noRecordRoot = New-Root 'no-record'
     Restore-RunnerWindowsUpdatePolicy $noRecordRoot $key
     Assert-Value $key 'NoAutoUpdate' 'DWord' 0
@@ -66,8 +67,8 @@ try {
     # Drift in any of the three values, including a string or QWORD holding the
     # expected number, is corrected without touching other policies or the record.
     Reset-PolicyKey $key
-    $null = New-ItemProperty -Path $key -Name UseWUServer -PropertyType DWord -Value 1 -Force
-    $null = New-ItemProperty -Path $key -Name WUServer -PropertyType String -Value 'http://wsus.invalid' -Force
+    $null = New-ItemProperty -LiteralPath $key -Name UseWUServer -PropertyType DWord -Value 1
+    $null = New-ItemProperty -LiteralPath $key -Name WUServer -PropertyType String -Value 'http://wsus.invalid'
     $root = New-Root 'drift'
     $null = Set-RunnerWindowsUpdatePolicy $root $key
     $recordBefore = Get-Content -LiteralPath "$root\windows-update-policy-before.json" -Raw
@@ -105,9 +106,9 @@ try {
 
     # Mixed absent and present originals come back with their exact types.
     Reset-PolicyKey $key
-    $null = New-ItemProperty -Path $key -Name NoAutoUpdate -PropertyType String -Value '1' -Force
-    $null = New-ItemProperty -Path $key -Name AUOptions -PropertyType DWord -Value 2 -Force
-    $null = New-ItemProperty -Path $key -Name TargetReleaseVersionInfo -PropertyType String -Value '23H2' -Force
+    $null = New-ItemProperty -LiteralPath $key -Name NoAutoUpdate -PropertyType String -Value '1'
+    $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType DWord -Value 2
+    $null = New-ItemProperty -LiteralPath $key -Name TargetReleaseVersionInfo -PropertyType String -Value '23H2'
     $root = New-Root 'mixed-one'
     $null = Set-RunnerWindowsUpdatePolicy $root $key
     Assert-InstalledSet $key
@@ -118,8 +119,8 @@ try {
     Assert-Value $key 'TargetReleaseVersionInfo' 'String' '23H2'
 
     Reset-PolicyKey $key
-    $null = New-ItemProperty -Path $key -Name AUOptions -PropertyType String -Value '2' -Force
-    $null = New-ItemProperty -Path $key -Name NoAutoRebootWithLoggedOnUsers -PropertyType DWord -Value 0 -Force
+    $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType String -Value '2'
+    $null = New-ItemProperty -LiteralPath $key -Name NoAutoRebootWithLoggedOnUsers -PropertyType DWord -Value 0
     $root = New-Root 'mixed-two'
     $null = Set-RunnerWindowsUpdatePolicy $root $key
     if (Set-RunnerWindowsUpdatePolicy $root $key) { throw 'FAIL mixed policy was not idempotent once set' }
@@ -138,7 +139,7 @@ try {
     )
     foreach ($choice in $laterChoices) {
         Reset-PolicyKey $key
-        $null = New-ItemProperty -Path $key -Name AUOptions -PropertyType DWord -Value 2 -Force
+        $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType DWord -Value 2
         $root = New-Root ('later-' + $choice.name + '-' + $choice.kind)
         $null = Set-RunnerWindowsUpdatePolicy $root $key
         $null = New-ItemProperty -LiteralPath $key -Name $choice.name -PropertyType $choice.kind -Value $choice.value -Force
@@ -159,7 +160,8 @@ try {
     Assert-Value $key 'AUOptions' 'DWord' 3
     Write-Host 'PASS removal-never-overwrites-a-later-choice'
 
-    # An original type other than DWord or String refuses before any value changes.
+    # A first Set refuses an original type it cannot restore: no backup file (not
+    # even a temporary one) and no registry change at all.
     $unsupported = @(
         @{ kind = 'QWord'; value = 1 },
         @{ kind = 'ExpandString'; value = '%SystemRoot%\policy' },
@@ -168,28 +170,103 @@ try {
     )
     foreach ($bad in $unsupported) {
         Reset-PolicyKey $key
-        # Put other originals on earlier entries: a partial restore would write them.
-        $null = New-ItemProperty -Path $key -Name NoAutoUpdate -PropertyType String -Value '7' -Force
-        $null = New-ItemProperty -Path $key -Name AUOptions -PropertyType DWord -Value 2 -Force
-        $null = New-ItemProperty -Path $key -Name NoAutoRebootWithLoggedOnUsers -PropertyType $bad.kind -Value $bad.value -Force
-        $root = New-Root ('refuse-last-' + $bad.kind)
+        $null = New-ItemProperty -LiteralPath $key -Name NoAutoUpdate -PropertyType String -Value '7'
+        $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType DWord -Value 2
+        $null = New-ItemProperty -LiteralPath $key -Name NoAutoRebootWithLoggedOnUsers -PropertyType $bad.kind -Value $bad.value
+        $null = New-ItemProperty -LiteralPath $key -Name UseWUServer -PropertyType DWord -Value 1
+        $root = New-Root ('refuse-install-last-' + $bad.kind)
+        $refused = $false
+        try { $null = Set-RunnerWindowsUpdatePolicy $root $key } catch { $refused = $true }
+        if (-not $refused) { throw "FAIL install did not refuse original type $($bad.kind)" }
+        if (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) { throw "FAIL refused install wrote a backup or temp file for $($bad.kind)" }
+        Assert-Value $key 'NoAutoUpdate' 'String' '7'
+        Assert-Value $key 'AUOptions' 'DWord' 2
+        Assert-Value $key 'UseWUServer' 'DWord' 1
+        $item = Get-Item -LiteralPath $key
+        if ($item.GetValueKind('NoAutoRebootWithLoggedOnUsers').ToString() -cne $bad.kind) { throw "FAIL refused install changed $($bad.kind) value" }
+    }
+    # Unsupported original on the first entry, with another value still absent.
+    Reset-PolicyKey $key
+    $null = New-ItemProperty -LiteralPath $key -Name NoAutoUpdate -PropertyType QWord -Value 0
+    $null = New-ItemProperty -LiteralPath $key -Name NoAutoRebootWithLoggedOnUsers -PropertyType String -Value '9'
+    $root = New-Root 'refuse-install-first'
+    $refused = $false
+    try { $null = Set-RunnerWindowsUpdatePolicy $root $key } catch { $refused = $true }
+    if (-not $refused) { throw 'FAIL install did not refuse a QWord original on the first entry' }
+    if (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 0) { throw 'FAIL refused install on first entry wrote files' }
+    Assert-Value $key 'NoAutoUpdate' 'QWord' 0
+    Assert-Absent $key 'AUOptions'
+    Assert-Value $key 'NoAutoRebootWithLoggedOnUsers' 'String' '9'
+    Write-Host 'PASS install-refuses-unsupported-original-types-without-changing-anything'
+
+    # Restoration refuses a backup naming an unsupported original type without
+    # touching anything, whether that entry comes first or last.
+    foreach ($bad in $unsupported) {
+        Reset-PolicyKey $key
+        $null = New-ItemProperty -LiteralPath $key -Name NoAutoUpdate -PropertyType String -Value '7'
+        $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType DWord -Value 2
+        $root = New-Root ('refuse-restore-last-' + $bad.kind)
         $null = Set-RunnerWindowsUpdatePolicy $root $key
+        $recordPath = "$root\windows-update-policy-before.json"
+        $saved = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+        foreach ($entry in $saved.values) { if ($entry.name -eq 'NoAutoRebootWithLoggedOnUsers') { $entry.present = $true; $entry.kind = $bad.kind } }
+        $saved | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $recordPath -Encoding UTF8
+        Assert-InstalledSet $key
         $refused = $false
         try { Restore-RunnerWindowsUpdatePolicy $root $key } catch { $refused = $true }
-        if (-not $refused) { throw "FAIL original type $($bad.kind) was not refused" }
+        if (-not $refused) { throw "FAIL restore did not refuse backup type $($bad.kind)" }
         Assert-InstalledSet $key
     }
-    # The same when the unsupported original is the very first entry.
     Reset-PolicyKey $key
-    $null = New-ItemProperty -Path $key -Name NoAutoUpdate -PropertyType QWord -Value 0 -Force
-    $null = New-ItemProperty -Path $key -Name NoAutoRebootWithLoggedOnUsers -PropertyType String -Value '9' -Force
-    $root = New-Root 'refuse-first'
+    $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType String -Value '9'
+    $root = New-Root 'refuse-restore-first'
     $null = Set-RunnerWindowsUpdatePolicy $root $key
+    $recordPath = "$root\windows-update-policy-before.json"
+    $saved = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+    foreach ($entry in $saved.values) { if ($entry.name -eq 'NoAutoUpdate') { $entry.present = $true; $entry.kind = 'QWord' } }
+    $saved | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $recordPath -Encoding UTF8
     $refused = $false
     try { Restore-RunnerWindowsUpdatePolicy $root $key } catch { $refused = $true }
-    if (-not $refused) { throw 'FAIL a QWord original was not refused' }
+    if (-not $refused) { throw 'FAIL restore did not refuse a QWord backup entry on the first value' }
     Assert-InstalledSet $key
-    Write-Host 'PASS unsupported-original-types-refuse-before-changing-anything'
+    Write-Host 'PASS restore-refuses-unsupported-backup-types-untouched'
+
+    # Malformed backups (wrong name, duplicate name, missing entry, non-boolean
+    # present) are refused by both Set on an existing backup and Restore, before
+    # either changes the policy.
+    $malformed = @('wrong-name', 'duplicate', 'missing-entry', 'non-boolean-present')
+    foreach ($case in $malformed) {
+        Reset-PolicyKey $key
+        $null = New-ItemProperty -LiteralPath $key -Name NoAutoUpdate -PropertyType DWord -Value 2
+        $root = New-Root ('malformed-' + $case)
+        $null = Set-RunnerWindowsUpdatePolicy $root $key
+        $recordPath = "$root\windows-update-policy-before.json"
+        $saved = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json
+        switch ($case) {
+            'wrong-name' { $saved.values[0].name = 'UseWUServer' }
+            'duplicate' { $saved.values[1].name = $saved.values[0].name }
+            'missing-entry' { $saved.values = @($saved.values[0], $saved.values[1]) }
+            'non-boolean-present' { $saved.values[0].present = 'false' }
+        }
+        $saved | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $recordPath -Encoding UTF8
+
+        # An update must refuse the bad record before correcting this drift.
+        $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType DWord -Value 4 -Force
+        $refused = $false
+        try { $null = Set-RunnerWindowsUpdatePolicy $root $key } catch { $refused = $true }
+        if (-not $refused) { throw "FAIL Set accepted malformed backup: $case" }
+        Assert-Value $key 'NoAutoUpdate' 'DWord' 0
+        Assert-Value $key 'AUOptions' 'DWord' 4
+        Assert-Value $key 'NoAutoRebootWithLoggedOnUsers' 'DWord' 1
+
+        # Put our set back so an unguarded Restore would have rewritten NoAutoUpdate.
+        $null = New-ItemProperty -LiteralPath $key -Name AUOptions -PropertyType DWord -Value 3 -Force
+        $refused = $false
+        try { Restore-RunnerWindowsUpdatePolicy $root $key } catch { $refused = $true }
+        if (-not $refused) { throw "FAIL Restore accepted malformed backup: $case" }
+        Assert-InstalledSet $key
+    }
+    Write-Host 'PASS malformed-backups-refuse-before-policy-or-restore-changes'
 } finally {
     if (Test-Path -LiteralPath $parent) { Remove-Item -LiteralPath $parent -Recurse -Force }
     if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
