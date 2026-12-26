@@ -829,16 +829,19 @@ Linux hosts, the default is 1.5 GiB per vCPU rounded up to a whole GiB, at least
 ceiling. The broker uses that default for an omitted or smaller size and
 refuses a size no eligible host can fit.
 
-macOS and Windows jobs get a whole VM, not a separate memory limit. Omitted
-or smaller requests round up to a supported VM size:
+macOS and Windows jobs get a whole VM. The memory request selects a host;
+it does not resize the VM or limit how much of its memory the job can use.
 
 | Platform | vCPUs in the lease | Memory in the lease |
 | --- | --- | --- |
 | macOS | 4, the VM's fixed size, for any request | 6144 MiB when omitted or at most 6144 MiB |
-| Windows | 4, the VM's fixed size, for any request | The stated size rounded up to whole GiB, at least 8192 MiB (also when omitted) and at most 16384 MiB |
+| Windows | 4 for any request, even if the VM has more processors | The stated minimum rounded up to whole GiB, at least 8192 MiB (also when omitted) and at most 16384 MiB |
 
-Memory requests above those limits are refused before upload, naming the field
-and the supported sizes. The Run frame's `weight_hint` matches the lease's 4 vCPUs.
+The client refuses requests above those limits before upload. A Windows request
+within the range can still exceed every registered host's limit. In that case
+the broker returns `no_host_fits` rather than making the job wait for a smaller
+VM. A suitable host that is busy is a reason to wait. The Run frame's
+`weight_hint` matches the lease's 4 vCPUs. See [Windows jobs](windows-jobs.md).
 
 The per-job Linux VM caps the job's whole memory cgroup at the broker-signed
 memory plus any signed burst. Reclaimable file cache is reclaimed before a
