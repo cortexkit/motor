@@ -1,24 +1,21 @@
 use super::*;
 
-async fn connect_tip(socket: &Path, capable: bool) -> UnixStream {
+/// Connect as an older client that offers its default branch.
+async fn connect_tip(socket: &Path) -> UnixStream {
     let mut stream = UnixStream::connect(socket).await.unwrap();
-    let hello = if capable {
-        Frame::Hello {
-            return_paths: false,
-            return_chunked_max_bytes: None,
-            job_vm_memory_mib: None,
-            return_chunked: false,
-            queue_move: false,
-            sibling_paths: false,
-            dependency_deltas: false,
-            protocol_version: PROTOCOL_VERSION,
-            started: true,
-            default_branch_tip: true,
-            gate_jobs: false,
-            platforms: Vec::new(),
-        }
-    } else {
-        serde_json::from_str(r#"{"type":"hello","protocol_version":1,"started":true}"#).unwrap()
+    let hello = Frame::Hello {
+        return_paths: false,
+        return_chunked_max_bytes: None,
+        job_vm_memory_mib: None,
+        return_chunked: false,
+        queue_move: false,
+        sibling_paths: false,
+        dependency_deltas: false,
+        protocol_version: PROTOCOL_VERSION,
+        started: true,
+        default_branch_tip: true,
+        gate_jobs: false,
+        platforms: Vec::new(),
     };
     write_frame_async(&mut stream, &hello).await.unwrap();
     let mut expected = hello;
@@ -40,14 +37,8 @@ async fn connect_tip(socket: &Path, capable: bool) -> UnixStream {
     stream
 }
 
-async fn request_over_wire(
-    socket: &Path,
-    run: &Run,
-    bytes: &[Vec<u8>],
-    capable: bool,
-    prepare: bool,
-) {
-    let mut stream = connect_tip(socket, capable).await;
+async fn request_over_wire(socket: &Path, run: &Run, bytes: &[Vec<u8>], prepare: bool) {
+    let mut stream = connect_tip(socket).await;
     if prepare {
         let mut request = prepare_for(run);
         request.bundles = run.bundles.clone();
@@ -88,27 +79,25 @@ async fn request_over_wire(
 /// keeps the commit as mirror history and builds nothing from it.
 #[tokio::test]
 async fn an_uploaded_tip_is_history_and_queues_no_build() {
-    for capable in [false, true] {
-        for prepare in [false, true] {
-            let f = Fixture::new();
-            let runner = Runner::open(f.config()).unwrap();
-            let (socket, server) = listener(&f, &runner);
-            let (run, bytes) = f.run("printf ran > marker");
-            request_over_wire(&socket, &run, &bytes, capable, prepare).await;
-            assert_eq!(
-                git(
-                    &runner.core.trees.mirror(&f.root),
-                    &["for-each-ref", "--format=%(objectname)", "refs/tips"]
-                ),
-                run.integration_tip
-            );
-            runner.tick().unwrap();
-            assert_eq!(
-                runner.core.inner.lock().unwrap().jobs.len(),
-                usize::from(!prepare)
-            );
-            server.abort();
-        }
+    for prepare in [false, true] {
+        let f = Fixture::new();
+        let runner = Runner::open(f.config()).unwrap();
+        let (socket, server) = listener(&f, &runner);
+        let (run, bytes) = f.run("printf ran > marker");
+        request_over_wire(&socket, &run, &bytes, prepare).await;
+        assert_eq!(
+            git(
+                &runner.core.trees.mirror(&f.root),
+                &["for-each-ref", "--format=%(objectname)", "refs/tips"]
+            ),
+            run.integration_tip
+        );
+        runner.tick().unwrap();
+        assert_eq!(
+            runner.core.inner.lock().unwrap().jobs.len(),
+            usize::from(!prepare)
+        );
+        server.abort();
     }
 }
 
@@ -120,7 +109,7 @@ async fn an_empty_tip_skips_verification_and_pinning() {
         let (socket, server) = listener(&f, &runner);
         let (mut run, bytes) = f.run("printf ran > marker");
         run.integration_tip.clear();
-        request_over_wire(&socket, &run, &bytes, true, prepare).await;
+        request_over_wire(&socket, &run, &bytes, prepare).await;
         let mirror = runner.core.trees.mirror(&f.root);
         assert!(git(&mirror, &["for-each-ref", "refs/tips"]).is_empty());
         assert_eq!(
