@@ -1,5 +1,5 @@
 use super::{Admission, Config, Inner, Job, RefusalReason, Run, Runner};
-use motor_protocol::VerifiedLease;
+use motor_protocol::{macos_vm, VerifiedLease};
 use std::io;
 
 /// The vCPUs a VM job books: status, leases, slots and billing all use this.
@@ -7,12 +7,11 @@ use std::io;
 /// more processors (`vm_processors` in `vm.toml`) out of its own idle capacity;
 /// the job still books and pays for 4, so keep the two apart.
 pub(super) const VM_VCPUS: u32 = 4;
-const MACOS_VM_MEMORY_MIB: u64 = 6144;
 
 impl Config {
     pub(super) fn vm_memory_mib(&self) -> Option<u64> {
         if self.macos_instance() {
-            Some(MACOS_VM_MEMORY_MIB)
+            Some(macos_vm::MEMORY_MIB)
         } else {
             #[cfg(any(windows, test))]
             if self.windows_instance() {
