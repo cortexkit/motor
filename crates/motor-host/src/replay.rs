@@ -39,7 +39,7 @@ struct Index {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_tail: Option<RefusedTail>,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 struct Dropped {
     // Shared files can retain holes from evicted output or a failed return path.
     // Recording the original ranges lets recovery reject unrelated missing bytes.
@@ -74,7 +74,7 @@ struct ChunkPayload {
     prefix: Vec<u8>,
     suffix: Vec<u8>,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 struct Piece {
     chunk: bool,
     number: u64,
@@ -170,7 +170,9 @@ impl Index {
                 .all(|path| self.failed_returns.contains_key(path))
     }
 
-    fn discard(&mut self, mut remove: impl FnMut(&Entry) -> bool) {
+    /// Returns whether any entry was removed.
+    fn discard(&mut self, mut remove: impl FnMut(&Entry) -> bool) -> bool {
+        let before = self.entries.len();
         let dropped = &mut self.dropped;
         self.entries.retain(|entry| {
             if !remove(entry) {
@@ -183,6 +185,7 @@ impl Index {
             }));
             false
         });
+        self.entries.len() != before
     }
 
     fn repair_refused_tail(&mut self) {
@@ -283,8 +286,20 @@ impl Index {
 pub(crate) struct Store {
     directory: File,
     index: Index,
+    /// Whether `index` holds the return manifest. Readers ask for every frame.
+    has_manifest: bool,
     #[cfg(test)]
     crash_before_index: bool,
+    #[cfg(test)]
+    costs: Costs,
+}
+
+/// How often a store did the work whose cost grows with its number of frames.
+#[cfg(test)]
+#[derive(Default)]
+struct Costs {
+    index_encodings: std::cell::Cell<usize>,
+    file_scans: std::cell::Cell<usize>,
 }
 
 fn name(value: &str) -> Result<CString> {
@@ -454,8 +469,11 @@ pub(crate) fn unlink(journal: &Path, job: &str) -> Result<()> {
     let store = Store {
         directory,
         index: Index::default(),
+        has_manifest: false,
         #[cfg(test)]
         crash_before_index: false,
+        #[cfg(test)]
+        costs: Costs::default(),
     };
     store.unlink_unused()?;
     match store.unlink("index.json") {
@@ -493,8 +511,11 @@ pub(crate) fn remove(journal: &Path, job: &str) -> Result<()> {
             version: 1,
             ..Default::default()
         },
+        has_manifest: false,
         #[cfg(test)]
         crash_before_index: false,
+        #[cfg(test)]
+        costs: Costs::default(),
     };
     // Expiration must also work for quarantined jobs whose index is unreadable.
     // Publish an empty index before unlinking frames; the same retention pass
@@ -514,7 +535,11 @@ impl Store {
         let replay = subdirectory(&root, "replay")?;
         let directory = subdirectory(&replay, job)?;
         let index = match open(&directory, "index.json", libc::O_RDONLY) {
-            Ok(file) => serde_json::from_reader(file).context("damaged replay index")?,
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                serde_json::from_slice(&bytes).context("damaged replay index")?
+            }
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
@@ -535,8 +560,11 @@ impl Store {
         let mut store = Self {
             directory,
             index,
+            has_manifest: false,
             #[cfg(test)]
             crash_before_index: false,
+            #[cfg(test)]
+            costs: Costs::default(),
         };
         for (id, entry) in store.index.entries.iter_mut().enumerate() {
             entry.id.get_or_insert(id as u64);
@@ -678,17 +706,17 @@ impl Store {
                 .and_then(|entry| entry.seq);
         }
         let mut bounded = store.index.clone();
-        store.evict_output(&mut bounded);
+        let (encoded, _) = store.evict_output(&mut bounded)?;
         ensure!(
             bounded.valid_file_gaps(),
             "unexplained replay gap after recovery"
         );
         ensure!(
-            serde_json::to_vec(&bounded)?.len() <= 1024 * 1024,
+            encoded.len() <= 1024 * 1024,
             "replay index reservation exceeded"
         );
-        store.commit(&bounded)?;
-        store.index = bounded;
+        store.write_index(&encoded)?;
+        store.set_index(bounded);
         store.clean_files()?;
         // Recompute committed file ends after upgrading legacy record locations
         // or evicting output; interrupted writes must not become visible.
@@ -732,22 +760,30 @@ impl Store {
         cursor: u64,
         from_seq: u64,
     ) -> Result<Option<(u64, Vec<u8>)>> {
-        let has_manifest = self
+        // Entries are numbered in the order they are stored.
+        let start = self
             .index
             .entries
-            .iter()
-            .any(|entry| entry.kind.as_deref() == Some("return_manifest"));
-        let Some((position, entry)) = self.index.entries.iter().enumerate().find(|(_, entry)| {
-            entry.id.unwrap_or(0) >= cursor
-                && entry.seq.is_none_or(|seq| seq >= from_seq)
-                && !(self.ended() && !has_manifest && entry.kind.as_deref() == Some("return_chunk"))
-        }) else {
+            .partition_point(|entry| entry.id.unwrap_or(0) < cursor);
+        let Some((position, entry)) =
+            self.index
+                .entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .find(|(_, entry)| {
+                    entry.seq.is_none_or(|seq| seq >= from_seq)
+                        && !(self.ended()
+                            && !self.has_manifest
+                            && entry.kind.as_deref() == Some("return_chunk"))
+                })
+        else {
             return Ok(None);
         };
         // A file can cross the reservation halfway through its chunks. Do not
         // publish any chunks until the manifest fixes which complete files fit;
         // callers cannot retract a partially received file after an over-cap error.
-        if !has_manifest && entry.kind.as_deref() == Some("return_chunk") {
+        if !self.has_manifest && entry.kind.as_deref() == Some("return_chunk") {
             return Ok(None);
         }
         let mut bytes = self.frame(position)?.context("replay cursor")?;
@@ -776,18 +812,17 @@ impl Store {
             "return reservation already fixed"
         );
         next.return_limit = Some(limit);
+        let mut dropped = false;
         if next.return_bytes.unwrap_or(0) > limit {
             for path in next.return_chunks.keys() {
                 next.failed_returns.insert(*path, true);
             }
-            next.discard(|entry| entry.kind.as_deref() == Some("return_chunk"));
+            dropped = next.discard(|entry| entry.kind.as_deref() == Some("return_chunk"));
             next.return_chunks.clear();
             next.repair_refused_tail();
             next.trim_dropped();
         }
-        self.commit(&next)?;
-        self.index = next;
-        self.clean_files()
+        self.publish(next, dropped)
     }
     /// Whether `expire_chunks` would change what a reader sees: the replay has
     /// returned files, or a manifest that reports them, not yet expired.
@@ -809,11 +844,9 @@ impl Store {
         }
         let mut next = self.index.clone();
         next.chunks_expired = Some(true);
-        next.discard(|entry| entry.kind.as_deref() == Some("return_chunk"));
+        let dropped = next.discard(|entry| entry.kind.as_deref() == Some("return_chunk"));
         next.trim_dropped();
-        self.commit(&next)?;
-        self.index = next;
-        self.clean_files()
+        self.publish(next, dropped)
     }
     fn unlink(&self, file: &str) -> Result<()> {
         if unsafe { libc::unlinkat(self.directory.as_raw_fd(), name(file)?.as_ptr(), 0) } != 0 {
@@ -821,12 +854,43 @@ impl Store {
         }
         Ok(())
     }
+    fn set_index(&mut self, next: Index) {
+        self.has_manifest = next
+            .entries
+            .iter()
+            .any(|entry| entry.kind.as_deref() == Some("return_manifest"));
+        self.index = next;
+    }
+    fn publish(&mut self, next: Index, dropped: bool) -> Result<()> {
+        let encoded = self.encode_index(&next)?;
+        self.publish_encoded(next, &encoded, dropped)
+    }
+    /// Commits `next`, whose encoding is `encoded`. Its files need a look only
+    /// if the change `dropped` an entry or moved it: nothing else leaves a file
+    /// without a use, and `open` removes what a crash left.
+    fn publish_encoded(&mut self, next: Index, encoded: &[u8], dropped: bool) -> Result<()> {
+        self.write_index(encoded)?;
+        self.set_index(next);
+        if dropped {
+            self.clean_files()?;
+        }
+        Ok(())
+    }
+    fn encode_index(&self, index: &Index) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        self.costs
+            .index_encodings
+            .set(self.costs.index_encodings.get() + 1);
+        Ok(serde_json::to_vec(index)?)
+    }
     fn clean_files(&self) -> Result<()> {
         self.unlink_unused()?;
         self.directory.sync_all()?;
         Ok(())
     }
     fn unlink_unused(&self) -> Result<()> {
+        #[cfg(test)]
+        self.costs.file_scans.set(self.costs.file_scans.get() + 1);
         let used: std::collections::BTreeSet<_> = self
             .index
             .entries
@@ -993,12 +1057,7 @@ impl Store {
             // the tail of a file whose start is gone; leaving them out gives
             // the same shape as an expiry after the terminal, which the
             // manifest reports as expired.
-            if next.chunks_expired == Some(true)
-                || next
-                    .entries
-                    .iter()
-                    .any(|entry| entry.kind.as_deref() == Some("return_manifest"))
-            {
+            if next.chunks_expired == Some(true) || self.has_manifest {
                 return Ok(false);
             }
             let encoded = value
@@ -1023,12 +1082,10 @@ impl Store {
                 || next.failed_returns.contains_key(&path)
             {
                 next.failed_returns.insert(path, true);
-                next.discard(|entry| entry.return_path == Some(path));
+                let dropped = next.discard(|entry| entry.return_path == Some(path));
                 next.return_chunks.remove(&path);
                 next.refuse(seq)?;
-                self.commit(&next)?;
-                self.index = next;
-                self.clean_files()?;
+                self.publish(next, dropped)?;
                 return Ok(false);
             }
             next.return_bytes = Some(next.return_bytes.unwrap_or(0) + decoded.len() as u64);
@@ -1121,24 +1178,22 @@ impl Store {
             next.refused_tail = None;
         }
         next.terminal = value["type"] == "terminal";
-        self.evict_output(&mut next);
-        if serde_json::to_vec(&next)?.len() > 768 * 1024 && chunk {
+        let (mut encoded, evicted) = self.evict_output(&mut next)?;
+        if encoded.len() > 768 * 1024 && chunk {
             let mut refused = self.index.clone();
             refused
                 .failed_returns
                 .insert(value["path_index"].as_u64().unwrap_or(0), true);
             let path = value["path_index"].as_u64().unwrap_or(0);
-            refused.discard(|entry| entry.return_path == Some(path));
+            let dropped = refused.discard(|entry| entry.return_path == Some(path));
             refused.return_chunks.remove(&path);
             refused.refuse(seq)?;
             refused.next_id = Some(id + 1);
-            self.commit(&refused)?;
-            self.index = refused;
-            self.clean_files()?;
+            self.publish(refused, dropped)?;
             return Ok(false);
         }
         ensure!(
-            serde_json::to_vec(&next)?.len() <= 1024 * 1024,
+            encoded.len() <= 1024 * 1024,
             "replay index reservation exceeded"
         );
         let records: u64 = next
@@ -1187,10 +1242,9 @@ impl Store {
             file.set_len(delivery.len() as u64)?;
             file.sync_all()?;
             next.terminal_delivery = Some(delivery.len() as u64);
+            encoded = self.encode_index(&next)?;
         }
-        self.commit(&next)?;
-        self.index = next;
-        self.clean_files()?;
+        self.publish_encoded(next, &encoded, evicted)?;
         Ok(true)
     }
     /// Reconcile the host's authorized cancellation of an unobserved interrupted upload.
@@ -1229,14 +1283,16 @@ impl Store {
         next.entries[position].id = Some(id);
         next.next_id = Some(id + 1);
         next.terminal_delivery = None;
-        self.commit(&next)?;
-        self.index = next;
-        self.clean_files()?;
-        Ok(())
+        self.publish(next, true)
     }
 
-    fn evict_output(&self, next: &mut Index) {
+    /// Drops the oldest output until `next` fits its limits. Returns its final
+    /// encoding, so that the caller can measure and write it without making it
+    /// again, and whether any output went.
+    fn evict_output(&self, next: &mut Index) -> Result<(Vec<u8>, bool)> {
         use crate::state::jobs::storage::REPLAY_BYTES;
+        let mut evicted = false;
+        let mut encoded = None;
         loop {
             let mut segments = BTreeMap::<u64, u64>::new();
             for piece in next
@@ -1250,10 +1306,13 @@ impl Store {
                     .and_modify(|end| *end = (*end).max(piece.offset + piece.len))
                     .or_insert(piece.offset + piece.len);
             }
-            if segments.values().sum::<u64>() <= REPLAY_BYTES
-                && serde_json::to_vec(next).is_ok_and(|bytes| bytes.len() <= 768 * 1024)
-            {
-                break;
+            if segments.values().sum::<u64>() <= REPLAY_BYTES {
+                let bytes = self.encode_index(next)?;
+                let fits = bytes.len() <= 768 * 1024;
+                encoded = Some(bytes);
+                if fits {
+                    break;
+                }
             }
             let Some(oldest) = segments.keys().next().copied() else {
                 break;
@@ -1264,7 +1323,7 @@ impl Store {
                 .rev()
                 .find(|entry| entry.kind.as_deref() == Some("output"))
                 .and_then(|entry| entry.id);
-            next.discard(|entry| {
+            let removed = next.discard(|entry| {
                 entry.kind.as_deref() == Some("output")
                     && entry.id != newest
                     && entry
@@ -1272,6 +1331,10 @@ impl Store {
                         .iter()
                         .any(|p| !p.chunk && p.record != Some(true) && p.number == oldest)
             });
+            if removed {
+                evicted = true;
+                encoded = None;
+            }
             // Retain the newest output even when metadata pressure retires the
             // rest of its segment; its unused prefix is recorded as dropped.
             let still_pinned = next.entries.iter().any(|entry| {
@@ -1284,24 +1347,23 @@ impl Store {
                 break;
             }
         }
-        let earliest = next
-            .entries
-            .iter()
-            .find(|e| e.kind.as_deref() == Some("output"))
-            .and_then(|e| e.seq);
-        if next.truncated_before_seq.is_some()
-            || self
-                .index
+        let unfinished = (next.truncated_before_seq, next.dropped.clone());
+        if next.truncated_before_seq.is_some() || evicted {
+            let earliest = next
                 .entries
                 .iter()
-                .filter(|e| e.kind.as_deref() == Some("output"))
-                .any(|entry| !next.entries.iter().any(|kept| kept.id == entry.id))
-        {
+                .find(|e| e.kind.as_deref() == Some("output"))
+                .and_then(|e| e.seq);
             next.truncated_before_seq = earliest
                 .or(next.truncated_before_seq)
                 .or_else(|| next.last_seq.map(|seq| seq.saturating_add(1)));
         }
         next.trim_dropped();
+        let encoded = match encoded {
+            Some(bytes) if unfinished == (next.truncated_before_seq, next.dropped.clone()) => bytes,
+            _ => self.encode_index(next)?,
+        };
+        Ok((encoded, evicted))
     }
     fn write_piece(&self, piece: &Piece, bytes: &[u8]) -> Result<()> {
         let mut file = open(&self.directory, &piece.name(), libc::O_RDWR | libc::O_CREAT)?;
@@ -1315,14 +1377,17 @@ impl Store {
         Ok(())
     }
     fn commit(&self, next: &Index) -> Result<()> {
+        self.write_index(&self.encode_index(next)?)
+    }
+    fn write_index(&self, encoded: &[u8]) -> Result<()> {
         let temporary = format!("index-{}", uuid::Uuid::from_bytes(rand::random()));
         let mut file = open(
             &self.directory,
             &temporary,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         )?;
-        serde_json::to_writer(&mut file, next)?;
-        file.set_len(file.metadata()?.len())?;
+        file.write_all(encoded)?;
+        file.set_len(encoded.len() as u64)?;
         file.sync_all()?;
         #[cfg(test)]
         if self.crash_before_index {
@@ -1427,6 +1492,59 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn storing_a_frame_encodes_the_index_once_and_looks_at_the_files_only_after_a_drop() {
+        let root = scratch();
+        let mut store = Store::open(root.path(), JOB).unwrap();
+        let costs = |store: &Store| {
+            (
+                store.costs.index_encodings.get(),
+                store.costs.file_scans.get(),
+            )
+        };
+        let (encodings, scans) = costs(&store);
+        let line = |seq: u64| {
+            frame(
+                json!({"type":"output","seq":seq,"stream":"stdout","bytes":format!("line {seq}")}),
+            )
+        };
+        store
+            .append(&frame(json!({"type":"started","seq":0})))
+            .unwrap();
+        for seq in 1..=100 {
+            assert!(store.append(&line(seq)).unwrap());
+        }
+        assert_eq!(costs(&store), (encodings + 101, scans));
+        assert_eq!(store.index.truncated_before_seq, None);
+        // The file is the encoding that was measured.
+        let path = root.path().join("replay").join(JOB);
+        assert_eq!(
+            std::fs::read(path.join("index.json")).unwrap(),
+            serde_json::to_vec(&store.index).unwrap()
+        );
+        for (cursor, from, seq) in [(0, 0, 0), (0, 57, 57), (57, 0, 57), (57, 60, 60)] {
+            let (next, bytes) = store.cursor_frame(cursor, from).unwrap().unwrap();
+            assert_eq!(next, seq + 1);
+            assert_eq!(decode(&bytes).unwrap()["seq"], seq);
+        }
+        assert!(store.cursor_frame(101, 0).unwrap().is_none());
+
+        // Fill the retained output until its first segments go.
+        let mut seq = 100;
+        while store.index.truncated_before_seq.is_none() {
+            seq += 1;
+            let big = frame(json!({"type":"output","seq":seq,"bytes":"x".repeat(700_000)}));
+            assert!(store.append(&big).unwrap());
+            assert!(seq < 300, "output was never dropped");
+        }
+        assert_eq!(costs(&store).1, scans + 1);
+        assert!(!path.join("segment-0000000000000000").exists());
+        let (_, bytes) = store.cursor_frame(1, 1).unwrap().unwrap();
+        let first = decode(&bytes).unwrap();
+        assert_eq!(first["truncated_before_seq"], first["seq"]);
+        assert_eq!(store.index.truncated_before_seq, first["seq"].as_u64());
     }
 
     #[test]
