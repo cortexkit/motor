@@ -86,6 +86,7 @@ mod compatibility;
 mod disk_pressure;
 #[path = "tests/drain_transport.rs"]
 mod drain_transport;
+#[cfg(target_os = "linux")]
 #[path = "tests/fixture_cleanup.rs"]
 mod fixture_cleanup;
 #[cfg(target_os = "linux")]

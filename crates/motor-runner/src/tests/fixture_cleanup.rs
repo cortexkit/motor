@@ -1,8 +1,6 @@
 use super::*;
 
-#[cfg(target_os = "linux")]
 struct PurgeHold(Arc<(Mutex<bool>, std::sync::Condvar)>);
-#[cfg(target_os = "linux")]
 impl PurgeHold {
     fn new() -> Self {
         Self(Arc::new((Mutex::new(false), std::sync::Condvar::new())))
@@ -20,7 +18,6 @@ impl PurgeHold {
         })
     }
 }
-#[cfg(target_os = "linux")]
 impl Drop for PurgeHold {
     fn drop(&mut self) {
         let (lock, wake) = &*self.0;
@@ -29,7 +26,6 @@ impl Drop for PurgeHold {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn background_delete_waiter_blocks_until_purge_finishes_and_reports_pending_count() {
     let f = Fixture::new();
@@ -60,7 +56,6 @@ async fn background_delete_waiter_blocks_until_purge_finishes_and_reports_pendin
 
 /// A copied checkout disk can carry whole builds and a compiler cache an older
 /// runner kept for itself. The next start frees that space without making the first job wait.
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn startup_discards_an_older_runners_storage_in_the_background() {
     let f = Fixture::new();

@@ -74,7 +74,3 @@ fn the_record_of_a_removed_shared_vm_withholds_the_erasure_confirmation() {
     );
     assert!(h.closed_gone(&listed).is_empty());
 }
-
-/// CLOUD's recorded account-closure vector, shared with motor-lease's mirror.
-pub(crate) const ACCOUNT_CLOSURE: &str =
-    include_str!("../../../motor-lease/contracts/cloud/account-closure.json");

@@ -1227,7 +1227,10 @@ fn heartbeat_closed_gone_matches_cloud_and_repeats_until_unlisted_or_restarted()
 /// the member, still confirms its heartbeat and closes nothing.
 #[test]
 fn heartbeat_reply_with_cloud_closure_bytes_closes_the_listed_account() {
-    let v: Value = serde_json::from_str(super::closure::ACCOUNT_CLOSURE).unwrap();
+    let v: Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/account-closure.json"
+    ))
+    .unwrap();
     let closed = v["heartbeat"]["reply"]["body"]["closed_subjects"][0]
         .as_str()
         .unwrap()
