@@ -57,3 +57,51 @@ async fn background_delete_waiter_blocks_until_purge_finishes_and_reports_pendin
     drop(runner);
     until(|| core.strong_count() == 0).await;
 }
+
+/// A copied checkout disk can carry whole builds an older runner kept for
+/// itself. The next start frees that space without making the first job wait.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_discards_an_older_runners_build_storage_in_the_background() {
+    let f = Fixture::new();
+    let hold = PurgeHold::new();
+    let mut config = f.config();
+    config.long_work = Some(hold.hook());
+    let state = config.state_dir();
+    let old = [
+        "build-bases/repository/current/target",
+        "seed-intents",
+        "writer-scratch/fill",
+    ];
+    for folder in old {
+        fs::create_dir_all(state.join(folder)).unwrap();
+        fs::write(state.join(folder).join("artifact"), "old build").unwrap();
+    }
+    let runner = Runner::open(config).unwrap();
+    for name in ["build-bases", "seed-intents", "writer-scratch"] {
+        assert!(!state.join(name).exists(), "{name} is still in place");
+    }
+    // The deletions are held, so a job that finishes now never waited for them.
+    assert_eq!(runner.core.background_deletes.load(Ordering::SeqCst), 3);
+    let (request, bytes) = f.run("true");
+    f.submit(&runner, &request, &bytes);
+    assert_eq!(
+        terminal(&runner, request.job_id).await.outcome,
+        Outcome::Exit { code: 0 }
+    );
+    assert_eq!(fs::read_dir(runner.trash()).unwrap().count(), 3);
+
+    // The name stays reserved: an older runner would use the folder again.
+    let (mut inside, _) = f.run("true");
+    inside.workspace_key = text(&state.join("writer-scratch/fill")).into();
+    inside.cwd = inside.workspace_key.clone();
+    inside.siblings.clear();
+    assert!(matches!(
+        runner.accept(inside).unwrap(),
+        Admission::Refused(RefusalReason::WorkspaceKeyRejected)
+    ));
+
+    drop(hold);
+    runner.wait_for_background_deletes(Duration::from_secs(10));
+    assert_eq!(fs::read_dir(runner.trash()).unwrap().count(), 0);
+}

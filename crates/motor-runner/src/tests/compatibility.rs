@@ -307,3 +307,64 @@ fn startup_drops_builds_an_older_runner_queued_for_itself() {
     assert!(!record(build.id).exists());
     assert_eq!(runner.runner_status().status.queue_depth, 0);
 }
+
+/// After a reboot systemd no longer knows the unit of an older runner's build,
+/// so stopping it fails. That must not keep the runner from starting, while a
+/// build that still runs and can't be stopped must.
+#[test]
+fn startup_drops_an_older_runners_build_whose_unit_is_gone() {
+    use std::os::unix::process::ExitStatusExt;
+    let f = Fixture::new();
+    let mut config = f.config();
+    let record = |id: Uuid| {
+        f.config()
+            .state_dir()
+            .join("jobs")
+            .join(id.to_string())
+            .join("record.json")
+    };
+    let (mut own, _) = f.run("true");
+    own.workspace_key = format!("base:{}", f.root);
+    let mut build = Job::new(own.job_id, Some(own), 1, 1, 4);
+    build.base = true;
+    build.state = JobState::Running;
+    build.started_ms = Some(1);
+    build.process = Some(platform::ProcessIdentity {
+        pid: 1,
+        start: 1,
+        unit: Some(Uuid::now_v7()),
+    });
+    fs::create_dir_all(f.config().state_dir().join("jobs")).unwrap();
+    crate::storage::atomic_job_json(&record(build.id), &build).unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let state = running.clone();
+    config.systemd_command = Some(Arc::new(move |args| {
+        let (code, stdout, stderr) = match args[0] {
+            "stop" | "kill" => (5, "", "Unit not loaded."),
+            "show" if state.load(Ordering::SeqCst) => {
+                (0, "LoadState=loaded\nActiveState=active\n", "")
+            }
+            "show" => (0, "LoadState=not-found\nActiveState=inactive\n", ""),
+            _ => (0, "", ""),
+        };
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        })
+    }));
+    let error = Runner::open(config.clone()).err().unwrap().to_string();
+    assert!(error.contains("Unit not loaded."), "{error}");
+    assert!(record(build.id).exists());
+
+    running.store(false, Ordering::SeqCst);
+    let runner = reopen_with(|| Runner::open(config.clone()));
+    assert!(!runner
+        .core
+        .inner
+        .lock()
+        .unwrap()
+        .jobs
+        .contains_key(&build.id));
+    assert!(!record(build.id).exists());
+}

@@ -2125,7 +2125,13 @@ impl Runner {
         for id in own_builds {
             let job = jobs.remove(&id).expect("listed from this table");
             if job.terminal.is_none() && job.process.is_some() {
-                backend.cancel(&config, &job, true)?;
+                // systemd can't stop a unit that is already gone, for example
+                // after a reboot. Only a build that still runs is an error.
+                if let Err(error) = backend.cancel(&config, &job, true) {
+                    if backend.unit_alive(&config, job.process)? == Some(true) {
+                        return Err(error);
+                    }
+                }
             }
             fs::remove_dir_all(state.join("jobs").join(id.to_string()))?;
         }
@@ -2366,6 +2372,7 @@ impl Runner {
                     runner.purge(entry.path());
                 }
             }
+            runner.discard_background_build_storage();
             paths::owner::purge_trash(&runner.core.config)?;
             runner.clean_sibling_snapshot_leftovers();
         }
@@ -3226,6 +3233,17 @@ impl Runner {
         };
         self.purge(aside);
         Ok(())
+    }
+    /// Older runners kept whole builds of their own in the state folder, and a
+    /// copied checkout disk carries them along. Nothing reads them any more. A
+    /// folder that can't be moved aside costs space but must not stop the runner.
+    fn discard_background_build_storage(&self) {
+        for name in ["build-bases", "seed-intents", "writer-scratch"] {
+            let path = self.core.trees.state.join(name);
+            if let Err(error) = self.discard(&path) {
+                tracing::warn!(path = %path.display(), %error, "cannot discard an older runner's build storage");
+            }
+        }
     }
     fn purge(&self, path: PathBuf) {
         #[cfg(test)]
