@@ -83,12 +83,13 @@ pub(crate) struct Metadata {
     javascript_environment: String,
     /// The tree the snapshot was verified to hold when it was created.
     pub(crate) tree_hash: String,
-    /// The boot of the host in which the snapshot's files were last known
-    /// to be whole: the boot that published it, or a later one that checked
-    /// it again. Publication does not flush the snapshot's files to disk, so
-    /// after a host crash a snapshot from an earlier boot may have lost file
-    /// contents and is checked before it is used. `None` in metadata written
-    /// before this field existed, which counts as an earlier boot.
+    /// The period in which the snapshot's files were last known to be whole:
+    /// the one it was published in, or a later one in which it was checked
+    /// again. See `SnapshotStore::period`. Publication does not flush the
+    /// snapshot's files to disk, so after a crash a snapshot from an earlier
+    /// period may have lost file contents and is checked before it is used.
+    /// `None` in metadata written before this field existed, which counts as an
+    /// earlier period.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) boot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +177,8 @@ pub(crate) struct SnapshotStore {
     /// holds or waits for them.
     key_locks: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
     registry: Mutex<Registry>,
+    /// The period an earlier machine passed on with the disk; see `period`.
+    pub(crate) passed_on: Option<String>,
     #[cfg(test)]
     pub(crate) clone_override: Option<CloneHook>,
     /// Called by the switch touch once it has decided which paths of a
@@ -253,6 +256,15 @@ enum Existing {
 }
 
 impl SnapshotStore {
+    /// Names the time in which no published snapshot can have lost contents.
+    /// It normally is one boot of the machine: a crash ends it, a restart of the
+    /// runner doesn't. A machine that ended after flushing its disk passes its
+    /// period on to the next one (see `clean_end`). Snapshots that this machine
+    /// never checked keep their older period, so they are not passed on.
+    pub(crate) fn period(&self, config: &Config) -> Option<String> {
+        self.passed_on.clone().or_else(|| current_boot(config))
+    }
+
     /// Returns the published snapshot directory of `key` holding `tree_hash`,
     /// creating it if it does not exist. Refuses when sibling snapshot mode is
     /// off, when the tree a new snapshot checks out is not `tree_hash`, and
@@ -285,15 +297,18 @@ impl SnapshotStore {
             ));
         }
         let key_directory = key.directory(config);
-        let boot = current_boot(config);
+        let boot = self.period(config);
         self.with_key_lock(&key_directory, || {
             let mut directory = latest_generation(key, &key_directory)?;
             match existing(key, &directory)? {
                 Existing::Ready(mut metadata) if metadata.tree_hash == tree_hash => {
                     if metadata.predates_boot(boot.as_deref()) {
-                        // The first use since the host restarted: the files
-                        // may not have reached the disk before it went down.
-                        match verify_after_reboot(trees, key, &metadata, &directory) {
+                        // The first use since the machine went down without
+                        // flushing its disk: the files may be incomplete.
+                        let verified = crate::setup_log::timed("check sibling snapshot", || {
+                            verify_after_reboot(trees, key, &metadata, &directory)
+                        });
+                        match verified {
                             Ok(()) => atomic_json(
                                 &metadata_path(&directory),
                                 &Metadata {

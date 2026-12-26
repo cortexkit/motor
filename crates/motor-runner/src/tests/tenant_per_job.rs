@@ -12,6 +12,32 @@ fn job_config(f: &Fixture) -> Config {
     config
 }
 
+/// The mark must be gone before anything is prepared, or a crash would leave a
+/// disk that claims to be whole.
+#[test]
+fn only_an_orderly_end_passes_the_period_of_the_snapshots_on() {
+    let f = Fixture::new();
+    let open = |boot: &str| {
+        let mut config = job_config(&f);
+        config.boot_id_override = Some(boot.into());
+        Runner::open(config).unwrap()
+    };
+    let passed_on = |runner: &Runner| runner.core.snapshots.passed_on.clone();
+    let first = open("one");
+    assert_eq!(passed_on(&first), None);
+    first.leave_clean_end().unwrap();
+    drop(first);
+    let second = open("two");
+    assert_eq!(passed_on(&second).as_deref(), Some("one"));
+    second.leave_clean_end().unwrap();
+    drop(second);
+    let third = open("three");
+    assert_eq!(passed_on(&third).as_deref(), Some("one"));
+    // This machine crashes: it leaves nothing.
+    drop(third);
+    assert_eq!(passed_on(&open("four")), None);
+}
+
 #[test]
 fn forked_marker_is_read_at_first_run_before_workspace_binding_and_only_once() {
     for forked in [false, true] {

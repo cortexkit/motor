@@ -10,6 +10,8 @@ mod caller_path;
 mod cargo_build_dir;
 mod cargo_gc;
 mod channel_reader;
+#[cfg(any(target_os = "linux", test))]
+mod clean_end;
 mod cleanup;
 #[cfg(all(test, unix))]
 mod compatibility_config;

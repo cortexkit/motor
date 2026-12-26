@@ -1137,6 +1137,68 @@ fn snapshot_from_an_earlier_boot_is_checked_once_and_rebuilt_when_damaged() {
     assert_eq!(sources, std::slice::from_ref(broken_git));
 }
 
+/// Each job's machine boots anew. One that flushed its disk before it ended
+/// passes on that its snapshots are whole: the next one uses them unchecked and
+/// starts a changed sibling from a copy, so that unchanged files keep their
+/// times and Cargo doesn't rebuild them.
+#[test]
+fn snapshots_passed_on_by_an_orderly_end_are_neither_checked_nor_lost_as_predecessors() {
+    let mut f = Fixture::new("motor-snapshot-store-passed-on");
+    f.config.boot_id_override = Some("boot-one".into());
+    let (first, first_tree) = f.commit(&[("kept", "kept\n"), ("source", "one\n")]);
+    let (second, second_tree) = f.commit(&[("source", "two\n")]);
+    let (third, third_tree) = f.commit(&[("source", "three\n")]);
+    let (store, _) = copying_store();
+    let old = f
+        .resolve(&store, &f.key(&first, &first), &first_tree)
+        .unwrap();
+    set_mtime(&old.join("kept"), old_time(1_000_000_000));
+    // The next machine starts without the mark, and never uses this snapshot.
+    f.config.boot_id_override = Some("boot-two".into());
+    let (store, _) = copying_store();
+    let kept = f
+        .resolve(&store, &f.key(&second, &second), &second_tree)
+        .unwrap();
+    set_mtime(&kept.join("kept"), old_time(1_100_000_000));
+    let state = f.config.state_dir();
+    crate::clean_end::leave(&state, &store.period(&f.config).unwrap()).unwrap();
+
+    f.config.boot_id_override = Some("boot-three".into());
+    let (mut store, copies) = copying_store();
+    store.passed_on = crate::clean_end::take(&state).unwrap();
+    // Damage that only a check would find shows that there was none.
+    empty_git_objects(&old);
+    let work = CheckoutWorkCapture::begin(&f.config.sibling_snapshots_dir());
+    let metadata = fs::read(metadata_path(&kept)).unwrap();
+    f.resolve(&store, &f.key(&second, &second), &second_tree)
+        .unwrap();
+    assert!(work.events().is_empty(), "{:?}", work.events());
+    assert_eq!(fs::read(metadata_path(&kept)).unwrap(), metadata);
+    let changed = f
+        .resolve(&store, &f.key(&third, &third), &third_tree)
+        .unwrap();
+    assert_eq!(copies.lock().unwrap()[0].0, kept);
+    assert_eq!(
+        fs::read_to_string(changed.join("source")).unwrap(),
+        "three\n"
+    );
+    assert_eq!(mtime(&changed.join("kept")), old_time(1_100_000_000));
+    // Nobody checked the oldest one since the crash, so it wasn't passed on.
+    f.resolve(&store, &f.key(&first, &first), &first_tree)
+        .unwrap();
+    assert!(git_is_whole(&old));
+
+    // Without a mark, everything from before is checked.
+    f.config.boot_id_override = Some("boot-four".into());
+    let (mut store, copies) = copying_store();
+    store.passed_on = crate::clean_end::take(&state).unwrap();
+    empty_git_objects(&kept);
+    f.resolve(&store, &f.key(&second, &second), &second_tree)
+        .unwrap();
+    assert!(git_is_whole(&kept));
+    assert!(copies.lock().unwrap().is_empty());
+}
+
 #[test]
 fn javascript_failed_snapshot_reuses_warning_then_rebuilds_after_backoff() {
     let f = Fixture::new("snapshot-js-retry");

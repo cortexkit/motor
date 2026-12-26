@@ -301,6 +301,14 @@ pub async fn serve_tenant(runner: crate::Runner) -> io::Result<()> {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
                 _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
                     if job_runner.job_poweroff_ready() {
+                        let ending = job_runner.clone();
+                        let left = tokio::task::spawn_blocking(move || ending.leave_clean_end())
+                            .await
+                            .map_err(io::Error::other)
+                            .and_then(|left| left);
+                        if let Err(error) = left {
+                            tracing::warn!(%error, "the next job on this disk has to check it");
+                        }
                         end_job_vm("job")?;
                         return Ok::<(), io::Error>(());
                     }

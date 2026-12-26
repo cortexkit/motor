@@ -45,7 +45,9 @@ impl Disk for GuestDisk {
         check_tenant_stores(self.deadline)
     }
     fn cleanup(&mut self) -> io::Result<()> {
-        paths::prepare_disk_layout(Path::new("/tenant"), 0)?.clear_execution_history()
+        let layout = paths::prepare_disk_layout(Path::new("/tenant"), 0)?;
+        layout.forget_clean_end()?;
+        layout.clear_execution_history()
     }
 }
 

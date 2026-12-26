@@ -2255,6 +2255,18 @@ impl Runner {
         #[cfg(not(unix))]
         let persisted_drain = false;
         let hold = config.exclusive_hold();
+        #[cfg(any(target_os = "linux", test))]
+        let clean_end = config
+            .per_job
+            .then(|| crate::clean_end::take(&config.state_dir()))
+            .and_then(|taken| {
+                taken.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot take over what the last machine left on this disk; checking it anew");
+                    None
+                })
+            });
+        #[cfg(not(any(target_os = "linux", test)))]
+        let clean_end = None;
         let runner = Self {
             core: Arc::new(Core {
                 reserve_restore: Mutex::new(()),
@@ -2268,7 +2280,10 @@ impl Runner {
                 config,
                 backend,
                 trees,
-                snapshots: crate::sibling_snapshots::store::SnapshotStore::default(),
+                snapshots: crate::sibling_snapshots::store::SnapshotStore {
+                    passed_on: clean_end,
+                    ..Default::default()
+                },
                 inner: crate::state_lock::StateLock::new(Inner {
                     workspace_forked: None,
                     #[cfg(target_os = "linux")]
@@ -2996,6 +3011,20 @@ impl Runner {
                 events.is_terminal_stored(id) && events.reports_drain_ready(self.now())
             })
         })
+    }
+    /// The last thing a job's machine does before it ends: it passes on to the
+    /// next machine of this disk what it knows about it. Without this mark the
+    /// next one checks everything again.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn leave_clean_end(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if !self.core.config.source_seals.ids().is_empty() {
+            return Err(io::Error::other("source files are still sealed"));
+        }
+        match self.core.snapshots.period(&self.core.config) {
+            Some(period) => crate::clean_end::leave(&self.core.config.state_dir(), &period),
+            None => Ok(()),
+        }
     }
     pub(crate) fn tenant_idle(&self) -> bool {
         let inner = self.core.inner.lock().unwrap();

@@ -245,6 +245,12 @@ impl DiskLayout {
         self.runner.file.sync_all()
     }
 
+    /// A disk that needed a recovery is checked by the next job as if nothing
+    /// was known about it.
+    pub(super) fn forget_clean_end(&self) -> io::Result<()> {
+        crate::clean_end::forget(&self.runner.fd_path()).map(drop)
+    }
+
     fn remove_history(&self, path: &Path) -> io::Result<()> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
@@ -433,6 +439,17 @@ mod job_layout_tests {
         let root = scratch.join("tenant");
         fs::create_dir(&root).unwrap();
         (scratch, root)
+    }
+
+    #[test]
+    fn a_recovery_forgets_what_an_orderly_end_left() {
+        let (_scratch, root) = tenant_root("motor-recovery-clean-end");
+        let layout = prepare_disk_layout(&root, uid()).unwrap();
+        crate::clean_end::leave(layout.runner.path(), "period").unwrap();
+        // Starting a job's machine leaves it for the runner to take.
+        layout.clear_execution_history().unwrap();
+        layout.forget_clean_end().unwrap();
+        assert_eq!(crate::clean_end::take(layout.runner.path()).unwrap(), None);
     }
 
     #[test]

@@ -150,6 +150,27 @@ jobs' sandboxes. Tests: `isolated_job_cannot_access_runner_or_other_jobs` and
 `isolated_job_can_read_0640_shared_registry_crate_after_preparation` and
 `isolated_job_cannot_write_shared_registry`.
 
+3.2.1. Sibling snapshots stay on the checkout's disk for later jobs. A job sees
+them through read-only mounts, they belong to the runner's account, and the job
+account can only read them. After a crash their contents may be incomplete, so
+the first job that uses one checks it in full: its Git objects and every file.
+
+A job's own machine boots once per job. When such a machine ends in an orderly
+way, the runner first flushes the disk and then writes `clean-end.json` into its
+state directory, which no job can reach (3.1). The mark says that the snapshots
+the runner created or checked are whole. The next runner removes the mark,
+durably, before it prepares anything, and then uses those snapshots without the
+check. A sibling that changed starts as a copy of its previous version, so
+unchanged files keep their times and Cargo doesn't build them again. Without the
+mark, after a crash or after a recovery of the disk, snapshots are checked as
+described above. Tests:
+`snapshots_passed_on_by_an_orderly_end_are_neither_checked_nor_lost_as_predecessors`
+(`crates/motor-runner/src/sibling_snapshots/store_tests.rs`),
+`only_an_orderly_end_passes_the_period_of_the_snapshots_on`
+(`crates/motor-runner/src/tests/tenant_per_job.rs`),
+`a_recovery_forgets_what_an_orderly_end_left`
+(`crates/motor-runner/src/tenant_agent/paths.rs`).
+
 3.3. A job's files are created with umask `022`, whatever the runner's umask.
 Tests: `isolated_job_uses_022_umask_and_creates_755_directories_under_loose_parent`,
 `job_process_sets_022_umask_independently_of_daemon` (`platform.rs`).
