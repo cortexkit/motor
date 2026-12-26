@@ -58,15 +58,23 @@ async fn replies(waits: &crate::logging::Captured, count: usize) {
 
 #[tokio::test(start_paused = true)]
 async fn a_fifth_build_takes_the_copy_that_becomes_free_first() {
+    takes_freed_copy(serde_json::json!({"error":"no_capacity", "reason":"workspace_busy"})).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capacity_retry_can_change_booking_but_keeps_its_queue_key() {
+    takes_freed_copy(serde_json::json!({"error":"no_capacity"})).await;
+}
+
+async fn takes_freed_copy(refusal: serde_json::Value) {
     let _clock = HeldClock::new();
     let waits = crate::logging::Captured::default();
     let _logs = crate::logging::scoped(waits.clone());
     let h = Harness::new(Behavior::CompleteRun).await;
-    let busy = serde_json::json!({"error":"no_capacity", "reason":"workspace_busy"});
     h.lease_replies
         .lock()
         .unwrap()
-        .extend([(503, busy.clone(), "10"), (503, busy, "10")]);
+        .extend([(503, refusal.clone(), "10"), (503, refusal, "10")]);
     let (scratch, repo) = committed_repo();
     let ssh = Arc::new(NoSsh(AtomicUsize::new(0)));
     let motor = test_motor(h.config(), &scratch.0.join("state"), ssh).unwrap();
@@ -80,7 +88,13 @@ async fn a_fifth_build_takes_the_copy_that_becomes_free_first() {
     tokio::time::advance(Duration::from_secs(10)).await;
     replies(&waits, 2).await;
     end(&motor, running[2]);
-    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::advance(Duration::from_millis(9999)).await;
+    assert_eq!(
+        lease_bodies(&h).len(),
+        2,
+        "the new copy still waits for Retry-After"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(
         terminal_without_more_time(job).await.outcome,
         Outcome::Exit { code: 23 }

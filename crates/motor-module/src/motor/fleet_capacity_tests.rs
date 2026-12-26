@@ -734,8 +734,9 @@ async fn fleet_capacity_wait_takes_host_full_and_no_capacity_in_either_order() {
 /// A stale heartbeat grants eight jobs to a host that can admit only four.
 /// The four refused callers re-book, wait for fresh-lease capacity, and run on
 /// the second host. Each caller runs once, and each refused booking releases once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fleet_burst_over_one_heartbeat_waits_through_host_full_and_no_capacity() {
+    let _clock = HeldClock::new();
     let logs = crate::logging::Captured::default();
     let _logs = crate::logging::scoped(logs.clone());
     let h = Harness::new(Behavior::CompleteRun).await;
@@ -745,12 +746,16 @@ async fn fleet_burst_over_one_heartbeat_waits_through_host_full_and_no_capacity(
     *tenant(&h) = Some(model);
     h.run_gate.send_replace(false);
     let (scratch, repo) = committed_repo();
+    let (_other_scratch, other_repo) = committed_repo();
     let peer = Arc::new(NoSsh(AtomicUsize::new(0)));
     let motor = test_motor(config(&h), &scratch.0.join("state"), peer.clone()).unwrap();
     let mut ids = Vec::new();
     let mut jobs = Vec::new();
-    for _ in 0..8 {
-        let mut request = request(&repo);
+    // Keep each booking on its own copy. A fifth build of one checkout can
+    // legitimately change booking IDs when a running build frees another copy
+    // during Retry-After. The copy-choice tests cover that separate case.
+    for repo in [&repo, &other_repo].into_iter().cycle().take(8) {
+        let mut request = request(repo);
         request.weight_hint = Some(2);
         let stream = motor.run(request).unwrap();
         ids.push(stream.job_id);
@@ -770,6 +775,13 @@ async fn fleet_burst_over_one_heartbeat_waits_through_host_full_and_no_capacity(
             .map(|(job, _)| Uuid::parse_str(job).unwrap())
             .collect()
     });
+    until("all four refused bookings have been replaced", || {
+        surplus
+            .iter()
+            .all(|id| motor.hosted_state(*id).unwrap().runner_id(*id) != *id)
+    })
+    .await;
+    no_request_until(&h, 2000).await;
     until("fresh lease no_capacity for every refused caller", || {
         let answers = h.lease_answers.lock().unwrap();
         surplus.iter().all(|id| {
@@ -787,6 +799,7 @@ async fn fleet_burst_over_one_heartbeat_waits_through_host_full_and_no_capacity(
     .await;
     assert_eq!(h.runs.load(Ordering::SeqCst), 4, "refused jobs never ran");
     assert!(jobs.iter().all(|job| !job.is_finished()));
+    until_retry_wait(&logs, surplus.len()).await;
     h.run_gate.send_replace(true);
     until("the admitted jobs ended", || {
         tenant(&h).as_ref().unwrap().running() == 0
@@ -800,6 +813,11 @@ async fn fleet_burst_over_one_heartbeat_waits_through_host_full_and_no_capacity(
         .unwrap()
         .extend(std::iter::repeat_n(next.broker.clone(), surplus.len()));
     with_tenant(&h, TenantCapacity::heartbeat);
+    no_request_until(&h, 1000).await;
+    until("all eight jobs ended", || {
+        jobs.iter().all(|job| job.is_finished())
+    })
+    .await;
     for job in jobs {
         let (_, terminal) = job.await.unwrap();
         assert_eq!(terminal.outcome, Outcome::Exit { code: 23 });
@@ -842,6 +860,15 @@ async fn fleet_burst_over_one_heartbeat_waits_through_host_full_and_no_capacity(
     let frames = h.frames.lock().unwrap();
     let fresh_frames = next.frames.lock().unwrap();
     let bodies = lease_bodies(&h);
+    assert_eq!(
+        bodies
+            .iter()
+            .map(|body| body["workspace_key_hash"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        8,
+        "no two builds should compete for a checkout copy"
+    );
     for id in &ids {
         let state = motor.hosted_state(*id).unwrap();
         let fresh = state.runner_id(*id);
