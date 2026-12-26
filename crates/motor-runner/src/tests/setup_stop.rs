@@ -325,3 +325,59 @@ async fn an_overdue_preparation_withdraws_boat_readiness_and_tells_the_host() {
     until(|| runner.core.inner.lock().unwrap().starting.is_empty()).await;
     assert_eq!(overdue_reports(), [false]);
 }
+
+/// A machine that goes down while Git writes the checkout can't note that. The
+/// checkout therefore is marked the whole time, and the next runner starts it
+/// anew instead of refusing every later job for a lock file nobody owns.
+#[tokio::test]
+async fn a_checkout_whose_preparation_died_with_the_machine_is_started_anew() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    let marked = Arc::new(Mutex::new(Vec::new()));
+    let seen = marked.clone();
+    let checkout = PathBuf::from(&f.key);
+    let trees = Arc::new(Mutex::new(std::sync::Weak::<Core>::new()));
+    let core = trees.clone();
+    let path = checkout.clone();
+    config.long_work = Some(Arc::new(move |label| {
+        if label == "checkout_populated" {
+            let core = core.lock().unwrap().upgrade().unwrap();
+            seen.lock().unwrap().push(core.trees.is_interrupted(&path));
+        }
+    }));
+    let runner = Runner::open(config.clone()).unwrap();
+    *trees.lock().unwrap() = Arc::downgrade(&runner.core);
+    let (built, bytes) = f.run("echo warm > \"$CARGO_TARGET_DIR/output\"");
+    f.submit(&runner, &built, &bytes);
+    runner.tick().unwrap();
+    assert!(matches!(
+        terminal(&runner, built.job_id).await.outcome,
+        Outcome::Exit { code: 0 }
+    ));
+    assert_eq!(*marked.lock().unwrap(), [true]);
+    assert!(!runner.core.trees.is_interrupted(&checkout));
+
+    // What a preparation leaves that ends in the middle of `git checkout`.
+    runner.core.trees.mark_interrupted(&checkout).unwrap();
+    fs::write(checkout.join(".git/index.lock"), "").unwrap();
+    fs::remove_file(checkout.join(".git/HEAD")).unwrap();
+    until(|| runner.service_stop_blockers().is_empty()).await;
+    drop(runner);
+
+    let runner = reopen(config);
+    *trees.lock().unwrap() = Arc::downgrade(&runner.core);
+    let (next, bytes) = f.run(
+        "test ! -e .git/index.lock && git status --porcelain \
+         && test -f \"$CARGO_TARGET_DIR/output\"",
+    );
+    f.submit(&runner, &next, &bytes);
+    runner.tick().unwrap();
+    assert_eq!(
+        terminal(&runner, next.job_id).await.outcome,
+        Outcome::Exit { code: 0 },
+        "{}",
+        runner_diagnostics(&runner)
+    );
+    assert!(!runner.core.trees.is_interrupted(&checkout));
+}

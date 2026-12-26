@@ -319,9 +319,13 @@ checkout until its thread returns.
   doesn't end makes the preparation overdue. Tests:
   `a_stop_kills_a_command_that_ignores_sigterm_and_its_child`,
   `a_stop_ends_the_wait_for_a_lock_another_preparation_holds`.
-- **Reset.** A stopped step can leave the checkout half done. The runner marks it
-  and empties it before its next use, except for `target`, so the next build
-  stays warm.
+- **Reset.** A stopped step can leave the checkout half done, and so can a
+  machine that goes down. The runner therefore marks the checkout, durably,
+  before it changes anything in it, and removes the mark after its last change.
+  On a job's own machine it flushes the disk before that. A checkout that is
+  still marked when the next job needs it is emptied first, except for `target`,
+  so the next build stays warm. Test:
+  `a_checkout_whose_preparation_died_with_the_machine_is_started_anew`.
 - **Overdue.** A preparation that has not returned one minute after its stop may
   still write to the checkout. Its permits and its checkout stay taken, the job
   gets its refusal, and the runner refuses new and queued jobs with

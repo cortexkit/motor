@@ -4731,7 +4731,7 @@ impl Runner {
                         &tree_hash,
                         &r.base_commit,
                     )
-                    .and_then(|()| {
+                    .and_then(|_| {
                         crate::sibling_snapshots::freshness::prepare_siblings(
                             &self.core.config,
                             &self.core.snapshots,
@@ -4758,7 +4758,7 @@ impl Runner {
                         &tree_hash,
                         &r.base_commit,
                     )
-                    .map(|()| Vec::new()),
+                    .map(|_| Vec::new()),
             ),
         };
         #[cfg(target_os = "linux")]

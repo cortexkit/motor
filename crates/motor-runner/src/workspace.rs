@@ -1577,8 +1577,6 @@ impl Trees {
         #[cfg(test)]
         crate::test_cleanup::record_checkout_work("sync_workspace", path);
         let mirror = self.mirror(repository);
-        self.reset_interrupted(path)?;
-
         if !path.join(".git").exists() {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
@@ -1740,22 +1738,17 @@ impl Trees {
                 && self.tree_hash(path).ok().as_deref() == Some(s.tree_hash.as_str());
             if recorded.get(paths::sibling(s).caller.text()) != Some(&s.commit) || !checkout_matches
             {
-                // Only a checkout this job had to change can be left half
+                // Only a checkout this job has to change can be left half
                 // done. A matching one may be in use by another job.
+                let mut changes = self.change_checkout(path)?;
                 self.sync_workspace(
                     paths::sibling(s).caller.text(),
                     crate::caller_path::host(path),
                     &s.commit,
                     &s.tree_hash,
                     &caller_commit,
-                )
-                .inspect_err(|_| {
-                    if crate::setup_control::check().is_err() {
-                        if let Err(error) = self.mark_interrupted(path) {
-                            tracing::error!(checkout = %path.display(), %error, "cannot mark a sibling checkout whose preparation was stopped");
-                        }
-                    }
-                })?;
+                )?;
+                changes.usable = true;
                 if self.tree_hash(path)? != s.tree_hash {
                     return Err(invalid("sibling tree hash mismatch"));
                 }
@@ -1782,12 +1775,14 @@ impl Trees {
         Ok(())
     }
     /// Check out source and siblings, preserving an existing target directory.
+    /// The caller keeps the returned value until its own last change to the
+    /// checkout.
     /// New workspaces start with an empty target. Checkout runs without the
     /// engine state lock and the engine records the result afterwards.
     // The source repository, snapshot tree and caller commit have different
     // checkout roles; keep those inputs explicit beside the sibling snapshots.
     #[allow(clippy::too_many_arguments)]
-    pub fn populate(
+    pub(crate) fn populate(
         &self,
         key: paths::HostPath<'_>,
         root: &str,
@@ -1796,7 +1791,7 @@ impl Trees {
         recorded: &BTreeMap<String, String>,
         tree_hash: &str,
         caller_commit: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<reset::Changes<'_>> {
         self.siblings(key.as_path(), siblings, recorded)?;
         self.populate_main(key, root, commit, tree_hash, caller_commit)
     }
@@ -1811,8 +1806,9 @@ impl Trees {
         commit: &str,
         tree_hash: &str,
         caller_commit: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<reset::Changes<'_>> {
         let path = key.as_path();
+        let mut changes = self.change_checkout(path)?;
         self.sync_workspace(
             root,
             crate::caller_path::host(path),
@@ -1824,7 +1820,8 @@ impl Trees {
         if !target.exists() {
             fs::create_dir_all(&target)?;
         }
-        Ok(())
+        changes.usable = true;
+        Ok(changes)
     }
     /// Populate a workspace and record it in `catalog` in one step, for tests
     /// that exercise materialization directly.

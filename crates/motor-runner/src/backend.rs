@@ -743,7 +743,8 @@ impl Backend for HostBackend {
                 &r.snapshot_commit,
             )
         });
-        setup_step(
+        // Every step below may write to the checkout.
+        let mut changes = setup_step(
             "populate workspace",
             crate::setup_log::phase("populate workspace", || match &s.snapshots {
                 // Each sibling comes from its snapshot, mounted at the
@@ -767,6 +768,11 @@ impl Backend for HostBackend {
                 ),
             }),
         )?;
+        changes.flush = config.per_job;
+        #[cfg(test)]
+        if let Some(hook) = &config.long_work {
+            hook("checkout_populated");
+        }
         #[cfg(target_os = "linux")]
         if config.isolate_jobs {
             setup_step(

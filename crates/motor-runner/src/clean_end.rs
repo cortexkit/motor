@@ -65,7 +65,7 @@ pub(crate) fn leave(state: &Path, snapshots: &str) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn flush_disk(state: &Path) -> io::Result<()> {
+pub(crate) fn flush_disk(state: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let directory = fs::File::open(state)?;
     // SAFETY: the descriptor stays open for the call.
@@ -77,7 +77,7 @@ fn flush_disk(state: &Path) -> io::Result<()> {
 
 /// Only tests get here: job machines run Linux.
 #[cfg(not(target_os = "linux"))]
-fn flush_disk(state: &Path) -> io::Result<()> {
+pub(crate) fn flush_disk(state: &Path) -> io::Result<()> {
     crate::filesystem::sync_directory(state)
 }
 

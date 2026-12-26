@@ -3,14 +3,16 @@ use super::*;
 /// Where a checkout is cloned before its `.git` moves into the checkout.
 const CLONE_DIRECTORY: &str = ".motor-clone";
 
-/// Checkouts whose preparation was stopped. A killed step can leave a checkout
-/// in any state: a `.git` without its HEAD, a lock file nobody owns, half of
-/// `node_modules`. The next preparation therefore starts from an empty checkout
-/// and keeps only `target`. The steps that write there recover on their own,
-/// because a runner restart can interrupt them too, and without the build
+/// Checkouts whose preparation didn't come to an end. A killed step can leave a
+/// checkout in any state: a `.git` without its HEAD, a lock file nobody owns,
+/// half of `node_modules`. The next preparation therefore starts from an empty
+/// checkout and keeps only `target`. The steps that write there recover on their
+/// own, because a runner restart can interrupt them too, and without the build
 /// output the next build of the checkout would start cold.
 ///
-/// The marks are files in the runner's state, so they survive a restart.
+/// The marks are files in the runner's state. A checkout is marked before its
+/// first change and until its last one, so nobody has to notice that a machine
+/// or a runner went down in between.
 impl Trees {
     fn interrupted_mark(&self, checkout: &Path) -> PathBuf {
         self.state
@@ -21,11 +23,33 @@ impl Trees {
     pub(crate) fn mark_interrupted(&self, checkout: &Path) -> io::Result<()> {
         let mark = self.interrupted_mark(checkout);
         let directory = mark.parent().expect("marks have a directory");
-        fs::create_dir_all(directory)?;
+        if !directory.is_dir() {
+            fs::create_dir_all(directory)?;
+            crate::filesystem::sync_directory(&self.state)?;
+        }
         // The path is only there for a person who looks at the file.
         let mut file = fs::File::create(&mark)?;
         file.write_all(checkout.to_string_lossy().as_bytes())?;
-        file.sync_all()
+        file.sync_all()?;
+        // Without this the file can be missing after a power loss, although its
+        // contents were flushed.
+        crate::filesystem::sync_directory(directory)
+    }
+
+    /// Marks `checkout` before a preparation changes it, and resets it first if
+    /// an earlier one never finished. The mark goes with the returned value.
+    pub(super) fn change_checkout(&self, checkout: &Path) -> io::Result<Changes<'_>> {
+        if self.is_interrupted(checkout) {
+            self.reset_interrupted(checkout)?;
+        } else {
+            self.mark_interrupted(checkout)?;
+        }
+        Ok(Changes {
+            trees: self,
+            checkout: checkout.to_path_buf(),
+            usable: false,
+            flush: false,
+        })
     }
 
     pub(crate) fn is_interrupted(&self, checkout: &Path) -> bool {
@@ -43,11 +67,8 @@ impl Trees {
     }
 
     /// Empties a marked checkout except for `target`.
-    pub(super) fn reset_interrupted(&self, checkout: &Path) -> io::Result<()> {
-        if !self.is_interrupted(checkout) {
-            return Ok(());
-        }
-        tracing::info!(checkout = %checkout.display(), "resetting a checkout whose preparation was stopped");
+    fn reset_interrupted(&self, checkout: &Path) -> io::Result<()> {
+        tracing::info!(checkout = %checkout.display(), "resetting a checkout whose preparation didn't finish");
         match fs::read_dir(checkout) {
             Ok(entries) => {
                 for entry in entries {
@@ -67,8 +88,50 @@ impl Trees {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        // A stop from here on marks the checkout again.
-        fs::remove_file(self.interrupted_mark(checkout))
+        Ok(())
+    }
+}
+
+/// A checkout that is being changed and is marked for that time.
+pub(crate) struct Changes<'a> {
+    trees: &'a Trees,
+    checkout: PathBuf,
+    /// The checkout holds the requested files, so the next preparation can
+    /// continue from it even if a later step fails.
+    pub(super) usable: bool,
+    /// Write everything to disk before the mark goes. Without it, files that
+    /// only the memory of a machine held are lost with that machine.
+    pub(crate) flush: bool,
+}
+
+impl Drop for Changes<'_> {
+    fn drop(&mut self) {
+        // A stopped step can have left anything, and so can one that panicked.
+        if !self.usable || std::thread::panicking() || crate::setup_control::check().is_err() {
+            return;
+        }
+        let removed = self.flushed().and_then(|()| {
+            match fs::remove_file(self.trees.interrupted_mark(&self.checkout)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        });
+        if let Err(error) = removed {
+            tracing::warn!(checkout = %self.checkout.display(), %error, "cannot take the mark off a prepared checkout; its next preparation starts anew");
+        }
+    }
+}
+
+impl Changes<'_> {
+    fn flushed(&self) -> io::Result<()> {
+        if !self.flush {
+            return Ok(());
+        }
+        #[cfg(any(target_os = "linux", test))]
+        crate::setup_log::timed("flush disk", || {
+            crate::clean_end::flush_disk(&self.trees.state)
+        })?;
+        Ok(())
     }
 }
 
