@@ -18,8 +18,8 @@ fn whole_ms(duration: Duration) -> u64 {
 /// How often the store gets what the job has spent.
 const SAVE_EVERY: Duration = Duration::from_secs(3 * 60);
 
-/// More than two calls of [`QueueBudget::tick`] are ever apart in a computer that
-/// is awake: a request, a pause, and the attempts to reach a granted server.
+/// Allow time for a request, backoff and connection attempts. A longer gap
+/// can include sleep, which we can't measure across a process restart.
 const LONGEST_ROUND: Duration = Duration::from_secs(10 * 60);
 
 /// The budget of a job while it is being placed. One of these goes through all
@@ -117,17 +117,18 @@ impl QueueBudget {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedBudget {
     spent_ms: u64,
-    /// The wall clock at this save if the clock ran, so that the time in which
-    /// ck-motor is stopped counts too. None while it stands still.
+    /// The wall clock at this save if the queue clock was running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     running_since_ms: Option<u64>,
 }
 
 impl SavedBudget {
     pub(crate) fn left_ms(self, limit_s: u64, now_ms: u64) -> u64 {
-        let running = self
-            .running_since_ms
-            .map_or(0, |since| now_ms.saturating_sub(since));
+        // The computer may restart before the first tick after waking. Use
+        // the same bound as the live clock, not the whole night since the save.
+        let running = self.running_since_ms.map_or(0, |since| {
+            now_ms.saturating_sub(since).min(whole_ms(LONGEST_ROUND))
+        });
         limit_s
             .saturating_mul(1000)
             .saturating_sub(self.spent_ms.saturating_add(running))
@@ -172,10 +173,13 @@ mod tests {
             10 * HOUR * 1000 - 60_000
         );
 
-        // A clock that goes on in a sleeping computer.
+        // A restart before the next tick must give the same answer as a live
+        // clock that goes on in a sleeping computer.
+        let after_restart = saved.left_ms(12 * HOUR, since + 13 * HOUR * 1000);
         tokio::time::advance(Duration::from_secs(13 * HOUR)).await;
         assert!(budget.tick().is_some());
         assert_eq!(budget.left_s(), 10 * HOUR - 600);
+        assert_eq!(after_restart, budget.left_s() * 1000);
         assert_eq!(
             budget.deadline(),
             Instant::now() + Duration::from_secs(10 * HOUR - 600)

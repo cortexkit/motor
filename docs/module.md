@@ -337,8 +337,8 @@ A job's explicit `queue_wait_limit_s` always wins, for gate jobs (direct runs,
 job's execution timeout. The execution timeout limits the command, not the
 wait for it to start. The line goes by age, so a job that is refused and
 submitted again starts at its end. The resolved budget is stored per job and reused after
-restart, with what the job has really waited. A computer's sleep doesn't count as
-waiting, with or without a restart ([scheduling.md](scheduling.md#queue-wait)). Tests: `ordinary_two_vcpu_linux_job_defaults_to_twelve_hours`,
+restart. A gap between checks, including a restart, costs at most ten minutes
+of waiting time ([scheduling.md](scheduling.md#queue-wait)). Tests: `ordinary_two_vcpu_linux_job_defaults_to_twelve_hours`,
 `queue_budget_gate_uses_explicit_limit_else_twelve_hours`.
 
 The module does not take runner endpoints in its settings; job placement comes

@@ -194,11 +194,11 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   for an expired wait in a machine's queue.
 - The limit covers all waits for capacity together. `ck-motor` stores what a job
   has spent whenever its clock starts or stops, and every three minutes while it
-  runs, so another booking or a restart of `ck-motor` continues it. A computer's
-  sleep doesn't count as waiting: after a restart only what is stored and the time
-  since then count, and while `ck-motor` runs, a gap of more than ten minutes
-  between two requests counts as ten. The time in which `ck-motor` is stopped
-  counts, also if the computer sleeps in it. The clock stands still while the broker reports a
+  runs, so another booking or a restart of `ck-motor` continues it. The interval
+  since the last save counts for at most ten minutes. This also applies if the
+  computer sleeps and restarts before the next check. A job from an older client
+  without a saved budget counts the full time since submission on restart.
+  The clock stands still while the broker reports a
   busy checkout, and stops when a server is granted. That server gets only the
   seconds that are left, also when there are none: then the job starts only if it
   can start at once. `ck motor list` shows the same end, and none while the clock
