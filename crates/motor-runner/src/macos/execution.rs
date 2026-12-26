@@ -438,7 +438,14 @@ pub(super) fn capture_completion(
     staged: &Staged,
     build_disk_released: bool,
 ) -> bool {
-    if let Err(error) = config.macos_runtime.stop(&config.state_root, entry) {
+    let stopped = if entry.command_ended.load(Ordering::Acquire) {
+        config
+            .macos_runtime
+            .stop_after_job(&config.state_root, entry)
+    } else {
+        config.macos_runtime.stop(&config.state_root, entry)
+    };
+    if let Err(error) = stopped {
         entry.failed.store(true, Ordering::Release);
         tracing::warn!(%error, "macOS VM stop failed; retaining command outcome and resource ownership");
     }

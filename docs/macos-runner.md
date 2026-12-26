@@ -780,7 +780,10 @@ vnode match remains mandatory. `service_identity_requires_exactly_one_inspectabl
 and `incomplete_and_denied_libproc_lists_fail_closed` check the fail-closed rules.
 
 Cleanup closes the gate and allows the helper 600 ms to stop gracefully before
-SIGKILL escalation; the overall stop/proof polling budget is 1.4 s. It then calls
+SIGKILL escalation; the overall stop/proof polling budget is 1.4 s. After a
+command that ended by itself, returned files and the build disk depend on a
+proven stop, so the whole budget is 15 s there; a cancel cuts it back to the
+short limits. The runner logs how long each stop took. It then calls
 `process::release_proven` until the stop
 bound expires. It requires both that the recorded service PID/start identity is
 no longer alive and that no inspectable same-UID process holds the clone boot

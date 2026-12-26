@@ -81,6 +81,7 @@ fn new_runtime(host: Arc<Fake>) -> Arc<Runtime> {
         runner_lock: Mutex::default(),
         grace: Duration::from_millis(30),
         stop_timeout: Duration::from_millis(120),
+        orderly_timeout: Duration::from_secs(60),
     })
 }
 #[cfg(target_os = "linux")]
@@ -735,6 +736,41 @@ fn record_precedes_first_resource_and_recovery_removes_only_derived_paths() {
     }
 }
 #[test]
+fn slow_stop_after_a_finished_job_is_waited_for_until_a_cancel() {
+    for cancelled in [false, true] {
+        let scratch = ScratchDir::new("macos-orderly-stop");
+        let root = scratch.join("state");
+        let host = Arc::new(Fake::default());
+        let runtime = new_runtime(host.clone());
+        let entry = begin(&runtime, &root, 0);
+        make_paths(&entry);
+        boot(&runtime, &host, &root, &entry, 100);
+        host.disk_held.store(true, Ordering::Release);
+        let error = runtime.stop(&root, &entry).unwrap_err().to_string();
+        assert!(error.contains("unproven"), "{error}");
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| runtime.stop_after_job(&root, &entry));
+            // Well past the limit the stop above ran into.
+            std::thread::sleep(runtime.stop_timeout * 4);
+            assert!(!stop.is_finished());
+            if cancelled {
+                entry.cancel_job(true);
+            } else {
+                host.disk_held.store(false, Ordering::Release);
+            }
+            assert_eq!(stop.join().unwrap().is_err(), cancelled);
+        });
+        assert!(started.elapsed() < runtime.orderly_timeout / 2);
+        assert_eq!(
+            entry.owned.lock().unwrap().record.stop_proven,
+            !cancelled,
+            "only a proven stop lets the returned files be read"
+        );
+    }
+}
+
+#[test]
 fn stop_failure_retains_record_slot_and_degraded_across_restart() {
     {
         let scratch = ScratchDir::new("macos-cleanup-failure");
@@ -1323,6 +1359,7 @@ fn helper_gets_gate_eof_grace_before_sigkill_escalation() {
             runner_lock: Mutex::default(),
             grace: Duration::from_millis(100),
             stop_timeout: Duration::from_secs(1),
+            orderly_timeout: Duration::from_secs(1),
         };
         let runtime = &mut value;
         let entry = begin(runtime, &root, 0);

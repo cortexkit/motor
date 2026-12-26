@@ -410,8 +410,12 @@ pub(crate) struct Runtime {
     #[cfg(test)]
     pub(super) workspace_reads: Mutex<Vec<(Uuid, &'static str)>>,
     runner_lock: Mutex<Option<ScopedLock>>,
+    /// How long the helper may take to stop the VM before it is killed.
     grace: Duration,
+    /// The limit for the whole stop, including the proof that it worked.
     stop_timeout: Duration,
+    /// Replaces `stop_timeout` for a job that ended by itself.
+    orderly_timeout: Duration,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -426,6 +430,7 @@ impl Default for Runtime {
             runner_lock: Mutex::default(),
             grace: Duration::from_millis(600),
             stop_timeout: Duration::from_millis(1400),
+            orderly_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -639,12 +644,40 @@ impl Runtime {
             .any(|s| s.owned && !recorded.contains(&s.identity)))
     }
     pub(super) fn stop(&self, root: &Path, entry: &Entry) -> io::Result<()> {
-        let started = Instant::now();
-        let record = {
-            let mut owned = entry.owned.lock().unwrap();
+        self.stop_logged(root, entry, false)
+    }
+    /// Stops the VM of a job whose command ended. Its returned files and build
+    /// disk are lost unless the stop is proven, and a busy host can take longer
+    /// than the short limit, so this waits longer. A cancel ends that patience.
+    pub(super) fn stop_after_job(&self, root: &Path, entry: &Entry) -> io::Result<()> {
+        self.stop_logged(root, entry, true)
+    }
+    fn stop_logged(&self, root: &Path, entry: &Entry, orderly: bool) -> io::Result<()> {
+        let id = {
+            let owned = entry.owned.lock().unwrap();
             if owned.record.stop_proven && owned.record.proof_version == RELEASE_PROOF_VERSION {
                 return Ok(());
             }
+            owned.record.id
+        };
+        let started = Instant::now();
+        let result = self.stop_within(root, entry, orderly);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &result {
+            Ok(()) => tracing::info!(job_id = %id, orderly, elapsed_ms, "macOS VM stopped"),
+            Err(error) => {
+                tracing::warn!(job_id = %id, orderly, elapsed_ms, %error, "macOS VM stop not proven")
+            }
+        }
+        result
+    }
+    fn stop_within(&self, root: &Path, entry: &Entry, orderly: bool) -> io::Result<()> {
+        let started = Instant::now();
+        let patient = || orderly && !entry.cancel.0.load(Ordering::Acquire);
+        // Time kept back from the helper's grace to kill it and check the disks.
+        let proof_time = self.stop_timeout.saturating_sub(self.grace);
+        let record = {
+            let mut owned = entry.owned.lock().unwrap();
             owned.record.stop_proven = false;
             if let Some(helper) = owned.helper.as_mut() {
                 helper.close_gate();
@@ -667,9 +700,17 @@ impl Runtime {
         let step = |name: &'static str| {
             move |e: io::Error| io::Error::new(e.kind(), format!("{name}: {e}"))
         };
-        while helper_alive().map_err(step("helper liveness"))? && started.elapsed() < self.grace {
+        while helper_alive().map_err(step("helper liveness"))?
+            && started.elapsed()
+                < if patient() {
+                    self.orderly_timeout.saturating_sub(proof_time)
+                } else {
+                    self.grace
+                }
+        {
             std::thread::park_timeout(Duration::from_millis(5));
         }
+        let mut proving = Instant::now();
         if helper_alive().map_err(step("helper liveness"))? {
             let mut owned = entry.owned.lock().unwrap();
             if let Some(helper) = owned.helper.as_mut() {
@@ -709,7 +750,12 @@ impl Runtime {
                     break;
                 }
             }
-            if started.elapsed() >= self.stop_timeout {
+            if patient() {
+                proving = Instant::now();
+                if started.elapsed() >= self.orderly_timeout {
+                    return Err(invalid("macOS VM stop or disk release is unproven"));
+                }
+            } else if started.elapsed() >= self.stop_timeout && proving.elapsed() >= proof_time {
                 return Err(invalid("macOS VM stop or disk release is unproven"));
             }
             std::thread::park_timeout(Duration::from_millis(5));
