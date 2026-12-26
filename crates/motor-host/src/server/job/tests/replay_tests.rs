@@ -2195,7 +2195,7 @@ fn a_finally_refused_usage_report_starts_the_retention_of_its_job() {
         assert_eq!(finished, ends, "{status} {reply}");
         let restarted = reopen(&runtime, fake, storage);
         let mut host = restarted.host.lock().unwrap();
-        assert_eq!(host.snapshot.outbox.iter().any(|r| *r == request), !ends);
+        assert_eq!(host.snapshot.outbox.contains(&request), !ends);
         let execution = &host.snapshot.per_job.executions[JOB];
         assert_eq!(execution.usage_accepted_at_ms, None);
         assert_eq!(

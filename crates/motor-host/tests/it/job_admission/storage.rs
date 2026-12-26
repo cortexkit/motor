@@ -453,9 +453,12 @@ fn storage_check_leaves_the_records_of_idle_disks_alone() {
         .map_err(|e| e.error)
         .unwrap();
     assert!(matches!(check, StorageCheck::Available { .. }));
-    assert_eq!(*storage.usage_probes.lock().unwrap(), [active.clone()]);
+    assert_eq!(
+        *storage.usage_probes.lock().unwrap(),
+        std::slice::from_ref(&active)
+    );
     // A changed record is a copy that the next save compares and may write.
-    assert_eq!(changed(&next), [active.clone()]);
+    assert_eq!(changed(&next), std::slice::from_ref(&active));
     let growth = |next: &motor_host::state::Snapshot, id: &str| {
         next.per_job.disks[id]
             .storage
