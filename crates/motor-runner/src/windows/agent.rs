@@ -147,9 +147,13 @@ impl Runtime {
         }
     }
     pub(crate) fn reconcile_terminal(&self, terminal: &std::collections::BTreeSet<Uuid>) {
+        let mut jobs = self.jobs.lock().unwrap();
+        // A cancel before preparation leaves an entry that no setup ever took
+        // over. Every setup and VM holds its own reference to its entry.
+        jobs.retain(|id, control| !terminal.contains(id) || Arc::strong_count(control) > 1);
         // A terminal record need not have a process identity: setup can still
         // own a VM while waiting for the guest or for the execution gate.
-        for (id, control) in self.jobs.lock().unwrap().iter() {
+        for (id, control) in jobs.iter() {
             if terminal.contains(id) && !control.done.load(Ordering::Acquire) {
                 tracing::warn!(job_id = %id, "reconciling Windows VM owned by terminal job");
                 if let Some(reason) = self.slot_owners.lock().unwrap().get_mut(id) {
@@ -1289,6 +1293,29 @@ mod tests {
             result.unwrap_err().to_string(),
             "Windows setup cancelled after Hyper-V Prepare"
         );
+    }
+
+    #[test]
+    fn a_job_cancelled_before_its_setup_is_forgotten_once_it_is_terminal() {
+        let runtime = Runtime::default();
+        let (cancelled, running) = (Uuid::now_v7(), Uuid::now_v7());
+        runtime.abort_setup(cancelled);
+        let owner = runtime
+            .jobs
+            .lock()
+            .unwrap()
+            .entry(running)
+            .or_default()
+            .clone();
+        // Until the job has ended, a setup that starts late must see the cancel.
+        runtime.reconcile_terminal(&Default::default());
+        assert!(runtime.setup_aborted(cancelled));
+        runtime.reconcile_terminal(&[cancelled, running].into());
+        assert_eq!(
+            runtime.jobs.lock().unwrap().keys().collect::<Vec<_>>(),
+            [&running]
+        );
+        assert!(owner.abandoned.load(Ordering::Acquire));
     }
 
     #[test]
