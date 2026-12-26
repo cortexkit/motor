@@ -636,6 +636,8 @@ pub(crate) enum Error {
     NotGranted,
     Budget,
     NoCredit,
+    /// A fresh lease was issued this many minutes ahead of this computer's clock.
+    ClockBehind(u64),
     Platform {
         reason: Option<RequestField>,
         max_vcpus: Option<u64>,
@@ -772,6 +774,7 @@ impl Error {
             Self::NotGranted => "hosted_not_granted",
             Self::Budget => "hosted_budget_exhausted",
             Self::NoCredit => "hosted_no_credit",
+            Self::ClockBehind(_) => "hosted_clock_behind",
             Self::Platform { .. } => "hosted_platform_unsupported",
             Self::AccountNotFound => "hosted_account_not_found",
             Self::AccountAuthRequired => "hosted_account_auth_required",
@@ -789,6 +792,7 @@ impl Error {
             Self::Vault(_) => RefusalReason::Unreachable,
             Self::Auth
             | Self::AttachAuth
+            | Self::ClockBehind(_)
             | Self::Expired
             | Self::Spki
             | Self::SshKey
@@ -842,6 +846,12 @@ impl Error {
         } else if self == Self::NoCredit {
             format!(
                 "{}: this account's CortexKit credit is used up, so it can't start new builds until it has credit again",
+                self.code()
+            )
+        } else if let Self::ClockBehind(minutes) = self {
+            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            format!(
+                "{}: this computer's clock is about {minutes} {unit} behind; set it to the right time, then start the job again",
                 self.code()
             )
         } else if self == Self::BoatHostFull {

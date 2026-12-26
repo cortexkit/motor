@@ -65,19 +65,28 @@ impl ProjectOrder {
 /// keeps this job waiting, not a lack of servers. It holds only until the
 /// broker's next answer.
 #[derive(Clone, Copy)]
-pub(super) struct AccountLimit {
-    max_vcpus: u64,
-    max_mem_mib: u64,
-    used_vcpus: u64,
-    used_mem_mib: u64,
+pub(super) enum AccountLimit {
+    /// The account's builds take up as much as they may at once.
+    Room {
+        max_vcpus: u64,
+        max_mem_mib: u64,
+        used_vcpus: u64,
+        used_mem_mib: u64,
+    },
+    /// What is left of the build budget is set aside for the account's other
+    /// builds. Each gives back what it didn't need when it ends.
+    BudgetReserved,
 }
 
 impl AccountLimit {
     /// `None` when the job waits for another reason, or when a number is
     /// missing: the wait then reads as an ordinary wait for capacity.
     pub(super) fn from_refusal(reply: &Value) -> Option<Self> {
+        if reply["reason"] == "budget_reserved" {
+            return Some(Self::BudgetReserved);
+        }
         let limit = (reply["reason"] == "account_limit").then(|| &reply["account_limit"])?;
-        Some(Self {
+        Some(Self::Room {
             max_vcpus: limit["max_vcpus"].as_u64()?,
             max_mem_mib: limit["max_mem_mib"].as_u64()?,
             used_vcpus: limit["used_vcpus"].as_u64()?,
@@ -86,13 +95,23 @@ impl AccountLimit {
     }
 
     pub(super) fn text(self) -> String {
-        format!(
-            "this account may use {} vCPUs and {} GiB at once, and {} and {} are taken",
-            self.max_vcpus,
-            self.max_mem_mib / 1024,
-            self.used_vcpus,
-            self.used_mem_mib.div_ceil(1024),
-        )
+        match self {
+            Self::Room {
+                max_vcpus,
+                max_mem_mib,
+                used_vcpus,
+                used_mem_mib,
+            } => format!(
+                "this account may use {max_vcpus} vCPUs and {} GiB at once, and {used_vcpus} and {} are taken",
+                max_mem_mib / 1024,
+                used_mem_mib.div_ceil(1024),
+            ),
+            Self::BudgetReserved => {
+                "this account's other jobs have reserved the rest of its build budget; \
+                 this one starts when they end"
+                    .into()
+            }
+        }
     }
 }
 

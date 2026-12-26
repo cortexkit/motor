@@ -109,7 +109,12 @@ pub(super) fn claims(
     .find_map(|(field, failed)| failed.then_some(field));
     if let Some(field) = failed {
         tracing::info!(job_id = %id, field, "hosted lease claims mismatch");
-        return Err(Error::Auth);
+        // Signing in again wouldn't help against a wrong clock, so it's named.
+        return Err(if field == "iat" {
+            Error::ClockBehind((claims.iat - now + 30) / 60)
+        } else {
+            Error::Auth
+        });
     }
     Ok(claims)
 }
@@ -117,6 +122,42 @@ pub(super) fn claims(
 #[cfg(test)]
 mod workspace_claim_tests {
     use super::*;
+
+    #[test]
+    fn a_clock_that_is_behind_is_named() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../motor-lease/contracts/cloud/job-tokens-workspace.json"
+        ))
+        .unwrap();
+        let requester = SigningKey::from_bytes(&std::array::from_fn(|i| 32 + i as u8));
+        let mut c: Claims =
+            serde_json::from_str(fixture["tokens"]["run"]["claims"].as_str().unwrap()).unwrap();
+        let id = Uuid::parse_str(&c.jti).unwrap();
+        let mut check = |behind_s: u64| {
+            c.iat = now_s() + behind_s;
+            c.exp = c.iat + 300;
+            let lease = LeaseResponse {
+                lease_id: id.to_string(),
+                job_id: id.to_string(),
+                placement: c.placement.clone(),
+                endpoint: "unused".into(),
+                endpoint_spki_sha256: String::new(),
+                job_token: motor_lease::sign_token(&c, "test", &requester).unwrap(),
+                token_expires_at_ms: c.exp * 1000,
+                max_s: c.max_s,
+                reserved_vcpu_ms: 0,
+            };
+            claims(id, &lease, &requester, Purpose::Run)
+        };
+        assert!(check(30).is_ok());
+        let error = check(600).err().unwrap();
+        assert_eq!(error, Error::ClockBehind(10));
+        assert_eq!(
+            error.detail(),
+            "hosted_clock_behind: this computer's clock is about 10 minutes behind; \
+             set it to the right time, then start the job again"
+        );
+    }
 
     #[test]
     fn hosted_claims_accept_optional_workspace_hash_and_refuse_malformed_hash() {

@@ -115,6 +115,17 @@ fn a_wait_for_the_accounts_own_limit_says_so() {
         Some("a free Linux server (the broker has no free capacity)")
     );
 
+    let reserved = hint(&serde_json::json!({
+        "error": "no_capacity", "reason": "budget_reserved"
+    }));
+    assert_eq!(
+        reserved.special_wait().as_deref(),
+        Some(
+            "waiting for a server; this account's other jobs have reserved the rest of its \
+             build budget; this one starts when they end"
+        )
+    );
+
     let body = reply("lease_too_large");
     let too_large = |reason| {
         Error::NoHostFits(
