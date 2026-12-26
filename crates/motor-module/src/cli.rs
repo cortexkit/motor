@@ -2112,7 +2112,7 @@ impl SubcClient {
     async fn connect_for_attach(workspace: &Path) -> Result<Self, SubmitError> {
         let consumer = SubcConsumer::connect_default(ConsumerOptions::default())
             .await
-            .map_err(|e| SubmitError::Unknown(format!("connect to the subc daemon: {e}")))?;
+            .map_err(|e| SubmitError::Unknown(format!("connect to the CortexKit service: {e}")))?;
         Ok(Self::with_consumer(workspace, consumer))
     }
 

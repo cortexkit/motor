@@ -509,12 +509,12 @@ Exit status 0 means the list was printed, also when it is empty; 200 means Remot
 For Remote Builds' own health report, run `ck health motor`. The report never contacts a server when you ask for it: Remote Builds checks in the background every 15 seconds, and the report shows the latest result. A typical line looks like this:
 
 ```text
-my-laptop: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: available (requests accepted); macos: available (requests accepted)
+my-laptop: CortexKit service running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: available (requests accepted); macos: available (requests accepted)
 ```
 
 It reports:
 
-- **Daemon:** whether the module is running and connected to the CortexKit service.
+- **CortexKit service:** whether the module is running and connected to it. In the report's JSON it is called `daemon`.
 - **Broker:** whether CortexKit's broker answers this computer.
 - **Sign-in:** whether your CortexKit account is signed in on this computer.
 - **Each platform** (`linux`, `windows`, `macos`): `available`, `busy` (jobs are waiting for a machine) or `unavailable`, with a reason. On every platform, "available (requests accepted)" means the broker accepts this computer's CortexKit account credentials. It does not mean the account is eligible for that platform or that capacity is available. A current placement or capacity wait from this computer makes that platform busy.

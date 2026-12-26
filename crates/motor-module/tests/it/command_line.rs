@@ -146,6 +146,10 @@ async fn help_walks_every_command_path_without_contacting_the_daemon() {
                     ));
                     continue;
                 }
+                assert!(
+                    !stdout.contains("daemon"),
+                    "{args:?}: customers read about \"the CortexKit service\""
+                );
                 for option in options.iter().copied().chain(["-h, --help"]) {
                     assert!(
                         stdout.lines().any(|line| line.starts_with("  ")

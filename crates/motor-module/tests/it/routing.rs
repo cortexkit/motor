@@ -490,7 +490,7 @@ async fn health_sampler_skips_direct_runner_sampling() {
     handler.shutdown().await;
     assert_eq!(report.status, subc_client_rs::HealthStatus::Ok);
     let detail = report.detail.unwrap();
-    assert!(detail.contains("daemon running"), "{detail}");
+    assert!(detail.contains("CortexKit service running"), "{detail}");
     assert!(detail.contains("windows: unavailable"), "{detail}");
     assert!(
         !detail.contains("unreachable") && !detail.contains("stale"),

@@ -268,7 +268,7 @@ fn hosted_text_names_machine_once_and_reports_local_windows_counts() {
         json!({"running": 4, "waiting_for_capacity": 5, "unknown": 6});
     let report = cache.report(now);
     assert_eq!(report.detail.unwrap(), format!(
-        "{}: daemon running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: busy, 4 running, 5 waiting for capacity, 6 job states not confirmed; ck motor attach JOB_ID --status; macos: available (requests accepted)",
+        "{}: CortexKit service running; broker ok; sign-in: signed in; linux: available (requests accepted); windows: busy, 4 running, 5 waiting for capacity, 6 job states not confirmed; ck motor attach JOB_ID --status; macos: available (requests accepted)",
         machine_name(),
     ));
     let metrics = report.metrics.unwrap();
@@ -290,7 +290,7 @@ fn hosted_busy_text_only_includes_nonzero_counts() {
             json!({"running": running, "waiting_for_capacity": waiting, "unknown": 0});
         let report = cache.report(now);
         assert_eq!(report.detail.unwrap(), format!(
-            "{}: daemon running; broker ok; sign-in: signed in; linux: {expected}; windows: available (requests accepted); macos: available (requests accepted)",
+            "{}: CortexKit service running; broker ok; sign-in: signed in; linux: {expected}; windows: available (requests accepted); macos: available (requests accepted)",
             machine_name(),
         ));
         assert_eq!(
@@ -326,7 +326,7 @@ fn unavailable_connection_text_omits_job_counts_without_hiding_metrics() {
     cache.account.as_mut().unwrap()["broker"] = json!("unavailable");
     let report = cache.report(now);
     assert_eq!(report.detail.unwrap(), format!(
-        "{}: daemon running; broker unavailable; sign-in: signed in; linux: unavailable (broker connection not confirmed; check network and retry); windows: unavailable (broker connection not confirmed; check network and retry); macos: unavailable (broker connection not confirmed; check network and retry)",
+        "{}: CortexKit service running; broker unavailable; sign-in: signed in; linux: unavailable (broker connection not confirmed; check network and retry); windows: unavailable (broker connection not confirmed; check network and retry); macos: unavailable (broker connection not confirmed; check network and retry)",
         machine_name(),
     ));
     assert_eq!(
@@ -364,7 +364,7 @@ fn failing_detail_leads_with_reason_before_caller_facing_summary() {
     let detail = report.detail.unwrap();
     assert!(
         detail.starts_with(&format!(
-            "module_not_initialized; {}: daemon running;",
+            "module_not_initialized; {}: CortexKit service running;",
             machine_name(),
         )),
         "{detail}"

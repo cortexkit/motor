@@ -98,7 +98,7 @@ fn execute(command: Command, args: &[String]) -> Result<u8, Box<dyn std::error::
             }
             if launch.dev_config_path.as_deref() == Some(user_file.as_path()) {
                 return Ok(command
-                    .usage_error("--dev-config must not name the daemon-managed settings file"));
+                    .usage_error("--dev-config must not name the settings file that the CortexKit service manages"));
             }
             serve(launch, user_file)?;
             Ok(0)
@@ -187,7 +187,7 @@ fn validate_config_path(
     }
     if let Some(path) = path.filter(|path| *path != user_file) {
         return Err(io::Error::other(format!(
-            "--config names {}, but the daemon-managed settings file is {}",
+            "--config names {}, but the CortexKit service manages the settings file {}",
             path.display(),
             user_file.display(),
         )));

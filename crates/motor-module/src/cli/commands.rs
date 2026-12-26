@@ -217,13 +217,13 @@ const COMMANDS: &[Spec] = &[
     },
     Spec {
         options: &[
-            value(O::Subc, "--subc", "FILE", "start the module with this daemon connection file"),
-            value(O::Config, "--config", "FILE", "check the daemon-managed settings path for rollback compatibility"),
+            value(O::Subc, "--subc", "FILE", "start the module with this connection file of the CortexKit service"),
+            value(O::Config, "--config", "FILE", "check the path of the settings file that the CortexKit service manages, for rollback compatibility"),
             value(O::DevConfig, "--dev-config", "FILE", "load a separate development configuration"),
             PRINT_MANIFEST,
         ],
         json: Json::Use("use --print-manifest to print the module manifest as JSON"),
-        ..Spec::new(Command::Launch, "--subc", "FILE [--config FILE] [--dev-config FILE]", "Launch the module under the daemon.")
+        ..Spec::new(Command::Launch, "--subc", "FILE [--config FILE] [--dev-config FILE]", "Launch the module under the CortexKit service.")
     },
     Spec {
         json: Json::Unchanged,
@@ -235,8 +235,8 @@ const COMMANDS: &[Spec] = &[
     },
     Spec::new(Command::Version, "--version", "", "Print the version and build commit."),
     Spec::new(Command::Domain, "--ck-domain", "", "Print the command description for the ck launcher."),
-    Spec::new(Command::CheckSettings, "--check-settings", "FILE", "Validate a candidate settings file without contacting the daemon."),
-    Spec::new(Command::Doctor, "doctor", "manifest|check|fix", "Check the local job store and disk space without contacting the daemon."),
+    Spec::new(Command::CheckSettings, "--check-settings", "FILE", "Validate a candidate settings file without contacting the CortexKit service."),
+    Spec::new(Command::Doctor, "doctor", "manifest|check|fix", "Check the local job store and disk space without contacting the CortexKit service."),
     Spec {
         options: &[value(O::Root, "--root", "STORE_DIR", "directory containing the existing store and journal")],
         ..Spec::new(Command::StoreCheckpoint, "store-checkpoint", "--root STORE_DIR", "Export a compatible checkpoint from an offline store.")
@@ -270,7 +270,7 @@ impl Command {
         if self == Self::Top {
             for (heading, motor) in [
                 ("Commands", true),
-                ("For the ck daemon and operators", false),
+                ("For the CortexKit service and operators", false),
             ] {
                 let _ = writeln!(help, "\n{heading}:");
                 for entry in COMMANDS.iter().filter(|entry| {

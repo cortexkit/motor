@@ -1293,7 +1293,7 @@ impl ModuleHandler for Handler {
     }
 
     async fn config_files(&self) {
-        self.startup_failed("daemon too old for managed settings".into());
+        self.startup_failed("the CortexKit service is too old for managed settings".into());
     }
 
     async fn on_config_state(&self, state: ConfigState) {
@@ -1379,7 +1379,7 @@ impl ModuleHandler for Handler {
                         .as_ref()
                         .is_some_and(|settings| settings.applied.lock().unwrap().is_none())
                     {
-                        "waiting for settings from the daemon".into()
+                        "waiting for settings from the CortexKit service".into()
                     } else {
                         "module_not_initialized".into()
                     },
@@ -2143,7 +2143,7 @@ mod health_tests {
             assert!(!output.contains(private), "{output}");
         }
         assert!(metrics.get("hosted").is_none());
-        assert!(detail.contains("daemon running"));
+        assert!(detail.contains("CortexKit service running"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 

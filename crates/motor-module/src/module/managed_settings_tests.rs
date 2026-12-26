@@ -84,7 +84,7 @@ impl Daemon {
             .await
             .detail
             .unwrap()
-            .contains("waiting for settings from the daemon"));
+            .contains("waiting for settings from the CortexKit service"));
         let descriptor = StorageDescriptor {
             module_id: "motor".into(),
             storage_namespace: "motor".into(),
@@ -477,7 +477,7 @@ async fn daemon_without_config_gate_stays_not_ready() {
                 .await
                 .detail
                 .unwrap()
-                .contains("daemon too old for managed settings")
+                .contains("the CortexKit service is too old for managed settings")
             {
                 break;
             }

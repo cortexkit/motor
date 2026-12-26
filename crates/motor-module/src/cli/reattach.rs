@@ -154,7 +154,7 @@ pub(super) fn transient_call_error(error: &CallError) -> bool {
 
 pub(super) fn daemon_connect_error(error: ConsumerError) -> SubmitError {
     use std::io::ErrorKind;
-    let message = format!("connect to the subc daemon: {error}");
+    let message = format!("connect to the CortexKit service: {error}");
     if matches!(&error, ConsumerError::Discovery { .. })
         || matches!(&error, ConsumerError::Connect { source, .. }
         if matches!(source.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset

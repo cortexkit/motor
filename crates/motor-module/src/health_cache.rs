@@ -150,15 +150,15 @@ impl HealthCache {
             for platform in ["linux", "windows", "macos"] {
                 platforms[platform] = availability(
                     "unavailable",
-                    Some("module not ready; check ck daemon and retry"),
+                    Some("module not ready; check the CortexKit service and retry"),
                 );
             }
         }
         let machine = machine_name();
         // Lead with the refusal so failing health summaries expose the cause before context.
         let mut detail = match refusal {
-            Some(reason) => format!("{reason}; {machine}: daemon running"),
-            None => format!("{machine}: daemon running"),
+            Some(reason) => format!("{reason}; {machine}: CortexKit service running"),
+            None => format!("{machine}: CortexKit service running"),
         };
         detail.push_str(&format!(
             "; broker {}; sign-in: {}",
