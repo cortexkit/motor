@@ -113,8 +113,28 @@ pub(crate) struct Stream {
     caller_upload: Mutex<CallerUpload>,
     terminal_delivered: AtomicBool,
     terminal_delivery: tokio::sync::Mutex<()>,
+    /// Connections that are reading returned files. Changed under the store
+    /// lock when one begins, so that an expiry sees every reader before it
+    /// decides.
+    return_readers: AtomicUsize,
     #[cfg(test)]
     crash: AtomicBool,
+}
+/// Keeps the returned files of a replay for one connection, from the first
+/// frame it reads until it ends. Files that disappeared halfway through would
+/// leave the caller with some chunks and a manifest that says none are left.
+struct ReturnsReader(Arc<Stream>);
+impl ReturnsReader {
+    /// The caller holds the store lock.
+    fn begin(stream: &Arc<Stream>) -> Self {
+        stream.return_readers.fetch_add(1, Ordering::AcqRel);
+        Self(stream.clone())
+    }
+}
+impl Drop for ReturnsReader {
+    fn drop(&mut self) {
+        self.0.return_readers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 impl Stream {
     #[cfg(test)]
@@ -126,7 +146,7 @@ impl Stream {
     }
     /// Returns whether this replay needs no further expiry in this process.
     pub(super) fn expire_chunks(&self, now_ms: u64) -> Result<bool> {
-        let due = {
+        let (due, overdue) = {
             let store = self.store.lock().expect("replay store");
             if store.is_err() {
                 return Ok(true);
@@ -142,17 +162,29 @@ impl Stream {
             // end before it appends that terminal, so the end read here,
             // under the store lock and after the check, is the settled one.
             // The lock order, store then host, is the one appends use.
-            store.as_ref().is_ok_and(Store::ended)
-                && crate::billing::chunk_retention_over(
-                    &self.host.lock().expect("host lock").snapshot,
-                    &self.job,
-                    now_ms,
-                )
+            if !store.as_ref().is_ok_and(Store::ended) {
+                return Ok(false);
+            }
+            let host = self.host.lock().expect("host lock");
+            let over =
+                |now_ms| crate::billing::chunk_retention_over(&host.snapshot, &self.job, now_ms);
+            // A reader that began in time gets the whole retention period
+            // once more, so that a stuck one cannot hold the space for good.
+            (
+                over(now_ms),
+                over(now_ms.saturating_sub(crate::billing::RECORD_RETENTION_MS)),
+            )
         };
-        if due {
-            self.with_store(Store::expire_chunks)?;
+        if !due {
+            return Ok(false);
         }
-        Ok(due)
+        self.with_store(|store| {
+            if !overdue && self.return_readers.load(Ordering::Acquire) > 0 {
+                return Ok(false);
+            }
+            store.expire_chunks()?;
+            Ok(true)
+        })
     }
     /// Whether this replay still holds returned files to expire.
     pub(super) fn holds_returned_files(&self) -> bool {
@@ -305,6 +337,7 @@ impl Runtime {
             }),
             terminal_delivered: AtomicBool::new(false),
             terminal_delivery: tokio::sync::Mutex::new(()),
+            return_readers: AtomicUsize::new(0),
             #[cfg(test)]
             crash: AtomicBool::new(false),
         });
@@ -1206,17 +1239,33 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
     // only once the runner has started the command. Every sequenced record
     // (started, output, returned files) comes after that.
     let mut started = false;
+    let mut returns_reader: Option<ReturnsReader> = None;
     loop {
         note_input("terminal_delivery", &liveness);
         let delivery = stream.terminal_delivery.lock().await;
         note_input("replay_cursor", &liveness);
         let s = stream.clone();
+        let reading_returns = returns_reader.is_some();
         let frame = tokio::task::spawn_blocking(move || {
-            s.with_store(|s| s.cursor_frame(position, minimum))
+            s.with_store(|store| {
+                if reading_returns && store.returns_expired() {
+                    return Ok((None, None, true));
+                }
+                let frame = store.cursor_frame(position, minimum)?;
+                let begun = (frame.is_some() && !reading_returns && store.returns_readable())
+                    .then(|| ReturnsReader::begin(&s));
+                Ok((frame, begun, false))
+            })
         })
         .await?;
         let frame = match frame {
-            Ok(frame) => frame,
+            // This connection held the files for as long as it may. What is
+            // left can no longer complete the part that it has already sent.
+            Ok((_, _, true)) => return Ok(ConnectionEnd::ReplayWriteTimedOut),
+            Ok((frame, begun, false)) => {
+                returns_reader = returns_reader.or(begun);
+                frame
+            }
             Err(_) if !attached => None,
             Err(_) => {
                 note_input("caller_output", &liveness);

@@ -857,6 +857,14 @@ impl Store {
                 )
             })
     }
+    /// Whether a reader may still be on its way through the returned files:
+    /// chunks are readable only once the manifest is stored.
+    pub(crate) fn returns_readable(&self) -> bool {
+        self.has_manifest && !self.returns_expired()
+    }
+    pub(crate) fn returns_expired(&self) -> bool {
+        self.index.chunks_expired == Some(true)
+    }
     pub(crate) fn expire_chunks(&mut self) -> Result<()> {
         // Chunks expire only after the terminal: before it, more chunks can
         // still arrive, and dropping the stored ones would leave a sequence

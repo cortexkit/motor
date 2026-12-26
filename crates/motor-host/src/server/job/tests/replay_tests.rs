@@ -1713,6 +1713,112 @@ async fn backlog_terminal_after_host_restart_keeps_streaming_chunks_contiguous()
 }
 
 #[tokio::test]
+async fn returned_files_that_expire_while_they_are_read_arrive_whole_or_not_at_all() {
+    use crate::billing::RECORD_RETENTION_MS;
+    use motor_protocol::{ReturnManifestEntry, ReturnManifestOutcome, ReturnPathsFailureCause};
+    let (runtime, fake, _storage) = fixture();
+    let (client, task, mut guest) = launched(&runtime, &fake).await;
+    drop(client);
+    task.await.unwrap().unwrap();
+    // The pipe to the caller holds two of these chunks, so the host cannot
+    // have read the last ones before the caller asks for them.
+    const CHUNKS: u64 = 6;
+    const CHUNK_BYTES: u64 = 390_000;
+    let data = "YWJj".repeat(CHUNK_BYTES as usize / 3);
+    write_frame(&mut guest, &json!({"type":"started","seq":0,"job_id":JOB}))
+        .await
+        .unwrap();
+    for index in 0..CHUNKS {
+        write_frame(
+            &mut guest,
+            &json!({"type":"return_chunk","seq":1 + index,"job_id":JOB,"path_index":0,
+                "offset":index * CHUNK_BYTES,"data":data}),
+        )
+        .await
+        .unwrap();
+    }
+    let total = CHUNKS * CHUNK_BYTES;
+    let mut manifest = json!({"type":"return_manifest","seq":1 + CHUNKS,"job_id":JOB,
+        "cap_bytes":134217728,"total_bytes":total});
+    manifest["files"] = serde_json::to_value(vec![ReturnManifestEntry::returned(
+        "/out",
+        total,
+        "0".repeat(64),
+    )
+    .with_chunks(CHUNKS as u32)])
+    .unwrap();
+    write_frame(&mut guest, &manifest).await.unwrap();
+    guest.write_all(records().last().unwrap()).await.unwrap();
+    assert_eq!(guest_frame(&mut guest).await["type"], "terminal_stored");
+    power_off(&runtime, &fake);
+    let end = runtime.host.lock().unwrap().snapshot.leases[JOB]
+        .ended_at_ms
+        .unwrap();
+    let stream = runtime.job_stream(JOB).unwrap();
+
+    // The hour ends after the caller has its first chunk.
+    let (mut client, task, id) = observer(&runtime).await;
+    assert_eq!(next_record(&mut client).await.value["type"], "started");
+    assert_eq!(next_record(&mut client).await.value["type"], "return_chunk");
+    assert!(!stream.expire_chunks(end + RECORD_RETENTION_MS).unwrap());
+    let mut chunks = 1;
+    let manifest = loop {
+        let frame = next_record(&mut client).await.value;
+        if frame["type"] == "return_manifest" {
+            break serde_json::from_value::<motor_protocol::ReturnManifest>(frame).unwrap();
+        }
+        assert_eq!(frame["type"], "return_chunk");
+        chunks += 1;
+    };
+    assert_eq!(chunks, CHUNKS);
+    assert!(matches!(
+        manifest.files[0].outcome,
+        ReturnManifestOutcome::Returned { .. }
+    ));
+    assert_eq!(next_record(&mut client).await.value["type"], "terminal");
+    drop(client);
+    task.await.unwrap().unwrap();
+    runtime.host.lock().unwrap().close(id).unwrap();
+
+    // A caller that takes another hour loses its connection instead of
+    // getting a manifest that does not match the chunks it has.
+    let (mut client, task, id) = observer(&runtime).await;
+    assert_eq!(next_record(&mut client).await.value["type"], "started");
+    assert_eq!(next_record(&mut client).await.value["type"], "return_chunk");
+    assert!(stream.expire_chunks(end + 2 * RECORD_RETENTION_MS).unwrap());
+    while let Ok(frame) = raw(&mut client).await {
+        assert!(
+            matches!(
+                frame.value["type"].as_str(),
+                Some("return_chunk" | "heartbeat")
+            ),
+            "{}",
+            frame.value["type"]
+        );
+    }
+    task.await.unwrap().unwrap();
+    runtime.host.lock().unwrap().close(id).unwrap();
+
+    // Nobody reads any more: a new caller gets the expired result.
+    let frames: Vec<Value> = replayed(&runtime)
+        .await
+        .iter()
+        .map(|frame| crate::replay::decode(frame).unwrap())
+        .collect();
+    let kinds: Vec<_> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["started", "return_manifest", "terminal"]);
+    let manifest: motor_protocol::ReturnManifest =
+        serde_json::from_value(frames[1].clone()).unwrap();
+    assert!(matches!(
+        manifest.files[0].outcome,
+        ReturnManifestOutcome::Failed {
+            cause: ReturnPathsFailureCause::Expired,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn fake_clock_chunk_expiry_and_delayed_usage_acceptance_survive_restart_without_rebilling_attach(
 ) {
     use crate::billing::{RECORD_RETENTION_MS, REPLAY_RETENTION_MS};

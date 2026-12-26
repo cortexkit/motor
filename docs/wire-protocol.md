@@ -455,10 +455,14 @@ counts in that manifest. A reader that checks sequence numbers must accept a
 gap before a manifest only when it matches that sum exactly, and must refuse
 any other gap. The shared types' `ReturnAssembler::finish_expired_replay`
 applies this rule. Chunks never expire before the replay holds its terminal, so
-no gap can open while chunks are still arriving. Tests:
+no gap can open while chunks are still arriving. A host that runs one VM per job
+also keeps them for a connection that began to read the replay in time, until it
+ends or a second hour has passed; then it closes that connection rather than
+sending a manifest that does not match the chunks already sent. Tests:
 `return_chunked_replay_after_one_hour_skips_chunks_and_leaves_a_seq_gap`,
 `cli_return_expired_replay_checks_counts_against_gap_with_or_without_output`,
 `chunks_expire_only_after_the_terminal_so_replay_stays_contiguous`,
+`returned_files_that_expire_while_they_are_read_arrive_whole_or_not_at_all`,
 `backlog_terminal_on_lifecycle_reconnect_keeps_streaming_chunks_contiguous`,
 `backlog_terminal_after_host_restart_keeps_streaming_chunks_contiguous`.
 
