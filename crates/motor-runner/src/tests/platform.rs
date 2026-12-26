@@ -541,7 +541,8 @@ async fn non_macos_drain_remains_transient_and_ignores_the_macos_marker() {
 fn macos_capacity_roots_and_feature_refusals_are_backend_specific() {
     let f = Fixture::new();
     let runner = platform_runner(&f, BackendKind::MacosVm);
-    assert_eq!(runner.config().max_weight, 8);
+    // One job VM by default, with 4 vCPUs.
+    assert_eq!(runner.config().max_weight, 4);
     assert_eq!(
         runner.config().workspace_roots,
         vec![runner.config().state_root.clone()]
@@ -551,8 +552,8 @@ fn macos_capacity_roots_and_feature_refusals_are_backend_specific() {
         runner.config().workspace_roots
     );
     assert_eq!(runner.config().free_space_floor_bytes, 20 << 30);
-    // Two job VMs by default: 128 GiB per free slot plus the 20 GiB floor.
-    assert_eq!(runner.config().free_space_eviction_bytes, Some(276 << 30));
+    // 128 GiB for the one free slot plus the 20 GiB floor.
+    assert_eq!(runner.config().free_space_eviction_bytes, Some(148 << 30));
     for hint in 1..=4 {
         let mut request = macos_request(&f);
         request.weight_hint = Some(hint);
