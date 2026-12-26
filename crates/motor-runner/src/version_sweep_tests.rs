@@ -209,6 +209,141 @@ fn setup_sweeps_changed_and_removed_local_crates_in_both_layouts() {
     assert_eq!(fs::read_link(nested).unwrap(), outside);
 }
 
+fn lock(packages: &[(&str, &str)]) -> String {
+    let packages: String = packages
+        .iter()
+        .map(|(name, version)| format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"))
+        .collect();
+    format!("version = 4\n{packages}")
+}
+
+/// Commits these lock files and no others.
+fn commit_locks(source: &Path, locks: &[(&str, String)]) -> String {
+    for folder in ["", "one", "two"] {
+        let path = source.join(folder).join("Cargo.lock");
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    for (folder, lock) in locks {
+        fs::create_dir_all(source.join(folder)).unwrap();
+        fs::write(source.join(folder).join("Cargo.lock"), lock).unwrap();
+    }
+    // A repository may be without any lock file.
+    fs::write(source.join("README"), format!("{locks:?}")).unwrap();
+    git(source, &["add", "-A", "-f"]).unwrap();
+    let identity = [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=f@example.invalid",
+    ];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-m", "fixture"];
+    git(source, &[&identity[..], &commit[..]].concat()).unwrap();
+    git(source, &["rev-parse", "HEAD"]).unwrap()
+}
+
+/// Every project of a checkout builds into the top target folder, because jobs
+/// get one fixed `CARGO_TARGET_DIR`.
+#[test]
+fn setup_sweeps_the_crates_of_every_lock_file_unless_one_still_has_the_version() {
+    let app = |version| lock(&[("app", version)]);
+    let both = |version| lock(&[("app", version), ("other", "0.1.0")]);
+    let other = || lock(&[("other", "0.1.0")]);
+    let registry = "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.3.0\"\nsource = \"registry+https://example.invalid\"\n";
+    let too_many = (0..129)
+        .map(|index| (format!("many/{index}"), other()))
+        .collect::<Vec<_>>();
+    let cases = [
+        (
+            "changed beside an unchanged top lock file",
+            vec![("", other()), ("one", app("0.1.0"))],
+            vec![("", other()), ("one", app("0.2.0"))],
+            true,
+        ),
+        (
+            "changed without a top lock file",
+            vec![("one", app("0.1.0"))],
+            vec![("one", app("0.2.0"))],
+            true,
+        ),
+        (
+            "removed from a nested lock file",
+            vec![("one", both("0.1.0"))],
+            vec![("one", other())],
+            true,
+        ),
+        (
+            "moved to another project at the same version",
+            vec![("one", both("0.1.0")), ("two", other())],
+            vec![("one", other()), ("two", both("0.1.0"))],
+            false,
+        ),
+        (
+            "another project still has the old version",
+            vec![("one", app("0.1.0")), ("two", app("0.1.0"))],
+            vec![("one", app("0.2.0")), ("two", app("0.1.0"))],
+            false,
+        ),
+        (
+            "another project already had the new version",
+            vec![("one", app("0.1.0")), ("two", app("0.2.0"))],
+            vec![("one", app("0.2.0")), ("two", app("0.2.0"))],
+            false,
+        ),
+        (
+            "another project has the name from a registry",
+            vec![("one", app("0.1.0")), ("two", registry.into())],
+            vec![("one", app("0.2.0")), ("two", registry.into())],
+            false,
+        ),
+        (
+            "the lock file is gone",
+            vec![("", other()), ("one", app("0.1.0"))],
+            vec![("", other())],
+            false,
+        ),
+        (
+            "another lock file can't be read",
+            vec![("", app("0.1.0")), ("one", "[[package]".into())],
+            vec![("", app("0.2.0")), ("one", "[[package]".into())],
+            false,
+        ),
+    ];
+    for (name, before, after, swept) in cases {
+        let repo = Repo::new();
+        let old = commit_locks(&repo.source, &before);
+        let new = commit_locks(&repo.source, &after);
+        assert_sweep(&repo, name, &old, &new, swept);
+    }
+
+    let repo = Repo::new();
+    for (folder, lock) in &too_many {
+        fs::create_dir_all(repo.source.join(folder)).unwrap();
+        fs::write(repo.source.join(folder).join("Cargo.lock"), lock).unwrap();
+    }
+    let old = commit_locks(&repo.source, &[("", app("0.1.0"))]);
+    let new = commit_locks(&repo.source, &[("", app("0.2.0"))]);
+    assert_sweep(&repo, "too many lock files", &old, &new, false);
+}
+
+fn assert_sweep(repo: &Repo, name: &str, old: &str, new: &str, swept: bool) {
+    let mirror = repo.mirror();
+    let checkout = repo.checkout(&mirror, "warm", old);
+    let target = checkout.join("target");
+    fixture::materialize(
+        &target,
+        concat!(
+            "debug/deps/libapp-0123456789abcdef.rlib\n",
+            "debug/deps/libother-0123456789abcdef.rlib\n",
+        ),
+    );
+    repo.materialize(&checkout, Some(old), new);
+    let kept = |file: &str| target.join("debug/deps").join(file).exists();
+    assert_eq!(!kept("libapp-0123456789abcdef.rlib"), swept, "{name}");
+    assert!(kept("libother-0123456789abcdef.rlib"), "{name}");
+}
+
 #[test]
 fn setup_keeps_build_outputs_when_snapshot_lockfiles_are_unavailable() {
     let repo = Repo::new();

@@ -429,10 +429,42 @@ pub(crate) fn snapshot_blob(objects: &Path, oid: &str) -> io::Result<Vec<u8>> {
     change_scan_git(objects, &["cat-file", "blob", oid])
 }
 
+/// The blob ID of each `Cargo.lock` in a snapshot, by its path. An entry that
+/// isn't a regular file is an error.
 #[cfg(target_os = "linux")]
-pub(crate) fn snapshot_lockfile(mirror: &Path, commit: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn snapshot_lockfiles(
+    mirror: &Path,
+    commit: &str,
+) -> io::Result<BTreeMap<Vec<u8>, String>> {
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("invalid snapshot commit id"));
+    }
+    let mut found = BTreeMap::new();
+    for entry in snapshot_tree(mirror, commit)?.split(|byte| *byte == 0) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let (header, path) = (&entry[..tab], &entry[tab + 1..]);
+        if path != b"Cargo.lock" && !path.ends_with(b"/Cargo.lock") {
+            continue;
+        }
+        let mut fields = header.split(|byte| *byte == b' ');
+        if !matches!(fields.next(), Some(b"100644" | b"100755")) || fields.next() != Some(b"blob") {
+            return Err(invalid("a Cargo.lock of the snapshot is no regular file"));
+        }
+        let oid = fields
+            .next()
+            .and_then(|oid| std::str::from_utf8(oid).ok())
+            .ok_or_else(|| invalid("invalid snapshot Cargo.lock blob id"))?;
+        found.insert(path.to_vec(), oid.to_owned());
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn snapshot_lockfile(mirror: &Path, oid: &str) -> io::Result<Vec<u8>> {
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("invalid snapshot Cargo.lock blob id"));
     }
     let read = |args: &[&str]| -> io::Result<Vec<u8>> {
         let output = output(
@@ -450,37 +482,17 @@ pub(crate) fn snapshot_lockfile(mirror: &Path, commit: &str) -> io::Result<Vec<u
         }
         Ok(output.stdout)
     };
-    let entry = read(&[
-        "ls-tree",
-        "--full-tree",
-        "-l",
-        &format!("{commit}^{{commit}}"),
-        "--",
-        "Cargo.lock",
-    ])?;
-    let mut fields = entry
-        .split(|byte| byte.is_ascii_whitespace())
-        .filter(|field| !field.is_empty());
-    if !matches!(fields.next(), Some(b"100644" | b"100755")) || fields.next() != Some(b"blob") {
-        return Err(invalid("snapshot has no regular Cargo.lock"));
-    }
-    let oid = fields
-        .next()
-        .and_then(|oid| std::str::from_utf8(oid).ok())
-        .filter(|oid| matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| invalid("invalid snapshot Cargo.lock blob id"))?;
     // The uploaded snapshot is job-controlled. Bound the raw read before Git
     // allocates memory for a blob masquerading as a lockfile.
-    let size = fields
-        .next()
-        .and_then(|size| std::str::from_utf8(size).ok())
-        .and_then(|size| size.parse::<u64>().ok());
+    let size = std::str::from_utf8(&read(&["cat-file", "-s", oid])?)
+        .ok()
+        .and_then(|size| size.trim().parse::<u64>().ok());
     if size.is_none_or(|size| size > 16 * 1024 * 1024) {
         return Err(invalid(
             "snapshot Cargo.lock size is unavailable or exceeds 16 MiB",
         ));
     }
-    // Raw cat-file reads the root blob without a checkout, attributes, or filters.
+    // Raw cat-file reads the blob without a checkout, attributes, or filters.
     read(&["cat-file", "blob", oid])
 }
 

@@ -8,6 +8,9 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// A checkout with more lock files than this is not swept.
+const MAX_LOCKFILES: usize = 128;
+
 #[derive(Deserialize)]
 struct Lockfile {
     version: Option<u32>,
@@ -22,8 +25,8 @@ struct Package {
     source: Option<String>,
 }
 
-fn read_lockfile(mirror: &Path, commit: &str) -> io::Result<Lockfile> {
-    let bytes = workspace::snapshot_lockfile(mirror, commit)?;
+fn read_lockfile(mirror: &Path, oid: &str) -> io::Result<Lockfile> {
+    let bytes = workspace::snapshot_lockfile(mirror, oid)?;
     let lock: Lockfile = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|text| toml::from_str(text).ok())
@@ -59,6 +62,24 @@ fn safe_package_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// The packages of each lock file of one snapshot, by the lock file's path. A
+/// name that one lock file has twice maps to `None`.
+type Locks<'a> = BTreeMap<&'a [u8], BTreeMap<&'a str, Option<&'a Package>>>;
+
+/// The versions of a local crate in all lock files of a snapshot, or `None` if
+/// one of them has the name twice or from elsewhere.
+fn local_versions<'a>(locks: &Locks<'a>, name: &str) -> Option<BTreeSet<&'a str>> {
+    locks
+        .values()
+        .filter_map(|packages| packages.get(name))
+        .map(|package| {
+            package
+                .filter(|package| package.source.is_none())
+                .map(|package| package.version.as_str())
+        })
+        .collect()
+}
+
 struct Crates<'a> {
     changed: BTreeSet<&'a str>,
     names: BTreeSet<&'a str>,
@@ -66,10 +87,15 @@ struct Crates<'a> {
 }
 
 impl<'a> Crates<'a> {
-    fn between(old: &'a Lockfile, new: &'a Lockfile) -> Self {
-        let old = packages(old);
-        let new = packages(new);
-        let names: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+    /// All projects of a checkout build into its top `target`, and an output
+    /// doesn't say which version it is. A crate counts as changed only if none of
+    /// its earlier versions is still in any lock file.
+    fn between(old: &Locks<'a>, new: &Locks<'a>) -> Self {
+        let names: BTreeSet<_> = old
+            .values()
+            .chain(new.values())
+            .flat_map(|packages| packages.keys().copied())
+            .collect();
         let mut normalized = BTreeMap::<_, BTreeSet<_>>::new();
         for &name in &names {
             normalized
@@ -77,20 +103,22 @@ impl<'a> Crates<'a> {
                 .or_default()
                 .insert(name);
         }
-        let changed = old
-            .into_iter()
-            .filter_map(|(name, package)| {
-                let old = package?;
-                if old.source.is_some() || !safe_package_name(name) {
-                    return None;
-                }
-                match new.get(name) {
-                    None => Some(name),
-                    Some(Some(new)) if new.source.is_none() && new.version != old.version => {
-                        Some(name)
-                    }
-                    _ => None,
-                }
+        let changed = names
+            .iter()
+            .copied()
+            .filter(|name| {
+                // A lock file that is gone may only be untracked now, and its
+                // project may still build.
+                let known = old
+                    .iter()
+                    .filter(|(_, packages)| packages.contains_key(name))
+                    .all(|(path, _)| new.contains_key(path));
+                let (Some(before), Some(after)) =
+                    (local_versions(old, name), local_versions(new, name))
+                else {
+                    return false;
+                };
+                known && safe_package_name(name) && !before.is_empty() && before.is_disjoint(&after)
             })
             .collect();
         Self {
@@ -154,9 +182,29 @@ fn sweep(
     previous: &str,
     incoming: &str,
 ) -> io::Result<()> {
-    let old = read_lockfile(mirror, previous)?;
-    let new = read_lockfile(mirror, incoming)?;
-    let crates = Crates::between(&old, &new);
+    let old = workspace::snapshot_lockfiles(mirror, previous)?;
+    let new = workspace::snapshot_lockfiles(mirror, incoming)?;
+    if old == new {
+        return Ok(());
+    }
+    if old.len().max(new.len()) > MAX_LOCKFILES {
+        return Err(io::Error::other("too many Cargo.lock files"));
+    }
+    // Most lock files are the same in both snapshots, so read each blob once.
+    let mut contents = BTreeMap::new();
+    for oid in old.values().chain(new.values()) {
+        if !contents.contains_key(oid) {
+            contents.insert(oid, read_lockfile(mirror, oid)?);
+        }
+    }
+    let locks = |files| -> Locks<'_> {
+        let files: &BTreeMap<Vec<u8>, String> = files;
+        files
+            .iter()
+            .map(|(path, oid)| (path.as_slice(), packages(&contents[oid])))
+            .collect()
+    };
+    let crates = Crates::between(&locks(&old), &locks(&new));
     if crates.changed.is_empty() {
         return Ok(());
     }

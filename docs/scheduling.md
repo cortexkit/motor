@@ -494,11 +494,17 @@ workspace's incremental directories.
   `job_vm_admission_clears_its_own_incremental_caches_under_the_eviction_goal`
   (`crates/motor-runner/src/tests/disk_pressure.rs`).
 
-  On Linux runners that start a VM for each job, setup compares the checkout’s
-  previous and incoming Cargo lockfiles. Before running the job, it removes
-  cached build outputs for local crates whose versions changed or that were
-  removed. Other crates stay cached. If either lockfile is unavailable or
-  unreadable, setup skips this cleanup.
+  On Linux runners that start a VM for each job, setup compares all tracked
+  `Cargo.lock` files of the checkout’s previous and incoming snapshot. All Cargo
+  projects of a checkout build into its top `target` folder. Before running the
+  job, setup removes cached build outputs there for local crates whose versions
+  changed or that were removed. In doubt they stay: if any lockfile still has an
+  earlier version of the crate, if a lockfile that had the crate is gone, or if
+  the name also belongs to another package. Other crates stay cached. If a
+  lockfile is unreadable, or there are more than 128, setup skips this cleanup.
+  Test:
+  `setup_sweeps_the_crates_of_every_lock_file_unless_one_still_has_the_version`
+  (`crates/motor-runner/src/version_sweep_tests.rs`).
 - If space is still under the floor, the job is refused before upload with
   `runner_disk_full`, with `free_bytes` and `floor_bytes` in the refusal. Tests:
   `disk_admission_refuses_typed_when_reflinks_reclaim_too_little`,
