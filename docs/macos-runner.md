@@ -575,6 +575,11 @@ installer generates host signing and TLS keys on first install, reuses them on
 update, and prints the broker registration line and the 4-vCPU, 6144-MiB per-job
 ceiling.
 
+`motor-host` logs to `motor-host.log` in its private state folder. When the file
+reaches 10 MiB, it copies the contents to `motor-host.log.1`, replacing the
+older copy, and starts the file again. If the copy keeps failing, it empties the
+file at 20 MiB and says so in the log.
+
 Run `motor-runner serve --backend macos-vm --vm-config <file>`. On macOS every
 other backend requires `--development-allow-host-backend`; production launchd
 configuration must never use that override. The TOML file names absolute `image`

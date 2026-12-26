@@ -20,7 +20,7 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod native_service;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod service_logging;
 
 #[derive(Deserialize)]
@@ -157,6 +157,9 @@ fn main() -> Result<()> {
     {
         return native_service::dispatch();
     }
+    #[cfg(target_os = "macos")]
+    service_logging::init_stderr()?;
+    #[cfg(not(target_os = "macos"))]
     motor_protocol::logging::init_stderr("[motor-host]")?;
     match std::env::args().nth(1).as_deref() {
         Some("keygen") => {

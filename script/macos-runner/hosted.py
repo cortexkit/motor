@@ -136,7 +136,8 @@ def owned_directory(path, uid, gid, mode):
 
 def daemon(binary, config, state):
     # The host agent logs to stderr; keep it in its own private state folder,
-    # so a failing agent leaves a record an operator can read.
+    # so a failing agent leaves a record an operator can read. The agent keeps
+    # a log of this name within 10 MiB and one older copy beside it.
     log = str(Path(state) / "motor-host.log")
     return {"Label": LABEL, "UserName": ACCOUNT, "InitGroups": True,
             "ProgramArguments": [str(binary), str(config)], "RunAtLoad": True,
