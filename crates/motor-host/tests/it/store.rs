@@ -98,6 +98,11 @@ fn full() -> Snapshot {
             quarantined: false,
             recovery: None,
             recovery_result: None,
+            recovery_retries: Some(motor_host::state::jobs::recovery::Retries {
+                failed: 2,
+                timed_out: 1,
+                not_before_ms: Some(131),
+            }),
             deleted: false,
             have: vec![motor_protocol::MirrorRef {
                 repository: Some("/repo".into()),

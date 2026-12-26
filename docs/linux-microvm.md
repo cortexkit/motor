@@ -197,7 +197,7 @@ The host JSON's required `per_job` settings have no compiled-in defaults:
 | `hysteresis_mib` | MiB above the reserve required before balloon deflation. |
 | `workspace_disk_cap_bytes` | Sparse disk cap and growth reservation bound; a raised cap grows existing disks at their next claim, a lowered one never shrinks them ([hosted-host.md](hosted-host.md#per-job-mode-settings)). |
 | `boot_deadline_ms` | Boot-to-runner-hello deadline. |
-| `recovery_timeout_ms` | Recovery-start deadline, followed by disk deletion on timeout. |
+| `recovery_timeout_ms` | Recovery-start deadline. After it expires the disk is checked once more with twice the time, then deleted ([hosted-host.md](hosted-host.md#per-job-exit-evidence-and-workspace-recovery)). |
 | `exit_evidence_bound_ms` | Bound from observing a gone VMM to missing-evidence settlement. |
 | `teardown_timeout_ms` | Failed guest-channel teardown bound. |
 

@@ -32,6 +32,7 @@ fn disk(h: &mut Host, id: &str, used: u64) {
             quarantined: false,
             recovery: None,
             recovery_result: None,
+            recovery_retries: None,
             deleted: false,
             have: vec![],
         },
@@ -79,6 +80,7 @@ fn amended_contract_cold_idle_busy_quarantine_and_recovery_bytes() {
         started_at_ms: Some(AT),
         phase: Phase::Running,
         retry_after_ms: None,
+        again: false,
     });
     assert_eq!(
         bytes(&mut h, AT),
@@ -202,6 +204,7 @@ async fn stored_terminal_makes_attached_disk_idle_for_at_most_sixty_seconds() {
             started_at_ms: Some(AT),
             phase: Phase::Running,
             retry_after_ms: None,
+            again: false,
         });
         assert!(h.heartbeat(AT, 0, true).warm[0].busy);
         h.snapshot.per_job.disks.get_mut(&id).unwrap().recovery = None;

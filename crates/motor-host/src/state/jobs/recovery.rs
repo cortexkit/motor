@@ -10,6 +10,41 @@ pub struct Recovery {
     pub phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// In `Deleting`: stop this check and start another one, and keep the disk. A
+    /// version that doesn't know the field deletes it, which was its rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+}
+
+/// How often a check that failed without the guest's verdict is repeated.
+const FAILED_CHECK_RETRIES: u32 = 3;
+/// The pause before the first repetition. Each further one is three times as long.
+const FAILED_CHECK_PAUSE_MS: u64 = 10_000;
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Retries {
+    /// Repeated because nobody could look at the disk.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed: u32,
+    /// Repeated because the check ran out of time.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub timed_out: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
+}
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Why a check of a disk ended without a usable disk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Unchecked {
+    /// The guest looked and can't repair the disk.
+    Broken,
+    TimedOut,
+    /// Nobody looked: the helper, the VM or the connection to it failed.
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -70,6 +105,10 @@ impl Host {
         if !disk.quarantined
             || disk.recovery.is_some()
             || disk.attached_job.is_some()
+            || disk
+                .recovery_retries
+                .as_ref()
+                .is_some_and(|retries| self.recovery_must_wait(disk_id, retries, now_ms))
             || self.is_closed(&disk.sub)
         {
             return Ok(());
@@ -96,6 +135,7 @@ impl Host {
             started_at_ms: None,
             phase: Phase::Reserved,
             retry_after_ms: None,
+            again: false,
         };
         let mut next = self.snapshot.clone();
         let disk = next.per_job.disks.get_mut(disk_id).unwrap();
@@ -103,6 +143,93 @@ impl Host {
         disk.recovery = Some(recovery);
         self.reserve_job_storage(&mut next, disk_id, now_ms)
             .map_err(|e| e.error)?;
+        self.save(next)
+    }
+
+    #[cfg(unix)]
+    fn recovery_must_wait(&self, disk_id: &str, retries: &Retries, now_ms: u64) -> bool {
+        // A clock that was set back must not hold the disk for long.
+        let longest = FAILED_CHECK_PAUSE_MS * 3u64.pow(FAILED_CHECK_RETRIES);
+        let pausing = retries
+            .not_before_ms
+            .is_some_and(|at| at > now_ms && at - now_ms <= longest);
+        // A check that ran out of time once gets its second try without the load
+        // of others. After a crash of the server many disks are checked at once.
+        let mut disks = self.snapshot.per_job.disks.open();
+        pausing
+            || (retries.timed_out > 0
+                && disks.any(|(id, disk)| id != disk_id && disk.recovery.is_some()))
+    }
+
+    /// Records that a check ended without a usable disk, and decides whether to
+    /// check once more or to delete the disk. Returns the recovery to end.
+    #[cfg(unix)]
+    pub(crate) fn recovery_unchecked(
+        &mut self,
+        disk_id: &str,
+        id: &str,
+        why: Unchecked,
+        now_ms: u64,
+    ) -> Result<Recovery, Error> {
+        let mut next = self.snapshot.clone();
+        let disk = next
+            .per_job
+            .disks
+            .get_mut(disk_id)
+            .ok_or(Error::Refused(Refusal::Auth))?;
+        let recovery = disk
+            .recovery
+            .as_mut()
+            .filter(|recovery| recovery.id == id)
+            .ok_or(Error::Refused(Refusal::Auth))?;
+        // A late answer doesn't change what was decided.
+        if recovery.phase == Phase::Deleting {
+            return Ok(recovery.clone());
+        }
+        let retries = disk.recovery_retries.get_or_insert_with(Default::default);
+        recovery.again = match why {
+            Unchecked::Broken => false,
+            Unchecked::TimedOut => {
+                retries.timed_out += 1;
+                retries.not_before_ms = None;
+                retries.timed_out == 1
+            }
+            Unchecked::Failed => {
+                retries.failed += 1;
+                let pause = FAILED_CHECK_PAUSE_MS * 3u64.pow(retries.failed.min(4) - 1);
+                retries.not_before_ms = Some(now_ms.saturating_add(pause));
+                retries.failed <= FAILED_CHECK_RETRIES
+            }
+        };
+        recovery.phase = Phase::Deleting;
+        let recovery = recovery.clone();
+        tracing::warn!(
+            disk_id,
+            recovery = id,
+            ?why,
+            again = recovery.again,
+            failed = retries.failed,
+            timed_out = retries.timed_out,
+            "workspace_recovery_without_result"
+        );
+        disk.have.clear();
+        disk.recovery_result = Some(
+            match why {
+                Unchecked::TimedOut => "timeout",
+                Unchecked::Broken | Unchecked::Failed => "failed",
+            }
+            .into(),
+        );
+        self.save(next)?;
+        Ok(recovery)
+    }
+
+    /// The VM of a check that gave no answer is gone. The disk stays quarantined,
+    /// and the next free place starts a new check.
+    #[cfg(unix)]
+    pub(crate) fn recovery_again(&mut self, disk_id: &str) -> Result<(), Error> {
+        let mut next = self.snapshot.clone();
+        next.per_job.disks.get_mut(disk_id).unwrap().recovery = None;
         self.save(next)
     }
 
@@ -190,6 +317,7 @@ impl Host {
         let disk = next.per_job.disks.get_mut(disk_id).unwrap();
         disk.have.clear();
         disk.recovery = None;
+        disk.recovery_retries = None;
         disk.quarantined = false;
         disk.deleted = deleted;
         if let Some(storage) = &mut disk.storage {

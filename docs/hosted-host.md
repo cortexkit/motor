@@ -209,7 +209,7 @@ out of memory.
 | `workspace_disk_cap_bytes` | bytes | Sparse workspace-disk size cap, enforced by the helper. Raising it grows each existing checkout disk to the new cap the next time a job claims it (the helper extends the file, the guest grows its filesystem at boot); lowering it never shrinks a disk. A helper older than this rule refuses a grown disk, so roll the helper back only with the cap unchanged. |
 | `workspace_growth_reservation_bytes` | bytes | Maximum physical growth reserved per active checkout disk (attached, queued or recovering), capped at the disk's remaining growth. Must be positive, no greater than `workspace_disk_cap_bytes`, and a multiple of 4096. A job growing beyond this reservation consumes the storage threshold margin rather than reserving its entire disk cap in advance; the disk cap and storage admission threshold still apply. |
 | `boot_deadline_ms` | milliseconds | Bound from boot start to runner hello, excluding disk recovery. |
-| `recovery_timeout_ms` | milliseconds | Bound from recovery VM start; expiry stops recovery and deletes its workspace disk. |
+| `recovery_timeout_ms` | milliseconds | Bound from recovery VM start. After it expires the check gets one second try with twice the time, but the guest never takes more than 590 seconds. Then the workspace disk is deleted. |
 | `exit_evidence_bound_ms` | milliseconds | Maximum wait from discovering a gone VMM for durable exit/OOM evidence. |
 | `teardown_timeout_ms` | milliseconds | Bound on failed guest-channel teardown before the VM is stopped. |
 
@@ -256,7 +256,22 @@ the gap's tick even if helper cleanup fails. The execution remains unended and
 the disk stays attached until the helper stop succeeds; result delivery does
 not authorize workspace recovery or disk reuse.
 
-A refused recovery start moves to disk deletion. Failed cleanup retries at most
+Recovery deletes a disk at once only if its guest has looked and can't repair it.
+Other outcomes say nothing about the disk:
+
+- **Nobody could look:** the helper refuses the start, the VM is gone, for example
+  because the server went down, the connection is lost, or the guest doesn't know the
+  request. The check starts again in a new VM after 10, 30 and 90 seconds.
+- **The time ran out:** the check starts once more with twice `recovery_timeout_ms`,
+  and not while other disks are being checked.
+
+If the last of these tries gives no result either, the disk is deleted and the next
+build of that checkout starts cold. After a restart, `motor-host` first asks a
+recovery VM that still runs. Only if it doesn't answer within 10 seconds, or within
+the time it has left, its time counts as over. Tests:
+`crates/motor-host/src/server/job/tests/recovery_tests.rs`.
+
+Failed cleanup retries at most
 once every five seconds per disk, with one warning per attempt; the retry time
 survives host restarts. Memory and a CPU permit are debited only after recovery
 starts and until its VM is stopped or proven absent. Waiting for images or for

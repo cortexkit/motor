@@ -1,11 +1,57 @@
 use super::*;
-use crate::state::jobs::recovery::{Phase, Recovery};
+use crate::state::jobs::recovery::{Phase, Recovery, Unchecked};
 use crate::state::jobs::WorkspaceDisk;
 use std::sync::mpsc::{self, Receiver};
 
+/// How long a check that an earlier motor-host started is waited for if its time
+/// is over by now. The guest keeps its result and gives it at once.
+const LATE_ANSWER_MS: u64 = 10_000;
+
 pub(in crate::server) struct Worker {
     starting: Arc<AtomicBool>,
-    result: Receiver<Result<String>>,
+    /// When the check has run out of time.
+    deadline_ms: u64,
+    result: Receiver<std::result::Result<String, (Unchecked, anyhow::Error)>>,
+}
+
+/// What the guest's reply says about the disk. Its texts are the only sign of what
+/// went wrong: motor-runner's `recovery_command` writes both of them. Any other
+/// error means that the guest didn't get to look at the disk.
+fn guest_verdict(reply: &Value) -> std::result::Result<String, (Unchecked, anyhow::Error)> {
+    if reply["ok"] == true {
+        return reply["recovery"]
+            .as_str()
+            .filter(|r| matches!(*r, "clean" | "repaired" | "reformatted"))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                let error = anyhow::anyhow!("missing guest recovery result");
+                (Unchecked::Failed, error)
+            });
+    }
+    let error = reply["error"].as_str().unwrap_or("guest recovery refused");
+    let why = if error.contains("recovery budget exhausted") {
+        Unchecked::TimedOut
+    } else if error.contains(": status=") {
+        Unchecked::Broken
+    } else {
+        Unchecked::Failed
+    };
+    Err((why, anyhow::anyhow!("{error}")))
+}
+
+/// Nobody could ask the guest, or it didn't answer in time.
+fn no_answer(error: anyhow::Error) -> (Unchecked, anyhow::Error) {
+    let timed_out = error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            use std::io::ErrorKind::{TimedOut, WouldBlock};
+            matches!(error.kind(), TimedOut | WouldBlock)
+        })
+    });
+    if timed_out {
+        (Unchecked::TimedOut, error)
+    } else {
+        (Unchecked::Failed, error)
+    }
 }
 
 /// The right to work on one disk's recovery, for one thread at a time. Its
@@ -93,7 +139,12 @@ impl Runtime {
             let Some(disk) = host.snapshot.per_job.disks.get(disk_id) else {
                 return Ok(());
             };
-            (disk.clone(), settings.recovery_timeout_ms)
+            // After a check that ran out of time, the second one gets twice as much.
+            let tries = 1 + disk.recovery_retries.as_ref().map_or(0, |r| r.timed_out);
+            let timeout = settings
+                .recovery_timeout_ms
+                .saturating_mul(tries.min(2).into());
+            (disk.clone(), timeout)
         };
         let Some(mut recovery) = disk.recovery.clone() else {
             return Ok(());
@@ -102,39 +153,33 @@ impl Runtime {
             return Ok(());
         }
         let workers = self.job_recoveries.lock().expect("recovery workers");
-        if !matches!(recovery.phase, Phase::Stopping | Phase::Deleting)
-            && recovery
-                .started_at_ms
-                .is_some_and(|at| now_ms >= at.saturating_add(timeout))
+        // Only a check that this process has asked for can run out of time. After a
+        // restart the guest is asked first: it may have finished long ago.
+        if let Some(worker) = workers
+            .get(&recovery.id)
+            .filter(|_| !matches!(recovery.phase, Phase::Stopping | Phase::Deleting))
         {
-            self.host.lock().expect("host lock").recovery_phase(
-                disk_id,
-                &recovery.id,
-                Phase::Deleting,
-                now_ms,
-                Some("timeout"),
-            )?;
-            recovery.phase = Phase::Deleting;
-        }
-        if let Some(worker) = workers.get(&recovery.id) {
-            if let Ok(result) = worker.result.try_recv() {
-                let (phase, result) = match result {
-                    Ok(result) => (Phase::Stopping, result),
-                    Err(error) => {
-                        tracing::warn!(disk_id, recovery = recovery.id, %error, "workspace_recovery_failed");
-                        (Phase::Deleting, "failed".into())
-                    }
-                };
-                self.host.lock().expect("host lock").recovery_phase(
-                    disk_id,
-                    &recovery.id,
-                    phase,
-                    now_ms,
-                    Some(&result),
-                )?;
-                if recovery.phase != Phase::Deleting {
+            let mut host = self.host.lock().expect("host lock");
+            match worker.result.try_recv() {
+                Ok(Ok(result)) => {
+                    let phase = Phase::Stopping;
+                    host.recovery_phase(disk_id, &recovery.id, phase, now_ms, Some(&result))?;
                     recovery.phase = phase;
                 }
+                Ok(Err((why, error))) => {
+                    tracing::warn!(disk_id, recovery = recovery.id, %error, "workspace_recovery_failed");
+                    recovery = host.recovery_unchecked(disk_id, &recovery.id, why, now_ms)?;
+                }
+                Err(_) if now_ms >= worker.deadline_ms => {
+                    // As long as the helper hasn't started the VM, nobody looks.
+                    let why = if worker.starting.load(Ordering::Acquire) {
+                        Unchecked::Failed
+                    } else {
+                        Unchecked::TimedOut
+                    };
+                    recovery = host.recovery_unchecked(disk_id, &recovery.id, why, now_ms)?;
+                }
+                Err(_) => {}
             }
         }
         if matches!(recovery.phase, Phase::Stopping | Phase::Deleting) {
@@ -162,7 +207,8 @@ impl Runtime {
         Ok(())
     }
 
-    /// Stops the recovery's VM and returns the disk to its queue, or deletes it.
+    /// Stops the recovery's VM. Then the disk goes back to its queue, is checked
+    /// again, or is deleted.
     fn end_recovery(&self, disk_id: &str, disk: &WorkspaceDisk, recovery: &Recovery) -> Result<()> {
         if let Err(error) = self.control.stop_job(&recovery.id) {
             // A failed start may have no VM, even if helper cleanup
@@ -187,15 +233,19 @@ impl Runtime {
                 self.control.ack_job_exit(&report)?;
             }
         }
-        let deleting = recovery.phase == Phase::Deleting;
+        let deleting = recovery.phase == Phase::Deleting && !recovery.again;
         if deleting {
             self.control.delete_workspace(&disk.sub, disk_id)?;
         }
         self.job_resources.release(&recovery.id)?;
-        self.host
-            .lock()
-            .expect("host lock")
-            .recovery_finished(disk_id, deleting)?;
+        {
+            let mut host = self.host.lock().expect("host lock");
+            if recovery.again {
+                host.recovery_again(disk_id)?;
+            } else {
+                host.recovery_finished(disk_id, deleting)?;
+            }
+        }
         self.job_recoveries
             .lock()
             .expect("recovery workers")
@@ -241,27 +291,33 @@ impl Runtime {
         let starting = Arc::new(AtomicBool::new(fresh));
         let flag = starting.clone();
         let (tx, rx) = mpsc::channel();
-        let remaining =
+        let mut remaining =
             timeout.saturating_sub(now_ms.saturating_sub(recovery.started_at_ms.unwrap_or(now_ms)));
+        if !fresh {
+            remaining = remaining.max(LATE_ANSWER_MS);
+        }
+        let deadline_ms = now_ms.saturating_add(remaining);
         std::thread::spawn(move || {
             let result = (|| {
-                if fresh {
-                    control.start_job(&start)?;
+                let running = if fresh {
+                    control.start_job(&start).map(drop)
                 } else {
-                    ensure!(control.adopt_job(&start.job_id)?, "recovery VM gone");
-                }
+                    control.adopt_job(&start.job_id).and_then(|running| {
+                        ensure!(running, "recovery VM gone");
+                        Ok(())
+                    })
+                };
+                // Without a VM nobody looks, however long the helper took.
+                running.map_err(|error| (Unchecked::Failed, error))?;
                 flag.store(false, Ordering::Release);
-                let reply = control.job_admin_after_start(
-                    &start.job_id,
-                    &json!({"op":"recover_workspace", "budget_ms":remaining}),
-                    Duration::from_millis(remaining),
-                )?;
-                ensure!(reply["ok"] == true, "guest recovery refused");
-                let result = reply["recovery"]
-                    .as_str()
-                    .filter(|r| matches!(*r, "clean" | "repaired" | "reformatted"))
-                    .ok_or_else(|| anyhow::anyhow!("missing guest recovery result"))?;
-                Ok(result.into())
+                let reply = control
+                    .job_admin_after_start(
+                        &start.job_id,
+                        &json!({"op":"recover_workspace", "budget_ms":remaining}),
+                        Duration::from_millis(remaining),
+                    )
+                    .map_err(no_answer)?;
+                guest_verdict(&reply)
             })();
             flag.store(false, Ordering::Release);
             let _ = tx.send(result);
@@ -273,6 +329,7 @@ impl Runtime {
                 recovery.id,
                 Worker {
                     starting,
+                    deadline_ms,
                     result: rx,
                 },
             );

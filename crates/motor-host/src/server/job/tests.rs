@@ -130,6 +130,7 @@ struct Fake {
     fail_balloons: Mutex<BTreeSet<String>>,
     scripted: Mutex<std::collections::VecDeque<UnixStream>>,
     recovery_reply: Mutex<Option<Value>>,
+    recovery_budgets: Mutex<Vec<u64>>,
     init_reply: Mutex<Option<Value>>,
     guest_identity: Mutex<Vec<Value>>,
     admin_requests: Mutex<Vec<(String, Value)>>,
@@ -489,6 +490,8 @@ impl Control for Fake {
             self.guest_identity.lock().unwrap().push(request.clone());
         }
         if request["op"] == "recover_workspace" {
+            let budget_ms = request["budget_ms"].as_u64().unwrap();
+            self.recovery_budgets.lock().unwrap().push(budget_ms);
             self.wait("recovery");
             return Ok(self
                 .recovery_reply

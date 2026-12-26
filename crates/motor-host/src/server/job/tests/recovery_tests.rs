@@ -1,5 +1,6 @@
 use super::*;
-use crate::state::jobs::recovery::Phase;
+use crate::state::jobs::recovery::{Phase, Retries};
+use crate::state::jobs::WorkspaceDisk;
 
 fn unclean(runtime: &Arc<Runtime>) -> String {
     let id = claim(runtime, &claims(JOB));
@@ -45,6 +46,57 @@ fn settled(runtime: &Runtime) {
 fn tick(runtime: &Arc<Runtime>, now_ms: u64) {
     runtime.tick_recoveries(now_ms).unwrap();
     settled(runtime);
+}
+
+/// Makes the next check without an answer the last one.
+fn no_retries_left(runtime: &Runtime, disk: &str) {
+    let mut host = runtime.host.lock().unwrap();
+    let disk = host.snapshot.per_job.disks.get_mut(disk).unwrap();
+    disk.recovery_retries = Some(Retries {
+        failed: 3,
+        timed_out: 1,
+        not_before_ms: None,
+    });
+}
+
+/// A tick at `now_ms`, for which the host has just measured its free memory and
+/// processors. Without a fresh measurement it starts no check.
+fn tick_at(runtime: &Arc<Runtime>, now_ms: u64) {
+    let resources = HostResources {
+        at_ms: now_ms,
+        job_vm_headroom_mib: u64::MAX,
+        available_mem_mib: 1000,
+        vcpu_ceiling: 2,
+        permit_budget: 4,
+    };
+    let mut host = runtime.host.lock().unwrap();
+    host.record_host_resources(resources);
+    drop(host);
+    tick(runtime, now_ms);
+}
+
+/// Ticks at `now_ms` until the disk has no check left to end or start.
+async fn checked_at(runtime: &Arc<Runtime>, disk: &str, now_ms: u64) -> WorkspaceDisk {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tick_at(runtime, now_ms);
+        loop {
+            tick_at(runtime, now_ms);
+            let host = runtime.host.lock().unwrap();
+            let disk = host.snapshot.per_job.disks[disk].clone();
+            drop(host);
+            if disk.recovery.is_none() {
+                return disk;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn deleted(fake: &Fake) -> bool {
+    let calls = fake.calls.lock().unwrap();
+    calls.iter().any(|call| call.starts_with("delete:"))
 }
 
 async fn finish(runtime: &Arc<Runtime>, disk: &str) {
@@ -148,6 +200,8 @@ async fn killed_started_job_recovers_without_lease_before_next_workspace_boot() 
 async fn recovery_timeout_counts_from_start_stops_deletes_and_next_job_has_fresh_disk() {
     let (runtime, fake, storage) = fixture();
     let disk = unclean(&runtime);
+    // This is the second try, which has twice the configured 10 seconds.
+    no_retries_left(&runtime, &disk);
     storage.recovery_available.store(true, Ordering::Release);
     *fake.hang.lock().unwrap() = "recovery";
     runtime.tick_recoveries(unix_ms()).unwrap();
@@ -167,14 +221,14 @@ async fn recovery_timeout_counts_from_start_stops_deletes_and_next_job_has_fresh
         );
         assert_eq!(host.job_free_mem_mib(at), 830);
     }
-    tick(&runtime, at + 9999);
+    tick(&runtime, at + 19_999);
     assert!(!fake
         .calls
         .lock()
         .unwrap()
         .iter()
         .any(|c| c.starts_with("delete:")));
-    tick(&runtime, at + 10000);
+    tick(&runtime, at + 20_000);
     assert!(fake
         .calls
         .lock()
@@ -189,9 +243,9 @@ async fn recovery_timeout_counts_from_start_stops_deletes_and_next_job_has_fresh
 }
 
 #[tokio::test]
-async fn unknown_guest_operation_deletes_and_reformatted_reply_clears_have() {
+async fn a_disk_the_guest_cannot_repair_goes_at_once_and_reformatted_reply_clears_have() {
     for reply in [
-        json!({"ok":false,"error":"unknown operation"}),
+        json!({"ok":false,"error":"mkfs.xfs: status=ExitStatus(unix_wait_status(256)) stdout= stderr=I/O error"}),
         json!({"ok":true,"recovery":"reformatted"}),
     ] {
         let (runtime, fake, storage) = fixture();
@@ -323,6 +377,7 @@ async fn evidence_gap_held_disk_refusal_does_not_pin_debit_or_loop_delete() {
 async fn foreign_holder_backs_off_deletion_without_vm_capacity_across_restart() {
     let (runtime, fake, storage) = fixture();
     let disk = unclean(&runtime);
+    no_retries_left(&runtime, &disk);
     let now = unix_ms();
     fake.disk_holders
         .lock()
@@ -469,4 +524,125 @@ async fn a_recovery_stops_only_unproved_holders_and_never_holds_up_the_tick() {
         [&format!("stop:{JOB}"), &format!("stop:{recovery}")],
         "the acknowledged VMs need no second stop"
     );
+}
+
+/// An error of the host's own says nothing about the disk.
+#[tokio::test]
+async fn a_check_that_nobody_could_make_is_repeated_three_times_before_the_disk_goes() {
+    // The helper refuses the start, or a guest of another version doesn't know
+    // the request.
+    for refused_start in [true, false] {
+        let (runtime, fake, storage) = fixture();
+        let disk = unclean(&runtime);
+        storage.recovery_available.store(true, Ordering::Release);
+        fake.refuse_recovery_start
+            .store(refused_start, Ordering::Release);
+        let unknown = json!({"ok":false,"error":"unknown operation"});
+        *fake.recovery_reply.lock().unwrap() = Some(unknown);
+        let mut now = unix_ms();
+        for (tries, pause_ms) in [(1, 10_000), (2, 30_000), (3, 90_000)] {
+            let checked = checked_at(&runtime, &disk, now).await;
+            assert!(checked.quarantined && !checked.deleted);
+            let starts = || fake.recovery_starts.lock().unwrap().len();
+            assert_eq!(starts(), tries);
+            // The next one waits, so that a short fault can pass.
+            tick_at(&runtime, now + pause_ms - 1);
+            assert_eq!(starts(), tries);
+            now += pause_ms;
+        }
+        assert!(!deleted(&fake));
+        let checked = checked_at(&runtime, &disk, now).await;
+        assert!(checked.deleted && deleted(&fake));
+        // Every try has a VM of its own.
+        let starts = fake.recovery_starts.lock().unwrap();
+        let ids: BTreeSet<_> = starts.iter().map(|start| &start.job_id).collect();
+        assert_eq!(ids.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_check_that_works_keeps_the_disk_and_forgets_the_failures() {
+    let (runtime, fake, storage) = fixture();
+    let disk = unclean(&runtime);
+    storage.recovery_available.store(true, Ordering::Release);
+    fake.refuse_recovery_start.store(true, Ordering::Release);
+    let now = unix_ms();
+    let checked = checked_at(&runtime, &disk, now).await;
+    assert_eq!(checked.recovery_retries.unwrap().failed, 1);
+    fake.refuse_recovery_start.store(false, Ordering::Release);
+    let runtime = restart(runtime, fake.clone(), storage);
+    let checked = checked_at(&runtime, &disk, now + 10_000).await;
+    assert!(!checked.quarantined && !checked.deleted && !deleted(&fake));
+    assert_eq!(checked.recovery_retries, None);
+    assert_eq!(checked.recovery_result.as_deref(), Some("repaired"));
+}
+
+#[tokio::test]
+async fn a_check_out_of_time_gets_one_second_try_with_twice_the_time_and_alone() {
+    let (runtime, fake, storage) = fixture();
+    let disk = unclean(&runtime);
+    storage.recovery_available.store(true, Ordering::Release);
+    let exhausted = json!({"ok":false,"error":"recovery budget exhausted"});
+    *fake.recovery_reply.lock().unwrap() = Some(exhausted);
+    let now = unix_ms();
+    let checked = checked_at(&runtime, &disk, now).await;
+    assert!(checked.quarantined && !checked.deleted);
+    // While another disk is checked, the second try waits.
+    {
+        let mut host = runtime.host.lock().unwrap();
+        let mut other = checked.clone();
+        other.recovery_retries = None;
+        let recovery = json!({"id":JOB2,"memory_debit_mib":0,"guest_ram_mib":1,
+            "started_at_ms":now,"phase":"running","retry_after_ms":now + 1_000_000});
+        other.recovery = Some(serde_json::from_value(recovery).unwrap());
+        host.snapshot.per_job.disks.insert("other".into(), other);
+    }
+    tick_at(&runtime, now + 1);
+    assert_eq!(fake.recovery_starts.lock().unwrap().len(), 1);
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.snapshot.per_job.disks.remove("other");
+    }
+    let checked = checked_at(&runtime, &disk, now + 2).await;
+    assert!(checked.deleted && deleted(&fake));
+    let requests = fake.recovery_budgets.lock().unwrap().clone();
+    assert_eq!(requests, [10_000, 20_000]);
+}
+
+#[tokio::test]
+async fn after_a_long_outage_the_guest_is_asked_before_the_time_limit_decides() {
+    for gone in [false, true] {
+        let (runtime, fake, storage) = fixture();
+        let disk = unclean(&runtime);
+        storage.recovery_available.store(true, Ordering::Release);
+        let now = unix_ms();
+        let id = {
+            let mut host = runtime.host.lock().unwrap();
+            host.reserve_recovery(&disk, now).unwrap();
+            let recovery = host.snapshot.per_job.disks[&disk].recovery.clone().unwrap();
+            host.recovery_phase(&disk, &recovery.id, Phase::Running, now, None)
+                .unwrap();
+            let mut next = host.snapshot.clone();
+            let stored = next.per_job.disks.get_mut(&disk).unwrap();
+            stored.recovery.as_mut().unwrap().started_at_ms = Some(now - 60 * 60 * 1000);
+            host.save(next).unwrap();
+            recovery.id
+        };
+        if gone {
+            // The server went down during the check.
+            fake.gone.lock().unwrap().insert(id);
+        }
+        let runtime = restart(runtime, fake.clone(), storage);
+        let checked = checked_at(&runtime, &disk, now).await;
+        assert!(!checked.deleted && !deleted(&fake));
+        assert_eq!(checked.quarantined, gone);
+        if gone {
+            assert_eq!(checked.recovery_retries.unwrap().failed, 1);
+            let checked = checked_at(&runtime, &disk, now + 10_000).await;
+            assert!(!checked.quarantined && !checked.deleted);
+        } else {
+            assert_eq!(checked.recovery_result.as_deref(), Some("repaired"));
+            assert_eq!(*fake.recovery_budgets.lock().unwrap(), [10_000]);
+        }
+    }
 }

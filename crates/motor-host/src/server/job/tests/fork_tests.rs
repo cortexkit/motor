@@ -93,6 +93,7 @@ excluded_disk!(
         guest_ram_mib: 1,
         started_at_ms: Some(1),
         retry_after_ms: None,
+        again: false,
         phase: crate::state::jobs::recovery::Phase::Running,
     })
 );

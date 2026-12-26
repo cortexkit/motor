@@ -891,6 +891,7 @@ mod rollback_tests {
                 quarantined: false,
                 recovery: None,
                 recovery_result: None,
+                recovery_retries: None,
                 deleted: false,
                 have: Vec::new(),
             },
@@ -971,6 +972,7 @@ mod rollback_tests {
                 quarantined: false,
                 recovery: None,
                 recovery_result: None,
+                recovery_retries: None,
                 deleted: false,
                 have: Vec::new(),
             },
@@ -1041,6 +1043,7 @@ fn legacy_loader_opens_job_claim_lease_and_ignores_boot_timestamp() {
             quarantined: false,
             recovery: None,
             recovery_result: None,
+            recovery_retries: None,
             deleted: false,
             have: vec![motor_protocol::MirrorRef {
                 repository: Some("/repo".into()),
@@ -1103,6 +1106,7 @@ fn legacy_loader_opens_job_claim_lease_and_ignores_boot_timestamp() {
             started_at_ms: Some(123),
             phase,
             retry_after_ms: None,
+            again: false,
         });
         journal.store(&current).unwrap();
         drop(journal);

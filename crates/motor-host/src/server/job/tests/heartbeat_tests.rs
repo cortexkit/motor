@@ -773,6 +773,7 @@ fn memory_advertisement_logs_the_actual_accounting_inputs_and_unreserved_disk_wa
             started_at_ms: None,
             phase: crate::state::jobs::recovery::Phase::Running,
             retry_after_ms: None,
+            again: false,
         });
     host.job_vm_file_mib = Some(512);
     let logs = crate::test_logs::capture(|| {

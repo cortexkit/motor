@@ -98,6 +98,9 @@ pub struct WorkspaceDisk {
     pub recovery: Option<recovery::Recovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_result: Option<String>,
+    /// Checks of this disk that gave no answer since its last unclean end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_retries: Option<recovery::Retries>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
     /// Oldest-first mirror pins from runner reports, never caller candidates.
@@ -670,6 +673,7 @@ impl Host {
                     quarantined: false,
                     recovery: None,
                     recovery_result: None,
+                    recovery_retries: None,
                     deleted: false,
                     have: Vec::new(),
                 })
