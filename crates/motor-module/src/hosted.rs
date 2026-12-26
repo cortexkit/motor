@@ -694,6 +694,8 @@ const MAX_CONNECT_PAUSE: Duration = Duration::from_secs(4);
 /// What a lease keeps of its lifetime for the work between the connection and
 /// Run. The server ends a connection on which no Run arrives in time.
 const RUN_RESERVE: Duration = Duration::from_secs(120);
+/// What Run itself may need to reach the server, whose clock can also be ahead.
+const RUN_MARGIN: Duration = Duration::from_secs(15);
 pub(crate) const HOST_LOST_GRACE_S: u64 = 600;
 pub(crate) const CANCEL_ACKNOWLEDGED: &str = "hosted_cancel_acknowledged: awaiting runner terminal";
 pub(crate) const LEASE_WAIT_LABEL: &str = "a free Linux server";
@@ -1230,12 +1232,18 @@ fn resource_mismatch(
 /// For how long ck-motor may still wait before it goes on with this lease. The
 /// server takes the token, and then Run, only until the token expires.
 pub(crate) fn time_to_wait(lease: &Lease) -> Duration {
+    lifetime(lease).saturating_sub(RUN_RESERVE)
+}
+/// For how long the server of this lease still takes Run.
+pub(crate) fn time_to_run(lease: &Lease) -> Duration {
+    lifetime(lease).saturating_sub(RUN_MARGIN)
+}
+fn lifetime(lease: &Lease) -> Duration {
     Duration::from_millis(
         lease
             .token_expires_at_ms
             .saturating_sub(crate::storage::now_ms()),
     )
-    .saturating_sub(RUN_RESERVE)
 }
 /// Whether CLOUD accepts `placement` as a lease's `placement_hint`: a host in
 /// the name grammar, optionally with the `boat:` prefix of a Boat placement,
@@ -1525,6 +1533,8 @@ enum RebookCause<'a> {
     /// The booked machine could not be reached.
     Unreachable(&'a str),
     RunnerFull(&'a str),
+    /// The job's files were packed for longer than the server waits for Run.
+    PackedTooLong(&'a str),
     /// The broker gave the booking up before anything was sent to its server.
     GivenUp,
     /// The broker had no server for the job, and another copy of its checkout is
@@ -2912,17 +2922,30 @@ impl Client {
         storage: &Storage,
         budget: Option<SavedBudget>,
     ) -> Result<(), Error> {
+        self.rebook_before_run(id, storage, budget, RebookCause::RunnerFull)
+    }
+
+    /// Run was never sent, and this server doesn't take it any more.
+    pub(crate) fn rebook_after_long_packing(
+        &self,
+        id: Uuid,
+        storage: &Storage,
+        budget: Option<SavedBudget>,
+    ) -> Result<(), Error> {
+        self.rebook_before_run(id, storage, budget, RebookCause::PackedTooLong)
+    }
+
+    fn rebook_before_run<'a>(
+        &'a self,
+        id: Uuid,
+        storage: &Storage,
+        budget: Option<SavedBudget>,
+        cause: impl FnOnce(&'a str) -> RebookCause<'a>,
+    ) -> Result<(), Error> {
         let mut body = self.route.lease_request.clone().ok_or(Error::Broker)?;
         body.queue_key.clone_from(&self.route.lease_queue_key);
         let host = &self.route.placement.as_ref().ok_or(Error::Broker)?.host;
-        self.rebook(
-            id,
-            &mut body,
-            storage,
-            false,
-            budget,
-            RebookCause::RunnerFull(host),
-        )
+        self.rebook(id, &mut body, storage, false, budget, cause(host))
     }
 
     /// Settles the previous booking of a job that provably never started and
@@ -3076,6 +3099,9 @@ impl Client {
         if let RebookCause::ConnectCapacity(host) | RebookCause::RunnerFull(host) = cause {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 host, "hosted capacity refusal; re-booking");
+        } else if let RebookCause::PackedTooLong(host) = cause {
+            tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
+                host, "hosted booking ended while the files were packed; re-booking");
         } else if let RebookCause::Unreachable(host) = cause {
             tracing::info!(job_id = %id, old_lease_id = %old_id, new_lease_id = %body.job_id,
                 host, "hosted machine unreachable; re-booking");

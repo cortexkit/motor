@@ -881,7 +881,12 @@ only look something up don't count, so a job whose server has everything already
 never waits. The wait comes after the job got its server and shows no progress of
 its own. A cancel ends the wait and the job as cancelled. If ck-motor stops, the
 job stays saved and goes on after the restart. The server takes a job only for five minutes after the
-lease; two minutes before that, a job starts to pack without its turn. Tests:
+lease; two minutes before that, a job starts to pack without its turn. If packing
+itself takes longer than that, as for the first upload of a very large repository,
+the job gives the booking back and asks for another under the same queue key. The
+packed files are kept, and a server that needs the same ones gets them at once.
+This happens at most three times. Tests:
+`a_job_that_packs_for_longer_than_its_server_waits_gets_another_booking`,
 `two_jobs_pack_at_once_and_the_others_wait_for_their_turn`,
 `a_job_whose_server_would_not_wait_longer_packs_without_a_turn`,
 `a_job_waits_for_its_turn_to_pack_and_a_cancel_ends_the_wait`,

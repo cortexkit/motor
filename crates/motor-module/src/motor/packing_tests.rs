@@ -49,6 +49,54 @@ async fn a_job_waits_for_its_turn_to_pack_and_a_cancel_ends_the_wait() {
     }
 }
 
+/// The server ends a connection on which no Run arrives within five minutes.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_packs_for_longer_than_its_server_waits_gets_another_booking() {
+    // The paused clock stands still while a blocking task runs.
+    let (_release, held) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || held.recv());
+    async fn until(ready: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !ready() {
+            assert!(started.elapsed() < Duration::from_secs(20), "timed out");
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+    }
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.has_no_commits.store(true, Ordering::SeqCst);
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let busy = motor.packing.occupy();
+    let stream = motor.run(Harness::request(&repo)).unwrap();
+    until(|| motor.packing.waits.load(Ordering::SeqCst) == 1).await;
+    tokio::time::advance(Duration::from_secs(301)).await;
+    let job = tokio::spawn(records(stream));
+    until(|| job.is_finished()).await;
+    let (_, terminal) = job.await.unwrap();
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+    let bookings: Vec<serde_json::Value> = {
+        let bodies = h.lease_bodies.lock().unwrap();
+        bodies
+            .iter()
+            .map(|body| serde_json::from_slice(body).unwrap())
+            .collect()
+    };
+    assert_eq!(bookings.len(), 2, "{bookings:?}");
+    assert_ne!(bookings[0]["job_id"], bookings[1]["job_id"]);
+    assert!(bookings[0]["queue_key"].is_string());
+    assert_eq!(bookings[0]["queue_key"], bookings[1]["queue_key"]);
+    // Only one server got Run, and the files were packed only once.
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(motor.packing.waits.load(Ordering::SeqCst), 1);
+    drop(busy);
+}
+
 /// A directly configured server that has none of the commits it is asked about.
 struct EmptyPeer;
 

@@ -1298,6 +1298,9 @@ impl Motor {
         let mut caller_placement = None;
         // A fresh broker booking still belongs to the same submission.
         let mut budget = resume_placement.map(|saved| saved.budget);
+        // The packed files, with the server's answer that they were packed for.
+        let mut packed = None;
+        let mut packed_too_long = 0;
         let (admission, channel, upload) = loop {
             let state = self.hosted_state(id);
             let runner_full_rebook = state.as_ref().is_some_and(|s| s.runner_full_rebook);
@@ -1310,6 +1313,7 @@ impl Motor {
             let mut registered_host = false;
             // Without a lease nothing limits the time until Run.
             let mut time_to_wait = Duration::from_secs(60 * 60);
+            let mut time_to_run = time_to_wait;
             let opened = if let Some(client) = &client {
                 match client
                     .run_for_caller(
@@ -1327,6 +1331,7 @@ impl Motor {
                     }
                     Ok((channel, lease)) => {
                         time_to_wait = crate::hosted::time_to_wait(&lease);
+                        time_to_run = crate::hosted::time_to_run(&lease);
                         registered_host =
                             lease.ssh.is_none() && !lease.placement.host.starts_with("boat:");
                         caller_placement = if self
@@ -1589,21 +1594,25 @@ impl Motor {
             let ended = self.cancelled_or_stopping(id, wake.clone());
             let runtime = tokio::runtime::Handle::current();
             let patience = connected + time_to_wait;
-            let bundles = tokio::task::spawn_blocking(move || {
-                packing.run(patience, runtime, ended, || {
-                    transfer_snapshots.transfer_bundles(
-                        id,
-                        &held.0,
-                        held.1.as_deref(),
-                        dependency_deltas,
-                        &git_dependency_cache,
-                        network,
-                    )
+            let packed_for = (held.clone(), dependency_deltas);
+            let bundles = match packed.take().filter(|(for_, _)| *for_ == packed_for) {
+                Some((_, bundles)) => Ok(bundles),
+                None => tokio::task::spawn_blocking(move || {
+                    packing.run(patience, runtime, ended, || {
+                        transfer_snapshots.transfer_bundles(
+                            id,
+                            &held.0,
+                            held.1.as_deref(),
+                            dependency_deltas,
+                            &git_dependency_cache,
+                            network,
+                        )
+                    })
                 })
-            })
-            .await
-            .map_err(io::Error::other)
-            .and_then(|bundles| bundles);
+                .await
+                .map_err(io::Error::other)
+                .and_then(|bundles| bundles),
+            };
             let (bundles, git_dependencies, upload) = match bundles {
                 Ok(b) => b,
                 // The job stays as it is stored, and a restart goes on with it.
@@ -1635,6 +1644,26 @@ impl Motor {
                         .map(|_| false);
                 }
             };
+            // Packing a very large history can take longer than a server waits for
+            // Run. The next server gets the files that are packed now, if it asks
+            // for the same ones.
+            if registered_host
+                && packed_too_long < 3
+                && tokio::time::Instant::now() >= connected + time_to_run
+            {
+                packed_too_long += 1;
+                packed = Some((packed_for, (bundles, git_dependencies, upload)));
+                drop(channel);
+                let state = self.hosted_state(id).expect("a hosted job has a booking");
+                self.hosted_client(state)
+                    .rebook_after_long_packing(
+                        id,
+                        &self.storage,
+                        budget.map(|budget| budget.saved()),
+                    )
+                    .map_err(|error| io::Error::other(error.detail()))?;
+                continue;
+            }
             // Even a job that has waited its whole limit gets the start its server
             // offers at once: it was granted this server within the limit. With a
             // limit of zero, the server's first heartbeat would withdraw it.
