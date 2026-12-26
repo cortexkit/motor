@@ -1732,10 +1732,95 @@ pub(crate) fn direct_hosted_value(
     hosted: &crate::HostedJobState,
     hide_names: bool,
 ) -> serde_json::Result<Value> {
-    if hide_names {
-        serde_json::to_value(crate::hosted::placement::DirectHostedDisplay::without_runner(hosted))
-    } else {
-        serde_json::to_value(hosted)
+    serde_json::to_value(crate::hosted::placement::DirectHostedDisplay::new(
+        hosted, hide_names,
+    ))
+}
+
+/// `record` as a direct caller gets it, with what the CLI needs of its job. The
+/// paths and the folder of its returned files come only with `first`, the first
+/// record of a stream.
+fn direct_record(
+    job: Option<&crate::storage::Job>,
+    mut record: StreamRecord,
+    first: bool,
+) -> serde_json::Result<Value> {
+    if let StreamRecord::Terminal(terminal) = &mut record {
+        crate::motor::cancel_any::explain(terminal, job);
+    }
+    let Some(job) = job else {
+        return serde_json::to_value(record);
+    };
+    let hide_names = job.hides_hosted_names();
+    let hosted = job.hosted_route_ref();
+    if let (true, Some(hosted), StreamRecord::Terminal(terminal)) =
+        (hide_names, hosted, &mut record)
+    {
+        crate::agent_route::redact_terminal(terminal, hosted);
+    }
+    let mut value = serde_json::to_value(record)?;
+    if let Some(hosted) = hosted {
+        value["hosted"] = direct_hosted_value(hosted, hide_names)?;
+    }
+    if let Some(result) = &job.return_result {
+        value["return_result"] = serde_json::to_value(result)?;
+    }
+    if let Some(cap) = job.return_cap_bytes {
+        value["return_cap_bytes"] = serde_json::json!(cap);
+    }
+    if let Some(paths) = job.return_requested.as_ref().filter(|_| first) {
+        value["return_paths"] = serde_json::to_value(paths)?;
+        if let Some(workspace) = &job.workspace_key {
+            value["return_workspace"] = serde_json::json!(workspace);
+        }
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod direct_record_tests {
+    use super::*;
+    use motor_protocol::{BytePayload, Outcome, Output, OutputStream, TerminalRecord};
+
+    #[test]
+    fn a_stored_terminal_does_not_travel_beside_an_output_record() {
+        let id = Uuid::now_v7();
+        let detail = "crates/generated/file.rs ".repeat(4_000);
+        let mut terminal = TerminalRecord::new(id, Outcome::Exit { code: 1 }, 0, 0, 0);
+        terminal.refusal_detail = Some(detail.clone());
+        let mut job = crate::storage::Job {
+            hosted: Some(crate::HostedJobState {
+                placement: Some(motor_lease::Placement {
+                    host: "test-host".into(),
+                    vm: None,
+                }),
+                max_runtime_s: Some(60),
+                terminal: Some(terminal),
+                ..crate::HostedJobState::default()
+            }),
+            return_requested: Some(vec!["/work/artifact".into()]),
+            workspace_key: Some("/work".into()),
+            ..crate::storage::Job::default()
+        };
+        let output = |seq| {
+            StreamRecord::Output(Output::new(
+                seq,
+                OutputStream::Stdout,
+                BytePayload(b"line\n".to_vec()),
+            ))
+        };
+        let first = direct_record(Some(&job), output(1), true).unwrap();
+        assert!(first.to_string().len() < 1_000, "{first}");
+        assert_eq!(first["hosted"]["placement"]["host"], "test-host");
+        assert_eq!(first["hosted"]["max_runtime_s"], 60);
+        assert_eq!(first["return_paths"], serde_json::json!(["/work/artifact"]));
+        assert_eq!(first["return_workspace"], "/work");
+        let second = direct_record(Some(&job), output(2), false).unwrap();
+        assert!(second.get("return_paths").is_none(), "{second}");
+        // The terminal record itself still carries its own detail.
+        let terminal = job.hosted.as_mut().unwrap().terminal.take().unwrap();
+        let last = direct_record(Some(&job), StreamRecord::Terminal(terminal), false).unwrap();
+        assert_eq!(last["refusal_detail"], detail);
     }
 }
 
@@ -1747,8 +1832,8 @@ async fn pump_direct_secret(
     let id = stream.job_id;
     let storage = stream.storage();
     let mut terminal = false;
-    let mut return_context_sent = false;
-    let result = forward(ctx.cancelled(), stream, |mut record| {
+    let mut first = true;
+    let result = forward(ctx.cancelled(), stream, |record| {
         match &record {
             StreamRecord::Accepted(_) => {
                 tracing::info!(caller = "direct", job_id = %id, "direct job accepted")
@@ -1766,49 +1851,11 @@ async fn pump_direct_secret(
         let direct_job = secret
             .take()
             .map(|secret| serde_json::json!({"job_id": id, "secret": secret.expose()}));
-        let job = storage.job(id);
-        if let StreamRecord::Terminal(terminal) = &mut record {
-            crate::motor::cancel_any::explain(terminal, job.as_ref());
-        }
-        let hide_names = job.as_ref().is_some_and(|job| job.hides_hosted_names());
-        let hosted = job.and_then(|j| j.hosted_route());
-        if hide_names {
-            if let (Some(hosted), StreamRecord::Terminal(terminal)) = (&hosted, &mut record) {
-                crate::agent_route::redact_terminal(terminal, hosted);
-            }
-        }
-        let return_result = storage.job(id).and_then(|j| j.return_result);
-        let return_paths = if return_context_sent {
-            None
-        } else {
-            storage.job(id).and_then(|j| j.return_requested)
-        };
-        return_context_sent = true;
-        let return_workspace = return_paths
-            .as_ref()
-            .and_then(|_| storage.job(id)?.workspace_key);
-        let return_cap = storage.job(id).and_then(|j| j.return_cap_bytes);
+        let value = direct_record(storage.job(id).as_ref(), record, std::mem::take(&mut first));
         async move {
-            let mut value = serde_json::to_value(record).map_err(io::Error::other)?;
+            let mut value = value.map_err(io::Error::other)?;
             if let Some(direct_job) = direct_job {
                 value["direct_job"] = direct_job;
-            }
-            if let Some(hosted) = hosted {
-                value["hosted"] =
-                    direct_hosted_value(&hosted, hide_names).map_err(io::Error::other)?;
-            }
-            if let Some(result) = return_result {
-                value["return_result"] = serde_json::to_value(result).map_err(io::Error::other)?;
-            }
-            if let Some(paths) = return_paths {
-                value["return_paths"] = serde_json::to_value(paths).map_err(io::Error::other)?;
-            }
-            if let Some(cap) = return_cap {
-                value["return_cap_bytes"] = serde_json::json!(cap);
-            }
-            if let Some(workspace) = return_workspace {
-                value["return_workspace"] =
-                    serde_json::to_value(workspace).map_err(io::Error::other)?;
             }
             reply(ctx, value).await
         }

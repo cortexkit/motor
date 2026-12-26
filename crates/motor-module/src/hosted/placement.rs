@@ -8,8 +8,8 @@ use std::{net::SocketAddrV4, ops::Deref};
 
 pub(crate) const FIRST_PARTY: &str = "first_party";
 
-/// Direct CLI display metadata. Linux and Boat may still send the full route;
-/// native jobs send only this subset, without a runner placement.
+/// What the CLI shows of a hosted job. It travels beside every record, so it
+/// holds nothing that grows with the job, such as its recorded terminal.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct DirectHostedDisplay {
     #[serde(default)]
@@ -23,10 +23,11 @@ pub(crate) struct DirectHostedDisplay {
 }
 
 impl DirectHostedDisplay {
-    pub(crate) fn without_runner(route: &super::HostedJobState) -> Self {
+    /// `hide_names` leaves out the server of a macOS or Windows job.
+    pub(crate) fn new(route: &super::HostedJobState, hide_names: bool) -> Self {
         Self {
             run_sent: route.run_sent(),
-            placement: None,
+            placement: route.placement.clone().filter(|_| !hide_names),
             workspace_slot: route.workspace_slot,
             max_runtime_s: route.max_runtime_s,
             billed_vcpu_ms: route.billed_vcpu_ms,
