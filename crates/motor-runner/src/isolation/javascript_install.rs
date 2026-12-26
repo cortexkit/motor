@@ -409,9 +409,11 @@ fn confined_install(
         }
         Ok(view)
     })();
+    let started = view.is_ok();
     // As "other", because "not found" would be reported as a missing manager.
     let failed = |error: io::Error| javascript_install_failure(io::Error::other(error));
-    let result = view.map_err(failed).and_then(|view| {
+    let unstarted = |error: io::Error| unstarted_install_failure(io::Error::other(error));
+    let result = view.map_err(unstarted).and_then(|view| {
         helper::run(
             config,
             Helper::JavascriptInstall,
@@ -435,7 +437,7 @@ fn confined_install(
     }
     let mut finished = Ok(());
     for folder in folders {
-        let taken = folder.take_back(result.is_ok());
+        let taken = folder.take_back(started, result.is_ok());
         // A failure that must refuse the job outranks one that only warns.
         if let Err(error) = taken {
             let outranks = match &finished {
@@ -527,7 +529,9 @@ impl ModulesFolder {
     }
 
     /// Makes the folder and all in it the runner's again, or removes it.
-    fn take_back(&self, installed: bool) -> io::Result<()> {
+    /// `started` says whether the manager may have run, `installed` whether it
+    /// succeeded.
+    fn take_back(&self, started: bool, installed: bool) -> io::Result<()> {
         if self.created {
             match unlink(&self.parent, MODULES, libc::AT_REMOVEDIR) {
                 Ok(()) => return Ok(()),
@@ -543,6 +547,11 @@ impl ModulesFolder {
             return Ok(());
         };
         let error = self.named("take back", &error);
+        if !started {
+            // Whatever stands in the way was there before. The hand-over left the
+            // same files alone, so nothing has changed.
+            return Err(unstarted_install_failure(error));
+        }
         if self.tracked {
             return Err(error);
         }

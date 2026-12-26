@@ -710,24 +710,44 @@ struct JavascriptPreparation {
 }
 
 #[derive(Debug)]
-struct JavascriptInstallFailure(String);
+struct JavascriptInstallFailure {
+    message: String,
+    /// Whether the package manager may have run, and so changed files.
+    started: bool,
+}
 
 impl std::fmt::Display for JavascriptInstallFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
+        self.message.fmt(formatter)
     }
 }
 
 impl std::error::Error for JavascriptInstallFailure {}
 
 pub(crate) fn javascript_install_failure(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), JavascriptInstallFailure(error.to_string()))
+    install_failure(error, true)
+}
+
+/// A failure while an install was prepared, before anything could change a file.
+fn unstarted_install_failure(error: io::Error) -> io::Error {
+    install_failure(error, false)
+}
+
+fn install_failure(error: io::Error, started: bool) -> io::Error {
+    let message = error.to_string();
+    io::Error::new(error.kind(), JavascriptInstallFailure { message, started })
+}
+
+/// For an install failure, whether the package manager may have run.
+fn failed_install_started(error: &io::Error) -> Option<bool> {
+    let failure = error
+        .get_ref()?
+        .downcast_ref::<JavascriptInstallFailure>()?;
+    Some(failure.started)
 }
 
 fn is_javascript_install_failure(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|e| e.is::<JavascriptInstallFailure>())
+    failed_install_started(error).is_some()
 }
 
 fn prepare_javascript_advisory(
@@ -767,6 +787,7 @@ fn prepare_javascript_advisory(
                 // pristine copy to restore it from, keep refusing a failed
                 // install that could have modified that tracked content.
                 if attempted
+                    && failed_install_started(&error) == Some(true)
                     && std::iter::once(entry.directory.clone())
                         .chain(javascript_member_directories(tracked, &entry))
                         .any(|directory| {
@@ -1769,10 +1790,10 @@ fn run_javascript_install_via(
                 "\nMotor doesn't run a project's pnpmfile, so it can't install from a lockfile that was made with one",
             );
         }
-        if is_javascript_install_failure(&error) {
-            javascript_install_failure(io::Error::other(message))
-        } else {
-            io::Error::other(message)
+        let message = io::Error::other(message);
+        match failed_install_started(&error) {
+            Some(started) => install_failure(message, started),
+            None => message,
         }
     })
 }

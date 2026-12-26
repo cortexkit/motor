@@ -342,18 +342,35 @@ fn tracked_modules_are_handed_over_as_they_are_and_kept() {
         "tracked"
     );
     // An earlier job gave a tracked file a second name outside node_modules.
-    // Handing it over would let the install change that file, too.
+    // Handing it over would let the install change that file, too. Nothing cleans
+    // such a folder, so refusing the job would refuse all later ones as well.
     fs::hard_link(
         c.f.workspace.join("node_modules/tracked/index.js"),
         c.f.workspace.join("other-name"),
     )
     .unwrap();
+    for _ in 0..2 {
+        let warnings = c.prepare(&tree).unwrap().warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("tracked/index.js has more than one name"),
+            "{warnings:?}"
+        );
+        assert!(c.exists("other-name") && c.exists("node_modules/dep/a"));
+    }
+    assert_eq!(c.installs().len(), 1, "no other install may start");
+}
+
+/// Once the manager has run, nobody can tell whether tracked files are intact.
+#[test]
+fn a_failed_install_into_tracked_modules_still_refuses_the_job() {
+    let c = Confined::new("echo changed > node_modules/tracked/index.js\nexit 1");
+    c.write("package.json", "{}");
+    c.write("package-lock.json", "{}");
+    c.write("node_modules/tracked/index.js", "tracked");
+    let tree = tracked_tree(&c.f.workspace);
     let error = c.prepare(&tree).unwrap_err().to_string();
-    assert!(
-        error.contains("tracked/index.js has more than one name"),
-        "{error}"
-    );
-    assert_eq!(c.installs().len(), 1, "the second install must not start");
+    assert!(error.contains("exited with status 1"), "{error}");
 }
 
 #[test]
@@ -501,6 +518,7 @@ fn a_link_in_place_of_the_enclosing_modules_is_never_followed() {
         "{warnings:?}"
     );
     assert!(c.installs().is_empty());
+    assert!(c.exists("node_modules"), "the link is left alone");
     assert_eq!(
         fs::metadata(outside.join("file"))
             .unwrap()
