@@ -14,6 +14,10 @@ const PATIENCE: Duration = Duration::from_secs(10 * 60);
 pub(crate) const OUT_OF_REACH_NOTICE: &str =
     "the job has ended, but its server can't be reached; trying for up to 10 min to get its output";
 
+/// The same, when the server answers but turns ck-motor away.
+pub(crate) const REFUSED_NOTICE: &str =
+    "the job has ended, but its server doesn't accept connections for now; trying for up to 10 min to get its output";
+
 /// The job has ended, and its output can't be fetched for now. The text says so.
 #[derive(Clone, Debug)]
 pub(crate) struct OutputUnavailable(pub(crate) String);
@@ -37,7 +41,7 @@ pub(super) enum Next {
     /// Over a new connection, from the last record that arrived.
     Retry,
     /// The same, and the caller has to be told why nothing arrives.
-    TellAndRetry,
+    TellAndRetry(&'static str),
     /// The output is gone.
     Expired,
     /// Not now. The error tells the caller why.
@@ -49,10 +53,7 @@ pub(super) struct FinishedReplay {
     /// When the first attempt after the last new record began.
     since: Instant,
     failures: u32,
-    /// Whether the server may still hold an older connection of this replay.
-    attached: bool,
-    refusals: u32,
-    /// Whether the caller was told that the server can't be reached.
+    /// Whether the caller was told why nothing arrives.
     told: bool,
 }
 
@@ -62,22 +63,19 @@ impl FinishedReplay {
             cursor,
             since: Instant::now(),
             failures: 0,
-            attached: false,
-            refusals: 0,
             told: false,
         }
     }
 
     /// The owner fetches the output again, possibly for a new caller.
     pub(super) fn rewound(&mut self) {
-        self.attached = true;
         self.told = false;
     }
 
-    fn tell(&mut self, next: Next) -> Next {
+    fn tell(&mut self, next: Next, notice: &'static str) -> Next {
         if matches!(next, Next::Retry) && !self.told {
             self.told = true;
-            return Next::TellAndRetry;
+            return Next::TellAndRetry(notice);
         }
         next
     }
@@ -91,11 +89,11 @@ impl FinishedReplay {
         wanted: bool,
         job: Option<&TerminalRecord>,
     ) -> Next {
-        self.attached = true;
-        let next = self.failed(cursor, cause, wanted, job);
+        let cause = format!("the server can't be reached ({cause})");
+        let next = self.failed(cursor, &cause, wanted, job);
         // The first new connection often works at once.
         if self.failures > 1 {
-            self.tell(next)
+            self.tell(next, OUT_OF_REACH_NOTICE)
         } else {
             next
         }
@@ -119,25 +117,19 @@ impl FinishedReplay {
         if !unwanted && self.since.elapsed() < PATIENCE {
             return Next::Retry;
         }
-        Next::GiveUp(give_up(
-            job,
-            &format!("the server can't be reached ({cause})"),
-        ))
+        Next::GiveUp(give_up(job, cause))
     }
 
-    /// The connection wasn't opened because of `error`.
+    /// The connection wasn't opened because of `error`. `gone` says whether the
+    /// server has refused ck-motor for so long that it can't have the job.
     pub(super) fn not_opened(
         &mut self,
         cursor: u64,
         error: Error,
+        gone: bool,
         wanted: bool,
         job: Option<&TerminalRecord>,
     ) -> Next {
-        // A server that hasn't noticed the lost connection yet can refuse a new one.
-        if error == Error::AttachAuth && self.attached && self.refusals < 2 {
-            self.refusals += 1;
-            return self.failed(cursor, error.code(), wanted, job);
-        }
         match error {
             // The broker or the server no longer has the job, or doesn't let
             // anyone attach to it any more.
@@ -145,21 +137,36 @@ impl FinishedReplay {
             | Error::Released
             | Error::NotGranted
             | Error::ReattachUnknown
-            | Error::AttachAuth
             | Error::SandboxLost
             | Error::BrokerRefused => Next::Expired,
+            Error::AttachAuth if gone => Next::Expired,
+            Error::AttachAuth
+            | Error::HostFull
+            | Error::Capacity
+            | Error::StorageFull
+            | Error::InternalFailure => {
+                let cause = format!(
+                    "the server doesn't accept connections for now ({})",
+                    error.code()
+                );
+                let next = self.failed(cursor, &cause, wanted, job);
+                // A server that hasn't noticed a lost connection yet refuses the
+                // next one for some seconds.
+                if self.failures > 2 {
+                    self.tell(next, REFUSED_NOTICE)
+                } else {
+                    next
+                }
+            }
             Error::BrokerTransport
             | Error::Broker
             | Error::Connect
             | Error::AccountTransient(_)
             | Error::Provisioning(_)
-            | Error::HostFull
-            | Error::Capacity
-            | Error::NoCapacity(_)
-            | Error::StorageFull
-            | Error::InternalFailure => {
-                let next = self.failed(cursor, error.code(), wanted, job);
-                self.tell(next)
+            | Error::NoCapacity(_) => {
+                let cause = format!("the server can't be reached ({})", error.code());
+                let next = self.failed(cursor, &cause, wanted, job);
+                self.tell(next, OUT_OF_REACH_NOTICE)
             }
             // Asking again gives the same answer, for example without an account.
             error => Next::GiveUp(give_up(job, &error.detail())),
@@ -206,6 +213,28 @@ impl Motor {
         replay.interrupted(cursor, cause, wanted, ended.as_ref())
     }
 
+    /// Sends `notice` if the job belongs to somebody's terminal, as every direct
+    /// job does. An agent gets progress only if it asked for it, and an attach
+    /// doesn't record whether it did.
+    pub(super) async fn tell_terminal(
+        &self,
+        id: Uuid,
+        notice: &str,
+        tx: &mpsc::Sender<io::Result<StreamRecord>>,
+    ) -> io::Result<()> {
+        let direct = self
+            .storage
+            .job(id)
+            .is_some_and(|job| job.direct_secret_hash.is_some());
+        if !direct {
+            return Ok(());
+        }
+        let notice = Progress::new(ProgressPhase::Connect, 0, Some(notice.into()))
+            .expect("the notice is valid progress")
+            .with_job_id(id);
+        emit(tx, StreamRecord::Progress(notice)).await
+    }
+
     /// Carries out `next`. `None` means that the replay is tried again.
     pub(super) async fn end_replay(
         &self,
@@ -215,27 +244,46 @@ impl Motor {
     ) -> Option<io::Result<bool>> {
         match next {
             Next::Retry => None,
-            Next::TellAndRetry => {
-                // Agents get progress only if they ask for it, and this caller's
-                // attach can't say. A direct job belongs to somebody's terminal.
-                let direct = self
-                    .storage
-                    .job(id)
-                    .is_some_and(|job| job.direct_secret_hash.is_some());
-                if !direct {
-                    return None;
-                }
-                let notice =
-                    Progress::new(ProgressPhase::Connect, 0, Some(OUT_OF_REACH_NOTICE.into()))
-                        .expect("the notice is valid progress")
-                        .with_job_id(id);
-                emit(tx, StreamRecord::Progress(notice))
-                    .await
-                    .err()
-                    .map(Err)
-            }
+            Next::TellAndRetry(notice) => self.tell_terminal(id, notice, tx).await.err().map(Err),
             Next::Expired => Some(self.hosted_history_expired(id, tx).await.map(|_| false)),
             Next::GiveUp(error) => Some(Err(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_turns_the_replay_away_is_asked_for_ten_minutes() {
+        for error in [Error::AttachAuth, Error::HostFull, Error::Capacity] {
+            let mut replay = FinishedReplay::new(1);
+            let mut told = 0;
+            let mut ask = |gone| replay.not_opened(1, error, gone, true, None);
+            for _ in 0..19 {
+                match ask(false) {
+                    Next::Retry => {}
+                    Next::TellAndRetry(notice) => {
+                        assert_eq!(notice, REFUSED_NOTICE);
+                        told += 1;
+                    }
+                    _ => panic!("{error:?} ended the replay"),
+                }
+                tokio::time::advance(Duration::from_secs(30)).await;
+            }
+            assert_eq!(told, 1);
+            tokio::time::advance(Duration::from_secs(30)).await;
+            let Next::GiveUp(end) = ask(false) else {
+                panic!("{error:?} never ended");
+            };
+            assert!(OutputUnavailable::of(&end).is_some());
+            assert!(end.to_string().contains("doesn't accept connections"));
+            // Only `auth` can mean that the server doesn't have the job.
+            assert_eq!(
+                matches!(ask(true), Next::Expired),
+                error == Error::AttachAuth
+            );
         }
     }
 }

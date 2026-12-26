@@ -244,7 +244,6 @@ async fn a_reconnected_run_asks_only_for_what_it_has_not_printed() {
 #[tokio::test]
 async fn output_out_of_reach_is_said_once_and_without_doubt_about_the_job() {
     use motor_protocol::{Progress, ProgressPhase};
-    let notice = crate::motor::OUT_OF_REACH_NOTICE;
     let sentence = "the job ended with exit code 3, but its output can't be fetched now: the \
                     server can't be reached. The output may still be there; attach again later";
     let id = Uuid::now_v7();
@@ -264,7 +263,11 @@ async fn output_out_of_reach_is_said_once_and_without_doubt_about_the_job() {
     };
     let mut first = progress(ProgressPhase::PlacementWait, None);
     first["direct_job"] = json!({"job_id": id, "secret": "private"});
-    for name in ["attach", "run"] {
+    for (name, notice) in [
+        ("attach", crate::motor::REFUSED_NOTICE),
+        ("attach", crate::motor::RESULT_NOT_FETCHED),
+        ("run", crate::motor::OUT_OF_REACH_NOTICE),
+    ] {
         let scratch = cortexkit_test_support::ScratchDir::new("cli-output-out-of-reach");
         let directory = prepare_default_secret_directory_under(scratch.path()).unwrap();
         let client = Motor {

@@ -633,6 +633,8 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **Exit status 201, or the outcome is "unknown".** The command may have run. Don't rerun it blindly: run `ck motor attach JOB_ID --status` to see what happened, or `ck motor attach JOB_ID` to follow it.
 
+**`result not fetched yet`.** The build has ended or should have, but its server turns your computer away for now, for example just after the server itself restarted. Don't start the build again: Remote Builds keeps asking, and calls the result lost only if the server still refuses after at least an hour. You can close the window meanwhile and get the result later with `ck motor attach JOB_ID`.
+
 **`snapshot_failed`.** The snapshot couldn't be captured, most often because untracked files total more than 2 GiB. The refusal names the largest files. Add build output and other large files to `.gitignore`, or delete them.
 
 **Refused because the checkout path isn't allowed.** Linux jobs need the checkout, the working folder and any siblings under `/Users` or `/home`. Move the checkout there. Spaces and letters such as `ü` are fine, but a Linux job can't run in a folder whose path has a colon, a quotation mark, an apostrophe or a backslash. On Windows, the checkout has to be on a drive of your computer with a drive letter, not on the network; see [Use it on Windows](#use-it-on-windows).

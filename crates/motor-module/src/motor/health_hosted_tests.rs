@@ -4,7 +4,7 @@ use crate::hosted::{
     BillingStatus, Client, HOST_LOST_GRACE_S,
 };
 use crate::hosted_salt::tests::motor as test_motor;
-use crate::motor::{OutputUnavailable, OUT_OF_REACH_NOTICE};
+use crate::motor::{OutputUnavailable, OUT_OF_REACH_NOTICE, REFUSED_NOTICE, RESULT_NOT_FETCHED};
 use motor_protocol::{AttachRequest, Outcome, ProgressPhase, Ran, StreamRecord};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -593,7 +593,7 @@ async fn legacy_hosted_unknown_uses_the_conservative_health_deadline() {
 }
 
 #[tokio::test]
-async fn hosted_auth_health_and_status_share_one_recovery_until_original_deadline() {
+async fn hosted_auth_health_and_status_share_one_recovery_until_an_hour_of_refusals() {
     let h = Harness::new(Behavior::RefuseAttach("auth")).await;
     h.run_gate.send_replace(false);
     let scratch = cortexkit_test_support::ScratchDir::new("health-hosted-auth");
@@ -627,14 +627,39 @@ async fn hosted_auth_health_and_status_share_one_recovery_until_original_deadlin
     }
     h.run_gate.send_replace(true);
     first.await.unwrap();
+    // The server says the same word while it can't check a token. So the first
+    // refusals after the job's deadline only leave the result unfetched.
+    motor.storage.set_direct_secret_hash(id, [0; 32]).unwrap();
+    first_refusal_at(&motor, id, deadline).await;
+    for minutes in [1, 15, 45] {
+        motor.attach_refused(id, deadline + minutes * 60_000);
+        assert!(motor.storage.job(id).unwrap().local_terminal.is_none());
+        let status = motor.job_status(id).await.unwrap();
+        assert_eq!(status.waiting_on.as_deref(), Some(RESULT_NOT_FETCHED));
+        assert!(status.terminal.is_none());
+    }
+    // An attach goes on trying, and its terminal says why nothing comes.
+    let mut caller = motor.attach(AttachRequest::new(id, 0)).unwrap();
+    loop {
+        match caller.records.recv().await.unwrap().unwrap() {
+            StreamRecord::Accepted(_) => {}
+            StreamRecord::Progress(progress) => {
+                assert_eq!(progress.detail(), Some(RESULT_NOT_FETCHED));
+                break;
+            }
+            record => panic!("{record:?}"),
+        }
+    }
+    drop(caller);
+    let deadline = deadline + 60 * 60_000;
     motor.machine_jobs_health_at(deadline).await;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while motor.storage.job(id).unwrap().local_terminal.is_none() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("idle auth recovery must retire at the original deadline");
+    .expect("auth recovery must retire after an hour of refusals");
     let terminal = motor.storage.job(id).unwrap().local_terminal.unwrap();
     assert_eq!(terminal.outcome, Outcome::OutcomeUnknown);
     assert_eq!(terminal.ran, Some(Ran::Unknown("maybe".into())));
@@ -654,7 +679,7 @@ async fn hosted_auth_health_and_status_share_one_recovery_until_original_deadlin
 }
 
 #[tokio::test]
-async fn legacy_hosted_auth_uses_the_conservative_health_deadline() {
+async fn legacy_hosted_auth_uses_the_conservative_health_deadline_and_an_hour_of_refusals() {
     let h = Harness::new(Behavior::RefuseAttach("auth")).await;
     let scratch = cortexkit_test_support::ScratchDir::new("health-hosted-legacy-auth");
     let (motor, id) = detached_job(&h, &scratch).await;
@@ -665,12 +690,17 @@ async fn legacy_hosted_auth_uses_the_conservative_health_deadline() {
     let now = crate::hosted::now_s() * 1000;
     motor.machine_jobs_health_at(now).await;
     assert!(motor.storage.job(id).unwrap().local_terminal.is_none());
+    let now = now + 1000;
+    first_refusal_at(&motor, id, now + LEGACY_JOB_HORIZON_MS).await;
+    motor.attach_refused(id, now + LEGACY_JOB_HORIZON_MS + 30 * 60_000);
+    assert!(motor.storage.job(id).unwrap().local_terminal.is_none());
+    let now = now + 60 * 60_000;
     motor
-        .machine_jobs_health_at(now + LEGACY_JOB_HORIZON_MS + 1000)
+        .machine_jobs_health_at(now + LEGACY_JOB_HORIZON_MS)
         .await;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         while motor.storage.job(id).unwrap().local_terminal.is_none() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
@@ -1041,7 +1071,19 @@ async fn hosted_concurrent_rewinds_fold_to_oldest_waiting_cursor() {
     motor.close().await;
 }
 
-async fn assert_rewind_auth_outcome(refusals: usize, expected: Outcome) {
+async fn first_refusal_at(motor: &Motor, id: Uuid, now: u64) {
+    motor.machine_jobs_health_at(now).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !motor.is_refused(id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the job's result owner asks again");
+    assert!(motor.storage.job(id).unwrap().local_terminal.is_none());
+}
+
+async fn assert_rewind_outlasts_refusals(refusals: usize) {
     let h = Harness::new(Behavior::OwnerReplay).await;
     h.run_gate.send_replace(false);
     let scratch = cortexkit_test_support::ScratchDir::new("hosted-owner-expired-rewind-auth");
@@ -1055,43 +1097,29 @@ async fn assert_rewind_auth_outcome(refusals: usize, expected: Outcome) {
         .unwrap();
     h.attach_auth_refusals.store(refusals, Ordering::SeqCst);
     let mut late = motor.attach(AttachRequest::new(id, 11)).unwrap();
-    let recovered = matches!(expected, Outcome::Exit { code: 41 });
-    if recovered {
-        owner_outputs(&motor, id, &mut late, 11).await;
-        assert!(motor.storage.job(id).unwrap().local_terminal.is_none());
-        h.run_gate.send_replace(true);
-    }
+    // The pauses between the attempts add up to more than one record may take.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while owner_replay_cursors(&h).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the owner asks again after every refusal");
+    owner_outputs(&motor, id, &mut late, 11).await;
+    assert!(motor.storage.job(id).unwrap().local_terminal.is_none());
+    h.run_gate.send_replace(true);
     let StreamRecord::Terminal(terminal) = result_record(&mut late).await else {
         panic!("terminal missing")
     };
-    assert_eq!(terminal.outcome, expected);
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 41 });
     assert_eq!(
         result_record(&mut first).await,
-        StreamRecord::Terminal(terminal.clone())
+        StreamRecord::Terminal(terminal)
     );
-    assert_eq!(h.tokens.load(Ordering::SeqCst) - tokens, 3);
+    assert_eq!(h.tokens.load(Ordering::SeqCst) - tokens, refusals + 1);
     assert_eq!(h.attach_auth_refusals.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        owner_replay_cursors(&h),
-        if recovered { vec![0, 11] } else { vec![0] }
-    );
-    if recovered {
-        assert_eq!(motor.hosted_state(id).unwrap().billed_vcpu_ms, Some(6001));
-    } else {
-        assert!(terminal
-            .refusal_detail
-            .as_deref()
-            .unwrap()
-            .contains("auth past the job's deadline"));
-        assert_eq!(
-            motor.storage.job(id).unwrap().local_terminal,
-            Some(terminal)
-        );
-        assert_eq!(
-            motor.hosted_state(id).unwrap().billing,
-            BillingStatus::Unavailable
-        );
-    }
+    assert_eq!(owner_replay_cursors(&h), vec![0, 11]);
+    assert_eq!(motor.hosted_state(id).unwrap().billed_vcpu_ms, Some(6001));
     assert!(!h
         .frames
         .lock()
@@ -1103,13 +1131,10 @@ async fn assert_rewind_auth_outcome(refusals: usize, expected: Outcome) {
 }
 
 #[tokio::test]
-async fn hosted_rewind_past_deadline_retries_two_auth_refusals_and_delivers_result() {
-    assert_rewind_auth_outcome(2, Outcome::Exit { code: 41 }).await;
-}
-
-#[tokio::test]
-async fn hosted_rewind_past_deadline_retires_after_third_auth_refusal() {
-    assert_rewind_auth_outcome(3, Outcome::OutcomeUnknown).await;
+async fn hosted_rewind_past_deadline_outlasts_quick_auth_refusals() {
+    for refusals in [2, 3] {
+        assert_rewind_outlasts_refusals(refusals).await;
+    }
 }
 
 #[tokio::test]
@@ -1407,14 +1432,46 @@ async fn hosted_finished_late_attach_reports_retired_boat_history() {
 }
 
 #[tokio::test]
-async fn hosted_finished_late_attach_reports_refused_host_replay() {
+async fn hosted_finished_replay_outlasts_a_server_that_refuses_connections() {
     let h = Harness::new(Behavior::OwnerReplay).await;
     let root = cortexkit_test_support::ScratchDir::new("hosted-finished-refused");
     let (motor, id) = completed_detached_owner(&h, &root).await;
+    // A server without keys refuses everybody for a while.
     h.attach_auth_refusals.store(1, Ordering::SeqCst);
-    assert_expired_replay(&motor, id).await;
-    assert_eq!(h.attach_auth_refusals.load(Ordering::SeqCst), 0);
-    assert_eq!(owner_replay_cursors(&h), vec![1]);
+    assert_completed_replay(&motor, id, Some(63)).await;
+    assert!(!motor.is_refused(id), "an answer ends the count");
+
+    // A terminal that has to wait longer is told why.
+    motor.storage.set_direct_secret_hash(id, [0; 32]).unwrap();
+    h.attach_auth_refusals.store(1_000, Ordering::SeqCst);
+    let mut caller = motor.attach(AttachRequest::new(id, 1)).unwrap();
+    let record = tokio::time::timeout(Duration::from_secs(60), caller.records.recv())
+        .await
+        .expect("a terminal is told within a minute")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&record, StreamRecord::Progress(progress)
+            if progress.detail() == Some(REFUSED_NOTICE)),
+        "{record:?}"
+    );
+
+    // After an hour of refusals the server really doesn't have it any more.
+    let now = crate::hosted::now_s() * 1000;
+    for minutes in [30, 60] {
+        motor.attach_refused(id, now + minutes * 60_000);
+    }
+    let record = tokio::time::timeout(Duration::from_secs(60), caller.records.recv())
+        .await
+        .expect("the next refusal ends the attach")
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&record, StreamRecord::Terminal(terminal)
+            if terminal.outcome == Outcome::HistoryExpired),
+        "{record:?}"
+    );
+    drop(caller);
     motor.close().await;
 }
 

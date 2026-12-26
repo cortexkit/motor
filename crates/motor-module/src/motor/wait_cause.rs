@@ -68,6 +68,7 @@ impl WaitCause {
             (PROJECT_FIRST_LABEL, Self::ProjectFirst),
             (WORKSPACE_BUSY_LABEL, Self::Checkout),
             (RECONNECTING_LABEL, Self::Reconnecting),
+            (super::RESULT_NOT_FETCHED, Self::Reconnecting),
             (UNREACHABLE_LABEL, Self::Unreachable),
             (SERVER_UNREACHABLE_LABEL, Self::ServerUnreachable),
             (VAULT_LOCKED_LABEL, Self::VaultLocked),

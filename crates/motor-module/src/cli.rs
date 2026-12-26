@@ -1865,7 +1865,7 @@ async fn consume<C: ExecClient + ?Sized>(
             }
             StreamRecord::Progress(progress)
                 if progress.detail().is_some_and(|detail| {
-                    detail == crate::motor::OUT_OF_REACH_NOTICE
+                    crate::motor::is_result_notice(detail)
                         || detail.starts_with(crate::snapshot::letter_case::SHARED_FILES_LABEL)
                 }) =>
             {

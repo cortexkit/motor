@@ -1105,6 +1105,10 @@ impl Motor {
                     || reconnecting
                 {
                     let mut reply = state.last_reply(id, reconnecting);
+                    if self.is_refused(id) {
+                        reply.waiting_on = Some(super::RESULT_NOT_FETCHED.into());
+                        reply.blocker = None;
+                    }
                     if let Some(terminal) = terminal {
                         reply.state = "terminal".into();
                         reply.waiting_on = None;
@@ -1389,7 +1393,7 @@ impl Motor {
         let expired = now >= self.hosted_result_deadline(id)?;
         let (cause, broker_finished) = match error {
             crate::hosted::Error::Finished => ("broker reports the job finished; no result reached ck-motor", true),
-            crate::hosted::Error::AttachAuth if expired => ("host refused reattach with auth past the job's deadline; no result reached ck-motor", false),
+            crate::hosted::Error::AttachAuth if expired && self.is_refused_for_good(id) => ("host refused reattach with auth past the job's deadline; no result reached ck-motor", false),
             crate::hosted::Error::ReattachUnknown if expired => ("broker no longer knows the job past its deadline; no result reached ck-motor", true),
             _ => return Ok(false),
         };

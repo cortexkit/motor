@@ -77,6 +77,7 @@ impl QueueDisplay {
         if [
             crate::hosted::RECONNECTING_LABEL,
             crate::hosted::CUT_UPLOAD_LABEL,
+            crate::motor::RESULT_NOT_FETCHED,
         ]
         .contains(&waiting)
         {

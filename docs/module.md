@@ -802,6 +802,23 @@ still returns the real result. Tests:
 `boat_finish_keeps_the_output_for_a_caller_that_lost_its_connection`,
 `boat_finish_waits_at_most_a_minute_for_an_absent_caller`.
 
+**A server that refuses an attach.** `auth` in reply to an attach means that the
+server has no record of the job any more, but also that it can't check a token yet
+after its start, that its clock is wrong, or that it still has the job's last
+connection. So ck-motor gives a job's result up only after at least three such
+refusals, each at least a quarter of an hour after the one before and all of them
+over at least an hour. Only refusals after the job's time limit plus ten minutes
+count, or after its end if that is known. Until then ck-motor asks again and again,
+`exec.status` has `result not fetched yet: ...` in `waiting_on`, and `ck motor run`
+and `attach` print the same line. Fetching the output of a finished job again
+follows the same rule: `history_expired` comes only after that hour. Before it, and
+when the server has no room, the attach tries again for up to ten minutes and then
+ends with `motor_output_unavailable`. The count is in memory, so a restart of
+ck-motor begins it again. Tests:
+`only_refusals_over_an_hour_are_final`,
+`hosted_auth_health_and_status_share_one_recovery_until_an_hour_of_refusals`,
+`hosted_finished_replay_outlasts_a_server_that_refuses_connections`.
+
 **Job memory.** With `memory_sizes` on, the default, ck-motor lists
 `exec-remote-memory/v1` and accepts `memory_mib` for Linux, macOS and Windows.
 With the switch off, an explicit size is refused before start. Linux sizes are

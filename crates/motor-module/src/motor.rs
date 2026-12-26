@@ -88,6 +88,8 @@ pub struct Motor {
     health_progress:
         Arc<std::sync::Mutex<std::collections::HashMap<Uuid, (Platform, progress::Reporter)>>>,
     health_probes: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, health::Probe>>>,
+    refused_attaches:
+        Arc<std::sync::Mutex<std::collections::HashMap<Uuid, refused_attach::Refused>>>,
     wsl: crate::wsl::Checks,
 }
 /// File bytes in one uploaded bundle chunk. A server can turn a chunk that came
@@ -156,7 +158,11 @@ impl Drop for CancelInFlight {
     }
 }
 mod finished_replay;
-pub(crate) use finished_replay::{OutputUnavailable, OUT_OF_REACH_NOTICE};
+pub(crate) use finished_replay::OutputUnavailable;
+#[cfg(test)]
+pub(crate) use finished_replay::{OUT_OF_REACH_NOTICE, REFUSED_NOTICE};
+mod refused_attach;
+pub(crate) use refused_attach::{is_result_notice, RESULT_NOT_FETCHED};
 pub(crate) mod asked_files;
 #[cfg(test)]
 #[path = "hosted/account/boundary_tests.rs"]
@@ -246,6 +252,7 @@ impl Motor {
             test_fixture_direct_route: false,
             keyed_admissions: Arc::default(),
             health_probes: Arc::default(),
+            refused_attaches: Arc::default(),
             health_progress: Arc::default(),
             wsl: crate::wsl::Checks::default(),
         })
@@ -2335,12 +2342,25 @@ impl Motor {
                     opened = Err(crate::hosted::Error::Released);
                 }
             }
+            match &opened {
+                Ok(_) => self.attach_accepted(id),
+                Err(crate::hosted::Error::AttachAuth)
+                    if now >= deadline
+                        || self
+                            .storage
+                            .job(id)
+                            .is_some_and(|job| job.hosted_complete()) =>
+                {
+                    self.attach_refused(id, now)
+                }
+                Err(_) => {}
+            }
             let cause = match &opened {
                 Err(crate::hosted::Error::Finished) => Some(
                     "broker reports the job finished; no result reached ck-motor",
                 ),
                 Err(crate::hosted::Error::AttachAuth)
-                    if now >= deadline => Some(
+                    if now >= deadline && self.is_refused_for_good(id) => Some(
                         "host refused reattach with auth past the job's deadline; no result reached ck-motor",
                     ),
                 // After Run, job_unknown cannot prove how the command ended.
@@ -2717,7 +2737,7 @@ impl Motor {
         let mut wake_open = true;
         let mut reattaches = 0;
         let mut reconnect_delay = 1;
-        let mut rewind_auth_attempts = None;
+        let mut told_of_refusal = false;
         let mut replay = finished_replay::FinishedReplay::new(cursor);
         let mut hosted_terminal_deadline = self
             .hosted_state(id)
@@ -2752,11 +2772,8 @@ impl Motor {
             }
             if let Some(owner) = &owner {
                 if let Some(from) = owner.take_rewind() {
-                    if channel.take().is_some() {
-                        // A self-initiated rewind can reach the host before EOF
-                        // frees our old slot. First attaches get no such allowance.
-                        rewind_auth_attempts = Some(0u8);
-                    }
+                    channel = None;
+                    told_of_refusal = false;
                     cursor = from;
                     delivery_cursor = from;
                     replay.rewound();
@@ -2913,7 +2930,8 @@ impl Motor {
                     self.log_reattach_failure(id, error, hosted, owner.is_some(), reattaches);
                     let wanted = owner.as_ref().is_none_or(|owner| owner.has_subscribers());
                     let ended = self.hosted_state(id).and_then(|state| state.terminal);
-                    let next = replay.not_opened(cursor, *error, wanted, ended.as_ref());
+                    let gone = self.is_refused_for_good(id);
+                    let next = replay.not_opened(cursor, *error, gone, wanted, ended.as_ref());
                     if let Some(result) = self.end_replay(id, next, tx).await {
                         return result;
                     }
@@ -2930,27 +2948,7 @@ impl Motor {
                         cursor = from;
                     }
                     if let Err(error) = &opened {
-                        let fenced = if matches!(error, crate::hosted::Error::AttachAuth) {
-                            if let Some(attempt) = rewind_auth_attempts.as_mut() {
-                                *attempt += 1;
-                                let fenced = *attempt < 3;
-                                tracing::info!(job_id = %id, step = "rewind_auth", attempt = *attempt, fenced,
-                                    "host refused owner-initiated rewind");
-                                if !fenced {
-                                    rewind_auth_attempts = None;
-                                }
-                                fenced
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !fenced {
-                            self.retire_failed_hosted_result(id, *error, now)?;
-                        }
-                    } else {
-                        rewind_auth_attempts = None;
+                        self.retire_failed_hosted_result(id, *error, now)?;
                     }
                 }
                 if let Err(error) = &opened {
@@ -2969,6 +2967,10 @@ impl Motor {
                     return emit(tx, StreamRecord::Terminal(terminal))
                         .await
                         .map(|_| false);
+                }
+                if !told_of_refusal && opened.is_err() && self.is_refused(id) {
+                    told_of_refusal = true;
+                    self.tell_terminal(id, RESULT_NOT_FETCHED, tx).await?;
                 }
                 if matches!(opened, Err(crate::hosted::Error::SandboxLost)) {
                     return self.lost_sandbox(id, tx).await.map(|_| false);
