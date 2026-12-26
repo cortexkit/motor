@@ -380,6 +380,8 @@ struct Managed {
     storage_root: OnceLock<PathBuf>,
     applied: Mutex<Option<AppliedSettings>>,
     delivery_error: Mutex<Option<String>>,
+    /// How often the daemon was asked again for the first settings.
+    asked_again: std::sync::atomic::AtomicU32,
     catalog: tokio::sync::Mutex<()>,
 }
 
@@ -471,6 +473,7 @@ impl Handler {
             storage_root: OnceLock::new(),
             applied: Mutex::new(None),
             delivery_error: Mutex::new(None),
+            asked_again: std::sync::atomic::AtomicU32::new(0),
             catalog: tokio::sync::Mutex::new(()),
         }));
         Ok(self)
@@ -681,6 +684,33 @@ impl Handler {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
         }
+    }
+
+    /// ck-motor refuses every job until its first settings are applied, and the
+    /// client library asks for them only once. A daemon that is slow while the
+    /// computer starts would leave it like that until somebody changes a setting.
+    /// So ask again after 1 s, then after twice as long each time, up to 60 s.
+    fn ask_again_for_first_settings(&self) {
+        let Some(managed) = &self.managed else {
+            return;
+        };
+        let Some(handle) = self.handle_for_catalog() else {
+            return;
+        };
+        if managed.applied.lock().unwrap().is_some() {
+            return;
+        }
+        let asked = managed
+            .asked_again
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let wait = std::time::Duration::from_secs((1_u64 << asked.min(6)).min(60));
+        let managed = Arc::clone(managed);
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if managed.applied.lock().unwrap().is_none() {
+                handle.refresh_config();
+            }
+        });
     }
 
     fn handle_for_catalog(&self) -> Option<ModuleHandle> {
@@ -1247,6 +1277,7 @@ impl ModuleHandler for Handler {
                 )
                 .await
                 .map_err(|error| {
+                    self.ask_again_for_first_settings();
                     vec![format!(
                         "could not advertise Remote Builds capabilities: {error}"
                     )]
@@ -1280,6 +1311,7 @@ impl ModuleHandler for Handler {
     async fn on_config_error(&self, error: ConfigError) {
         if let Some(managed) = &self.managed {
             *managed.delivery_error.lock().unwrap() = Some(error.to_string());
+            self.ask_again_for_first_settings();
         }
     }
 

@@ -387,6 +387,36 @@ async fn applied_views_update_capabilities_and_invalid_views_keep_the_previous_s
 }
 
 #[tokio::test]
+async fn first_settings_are_asked_for_again_after_a_failed_answer() {
+    let mut daemon = Daemon::start(true).await;
+    let (corr, _) = daemon.request("config.declare").await;
+    daemon.reply(corr, json!({"op":"config.declare"})).await;
+    for op in ["config.get", "catalog.update"] {
+        if op == "catalog.update" {
+            daemon.deliver(json!({}), 0).await;
+        }
+        let (corr, _) = daemon.request(op).await;
+        let refusal = json!({"code":"internal_error", "message":"the daemon is still starting"});
+        send(&mut daemon.wire, FrameType::Error, corr, refusal).await;
+    }
+    // Nobody announces a change of settings here.
+    daemon.deliver(json!({"admit_direct_exec":true}), 0).await;
+    for _ in ["capabilities", "readiness"] {
+        let (corr, _) = daemon.request("catalog.update").await;
+        daemon.reply(corr, json!({"op":"catalog.update"})).await;
+    }
+    assert!(daemon.handler.current_config().admit_direct_exec);
+    // Applied settings are asked for only when the daemon announces a change.
+    daemon.handler.ask_again_for_first_settings();
+    assert!(
+        timeout(Duration::from_millis(1500), read_frame(&mut daemon.wire))
+            .await
+            .is_err()
+    );
+    daemon.finish().await;
+}
+
+#[tokio::test]
 async fn a_bound_terminal_route_is_told_which_setting_was_turned_off() {
     let mut daemon = Daemon::start(true).await;
     let (corr, _) = daemon.request("config.declare").await;
