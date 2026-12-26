@@ -78,37 +78,11 @@ The trusted operator uses exactly these argv forms (paths are data, not shell):
 /usr/bin/sudo -n /usr/local/libexec/motor-runner-permissions physical-chmod private-rwX -- /absolute/tree ...
 /usr/bin/sudo -n /usr/local/libexec/motor-runner-permissions seal JOB_ID STATE_ROOT
 /usr/bin/sudo -n /usr/local/libexec/motor-runner-permissions unseal JOB_ID STATE_ROOT
-/usr/bin/sudo -n /usr/local/libexec/motor-runner-permissions check-staging-links REPO_KEY FILL_UUID STATE_ROOT
-/usr/bin/sudo -n /usr/local/libexec/motor-runner-permissions remove-staging REPO_KEY FILL_UUID STATE_ROOT
 ```
 
 Each path is a physical directory, repaired recursively, or a regular file,
 repaired alone. Symlink and special-inode roots, and symlinked ancestors, are
 refused before any mode changes.
-
-The two staging operations address only
-`STATE_ROOT/build-bases/REPO_KEY/staging-FILL_UUID`, where `REPO_KEY` is the
-repository's lowercase SHA-256 key. Both require the state root to appear in
-the root-owned `/etc/motor-runner/source-seal.json` when invoked through the
-delegated sudo helper. An in-process root runner derives the same authority from
-its root-controlled launch configuration instead. `build-bases` and its repository directory must belong to the runner
-or root and permit no group or other write. Every staging inode must belong to
-the validated `motor-cache` fill account, which must differ from the runner,
-root and `motor-job`; publication requires staging directories to permit no group
-or other write. Both walks refuse mount boundaries and repeated directory inodes;
-publication also refuses nesting beyond 128 directories below the staging root.
-Removal of a stopped fill validates the complete tree before unlinking, accepts
-any depth and repairs directory modes to 0700 through held descriptors, but
-changes no non-directory owner, mode or ACL. The link check accepts only
-non-directory inodes whose link counts equal the names found inside the tree.
-Tests: `staging_publication_refuses_writable_directory_modes`,
-`staging_publication_bounds_depth`, and the
-`isolated_staging_security_*` tests in `permissions::tests`.
-
-The caller must stop the fill unit and prevent the fill account from writing
-before checking or removing a generation. The link check holds no lock and
-retains no directory descriptor for the caller: publication must use the same
-tree immediately without allowing the fill account to write again.
 
 Before deploying a candidate that uses native mode repair, an **administrator**
 installs a matching copy and the operator-only sudo fragment:
@@ -143,14 +117,14 @@ The installer rejects `motor-job`, `motor-cache`, UID aliases of those accounts,
 and unsafe account/template syntax. It validates physical root-owned ancestors,
 installs an atomic root0755 binary at the fixed path and root0440 sudoers file,
 and validates the fragment with visudo. The job account cannot write the binary
-or its ancestors and receives no sudo rule. Only the six forms listed above
+or its ancestors and receives no sudo rule. Only the four forms listed above
 are delegated; the native parser rejects malformed helper forms before daemon
 configuration or runtime initialization, rejects relative/root or symlink trees,
 and never invokes a shell. No arbitrary mode/operation/binary
 argument is accepted. This administrator bootstrap script itself is **not** a
 delegated command.
 
-`deploy.sh` checks the fixed helper's ownership, code digest and all six
+`deploy.sh` checks the fixed helper's ownership, code digest and all four
 `sudo -n -l` forms before staging/draining a new daemon, so a missing grant cannot
 silently break every job after the swap. Legacy candidates that do not use the
 helper retain their previous deploy path. Administrator helper/policy updates
@@ -218,9 +192,9 @@ sh crates/motor-runner/setup-accounts.sh
 
 It creates `motor-job` and `motor-cache` as system accounts with no home and
 `/usr/sbin/nologin`, if they do not exist, and prints their entries. It never
-changes an existing account. At startup the runner checks both accounts and
-refuses unsafe ones (for example one that is root, the runner's own account, or
-administrative).
+changes an existing account. At startup the runner checks `motor-job` and
+refuses an unsafe one (for example root, the runner's own account, or an
+administrative account).
 See [job-isolation.md](job-isolation.md#2-accounts).
 
 ## 3. Install the tools jobs use
@@ -352,14 +326,14 @@ stay up (`loginctl enable-linger <operator>`).
 | `--max-weight N` | 28 | vCPU budget for running jobs and setups. See [scheduling.md](scheduling.md). |
 | `--max-queue-depth N` | 64 | Accepted jobs waiting to run. |
 | `--rustc-slots N` | 24 | Machine-wide limit on concurrent compiler processes, enforced by the build-slot supervisor (`crates/prefrontal-build-slot`). |
-| `--sccache-size-gib N` | 200 | Compile cache cap. |
+| `--sccache-size-gib N` | absent | Checked but not used: the runner has no compile cache on disk. |
 | `--free-space-floor-bytes N` | 137438953472 (128 GiB) | Disk admission floor; 0 disables. |
 | `--free-space-eviction-bytes N` | twice the floor | Optional soft reclaim goal, strictly above the hard floor. Does not change admission while the hard reserve is available. |
 | `--build-folder-cap-bytes N` | 68719476736 (64 GiB) | After a job becomes idle, measure allocated workspace, target and incremental sizes read-only and cache them in memory for pressure ranking (missing entries are measured lazily). Above the cap, drop only `target/<profile>/incremental`, not the checkout or reusable outputs. A cleanup guard, not a quota. |
 | `--workspace-root PATH` | `/Users` | Adds a root under which idle workspaces may be evicted. |
 | `--owned-workspace-root PATH` | `/Users` | Adds a root under which caller workspaces may be created. |
 | `--caller-root PREFIX=HOST` | absent | Maps caller paths beneath `PREFIX` onto runner-owned `HOST`. Repeatable, for isolated Linux jobs. See [section 9](#9-optional-caller-roots-for-home-checkouts). |
-| `--backend host\|windows-vm` | `host` | Job backend. A third value, `vm`, is parsed but refused at startup in this build. |
+| `--backend NAME` | `host` | Job backend: `host`, `windows-vm` (Windows only, needs Hyper-V) or `macos-vm` (macOS only). `vm` is parsed but refused at startup. |
 | `--vm-config FILE` | absent | Windows instance configuration. |
 | `--job-network veth` | absent | Allow outbound networking for jobs that request it. |
 | `--reserve-daemon-core false` | true | Let a dedicated Linux sandbox use all available CPUs. |

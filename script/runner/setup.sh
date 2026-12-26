@@ -36,7 +36,8 @@ if [ -d /etc/needrestart ]; then
   trap 'sudo -n rm -f "$needrestart_config"' EXIT
   sudo -n tee "$needrestart_config" >/dev/null <<'NEEDRESTART'
 # Never let package installs restart services on a hosted host: restarting
-# motor-vm-helper stops every tenant VM and ends all jobs on it. List only.
+# motor-vm-helper also restarts motor-host and cuts every connected client off.
+# Job VMs keep running and are adopted at the next start. List only.
 $nrconf{restart} = "l";
 NEEDRESTART
   if ! sudo -n cmp -s "$needrestart_config" /etc/needrestart/conf.d/90-motor-list-only.conf; then

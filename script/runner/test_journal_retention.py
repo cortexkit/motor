@@ -24,7 +24,8 @@ INOTIFY = '/etc/sysctl.d/60-motor-inotify.conf'
 NEEDRESTART = '/etc/needrestart/conf.d/90-motor-list-only.conf'
 NEEDRESTART_POLICY = (
     b'# Never let package installs restart services on a hosted host: restarting\n'
-    b'# motor-vm-helper stops every tenant VM and ends all jobs on it. List only.\n'
+    b'# motor-vm-helper also restarts motor-host and cuts every connected client off.\n'
+    b'# Job VMs keep running and are adopted at the next start. List only.\n'
     b'$nrconf{restart} = "l";\n'
 )
 

@@ -1206,13 +1206,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn helper_operations_reject_malformed_sudo_forms_before_runner_options() {
-        for action in [
-            "check-staging-links",
-            "remove-staging",
-            "seal",
-            "unseal",
-            "physical-chmod",
-        ] {
+        for action in ["seal", "unseal", "physical-chmod"] {
             for args in [
                 vec![action.to_owned()],
                 vec![format!("{action} x")],
