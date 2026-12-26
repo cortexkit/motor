@@ -140,6 +140,15 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(calls[0][0], '/rustup-init')
         self.assertLess(0, disable)
 
+    def test_bunx_link_can_be_installed_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bun = Path(directory) / 'bun'
+            bun.write_text('binary')
+            for _ in range(2):
+                install.link_bunx(bun)
+                self.assertEqual(os.readlink(bun.parent / 'bunx'), 'bun')
+        self.assertIn('    link_bunx(bun_path)\n', (HERE / 'install.py').read_text())
+
     def test_recipe_uses_server_bun_home_and_preserves_job_path_order(self):
         unit = (HERE / 'motor-boat.service').read_text()
         self.assertIn('Environment=HOME=/home/ubuntu\n', unit)
