@@ -7,11 +7,12 @@ use motor_protocol::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
+    rc::Rc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -28,7 +29,15 @@ const CHECKOUT_CHANGED: &str = "checkout changed during capture";
 /// compressed into the caller's repository, so it is logged with its checkout.
 const SLOW_GIT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// How many Git commands this thread has made, for tests of what a step costs.
+    pub(crate) static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn command(path: &Path) -> Command {
+    #[cfg(test)]
+    GIT_COMMANDS.set(GIT_COMMANDS.get() + 1);
     let mut cmd = crate::child_process::low_priority_git();
     // Ignore ambient repository/index selectors and AFT's injected hook path.
     for name in [
@@ -630,6 +639,8 @@ struct Fingerprint {
     head: String,
     files: BTreeMap<PathBuf, Option<FileStamp>>,
     staged_ignored: BTreeSet<PathBuf>,
+    /// The submodules in HEAD.
+    gitlinks: Rc<BTreeSet<PathBuf>>,
 }
 
 #[derive(Clone, Copy)]
@@ -968,9 +979,18 @@ fn force_add_staged_ignored(
     Ok(())
 }
 
-fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
+/// `earlier` is a fingerprint of the same checkout. Listing the whole tree of
+/// HEAD again is needless while HEAD is still the same commit.
+fn fingerprint(
+    path: &Path,
+    index: &Index,
+    earlier: Option<&Fingerprint>,
+) -> io::Result<Fingerprint> {
     let head = git(path, &["rev-parse", "HEAD"])?;
-    let head_gitlinks = head_gitlinks(path, &head)?;
+    let gitlinks = match earlier {
+        Some(earlier) if earlier.head == head => earlier.gitlinks.clone(),
+        _ => Rc::new(head_gitlinks(path, &head)?),
+    };
     output(
         command(path)
             .env("GIT_INDEX_FILE", &index.0)
@@ -1009,7 +1029,7 @@ fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
         let is_dir = name.ends_with(b"/");
         let clean = name.strip_suffix(b"/").unwrap_or(name);
         let relative = from_git(clean).into_owned();
-        if is_dir && is_untracked_repository(path, &relative, &head_gitlinks) {
+        if is_dir && is_untracked_repository(path, &relative, &gitlinks) {
             if let Some(parent) = relative.parent() {
                 paths.extend(parent.ancestors().map(Path::to_path_buf));
             }
@@ -1042,53 +1062,65 @@ fn fingerprint(path: &Path, index: &Index) -> io::Result<Fingerprint> {
     {
         let clean = name.strip_suffix(b"/").unwrap_or(name);
         let relative = from_git(clean).into_owned();
-        untracked_directories(path, &relative, &head_gitlinks, &mut paths)?;
+        untracked_directories(path, &relative, &gitlinks, &mut paths)?;
     }
-    // Git reads ignore and attribute files even when their own ignore rules
-    // exclude them from the source inventory. Watch those checkout inputs too.
-    let controls: Vec<_> = paths
-        .iter()
-        .filter(|p| path.join(p).is_dir())
-        .flat_map(|p| [p.join(".gitignore"), p.join(".gitattributes")])
-        .collect();
-    paths.extend(controls);
     let common = git_path(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    paths.extend([
+    // The stamp of a path, and whether it is a folder or a link to one.
+    let inspect = |relative: &Path| -> io::Result<(Option<FileStamp>, bool)> {
+        let file = path.join(relative);
+        let metadata = match fs::symlink_metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((None, false)),
+            Err(error) => return Err(error),
+        };
+        let stamp = FileStamp {
+            size: metadata.len(),
+            directory: metadata.is_dir(),
+            times: Times::of(&metadata),
+            identity: Identity::of(&metadata),
+            submodule_head: if metadata.is_dir()
+                && !relative.as_os_str().is_empty()
+                && gitlinks.contains(relative)
+                && file.join(".git").exists()
+            {
+                Some(git(&file, &["rev-parse", "HEAD"])?)
+            } else {
+                None
+            },
+        };
+        let folder = metadata.is_dir() || metadata.is_symlink() && file.is_dir();
+        Ok((Some(stamp), folder))
+    };
+    let mut files = BTreeMap::new();
+    // Git reads ignore and attribute files even when their own ignore rules
+    // exclude them from the source inventory. Watch those checkout inputs too.
+    let mut controls = vec![
         common.join("config"),
         common.join("info/exclude"),
         common.join("info/attributes"),
-    ]);
-    let mut files = BTreeMap::new();
+    ];
     for relative in paths {
-        let file = path.join(&relative);
-        let stamp = match fs::symlink_metadata(&file) {
-            Ok(m) => Some(FileStamp {
-                size: m.len(),
-                directory: m.is_dir(),
-                times: Times::of(&m),
-                identity: Identity::of(&m),
-                submodule_head: if m.is_dir()
-                    && !relative.as_os_str().is_empty()
-                    && head_gitlinks.contains(&relative)
-                    && file.join(".git").exists()
-                {
-                    Some(git(&file, &["rev-parse", "HEAD"])?)
-                } else {
-                    None
-                },
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+        let (stamp, folder) = inspect(&relative)?;
+        if folder {
+            controls.push(relative.join(".gitignore"));
+            controls.push(relative.join(".gitattributes"));
+        }
         files.insert(relative, stamp);
+    }
+    for control in controls {
+        if let Entry::Vacant(entry) = files.entry(control) {
+            let (stamp, _) = inspect(entry.key())?;
+            entry.insert(stamp);
+        }
     }
     Ok(Fingerprint {
         head,
         files,
         staged_ignored,
+        gitlinks,
     })
 }
 
@@ -1170,13 +1202,12 @@ fn snapshot_with_hook_and_timeout(
             // A writer that started before capture must finish before we read HEAD.
             wait_for_index_lock_clear(path, &lock, deadline)?;
             let index = Index(spool.join(format!("index-{index_number}")));
-            let before = match fingerprint(path, &index) {
+            let before = match fingerprint(path, &index, None) {
                 Ok(f) => f,
                 Err(error) if attempt == 2 => return Err(error),
                 Err(_) => continue,
             };
             let head = before.head.clone();
-            let head_gitlinks = head_gitlinks(path, &head)?;
             letter_case::adopt_staged_renames(path, &head, &index)?;
             // If an untracked repository has no commit checked out, git add -A
             // would fail with "fatal: adding files failed" trying to resolve its
@@ -1199,7 +1230,7 @@ fn snapshot_with_hook_and_timeout(
                 if name.ends_with(b"/") {
                     let clean = name.strip_suffix(b"/").unwrap_or(name);
                     let rel = from_git(clean);
-                    if is_untracked_repository(path, &rel, &head_gitlinks) {
+                    if is_untracked_repository(path, &rel, &before.gitlinks) {
                         let has_commit =
                             git(&path.join(&rel), &["rev-parse", "--verify", "HEAD"]).is_ok();
                         if !has_commit {
@@ -1255,7 +1286,7 @@ fn snapshot_with_hook_and_timeout(
                 if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
                     let entry_path = &entry[tab + 1..];
                     let rel = from_git(entry_path);
-                    if entry.starts_with(b"160000 ") && !head_gitlinks.contains(rel.as_ref()) {
+                    if entry.starts_with(b"160000 ") && !before.gitlinks.contains(rel.as_ref()) {
                         remove_paths.extend_from_slice(entry_path);
                         remove_paths.push(0);
                     }
@@ -1292,7 +1323,7 @@ fn snapshot_with_hook_and_timeout(
             // A moving checkout must never publish the temporary index's mixed tree.
             // Rebuild the index on each retry and compare HEAD and the complete path
             // inventory, including newly created untracked files and symlink metadata.
-            match fingerprint(path, &index) {
+            match fingerprint(path, &index, Some(&before)) {
                 Ok(after) if before == after => {}
                 Ok(after)
                     if prior_tree.as_deref() == Some(tree.as_str())
@@ -2683,7 +2714,7 @@ mod tests {
             git(&checkout, &["reset", "--hard", &head]).unwrap();
             fs::create_dir_all(checkout.join("target/build")).unwrap();
             let index = Index(spool.join("fingerprint-index"));
-            let before = fingerprint(&checkout, &index).unwrap();
+            let before = fingerprint(&checkout, &index, None).unwrap();
             fs::write(checkout.join("target/build/artifact"), "build output").unwrap();
             let captured = snapshot(&checkout, "test".into(), &spool, 0, false).unwrap();
             assert_eq!(
@@ -2691,8 +2722,69 @@ mod tests {
                 git(&checkout, &["rev-parse", "HEAD^{tree}"]).unwrap()
             );
             assert_eq!(captured.commit, head);
-            assert_eq!(fingerprint(&checkout, &index).unwrap(), before);
+            assert_eq!(fingerprint(&checkout, &index, None).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn a_second_fingerprint_lists_the_tree_again_only_after_head_moved() {
+        let (_scratch, checkout, spool, head) = repository();
+        let index = Index(spool.join("fingerprint-index"));
+        let commands = |earlier: Option<&Fingerprint>| {
+            let before = GIT_COMMANDS.get();
+            let taken = fingerprint(&checkout, &index, earlier).unwrap();
+            (taken, GIT_COMMANDS.get() - before)
+        };
+        let (first, full) = commands(None);
+        let (second, cost) = commands(Some(&first));
+        assert_eq!(second, first);
+        assert_eq!(cost, full - 1);
+        // A new commit can bring a submodule, which the old list doesn't have.
+        let commit = git(
+            &checkout,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},module"),
+            ],
+        )
+        .and_then(|_| git(&checkout, &["write-tree"]))
+        .and_then(|tree| {
+            output(command(&checkout).envs(SNAPSHOT_IDENTITY).args([
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-m",
+                "module",
+            ]))
+        })
+        .unwrap();
+        git(&checkout, &["update-ref", "HEAD", &commit]).unwrap();
+        let (moved, cost) = commands(Some(&first));
+        assert_eq!(cost, full);
+        assert!(moved.gitlinks.contains(Path::new("module")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_behind_a_linked_folder_is_watched() {
+        let (scratch, checkout, spool, _) = repository();
+        let folder = scratch.join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(".gitignore"), "a\n").unwrap();
+        std::os::unix::fs::symlink(&folder, checkout.join("link")).unwrap();
+        let index = Index(spool.join("fingerprint-index"));
+        let before = fingerprint(&checkout, &index, None).unwrap();
+        for watched in ["", ".gitignore", "link", "link/.gitignore", "source.txt"] {
+            assert!(before.files.contains_key(Path::new(watched)), "{watched}");
+        }
+        assert!(!before
+            .files
+            .contains_key(Path::new("source.txt/.gitignore")));
+        fs::write(folder.join(".gitignore"), "a\nb\n").unwrap();
+        assert_ne!(fingerprint(&checkout, &index, None).unwrap(), before);
     }
 
     #[test]
