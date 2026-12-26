@@ -115,7 +115,7 @@ New-ItemProperty $keyPath -Name MotorOwner -Value 'motor-runner-hyperv' -Propert
 New-ItemProperty $keyPath -Name MotorRoot -Value $Root -PropertyType String -Force | Out-Null
 $installation.hvsock_owned = $true
 Set-VMHost -EnableEnhancedSessionMode $false
-$null = Disable-RunnerAutomaticUpdates $Root
+$null = Set-RunnerWindowsUpdatePolicy $Root
 $powerResult = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\powercfg.exe" -ArgumentList @('/getactivescheme') -Operation 'read active power scheme' -LogPath $nativeLogPath
 $power = $powerResult.stdout -split '\r?\n'
 $scheme = [regex]::Match(($power -join ' '), '[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}').Value
@@ -177,6 +177,6 @@ Set-Service -Name MotorHost -StartupType Automatic
 if (-not $NoStart) { Start-Service -Name MotorHost }
 Write-MotorHostRegistration $enrollment $MemoryMiB
 if ($installedHost -and (Test-Path -LiteralPath $savedEventSequence)) { Remove-Item -LiteralPath $savedEventSequence }
-Write-Host 'Automatic Windows updates are off on this host. Install them by hand in the weekly window, see README.md.'
+Write-Host 'Windows downloads updates automatically on this host, but installs and restarts wait for the weekly window; see README.md.'
 Write-Host "EVIDENCE sealed-parent SHA256=$parentHash path=$parent"
 Write-Host 'Installed with one slot, AC-only admission. Fleet routing remains disabled until qualification evidence is reviewed.'

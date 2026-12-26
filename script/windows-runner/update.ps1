@@ -63,7 +63,7 @@ if ($PSBoundParameters.ContainsKey('Accounts') -or $PSBoundParameters.ContainsKe
     $hostSettings = New-MotorHostSettings $Accounts $Endpoint $HostId
 }
 Assert-RunnerPrivateDirectory $Root
-if (Disable-RunnerAutomaticUpdates $Root) {
-    Write-Warning 'Windows could install updates and restart by itself on this host; that is turned off now. Install updates by hand in the weekly window, see README.md.'
+if (Set-RunnerWindowsUpdatePolicy $Root) {
+    Write-Warning 'The Windows Update policy no longer kept automatic downloads with installs and restarts in the weekly window; it is corrected now. See README.md.'
 }
 Invoke-RunnerHostUpdate -Root $Root -Bundle $Bundle -Rollback:$Rollback -ReadyTimeoutSeconds $ReadyTimeoutSeconds -MetricsEndpoint $MetricsEndpoint -MetricsHostId $MetricsHostId -DisableMetrics:$DisableMetrics -HostSettings $hostSettings @sizeOptions

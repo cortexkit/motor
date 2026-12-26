@@ -383,40 +383,78 @@ function Remove-RunnerSshInstallState {
     return $removedBlock
 }
 
-# The value of the policy "Configure Automatic Updates": 1 turns them off, so
-# that Windows neither installs updates nor restarts by itself. An operator can
-# still install them by hand. Without a value Windows decides.
+# Windows downloads updates by itself (NoAutoUpdate = 0 and AUOptions = 3 of
+# "Configure Automatic Updates": download automatically and notify to install),
+# while installs and restarts wait for the weekly maintenance window.
+# NoAutoRebootWithLoggedOnUsers = 1 also stops restarts while a user is logged on.
 $script:RunnerWindowsUpdateKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
-function Get-RunnerWindowsUpdatePolicy([string]$Key) {
-    if (-not (Test-Path -LiteralPath $Key)) { return $null }
-    return (Get-Item -LiteralPath $Key).GetValue('NoAutoUpdate', $null)
+$script:RunnerWindowsUpdateSettings = @(
+    @{ Name = 'NoAutoUpdate'; Value = 0 }
+    @{ Name = 'AUOptions'; Value = 3 }
+    @{ Name = 'NoAutoRebootWithLoggedOnUsers'; Value = 1 }
+)
+
+function Get-RunnerWindowsUpdateValue([string]$Key, [string]$Name) {
+    if (-not (Test-Path -LiteralPath $Key)) { return @{ present = $false; kind = $null; value = $null } }
+    $item = Get-Item -LiteralPath $Key
+    # Presence comes from the value list, not from the data being non-empty.
+    if ($item.GetValueNames() -notcontains $Name) { return @{ present = $false; kind = $null; value = $null } }
+    return @{ present = $true; kind = $item.GetValueKind($Name).ToString(); value = $item.GetValue($Name, $null) }
 }
 
-# Returns whether this call had to turn automatic updates off. The first call
-# records the machine's own setting for the uninstaller.
-function Disable-RunnerAutomaticUpdates([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
-    $before = Get-RunnerWindowsUpdatePolicy $Key
-    $record = "$Root\windows-update-before.json"
-    if (-not (Test-Path -LiteralPath $record)) {
-        @{no_auto_update=$before} | ConvertTo-Json -Compress | Set-Content -LiteralPath $record -Encoding UTF8
+# True only when all three values exist as DWORDs with our numbers: a string or
+# QWORD holding the same number is not what Windows reads for these policies.
+function Test-RunnerWindowsUpdatePolicy([string]$Key) {
+    foreach ($setting in $script:RunnerWindowsUpdateSettings) {
+        $current = Get-RunnerWindowsUpdateValue $Key $setting.Name
+        if ((-not $current.present) -or $current.kind -ne 'DWord' -or $current.value -isnot [int] -or $current.value -ne $setting.Value) { return $false }
     }
-    # A text value "1" is not the number that Windows expects.
-    if ($before -is [int] -and $before -eq 1) { return $false }
-    # -Force would empty an existing key, which can hold other policies.
-    if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
-    New-ItemProperty -LiteralPath $Key -Name NoAutoUpdate -PropertyType DWord -Value 1 -Force | Out-Null
-    $now = Get-RunnerWindowsUpdatePolicy $Key
-    if ($now -isnot [int] -or $now -ne 1) { throw "Cannot turn off automatic Windows updates in $Key" }
     return $true
 }
 
-function Restore-RunnerAutomaticUpdates([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
-    $record = "$Root\windows-update-before.json"
+# Returns whether this call had to set or correct the policy. The first call
+# records the machine's own three values (or their absence) for the uninstaller.
+function Set-RunnerWindowsUpdatePolicy([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
+    $record = "$Root\windows-update-policy-before.json"
+    if (-not (Test-Path -LiteralPath $record)) {
+        $before = @(foreach ($setting in $script:RunnerWindowsUpdateSettings) {
+            $current = Get-RunnerWindowsUpdateValue $Key $setting.Name
+            @{ name = $setting.Name; present = $current.present; kind = $current.kind; value = $current.value }
+        })
+        @{ values = $before } | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $record -Encoding UTF8
+    }
+    if (Test-RunnerWindowsUpdatePolicy $Key) { return $false }
+    # Create the key only when missing so unrelated policies in it stay intact.
+    if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
+    foreach ($setting in $script:RunnerWindowsUpdateSettings) {
+        # -Force also replaces a value of a different registry type.
+        New-ItemProperty -LiteralPath $Key -Name $setting.Name -PropertyType DWord -Value $setting.Value -Force -ErrorAction Stop | Out-Null
+    }
+    if (-not (Test-RunnerWindowsUpdatePolicy $Key)) { throw "Cannot set the Windows update policy in $Key" }
+    return $true
+}
+
+# Restores the recorded values only while our whole set is still on the key, so
+# a later choice by an operator is left alone.
+function Restore-RunnerWindowsUpdatePolicy([string]$Root, [string]$Key = $script:RunnerWindowsUpdateKey) {
+    $record = "$Root\windows-update-policy-before.json"
     if (-not (Test-Path -LiteralPath $record)) { return }
-    # Leave a value alone that somebody else has set since.
-    $now = Get-RunnerWindowsUpdatePolicy $Key
-    if ($now -isnot [int] -or $now -ne 1) { return }
-    $before = (Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).no_auto_update
-    if ($null -eq $before) { Remove-ItemProperty -LiteralPath $Key -Name NoAutoUpdate }
-    else { New-ItemProperty -LiteralPath $Key -Name NoAutoUpdate -PropertyType DWord -Value ([int]$before) -Force | Out-Null }
+    if (-not (Test-RunnerWindowsUpdatePolicy $Key)) { return }
+    $entries = @((Get-Content -LiteralPath $record -Raw | ConvertFrom-Json).values)
+    # Refuse unsupported types before changing any value, so a refusal never
+    # leaves half of the original values written and half of ours in place.
+    foreach ($entry in $entries) {
+        if ($entry.present -and $entry.kind -notin @('DWord', 'String')) {
+            throw "Cannot restore Windows update policy value $($entry.name) of registry type $($entry.kind); only DWord and String are restored"
+        }
+    }
+    foreach ($entry in $entries) {
+        if (-not $entry.present) {
+            Remove-ItemProperty -LiteralPath $Key -Name $entry.name -ErrorAction Stop
+        } elseif ($entry.kind -eq 'DWord') {
+            New-ItemProperty -LiteralPath $Key -Name $entry.name -PropertyType DWord -Value ([int]$entry.value) -Force -ErrorAction Stop | Out-Null
+        } else {
+            New-ItemProperty -LiteralPath $Key -Name $entry.name -PropertyType String -Value ([string]$entry.value) -Force -ErrorAction Stop | Out-Null
+        }
+    }
 }

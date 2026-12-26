@@ -101,21 +101,31 @@ class InstallScriptTests(unittest.TestCase):
         # restart must not depend on it.
         self.assertRegex(recovery, r'\n            if \(\$hostStopped\) \{ Start-StoppedMotorHost \}\n')
 
-    def test_windows_never_updates_or_restarts_the_host_by_itself(self):
+    def test_windows_downloads_automatically_and_installs_in_the_weekly_window(self):
         install = (HERE / 'install.ps1').read_text()
-        # The machine's own setting is recorded in the root for the uninstaller.
-        switch = install.index('Disable-RunnerAutomaticUpdates $Root')
+        # The machine's own three values are recorded in the root for the uninstaller.
+        switch = install.index('Set-RunnerWindowsUpdatePolicy $Root')
         self.assertLess(install.index('New-Item $Root -ItemType Directory'), switch)
         self.assertLess(switch, install.index('Start-Service MotorRunner'))
+        self.assertIn('installs and restarts wait for the weekly window', install)
+        self.assertNotIn('Automatic Windows updates are off', install)
         # Every update and rollback checks it, also on a host installed before.
         update = (HERE / 'update.ps1').read_text()
-        self.assertLess(update.index('Assert-RunnerPrivateDirectory $Root\nif (Disable-RunnerAutomaticUpdates $Root) {'),
+        self.assertLess(update.index('Assert-RunnerPrivateDirectory $Root\nif (Set-RunnerWindowsUpdatePolicy $Root) {\n    Write-Warning'),
                         update.index('Invoke-RunnerHostUpdate -Root $Root'))
         uninstall = (HERE / 'uninstall.ps1').read_text()
-        self.assertLess(uninstall.index('Restore-RunnerAutomaticUpdates $Root'),
+        self.assertLess(uninstall.index('Restore-RunnerWindowsUpdatePolicy $Root'),
                         uninstall.index('[IO.Directory]::Delete($longRoot, $true)'))
-        self.assertIn("'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU'",
-                      (HERE / 'accounts.ps1').read_text())
+        accounts = (HERE / 'accounts.ps1').read_text()
+        self.assertIn("'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU'", accounts)
+        for name, value in (('NoAutoUpdate', 0), ('AUOptions', 3), ('NoAutoRebootWithLoggedOnUsers', 1)):
+            self.assertIn("@{ Name = '%s'; Value = %d }" % (name, value), accounts)
+        for script in (install, update, uninstall, accounts):
+            self.assertNotIn('Disable-RunnerAutomaticUpdates', script)
+            self.assertNotIn('Restore-RunnerAutomaticUpdates', script)
+        readme = (HERE / 'README.md').read_text()
+        for literal in ('`NoAutoUpdate=0`', '`AUOptions=3`', '`NoAutoRebootWithLoggedOnUsers=1`'):
+            self.assertIn(literal, readme)
 
     def test_vm_processors_key_is_written_only_when_the_operator_chooses(self):
         install = (HERE / 'install.ps1').read_text()

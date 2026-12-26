@@ -78,7 +78,7 @@ if ($record.PSObject.Properties['power']) {
     }
 }
 Set-VMHost -EnableEnhancedSessionMode ([bool]$record.enhanced_session_before)
-Restore-RunnerAutomaticUpdates $Root
+Restore-RunnerWindowsUpdatePolicy $Root
 if ($record.PSObject.Properties['provision_root']) {
     $provision = [string]$record.provision_root
     if ($provision -cne 'C:\motor-spike\hyperv-ally') { throw 'Unexpected adopted provisioning root' }

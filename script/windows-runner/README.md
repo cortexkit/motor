@@ -469,22 +469,38 @@ changes nothing.
 
 ## Windows updates of the host
 
-Windows must not restart the host while it runs jobs. The installer turns off
-automatic updates with the policy "Configure Automatic Updates"
-(`NoAutoUpdate`), and every `update.ps1` run, also a rollback, checks it, turns
-it off again if it was changed, and says so. Updates and restarts then happen
-only when an operator starts them.
+Windows must not install updates or restart the host outside a maintenance
+window, and updates should already be downloaded when the window starts. The
+installer sets three DWORD values under
+`HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU`:
+
+- `NoAutoUpdate=0`: Windows Update stays enabled, so automatic downloads keep
+  running.
+- `AUOptions=3` ("Configure Automatic Updates" = 3): download updates
+  automatically and notify to install them, never install them by itself.
+- `NoAutoRebootWithLoggedOnUsers=1`: never restart automatically while a user is
+  logged on.
+
+Every `update.ps1` run, also a rollback, checks all three values and their DWORD
+types, sets any drifted or wrong-typed value back, and warns when it had to
+correct one. Other values in the key are left alone.
 
 Once a week, in a window announced beforehand:
 
 1. Pause incoming fleet work and wait for running jobs to finish.
-2. Install the updates in Settings, under Windows Update.
+2. Install the downloaded updates in Settings, under Windows Update.
 3. Restart the host in the same window, also if Windows offers to do it later.
    Repeat until no update is left.
 4. Check that `MotorRunner` and `MotorHost` run and that the runner reports
    ready, then resume fleet work.
 
-The uninstaller restores the setting the host had before the installation.
+The first run records the three values and their registry types (or that a value
+was absent) once, before changing anything. The uninstaller restores them only
+while all three values still hold the settings above; if an operator changed any
+of them since, uninstall leaves all three alone. It restores `DWord` and `String`
+values with their original type and removes values that were absent before. If
+an original value has another registry type, it refuses and changes nothing.
+Unrelated values in the key are never touched.
 
 ## One removal
 
