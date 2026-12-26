@@ -545,22 +545,22 @@ fn reject_reparse_under(root: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// How many files this thread wrote, and how many of them it made durable.
 #[cfg(test)]
 thread_local! {
-    static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITTEN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Makes a file durable before it is published in the shared registry cache.
-/// Files in a job's own folder need no flush: the folder is thrown away with
-/// the job, and also after a restart.
-fn flush(file: &fs::File) -> io::Result<()> {
-    #[cfg(test)]
-    FLUSHES.set(FLUSHES.get() + 1);
-    file.sync_all()
-}
-
-/// Writes a file that belongs to one job.
-fn write_new_file(root: &Path, relative: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+/// Creates the file `relative` below `root` from `input`. A `durable` file is
+/// flushed to the disk, which one needs before it is published in the shared
+/// registry cache. Files in a job's own folder don't: the folder is thrown away
+/// with the job, and also after a restart.
+fn write_new_file(
+    root: &Path,
+    relative: &Path,
+    input: &mut impl io::Read,
+    durable: bool,
+) -> io::Result<PathBuf> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
@@ -576,8 +576,18 @@ fn write_new_file(root: &Path, relative: &Path, bytes: &[u8]) -> io::Result<Path
         .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&target)?;
-    file.write_all(bytes)?;
+    io::copy(input, &mut file)?;
+    if durable {
+        file.sync_all()?;
+    }
+    #[cfg(test)]
+    WRITTEN.set((WRITTEN.get().0 + 1, WRITTEN.get().1 + usize::from(durable)));
     Ok(target)
+}
+
+/// Writes a file that belongs to one job.
+fn write_job_file(root: &Path, relative: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_new_file(root, relative, &mut &*bytes, false).map(drop)
 }
 
 fn valid_crates_io_config(bytes: &[u8]) -> io::Result<()> {
@@ -604,19 +614,18 @@ pub(super) fn write_job_cargo_config(
         String::new()
     };
     let config = format!("{source}[net]\ngit-fetch-with-cli = true\n");
-    write_new_file(cargo_home, Path::new("config.toml"), config.as_bytes())?;
+    write_job_file(cargo_home, Path::new("config.toml"), config.as_bytes())?;
     // The job checks dependencies out inside the VM, from the Git repositories
     // shipped below, so `core.symlinks=false` is what makes a tracked symlink
     // arrive as a file holding its target text. That is Git for Windows' own
     // default and it keeps the checkout free of links: a link recorded in a
     // dependency would otherwise resolve inside the guest, which is exactly
     // what a target outside the repository must not be allowed to do.
-    write_new_file(
+    write_job_file(
         cargo_home,
         Path::new("gitconfig"),
         b"[core]\n\tsymlinks = false\n",
-    )?;
-    Ok(())
+    )
 }
 
 /// The job's cargo checks dependencies out inside the VM with this file as
@@ -658,11 +667,11 @@ fn only_files_for_the_shared_cache_are_flushed() {
         index.as_path(),
         Path::new("cfg-if-1.0.4.crate"),
     ];
-    FLUSHES.set(0);
+    WRITTEN.set((0, 0));
     for entry in entries {
         write_cache_file(&staging, &cache, entry, b"contents").unwrap();
     }
-    assert_eq!(FLUSHES.replace(0), entries.len());
+    assert_eq!(WRITTEN.replace((0, 0)), (entries.len(), entries.len()));
     stage_registry(
         &cache,
         &cargo_home,
@@ -675,7 +684,8 @@ fn only_files_for_the_shared_cache_are_flushed() {
         let copy = cargo_home.join("local-registry").join(entry);
         assert_eq!(fs::read(copy).unwrap(), b"contents");
     }
-    assert_eq!(FLUSHES.get(), 0, "copies for one job were flushed");
+    // The copies, and the job's config.toml, gitconfig and git-rewrites.json.
+    assert_eq!(WRITTEN.get(), (entries.len() + 3, 0));
 }
 
 fn write_git_rewrites(cargo_home: &Path, routes: &BTreeMap<String, PathBuf>) -> io::Result<()> {
@@ -707,12 +717,11 @@ fn write_git_rewrites(cargo_home: &Path, routes: &BTreeMap<String, PathBuf>) -> 
         }));
     }
     let value = json!({"schema": 1, "routes": mappings});
-    write_new_file(
+    write_job_file(
         cargo_home,
         Path::new("git-rewrites.json"),
         &serde_json::to_vec(&value).map_err(io::Error::other)?,
-    )?;
-    Ok(())
+    )
 }
 
 #[derive(Default)]
@@ -730,27 +739,6 @@ impl FetchStats {
             + self.index_files_downloaded.len()
             + self.archives_downloaded.len()
     }
-}
-
-fn write_new_staged_file(staging: &Path, relative: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-    let target = staging.join(relative);
-    reject_reparse_under(staging, &target)?;
-    let parent = target
-        .parent()
-        .ok_or_else(|| invalid("staged local-registry file has no parent"))?;
-    fs::create_dir_all(parent)?;
-    reject_reparse_under(staging, &target)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&target)?;
-    file.write_all(bytes)?;
-    flush(&file)?;
-    Ok(target)
 }
 
 fn publish_cached_file(
@@ -781,10 +769,11 @@ fn publish_cached_file(
             ),
         ));
     }
-    let temporary = write_new_staged_file(
+    let temporary = write_new_file(
         staging,
         &PathBuf::from("fetch-temp").join(format!("local-registry-{}.tmp", uuid::Uuid::now_v7())),
-        bytes,
+        &mut &*bytes,
+        true,
     )?;
     reject_reparse_under(cache_root, &target)?;
     crate::filesystem::rename(&temporary, &target)
@@ -806,9 +795,6 @@ fn copy_cache_file(
     cargo_home: &Path,
     target_relative: &Path,
 ) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
     let source = cache_root.join(source_relative);
     reject_reparse_under(cache_root, &source)?;
     let metadata = fs::symlink_metadata(&source)?;
@@ -818,20 +804,8 @@ fn copy_cache_file(
             source.display()
         )));
     }
-    let target = cargo_home.join(target_relative);
-    reject_reparse_under(cargo_home, &target)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    reject_reparse_under(cargo_home, &target)?;
     let mut input = fs::File::open(&source)?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&target)?;
-    io::copy(&mut input, &mut output)?;
-    Ok(())
+    write_new_file(cargo_home, target_relative, &mut input, false).map(drop)
 }
 
 pub(super) fn prepare_for_job(
