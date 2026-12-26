@@ -701,7 +701,7 @@ fn run_via(
             view.prepare_mount_points(config)?;
             crate::setup_log::phase(helper.label(), || {
                 start(config, &arguments)?;
-                observe(config, &unit, limit + END_GRACE)
+                observe(config, &unit, limit + END_GRACE, view.confinement.is_some())
             })
         });
     // Whatever happened above, the unit must be inactive before setup
@@ -1328,7 +1328,16 @@ fn unit_state(config: &Config, unit: &str) -> io::Result<UnitState> {
 /// that exited successfully the unit stays loaded and active, in the
 /// `exited` state, and its exit can be read; anything the main process left
 /// running stays in its cgroup until `settle` stops the unit.
-fn observe(config: &Config, unit: &str, deadline: Duration) -> io::Result<Observed> {
+///
+/// A `confined` unit works on files nobody has checked and has no disk quota, so
+/// it's given up when half of the space is gone that the runner keeps free. Then
+/// enough is left for the runner's own records.
+fn observe(
+    config: &Config,
+    unit: &str,
+    deadline: Duration,
+    confined: bool,
+) -> io::Result<Observed> {
     let deadline = Instant::now() + deadline;
     let mut delay = Duration::from_millis(10);
     loop {
@@ -1345,6 +1354,14 @@ fn observe(config: &Config, unit: &str, deadline: Duration) -> io::Result<Observ
         }
         if Instant::now() >= deadline {
             return Ok(Observed::Overran);
+        }
+        if confined {
+            let free = (config.free_space_probe)(&config.state_dir())?;
+            if free < config.free_space_floor_bytes / 2 {
+                return Err(io::Error::other(format!(
+                    "stopped, because the disk is almost full: {free} bytes are left"
+                )));
+            }
         }
         crate::setup_control::pause(delay)?;
         delay = (delay * 2).min(Duration::from_millis(250));

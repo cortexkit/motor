@@ -550,6 +550,7 @@ fn machine_config(f: &Fixture) -> crate::Config {
     let instance = format!("isotest{}", &Uuid::now_v7().simple().to_string()[24..]);
     let mut config = crate::Config::new(&*f.state, &instance);
     config.isolate_jobs = true;
+    config.free_space_floor_bytes = 0;
     fs::create_dir_all(config.state_dir()).unwrap();
     let account = setup_account().unwrap();
     let_setup_read_tools(&machine_tools(), account).unwrap();

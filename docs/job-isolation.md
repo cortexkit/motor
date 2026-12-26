@@ -261,6 +261,8 @@ of its own, as `motor-setup`:
   can reach package registries.
 - It gets only the environment variables that select dependencies or tell it how
   to reach a registry.
+- It is stopped when half of the disk space is used up that the runner keeps free.
+  The job then runs with the usual warning.
 - Only one such unit of a runner runs at a time, because processes of one account
   can reach each other. A job whose preparation needs one waits until the last one
   is known to be gone. A cancelled job stops waiting.

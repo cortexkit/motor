@@ -595,6 +595,8 @@ fn check_javascript_setup_with(
     })?;
     let scratch = fs::canonicalize(scratch)?;
     config.state_root = scratch.join("state");
+    // The check doesn't know how much space this machine's runner keeps free.
+    config.free_space_floor_bytes = 0;
     let (installer, how) = match config.javascript_account {
         Some(account) => (
             JavascriptInstaller::Confined {

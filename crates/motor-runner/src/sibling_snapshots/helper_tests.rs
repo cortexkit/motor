@@ -429,6 +429,53 @@ impl OneAtATime {
     }
 }
 
+/// An install has no quota, so it's stopped before the disk is full. A Cargo
+/// prefetch only fetches what a lockfile names and goes on.
+#[test]
+fn a_confined_unit_that_fills_the_disk_is_stopped() {
+    const RUNNING: &str = "LoadState=loaded\nActiveState=active\nSubState=running\n";
+    for (confined, free, stopped) in [(true, 49, true), (true, 50, false), (false, 49, false)] {
+        let scratch = ScratchDir::new("confined-disk");
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let mut config = fake(&scratch, calls.clone(), RUNNING, UNLOADED, Arc::default());
+        config.free_space_floor_bytes = 100;
+        config.free_space_probe = Arc::new(move |_| Ok(free));
+        // Where nothing stops the unit, its preparation ends the test.
+        let control = Arc::new(crate::setup_control::SetupControl::new());
+        let error = std::thread::scope(|threads| {
+            let stop = threads.spawn(|| {
+                std::thread::sleep(Duration::from_secs(1));
+                control.stop(crate::setup_control::StopReason::Limit);
+            });
+            let mut view = View::default();
+            if confined {
+                view = view.confined(Confinement {
+                    uid: 4_000_001,
+                    gid: 4_000_001,
+                    hidden: Vec::new(),
+                    environment: Vec::new(),
+                    unset_environment: Vec::new(),
+                });
+            }
+            let error = crate::setup_control::scope(control.clone(), || {
+                run(
+                    &config,
+                    Helper::JavascriptInstall,
+                    Duration::from_secs(60),
+                    &shell(Path::new("/tmp")),
+                    &view,
+                )
+                .unwrap_err()
+            });
+            stop.join().unwrap();
+            error
+        });
+        let expected = "the disk is almost full: 49 bytes are left";
+        assert_eq!(error.to_string().contains(expected), stopped, "{error}");
+        assert!(calls.lock().unwrap().iter().any(|call| call[0] == "stop"));
+    }
+}
+
 /// Two confined units would share an account, and so reach each other.
 #[test]
 fn confined_units_of_concurrent_preparations_run_one_after_the_other() {
