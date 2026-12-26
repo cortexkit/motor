@@ -280,7 +280,9 @@ One broker sender signs heartbeats every 15 seconds and on lifecycle change, and
 drains the durable usage outbox. Its counter is fsynced before signing, seeded at
 `max(persisted + 1, unix_ms * 1000)` on restart. Retries preserve body bytes and
 use fresh timestamps, counters and lowercase-hex signatures from `motor-lease`.
-Only one signed request is in flight. `usage_conflict`, `job_settled` and
+Only one signed request is in flight. A usage report that fails waits on its own
+clock, and heartbeats go on meanwhile; a failed heartbeat pauses both. Test:
+`heartbeats_stay_on_time_while_the_broker_refuses_a_usage_report`. `usage_conflict`, `job_settled` and
 `job_unknown` are final reconciliation errors; other failures retry. After 30
 days an entry is archived under `journal_dir/outbox-expired` and the queue moves
 on. A 401 emits a key-retirement alert for an operator to check clock reversal.

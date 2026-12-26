@@ -877,7 +877,7 @@ fn signed_sender_heartbeats_at_fifteen_seconds_and_on_change_and_resigns_unchang
             // A broker response may wait on network I/O without locking host state.
             assert!(host.host.try_lock().is_ok());
             let usage = path.ends_with("/usage");
-            assert_eq!(usage, matches!(index, 3 | 4));
+            assert_eq!(usage, matches!(index, 3 | 5));
             if index == 3 {
                 usage_body = Some(body);
                 usage_counter = signed.counter;
@@ -890,7 +890,7 @@ fn signed_sender_heartbeats_at_fifteen_seconds_and_on_change_and_resigns_unchang
                 .unwrap();
                 continue;
             }
-            if index == 4 {
+            if index == 5 {
                 assert_eq!(usage_body.as_ref().unwrap(), &body);
                 assert!(signed.counter > usage_counter);
                 assert!(signed.timestamp > usage_timestamp + 60_000);
@@ -903,7 +903,7 @@ fn signed_sender_heartbeats_at_fifteen_seconds_and_on_change_and_resigns_unchang
                         (1, motor_lease::JobState::Started)
                     );
                 }
-                if index == 5 {
+                if index == 4 {
                     assert!(hb.running.is_empty());
                     assert!(signed.counter > usage_counter);
                 }
@@ -1103,6 +1103,94 @@ fn a_refused_heartbeat_is_set_aside_and_never_holds_back_the_usage_report() {
         .rejected_outbox
         .iter()
         .all(|r| r.path.ends_with("/heartbeat") && r.job.is_none()));
+}
+
+/// The broker places no jobs on a host whose last heartbeat is older than a
+/// minute. A usage report that it keeps refusing must not cost a heartbeat.
+#[test]
+fn heartbeats_stay_on_time_while_the_broker_refuses_a_usage_report() {
+    let ms = NOW * 1000;
+    let refused_until = ms + 300_000;
+    let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
+    runtime.host.lock().unwrap().start_billing(ms).unwrap();
+    {
+        let mut h = runtime.host.lock().unwrap();
+        started(&mut h, JOB, 1);
+        end(&mut h, JOB, 3, ms + 18_000, terminal(JOB, "exit"));
+        h.terminal_delivered(JOB, ms + 18_000).unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut sender = Sender::new(
+        runtime.clone(),
+        ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+    )
+    .unwrap();
+    sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
+    let signing_clock = manual_signing_clock(&mut sender, ms);
+    let broker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, body, headers) = signed_request(&stream);
+            let usage = path.ends_with("/usage");
+            let settled = usage && headers.timestamp >= refused_until;
+            let (status, reply) = if settled {
+                (
+                    200,
+                    json!({"job_id":JOB,"settled_vcpu_ms":18000,"released_vcpu_ms":12000}),
+                )
+            } else if usage {
+                (503, json!({"error":"unavailable"}))
+            } else {
+                (200, json!({"ignored":[],"closed_subjects":[]}))
+            };
+            let reply = reply.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            seen.push((usage, headers.timestamp, headers.counter, body));
+            if settled {
+                return seen;
+            }
+        }
+    });
+    let mut now = ms + 18_000;
+    let unsettled = || {
+        let host = runtime.host.lock().unwrap();
+        host.snapshot.outbox.iter().any(|r| r.job.is_some())
+    };
+    assert!(unsettled());
+    while unsettled() {
+        assert!(
+            now < refused_until + 300_000,
+            "the usage report never settled"
+        );
+        signing_clock.store(now, Ordering::Relaxed);
+        sender.step(now).unwrap();
+        now += 1_000;
+    }
+    let seen = broker.join().unwrap();
+    assert!(
+        seen.windows(2).all(|pair| pair[0].2 < pair[1].2),
+        "one rising counter orders all requests"
+    );
+    let heartbeats: Vec<_> = seen.iter().filter(|r| !r.0).map(|r| r.1).collect();
+    assert!(heartbeats.len() > 15);
+    for pair in heartbeats.windows(2) {
+        assert!(
+            pair[1] - pair[0] <= 16_000,
+            "late heartbeat: {heartbeats:?}"
+        );
+    }
+    let reports: Vec<_> = seen.iter().filter(|r| r.0).collect();
+    assert!(reports.len() > 3);
+    assert!(reports.iter().all(|r| r.3 == reports[0].3));
+    // Each refusal doubles the wait, up to two minutes.
+    assert!(reports[1].1 - reports[0].1 >= 15_000);
+    assert!(reports[2].1 - reports[1].1 >= 30_000);
 }
 
 /// A body that breaks the contract grammar is never signed or sent: the

@@ -52,15 +52,18 @@ pub struct Sender {
     key: SigningKey,
     client: reqwest::blocking::Client,
     endpoint: String,
-    in_flight: Option<Request>,
     last_closed_subjects: std::collections::BTreeSet<String>,
     /// Whether the last accepted heartbeat reported a reservation, so the
     /// log shows when a reservation starts and ends.
     reservation_reported: bool,
-    /// Consecutive failed attempts, which set how long the next one waits.
-    failures: u32,
-    /// No request is sent before this time after a failure.
-    retry_at_ms: u64,
+    /// After a failed heartbeat every request waits.
+    retry: Retry,
+    /// After a failed usage report only the next report waits: the broker
+    /// places no jobs on a host whose heartbeats stop.
+    usage_retry: Retry,
+    /// Whether a waiting usage report goes before a waiting heartbeat. They
+    /// take turns, so that neither can hold the other back.
+    usage_turn: bool,
     metrics: Option<std::sync::mpsc::Receiver<Request>>,
     #[cfg(test)]
     heartbeats: Heartbeats,
@@ -73,6 +76,20 @@ pub struct Sender {
 /// request never sees a tight retry loop.
 const RETRY_MS: u64 = 15_000;
 const MAX_RETRY_MS: u64 = 120_000;
+
+#[derive(Default)]
+struct Retry {
+    /// Consecutive failed attempts, which set how long the next one waits.
+    failures: u32,
+    /// No attempt is made before this time after a failure.
+    at_ms: u64,
+}
+impl Retry {
+    fn failed(&mut self, now_ms: u64) {
+        self.failures = self.failures.saturating_add(1);
+        self.at_ms = now_ms.saturating_add(retry_delay_ms(self.failures));
+    }
+}
 
 fn retry_delay_ms(failures: u32) -> u64 {
     RETRY_MS
@@ -114,11 +131,11 @@ impl Sender {
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            in_flight: None,
             last_closed_subjects: Default::default(),
             reservation_reported: false,
-            failures: 0,
-            retry_at_ms: 0,
+            retry: Retry::default(),
+            usage_retry: Retry::default(),
+            usage_turn: false,
             metrics: None,
         })
     }
@@ -134,38 +151,39 @@ impl Sender {
         }
         unix_ms()
     }
+    /// The queued request to send now. A failed one stays queued unchanged; a
+    /// newer heartbeat replaces an unsent one, whose state is out of date.
+    fn next_request(&self, outbox: &[Request], now_ms: u64) -> Option<Request> {
+        let heartbeat = outbox.iter().find(|r| r.job.is_none());
+        let usage = outbox
+            .iter()
+            .find(|r| r.job.is_some())
+            .filter(|_| now_ms >= self.usage_retry.at_ms);
+        if self.usage_turn {
+            usage.or(heartbeat).cloned()
+        } else {
+            heartbeat.or(usage).cloned()
+        }
+    }
+    fn retry_for(&mut self, request: &Request) -> &mut Retry {
+        if request.job.is_some() {
+            &mut self.usage_retry
+        } else {
+            &mut self.retry
+        }
+    }
     pub fn send_next(&mut self, now_ms: u64) -> Result<()> {
         // Drain even during backoff: diagnostics must never build an outbox
         // behind the heartbeat and settlement traffic needed for placement.
         let metrics = self.metrics.as_ref().and_then(|r| r.try_recv().ok());
-        if now_ms < self.retry_at_ms {
+        if now_ms < self.retry.at_ms {
             return Ok(());
         }
-        {
+        let request = {
             let mut host = self.runtime.host.lock().expect("host lock");
             host.expire_outbox(now_ms)?;
-            if self.in_flight.as_ref().is_some_and(|r| {
-                now_ms.saturating_sub(r.created_ms) >= crate::billing::OUTBOX_MAX_AGE_MS
-            }) {
-                self.in_flight = None;
-            }
-            // Queuing a heartbeat replaces the unsent one, including one this
-            // sender is retrying. The newer body carries the current state,
-            // so retrying the replaced one would only hold up what follows.
-            if self.in_flight.as_ref().is_some_and(|r| {
-                r.job.is_none()
-                    && !host
-                        .snapshot
-                        .outbox
-                        .iter()
-                        .any(|q| q.path == r.path && q.body == r.body)
-            }) {
-                self.in_flight = None;
-            }
-            if self.in_flight.is_none() {
-                self.in_flight = host.snapshot.outbox.first().cloned();
-            }
-            if let Some(request) = self.in_flight.as_ref() {
+            let request = self.next_request(&host.snapshot.outbox, now_ms);
+            if let Some(request) = &request {
                 if let Some(check) = crate::wire::request_violation(&request.path, &request.body) {
                     tracing::error!(
                         request = kind(request),
@@ -174,17 +192,18 @@ impl Sender {
                         "host_request_invalid"
                     );
                     host.reject_request(request)?;
-                    self.in_flight = None;
                     return Ok(());
                 }
             }
-        }
-        let Some(request) = self.in_flight.clone() else {
+            request
+        };
+        let Some(request) = request else {
             if let Some(metrics) = metrics {
                 self.send_metrics(metrics, now_ms)?;
             }
             return Ok(());
         };
+        self.usage_turn = request.job.is_none();
         // The reservation flag and free capacity actually signed into this
         // heartbeat, logged once the broker accepts it.
         let mut reported = None;
@@ -240,7 +259,7 @@ impl Sender {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.failed(now_ms);
+                self.retry_for(&request).failed(now_ms);
                 return Err(error.into());
             }
         };
@@ -280,8 +299,7 @@ impl Sender {
                 .lock()
                 .expect("host lock")
                 .reject_request(&request)?;
-            self.in_flight = None;
-            self.failed(now_ms);
+            self.retry_for(&request).failed(now_ms);
             return Ok(());
         }
         if self
@@ -314,17 +332,17 @@ impl Sender {
                 }
                 self.closed_accounts(&body, now_ms);
             }
-            self.in_flight = None;
-            self.failures = 0;
-            self.retry_at_ms = 0;
+            *self.retry_for(&request) = Retry::default();
         } else {
-            self.failed(now_ms);
+            let retry = self.retry_for(&request);
+            retry.failed(now_ms);
+            let retry_in_ms = retry.at_ms.saturating_sub(now_ms);
             tracing::warn!(
                 request = kind(&request),
                 job_id = request.job,
                 status,
                 code,
-                retry_in_ms = self.retry_at_ms.saturating_sub(now_ms),
+                retry_in_ms,
                 "host_request_unconfirmed"
             );
         }
@@ -403,10 +421,6 @@ impl Sender {
                 Err(error) => tracing::error!(%error, "closed_accounts_not_recorded"),
             }
         }
-    }
-    fn failed(&mut self, now_ms: u64) {
-        self.failures = self.failures.saturating_add(1);
-        self.retry_at_ms = now_ms.saturating_add(retry_delay_ms(self.failures));
     }
 }
 
@@ -525,7 +539,8 @@ fn run_sender(
                     // This is the only sender allowed to advance the durable
                     // counter. Retry once immediately; leave unsent usage in
                     // SQLite if the broker is unreachable during shutdown.
-                    sender.retry_at_ms = 0;
+                    sender.retry.at_ms = 0;
+                    sender.usage_retry.at_ms = 0;
                     let _ = reply.send(sender.flush(deadline));
                     return Ok(());
                 }
@@ -558,7 +573,7 @@ impl Sender {
             );
             self.send_next(unix_ms())?;
             anyhow::ensure!(
-                self.retry_at_ms <= unix_ms(),
+                self.retry.at_ms.max(self.usage_retry.at_ms) <= unix_ms(),
                 "broker did not accept host outbox during stop"
             );
         }
