@@ -340,6 +340,8 @@ fn nullable_u64<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Trusted operation names only; never command arguments, paths or peer text.
+/// The last report of a job's start lists all of its steps in `phase`, as
+/// `steps in ms: <name>=<time>, ...`, so that a host logs them in one line.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TenantSetupPhase {
     pub phase: String,

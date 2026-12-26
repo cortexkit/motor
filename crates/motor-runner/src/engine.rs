@@ -6760,8 +6760,12 @@ impl Runner {
             if !runner.persist_setup(&setup, &mut pending) {
                 return;
             }
-            let prepared = runner.controlled_setup(&mut setup);
-            if let Err(error) = runner.launch(setup, prepared, &mut pending) {
+            let events = runner.core.tenant_events.clone();
+            let launched = crate::setup_log::summarized(id, events, || {
+                let prepared = runner.controlled_setup(&mut setup);
+                runner.launch(setup, prepared, &mut pending)
+            });
+            if let Err(error) = launched {
                 tracing::error!(job_id = %id, %error, "job launch failed");
             }
             pending.settled();
@@ -7081,30 +7085,30 @@ impl Runner {
         // job can exist that the job does not name yet.
         self.core.inner.lock().unwrap().launching.insert(id);
         tracing::info!(job_id = %id, "handing materialized job to execution");
-        let launch =
-            match self
-                .core
+        let launched = crate::setup_log::timed("launch", || {
+            self.core
                 .backend
                 .launch(&config, &self.core.trees, &s, &prepared, job.weight)
-            {
-                Ok(l) => l,
-                Err(error) => {
-                    pending.settled();
-                    self.release_prepared(prepared);
-                    let mut inner = self.core.inner.lock().unwrap();
-                    inner.launching.remove(&id);
-                    inner.starting.remove(&id);
-                    inner
-                        .reserved
-                        .remove(paths::request(&r).caller_workspace_key.text());
-                    return refuse(
-                        &mut inner,
-                        RefusalReason::WorkspaceSetupFailed,
-                        Some(workspace_setup_detail("launch isolated job", &error)),
-                        &error,
-                    );
-                }
-            };
+        });
+        let launch = match launched {
+            Ok(l) => l,
+            Err(error) => {
+                pending.settled();
+                self.release_prepared(prepared);
+                let mut inner = self.core.inner.lock().unwrap();
+                inner.launching.remove(&id);
+                inner.starting.remove(&id);
+                inner
+                    .reserved
+                    .remove(paths::request(&r).caller_workspace_key.text());
+                return refuse(
+                    &mut inner,
+                    RefusalReason::WorkspaceSetupFailed,
+                    Some(workspace_setup_detail("launch isolated job", &error)),
+                    &error,
+                );
+            }
+        };
         #[cfg(test)]
         if !self.core.config.vm_instance() {
             if let Some(processes) = &self.core.config.test_processes {

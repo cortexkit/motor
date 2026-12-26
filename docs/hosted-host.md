@@ -532,6 +532,23 @@ incomplete evidence. `scripts/test_per_job_rates.py` covers the fixture and
 coverage refusal; these rates are evidence for operator review, not an automatic
 authorization to switch modes.
 
+### How long preparing a job took
+
+After a job's command has started, or its preparation has failed, the host logs
+one `tenant_setup_phase` line whose `phase` lists every step with its time, for
+example:
+
+```text
+steps in ms: materialize=17600, restore workspace access=3012, populate workspace=8040, launch=350
+```
+
+`elapsed_ms` is the time from the start of the preparation until the command
+ran. Steps are listed in the order they began. A step can contain others:
+`materialize` contains everything except `launch`, so the times don't add up.
+The line holds only fixed step names, never paths or project names. Test:
+`all_steps_of_a_start_are_reported_once_in_one_phase_without_paths`
+(`crates/motor-runner/src/setup_log.rs`).
+
 ## Job writes to the remote cache
 
 An account can let its jobs on this host save compiler results into its remote

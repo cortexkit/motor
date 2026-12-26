@@ -3298,15 +3298,17 @@ impl Sandbox {
         ])?;
         // The recursive grant restores write-bearing masks even on job-owned
         // target directories. Narrow those masks only after the last grant.
-        let (target_uid, target_repaired) = prepare_job_target(state, target)
-            .map_err(|error| io::Error::other(format!("prepare job target: {error}")))?;
-        grant_paths.extend([workspace.to_path_buf(), tmp.clone()]);
-        if !target.starts_with(workspace) {
-            grant_paths.push(target.to_path_buf());
-        }
-        self::grant_paths(&grant_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
-        prepare_job_checkout_root(workspace)?;
-        target::restrict_directories(target, target_uid, target_repaired)?;
+        crate::setup_log::timed("grant job access", || {
+            let (target_uid, target_repaired) = prepare_job_target(state, target)
+                .map_err(|error| io::Error::other(format!("prepare job target: {error}")))?;
+            grant_paths.extend([workspace.to_path_buf(), tmp.clone()]);
+            if !target.starts_with(workspace) {
+                grant_paths.push(target.to_path_buf());
+            }
+            self::grant_paths(&grant_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+            prepare_job_checkout_root(workspace)?;
+            target::restrict_directories(target, target_uid, target_repaired)
+        })?;
         Ok(Self {
             // Caller IDs can repeat across instances, so their units need fresh
             // identities.
@@ -3441,14 +3443,19 @@ impl Sandbox {
         use std::os::unix::fs::PermissionsExt;
         if self.tenant_vm && !self.boat_profile {
             let shared = shared_cargo_home(self.shared_cargo.as_deref())?;
-            self.cargo_overlays = Some(cargo_overlay::Plan::prepare(
-                &self.runtime.0,
-                &shared,
-                &self.cargo,
-                &mut self.read_only,
-                &mut self.read_write,
-                &self.locked_git_commits,
-                self.cargo_image.as_deref(),
+            self.cargo_overlays = Some(crate::setup_log::timed(
+                "prepare private cargo cache",
+                || {
+                    cargo_overlay::Plan::prepare(
+                        &self.runtime.0,
+                        &shared,
+                        &self.cargo,
+                        &mut self.read_only,
+                        &mut self.read_write,
+                        &self.locked_git_commits,
+                        self.cargo_image.as_deref(),
+                    )
+                },
             )?);
         }
         let resolver = self.runtime.0.join("resolv.conf");

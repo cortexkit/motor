@@ -771,7 +771,9 @@ impl Backend for HostBackend {
         if config.isolate_jobs {
             setup_step(
                 "rematerialize hard-linked source",
-                crate::source_seal::refresh::linked_sources(config, trees, r),
+                crate::setup_log::timed("rematerialize hard-linked source", || {
+                    crate::source_seal::refresh::linked_sources(config, trees, r)
+                }),
             )?;
         }
         let computed = setup_step(
@@ -796,7 +798,9 @@ impl Backend for HostBackend {
         }
         let target = path.join("target");
         #[cfg(target_os = "linux")]
-        crate::version_sweep::prepare(config, trees, s, &path);
+        crate::setup_log::timed("sweep version outputs", || {
+            crate::version_sweep::prepare(config, trees, s, &path)
+        });
         #[cfg(target_os = "linux")]
         let remote_plan = config
             .isolate_jobs
@@ -827,7 +831,9 @@ impl Backend for HostBackend {
         if config.isolate_jobs && rust_job(config, s) {
             // Materialization holds the workspace reservation, not the global
             // state lock. Finish target maintenance before granting the sandbox.
-            crate::cargo_build_dir::prepare(config, r, &target);
+            crate::setup_log::timed("prepare build folder", || {
+                crate::cargo_build_dir::prepare(config, r, &target)
+            });
         }
         let wrapper = trees.state.join("prefrontal-build-slot");
         #[cfg(target_os = "linux")]
