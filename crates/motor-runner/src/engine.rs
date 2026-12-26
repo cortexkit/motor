@@ -154,6 +154,10 @@ pub struct Config {
     /// The account that installs JavaScript packages for a runner that is root.
     #[cfg(target_os = "linux")]
     pub(crate) javascript_account: Option<crate::isolation::JavascriptAccount>,
+    /// The confined helper unit that may be running, shared by every copy of
+    /// this configuration. Whoever holds the lock may start the next one.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) confined_unit: Arc<Mutex<Option<String>>>,
     /// Root-private tenant channels instead of vsock, only when explicitly set.
     pub tenant_socket_dir: Option<PathBuf>,
     /// Local channels for an external host agent on a VM backend.
@@ -560,6 +564,8 @@ impl Config {
             pid_init: None,
             #[cfg(target_os = "linux")]
             javascript_account: None,
+            #[cfg(any(target_os = "linux", test))]
+            confined_unit: Arc::default(),
             tenant_socket_dir: None,
             vm_tenant_channels: None,
             vm_tenant_host: None,

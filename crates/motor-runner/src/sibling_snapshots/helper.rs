@@ -14,7 +14,10 @@
 //! A JavaScript package manager reads files of the repository that can make it
 //! run code or copy folders. Where the runner is root, it therefore gets an
 //! account of its own and a [`Confinement`]: it can't read the runner's state,
-//! write to the checkout, signal the runner or gain a privilege.
+//! write to the checkout, signal the runner or gain a privilege. Only one such
+//! unit of a runner exists at a time: they share the account, and the kernel lets
+//! processes of one account signal and trace each other, and through `/proc` see
+//! the files the other one sees.
 //!
 //! The mount namespace is
 //! the helper's own: the parent directory of every mounted path is replaced
@@ -54,6 +57,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::MutexGuard,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -640,6 +644,26 @@ impl UnsettledHelper {
     }
 }
 
+/// Waits until no confined unit of this runner is left, and returns the right to
+/// start one. The unit has to be written into it before it starts, and taken out
+/// only once it's known to be gone. If that failed for the last one, or its
+/// preparation ended in a panic, its end is checked again here.
+fn confined_turn(config: &Config) -> io::Result<MutexGuard<'_, Option<String>>> {
+    let mut turn = crate::setup_log::lock_wait("package_installer", || {
+        crate::setup_control::lock(&config.confined_unit)
+    })?;
+    if let Some(unit) = turn.clone() {
+        settle(config, &unit).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the last package installer {unit} may still be running: {error}"),
+            )
+        })?;
+        *turn = None;
+    }
+    Ok(turn)
+}
+
 fn run_via(
     config: &Config,
     helper: Helper,
@@ -658,6 +682,13 @@ fn run_via(
     } else {
         files
     };
+    let mut turn = match view.confinement {
+        Some(_) => Some(confined_turn(config)?),
+        None => None,
+    };
+    if let Some(turn) = &mut turn {
+        **turn = Some(unit.clone());
+    }
     let started = Instant::now();
     let observed = files
         .create(&view.environment(command))
@@ -674,6 +705,10 @@ fn run_via(
     // preparation ends the wait above but not the helper, whose processes
     // belong to systemd, so this must run after a stop too.
     let settled = crate::setup_control::cleanup(|| settle(config, &unit));
+    if let (Some(turn), Ok(_)) = (&mut turn, &settled) {
+        **turn = None;
+    }
+    drop(turn);
     let printed = files.printed();
     let output = files.output();
     files.remove();

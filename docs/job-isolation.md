@@ -259,6 +259,9 @@ of its own, as `motor-setup`:
   can reach package registries.
 - It gets only the environment variables that select dependencies or tell it how
   to reach a registry.
+- Only one such unit of a runner runs at a time, because processes of one account
+  can reach each other. A job whose preparation needs one waits until the last one
+  is known to be gone. A cancelled job stops waiting.
 
 Afterwards the runner makes the installed files its own and removes `node_modules`
 folders that stayed empty. An install that leaves a file with a second name (a
@@ -274,7 +277,10 @@ A Linux runner that isn't root installs as its own account, without this unit.
 
 Tests: `crates/motor-runner/src/isolation/javascript_confined_tests.rs`,
 `crates/motor-runner/src/isolation/javascript_install_tests.rs`, and
-`confined_helper_gets_its_account_its_walls_and_only_named_variables`
+`confined_helper_gets_its_account_its_walls_and_only_named_variables`,
+`confined_units_of_concurrent_preparations_run_one_after_the_other`,
+`a_confined_unit_that_may_still_run_holds_back_the_next` and
+`stopping_a_preparation_ends_its_wait_for_a_confined_unit`
 (`crates/motor-runner/src/sibling_snapshots/helper_tests.rs`). Those named
 `hosted_` need a job VM; the runner's README says how to run them.
 

@@ -354,6 +354,139 @@ fn confined_helper_gets_its_account_its_walls_and_only_named_variables() {
     assert_eq!(names, ["MOTOR_HELPER_SET", "PATH"]);
 }
 
+/// Units that end when they are stopped, and what must hold about them.
+struct OneAtATime {
+    config: Config,
+    /// The unit that has started and hasn't been stopped yet.
+    active: Arc<Mutex<Option<String>>>,
+    started: Arc<Mutex<Vec<String>>>,
+    /// While set, systemd doesn't answer once a unit has ended.
+    broken: Arc<Mutex<bool>>,
+}
+
+impl OneAtATime {
+    fn new(scratch: &ScratchDir) -> Self {
+        let mut config = Config::new(scratch.join("runner"), "main");
+        fs::create_dir_all(config.state_dir()).unwrap();
+        let active: Arc<Mutex<Option<String>>> = Arc::default();
+        let started: Arc<Mutex<Vec<String>>> = Arc::default();
+        let broken: Arc<Mutex<bool>> = Arc::default();
+        let (units, trouble) = (active.clone(), broken.clone());
+        config.systemd_command = Some(Arc::new(move |args| {
+            let mut active = units.lock().unwrap();
+            let unit = args.last().unwrap();
+            let is_active = active.as_deref() == Some(*unit);
+            if args[0] == "stop" && is_active {
+                *active = None;
+            }
+            if !is_active && *trouble.lock().unwrap() {
+                return Err(io::Error::other("no answer"));
+            }
+            Ok(output(0, if is_active { SUCCEEDED } else { UNLOADED }))
+        }));
+        let (units, names) = (active.clone(), started.clone());
+        config.snapshot_helper_launcher = Some(Arc::new(move |arguments| {
+            let unit = arguments
+                .iter()
+                .find_map(|argument| argument.strip_prefix("--unit="))
+                .unwrap();
+            let earlier = units.lock().unwrap().replace(unit.to_owned());
+            assert_eq!(earlier, None, "two confined units at the same time");
+            names.lock().unwrap().push(unit.to_owned());
+            Ok(output(0, ""))
+        }));
+        Self {
+            config,
+            active,
+            started,
+            broken,
+        }
+    }
+
+    fn view(&self, confined: bool) -> View {
+        let view = View::default();
+        if !confined {
+            return view;
+        }
+        view.confined(Confinement {
+            uid: 4_000_001,
+            gid: 4_000_001,
+            hidden: Vec::new(),
+            environment: Vec::new(),
+            unset_environment: Vec::new(),
+        })
+    }
+
+    fn run(&self, confined: bool) -> io::Result<()> {
+        run(
+            &self.config.clone(),
+            Helper::JavascriptInstall,
+            Duration::from_secs(5),
+            &shell(Path::new("/tmp")),
+            &self.view(confined),
+        )
+    }
+
+    fn started(&self) -> usize {
+        self.started.lock().unwrap().len()
+    }
+}
+
+/// Two confined units would share an account, and so reach each other.
+#[test]
+fn confined_units_of_concurrent_preparations_run_one_after_the_other() {
+    let scratch = ScratchDir::new("confined-turns");
+    let units = OneAtATime::new(&scratch);
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| units.run(true).unwrap());
+        }
+    });
+    assert_eq!(units.started(), 4);
+    assert_eq!(*units.active.lock().unwrap(), None);
+    assert_eq!(*units.config.confined_unit.lock().unwrap(), None);
+}
+
+/// A unit that can't be confirmed stopped keeps its turn, so the next one starts
+/// only after systemd has said that it's gone.
+#[test]
+fn a_confined_unit_that_may_still_run_holds_back_the_next() {
+    let scratch = ScratchDir::new("confined-unsettled");
+    let units = OneAtATime::new(&scratch);
+    *units.broken.lock().unwrap() = true;
+    let error = units.run(true).unwrap_err();
+    assert!(error.get_ref().unwrap().is::<UnsettledHelper>(), "{error}");
+    let error = units.run(true).unwrap_err().to_string();
+    assert!(error.contains("may still be running: no answer"), "{error}");
+    assert_eq!(units.started(), 1);
+    *units.broken.lock().unwrap() = false;
+    units.run(true).unwrap();
+    assert_eq!(units.started(), 2);
+}
+
+#[test]
+fn stopping_a_preparation_ends_its_wait_for_a_confined_unit() {
+    let scratch = ScratchDir::new("confined-wait");
+    let units = OneAtATime::new(&scratch);
+    let turn = units.config.confined_unit.lock().unwrap();
+    // Other helpers don't wait.
+    units.run(false).unwrap();
+    assert_eq!(units.started(), 1);
+    let control = Arc::new(crate::setup_control::SetupControl::new());
+    let error = std::thread::scope(|threads| {
+        let waiting = threads.spawn(|| {
+            crate::setup_control::scope(control.clone(), || units.run(true).unwrap_err())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiting.is_finished());
+        control.stop(crate::setup_control::StopReason::JobEnded);
+        waiting.join().unwrap()
+    });
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+    drop(turn);
+    assert_eq!(units.started(), 1);
+}
+
 /// A version becomes part of cache keys, so a warning beside it must not.
 #[test]
 fn a_version_helper_returns_only_standard_output() {
