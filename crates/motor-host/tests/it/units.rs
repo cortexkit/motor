@@ -28,3 +28,18 @@ fn both_services_are_started_again_for_as_long_as_they_fail() {
         assert_eq!(values(unit, "[Service]", "RestartSec"), ["5"]);
     }
 }
+
+#[test]
+fn both_services_start_only_after_the_clock_is_set() {
+    for unit in [
+        include_str!("../../systemd/motor-host.service"),
+        include_str!("../../../motor-vm-helper/systemd/motor-vm-helper.service"),
+    ] {
+        // Each of the two alone does nothing: one orders, the other pulls it in.
+        for key in ["After", "Wants"] {
+            let units = values(unit, "[Unit]", key);
+            let mut units = units.iter().flat_map(|line| line.split_whitespace());
+            assert!(units.any(|unit| unit == "time-sync.target"), "{key}");
+        }
+    }
+}

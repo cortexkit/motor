@@ -5,6 +5,10 @@ Description=Motor hosted-runners host agent (TLS admission for job VMs)
 After=network-online.target motor-vm-helper.service
 Wants=network-online.target
 Requires=motor-vm-helper.service
+# Time limits, bills and token checks use the server's clock. A clock that is wrong at
+# the start and set later would stop running jobs and refuse valid tokens.
+After=time-sync.target
+Wants=time-sync.target
 # Never give up. By default systemd stops after five quick failures and then also
 # refuses a plain start, even of an older program that was just put back.
 StartLimitIntervalSec=0

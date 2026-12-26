@@ -3,6 +3,10 @@ Description=Motor job VM privilege helper
 After=local-fs.target motor-vm-storage-private.service
 Requires=motor-vm-storage-private.service
 RequiresMountsFor=/var/lib/motor-vm
+# The checks of job tokens and of how old the helper's records are use the server's
+# clock, so it has to be set first.
+After=time-sync.target
+Wants=time-sync.target
 # Never give up. By default systemd stops after five quick failures and then also
 # refuses a plain start, even of an older program that was just put back.
 StartLimitIntervalSec=0

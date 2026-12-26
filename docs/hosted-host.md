@@ -151,6 +151,24 @@ install the operator's separate test runner on a dedicated hosted server.
    drain and stop the services before changing the uplink; pass the existing
    configured interface and address if the network policy is not changing.
 
+8. Make the services wait for a set clock. Time limits, bills and token checks use
+   it. Both units are ordered after `time-sync.target`, but systemd reaches that
+   target at once unless a service holds it back. Switch on the one that belongs to
+   the server's time service:
+
+   ```sh
+   # systemd-timesyncd
+   sudo systemctl enable systemd-timesyncd.service systemd-time-wait-sync.service
+   # chrony
+   sudo systemctl enable chrony.service chrony-wait.service
+   ```
+
+   Use only one of the two. After the next restart of the server,
+   `systemctl status time-sync.target` shows when the target was reached, and
+   `timedatectl` must say `System clock synchronized: yes`. With `systemd-timesyncd`,
+   a server that reaches no time server doesn't start its services until it does.
+   `chrony-wait` gives up after some minutes and lets them start.
+
 ## What gets installed
 
 The installer writes the root-owned host config at /etc/motor-host/host.json,
