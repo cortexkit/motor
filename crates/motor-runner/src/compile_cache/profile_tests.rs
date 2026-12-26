@@ -1,5 +1,6 @@
 use super::*;
 use cortexkit_test_support::ScratchDir;
+use std::{fs, io};
 
 #[test]
 fn unreadable_profile_snapshot_reports_closed_lookup_failure() {

@@ -23,8 +23,6 @@ export CARGO_HOME=/srv/build/cargo-home
 export RUSTUP_HOME=/home/ubuntu/.rustup
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
 export PATH=/srv/build/cargo-home/bin:/home/ubuntu/.bun/bin:/usr/local/bin:/usr/bin:/bin
-# The compile-cache reader tests need the cache size the runner is deployed with.
-export MOTOR_READER_SCCACHE_SIZE_GIB=200
 # The operator's Git config injection would change test behavior (AGENTS.md).
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 MOTOR_BUILD_COMMIT=$(git rev-parse HEAD) || exit 1

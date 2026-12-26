@@ -58,11 +58,11 @@ async fn background_delete_waiter_blocks_until_purge_finishes_and_reports_pendin
     until(|| core.strong_count() == 0).await;
 }
 
-/// A copied checkout disk can carry whole builds an older runner kept for
-/// itself. The next start frees that space without making the first job wait.
+/// A copied checkout disk can carry whole builds and a compiler cache an older
+/// runner kept for itself. The next start frees that space without making the first job wait.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn startup_discards_an_older_runners_build_storage_in_the_background() {
+async fn startup_discards_an_older_runners_storage_in_the_background() {
     let f = Fixture::new();
     let hold = PurgeHold::new();
     let mut config = f.config();
@@ -72,24 +72,25 @@ async fn startup_discards_an_older_runners_build_storage_in_the_background() {
         "build-bases/repository/current/target",
         "seed-intents",
         "writer-scratch/fill",
+        "sccache/fleet",
     ];
     for folder in old {
         fs::create_dir_all(state.join(folder)).unwrap();
         fs::write(state.join(folder).join("artifact"), "old build").unwrap();
     }
     let runner = Runner::open(config).unwrap();
-    for name in ["build-bases", "seed-intents", "writer-scratch"] {
+    for name in crate::caller_path::protected::RETIRED_STORAGE {
         assert!(!state.join(name).exists(), "{name} is still in place");
     }
     // The deletions are held, so a job that finishes now never waited for them.
-    assert_eq!(runner.core.background_deletes.load(Ordering::SeqCst), 3);
+    assert_eq!(runner.core.background_deletes.load(Ordering::SeqCst), 4);
     let (request, bytes) = f.run("true");
     f.submit(&runner, &request, &bytes);
     assert_eq!(
         terminal(&runner, request.job_id).await.outcome,
         Outcome::Exit { code: 0 }
     );
-    assert_eq!(fs::read_dir(runner.trash()).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(runner.trash()).unwrap().count(), 4);
 
     // The name stays reserved: an older runner would use the folder again.
     let (mut inside, _) = f.run("true");

@@ -173,8 +173,6 @@ pub struct Config {
     /// Keep the fleet's daemon-only core unless the operator explicitly opts out.
     pub reserve_daemon_core: bool,
     pub rustc_slots: u32,
-    /// Maximum size of the per-instance compiler cache, in GiB.
-    pub sccache_size_gib: u64,
     pub backend: BackendKind,
     pub vm_config: Option<PathBuf>,
     /// Allow an explicitly selected host backend on a macOS development host only.
@@ -545,7 +543,6 @@ impl Config {
             max_weight: 28,
             reserve_daemon_core: true,
             rustc_slots: 24,
-            sccache_size_gib: 200,
             backend: BackendKind::Host,
             vm_config: None,
             // Library fixtures exercise the portable executor on native macOS.
@@ -732,10 +729,6 @@ impl Config {
             .saturating_add(chunks.saturating_mul(8192))
             .saturating_add(64 * 8192)
     }
-    pub fn sccache_dir(&self) -> PathBuf {
-        self.state_dir().join("sccache/fleet")
-    }
-
     /// Whether one core is kept back for the daemon itself. A tenant VM (a
     /// hosted tenant or a Boat sandbox) is sized exactly for its tenant's jobs,
     /// and the broker places jobs up to that full size, so a tenant runner never
@@ -757,9 +750,10 @@ impl Config {
         }
     }
 
-    pub(crate) fn shared_compile_cache(&self) -> bool {
-        // Hosted runners have no shared disk cache. Even in read-only mode, sccache's C preprocessor tries to create a
-        // directory in an empty cache, which fails on the read-only mount.
+    /// Whether jobs that bring the compiler supervisor's source wait for this
+    /// machine's compiler slots. A tenant VM or Boat sandbox runs its jobs on a
+    /// machine of its own and needs no such limit.
+    pub(crate) fn compiler_slots(&self) -> bool {
         !self.boat_profile && !self.tenant_vm
     }
     /// The remote compile cache's active generation and this unit's cache
@@ -1788,14 +1782,9 @@ impl Runner {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             || config.max_weight == 0
             || config.rustc_slots == 0
-            || config.sccache_size_gib == 0
             || config.snapshot_prefetch_timeout.is_zero()
             || config.snapshot_javascript_timeout.is_zero()
             || config.sibling_freshness_entries < 2
-            || config
-                .sccache_size_gib
-                .checked_mul(1024 * 1024 * 1024)
-                .is_none()
             || config
                 .workspace_roots
                 .iter()
@@ -2372,7 +2361,7 @@ impl Runner {
                     runner.purge(entry.path());
                 }
             }
-            runner.discard_background_build_storage();
+            runner.discard_retired_storage();
             paths::owner::purge_trash(&runner.core.config)?;
             runner.clean_sibling_snapshot_leftovers();
         }
@@ -3234,14 +3223,15 @@ impl Runner {
         self.purge(aside);
         Ok(())
     }
-    /// Older runners kept whole builds of their own in the state folder, and a
-    /// copied checkout disk carries them along. Nothing reads them any more. A
-    /// folder that can't be moved aside costs space but must not stop the runner.
-    fn discard_background_build_storage(&self) {
-        for name in ["build-bases", "seed-intents", "writer-scratch"] {
+    /// Older runners kept whole builds of their own and a compiler cache in the
+    /// state folder, and a copied checkout disk carries them along. Nothing reads
+    /// them any more. A folder that can't be moved aside costs space but must not
+    /// stop the runner.
+    fn discard_retired_storage(&self) {
+        for name in paths::protected::RETIRED_STORAGE {
             let path = self.core.trees.state.join(name);
             if let Err(error) = self.discard(&path) {
-                tracing::warn!(path = %path.display(), %error, "cannot discard an older runner's build storage");
+                tracing::warn!(path = %path.display(), %error, "cannot discard an older runner's storage");
             }
         }
     }
@@ -8654,11 +8644,6 @@ impl Runner {
             // with the job still being finalized; repeating the update only
             // moves the last-use time forward. Both saves run without the
             // state lock.
-            //
-            // Every job also counts as a use of the shared compiler cache,
-            // which jobs mount read-only so nothing on disk shows their reads;
-            // disk eviction ages the cache by this time.
-            inner.catalog.compile_cache_used_ms = Some(self.now());
             self.note_finished_workspace(&mut inner, job.request.as_ref().unwrap());
             let catalog = self.catalog_snapshot(&inner);
             drop(inner);

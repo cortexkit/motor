@@ -108,14 +108,9 @@ fn with_forwarders(mut sandbox: Sandbox, forwarders: &[Forwarder]) -> Sandbox {
     sandbox
 }
 
-fn rendered_argv(
-    sandbox: &Sandbox,
-    f: &Fixture,
-    durable: bool,
-    env: &[(String, String)],
-) -> String {
+fn rendered_argv(sandbox: &Sandbox, f: &Fixture, durable: bool) -> String {
     let command = sandbox
-        .command("cargo test", &f.workspace, env, durable, &[1, 2], 2)
+        .command("cargo test", &f.workspace, &[], durable, &[1, 2], 2)
         .unwrap();
     let scratch = f.scratch.to_str().unwrap();
     let id = sandbox.id.to_string();
@@ -134,7 +129,7 @@ fn rendered_argv(
 
 /// SHA-256 of the rendered argv of every remote case below.
 const REMOTE_PINNED_SHA256: &str =
-    "6ff1782093d5a801671a0327f760faf3c117a9793748ca480c2eb898e330a056";
+    "00b3bdf5b9e20111d9cf4641e7979db481896ee4d8522360e584eafe65962bc5";
 
 /// Every unit kind, rendered with and without forwarders: only forwarder starts
 /// and active-tool statistics change. Forwarders start right after the gate; with no
@@ -162,7 +157,6 @@ fn forwarders_start_right_after_the_gate_and_change_nothing_else() {
         ("tenant", &job_tools),
         ("boat-private-pids", &job_tools),
     ];
-    let cached = [("SCCACHE_DIR".to_string(), "/motor-cache".to_string())];
     let mut pinned = String::new();
     for (name, tools) in cases {
         let starts: String = tools.iter().map(Forwarder::start).collect();
@@ -180,32 +174,26 @@ fn forwarders_start_right_after_the_gate_and_change_nothing_else() {
         let remote = with_forwarders(make(name), tools);
         let mut plain = make(name);
         plain.id = remote.id;
-        // sccache statistics are captured once its integration is on, which
-        // also covers a unit without a local cache directory.
+        // A durable unit with an sccache socket also captures its statistics.
         for durable in [true, false] {
-            for env in [&[][..], &cached[..]] {
-                let with = rendered_argv(&remote, &f, durable, env);
-                let without = rendered_argv(&plain, &f, durable, env);
-                assert!(
-                    with.contains(&format!("\n{SHELL_GATE}{starts}")),
-                    "{name}: {with}"
-                );
-                assert_eq!(with.matches(&starts).count(), 1, "{name}: {with}");
-                let stripped = with.replacen(&starts, "", 1);
-                let stats_command = " sccache --show-stats --stats-format=json >/motor-output/cache-stats 2>/dev/null || true;";
-                let expected = if durable && env.is_empty() {
-                    assert_eq!(stripped.matches(stats_command).count(), 1, "{name}: {with}");
-                    stripped.replacen(stats_command, "", 1)
-                } else {
-                    stripped
-                };
-                assert_eq!(expected, without, "{name}");
-                pinned.push_str(&format!(
-                    "== {name} durable={durable} cached={}\n",
-                    !env.is_empty()
-                ));
-                pinned.push_str(&with);
-            }
+            let with = rendered_argv(&remote, &f, durable);
+            let without = rendered_argv(&plain, &f, durable);
+            assert!(
+                with.contains(&format!("\n{SHELL_GATE}{starts}")),
+                "{name}: {with}"
+            );
+            assert_eq!(with.matches(&starts).count(), 1, "{name}: {with}");
+            let stripped = with.replacen(&starts, "", 1);
+            let stats_command = " sccache --show-stats --stats-format=json >/motor-output/cache-stats 2>/dev/null || true;";
+            let expected = if durable {
+                assert_eq!(stripped.matches(stats_command).count(), 1, "{name}: {with}");
+                stripped.replacen(stats_command, "", 1)
+            } else {
+                stripped
+            };
+            assert_eq!(expected, without, "{name}");
+            pinned.push_str(&format!("== {name} durable={durable}\n"));
+            pinned.push_str(&with);
         }
     }
     let digest = format!("{:x}", sha2::Sha256::digest(pinned.as_bytes()));
@@ -234,26 +222,25 @@ fn cargo_fixture(workspace: &Path) -> String {
     workspace::git(workspace, &["write-tree"]).unwrap()
 }
 
-/// A job unit as a Boat or tenant VM prepares it (no shared compile cache,
-/// no compiler supervisor), with or without a remote cache.
+/// A job unit without a compiler supervisor, with or without a remote cache.
 fn prepare_job(f: &Fixture, tree: &str, remote: Option<&Transport>) -> Sandbox {
-    prepare_job_with_shared_cache(f, tree, false, remote)
-}
-
-fn prepare_job_with_shared_cache(
-    f: &Fixture,
-    tree: &str,
-    shared_compile_cache: bool,
-    remote: Option<&Transport>,
-) -> Sandbox {
-    prepare_job_in(f, &f.workspace, tree, shared_compile_cache, remote)
+    prepare_job_in(f, &f.workspace, tree, remote)
 }
 
 fn prepare_job_in(
     f: &Fixture,
     workspace: &Path,
     tree: &str,
-    shared_compile_cache: bool,
+    remote: Option<&Transport>,
+) -> Sandbox {
+    prepare_supervised_job(f, workspace, tree, None, remote)
+}
+
+fn prepare_supervised_job(
+    f: &Fixture,
+    workspace: &Path,
+    tree: &str,
+    supervisor: Option<&Path>,
     remote: Option<&Transport>,
 ) -> Sandbox {
     let target = workspace.with_extension("job-target");
@@ -264,7 +251,7 @@ fn prepare_job_in(
         workspace,
         &target,
         &[],
-        None,
+        supervisor,
         &f.state.join("slots"),
         1,
         &BTreeMap::new(),
@@ -272,7 +259,6 @@ fn prepare_job_in(
         tree,
         workspace.to_str().unwrap(),
         false,
-        shared_compile_cache,
         None,
         &JavascriptTools::for_role(ToolchainRole::BuildServer),
         remote,
@@ -288,7 +274,7 @@ fn prepare_other_job(f: &Fixture, remote: &Transport) -> Sandbox {
     let workspace = f.scratch.join("other-workspace");
     fs::create_dir_all(&workspace).unwrap();
     let tree = cargo_fixture(&workspace);
-    prepare_job_in(f, &workspace, &tree, false, Some(remote))
+    prepare_job_in(f, &workspace, &tree, Some(remote))
 }
 
 /// A unit's mounts with its private runtime directory replaced by a
@@ -349,7 +335,6 @@ fn ccache_outputs_are_preallocated_bound_and_granted() {
                 &BTreeMap::new(),
                 &tree,
                 f.workspace.to_str().unwrap(),
-                false,
                 false,
                 None,
                 &JavascriptTools::for_role(ToolchainRole::BuildServer),
@@ -412,7 +397,7 @@ fn ccache_stats_capture_preserves_the_build_exit_code_even_if_stats_fail() {
         .starts_with("7\n"));
 }
 
-fn assert_hosted_remote_sccache(role: crate::remote_cache::provisioning::HostRole) {
+fn assert_remote_sccache(role: crate::remote_cache::provisioning::HostRole) {
     use crate::remote_cache::provisioning::HostRole;
 
     let f = Fixture::new();
@@ -422,7 +407,6 @@ fn assert_hosted_remote_sccache(role: crate::remote_cache::provisioning::HostRol
     config.remote_cache = true;
     config.boat_profile = role == HostRole::Boat;
     config.tenant_vm = role == HostRole::TenantVm;
-    assert!(!config.shared_compile_cache());
     assert!(config.remote_cache_available().is_some());
     let cache = FakeCache::new();
     let port = free_port();
@@ -430,14 +414,9 @@ fn assert_hosted_remote_sccache(role: crate::remote_cache::provisioning::HostRol
     crate::systemd::with_process_hook(
         Box::new(|command| fake_privileged_output(command).unwrap_or_else(|| command.output())),
         || {
-            let job = prepare_job_with_shared_cache(
-                &f,
-                &tree,
-                config.shared_compile_cache(),
-                Some(&remote),
-            )
-            .in_tenant_vm(config.tenant_vm)
-            .with_boat_profile(config.boat_profile, true, None);
+            let job = prepare_job(&f, &tree, Some(&remote))
+                .in_tenant_vm(config.tenant_vm)
+                .with_boat_profile(config.boat_profile, true, None);
             let tools = job.runtime.0.join("tools");
             assert!(job
                 .read_only
@@ -498,51 +477,44 @@ fn assert_hosted_remote_sccache(role: crate::remote_cache::provisioning::HostRol
 }
 
 #[test]
-fn boat_remote_cache_installs_sccache_without_a_local_level() {
-    assert_hosted_remote_sccache(crate::remote_cache::provisioning::HostRole::Boat);
+fn the_remote_cache_installs_sccache_without_a_local_level_for_every_role() {
+    use crate::remote_cache::provisioning::HostRole;
+    for role in [HostRole::BuildServer, HostRole::Boat, HostRole::TenantVm] {
+        assert_remote_sccache(role);
+    }
 }
 
+/// The supervisor reads which sccache to start from the file beside it. Without
+/// a cache that file is empty and the supervisor starts the compiler itself.
 #[test]
-fn tenant_remote_cache_installs_sccache_without_a_local_level() {
-    assert_hosted_remote_sccache(crate::remote_cache::provisioning::HostRole::TenantVm);
-}
-
-#[test]
-fn build_server_sccache_files_path_and_local_mount_are_unchanged_by_remote_cache() {
+fn the_compiler_supervisor_starts_sccache_only_with_a_remote_cache() {
     let f = Fixture::new();
     let tree = cargo_fixture(&f.workspace);
-    let config = crate::engine::Config::new(&f.state, "build-server-cache");
-    assert!(config.shared_compile_cache());
+    let supervisor = f.scratch.join("supervisor");
+    fs::write(&supervisor, "supervisor").unwrap();
+    fs::create_dir_all(f.state.join("slots")).unwrap();
     let cache = FakeCache::new();
     let remote = cache.transport(&[(Tool::Sccache, free_port())]);
     crate::systemd::with_process_hook(
         Box::new(|command| fake_privileged_output(command).unwrap_or_else(|| command.output())),
         || {
-            let prepare = |remote| {
-                prepare_job_with_shared_cache(&f, &tree, config.shared_compile_cache(), remote)
-            };
-            let plain = prepare(None);
-            let job = prepare(Some(&remote));
-            for name in ["sccache", "sccache.ready", "sccache.backend"] {
-                let installed = job.runtime.0.join("tools").join(name);
-                let baseline = plain.runtime.0.join("tools").join(name);
-                assert_eq!(fs::read(&installed).unwrap(), fs::read(&baseline).unwrap());
+            for (remote, expected) in [(None, ""), (Some(&remote), "/motor-tools/sccache")] {
+                let job =
+                    prepare_supervised_job(&f, &f.workspace, &tree, Some(&supervisor), remote);
+                let tools = job.runtime.0.join("tools");
+                assert!(job
+                    .read_only
+                    .contains(&bind(&tools, Path::new("/motor-tools")).unwrap()));
                 assert_eq!(
-                    fs::metadata(installed).unwrap().permissions().mode(),
-                    fs::metadata(baseline).unwrap().permissions().mode()
+                    fs::read_to_string(tools.join("prefrontal-build-slot.cache")).unwrap(),
+                    expected
+                );
+                assert_eq!(tools.join("sccache").exists(), !expected.is_empty());
+                assert_eq!(
+                    job.wrapper.as_deref(),
+                    Some(Path::new("/motor-tools/prefrontal-build-slot"))
                 );
             }
-            assert_eq!(job.path, plain.path);
-            let (mut read_only, read_write) = mounts(&job);
-            let gateway = bind(&job.runtime.0.join("gateway"), Path::new("/motor-gateway"))
-                .unwrap()
-                .replace(&word(&job.runtime.0).unwrap(), "<RUNTIME>");
-            assert!(read_only.contains(&gateway));
-            read_only.retain(|mount| *mount != gateway);
-            assert!(read_only
-                .iter()
-                .any(|mount| mount.ends_with(":/motor-cache")));
-            assert_eq!((read_only, read_write), mounts(&plain));
         },
     );
 }
@@ -589,8 +561,7 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
             let job_tools = job.runtime.0.join("tools");
 
             // The job sees its own socket directory and the tool directory,
-            // which carries the forwarder although this role has no shared
-            // compile cache. Nothing else of its mounts changes.
+            // which carries the forwarder. Nothing else of its mounts changes.
             let gateway_mount = bind(&job_sockets, Path::new("/motor-gateway")).unwrap();
             let tools_mount = bind(&job_tools, Path::new("/motor-tools")).unwrap();
             assert!(job.read_only.contains(&gateway_mount));

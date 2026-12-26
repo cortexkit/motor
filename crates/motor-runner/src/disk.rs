@@ -1407,37 +1407,6 @@ impl Runner {
                 }
             }
         }
-        let fleet = self.core.config.sccache_dir();
-        if !inner.evicting_caches.contains(&fleet) {
-            if let Ok(metadata) = fs::symlink_metadata(&fleet) {
-                if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    // Jobs read the cache through a read-only mount, so the
-                    // directory's own time shows only when a top-level entry
-                    // was last added. Its last use is the latest of that, the
-                    // last job to finish, and now while any job is
-                    // admitted, queued or running: each of those reads it.
-                    let modified_ms = metadata
-                        .modified()?
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let in_flight = !inner.admitting.is_empty()
-                        || inner.jobs.values().any(|job| job.terminal.is_none());
-                    let last_used_ms = if in_flight {
-                        self.now()
-                    } else {
-                        modified_ms.max(inner.catalog.compile_cache_used_ms.unwrap_or(0))
-                    };
-                    candidates.push(Candidate {
-                        path: fleet,
-                        workspace: None,
-                        cache_disk: false,
-                        snapshot: false,
-                        last_used_ms,
-                    });
-                }
-            }
-        }
         candidates.sort_by(|a, b| (a.last_used_ms, &a.path).cmp(&(b.last_used_ms, &b.path)));
         // Unreferenced sibling snapshots go first, least recently used
         // first: a snapshot is rebuilt from the mirror in one setup, while a
@@ -2237,7 +2206,7 @@ impl Runner {
                     true
                 });
                 if let Some(candidate) = &next {
-                    if candidate.cache_disk || candidate.path == self.core.config.sccache_dir() {
+                    if candidate.cache_disk {
                         inner.evicting_caches.insert(candidate.path.clone());
                     }
                     if let Some(key) = &candidate.workspace {
@@ -2398,15 +2367,7 @@ impl Runner {
                     caches.as_ref().unwrap().remove(&candidate.path)?;
                     return Ok(bytes);
                 }
-                if candidate.path == self.core.config.sccache_dir() {
-                    let trash = self.trash().join(format!("sccache-{}", Uuid::now_v7()));
-                    fs::create_dir_all(self.trash())?;
-                    fs::rename(&candidate.path, &trash)?;
-                    fs::create_dir_all(&candidate.path)?;
-                    fs::remove_dir_all(trash)?;
-                } else {
-                    Self::remove_reclaimed_path(&candidate.path)?;
-                }
+                Self::remove_reclaimed_path(&candidate.path)?;
                 Ok(bytes)
             });
             self.record_disk_removal(&candidate, deleted, report);

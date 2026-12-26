@@ -256,7 +256,6 @@ fn identity_prepared_bind_list_case(enabled: bool) {
             &tree,
             plan.caller.text(),
             config.tenant_vm,
-            false,
             None,
             &JavascriptTools::for_config(&config),
             None,

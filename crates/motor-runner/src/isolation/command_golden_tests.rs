@@ -9,10 +9,7 @@
 use super::*;
 
 fn render(name: &str, sandbox: &Sandbox, f: &Fixture, durable: bool) -> String {
-    let env = [
-        ("RUST_LOG".to_string(), "info".to_string()),
-        ("SCCACHE_DIR".to_string(), "/motor-cache".to_string()),
-    ];
+    let env = [("RUST_LOG".to_string(), "info".to_string())];
     let command = sandbox
         .command("cargo test", &f.workspace, &env, durable, &[1, 2], 2)
         .unwrap();
@@ -32,7 +29,7 @@ fn render(name: &str, sandbox: &Sandbox, f: &Fixture, durable: bool) -> String {
 }
 
 /// SHA-256 of the rendered argv of every case below.
-const PINNED_SHA256: &str = "6e873d3bbb683b51a97aa5121c53114d897936973cca35d7d7b5d93f7fca4c19";
+const PINNED_SHA256: &str = "c6a8dd49cd19b5475be7293c8dfafca26391d87dee1c2ddc02e07e1e02d4b6fe";
 
 #[test]
 fn job_unit_commands_match_the_pinned_argv() {

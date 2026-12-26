@@ -12,7 +12,7 @@ mod cargo_gc;
 mod cleanup;
 #[cfg(all(test, unix))]
 mod compatibility_config;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod compile_cache;
 mod cpu;
 mod engine;

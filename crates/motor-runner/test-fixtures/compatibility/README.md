@@ -58,7 +58,7 @@ env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
   versions are not part of Hello. JSON bytes have no trailing newline.
 - `catalog.json`: bytes written by `atomic_json` for a synthetic identity
   catalog containing a workspace, sibling commits, a UUID-keyed retained
-  transfer, and global fields.
+  transfer, and a mirror's last use.
 - `job-record.json`: bytes written by `atomic_job_json` for a synthetic terminal
   `/Users` job, including its request, Started progress and terminal record.
   Times, ids and commit/tree hashes are fixed inputs. Both persistence tests
@@ -67,7 +67,8 @@ env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
 - `catalog-with-fill-records.json` and `job-record-with-fill-fields.json`: the
   same two files as captured, with the records that runners kept while they
   still built default branches in the background: a repository's desired base, a
-  legacy checkout and the job's writer fields. A test loads them and expects the
+  legacy checkout, the last use of the compiler cache those builds filled and
+  the job's writer fields. A test loads them and expects the
   bytes of `catalog.json` and `job-record.json`, so files of such a runner
   still open and lose only those records. The Hello payloads lost
   `default_branch_tip` for the same reason: no runner asks for the tip.

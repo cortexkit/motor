@@ -9,4 +9,3 @@ mod macos_qualification;
 mod process;
 #[cfg(unix)]
 mod qualification_support;
-mod reader_environment;

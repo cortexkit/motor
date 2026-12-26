@@ -491,7 +491,7 @@ class ParityTests(unittest.TestCase):
                 'compile_wrapper': {
                     **manifest['compile_wrapper'],
                     'resolved': '/motor-tools/sccache' if role == 'boat' else '/motor-tools/prefrontal-build-slot',
-                    'supervisor_cache': '/motor-tools/sccache' if role == 'build-server' else None,
+                    'supervisor_cache': '' if role == 'build-server' else None,
                     'wrapper_readonly': True, 'backend_readonly': True,
                 },
                 'local_bin_entries': sorted(name for name, spec in manifest['tools'].items()
@@ -834,17 +834,18 @@ class ParityTests(unittest.TestCase):
         self.assertFalse(self.report(actual, job=True)['passed'])
 
     def test_build_server_compiler_wrapper_reaches_the_trusted_cache_wrapper(self):
-        self.assertTrue(self.report(self.observed(), job=True)['passed'])
+        self.assertTrue(self.report(self.switched_on('build-server'), job=True, remote_cache_on=True)['passed'])
         for key, value in (('sccache_sha256', 'untrusted-script'), ('backend', '/tmp/sccache'),
                            ('sccache_path', '/usr/local/bin/sccache'), ('backend_readonly', False)):
-            actual = self.observed()
+            actual = self.switched_on('build-server')
             actual['compile_wrapper'][key] = value
-            self.assertFalse(self.report(actual, job=True)['passed'])
+            self.assertFalse(self.report(actual, job=True, remote_cache_on=True)['passed'])
 
     def test_server_supervisor_cache_cannot_bypass_the_trusted_wrapper(self):
-        actual = self.observed()
-        actual['compile_wrapper']['supervisor_cache'] = '/srv/build/cargo-home/bin/sccache'
-        self.assertFalse(self.report(actual, job=True)['passed'])
+        for remote_cache_on, actual in ((False, self.observed()), (True, self.switched_on('build-server'))):
+            for cache in ('/srv/build/cargo-home/bin/sccache', '' if remote_cache_on else '/motor-tools/sccache'):
+                actual['compile_wrapper']['supervisor_cache'] = cache
+                self.assertFalse(self.report(actual, job=True, remote_cache_on=remote_cache_on)['passed'])
 
     def test_trusted_compiler_wrapper_hash_matches_runner_source(self):
         source = parity.HERE.parents[1] / 'crates/motor-runner/src/sccache-wrapper.sh'
@@ -1434,10 +1435,16 @@ class ParityTests(unittest.TestCase):
     def switched_on(self, role):
         """`role`'s job as it measures with the remote cache on."""
         actual = self.observed(role, job=True)
+        baseline = dict(actual['job_environment'])
         actual['job_environment'].update(parity.remote_cache_environment.environment(role))
-        if role != 'build-server':
-            # No shared compile cache, so the runner's own sccache is the
-            # wrapper; there is no supervisor file or backend beside it.
+        if role == 'build-server':
+            # The supervisor stays the wrapper and starts the runner's sccache.
+            actual['job_environment'].update(RUSTC_WRAPPER=baseline['RUSTC_WRAPPER'],
+                                             PATH='/motor-tools:' + baseline['PATH'])
+            actual['compile_wrapper'].update(supervisor_cache='/motor-tools/sccache')
+        else:
+            # The runner's own sccache is the wrapper; there is no supervisor
+            # file or backend beside it.
             actual['compile_wrapper'].update(
                 resolved='/motor-tools/sccache', supervisor_cache=None, backend=None,
                 backend_readonly=None, wrapper_readonly=True)
@@ -1484,25 +1491,16 @@ class ParityTests(unittest.TestCase):
                     actual['job_environment'][field] = value
                     report = self.report(actual, job=True, role=role, remote_cache_on=True)
                     self.assertIn('job ' + field + ': expected', '\n'.join(report['errors']))
-            if role == 'build-server':
-                actual = self.switched_on(role)
-                del actual['job_environment']['SCCACHE_MULTILEVEL_CHAIN']
-                report = self.report(actual, job=True, role=role, remote_cache_on=True)
-                self.assertIn('job SCCACHE_MULTILEVEL_CHAIN', '\n'.join(report['errors']))
-            else:
-                # Boat and tenant VMs have no local level, so their switch-on
-                # contract has no chain at all; a job that still carries one
-                # must fail that contract.
-                self.assertNotIn('SCCACHE_MULTILEVEL_CHAIN',
-                                 self.switched_on(role)['job_environment'])
-                actual = self.switched_on(role)
-                actual['compile_wrapper']['resolved'] = '/srv/build/cargo-home/bin/sccache'
-                report = self.report(actual, job=True, role=role, remote_cache_on=True)
-                self.assertIn('compiler wrapper resolution', '\n'.join(report['errors']))
-                actual = self.switched_on(role)
-                actual['compile_wrapper']['wrapper_readonly'] = False
-                report = self.report(actual, job=True, role=role, remote_cache_on=True)
-                self.assertIn('compiler cache wrapper_readonly', '\n'.join(report['errors']))
+            # No role keeps a cache on disk, so sccache has only one level.
+            self.assertNotIn('SCCACHE_MULTILEVEL_CHAIN', self.switched_on(role)['job_environment'])
+            actual = self.switched_on(role)
+            actual['compile_wrapper']['resolved'] = '/srv/build/cargo-home/bin/sccache'
+            report = self.report(actual, job=True, role=role, remote_cache_on=True)
+            self.assertIn('compiler wrapper resolution', '\n'.join(report['errors']))
+            actual = self.switched_on(role)
+            actual['compile_wrapper']['wrapper_readonly'] = False
+            report = self.report(actual, job=True, role=role, remote_cache_on=True)
+            self.assertIn('compiler cache wrapper_readonly', '\n'.join(report['errors']))
 
     def test_switch_on_capture_collects_the_remote_variables(self):
         def capture(remote_cache_on):

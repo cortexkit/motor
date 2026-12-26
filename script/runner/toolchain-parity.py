@@ -339,9 +339,9 @@ def capture(manifest=None, job=False, role="build-server", remote_cache_on=False
         contract = paths['compile_wrapper']
         resolved = shutil.which(os.environ.get('RUSTC_WRAPPER', ''), path=env['PATH'])
         cache_path = shutil.which('sccache', path=env['PATH'])
-        # A role without a shared compile cache has no supervisor file or
-        # backend; its wrapper is the runner's own sccache, and only a
-        # switch-on job has one at all.
+        # Boat and tenant jobs have no supervisor file or backend; their
+        # wrapper is the runner's own sccache, and only a switch-on job has one
+        # at all.
         wrapper_path = contract['sccache_path'] if remote_cache_on and role != 'build-server' else None
         wrapper = {
             'resolved': resolved,
@@ -638,6 +638,12 @@ def expected_job_environment(manifest, role, job, remote_cache_on):
     environment = {**manifest['job_environment'], **manifest['job_environment_by_role'][role]}
     if remote_cache_on:
         environment.update(remote_cache_environment.environment(role))
+        if role == 'build-server':
+            # The compiler supervisor stays Cargo's wrapper and starts the
+            # runner's sccache, which that job also finds first on its PATH.
+            baseline = manifest['job_environment_by_role'][role]
+            environment['RUSTC_WRAPPER'] = baseline['RUSTC_WRAPPER']
+            environment['PATH'] = '/motor-tools:' + baseline['PATH']
     return environment
 
 
@@ -789,17 +795,19 @@ def differences(manifest, actual, role="build-server", job=False, gnu_test_sha25
             value = runtime.get('inotify', {}).get(name)
             if not isinstance(value, int) or value < minimum:
                 errors.append(f'inotify {name}: expected at least {minimum}, observed {value!r}')
-        # Only build-server jobs read the shared compile cache through the
-        # runner's wrapper. Boat jobs compile directly: no cache is filled there,
-        # and an empty read-only cache breaks C builds that cc-rs routes to it.
+        # Build-server jobs compile through the compiler supervisor. It starts
+        # the runner's trusted sccache with the remote cache on, and the
+        # compiler itself with the cache off.
         if role == 'build-server':
             contract, wrapper = manifest['compile_wrapper'], actual.get('compile_wrapper', {})
             equal('compiler wrapper resolution', environment['RUSTC_WRAPPER'], wrapper.get('resolved'))
-            equal('compiler supervisor cache', contract['sccache_path'], wrapper.get('supervisor_cache'))
-            for name in ('sccache_path', 'sccache_sha256', 'backend'):
-                equal('compiler cache ' + name, contract[name], wrapper.get(name))
-            for name in ('wrapper_readonly', 'backend_readonly'):
-                equal('compiler cache ' + name, True, wrapper.get(name))
+            equal('compiler supervisor cache', contract['sccache_path'] if remote_cache_on else '',
+                  wrapper.get('supervisor_cache'))
+            equal('compiler cache wrapper_readonly', True, wrapper.get('wrapper_readonly'))
+            if remote_cache_on:
+                for name in ('sccache_path', 'sccache_sha256', 'backend'):
+                    equal('compiler cache ' + name, contract[name], wrapper.get(name))
+                equal('compiler cache backend_readonly', True, wrapper.get('backend_readonly'))
         elif remote_cache_on and environment.get('RUSTC_WRAPPER'):
             # Boat and tenant VMs keep no compile cache of their own, so with
             # the remote cache on, their wrapper is the runner's trusted

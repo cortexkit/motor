@@ -2909,7 +2909,6 @@ impl Sandbox {
             &tree,
             &workspace.to_string_lossy(),
             false,
-            true,
             None,
             &JavascriptTools::for_role(ToolchainRole::BuildServer),
             None,
@@ -2937,7 +2936,6 @@ impl Sandbox {
         tree: &str,
         repository: &str,
         tenant_vm: bool,
-        shared_compile_cache: bool,
         snapshots: Option<&SnapshotSiblings<'_>>,
         javascript: &JavascriptTools,
         remote: Option<&Transport>,
@@ -3096,8 +3094,6 @@ impl Sandbox {
         let hosts = runtime.0.join("hosts");
         fs::write(&hosts, format!("{JOB_HOSTS}{}", declared_hosts.concat()))?;
         let cargo = home.join("cargo");
-        let cached_rust = shared_compile_cache && workspace.join("Cargo.toml").is_file();
-        let wrapper = wrapper.filter(|_| shared_compile_cache);
         let job_target = job_tree.caller_form(target);
         let mut mount_destinations = vec![
             caller_workspace.to_path_buf(),
@@ -3151,15 +3147,7 @@ impl Sandbox {
             bind(&host_home, &home)?,
             bind(&tmp, &runner_binds.private["tmp"])?,
         ];
-        compile_cache_mounts(
-            state,
-            workspace,
-            target,
-            shared_compile_cache,
-            &mut read_only,
-            &mut read_write,
-            &mut mount_destinations,
-        )?;
+        rust_target_mount(workspace, target, &mut read_write, &mut mount_destinations)?;
         read_only.push(bind(&hosts, &runner_binds.private["hosts"])?);
         mount_destinations.push(runner_binds.private["hosts"].clone());
         read_only.push(bind(&output, &runner_binds.private["output"])?);
@@ -3180,17 +3168,14 @@ impl Sandbox {
             mount_destinations.push(destination);
         }
         let tools = runtime.0.join("tools");
-        // With a remote cache the tool directory carries the forwarder, so it
-        // is mounted even where the shared compile cache is off.
-        if cached_rust || wrapper.is_some() || remote.is_some() {
+        // The tool directory carries the compiler supervisor and, with a remote
+        // cache, sccache's wrapper and the forwarder.
+        if wrapper.is_some() || remote.is_some() {
             use std::os::unix::fs::PermissionsExt;
             fs::create_dir_all(&tools)?;
             fs::set_permissions(&tools, fs::Permissions::from_mode(0o755))?;
-            // Remote-only hosts need the same fallback wrapper as hosts with a
-            // shared disk cache; the remote environment names this executable.
-            if cached_rust
-                || remote.is_some_and(|r| r.has_tool(crate::remote_cache::gateway::Tool::Sccache))
-            {
+            // The remote cache's job environment names this executable.
+            if remote.is_some_and(|r| r.has_tool(crate::remote_cache::gateway::Tool::Sccache)) {
                 let cache_wrapper = tools.join("sccache");
                 fs::copy(
                     prepare_cache_readiness_probe(state)?,
@@ -3262,15 +3247,12 @@ impl Sandbox {
             let copy = tools.join("prefrontal-build-slot");
             fs::copy(wrapper, &copy)?;
             fs::write(copy.with_extension("root"), "/motor-slots")?;
+            let cached = cache_forwarders
+                .iter()
+                .any(|f| f.tool() == crate::remote_cache::gateway::Tool::Sccache);
             fs::write(
                 copy.with_extension("cache"),
-                if cached_rust {
-                    PathBuf::from("/motor-tools/sccache")
-                } else {
-                    PathBuf::new()
-                }
-                .to_string_lossy()
-                .as_bytes(),
+                if cached { "/motor-tools/sccache" } else { "" },
             )?;
             read_only.push(bind(slots, &runner_binds.private["slots"])?);
             mount_destinations.push(runner_binds.private["slots"].clone());
@@ -3570,14 +3552,11 @@ impl Sandbox {
             None
         };
         let mut cmd = crate::privilege::command("/usr/bin/systemd-run");
-        // sccache statistics are captured whenever its integration is on, which
-        // a build-server job shows by its local cache directory and a Boat or
-        // tenant VM job by its wrapper alone; neither sets the other's marker.
-        let cached = env.iter().any(|(key, _)| key == "SCCACHE_DIR")
-            || self
-                .cache_forwarders
-                .iter()
-                .any(|forwarder| forwarder.tool() == crate::remote_cache::gateway::Tool::Sccache);
+        // sccache statistics are captured whenever the unit has an sccache socket.
+        let cached = self
+            .cache_forwarders
+            .iter()
+            .any(|forwarder| forwarder.tool() == crate::remote_cache::gateway::Tool::Sccache);
         // Output is a read-only directory with fixed writable file bind mounts,
         // so an exit file cannot be created or replaced by rename here. A normal
         // exit overwrites a preallocated block without truncation; if the shell is killed mid-write, the failed
@@ -4109,34 +4088,18 @@ mod javascript_time_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_cache_mounts(
-    state: &Path,
+/// Rust jobs use one fixed CARGO_TARGET_DIR on every runner. Bind it to the
+/// job's own target folder.
+pub(crate) fn rust_target_mount(
     workspace: &Path,
     target: &Path,
-    shared_compile_cache: bool,
-    read_only: &mut Vec<String>,
     read_write: &mut Vec<String>,
     destinations: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
-    if !workspace.join("Cargo.toml").is_file() {
-        return Ok(());
+    if workspace.join("Cargo.toml").is_file() {
+        read_write.push(bind(target, Path::new(crate::compile_cache::TARGET))?);
+        destinations.push(PathBuf::from(crate::compile_cache::TARGET));
     }
-    // Rust jobs use this fixed CARGO_TARGET_DIR. Bind their own target folder
-    // whether or not the runner has a shared compile cache.
-    read_write.push(bind(target, Path::new(crate::compile_cache::TARGET))?);
-    destinations.push(PathBuf::from(crate::compile_cache::TARGET));
-    if !shared_compile_cache {
-        return Ok(());
-    }
-    // Eviction may remove this root between setup and unit launch. An
-    // optional bind lets the job start and compile misses locally.
-    let cache = state.join("sccache/fleet");
-    read_only.push(format!(
-        "-{}",
-        bind(&cache, Path::new(crate::compile_cache::CACHE))?
-    ));
-    destinations.push(PathBuf::from(crate::compile_cache::CACHE));
     Ok(())
 }
 
@@ -4205,7 +4168,7 @@ const SYSTEM_READ_PATHS: [&str; 13] = [
 
 /// Runner-owned mounts, independent of workspace, target-folder and sibling
 /// binds. Admission reserves destinations across all job variants,
-/// including optional tools and compile-cache mounts, not their host sources.
+/// including optional tools, not their host sources.
 struct RunnerBindPlan {
     read_only: Vec<(PathBuf, PathBuf)>,
     private: BTreeMap<&'static str, PathBuf>,
@@ -4238,7 +4201,6 @@ impl RunnerBindPlan {
             ("tools", "/motor-tools"),
             ("slots", "/motor-slots"),
             ("target", crate::compile_cache::TARGET),
-            ("cache", crate::compile_cache::CACHE),
             ("gateway", transport::SANDBOX_SOCKETS),
         ]
         .into_iter()

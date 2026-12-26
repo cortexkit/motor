@@ -49,7 +49,7 @@ pub(crate) fn delta_for_mode(
     let mut env = BTreeMap::new();
     // Each tool's forwarder exposes that tool's own socket as a URL.
     if let Some(forwarder) = forwarders.iter().find(|f| f.tool() == Tool::Sccache) {
-        env.extend(small_values(role));
+        env.extend(small_values());
         if mode == Mode::JobWrite && role == HostRole::TenantVm {
             env.insert("SCCACHE_S3_RW_MODE".into(), READ_WRITE_MODE.into());
         }
@@ -61,8 +61,10 @@ pub(crate) fn delta_for_mode(
 }
 
 /// The delta's values that do not depend on the active generation.
-pub(crate) fn small_values(role: HostRole) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = [
+pub(crate) fn small_values() -> BTreeMap<String, String> {
+    [
+        // The runner's own wrapper around sccache.
+        ("RUSTC_WRAPPER", "/motor-tools/sccache"),
         ("SCCACHE_S3_USE_SSL", "false"),
         ("SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE", "false"),
         ("SCCACHE_S3_RW_MODE", READ_ONLY_MODE),
@@ -79,21 +81,7 @@ pub(crate) fn small_values(role: HostRole) -> BTreeMap<String, String> {
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
-    .collect();
-    match role {
-        // The read-only shared cache is level 1 and the store is level 2. The
-        // local settings themselves keep their baseline values.
-        HostRole::BuildServer => {
-            env.insert("SCCACHE_MULTILEVEL_CHAIN".into(), "disk,s3".into());
-        }
-        // Boat and tenant VMs have no level 1, so there is no chain. They also
-        // have no compile-cache baseline at all, so the runner's wrapper is
-        // part of the delta there.
-        HostRole::Boat | HostRole::TenantVm => {
-            env.insert("RUSTC_WRAPPER".into(), "/motor-tools/sccache".into());
-        }
-    }
-    env
+    .collect()
 }
 
 #[cfg(test)]

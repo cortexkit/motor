@@ -65,31 +65,17 @@ print(json.dumps(
 #[test]
 fn each_roles_switch_on_job_environment_is_its_baseline_plus_the_delta() {
     let forwarders = [Forwarder::new(Tool::Sccache, 4181)];
-    let baseline = |role: HostRole| -> BTreeMap<String, String> {
-        let mut env = BTreeMap::from([
-            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
-            ("CARGO_HOME".to_string(), "/motor-home/cargo".to_string()),
-            ("CARGO_NET_OFFLINE".to_string(), "true".to_string()),
-        ]);
-        if role == HostRole::BuildServer {
-            // The build server's read-only local level 1 and its wrapper.
-            for (key, value) in [
-                ("RUSTC_WRAPPER", "/motor-tools/prefrontal-build-slot"),
-                ("SCCACHE_DIR", "/motor-cache"),
-                ("SCCACHE_CACHE_SIZE", "200G"),
-                ("SCCACHE_LOCAL_RW_MODE", "READ_ONLY"),
-                ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1"),
-            ] {
-                env.insert(key.into(), value.into());
-            }
-        }
-        env
-    };
+    let baseline = BTreeMap::from([
+        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+        ("CARGO_HOME".to_string(), "/motor-home/cargo".to_string()),
+        ("CARGO_NET_OFFLINE".to_string(), "true".to_string()),
+    ]);
     for role in [HostRole::BuildServer, HostRole::Boat, HostRole::TenantVm] {
-        let mut env = baseline(role);
+        let mut env = baseline.clone();
         env.extend(delta(role, &forwarders, "fleet-bucket", "gra"));
-        let mut expected = baseline(role);
+        let mut expected = baseline.clone();
         for (key, value) in [
+            ("RUSTC_WRAPPER", "/motor-tools/sccache"),
             ("SCCACHE_BUCKET", "fleet-bucket"),
             ("SCCACHE_REGION", "gra"),
             ("SCCACHE_ENDPOINT", "http://127.0.0.1:4181"),
@@ -102,18 +88,6 @@ fn each_roles_switch_on_job_environment_is_its_baseline_plus_the_delta() {
             ("AWS_EC2_METADATA_DISABLED", "true"),
         ] {
             expected.insert(key.into(), value.into());
-        }
-        match role {
-            HostRole::BuildServer => {
-                expected.insert("SCCACHE_MULTILEVEL_CHAIN".into(), "disk,s3".into());
-            }
-            HostRole::Boat | HostRole::TenantVm => {
-                // These hosts have no level 1 and no baseline wrapper, so the
-                // delta supplies the trusted wrapper itself.
-                expected.insert("RUSTC_WRAPPER".into(), "/motor-tools/sccache".into());
-                assert!(!expected.contains_key("SCCACHE_DIR"));
-                assert!(!env.keys().any(|key| key == "SCCACHE_MULTILEVEL_CHAIN"));
-            }
         }
         assert_eq!(env, expected, "{role:?}");
     }

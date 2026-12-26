@@ -86,7 +86,6 @@ fn users_catalog_case(enabled: bool) {
         },
     );
     catalog.mirror_used_ms.insert("mirror".into(), 150);
-    catalog.compile_cache_used_ms = Some(200);
     for plan in crate::caller_path::keys(&catalog.workspaces)
         .chain(crate::caller_path::keys(&catalog.sibling_commits))
     {

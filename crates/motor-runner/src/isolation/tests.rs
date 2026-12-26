@@ -693,7 +693,6 @@ fn with_prepared_boat_sandbox(inspect: impl FnOnce(&Fixture, Sandbox)) {
                 &tree,
                 f.workspace.to_str().unwrap(),
                 false,
-                false,
                 None,
                 &javascript,
                 None,
@@ -2327,7 +2326,11 @@ fn durable_cache_drivers_preserve_raw_shell_comments_heredocs_and_exit_codes() {
         boat_memory_max: None,
         pid_init: None,
         provider_unset_env: Vec::new(),
-        cache_forwarders: Vec::new(),
+        // This host has no forwarder to start, which the unit shell ignores.
+        cache_forwarders: vec![transport::Forwarder::new(
+            crate::remote_cache::gateway::Tool::Sccache,
+            4301,
+        )],
         cache_generation: None,
         cargo_overlays: None,
         cargo_image: None,
@@ -2344,14 +2347,7 @@ fn durable_cache_drivers_preserve_raw_shell_comments_heredocs_and_exit_codes() {
         ("exit 7 # trailing comment", 7, ""),
     ] {
         let command = sandbox
-            .command(
-                raw,
-                &f.workspace,
-                &[("SCCACHE_DIR".into(), "/motor-cache".into())],
-                true,
-                &[],
-                0,
-            )
+            .command(raw, &f.workspace, &[], true, &[], 0)
             .unwrap();
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args.last().unwrap().to_str().unwrap(), raw);
@@ -3084,7 +3080,6 @@ fn isolated_tenant_prepare_reads_snapshot_lockfile_before_dissociating_checkout(
         &tree,
         "tenant-prepare-fixture",
         true,
-        false,
         None,
         &JavascriptTools::for_role(ToolchainRole::BuildServer),
         None,

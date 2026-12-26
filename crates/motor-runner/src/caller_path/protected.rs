@@ -8,6 +8,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Folders of older runners in the state folder. Startup deletes them, so no
+/// caller path may ever lie in one.
+pub(crate) const RETIRED_STORAGE: [&str; 4] =
+    ["build-bases", "seed-intents", "writer-scratch", "sccache"];
+
 /// Resolve symlinks in existing ancestors without requiring a not-yet-created
 /// checkout to exist. A dangling symlink or a permission failure is not a safe
 /// missing ancestor and is refused rather than treated as a lexical path.
@@ -160,10 +165,10 @@ fn validate_resolved_paths(
     known_checkouts: &[PathBuf],
     paths: impl IntoIterator<Item = io::Result<(PathBuf, PathBuf)>>,
 ) -> io::Result<()> {
-    let mut protected = vec![
-        canonical_runner_path(&config.state_dir().join("sccache"))?,
-        canonical_runner_path(&config.state_dir().join("writer-scratch"))?,
-    ];
+    let mut protected = RETIRED_STORAGE
+        .iter()
+        .map(|name| canonical_runner_path(&config.state_dir().join(name)))
+        .collect::<io::Result<Vec<_>>>()?;
     for trash in config
         .boat_workspace_trash_roots()
         .into_iter()

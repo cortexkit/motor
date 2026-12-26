@@ -21,18 +21,20 @@
 //!
 //! When configured, `SCCACHE_BASEDIRS` strips matching prefixes from key inputs
 //! such as arguments, the cwd and environment values, except dep-info variables
-//! named in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`. Motor does not set these options
-//! for the shared cache. Registry/git dependencies compile from their package
+//! named in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`. Motor does not set these
+//! options. Registry/git dependencies compile from their package
 //! directory under the shared Cargo home, not from the workspace; every job
 //! therefore sees the same working directory. The trusted shim strips CARGO_INCREMENTAL and
 //! CARGO_BUILD_INCREMENTAL after Cargo has emitted per-crate incremental flags:
 //! by default [sccache rejects a literal `1`](https://github.com/mozilla/sccache/blob/v0.20.0/src/commands.rs#L996-L1014)
 //! in either variable even for cacheable dependencies.
 //! `OUT_DIR` is hashed as environment input only when dep-info names it.
-use std::{collections::BTreeMap, fs, io, path::Path};
+#[cfg(target_os = "linux")]
+use std::{collections::BTreeMap, path::Path};
 
+#[cfg(target_os = "linux")]
 pub(crate) const TARGET: &str = "/run/motor/target";
-pub(crate) const CACHE: &str = "/motor-cache";
+#[cfg(target_os = "linux")]
 pub(crate) const CARGO_HOME: &str = "/motor-home/cargo";
 
 /// Identifies the build-slot supervisor source embedded in this runner.
@@ -51,10 +53,9 @@ pub(crate) fn build_directory() -> String {
 }
 
 /// Set the output layout shared by isolated Linux jobs.
+#[cfg(target_os = "linux")]
 pub(crate) fn target_environment(env: &mut BTreeMap<String, String>) {
     env.insert("CARGO_TARGET_DIR".into(), TARGET.into());
-    // macOS and Windows keep Cargo's existing intermediate-output layout.
-    #[cfg(target_os = "linux")]
     env.insert("CARGO_BUILD_BUILD_DIR".into(), build_directory());
 }
 
@@ -151,156 +152,13 @@ fn snapshot_profile(repository: &Path, tree: &str, file: &str) -> Option<String>
         .ok()
 }
 
-/// Use the same Cargo output layout and dependency inputs for all jobs.
-/// sccache hashes `CARGO_HOME` and profile debug defaults directly. The trusted
-/// compiler shim hides `CARGO_NET_OFFLINE` from sccache so network jobs can use
-/// the same Rust cache keys as offline jobs. `CARGO_TARGET_DIR` and
-/// `CARGO_BUILD_BUILD_DIR` set Cargo's output layout; they only affect sccache
-/// through hashed arguments or rustc's dependency-information files.
-pub(crate) fn cargo_environment(env: &mut BTreeMap<String, String>, repository: &Path, tree: &str) {
-    env.remove("CARGO_INCREMENTAL");
-    target_environment(env);
-    #[cfg(target_os = "linux")]
-    profile_environment(env, repository, tree);
-    #[cfg(not(target_os = "linux"))]
-    let _ = (repository, tree);
-    for (key, value) in [("CARGO_HOME", CARGO_HOME), ("CARGO_NET_OFFLINE", "true")] {
-        env.insert(key.into(), value.into());
-    }
-}
-
-pub(crate) fn reader_environment(
-    env: &mut BTreeMap<String, String>,
-    repository: &Path,
-    tree: &str,
-    size_gib: u64,
-) {
-    cargo_environment(env, repository, tree);
-    for (key, value) in [
-        ("SCCACHE_DIR", CACHE.to_string()),
-        ("SCCACHE_CACHE_SIZE", format!("{size_gib}G")),
-        ("SCCACHE_LOCAL_RW_MODE", "READ_ONLY".into()),
-        // Only transport/startup failure falls back locally. A compiler's
-        // nonzero exit status remains a compiler error, not a retry request.
-        ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1".into()),
-    ] {
-        env.insert(key.into(), value);
-    }
-}
-
-/// Follow Cargo's ancestor search and its preference for config over config.toml.
-/// Read data only: never invoke Cargo or a workspace wrapper as the runner.
-pub(crate) fn configured_wrapper(workspace: &Path, cwd: &Path) -> io::Result<bool> {
-    for directory in cwd
-        .ancestors()
-        .take_while(|path| path.starts_with(workspace))
-    {
-        let cargo = directory.join(".cargo");
-        let path = if cargo.join("config").is_file() {
-            cargo.join("config")
-        } else {
-            cargo.join("config.toml")
-        };
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let config: toml::Value = match toml::from_str(&text) {
-            Ok(config) => config,
-            // Do not mask a malformed configuration by installing an override;
-            // Cargo will report the original configuration error in the job.
-            Err(_) => return Ok(true),
-        };
-        if let Some(wrapper) = config.get("build").and_then(|v| v.get("rustc-wrapper")) {
-            return Ok(wrapper.as_str().is_none_or(|value| !value.is_empty()));
-        }
-    }
-    Ok(false)
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod profile_tests;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cortexkit_test_support::ScratchDir;
-
-    #[test]
-    fn reader_and_writer_share_cargo_environment_and_output_layout() {
-        let scratch = ScratchDir::new("cargo-input-parity");
-        let mut writer = BTreeMap::new();
-        cargo_environment(&mut writer, scratch.path(), "");
-        let mut reader = BTreeMap::from([
-            ("CARGO_HOME".into(), "/operator/cargo".into()),
-            ("CARGO_TARGET_DIR".into(), "/workspace/target".into()),
-            #[cfg(target_os = "linux")]
-            ("CARGO_BUILD_BUILD_DIR".into(), "/workspace/build".into()),
-            ("CARGO_NET_OFFLINE".into(), "false".into()),
-            ("CARGO_INCREMENTAL".into(), "1".into()),
-        ]);
-        reader_environment(&mut reader, scratch.path(), "", 17);
-        reader.retain(|key, _| key.starts_with("CARGO_"));
-        assert_eq!(reader, writer);
-        assert_eq!(reader["CARGO_TARGET_DIR"], "/run/motor/target");
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            reader["CARGO_BUILD_BUILD_DIR"],
-            "/run/motor/target/bd/{workspace-path-hash}"
-        );
-        assert_eq!(reader["CARGO_HOME"], "/motor-home/cargo");
-        assert_eq!(reader["CARGO_NET_OFFLINE"], "true");
-        assert!(!reader.contains_key("CARGO_INCREMENTAL"));
-    }
-
-    #[test]
-    fn reader_disk_configuration_is_complete_and_read_only() {
-        let scratch = ScratchDir::new("cargo-reader-environment");
-        let mut env = BTreeMap::new();
-        reader_environment(&mut env, scratch.path(), "", 17);
-        assert_eq!(env["SCCACHE_DIR"], "/motor-cache");
-        assert_eq!(env["SCCACHE_CACHE_SIZE"], "17G");
-        assert_eq!(env["SCCACHE_LOCAL_RW_MODE"], "READ_ONLY");
-        assert_eq!(env["SCCACHE_IGNORE_SERVER_IO_ERROR"], "1");
-    }
-
-    #[test]
-    fn cargo_wrapper_configuration_obeys_ancestor_and_legacy_precedence() {
-        let scratch = ScratchDir::new("cargo-wrapper-config");
-        let root = scratch.path();
-        let nested = root.join("member");
-        fs::create_dir_all(nested.join(".cargo")).unwrap();
-        fs::create_dir_all(root.join(".cargo")).unwrap();
-        assert!(!configured_wrapper(root, &nested).unwrap());
-        fs::write(
-            root.join(".cargo/config.toml"),
-            "[build]\nrustc-wrapper='root'\n",
-        )
-        .unwrap();
-        assert!(configured_wrapper(root, &nested).unwrap());
-        fs::write(
-            nested.join(".cargo/config.toml"),
-            "[build]\nrustc-wrapper=''\n",
-        )
-        .unwrap();
-        assert!(!configured_wrapper(root, &nested).unwrap());
-        fs::write(
-            nested.join(".cargo/config"),
-            "[build]\nrustc-wrapper='legacy'\n",
-        )
-        .unwrap();
-        assert!(configured_wrapper(root, &nested).unwrap());
-        fs::write(nested.join(".cargo/config"), "not valid toml").unwrap();
-        assert!(configured_wrapper(root, &nested).unwrap());
-    }
-}
-
 #[cfg(all(test, unix))]
 mod wrapper_tests {
-    use super::*;
     use cortexkit_test_support::ScratchDir;
-    use std::process::Command;
+    use std::{fs, process::Command};
 
     fn run(
         available: bool,

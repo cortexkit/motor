@@ -19,7 +19,7 @@ fn prepare_request(run: &Run) -> Prepare {
 fn runner_storage_paths_are_refused_for_run_and_prepare_before_mutation() {
     let f = Fixture::new();
     let config = f.config();
-    let cache = config.sccache_dir();
+    let cache = config.state_dir().join("sccache/fleet");
     let scratch = config.state_dir().join("writer-scratch");
     let runner = Runner::open(config).unwrap();
     let legacy = f.scratch.join("remote/worktrees/.motor-base-e2e-example");

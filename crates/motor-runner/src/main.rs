@@ -590,8 +590,15 @@ fn configure_options(
                 config.return_budget_bytes = Some(value.parse().map_err(io::Error::other)?)
             }
             "--rustc-slots" => config.rustc_slots = value.parse().map_err(io::Error::other)?,
+            // Job VMs, Boat images and older units still pass the size of a disk
+            // cache that no runner keeps any more.
             "--sccache-size-gib" => {
-                config.sccache_size_gib = value.parse().map_err(io::Error::other)?
+                let gib: u64 = value.parse().map_err(io::Error::other)?;
+                if gib == 0 || gib.checked_mul(1 << 30).is_none() {
+                    return Err(io::Error::other(
+                        "--sccache-size-gib must be a positive size in GiB",
+                    ));
+                }
             }
             "--free-space-floor-bytes" => {
                 config.free_space_floor_bytes = value.parse().map_err(io::Error::other)?
@@ -1316,27 +1323,20 @@ mod tests {
     use motor_runner::BackendKind;
 
     #[test]
-    fn sccache_size_defaults_to_200_gib_and_accepts_a_cap() {
-        let mut config = Config::new("unused", "main");
-        assert_eq!(config.sccache_size_gib, 200);
-        configure_options(
-            &mut config,
-            ["--sccache-size-gib".into(), "17".into()].into_iter(),
-        )
-        .unwrap();
-        assert_eq!(config.sccache_size_gib, 17);
-        assert!(configure_options(
-            &mut config,
-            ["--sccache-size-gib".into(), "invalid".into()].into_iter()
-        )
-        .is_err());
-        for size in [0, u64::MAX] {
-            config.sccache_size_gib = size;
-            assert!(motor_runner::Runner::open(config.clone())
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("invalid runner configuration"));
+    fn the_retired_disk_cache_size_is_still_accepted_and_checked() {
+        for (size, accepted) in [
+            ("8", true),
+            ("0", false),
+            ("invalid", false),
+            ("18446744073709551615", false),
+        ] {
+            let mut config = Config::new("unused", "main");
+            let flags = ["--sccache-size-gib", size].map(String::from);
+            assert_eq!(
+                configure_options(&mut config, flags.into_iter()).is_ok(),
+                accepted,
+                "{size}"
+            );
         }
     }
 

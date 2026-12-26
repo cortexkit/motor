@@ -12,20 +12,9 @@ generation and the gateway endpoint from the unit's forwarder. Credentials
 in a unit's environment are fixed dummy values; signing keys stay in the runner.
 """
 
-# Names the runner removes from a job environment before it adds anything: on
-# every host type, sccache settings inherited from whatever launched the
-# runner (or from a caller request, whatever the allowlist let through) must
-# not shape either the local level-1 settings or the remote ones. The fill
-# side additionally clears these for its own unit environment.
-INHERITED_PREFIXES = ('SCCACHE_', 'AWS_')
-
-# S3 access modes used by jobs and fills.
+# S3 access modes used by jobs.
 READ_WRITE_MODE = 'READ_WRITE'
 READ_ONLY_MODE = 'READ_ONLY'
-# Under this policy every put waits for every read-write level and fails if
-# any fails, so a fill learns about a remote write failure from sccache's own
-# statistics rather than after its statistics were captured.
-WRITE_ERROR_POLICY = 'all'
 
 # sccache has no storage-class setting in the pinned release, so the runner's
 # write endpoint adds the header; the tool must not be able to contradict it.
@@ -54,33 +43,15 @@ S3_FRONT_END = {
 
 # The job environment on each host type with the remote cache switched on,
 # expressed as the switch-off baseline plus this delta.
-JOB_ENVIRONMENT_BY_ROLE = {
-    # The read-only /motor-cache stays sccache's level 1 and the store is level
-    # 2. Every job setting keeps its baseline value: SCCACHE_DIR,
-    # SCCACHE_CACHE_SIZE, SCCACHE_LOCAL_RW_MODE=READ_ONLY and
-    # SCCACHE_IGNORE_SERVER_IO_ERROR come from compile_cache::reader_environment.
-    'build-server': {
-        **S3_FRONT_END,
-        **_S3_COMMON,
-        'SCCACHE_S3_RW_MODE': READ_ONLY_MODE,
-        'SCCACHE_MULTILEVEL_CHAIN': 'disk,s3',
-    },
-    # Boat and tenant VMs have no level 1, so there is no chain: sccache talks
-    # to the store only. The runner installs its trusted wrapper as
-    # RUSTC_WRAPPER because these jobs otherwise have none.
-    'boat': {
-        **S3_FRONT_END,
-        **_S3_COMMON,
-        'SCCACHE_S3_RW_MODE': READ_ONLY_MODE,
-        'RUSTC_WRAPPER': '/motor-tools/sccache',
-    },
-    'tenant': {
-        **S3_FRONT_END,
-        **_S3_COMMON,
-        'SCCACHE_S3_RW_MODE': READ_ONLY_MODE,
-        'RUSTC_WRAPPER': '/motor-tools/sccache',
-    },
-}
+# sccache talks to the store only, on every host type. The runner names its
+# trusted wrapper as RUSTC_WRAPPER, except that a direct runner's compiler
+# supervisor stays in front and starts that wrapper itself.
+JOB_ENVIRONMENT_BY_ROLE = {role: {
+    **S3_FRONT_END,
+    **_S3_COMMON,
+    'SCCACHE_S3_RW_MODE': READ_ONLY_MODE,
+    'RUSTC_WRAPPER': '/motor-tools/sccache',
+} for role in ('build-server', 'boat', 'tenant')}
 
 # Ports the runner publishes its endpoint on, as seen by a job: the runner
 # configuration's forwarder_ports map. Tool ids are the manifest's; a tool
@@ -108,17 +79,11 @@ def expand(value, ports=None):
 
 
 def environment(role, ports=None, mode='job-read'):
-    """One role's switch-on environment delta for a job or fill, fully expanded."""
+    """One role's switch-on environment delta for a job, fully expanded."""
     values = dict(JOB_ENVIRONMENT_BY_ROLE[role])
     if mode == 'job-write':
         if role == 'tenant':
             values['SCCACHE_S3_RW_MODE'] = READ_WRITE_MODE
-    elif mode == 'fill':
-        values.update({
-            'SCCACHE_S3_RW_MODE': READ_WRITE_MODE,
-            'SCCACHE_RECACHE': '1',
-            'SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY': WRITE_ERROR_POLICY,
-        })
     elif mode != 'job-read':
         raise ValueError(f'unknown remote cache environment mode: {mode}')
     return {name: expand(value, ports) for name, value in values.items()}

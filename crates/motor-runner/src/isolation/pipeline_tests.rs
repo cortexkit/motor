@@ -7,7 +7,6 @@ use motor_winagent::pipestatus::{blank, RECORDER_FILE, RECORD_FILE};
 struct Unit {
     f: Fixture,
     sandbox: Sandbox,
-    env: Vec<(String, String)>,
 }
 
 struct Ended {
@@ -34,11 +33,18 @@ impl Unit {
             b"#!/bin/bash\necho \"${BASH_ENV-unset}\"\n",
         )
         .unwrap();
-        Self {
-            f,
-            sandbox,
-            env: vec![("SCCACHE_DIR".into(), "/motor-cache".into())],
-        }
+        let mut unit = Self { f, sandbox };
+        unit.with_sccache(true);
+        unit
+    }
+
+    /// A unit with an sccache socket runs `sccache` once more for its statistics.
+    /// This host has no forwarder to start, which the unit shell ignores.
+    fn with_sccache(&mut self, sccache: bool) {
+        self.sandbox.cache_forwarders = sccache
+            .then(|| transport::Forwarder::new(crate::remote_cache::gateway::Tool::Sccache, 4301))
+            .into_iter()
+            .collect();
     }
 
     fn recording(mut self) -> Self {
@@ -63,7 +69,7 @@ impl Unit {
 
     fn arguments(&self, command: &str) -> Vec<String> {
         self.sandbox
-            .command(command, &self.f.workspace, &self.env, true, &[], 2)
+            .command(command, &self.f.workspace, &[], true, &[], 2)
             .unwrap()
             .get_args()
             .map(|arg| arg.to_str().unwrap().to_owned())
@@ -147,9 +153,7 @@ fn the_recorder_reaches_a_unit_through_its_shell_and_read_only_tools_alone() {
     let mut unit = Unit::new();
     for cached in [true, false] {
         for warnings in ["", "a setup warning\n"] {
-            if !cached {
-                unit.env.clear();
-            }
+            unit.with_sccache(cached);
             fs::write(unit.path("output").join("stderr"), warnings).unwrap();
             unit.sandbox.pipestatus = false;
             let plain = unit.arguments("false | cat");

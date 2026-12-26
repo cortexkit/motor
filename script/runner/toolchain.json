@@ -11,7 +11,7 @@
     "rls and cargo-miri are rustup proxies only in the measured state, not installed components. Jobs cannot install their missing components.",
     "1.89.0 was present only in the old Boat pins, not on the measured build server; it is deliberately excluded. stable is a separate installed toolchain without clippy/rustfmt/rust-analyzer. Boat copies its matching pinned numbered release and removes unlisted components from that independent copy; it never installs the moving stable channel. No component superset exception is used, and the captured rustc version is exact.",
     "Cargo executable hashes vary with native build inputs. Cargo binary versions and default pinned-variant identity are exact. Boat and tenant sccache installs are checked against the pinned build inputs and each image's recorded output hash without starting a cache process. The build server's sccache binary hash is pinned separately.",
-    "The shared build server uses the host-wide prefrontal-build-slot compiler supervisor; its .cache file must point to the trusted /motor-tools/sccache wrapper, which reads the read-only shared compile cache. Boat and tenant jobs get no compile cache: no fill runs there, and an empty read-only cache breaks C builds that cc-rs routes through sccache. Neither image's jobs have RUSTC_WRAPPER, SCCACHE_DIR or /motor-tools on PATH. Tenant's immutable Rustup home is /usr/local/lib/motor/rustup and its mounted Cargo bin is /tenant/cargo-home/bin. Bun precedes Cargo on every role's job PATH. Inotify instance capacity must be at least 8192; watch/event limits are recorded because kernel RAM-based defaults differ."
+    "The shared build server uses the host-wide prefrontal-build-slot compiler supervisor. With the remote cache on, its .cache file must point to the trusted /motor-tools/sccache wrapper; with the cache off that file is empty and the supervisor starts the compiler itself. No role keeps a compile cache on disk. With the remote cache off, no job has SCCACHE_DIR or /motor-tools on PATH, and Boat and tenant jobs have no RUSTC_WRAPPER. Tenant's immutable Rustup home is /usr/local/lib/motor/rustup and its mounted Cargo bin is /tenant/cargo-home/bin. Bun precedes Cargo on every role's job PATH. Inotify instance capacity must be at least 8192; watch/event limits are recorded because kernel RAM-based defaults differ."
   ],
   "apt_packages": {
     "by_role": {
@@ -620,9 +620,9 @@
       "AR_aarch64_pc_windows_gnullvm": null,
       "CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER": null,
       "CC_aarch64_pc_windows_gnullvm": null,
-      "PATH": "/motor-tools:/home/ubuntu/.bun/bin:/srv/build/cargo-home/bin:/usr/local/bin:/usr/bin:/bin",
+      "PATH": "/home/ubuntu/.bun/bin:/srv/build/cargo-home/bin:/usr/local/bin:/usr/bin:/bin",
       "RUSTC_WRAPPER": "/motor-tools/prefrontal-build-slot",
-      "SCCACHE_DIR": "/motor-cache"
+      "SCCACHE_DIR": null
     },
     "tenant": {
       "ANDROID_HOME": "/usr/local/lib/motor/android-sdk",

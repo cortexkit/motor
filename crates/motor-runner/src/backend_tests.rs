@@ -7,9 +7,8 @@ use std::{
 
 /// A unit with neither a compiler wrapper nor a remote cache.
 #[cfg(target_os = "linux")]
-fn local_inputs<'a>(host_cwd: &'a Path, target: &'a Path) -> EnvironmentInputs<'a> {
+fn local_inputs(target: &Path) -> EnvironmentInputs<'_> {
     EnvironmentInputs {
-        host_cwd,
         target,
         wrapper: None,
         remote: None,
@@ -47,7 +46,7 @@ fn job_environment_forwards_only_rustup_toolchain_and_refuses_secret_names() {
         .chain([("RUSTUP_TOOLCHAIN".into(), "1.100.0".into())])
         .collect();
     let target = scratch.join("target");
-    let inputs = local_inputs(&scratch, &target);
+    let inputs = local_inputs(&target);
     let env = job_environment(&config, &trees(&config), &setup, &inputs, 2).unwrap();
     assert_eq!(env["RUSTUP_TOOLCHAIN"], "1.100.0");
     // RUSTUP_HOME belongs to the runner's base environment, not the request.
@@ -74,7 +73,7 @@ fn job_environment_sets_cargo_defaults_for_network_access() {
     setup.request.env = BTreeMap::from([("CARGO_NET_OFFLINE".into(), "false".into())]);
     let trees = trees(&config);
     let target = scratch.join("target");
-    let inputs = local_inputs(&scratch, &target);
+    let inputs = local_inputs(&target);
     let offline = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
     assert_eq!(offline["CARGO_NET_OFFLINE"], "true");
 
@@ -102,7 +101,7 @@ fn a_boat_job_defaults_to_every_core_of_its_machine() {
     let target = scratch.join("target");
     for (boat, threads) in [(false, "2"), (true, "8")] {
         config.boat_profile = boat;
-        let inputs = local_inputs(&scratch, &target);
+        let inputs = local_inputs(&target);
         let env = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
         assert_eq!(env["RUST_TEST_THREADS"], threads);
         assert_eq!(env["NEXTEST_TEST_THREADS"], threads);
@@ -133,7 +132,6 @@ fn stored_job_grant_selects_write_environment_only_for_its_keyed_account() {
             setup.cache_write_account = None;
         }
         let inputs = EnvironmentInputs {
-            host_cwd: scratch.path(),
             target: scratch.path(),
             wrapper: None,
             remote: Some((&generation, &forwarders)),
@@ -848,7 +846,7 @@ fn isolated_host_backend_launch_runs_in_motor_job_service_with_022_umask() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn hosted_jobs_bypass_shared_compile_cache_but_keep_the_fixed_target_folder() {
+fn only_a_direct_runner_puts_the_compiler_supervisor_in_front_of_rustc() {
     for rust in [false, true] {
         let scratch = ScratchDir::new("motor-hosted-cache-env");
         if rust {
@@ -856,7 +854,7 @@ fn hosted_jobs_bypass_shared_compile_cache_but_keep_the_fixed_target_folder() {
         }
         for (boat, tenant) in [(false, false), (true, false), (false, true), (true, true)] {
             for supervisor in [false, true] {
-                hosted_cache_case(&scratch, rust, boat, tenant, supervisor);
+                compiler_environment_case(&scratch, rust, boat, tenant, supervisor);
             }
         }
     }
@@ -985,7 +983,13 @@ fn isolated_jobs_preserve_submitted_profile_debug() {
 }
 
 #[cfg(target_os = "linux")]
-fn hosted_cache_case(scratch: &ScratchDir, rust: bool, boat: bool, tenant: bool, supervisor: bool) {
+fn compiler_environment_case(
+    scratch: &ScratchDir,
+    rust: bool,
+    boat: bool,
+    tenant: bool,
+    supervisor: bool,
+) {
     let case = format!("rust={rust} boat={boat} tenant={tenant} supervisor={supervisor}");
     let mut config = Config::new(scratch.join("state"), "main");
     config.isolate_jobs = true;
@@ -1004,15 +1008,11 @@ fn hosted_cache_case(scratch: &ScratchDir, rust: bool, boat: bool, tenant: bool,
         prepared.target.to_string_lossy().into_owned(),
     )]);
     compile_cache_environment(&config, &setup, &prepared.environment_inputs(), &mut env).unwrap();
-    let mut read_only = Vec::new();
     let mut read_write = Vec::new();
     let mut destinations = Vec::new();
-    crate::isolation::compile_cache_mounts(
-        &config.state_dir(),
+    crate::isolation::rust_target_mount(
         scratch.path(),
         &prepared.target,
-        config.shared_compile_cache(),
-        &mut read_only,
         &mut read_write,
         &mut destinations,
     )
@@ -1036,168 +1036,69 @@ fn hosted_cache_case(scratch: &ScratchDir, rust: bool, boat: bool, tenant: bool,
             prepared.target.to_string_lossy(),
             "{case}"
         );
-        assert!(
-            read_only.is_empty() && read_write.is_empty() && destinations.is_empty(),
-            "{case}"
-        );
+        assert!(read_write.is_empty() && destinations.is_empty(), "{case}");
     }
-    if boat || tenant {
-        // Hosted runners have no shared compile cache: no wrapper, no sccache
-        // settings and no cache mount.
-        assert!(!env.contains_key("RUSTC_WRAPPER"), "{case}: {env:?}");
-        assert!(
-            !env.keys().any(|key| key.starts_with("SCCACHE_")),
-            "{case}: {env:?}"
-        );
-        assert!(
-            !read_only
-                .iter()
-                .chain(&read_write)
-                .any(|mount| mount.ends_with(":/motor-cache")),
-            "{case}"
-        );
-        assert!(
-            !destinations.contains(&PathBuf::from("/motor-cache")),
-            "{case}"
-        );
-    } else if rust {
-        assert_eq!(
-            env["RUSTC_WRAPPER"],
-            if supervisor {
-                "/motor-tools/prefrontal-build-slot"
-            } else {
-                "sccache"
-            },
-            "{case}"
-        );
-        assert_eq!(env["SCCACHE_DIR"], "/motor-cache", "{case}");
-        assert_eq!(env["SCCACHE_LOCAL_RW_MODE"], "READ_ONLY", "{case}");
-        assert!(
-            read_only
-                .iter()
-                .any(|mount| mount.ends_with(":/motor-cache")),
-            "{case}: {read_only:?}"
-        );
-        assert!(
-            destinations.contains(&PathBuf::from("/motor-cache")),
-            "{case}"
-        );
-    }
+    assert_eq!(
+        env.get("RUSTC_WRAPPER").map(String::as_str),
+        (supervisor && !boat && !tenant).then_some("/motor-tools/prefrontal-build-slot"),
+        "{case}"
+    );
+    assert!(
+        !env.keys().any(|key| key.starts_with("SCCACHE_")),
+        "{case}: {env:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn isolated_launch_cache_environment_preserves_wrapper_precedence() {
-    for rust in [false, true] {
-        for supervisor in [false, true] {
-            for configured in [false, true] {
-                let scratch = ScratchDir::new("motor-reader-launch-env");
-                if rust {
-                    fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
-                }
-                if configured {
-                    fs::create_dir_all(scratch.join(".cargo")).unwrap();
-                    fs::write(
-                        scratch.join(".cargo/config.toml"),
-                        "[build]\nrustc-wrapper='sentinel'\n",
-                    )
-                    .unwrap();
-                }
-                let mut config = Config::new(scratch.join("state"), "main");
-                config.isolate_jobs = true;
-                config.sccache_size_gib = 17;
-                let mut setup = setup(scratch.path());
-                setup
-                    .request
-                    .env
-                    .insert("RUSTC_WRAPPER".into(), "submitted-sentinel".into());
-                setup
-                    .request
-                    .env
-                    .insert("CARGO_INCREMENTAL".into(), "1".into());
-                setup
-                    .request
-                    .env
-                    .insert("CARGO_NET_OFFLINE".into(), "false".into());
-                let observed = Arc::new(Mutex::new(None));
-                let prepared = Prepared {
-                    host_cwd: scratch.path().into(),
-                    target: scratch.join("target"),
-                    wrapper: supervisor.then(|| "/motor-tools/prefrontal-build-slot".into()),
-                    sandbox: Some(Box::new(ObservedIsolationLauncher(observed.clone()))),
-                    vm: None,
-                };
-                let error = launch_error(HostBackend.launch(
-                    &config,
-                    &trees(&config),
-                    &setup,
-                    &prepared,
-                    2,
-                ));
-                assert_eq!(error.to_string(), "isolation launcher observed");
-                let observed = observed.lock().unwrap();
-                let env = &observed.as_ref().unwrap().env;
-                let expected = if supervisor {
-                    Some("/motor-tools/prefrontal-build-slot")
-                } else if rust && !configured {
-                    Some("sccache")
-                } else {
-                    None
-                };
-                assert_eq!(env.get("RUSTC_WRAPPER").map(String::as_str), expected);
-                if rust {
-                    assert_eq!(env["CARGO_TARGET_DIR"], "/run/motor/target");
-                    assert_eq!(env["CARGO_HOME"], "/motor-home/cargo");
-                    assert_eq!(env["CARGO_NET_OFFLINE"], "true");
-                    assert!(!env.contains_key("CARGO_INCREMENTAL"));
-                    assert_eq!(env["SCCACHE_DIR"], "/motor-cache");
-                    assert_eq!(env["SCCACHE_CACHE_SIZE"], "17G");
-                    assert_eq!(env["SCCACHE_LOCAL_RW_MODE"], "READ_ONLY");
-                    assert_eq!(env["SCCACHE_IGNORE_SERVER_IO_ERROR"], "1");
-                } else {
-                    assert!(!env.keys().any(|key| key.starts_with("SCCACHE_")));
-                    assert_eq!(env["CARGO_TARGET_DIR"], prepared.target.to_string_lossy());
-                }
-            }
+fn a_launched_job_cannot_replace_the_runners_compiler_wrapper() {
+    for supervisor in [false, true] {
+        let scratch = ScratchDir::new("motor-launch-wrapper");
+        fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let mut config = Config::new(scratch.join("state"), "main");
+        config.isolate_jobs = true;
+        let mut setup = setup(scratch.path());
+        for (key, value) in [
+            ("RUSTC_WRAPPER", "submitted-sentinel"),
+            ("CARGO_NET_OFFLINE", "false"),
+        ] {
+            setup.request.env.insert(key.into(), value.into());
         }
+        let observed = Arc::new(Mutex::new(None));
+        let prepared = Prepared {
+            host_cwd: scratch.path().into(),
+            target: scratch.join("target"),
+            wrapper: supervisor.then(|| "/motor-tools/prefrontal-build-slot".into()),
+            sandbox: Some(Box::new(ObservedIsolationLauncher(observed.clone()))),
+            vm: None,
+        };
+        let error =
+            launch_error(HostBackend.launch(&config, &trees(&config), &setup, &prepared, 2));
+        assert_eq!(error.to_string(), "isolation launcher observed");
+        let observed = observed.lock().unwrap();
+        let env = &observed.as_ref().unwrap().env;
+        assert_eq!(
+            env.get("RUSTC_WRAPPER").map(String::as_str),
+            supervisor.then_some("/motor-tools/prefrontal-build-slot")
+        );
+        assert_eq!(env["CARGO_TARGET_DIR"], "/run/motor/target");
+        assert_eq!(env["CARGO_HOME"], "/motor-home/cargo");
+        assert_eq!(env["CARGO_NET_OFFLINE"], "true");
+        assert!(!env.keys().any(|key| key.starts_with("SCCACHE_")));
     }
 }
 
-/// With the remote cache disabled, these expected environments follow the
-/// local-cache rules for each role, with the per-workspace
-/// intermediate-folder setting added. These values are written independently
-/// of the code under test, so a change to either side shows up as a difference.
+/// The exact compiler environment of a Rust job on each kind of runner, with the
+/// remote cache off and on. The values are written independently of the code
+/// under test, so a change to either side shows up as a difference.
 ///
-/// The fixture is a Cargo workspace at `<scratch>/workspace`, an inherited
-/// `RUSTFLAGS=-C debuginfo=1`, and `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_DIR` and
-/// `SCCACHE_BUCKET` exported by the runner's own environment.
+/// The fixture is a Cargo workspace, an inherited `RUSTFLAGS=-C debuginfo=1`,
+/// and cache settings exported by the runner's own environment.
 #[cfg(target_os = "linux")]
 #[test]
-fn switched_off_environments_match_the_base_runner_for_every_role() {
-    // Base clears RUSTC_WRAPPER and every SCCACHE_* name whenever it has no
-    // shared compile cache, and replaces them on the build server with its own
-    // read-only local level 1.
-    const BUILD_SERVER_JOB: &[(&str, &str)] = &[
-        (
-            "CARGO_BUILD_BUILD_DIR",
-            "/run/motor/target/bd/{workspace-path-hash}",
-        ),
-        ("CARGO_HOME", "/motor-home/cargo"),
-        ("CARGO_NET_OFFLINE", "true"),
-        ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
-        ("CARGO_PROFILE_TEST_DEBUG", "line-tables-only"),
-        ("CARGO_TARGET_DIR", "/run/motor/target"),
-        ("RUSTC_WRAPPER", "sccache"),
-        ("RUSTFLAGS", "-C debuginfo=1"),
-        ("SCCACHE_CACHE_SIZE", "200G"),
-        ("SCCACHE_DIR", "/motor-cache"),
-        ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1"),
-        ("SCCACHE_LOCAL_RW_MODE", "READ_ONLY"),
-    ];
-    // Boat and tenant VMs have no shared compile cache, so base strips both
-    // the wrapper and every cache setting, and the Cargo environment that goes
-    // with them; a Rust job there keeps the fixed output layout and debug defaults.
-    const HOSTED_JOB: &[(&str, &str)] = &[
+fn compiler_environments_match_their_golden_values_for_every_role() {
+    use crate::remote_cache::{gateway::Tool, transport::Forwarder};
+    const OFF: &[(&str, &str)] = &[
         (
             "CARGO_BUILD_BUILD_DIR",
             "/run/motor/target/bd/{workspace-path-hash}",
@@ -1207,50 +1108,84 @@ fn switched_off_environments_match_the_base_runner_for_every_role() {
         ("CARGO_TARGET_DIR", "/run/motor/target"),
         ("RUSTFLAGS", "-C debuginfo=1"),
     ];
-
+    const REMOTE: &[(&str, &str)] = &[
+        ("AWS_ACCESS_KEY_ID", "remote-cache"),
+        ("AWS_EC2_METADATA_DISABLED", "true"),
+        ("AWS_SECRET_ACCESS_KEY", "remote-cache"),
+        ("RUSTC_WRAPPER", "/motor-tools/sccache"),
+        ("SCCACHE_ENDPOINT", "http://127.0.0.1:4181"),
+        ("SCCACHE_IDLE_TIMEOUT", "0"),
+        ("SCCACHE_S3_ENABLE_VIRTUAL_HOST_STYLE", "false"),
+        ("SCCACHE_S3_RW_MODE", "READ_ONLY"),
+        ("SCCACHE_S3_USE_SSL", "false"),
+    ];
     let exported = [
         ("SCCACHE_LOCAL_RW_MODE", "operator-mode"),
         ("SCCACHE_DIR", "/operator/cache"),
         ("SCCACHE_BUCKET", "operator-bucket"),
+        ("RUSTFLAGS", "-C debuginfo=1"),
     ];
-    // (case, boat, tenant, pinned environment)
-    type Case<'a> = (&'a str, bool, bool, &'a [(&'a str, &'a str)]);
-    let cases: [Case; 3] = [
-        ("build-server job", false, false, BUILD_SERVER_JOB),
-        ("boat job", true, false, HOSTED_JOB),
-        ("tenant job", false, true, HOSTED_JOB),
-    ];
-    for (case, boat, tenant, pinned) in cases {
-        let scratch = ScratchDir::new("motor-switch-off-golden");
+    let generation = crate::remote_cache::gateway::tests::generation("golden", "tenant");
+    let forwarders = [Forwarder::new(Tool::Sccache, 4181)];
+    for (case, boat, tenant) in [
+        ("direct job", false, false),
+        ("boat job", true, false),
+        ("tenant job", false, true),
+    ] {
+        let scratch = ScratchDir::new("motor-compiler-golden");
         fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
         let mut config = Config::new(scratch.join("state"), "main");
         config.isolate_jobs = true;
         config.boat_profile = boat;
         config.tenant_vm = tenant;
         let setup = setup(scratch.path());
-        let prepared = Prepared {
-            host_cwd: scratch.path().into(),
-            target: scratch.join("target"),
-            wrapper: None,
-            sandbox: None,
-            vm: None,
-        };
-        // The switch is off: nothing starts the gateway, so no generation is
-        // served and the unit must look exactly as it did before the cache.
-        assert!(config.unit_remote_cache().is_none(), "{case}");
-        let mut env: BTreeMap<String, String> = exported
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        env.insert("RUSTFLAGS".into(), "-C debuginfo=1".into());
-        compile_cache_environment(&config, &setup, &prepared.environment_inputs(), &mut env)
-            .unwrap();
-        let expected: BTreeMap<String, String> = pinned
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        assert_eq!(env, expected, "{case}");
+        let target = scratch.join("target");
+        for remote in [false, true] {
+            let inputs = EnvironmentInputs {
+                target: &target,
+                wrapper: None,
+                remote: remote.then_some((&generation, forwarders.as_slice())),
+            };
+            let mut env: BTreeMap<String, String> = exported
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            compile_cache_environment(&config, &setup, &inputs, &mut env).unwrap();
+            let mut expected: BTreeMap<String, String> = OFF
+                .iter()
+                .chain(if remote { REMOTE } else { &[] })
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            if remote {
+                expected.insert("SCCACHE_BUCKET".into(), generation.bucket.clone());
+                expected.insert("SCCACHE_REGION".into(), generation.region.clone());
+            }
+            assert_eq!(env, expected, "{case}, remote cache on: {remote}");
+        }
     }
+}
+
+/// The compiler supervisor takes a slot before it starts sccache, so the remote
+/// cache must not replace it as Cargo's wrapper.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_compiler_supervisor_stays_in_front_of_the_remote_cache() {
+    use crate::remote_cache::{gateway::Tool, transport::Forwarder};
+    let scratch = ScratchDir::new("motor-supervisor-remote");
+    let mut config = Config::new(scratch.join("state"), "main");
+    config.isolate_jobs = true;
+    let generation = crate::remote_cache::gateway::tests::generation("supervisor", "tenant");
+    let forwarders = [Forwarder::new(Tool::Sccache, 4181)];
+    let supervisor = Path::new("/motor-tools/prefrontal-build-slot");
+    let inputs = EnvironmentInputs {
+        target: scratch.path(),
+        wrapper: Some(supervisor),
+        remote: Some((&generation, &forwarders)),
+    };
+    let mut env = BTreeMap::new();
+    compile_cache_environment(&config, &setup(scratch.path()), &inputs, &mut env).unwrap();
+    assert_eq!(Path::new(&env["RUSTC_WRAPPER"]), supervisor);
+    assert_eq!(env["SCCACHE_ENDPOINT"], "http://127.0.0.1:4181");
 }
 
 /// Nothing the runner inherited survives into a unit the remote cache can be
@@ -1295,30 +1230,27 @@ fn inherited_sccache_and_aws_settings_follow_the_switch_state() {
         (available, env)
     };
 
-    // A build-server unit with the switch on: an inherited sccache or AWS
-    // setting would override the local level-1 values or point the tool at a
-    // store the unit may not use, so none of them survives.
+    // A direct runner's unit with the switch on: an inherited sccache or AWS
+    // setting could point the tool at a store the unit may not use, so none of
+    // them survives.
     let (available, env) = run(false, false, true);
     assert!(available);
     assert!(env.keys().all(|key| !key.starts_with("AWS_")), "{env:?}");
     assert_eq!(env.get("SCCACHE_LOG"), None, "{env:?}");
     assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1");
 
-    // Without isolation the switch is ignored, so the unit keeps base's
-    // environment, inherited values included.
+    // Without isolation the switch is ignored and inherited AWS settings stay.
     let (available, env) = run(false, false, false);
     assert!(!available);
     assert_eq!(env["AWS_ACCESS_KEY_ID"], "real-key");
     assert_eq!(env["AWS_SECRET_ACCESS_KEY"], "real-secret");
     assert_eq!(env["AWS_EC2_METADATA_DISABLED"], "false");
-    assert_eq!(env["SCCACHE_LOG"], "trace");
+    assert_eq!(env.get("SCCACHE_LOG"), None);
     assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1");
 
     // Boat and tenant VMs leave the runner switch off in these baseline cases, so
-    // the scrub never runs for them. What their units keep is base's own
-    // answer: every SCCACHE_* value is stripped because these profiles have no
-    // shared compile cache, while an AWS setting, which base never touched,
-    // stays.
+    // the scrub never runs for them. Every unit without the remote cache
+    // loses its SCCACHE_* values, while an AWS setting stays.
     for (boat, tenant) in [(true, false), (false, true)] {
         let (available, env) = run(boat, tenant, true);
         let case = format!("boat={boat} tenant={tenant}");

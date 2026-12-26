@@ -136,9 +136,6 @@ pub(crate) struct Prepared {
 /// name the transport selected for this unit, not a later read of the runner's
 /// active generation.
 pub(crate) struct EnvironmentInputs<'a> {
-    // Only Linux's isolated Rust jobs read it, to find a configured wrapper.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub host_cwd: &'a Path,
     pub target: &'a Path,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub wrapper: Option<&'a Path>,
@@ -152,7 +149,6 @@ pub(crate) struct EnvironmentInputs<'a> {
 impl Prepared {
     pub(crate) fn environment_inputs(&self) -> EnvironmentInputs<'_> {
         EnvironmentInputs {
-            host_cwd: &self.host_cwd,
             target: &self.target,
             wrapper: self.wrapper.as_deref(),
             #[cfg(unix)]
@@ -850,7 +846,7 @@ impl Backend for HostBackend {
             wrapper
         };
         let source = path.join("crates/prefrontal-build-slot/src/main.rs");
-        let mut wrapper = if config.shared_compile_cache() && source.is_file() {
+        let mut wrapper = if config.compiler_slots() && source.is_file() {
             #[cfg(target_os = "linux")]
             let source = if config.isolate_jobs {
                 // Uploaded Rust compiled as the daemon could use include_str!
@@ -968,7 +964,6 @@ impl Backend for HostBackend {
                         &r.tree_hash,
                         paths::request(r).caller_repository_root.text(),
                         config.tenant_vm,
-                        config.shared_compile_cache(),
                         snapshots.as_ref(),
                         &crate::isolation::JavascriptTools::for_config(config),
                         remote.as_ref(),
@@ -1435,58 +1430,27 @@ fn compile_cache_environment_in(
     env: &mut BTreeMap<String, String>,
     repository: &Path,
 ) -> io::Result<()> {
-    #[cfg(unix)]
     scrub_inherited_cache_environment(config, setup, prepared, env);
-    if !config.shared_compile_cache() {
-        env.retain(|key, _| key != "RUSTC_WRAPPER" && !key.starts_with("SCCACHE_"));
-        // Without the shared cache an isolated Rust job still builds in the same fixed
-        // folder as on the build server; the sandbox binds it to the job's own
-        // target folder (`compile_cache_mounts`).
-        #[cfg(target_os = "linux")]
-        if config.isolate_jobs && rust_job(config, setup) {
-            crate::compile_cache::target_environment(env);
-            crate::compile_cache::profile_environment(env, repository, &setup.request.tree_hash);
-        }
-        #[cfg(unix)]
-        return remote_cache_environment(config, setup, prepared, env);
-        #[cfg(not(unix))]
-        return Ok(());
+    env.retain(|key, _| key != "RUSTC_WRAPPER" && !key.starts_with("SCCACHE_"));
+    // Isolated Rust jobs build in the same fixed folder on every runner; the
+    // sandbox binds it to the job's own target folder (`rust_target_mount`).
+    #[cfg(target_os = "linux")]
+    if config.isolate_jobs && rust_job(config, setup) {
+        crate::compile_cache::target_environment(env);
+        crate::compile_cache::profile_environment(env, repository, &setup.request.tree_hash);
     }
-    if let Some(wrapper) = &prepared.wrapper {
+    #[cfg(not(target_os = "linux"))]
+    let _ = repository;
+    remote_cache_environment(config, setup, prepared, env)?;
+    // The compiler-slot supervisor starts sccache itself when the remote cache
+    // is on, so it stays in front of it.
+    if let Some(wrapper) = prepared.wrapper.filter(|_| config.compiler_slots()) {
         env.insert(
             "RUSTC_WRAPPER".into(),
             wrapper.to_string_lossy().into_owned(),
         );
-    } else {
-        env.remove("RUSTC_WRAPPER");
     }
-    #[cfg(target_os = "linux")]
-    if config.isolate_jobs && rust_job(config, setup) {
-        crate::compile_cache::reader_environment(
-            env,
-            repository,
-            &setup.request.tree_hash,
-            config.sccache_size_gib,
-        );
-        if prepared.wrapper.is_none()
-            && !crate::compile_cache::configured_wrapper(
-                &paths::host_run(config, &setup.request).host_workspace,
-                prepared.host_cwd,
-            )?
-        {
-            env.insert("RUSTC_WRAPPER".into(), "sccache".into());
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (setup, repository);
-    #[cfg(unix)]
-    {
-        remote_cache_environment(config, setup, prepared, env)
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -1510,9 +1474,8 @@ fn rust_job(config: &Config, setup: &Setup) -> bool {
 }
 
 /// Remove inherited cache settings before adding runner-generated values.
-/// Build-server isolation always sanitizes its local cache environment. Hosted
-/// units sanitize only when prepared with remote sockets, preserving their
-/// baseline otherwise. Using the prepared unit also avoids a tenant switch
+/// An isolated direct runner always removes them. Hosted units sanitize only when
+/// prepared with remote sockets, preserving their baseline otherwise. Using the prepared unit also avoids a tenant switch
 /// change between preparation and launch changing which values are removed.
 #[cfg(unix)]
 pub(crate) fn scrub_inherited_cache_environment(
