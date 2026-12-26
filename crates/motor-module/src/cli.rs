@@ -38,6 +38,7 @@ use tokio::{
 mod build_text;
 mod cancel_any;
 mod commands;
+mod console;
 mod files_copied;
 pub mod first;
 mod job_id;
@@ -2474,8 +2475,8 @@ async fn main_checked(args: &[String], wsl: &crate::wsl::Checks) -> u8 {
         && !client.hosted
         && !client.boat_only
         && client.placement.is_none();
-    let mut out = std::io::stdout();
-    let mut err = std::io::stderr();
+    let mut out = console::Console::new(std::io::stdout());
+    let mut err = console::Console::new(std::io::stderr());
     drive_run_recorded(
         &client,
         &request,
@@ -2717,8 +2718,8 @@ pub async fn attach_main(args: &[String]) -> u8 {
         &args,
         found,
         recovery,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
+        &mut console::Console::new(std::io::stdout()),
+        &mut console::Console::new(std::io::stderr()),
         &mut interrupts,
     )
     .await
