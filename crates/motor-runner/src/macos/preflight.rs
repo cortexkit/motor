@@ -15,6 +15,10 @@ fn git_source(source: &str) -> bool {
     crate::workspace::dependencies::valid_url(source)
 }
 
+/// Whether the disk that holds the staged inputs opens a folder under another
+/// spelling of its name. Macs come with such a disk.
+const DISK_IGNORES_CASE: bool = cfg!(target_os = "macos");
+
 #[derive(Clone, Copy)]
 enum Presence {
     Required,
@@ -46,8 +50,32 @@ fn local_directory(
         if !matches!(presence, Presence::AllowMissing) || e.raw_os_error() != Some(libc::ENOENT) {
             return Err(invalid(format!("local dependency {source}: {e}")));
         }
+        return Ok(resolved);
+    }
+    // Checked manifests are looked up by their exact path, so a folder that only
+    // opens because the disk ignores case would escape the checks. Cargo compares
+    // exclusions by their exact names, so for one another spelling does nothing.
+    if matches!(presence, Presence::Required) && !spelled_as_on_disk(&resolved, roots)? {
+        return Err(invalid(format!(
+            "local dependency {source}: the folder is spelled differently on disk; use the same upper and lower case letters"
+        )));
     }
     Ok(resolved)
+}
+/// Whether every folder on the way from its root to `path` is listed on the
+/// disk under exactly the name `path` uses.
+fn spelled_as_on_disk(path: &Path, roots: &[PathBuf]) -> io::Result<bool> {
+    let Some(root) = roots.iter().find(|root| path.starts_with(root)) else {
+        return Ok(false);
+    };
+    let mut folder = Dir::open(root, false)?;
+    for name in path.strip_prefix(root).map_err(invalid)? {
+        if !folder.names()?.iter().any(|exact| exact == name) {
+            return Ok(false);
+        }
+        folder = folder.child(name, false)?;
+    }
+    Ok(true)
 }
 /// `source` relative to `base`, without looking at the disk.
 fn lexical(source: &str, base: &Path) -> Option<PathBuf> {
@@ -96,8 +124,10 @@ fn cargo_values(value: &toml::Value, base: &Path, roots: &[PathBuf]) -> io::Resu
             }
         }
         if let Some(path) = table.get("path").and_then(toml::Value::as_str) {
-            // Target source files are allowed as well as dependency directories.
-            let path_to_check = if path.ends_with(".rs") {
+            // Target source files are allowed as well as dependency directories,
+            // which can have a name like that, too.
+            let is_folder = lexical(path, base).is_some_and(|path| Dir::open(&path, false).is_ok());
+            let path_to_check = if path.ends_with(".rs") && !is_folder {
                 Path::new(path)
                     .parent()
                     .unwrap_or(Path::new("."))
@@ -552,19 +582,23 @@ fn cargo_neighbours(
     let patterns: Vec<_> = members
         .iter()
         .map(|member| match member.strip_prefix('!') {
-            Some(rest) => format!("?{rest}"),
-            None => (*member).to_owned(),
+            Some(rest) => [format!("?{rest}")],
+            None => [(*member).to_owned()],
         })
         .collect();
     let below = |directory: &Path, path: &str| {
         lexical(path, base).is_some_and(|path| directory.starts_with(path))
     };
     for directory in manifests.cargo.keys() {
-        // `exclude` applies to what a pattern matched, not to a named member.
-        if is_workspace_member(&patterns, base, directory)
-            && (members.iter().any(|member| below(directory, member))
-                || !list("exclude").any(|path| below(directory, path)))
-        {
+        // `exclude` applies to what a pattern matched, not to a named member. It
+        // is compared with the member as the pattern spells it, so it can't be
+        // relied on when that isn't the spelling on the disk.
+        let excluded = !members.iter().any(|member| below(directory, member))
+            && list("exclude").any(|path| below(directory, path));
+        if patterns.iter().any(|pattern| {
+            is_workspace_member(pattern, base, directory, DISK_IGNORES_CASE)
+                && !(excluded && is_workspace_member(pattern, base, directory, false))
+        }) {
             found.push(directory.clone());
         }
     }
@@ -633,7 +667,9 @@ fn check_javascript(
             manifests
                 .package
                 .keys()
-                .filter(|directory| is_workspace_member(&patterns, root, directory))
+                .filter(|directory| {
+                    is_workspace_member(&patterns, root, directory, DISK_IGNORES_CASE)
+                })
                 .cloned(),
         );
     }
@@ -986,6 +1022,31 @@ mod audit_tests {
         cargo(&value, &root, std::slice::from_ref(&root)).unwrap();
         let metadata:toml::Value=toml::from_str("[package]\nname='test'\n[package.metadata]\nworkspace='/not-a-cargo-workspace-pointer'\n").unwrap();
         cargo(&metadata, &root, std::slice::from_ref(&root)).unwrap();
+    }
+
+    #[test]
+    fn folders_are_found_only_under_their_spelling_on_the_disk() {
+        let scratch = crate::test_helpers::CanonicalScratchDir::new("folder-spelling");
+        let root = scratch.join("checkout");
+        std::fs::create_dir_all(root.join("nested/dep.rs")).unwrap();
+        let roots = std::slice::from_ref(&root);
+        for (path, expected) in [
+            ("", true),
+            ("nested", true),
+            ("nested/dep.rs", true),
+            ("NESTED/dep.rs", false),
+            ("nested/DEP.rs", false),
+        ] {
+            assert_eq!(
+                spelled_as_on_disk(&root.join(path), roots).unwrap(),
+                expected,
+                "{path}"
+            );
+        }
+        // A folder named like a source file is checked as a folder.
+        let manifest =
+            toml::from_str("[dependencies]\ndep = { path = 'nested/dep.rs' }\n").unwrap();
+        cargo(&manifest, &root, roots).unwrap();
     }
 
     #[test]

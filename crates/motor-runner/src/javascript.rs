@@ -180,9 +180,16 @@ pub(crate) fn pnpm_workspaces(text: &str) -> Vec<String> {
 /// `directory`; both paths are relative to the same checkout. The last matching
 /// pattern decides, so `!` leaves out what an earlier pattern named. Syntax
 /// beyond `*`, `?` and `**` counts as a match, and never as an exclusion, so
-/// that a manifest the package manager may read is never overlooked.
+/// that a manifest the package manager may read is never overlooked. For the
+/// same reason `ignore_case` compares the names after a wildcard as a disk does
+/// that ignores case, but never lets another spelling exclude a member.
 #[cfg(unix)]
-pub(crate) fn is_workspace_member(patterns: &[String], base: &Path, directory: &Path) -> bool {
+pub(crate) fn is_workspace_member(
+    patterns: &[String],
+    base: &Path,
+    directory: &Path,
+    ignore_case: bool,
+) -> bool {
     let names = |path: &Path| {
         path.components()
             .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -207,7 +214,13 @@ pub(crate) fn is_workspace_member(patterns: &[String], base: &Path, directory: &
                 part => parts.push(part),
             }
         }
-        if pattern_matches(&parts, literal, &directory, negated) {
+        if pattern_matches(
+            &parts,
+            literal,
+            &directory,
+            negated,
+            ignore_case && !negated,
+        ) {
             member = !negated;
         }
     }
@@ -219,7 +232,13 @@ pub(crate) fn is_workspace_member(patterns: &[String], base: &Path, directory: &
 /// match and any other does: syntax this doesn't model, and wildcards against
 /// names that start with a dot.
 #[cfg(unix)]
-fn pattern_matches(pattern: &[&str], literal: usize, path: &[String], negated: bool) -> bool {
+fn pattern_matches(
+    pattern: &[&str],
+    literal: usize,
+    path: &[String],
+    negated: bool,
+    ignore_case: bool,
+) -> bool {
     // reached[n]: the pattern so far can match the first n path components.
     let mut reached = vec![false; path.len() + 1];
     reached[0] = true;
@@ -242,14 +261,27 @@ fn pattern_matches(pattern: &[&str], literal: usize, path: &[String], negated: b
                     && if index < literal {
                         part == name
                     } else {
-                        name_matches(part, name)
-                            && !(negated && name.starts_with('.') && !part.starts_with('.'))
+                        (if ignore_case {
+                            name_matches_ignoring_case(part, name)
+                        } else {
+                            name_matches(part, name)
+                        }) && !(negated && name.starts_with('.') && !part.starts_with('.'))
                     };
             }
         }
         reached = next;
     }
     reached[path.len()]
+}
+
+/// Whether `part` can open `name` on a disk that ignores case. Such a disk
+/// also equates different encodings of an accented letter, and some letters
+/// outside ASCII with ASCII ones, so any of those counts as a match.
+#[cfg(unix)]
+fn name_matches_ignoring_case(part: &str, name: &str) -> bool {
+    !part.is_ascii()
+        || !name.is_ascii()
+        || name_matches(&part.to_ascii_lowercase(), &name.to_ascii_lowercase())
 }
 
 /// `*` and `?` within one path component.
@@ -320,7 +352,7 @@ mod tests {
     fn workspace_patterns_name_members_and_leave_out_fixtures() {
         let member = |patterns: &[&str], base: &str, directory: &str| {
             let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
-            is_workspace_member(&patterns, Path::new(base), Path::new(directory))
+            is_workspace_member(&patterns, Path::new(base), Path::new(directory), false)
         };
         assert!(member(&["packages/*"], "", "packages/a"));
         assert!(!member(&["packages/*"], "", "packages/a/tests/fixture"));
@@ -340,6 +372,33 @@ mod tests {
         assert!(member(&["*", "!*"], "", ".config"));
         // A directory name in the checkout is not a pattern.
         assert!(!member(&["*"], "we*b", "weeeb/a"));
+    }
+
+    #[test]
+    fn a_disk_that_ignores_case_finds_members_in_any_spelling() {
+        let member = |patterns: &[&str], directory: &str, ignore_case| {
+            let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            is_workspace_member(
+                &patterns,
+                Path::new("web"),
+                Path::new(directory),
+                ignore_case,
+            )
+        };
+        for (pattern, directory) in [
+            ("packages/*/SUB", "web/packages/a/sub"),
+            ("PACKAGES/*", "web/packages/a"),
+            ("*/caf\u{e9}", "web/a/cafe\u{301}"),
+            ("*/kit", "web/a/\u{212a}it"),
+        ] {
+            assert!(member(&[pattern], directory, true), "{pattern}");
+            assert!(!member(&[pattern], directory, false), "{pattern}");
+        }
+        assert!(!member(&["packages/*/SUB"], "web/packages/a/other", true));
+        // The folder above comes from the disk itself, in its exact spelling.
+        assert!(!member(&["*"], "WEB/a", true));
+        // The package manager compares an exclusion by the exact name.
+        assert!(member(&["*/sub", "!*/SUB"], "web/a/sub", true));
     }
 
     #[cfg(target_os = "linux")]

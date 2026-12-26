@@ -870,6 +870,95 @@ fn preflight_checks_every_manifest_the_build_reads() {
     }
 }
 
+/// The disk opens the named folder, so without its own check the package manager
+/// would read a manifest that nobody looked at.
+#[cfg(target_os = "macos")]
+#[test]
+fn preflight_refuses_folders_spelled_differently_and_checks_members_in_any_spelling() {
+    let outside = r#"{"dependencies":{"x":"file:../../../../../outside"}}"#;
+    let crate_outside =
+        "[package]\nname='x'\nversion='0.1.0'\n[dependencies]\nx={path='../../../../../outside'}\n";
+    let spelled = "spelled differently on disk";
+    for (files, expected) in [
+        (
+            [
+                (
+                    "Cargo.toml",
+                    "[package]\nname='r'\nversion='0.1.0'\n[dependencies]\nx={path='DEP'}\n",
+                ),
+                ("dep/Cargo.toml", crate_outside),
+            ],
+            spelled,
+        ),
+        (
+            [
+                (
+                    "Cargo.toml",
+                    "[package]\nname='r'\nversion='0.1.0'\n[dependencies]\nx={path='DEP.rs'}\n",
+                ),
+                ("dep.rs/Cargo.toml", crate_outside),
+            ],
+            spelled,
+        ),
+        (
+            [
+                ("Cargo.toml", "[workspace]\nmembers=['CRATES/*']\n"),
+                ("crates/a/Cargo.toml", crate_outside),
+            ],
+            spelled,
+        ),
+        (
+            [
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers=['crates/*/SUB']\nexclude=['crates/a/sub']\n",
+                ),
+                ("crates/a/sub/Cargo.toml", crate_outside),
+            ],
+            "outside",
+        ),
+        (
+            [
+                ("package.json", r#"{"dependencies":{"a":"file:A"}}"#),
+                ("a/package.json", outside),
+            ],
+            spelled,
+        ),
+        (
+            [
+                ("package.json", r#"{"workspaces":["PACKAGES/*"]}"#),
+                ("packages/app/package.json", outside),
+            ],
+            spelled,
+        ),
+        (
+            [
+                ("package.json", r#"{"workspaces":["packages/*/SUB"]}"#),
+                ("packages/a/sub/package.json", outside),
+            ],
+            "outside",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        f.staging.tools.cargo = tool(f.scratch.join("tools/cargo"), "#!/bin/sh\n");
+        f.staging.tools.bun = tool(f.scratch.join("tools/bun"), "#!/bin/sh\n");
+        for (path, text) in files {
+            write(&f.source.join(path), text);
+        }
+        assert!(
+            f.source.join(files[1].0.to_uppercase()).exists(),
+            "this test needs a disk that ignores case"
+        );
+        let error = f
+            .staging
+            .prepare(&f.request(), Cancellation::default())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(expected), "{}: {error}", files[0].1);
+    }
+}
+
 #[test]
 fn nested_cargo_project_with_an_unreadable_manifest_is_not_fetched() {
     let mut f = Fixture::new();

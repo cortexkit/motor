@@ -101,7 +101,10 @@ in every `Cargo.lock`, in the root's `bun.lock`, and in the manifests those
 tools will read: the projects they prepare, their workspace members, their local
 dependencies and an enclosing workspace. Other manifests in the checkout, such
 as a template with placeholders, are not read. If a nested Cargo project needs a
-manifest that can't be parsed, only its fetch is skipped, with a warning. Bun's
+manifest that can't be parsed, only its fetch is skipped, with a warning. A
+dependency or member folder written with other upper or lower case letters than
+its name on disk refuses the job: the Mac's disk would open it, but a server's
+wouldn't, and the check would miss its manifest. Bun's
 `catalog:` and `catalog:<name>` versions are accepted; the catalogs themselves
 are checked like dependencies.
 

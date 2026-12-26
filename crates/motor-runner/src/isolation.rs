@@ -1216,13 +1216,13 @@ fn javascript_participants(
     let members = patterns(&install.directory)?;
     for manifest in tracked.manifests.keys() {
         let directory = manifest.parent().unwrap_or(Path::new(""));
-        if is_workspace_member(&members, &install.directory, directory) {
+        if is_workspace_member(&members, &install.directory, directory, false) {
             participants.push(manifest.clone());
         }
     }
     for directory in install.directory.ancestors().skip(1) {
         let listed = match patterns(directory) {
-            Ok(patterns) => is_workspace_member(&patterns, directory, &install.directory),
+            Ok(patterns) => is_workspace_member(&patterns, directory, &install.directory, false),
             // A manifest that doesn't parse declares no workspace.
             Err(error) if is_javascript_install_failure(&error) => false,
             Err(error) => return Err(error),
