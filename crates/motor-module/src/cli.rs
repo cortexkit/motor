@@ -39,6 +39,7 @@ mod build_text;
 mod cancel_any;
 mod commands;
 mod console;
+mod env_names;
 mod files_copied;
 pub mod first;
 mod job_id;
@@ -647,9 +648,7 @@ fn build_request_checked(args: &RunArgs, wsl: &crate::wsl::Checks) -> Result<Run
     // Explicit CLI flags are intentional overrides, unlike an agent's full
     // environment. Refuse ignored overrides before reading or submitting sources.
     if let Some(name) = args.env.keys().find(|name| !crate::allowed_env(name)) {
-        return Err(format!(
-            "{name} is not forwarded to remote jobs; set it inside the command instead"
-        ));
+        return Err(env_names::refusal(name));
     }
     if let Some(name) = args.env.keys().find(|name| is_runner_owned_env(name)) {
         if name == "CARGO_NET_OFFLINE" {
@@ -3596,12 +3595,7 @@ mod tests {
             let Ok(Invocation::Run(args)) = parse_args(&input) else {
                 panic!("expected a run")
             };
-            assert_eq!(
-                build_request(&args).unwrap_err(),
-                format!(
-                    "{name} is not forwarded to remote jobs; set it inside the command instead"
-                )
-            );
+            assert_eq!(build_request(&args).unwrap_err(), env_names::refusal(name));
             assert_eq!(
                 main_checked(&input, &crate::wsl::Checks::default()).await,
                 EXIT_USAGE
