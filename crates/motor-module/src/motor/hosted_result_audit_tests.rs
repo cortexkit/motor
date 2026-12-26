@@ -37,6 +37,71 @@ fn detached_return_chunks_retain_only_the_bounded_ring() {
     );
 }
 
+#[test]
+fn a_record_is_measured_exactly_without_encoding_its_data() {
+    let id = Uuid::now_v7();
+    let mut records = vec![StreamRecord::Accepted(Accepted::new(id, 0))];
+    for length in [0, 1, 2, 3, 1000] {
+        let data = || BytePayload(vec![0xff; length]);
+        let output = Output::new(7, OutputStream::Stderr, data());
+        records.push(StreamRecord::Output(output.clone()));
+        records.push(StreamRecord::Output(output.with_truncated_before_seq(7)));
+        records.push(StreamRecord::ReturnChunk(motor_protocol::ReturnChunk::new(
+            id,
+            8,
+            1,
+            length as u64,
+            data(),
+        )));
+    }
+    for mut record in records {
+        let json = serde_json::to_vec(&record).unwrap();
+        assert_eq!(encoded_size(&mut record), json.len());
+        assert_eq!(serde_json::to_vec(&record).unwrap(), json);
+    }
+    let mut large = StreamRecord::Output(Output::new(
+        1,
+        OutputStream::Stdout,
+        BytePayload(vec![b'x'; 512 * 1024]),
+    ));
+    let (_, peak) = crate::allocation_tests::peak(|| encoded_size(&mut large));
+    assert!(peak < 4096, "measuring allocated {peak} bytes");
+}
+
+#[test]
+fn a_subscriber_continues_where_it_was_after_eviction_and_rewind() {
+    let owner = Owner::new(0);
+    let publish = |seqs: std::ops::Range<u64>| {
+        for seq in seqs {
+            let output = Output::new(seq, OutputStream::Stdout, BytePayload(vec![b'x']));
+            owner.publish(Ok(StreamRecord::Output(output)));
+        }
+    };
+    let unread = |index: u64| -> Vec<u64> {
+        let state = owner.state.lock().unwrap();
+        state.unread(index).map(|(at, _, _)| *at).collect()
+    };
+    assert!(unread(0).is_empty());
+    assert!(unread(5).is_empty());
+    publish(0..3);
+    assert_eq!(unread(0), [0, 1, 2]);
+    assert_eq!(unread(2), [2]);
+    assert!(unread(3).is_empty());
+    let all = RING_RECORDS as u64 + 10;
+    publish(3..all);
+    // The first ten are gone.
+    assert_eq!(unread(0).len(), RING_RECORDS);
+    assert_eq!(unread(0)[0], 10);
+    assert_eq!(unread(all - 1), [all - 1]);
+    // Replayed records get new numbers.
+    owner.state.lock().unwrap().rewind = Some(0);
+    owner.take_rewind();
+    assert!(unread(all - 1).is_empty());
+    publish(0..2);
+    assert_eq!(unread(all - 1), [all, all + 1]);
+    assert_eq!(unread(all + 1), [all + 1]);
+}
+
 async fn detached(h: &Harness, root: &std::path::Path) -> (Motor, Uuid) {
     let motor = test_motor(h.config(), root, Arc::new(NoSsh(AtomicUsize::new(0)))).unwrap();
     let id = Uuid::now_v7();

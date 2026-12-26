@@ -4,6 +4,40 @@ use std::{
     sync::Mutex,
 };
 
+/// Counts what is written, and keeps nothing.
+struct Count(usize);
+
+impl io::Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How long the record is as JSON. Output and returned files are most of it, and
+/// encoding them only to count would copy each piece. So they are taken out for
+/// the moment and counted as the base64 they become.
+fn encoded_size(record: &mut StreamRecord) -> usize {
+    fn data(record: &mut StreamRecord) -> Option<&mut Vec<u8>> {
+        match record {
+            StreamRecord::Output(output) => Some(&mut output.bytes.0),
+            StreamRecord::ReturnChunk(chunk) => Some(&mut chunk.data.0),
+            _ => None,
+        }
+    }
+    let bytes = data(record).map(std::mem::take).unwrap_or_default();
+    let mut rest = Count(0);
+    let rest = serde_json::to_writer(&mut rest, &*record).map_or(RING_BYTES + 1, |()| rest.0);
+    let size = rest + bytes.len().div_ceil(3) * 4;
+    if let Some(data) = data(record) {
+        *data = bytes;
+    }
+    size
+}
+
 const RING_BYTES: usize = 1024 * 1024;
 const RING_RECORDS: usize = 1024;
 
@@ -51,6 +85,14 @@ struct State {
 }
 
 impl State {
+    /// The records that a subscriber who has seen those before `index` still
+    /// lacks. Their numbers follow each other without a gap.
+    fn unread(&self, index: u64) -> impl Iterator<Item = &(u64, usize, StreamRecord)> {
+        let first = self.ring.front().map_or(index, |(first, _, _)| *first);
+        let seen = index.saturating_sub(first).min(self.ring.len() as u64);
+        self.ring.range(seen as usize..)
+    }
+
     /// The job's state as the last records from its host show it.
     fn last_reply(&self, id: Uuid, reconnecting: bool) -> JobStatusReply {
         let mut reply = self.reply.clone().unwrap_or_else(|| empty_status(id));
@@ -167,9 +209,9 @@ impl Owner {
                 state.terminal = Some(terminal);
                 state.first_party_delivery_at = None;
             }
-            Ok(record) => {
+            Ok(mut record) => {
                 state.started |= matches!(record, StreamRecord::Started(_));
-                let bytes = serde_json::to_vec(&record).map_or(RING_BYTES + 1, |s| s.len());
+                let bytes = encoded_size(&mut record);
                 if let Some(seq) = sequence(&record) {
                     state.cursor = state.cursor.max(seq.saturating_add(1));
                 }
@@ -491,10 +533,7 @@ impl Motor {
                         }
                     }
                     if !rewind {
-                        for (at, _, record) in &state.ring {
-                            if *at < index {
-                                continue;
-                            }
+                        for (at, _, record) in state.unread(index) {
                             index = at + 1;
                             if let Some(seq) = sequence(record) {
                                 if seq < cursor {
