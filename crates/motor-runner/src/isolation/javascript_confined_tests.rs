@@ -266,6 +266,89 @@ fn a_confined_install_writes_only_to_the_folders_of_members() {
     assert!(binds(&installs[0], "BindReadOnlyPaths").contains(&own(c.f.workspace.clone())));
 }
 
+/// With `sharedWorkspaceLockfile: false`, pnpm installs a member that has its own
+/// lockfile together with the project. In the member alone it would fail.
+#[test]
+fn a_pnpm_member_with_its_own_lockfile_is_installed_once_with_its_workspace() {
+    for (settings, listed) in [
+        (
+            "packages:\n  - packages/*\nsharedWorkspaceLockfile: false\n",
+            true,
+        ),
+        // Motor can't read this, so what the install left behind has to tell.
+        ("{packages: [packages/a]}\n", false),
+    ] {
+        let c = Confined::new(
+            "test -f pnpm-workspace.yaml\nmkdir node_modules/dep packages/a/node_modules/dep",
+        );
+        c.write("package.json", "{}");
+        c.write("pnpm-lock.yaml", "lock");
+        c.write("pnpm-workspace.yaml", settings);
+        for project in ["packages/a", "packages/bare"] {
+            c.write(&format!("{project}/package.json"), "{}");
+            c.write(&format!("{project}/pnpm-lock.yaml"), "lock");
+        }
+        let tree = tracked_tree(&c.f.workspace);
+        let warnings = c.prepare(&tree).unwrap().warnings;
+        assert!(c.exists("node_modules/dep"));
+        assert!(c.exists("packages/a/node_modules/dep"));
+        if listed {
+            assert_eq!(warnings, [] as [String; 0]);
+            assert_eq!(c.installs().len(), 1);
+        } else {
+            // Nothing shows that the project without packages is a member.
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("packages/bare/pnpm-lock.yaml"),
+                "{warnings:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn npm_can_install_into_a_local_package_that_is_no_member() {
+    let c = Confined::new(
+        "mkdir node_modules/dep vendor/lib/node_modules/dep\n\
+         test ! -e vendor/other/node_modules",
+    );
+    c.write(
+        "package.json",
+        r#"{"dependencies":{"lib":"file:vendor/lib"}}"#,
+    );
+    c.write("vendor/lib/package.json", "{}");
+    c.write("vendor/other/package.json", "{}");
+    c.write(
+        "package-lock.json",
+        r#"{"packages":{"":{},"node_modules/dep":{},"node_modules/dep/node_modules/x":{},
+            "vendor/lib":{},"vendor/lib/node_modules/dep":{},
+            "../outside/node_modules/x":{},"missing/node_modules/x":{}}}"#,
+    );
+    let tree = tracked_tree(&c.f.workspace);
+    assert_eq!(c.prepare(&tree).unwrap().warnings, [] as [String; 0]);
+    assert!(c.exists("vendor/lib/node_modules/dep"));
+    let folders = binds(&c.installs()[0], "BindPaths");
+    assert_eq!(folders.len(), 3, "the store and two folders: {folders:?}");
+}
+
+#[test]
+fn pnpm_can_install_into_a_member_with_another_kind_of_manifest() {
+    let c = Confined::new(
+        "mkdir packages/yaml/node_modules/dep packages/json5/node_modules/dep\n\
+         test ! -e docs/node_modules",
+    );
+    c.write("package.json", "{}");
+    c.write("pnpm-lock.yaml", "lock");
+    c.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    c.write("packages/yaml/package.yaml", "name: a");
+    c.write("packages/json5/package.json5", "{}");
+    c.write("docs/package.yaml", "name: docs");
+    let tree = tracked_tree(&c.f.workspace);
+    assert_eq!(c.prepare(&tree).unwrap().warnings, [] as [String; 0]);
+    assert!(c.exists("packages/yaml/node_modules/dep"));
+    assert!(c.exists("packages/json5/node_modules/dep"));
+}
+
 #[test]
 fn a_confined_install_that_changes_the_checkout_fails_and_changes_nothing() {
     if unsafe { libc::geteuid() } == 0 {

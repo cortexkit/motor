@@ -278,6 +278,12 @@ keeps the mode that is committed. With npm, a command of such a package runs onl
 if its file is committed as executable. pnpm starts it through a script and needs
 no executable file.
 
+With npm, the install can also write to `node_modules` in a local package that
+`package-lock.json` lists packages for. A member of a pnpm workspace that has a
+lockfile of its own is installed together with the workspace, not a second time by
+itself. pnpm's `virtualStoreDir` and `modulesDir` can't lead out of `node_modules`:
+the install then fails with the usual warning.
+
 A project isn't installed, with the usual warning, if the path of its folder or of
 a workspace member's folder isn't UTF-8 or has a quote, a colon or a backslash.
 

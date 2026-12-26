@@ -83,6 +83,24 @@ fn a_changed_bun_patch_gives_another_install_key() {
     );
 }
 
+/// Motor doesn't read a `package.yaml`, so any file can be a dependency of it.
+#[test]
+fn a_pnpm_member_that_motor_cannot_read_ties_the_install_to_the_whole_tree() {
+    let scratch = ScratchDir::new("js-unread-member");
+    write(&scratch, "package.json", "{}");
+    write(&scratch, "pnpm-lock.yaml", "lock");
+    write(
+        &scratch,
+        "pnpm-workspace.yaml",
+        "packages:\n  - packages/*\n",
+    );
+    write(&scratch, "docs/package.yaml", "name: docs");
+    write(&scratch, "vendor/lib/index.js", "one");
+    check(&scratch, "", "vendor/lib/index.js", false);
+    write(&scratch, "packages/a/package.yaml", "name: a");
+    check(&scratch, "", "vendor/lib/index.js", true);
+}
+
 #[test]
 fn files_that_steer_a_manager_are_in_its_install_key() {
     let scratch = ScratchDir::new("js-steering-key");
@@ -112,6 +130,7 @@ fn files_that_steer_a_manager_are_in_its_install_key() {
             ".env.production",
             ".pnpmfile.cjs",
             "package.yaml",
+            "member/pnpm-lock.yaml",
         ] {
             write(&scratch, &format!("{directory}/{file}"), "text");
         }
@@ -128,6 +147,7 @@ fn files_that_steer_a_manager_are_in_its_install_key() {
             (".env.production", "bun"),
             (".pnpmfile.cjs", "pnpm"),
             ("package.yaml", "pnpm"),
+            ("member/pnpm-lock.yaml", "pnpm"),
         ] {
             let counts = manager == directory;
             check(&scratch, directory, &format!("{directory}/{file}"), counts);

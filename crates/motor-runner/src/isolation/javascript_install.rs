@@ -380,10 +380,12 @@ fn confined_install(
 ) -> io::Result<()> {
     let checkout = tree.host.as_path();
     let root = owner::directory(checkout)?;
-    let directories: BTreeSet<PathBuf> = javascript_participants(checkout, tracked, install)?
+    let mut directories: BTreeSet<PathBuf> = javascript_participants(checkout, tracked, install)?
         .iter()
         .map(|manifest| manifest.parent().unwrap_or(Path::new("")).to_path_buf())
         .collect();
+    directories.extend(javascript_inputs::unread_members(tracked, install));
+    directories.extend(javascript_inputs::npm_folders(checkout, tracked, install));
     let mut folders = Vec::new();
     let view = (|| -> io::Result<View> {
         for directory in &directories {

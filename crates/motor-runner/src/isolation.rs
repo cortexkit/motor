@@ -766,6 +766,7 @@ fn prepare_javascript_advisory(
             .warnings
             .push(install_skipped_warning(repository, &skip.file, skip.reason));
     }
+    let mut installed: Vec<JavascriptInstall> = Vec::new();
     for entry in found.installs {
         // Only an unreadable manifest and the manager's absence or failure are
         // advisory: jobs can read sources without dependencies. Validate
@@ -773,6 +774,14 @@ fn prepare_javascript_advisory(
         // unsafe layouts and a cleanup that cannot remove partial dependencies
         // must still refuse.
         validate_javascript_install(workspace, &entry)?;
+        // The outer projects come first.
+        if installed
+            .iter()
+            .any(|outer| javascript_inputs::installed_with(workspace, tracked, outer, &entry))
+        {
+            prepared.directories.push(entry.directory);
+            continue;
+        }
         let inputs = match javascript_cache_inputs(workspace, tracked, &entry) {
             Err(error) if !is_javascript_install_failure(&error) => return Err(error),
             inputs => inputs,
@@ -782,6 +791,7 @@ fn prepare_javascript_advisory(
         let result = inputs
             .and_then(|_| javascript_install_command(workspace, &entry, tools))
             .and_then(|mut command| install(&entry, &mut command));
+        let succeeded = result.is_ok();
         match result {
             Ok(()) => {}
             Err(error) if is_javascript_install_failure(&error) => {
@@ -810,7 +820,10 @@ fn prepare_javascript_advisory(
             Err(error) => return Err(error),
         }
         raise_javascript_directory_times(workspace, tracked, &entry)?;
-        prepared.directories.push(entry.directory);
+        prepared.directories.push(entry.directory.clone());
+        if succeeded {
+            installed.push(entry);
+        }
     }
     Ok(prepared)
 }
@@ -1396,6 +1409,10 @@ fn javascript_cache_inputs(
     install: &JavascriptInstall,
 ) -> io::Result<BTreeSet<PathBuf>> {
     let mut inputs = javascript_inputs::steering_files(workspace, tracked, install);
+    if !javascript_inputs::unread_members(tracked, install).is_empty() {
+        // Any file can be a local dependency of theirs, so the whole tree counts.
+        inputs.insert(PathBuf::new());
+    }
     let mut pending = javascript_participants(workspace, tracked, install)?;
     inputs.extend(pending.iter().cloned());
     let mut visited = std::collections::BTreeSet::new();

@@ -25,7 +25,11 @@ fn steers(path: &Path, install: &JavascriptInstall) -> bool {
         "npm" => name == "npm-shrinkwrap.json",
         // Its variables can appear in bunfig.toml and .npmrc, and name a registry.
         "bun" => name.starts_with(".env"),
-        _ => name.starts_with(".pnpmfile") || matches!(name, "package.yaml" | "package.json5"),
+        // Members can have lockfiles of their own, which the project's install uses.
+        _ => {
+            name.starts_with(".pnpmfile")
+                || matches!(name, "package.yaml" | "package.json5" | "pnpm-lock.yaml")
+        }
     };
     read && (path.starts_with(&install.directory)
         || install
@@ -115,6 +119,98 @@ pub(super) fn patches(
         );
     }
     Ok(files)
+}
+
+/// The workspace members of a pnpm project whose manifest is a `package.yaml` or
+/// `package.json5`. Motor doesn't read these, so it doesn't know which local
+/// dependencies they name.
+pub(super) fn unread_members(
+    tracked: &JavascriptTree,
+    install: &JavascriptInstall,
+) -> BTreeSet<PathBuf> {
+    if javascript_manager(install.lockfile) != "pnpm" {
+        return BTreeSet::new();
+    }
+    let members = match tracked.pnpm_workspaces.get(&install.directory) {
+        Some(Ok(text)) => pnpm_workspaces(text),
+        _ => return BTreeSet::new(),
+    };
+    tracked
+        .paths
+        .iter()
+        .filter(|path| path.ends_with("package.yaml") || path.ends_with("package.json5"))
+        .filter_map(|path| path.parent())
+        .filter(|directory| is_workspace_member(&members, &install.directory, directory, false))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// The folders beside `node_modules` that npm installs into: a `file:` package
+/// that is part of the project and needs another version than the project does.
+/// The lockfile lists what goes there as `vendor/lib/node_modules/<name>`.
+pub(super) fn npm_folders(
+    workspace: &Path,
+    tracked: &JavascriptTree,
+    install: &JavascriptInstall,
+) -> BTreeSet<PathBuf> {
+    let mut folders = BTreeSet::new();
+    if javascript_manager(install.lockfile) != "npm" {
+        return folders;
+    }
+    for lockfile in ["package-lock.json", "npm-shrinkwrap.json"] {
+        let lockfile = install.directory.join(lockfile);
+        if !tracked.objects.contains_key(&lockfile) {
+            continue;
+        }
+        let text = fs::read(workspace.join(&lockfile)).unwrap_or_default();
+        let Ok(lock) = serde_json::from_slice::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let packages = lock
+            .get("packages")
+            .and_then(|packages| packages.as_object());
+        for package in packages.into_iter().flat_map(|packages| packages.keys()) {
+            let Some((folder, _)) = package.split_once("/node_modules/") else {
+                continue;
+            };
+            let folder = install.directory.join(folder);
+            // Only a folder of the checkout is in the list, in this spelling. One
+            // inside node_modules never is.
+            let is_folder = |object: &JavascriptObject| object.kind == "tree";
+            if tracked.objects.get(&folder).is_some_and(is_folder) {
+                folders.insert(folder);
+            }
+        }
+    }
+    folders
+}
+
+/// Whether the install of `outer`, a pnpm project, has also installed `inner`, a
+/// project with a lockfile of its own in one of its members' folders. pnpm does
+/// so for `sharedWorkspaceLockfile: false`, and an install in the member alone
+/// would work on the whole workspace again, for which the runner hands over too
+/// little.
+pub(super) fn installed_with(
+    workspace: &Path,
+    tracked: &JavascriptTree,
+    outer: &JavascriptInstall,
+    inner: &JavascriptInstall,
+) -> bool {
+    let pnpm = |install: &JavascriptInstall| javascript_manager(install.lockfile) == "pnpm";
+    if !pnpm(outer) || !pnpm(inner) {
+        return false;
+    }
+    let Some(Ok(text)) = tracked.pnpm_workspaces.get(&outer.directory) else {
+        return false;
+    };
+    let members = pnpm_workspaces(text);
+    if !is_workspace_member(&members, &outer.directory, &inner.directory, false) {
+        return false;
+    }
+    // A settings file that Motor can't read counts as naming every folder. Then
+    // only what the install left behind shows a member.
+    let certain = members.iter().all(|pattern| pattern != "**");
+    certain || fs::symlink_metadata(workspace.join(&inner.directory).join("node_modules")).is_ok()
 }
 
 #[cfg(test)]
