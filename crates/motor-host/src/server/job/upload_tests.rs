@@ -907,6 +907,9 @@ async fn upload_cut_after_boot_replays_no_start_to_early_and_late_attach() {
 #[tokio::test]
 async fn a_caller_that_still_uploads_reads_that_its_job_never_started() {
     let (runtime, fake, _storage) = fixture();
+    // The host publishes the refusal before asking the helper to stop the VM.
+    // Keep that stop pending so the caller always wins the race.
+    let (_entered, release_stop) = fake.park_stop(JOB);
     let (host_end, runner_end) = UnixStream::pair().unwrap();
     fake.scripted.lock().unwrap().push_back(host_end);
     runner_end.set_nonblocking(true).unwrap();
@@ -957,6 +960,11 @@ async fn a_caller_that_still_uploads_reads_that_its_job_never_started() {
         );
         assert_eq!(terminal["ran"], "none");
         session.await.unwrap().unwrap();
+        assert!(!fake.stopped.load(Ordering::Acquire));
+        release_stop.send(()).unwrap();
+        while !runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].ended {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
     .await
     .unwrap();
