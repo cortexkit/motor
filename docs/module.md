@@ -1089,6 +1089,14 @@ Tests: `command_line_one_word_is_verbatim`,
 | 203 | The job was cancelled. |
 | 204 | The request could not be built locally, because of bad arguments or a local problem such as the checkout or git; nothing was submitted. Retrying without a change will not help. |
 
+If the status is 0 but the terminal record's `pipestatus` holds another code,
+`run` and `attach` end with `a part of the last pipe failed: 1, 0` on stderr. The
+status stays 0, because the job itself writes these codes. The field covers only
+the command's last pipeline ([wire-protocol.md](wire-protocol.md)). `attach
+--status` and `--record-file` carry it unchanged. Source:
+`crates/motor-module/src/cli/last_pipe.rs`; test:
+`run_and_attach_end_with_the_parts_of_a_pipe_that_hides_a_failure`.
+
 Every direct run has a timeout (default 3600 seconds), because a disconnected
 caller may never reconnect. Direct runs get
 a 12-hour queue-wait budget unless `--queue-wait` sets another and, when the runner supports it, run ahead of

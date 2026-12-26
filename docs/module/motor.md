@@ -387,6 +387,23 @@ Exit status:
 | 203 | The job was cancelled. |
 | 204 | The request couldn't be built on your computer (bad arguments, or a problem with the checkout or Git). Nothing was sent. |
 
+When a command ends with a pipe, its exit status is the one of the pipe's last part. So `cargo test | tail` ends with 0 even when the tests failed. If the status is 0 but another part of the last pipe failed, `ck motor run` and `ck motor attach` say so in one line at the end, with the exit code of each part in order:
+
+```text
+ck motor run: a part of the last pipe failed: 1, 0
+```
+
+The exit status stays 0. For a script, put `set -o pipefail` at the start of the command: the status is then not 0 when a part of a pipe fails. The codes are also in the JSON of `ck motor attach --status`, as `pipestatus` in `terminal`, and in the file of `--record-file`.
+
+This covers only the last pipe, and only if nothing runs after it:
+
+- A pipe that something follows isn't checked: `cargo test | tail; echo done` says nothing.
+- With several pipes, only the last one is checked.
+- A command that uses `exec` or sets its own `EXIT` trap isn't checked, and neither is a job that was stopped.
+- An older server may not report the parts.
+
+So no line doesn't mean that every part passed. A part can also end with 141 only because the next part stopped reading, as in `cargo test | head`.
+
 Example:
 
 ```sh

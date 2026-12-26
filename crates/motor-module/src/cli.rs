@@ -40,6 +40,7 @@ mod cancel_any;
 mod commands;
 mod files_copied;
 pub mod first;
+mod last_pipe;
 pub mod list;
 mod operator;
 pub use commands::{dispatch, parse_launch_args, unexpected_args, Command, LaunchArgs};
@@ -104,6 +105,8 @@ With --hosted, if the lease can't be granted or connected, the job is refused
 
 One word after -- is passed verbatim to bash -c on the runner:
   ck motor run -- 'cargo test 2>&1 | tail -n 20'
+The exit code of a pipe is the one of its last part. If it is 0 but another part
+of the command's last pipe failed, a line at the end gives the code of each part.
 Two or more words are an argv: joined with spaces, with POSIX single-quoting
 to preserve each word. Only nonempty words made of [A-Za-z0-9_@%+=:,./-]
 are left unquoted. Shell syntax inside an argument stays inside that argument:
@@ -1995,6 +1998,9 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
         let _ = writeln!(err, "ck motor {name}: {message}");
     }
     if let Some(message) = memory_kill_message(terminal) {
+        let _ = writeln!(err, "ck motor {name}: {message}");
+    }
+    if let Some(message) = last_pipe::failed_part(terminal) {
         let _ = writeln!(err, "ck motor {name}: {message}");
     }
     exit_code(terminal)
