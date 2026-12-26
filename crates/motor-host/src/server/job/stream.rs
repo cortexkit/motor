@@ -3,6 +3,7 @@
 use super::*;
 use crate::replay::Store;
 use crate::state::jobs::storage::ReplayCompletion;
+use serde::Deserialize;
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
@@ -92,7 +93,7 @@ impl LivenessWrite {
 }
 
 struct Input {
-    bytes: Vec<u8>,
+    frame: Raw,
     reply: Option<oneshot::Sender<Vec<u8>>>,
 }
 
@@ -144,7 +145,11 @@ impl Stream {
         let body = serde_json::to_vec(value).unwrap();
         let bytes = [(body.len() as u32).to_be_bytes().as_slice(), &body].concat();
         let sender = self.input.lock().unwrap().as_ref().unwrap().clone();
-        sender.send(Input { bytes, reply: None }).await.unwrap();
+        let frame = Raw {
+            bytes,
+            value: value.clone(),
+        };
+        sender.send(Input { frame, reply: None }).await.unwrap();
     }
     /// Returns whether this replay needs no further expiry in this process.
     pub(super) fn expire_chunks(&self, now_ms: u64) -> Result<bool> {
@@ -593,21 +598,20 @@ async fn collect(
             }
             tokio::select! {
                 biased;
-                Some(input) = commands.recv() => {
-                    let frame = crate::replay::decode(&input.bytes)?;
+                Some(Input { frame: Raw { bytes, value: frame }, reply }) = commands.recv() => {
                     if frame["type"] == "run" {
-                        if let Ok(motor_protocol::Frame::Run(run)) = serde_json::from_value(frame.clone()) {
+                        if let Ok(motor_protocol::Frame::Run(run)) = motor_protocol::Frame::deserialize(&frame) {
                             let mut host = runtime.host.lock().expect("host lock");
                             host.note_job_repository(&claims.jti, &run.repository_root)?;
                         }
                     }
                     upload.observe(&frame)?;
-                    if let Some(reply) = input.reply {
+                    if let Some(reply) = reply {
                         let kind = format!("{}_reply", frame["type"].as_str().context("control type")?);
                         pending.lock().expect("pending replies").entry(kind).or_default().push_back(reply);
                     }
                     guest_write_pending.set(true);
-                    write.lock().await.write_all(&input.bytes).await?;
+                    write.lock().await.write_all(&bytes).await?;
                     guest_write_pending.set(false);
                     last_write = tokio::time::Instant::now();
                     if frame["type"] == "bundle_chunk" && !first_live_forwarded.replace(true) {
@@ -921,6 +925,27 @@ mod tests {
         }
         let terminal = json!({"type":"terminal","last_seq":123});
         assert_eq!(host_terminal_delivery(terminal.clone(), Some(5)), terminal);
+    }
+
+    #[test]
+    fn upload_progress_counts_only_contiguous_bundle_bytes() {
+        let chunk = |index: u32, offset: u64, data: &str| json!({"type":"bundle_chunk","index":index,"offset":offset,"data":data});
+        let mut upload = Upload {
+            expected: vec![6, 3],
+            received: vec![0, 0],
+            chunk_frames: 0,
+        };
+        for (index, offset, received) in [(0, 0, 3), (0, 9, 3), (0, 0, 3), (1, 0, 6), (0, 3, 9)] {
+            assert!(!upload.complete());
+            upload.observe(&chunk(index, offset, "YWJj")).unwrap();
+            assert_eq!(upload.bytes(), (received, 9));
+        }
+        assert!(upload.complete());
+        assert_eq!(upload.chunk_frames, 5);
+        assert!(upload.observe(&chunk(0, 6, "not base64")).is_err());
+        assert!(upload
+            .observe(&json!({"type":"bundle_chunk","index":0}))
+            .is_err());
     }
 }
 
@@ -1263,7 +1288,7 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                 if reading_returns && store.returns_expired() {
                     return Ok((None, None, true));
                 }
-                let frame = store.cursor_frame(position, minimum)?;
+                let frame = store.cursor_value(position, minimum)?;
                 let begun = (frame.is_some() && !reading_returns && store.returns_readable())
                     .then(|| ReturnsReader::begin(&s));
                 Ok((frame, begun, false))
@@ -1294,8 +1319,7 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(ConnectionEnd::SentFinalFrames);
             }
         };
-        if let Some((next, bytes)) = frame {
-            let value = crate::replay::decode(&bytes)?;
+        if let Some((next, bytes, value)) = frame {
             position = next;
             progress.position = position;
             started |= value["seq"].is_u64();
@@ -1412,7 +1436,7 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                                 })?;
                             }
                         }
-                        let kind = request.value["type"].as_str().context("control type")?;
+                        let kind = request.value["type"].as_str().context("control type")?.to_owned();
                         if hello && claims.purpose == Purpose::Attach && kind == "cancel" {
                             liveness.before_ordered(&mut write).await?;
                             if super::cancel(runtime, claims, &mut write, &request.value, 0, None).await? {
@@ -1432,19 +1456,19 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                             None
                         };
                         if let Some(terminal) = ended {
-                            let reply = stored_reply(kind, &claims.jti, terminal)?;
+                            let reply = stored_reply(&kind, &claims.jti, terminal)?;
                             liveness.before_ordered(&mut write).await?;
                             write_frame(&mut write, &reply).await?;
                         } else if let Some(tx) = tx {
                             let (reply, response) = oneshot::channel();
-                            tx.send(Input { bytes: request.bytes, reply: Some(reply) }).await?;
+                            tx.send(Input { frame: request, reply: Some(reply) }).await?;
                             let response = response.await;
                             liveness.before_ordered(&mut write).await?;
                             match response {
                                 Ok(bytes) => write.write_all(&bytes).await?,
                                 Err(_) => {
                                     let terminal = runtime.host.lock().expect("host lock").snapshot.billing.get(&claims.jti).and_then(|b| b.terminal.clone()).context("runner disconnected")?;
-                                    write_frame(&mut write, &stored_reply(kind, &claims.jti, terminal)?).await?;
+                                    write_frame(&mut write, &stored_reply(&kind, &claims.jti, terminal)?).await?;
                                 }
                             }
                         } else {
@@ -1467,7 +1491,7 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                     Some("bundle_chunk") if attached && !hello => {
                         let tx = stream.input.lock().expect("job input").clone().context("runner disconnected")?;
                         note_input("input_mailbox", &liveness);
-                        tx.send(Input { bytes: request.bytes, reply: None }).await?;
+                        tx.send(Input { frame: request, reply: None }).await?;
                     }
                     _ => anyhow::bail!("operation_refused"),
                 }
@@ -1570,7 +1594,8 @@ impl Upload {
     fn observe(&mut self, frame: &Value) -> Result<()> {
         match frame["type"].as_str() {
             Some("run") => {
-                let motor_protocol::Frame::Run(run) = serde_json::from_value(frame.clone())? else {
+                let motor_protocol::Frame::Run(run) = motor_protocol::Frame::deserialize(frame)?
+                else {
                     unreachable!()
                 };
                 self.expected = run
@@ -1591,7 +1616,7 @@ impl Upload {
                     index,
                     offset,
                     data,
-                } = serde_json::from_value(frame.clone())?
+                } = motor_protocol::Frame::deserialize(frame)?
                 else {
                     unreachable!()
                 };

@@ -790,11 +790,22 @@ impl Store {
     pub(crate) fn next_id(&self) -> u64 {
         self.index.next_id.unwrap_or(self.len() as u64)
     }
+    #[cfg(test)]
     pub(crate) fn cursor_frame(
         &self,
         cursor: u64,
         from_seq: u64,
     ) -> Result<Option<(u64, Vec<u8>)>> {
+        let frame = self.cursor_value(cursor, from_seq)?;
+        Ok(frame.map(|(next, bytes, _)| (next, bytes)))
+    }
+    /// The next frame for a reader: the cursor to continue with after it, its
+    /// bytes, and the value that these encode.
+    pub(crate) fn cursor_value(
+        &self,
+        cursor: u64,
+        from_seq: u64,
+    ) -> Result<Option<(u64, Vec<u8>, Value)>> {
         #[cfg(test)]
         self.costs
             .cursor_reads
@@ -825,16 +836,15 @@ impl Store {
         if !self.has_manifest && entry.kind.as_deref() == Some("return_chunk") {
             return Ok(None);
         }
-        let mut bytes = self.frame(position)?.context("replay cursor")?;
+        let (mut bytes, mut value) = self.frame_value(position)?.context("replay cursor")?;
         if entry.kind.as_deref() == Some("output")
             && entry.seq == self.index.truncated_before_seq
             && entry.seq.is_some_and(|seq| from_seq < seq)
         {
-            let mut frame = decode(&bytes)?;
-            frame["truncated_before_seq"] = serde_json::json!(entry.seq);
-            bytes = encode(&frame)?;
+            value["truncated_before_seq"] = serde_json::json!(entry.seq);
+            bytes = encode(&value)?;
         }
-        Ok(Some((entry.id.unwrap_or(0) + 1, bytes)))
+        Ok(Some((entry.id.unwrap_or(0) + 1, bytes, value)))
     }
     pub(crate) fn set_return_limit(&mut self, limit: u64) -> Result<()> {
         ensure!(
@@ -955,9 +965,14 @@ impl Store {
         Ok(())
     }
     pub(crate) fn frame(&self, position: usize) -> Result<Option<Vec<u8>>> {
+        Ok(self.frame_value(position)?.map(|(bytes, _)| bytes))
+    }
+    fn frame_value(&self, position: usize) -> Result<Option<(Vec<u8>, Value)>> {
         if position + 1 == self.len() && self.index.terminal {
             if let Some(len) = self.index.terminal_delivery {
-                return Ok(Some(self.delivery(len)?));
+                let bytes = self.delivery(len)?;
+                let value = decode(&bytes)?;
+                return Ok(Some((bytes, value)));
             }
         }
         let Some(bytes) = self.raw_frame(position)? else {
@@ -998,9 +1013,9 @@ impl Store {
             }
             value["files"] = serde_json::to_value(manifest.files)?;
             value["total_bytes"] = serde_json::json!(total);
-            return Ok(Some(encode(&value)?));
+            return Ok(Some((encode(&value)?, value)));
         }
-        Ok(Some(bytes))
+        Ok(Some((bytes, value)))
     }
     pub(crate) fn raw_frame(&self, position: usize) -> Result<Option<Vec<u8>>> {
         self.index
