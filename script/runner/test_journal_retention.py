@@ -25,7 +25,7 @@ NEEDRESTART = '/etc/needrestart/conf.d/90-motor-list-only.conf'
 NEEDRESTART_POLICY = (
     b'# Never let package installs restart services on a hosted host: restarting\n'
     b'# motor-vm-helper also restarts motor-host and cuts every connected client off.\n'
-    b'# Job VMs keep running and are adopted at the next start. List only.\n'
+    b'# Job VMs keep running and the next start takes them over. List only.\n'
     b'$nrconf{restart} = "l";\n'
 )
 

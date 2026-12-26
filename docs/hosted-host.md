@@ -10,7 +10,7 @@ broker operator needs for enrollment.
 
 In `mode: "local_runner"`, `motor-host` authenticates broker leases and relays
 jobs to a `motor-runner` on the same machine. The runner owns the VM lifecycle;
-`motor-host` does not use a VM helper or tenant bindings. The required
+`motor-host` does not use the VM helper. The required
 `local_runner` object needs every setting below with no defaults, except
 `report_reservation`, which defaults to `false`:
 
@@ -252,9 +252,8 @@ cleanup is pending, so a later guest terminal cannot replace it. There is no
 additional late-result grace period.
 
 Job relay opens do not retry a missing or refused VMM socket while holding the
-helper lock; their handshake has a two-second total budget. This keeps a normal
-guest reboot from imposing the legacy tenant relay's ten-second connect wait
-on exit collection. Missing final OOM evidence remains unknown, never zero;
+helper lock; their handshake has a two-second total budget, so a normal guest
+reboot doesn't delay exit collection. Missing final OOM evidence remains unknown, never zero;
 helper errors identify whether OOM-file reading, egress measurement, or exit
 record persistence failed.
 
@@ -612,10 +611,11 @@ Two optional fields in `/etc/motor-vm-helper.json` configure the check:
 | `host_id` | This host's registered id, the same value as `host_id` in `/etc/motor-host/host.json`. Tokens for any other host are refused. |
 | `jwks_url` | Overrides the address the helper fetches the broker's signing keys from. Tests point it at a fake broker; unset, the helper uses the broker's own address. |
 
-The helper reads them at startup. The installer writes neither field, and a
-helper without `host_id` grants no writes and logs
-`helper cache writes disabled: host_id is not configured` when it starts. Set
-`host_id` only on a per-job host that should admit job writes.
+The helper reads them at startup. The installer always writes `host_id` and
+keeps an installed `jwks_url`. `host_id` alone allows no writes: a job also
+needs the signed claim and a write key for its account. A helper without
+`host_id` grants no writes and logs
+`helper cache writes disabled: host_id is not configured` when it starts.
 
 A verified token gives a grant for one boot of that job, for the account and
 workspace the token names. A Start retried before the VM has booted reuses the
@@ -684,7 +684,11 @@ Then verify and start:
 
 Verify a real job placed explicitly on this host, including returned files,
 before enabling general broker placement.
+
 ## Drain the host for an update
+
+First [prepare the update](#prepare-the-update) while the host still serves
+jobs.
 
 Normally, start a **bounded drain** from the checkout on the host:
 
@@ -745,11 +749,11 @@ heartbeat. Once fully drained, cancellation is a reported no-op: use
 `undrain-host` explicitly instead. It must not accidentally clear an operator's
 hard drain.
 
-After the echo, wait until host-status shows no active job VMs or recoveries.
-Then stop the services, update the binaries, and run --check and --start.
-Keep the host drained through restart. Run a canary lease with
-placement_hint.host set to the host ID; ordinary placement still skips it.
-Clear the drain only after the canary succeeds:
+After the echo, wait until `host-status` shows `active_leases: 0`,
+`active_job_vms: 0` and `active_recoveries: 0`. Then [install the
+update](#install-the-update). Keep the host drained through the restart. Run a
+canary lease with `placement_hint.host` set to the host ID; ordinary placement
+still skips it. Clear the drain only after the canary succeeds:
 
 ```sh
 sudo python3 script/hosted-host/hosted_host.py undrain-host
@@ -762,6 +766,97 @@ use the newer binary's `motor-host export-journal <journal-directory>` before
 replacing it. A binary older than host self-drain ignores the drain field, so
 coordinate placement with the broker before rolling back to such a version.
 
+### Prepare the update
+
+Most updates change only the two binaries. Then installing and going back both
+need only the binaries.
+
+Bring the checkout to the commit you want and build it. `MOTOR_BUILD_COMMIT`
+puts the commit into both `--version` lines:
+
+```sh
+cd /srv/build/src/motor
+if [ -f /srv/build/runner.env ]; then . /srv/build/runner.env; fi
+command -v cargo >/dev/null || . "$HOME/.cargo/env"
+MOTOR_BUILD_COMMIT="$(git rev-parse HEAD)" CARGO_TARGET_DIR=/srv/build/target \
+  cargo build --release --locked -p motor-host -p motor-vm-helper
+```
+
+Then run these checks. They change nothing and need no drain:
+
+```sh
+sudo script/hosted-host/install.sh --checkout /srv/build/src/motor --check
+sudo /srv/build/target/release/motor-host check-config /etc/motor-host/host.json
+sudo /srv/build/target/release/motor-vm-helper check-config /etc/motor-vm-helper.json
+```
+
+The last two must print `settings valid`. `--check` compares the server with the
+new checkout, so before the update it fails for each file that the update
+replaces: `is different from this checkout`, `is missing`, or, for the two
+settings files, `does not match the host settings`. If it names only the two
+binaries, the update changes nothing else.
+
+Fix every other `FAIL` before the drain, because it would also stop the start
+after the update. Look for `host capacity or jobs slice` (see
+[Host capacity](#host-capacity)) and `cannot render helper config`: the memory
+of the job VMs plus both reserves in `capacity.json` must fit into the server.
+
+### Install the update
+
+With the host drained and empty, stop the services and install. The command
+takes the server's own settings; leave out `--job-vm-settings` to keep those of
+the job VMs:
+
+```sh
+cd /srv/build/src/motor
+sudo script/hosted-host/install.sh --checkout "$PWD" --stop
+settings=$(mktemp)
+jq .per_job /etc/motor-host/host.json > "$settings"
+sudo script/hosted-host/install.sh --checkout "$PWD" \
+  --host-id "$(jq -r .host_id /etc/motor-host/host.json)" \
+  --port "$(jq -r '.listen | split(":") | last' /etc/motor-host/host.json)" \
+  --uplink "$(jq -r .uplink /etc/motor-vm-helper.json)" \
+  --public-ip "$(jq -r .public_ipv4 /etc/motor-vm-helper.json)" \
+  --per-job-settings "$settings"
+```
+
+It works in this order:
+
+1. It checks the new settings files and stops if one is refused. Nothing is
+   replaced before that.
+2. It replaces both binaries without asking.
+3. It replaces each settings file, host drop-in and unit that differs: it shows
+   the difference and asks. Answer `y`; `--start` refuses a server where one was
+   declined.
+4. It runs `systemctl daemon-reload`. It starts nothing.
+
+Keep this order if you do it by hand: both binaries, settings and units,
+`daemon-reload`, restart. New binaries run with the old files, but old binaries
+may refuse the new ones.
+
+Each replaced file is kept next to the new one as `<file>.bak-<UTC time>`:
+
+```sh
+ls -l /usr/local/bin/motor-host.bak-* /usr/local/libexec/motor-vm-helper.bak-* \
+  /etc/motor-host/host.json.bak-* /etc/motor-vm-helper.json.bak-* \
+  /etc/systemd/system/motor-*.service.bak-*
+```
+
+Compare the versions. Both lines must end with the checkout's commit:
+
+```sh
+/usr/local/bin/motor-host --version
+/usr/local/libexec/motor-vm-helper --version
+git rev-parse HEAD
+```
+
+Then verify and start:
+
+```sh
+sudo script/hosted-host/install.sh --checkout "$PWD" --check
+sudo script/hosted-host/install.sh --checkout "$PWD" --start
+```
+
 ## Roll back
 
 Ask the broker operator to stop placing on the host, then:
@@ -772,13 +867,49 @@ sudo script/hosted-host/install.sh --checkout /srv/build/src/motor --stop
 
 --stop disables and stops motor-host first, then the helper, and removes the
 agent's firewall rule. It keeps keys, journal, configs and checkout disks.
+It doesn't end jobs: job VMs keep running and the next start takes them over. To
+stop an empty host, first wait until `host-status` shows `active_job_vms: 0`.
 To return to service, first run --check, then --start.
 
 ### Binary rollback
 
-`motor-host` refuses to start in tenant mode while its journal holds per-job
-state, so the return to tenant mode described here does not start on such a host.
-A binary rollback within per-job mode is not affected.
+If the update replaced only the two binaries, only they go back. If it also
+replaced a unit or a settings file, put back every file that it replaced, each
+from its own `.bak-<UTC time>` copy of that update. An older version may refuse
+to start with a newer unit or newer settings.
+
+With the host drained and empty:
+
+```sh
+sudo systemctl stop motor-host.service motor-vm-helper.service
+sudo cp -p /usr/local/bin/motor-host.bak-TIME /usr/local/bin/motor-host
+sudo cp -p /usr/local/libexec/motor-vm-helper.bak-TIME /usr/local/libexec/motor-vm-helper
+```
+
+Only if the update replaced them:
+
+```sh
+sudo cp -p /etc/systemd/system/motor-vm-helper.service.bak-TIME /etc/systemd/system/motor-vm-helper.service
+sudo cp -p /etc/systemd/system/motor-host.service.bak-TIME /etc/systemd/system/motor-host.service
+sudo cp -p /etc/motor-host/host.json.bak-TIME /etc/motor-host/host.json
+sudo cp -p /etc/motor-vm-helper.json.bak-TIME /etc/motor-vm-helper.json
+sudo systemctl daemon-reload
+```
+
+Then compare both versions and start:
+
+```sh
+/usr/local/bin/motor-host --version
+/usr/local/libexec/motor-vm-helper --version
+sudo systemctl start motor-vm-helper.service motor-host.service
+systemctl is-active motor-vm-helper.service motor-host.service
+```
+
+If `install.sh --stop` ran before, the units are disabled and the port is
+closed. Then use `systemctl enable --now` instead of `start`, and add the
+[firewall rule](#firewall) again. `install.sh --check` and `--start` compare with
+the checkout they run from, so use them only from the older version's checkout,
+with that version built.
 
 Before rolling `motor-host` back to a version without the durable workspace
 `forked` marker, ensure no disk still has `forked` set without a finished job.

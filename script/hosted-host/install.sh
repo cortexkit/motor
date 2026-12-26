@@ -25,8 +25,8 @@
 # the only step that puts it into service, and an enabled unit would otherwise
 # start on the next reboot. --stop takes the host out of service: it disables and
 # stops both units and closes the port, keeping keys, journal, configs and job
-# storage. It doesn't end jobs: job VMs keep running and the next start adopts
-# them. Wait until none is left before stopping.
+# storage. It doesn't end jobs: job VMs keep running and the next start takes
+# them over. Wait until none is left before stopping.
 set -euo pipefail
 
 HOST_USER=motor-host
@@ -328,7 +328,7 @@ host_configs() {
     cat > "$scratch/needrestart.conf" <<'NEEDRESTART'
 # Never let package installs restart services on a hosted host: restarting
 # motor-vm-helper also restarts motor-host and cuts every connected client off.
-# Job VMs keep running and are adopted at the next start. List only.
+# Job VMs keep running and the next start takes them over. List only.
 $nrconf{restart} = "l";
 NEEDRESTART
     place config "$scratch/needrestart.conf" /etc/needrestart/conf.d/90-motor-list-only.conf root:root 644
@@ -411,7 +411,7 @@ start_units() {
 
 stop_units() {
   # Stop the agent first so it sends no further heartbeat, then the helper.
-  # Job VMs keep running and are adopted at the next start. Nothing on disk is
+  # Job VMs keep running and the next start takes them over. Nothing on disk is
   # removed.
   systemctl disable --now motor-host.service || fail "cannot stop motor-host.service"
   systemctl disable --now motor-vm-helper.service || fail "cannot stop motor-vm-helper.service"
