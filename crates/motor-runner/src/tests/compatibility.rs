@@ -147,6 +147,12 @@ fn users_job_record_case(enabled: bool) {
     job.next_seq = 1;
     job.cpus = vec![1, 2];
     job.terminal_ended(Outcome::Exit { code: 0 }, 200);
+    // The scan after the job completed and found nothing. Without a scan the
+    // record would say null.
+    job.terminal = job
+        .terminal
+        .take()
+        .map(|terminal| terminal.with_workspace_changes(Vec::new()));
     fs::create_dir_all(scratch.join("jobs")).unwrap();
     let path = scratch.join("jobs").join(ID).join("record.json");
     crate::storage::atomic_job_json(&path, &job).unwrap();
