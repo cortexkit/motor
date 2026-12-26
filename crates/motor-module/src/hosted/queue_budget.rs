@@ -33,6 +33,10 @@ impl QueueBudget {
         self.running_since.get_or_insert_with(Instant::now);
     }
 
+    pub(crate) fn runs(&self) -> bool {
+        self.running_since.is_some()
+    }
+
     pub(crate) fn pause(&mut self) {
         self.spent_ms = self.spent_ms();
         self.running_since = None;

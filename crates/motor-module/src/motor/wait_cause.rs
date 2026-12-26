@@ -5,8 +5,8 @@
 
 use super::restart;
 use crate::hosted::{
-    CUT_UPLOAD_LABEL, LEASE_WAIT_LABEL, MACOS_LEASE_WAIT_LABEL, PROJECT_FIRST_LABEL,
-    RECONNECTING_LABEL, WINDOWS_LEASE_WAIT_LABEL, WORKSPACE_BUSY_LABEL,
+    outage::UNREACHABLE_LABEL, CUT_UPLOAD_LABEL, LEASE_WAIT_LABEL, MACOS_LEASE_WAIT_LABEL,
+    PROJECT_FIRST_LABEL, RECONNECTING_LABEL, WINDOWS_LEASE_WAIT_LABEL, WORKSPACE_BUSY_LABEL,
 };
 use motor_protocol::ProgressWaitingOn;
 
@@ -26,6 +26,8 @@ pub(crate) enum WaitCause {
     CheckoutDisk,
     /// The connection to its server.
     Reconnecting,
+    /// The broker or the account service, which doesn't answer.
+    Unreachable,
     /// Another server, because its upload was cut before the command started.
     CutUpload,
     /// Another server, because ck-motor restarted.
@@ -61,6 +63,7 @@ impl WaitCause {
             (PROJECT_FIRST_LABEL, Self::ProjectFirst),
             (WORKSPACE_BUSY_LABEL, Self::Checkout),
             (RECONNECTING_LABEL, Self::Reconnecting),
+            (UNREACHABLE_LABEL, Self::Unreachable),
             (CUT_UPLOAD_LABEL, Self::CutUpload),
             (restart::NOTICE, Self::Restart),
         ]
@@ -87,7 +90,10 @@ impl WaitCause {
     /// Whether this says more to a caller than that the job is placed again
     /// after a restart or a cut upload.
     pub(crate) fn outweighs_notice(self) -> bool {
-        matches!(self, Self::Checkout | Self::ProjectFirst)
+        matches!(
+            self,
+            Self::Checkout | Self::ProjectFirst | Self::Unreachable
+        )
     }
 
     /// The reason a caller gets with `queue_wait` progress. A wait that has none
@@ -101,6 +107,7 @@ impl WaitCause {
             Self::CheckoutDisk => Some(ProgressWaitingOn::CheckoutDisk),
             Self::ProjectFirst
             | Self::Reconnecting
+            | Self::Unreachable
             | Self::CutUpload
             | Self::Restart
             | Self::Other => None,

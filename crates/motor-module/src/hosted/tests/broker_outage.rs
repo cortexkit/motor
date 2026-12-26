@@ -347,6 +347,134 @@ async fn broker_500_outage_exhausts_sixty_second_bound() {
     assert_eq!(logged_attempts, retry_waits_s.len());
 }
 
+type Job = tokio::task::JoinHandle<(TerminalRecord, Vec<Progress>)>;
+
+/// A job that got `first` as its first answer from a broker that fails from then
+/// on. Returns once the job has noticed.
+async fn job_in_line(
+    h: &Harness,
+    logs: &crate::logging::Captured,
+    first: serde_json::Value,
+    queue_wait_s: u64,
+) -> (crate::Motor, Uuid, Job, Scratch) {
+    h.lease_replies.lock().unwrap().push_back((503, first, "1"));
+    h.broker.lock().unwrap().knobs.refusal = Some((500, "internal".into()));
+    let (scratch, repo) = committed_repo();
+    let motor = test_motor(
+        h.config(),
+        &scratch.0.join("state"),
+        Arc::new(NoSsh(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    let mut request = Harness::request(&repo).with_progress(true);
+    request.queue_wait_limit_s = Some(queue_wait_s);
+    let stream = motor.run(request).unwrap();
+    let id = stream.job_id;
+    let job = tokio::spawn(terminal_and_progress(stream));
+    until("the broker's first answer", || {
+        logs.text().contains("hosted broker retry wait")
+    })
+    .await;
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    outage_waits(logs, 1).await;
+    (motor, id, job, scratch)
+}
+
+async fn outage_waits(logs: &crate::logging::Captured, count: usize) {
+    until("a wait for a broker that doesn't answer", || {
+        logs.text().matches("hosted broker outage wait").count() >= count
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_in_line_outlasts_five_minutes_without_the_broker() {
+    let _clock = hold_clock();
+    let logs = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(logs.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    let no_room = serde_json::json!({"error":"no_capacity"});
+    let (motor, id, job, _scratch) = job_in_line(&h, &logs, no_room, 3_600).await;
+
+    // The pauses grow to 30 seconds and stay there.
+    let pauses = [1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30, 30, 30, 30];
+    for (asked, pause) in pauses.into_iter().enumerate() {
+        outage_waits(&logs, asked + 1).await;
+        assert!(!job.is_finished(), "the outage ended the job");
+        assert_eq!(h.lease_bodies.lock().unwrap().len(), asked + 2);
+        let waiting = motor.job_status(id).await.unwrap().waiting_on.unwrap();
+        assert!(
+            waiting.starts_with("CortexKit (can't be reached since ") && waiting.ends_with(" UTC)"),
+            "{waiting}"
+        );
+        if asked + 1 == pauses.len() {
+            h.broker.lock().unwrap().knobs.refusal = None;
+        }
+        tokio::time::advance(Duration::from_millis(pause * 1_000 + 1)).await;
+    }
+    until("the job's end without more waiting", || job.is_finished()).await;
+    let (terminal, progress) = job.await.unwrap();
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+    assert!(progress.iter().any(|record| {
+        record.detail().is_some_and(|detail| {
+            detail.starts_with("waiting for CortexKit (can't be reached since ")
+        })
+    }));
+    let outage_s = pauses.iter().sum::<u64>();
+    assert!(outage_s > 270);
+    // Its queue key kept its place, and the outage counted as waiting.
+    let queue_keys: Vec<_> = h
+        .lease_bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| serde_json::from_slice::<serde_json::Value>(body).unwrap()["queue_key"].clone())
+        .collect();
+    assert_eq!(queue_keys, vec![serde_json::json!(id); pauses.len() + 2]);
+    assert!(h.frames.lock().unwrap().iter().any(|frame| {
+        matches!(frame, Frame::Run(run) if run.queue_wait_limit_s <= 3_600 - outage_s)
+    }));
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_ends_a_job_in_line_only_with_its_queue_limit() {
+    let _clock = hold_clock();
+    for first in [
+        serde_json::json!({"error":"no_capacity"}),
+        // The clock stands still for a busy checkout, but not while nobody can
+        // say whether it still is busy.
+        serde_json::json!({"error":"no_capacity", "reason":"workspace_busy"}),
+    ] {
+        let logs = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(logs.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let started = tokio::time::Instant::now();
+        let (_motor, _, job, _scratch) = job_in_line(&h, &logs, first, 100).await;
+        for (asked, pause) in [1, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            outage_waits(&logs, asked + 1).await;
+            assert!(!job.is_finished(), "the outage ended the job");
+            tokio::time::advance(Duration::from_millis(pause * 1_000 + 1)).await;
+        }
+        outage_waits(&logs, 8).await;
+        assert!(started.elapsed() < Duration::from_secs(100));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        until("the end of the queue-wait limit", || job.is_finished()).await;
+        let (terminal, _) = job.await.unwrap();
+        assert_eq!(
+            terminal.outcome,
+            Outcome::RefusedBeforeStart {
+                reason: RefusalReason::Unreachable
+            }
+        );
+        assert_eq!(terminal.ran, Some(Ran::None));
+        let detail = terminal.refusal_detail().unwrap();
+        assert!(detail.starts_with("hosted_broker_unreachable; queue wait expired"));
+        assert!(detail.contains("; can't be reached since "), "{detail}");
+        assert_eq!(h.runs.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test]
 async fn rebook_timeout_replays_only_the_fresh_lease_body() {
     let first = Harness::with_host(Behavior::Refuse("host_full"), "first-host").await;

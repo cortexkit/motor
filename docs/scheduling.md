@@ -207,6 +207,19 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   (`crates/motor-module/src/motor/fleet_capacity_tests.rs`),
   `expired_hosted_restart_probes_and_waits_for_a_busy_checkout`
   (`crates/motor-module/src/motor/restart.rs`).
+- If the broker doesn't answer the first request of a new job, `ck-motor` gives up
+  after 60 seconds. Once the broker has given one real answer, an outage no longer
+  ends the job, and neither does an account service that has no token for the
+  moment. `ck-motor` asks again after 1, 2, 4 and up to 30 seconds, with the same
+  lease body and queue key, so the job keeps its age. The queue-wait clock runs
+  during the outage, also if it stood still for a busy checkout before, and the end
+  of the limit ends the job as `unreachable`. Meanwhile the wait text is
+  `CortexKit (can't be reached since HH:MM UTC)`, and the final detail names the
+  same time. Tests:
+  `a_job_in_line_outlasts_five_minutes_without_the_broker`,
+  `an_outage_ends_a_job_in_line_only_with_its_queue_limit`,
+  `broker_500_outage_exhausts_sixty_second_bound`
+  (`crates/motor-module/src/hosted/tests/broker_outage.rs`).
 - While a macOS or Windows job waits at the broker, its wait text names the
   builds ahead of it and the end of a reservation that keeps every suitable
   server busy, when the broker reports them. Neither affects the queue-wait

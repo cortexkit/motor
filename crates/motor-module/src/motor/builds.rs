@@ -73,6 +73,9 @@ fn reason(platform: &str, cause: Option<WaitCause>) -> String {
     let target = match cause {
         Some(WaitCause::ProjectFirst) => return PROJECT_FIRST_LABEL.into(),
         Some(WaitCause::Reconnecting) => return RECONNECTING_LABEL.into(),
+        Some(WaitCause::Unreachable) => {
+            return "CortexKit can't be reached; trying again".into();
+        }
         Some(WaitCause::CutUpload) => return CUT_UPLOAD_LABEL.into(),
         Some(WaitCause::Restart) => return restart::NOTICE.into(),
         Some(WaitCause::SiblingCheckout) => "an earlier job on a sibling checkout",
@@ -256,7 +259,7 @@ impl Motor {
                 return (State::Copying, None);
             }
             // The same choice as in the caller's own status: after a restart or
-            // a cut upload only these two waits say more than the notice.
+            // a cut upload only some waits say more than the notice.
             let notice = self.wait_notice(id, job).map(WaitCause::from_text);
             let cause = reporter
                 .and_then(|reporter| reporter.hosted_lease_wait())

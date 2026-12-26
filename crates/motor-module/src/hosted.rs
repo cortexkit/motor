@@ -5,6 +5,7 @@ pub(crate) mod check;
 pub(crate) mod fence_probe;
 mod finish;
 pub(crate) mod first;
+pub(crate) mod outage;
 pub(crate) mod placement;
 pub(crate) mod proxy;
 pub(crate) mod queue_budget;
@@ -1487,6 +1488,38 @@ impl LeaseDeadline<'_> {
             Self::RecoveryProbe => None,
         }
     }
+
+    fn clock_runs(&self) -> bool {
+        matches!(self, Self::Queue { budget, .. } if budget.runs())
+    }
+
+    /// Lets the clock of the job's queue-wait limit run or stand still. `save`
+    /// is false only if the caller stores the budget itself.
+    fn set_clock(&mut self, runs: bool, save: bool) -> Result<(), Error> {
+        let Self::Queue {
+            budget,
+            storage,
+            job,
+        } = self
+        else {
+            return Ok(());
+        };
+        if budget.runs() == runs {
+            return Ok(());
+        }
+        if runs {
+            budget.run();
+        } else {
+            budget.pause();
+        }
+        if save {
+            let saved = budget.saved();
+            storage
+                .hosted_update(*job, |state| state.queue_budget = Some(saved))
+                .map_err(|_| Error::Broker)?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Client {
@@ -1505,6 +1538,10 @@ pub(crate) struct Client {
     /// What the proxy did to the latest connection, if it failed because of it.
     proxy_fault: std::sync::Mutex<Option<String>>,
     wait_answers: std::sync::Mutex<WaitAnswers>,
+    /// Set by the broker's first real answer, and from the start for a job that
+    /// is placed again.
+    in_line: std::sync::atomic::AtomicBool,
+    outage: std::sync::Mutex<Option<outage::Outage>>,
     probe_replies: Option<std::sync::Mutex<fence_probe::Replies>>,
     booking_open: Option<Arc<std::sync::Mutex<bool>>>,
     release_recovery: Option<Arc<dyn Fn(Uuid) + Send + Sync>>,
@@ -1526,6 +1563,8 @@ impl Client {
             broker_failure: std::sync::Mutex::new(None),
             proxy_fault: std::sync::Mutex::new(None),
             wait_answers: std::sync::Mutex::new(WaitAnswers::default()),
+            in_line: std::sync::atomic::AtomicBool::new(false),
+            outage: std::sync::Mutex::new(None),
             probe_replies: None,
             booking_open: None,
             release_recovery: None,
@@ -1614,6 +1653,7 @@ impl Client {
         {
             detail.push_str(": server refused admission while restarting or full");
         }
+        self.append_outage(error, &mut detail);
         detail
     }
     pub(crate) fn wait_expired(&self, pending: Error) -> Error {
@@ -1631,7 +1671,9 @@ impl Client {
         } else {
             answers.expire(pending)
         };
-        Some(answers.detail(error, error.detail()))
+        let mut detail = answers.detail(error, error.detail());
+        self.append_outage(error, &mut detail);
+        Some(detail)
     }
     fn boat_wait_expired(&self) -> Error {
         // Boat's settlement and rebooking waits already have their own detail.
@@ -2163,6 +2205,10 @@ impl Client {
             .phase(motor_protocol::ProgressPhase::PlacementWait);
         let job = storage.job(id).ok_or(Error::Broker)?;
         let placement_started = tokio::time::Instant::now();
+        // Only the first request of a new submission gives up soon: a person who
+        // starts a build wants to know at once that nobody answers.
+        self.in_line
+            .store(budget.is_some(), std::sync::atomic::Ordering::Relaxed);
         let budget = budget.get_or_insert_with(|| QueueBudget::new(job.queue_wait_limit_s, 0));
         budget.run();
         // After a capacity refusal, a request cut off by the deadline still
@@ -2330,9 +2376,17 @@ impl Client {
             let runner_id = state.runner_id(id);
             // Acquire credentials before recording this attempt: a vault refusal
             // means no HTTP request was sent to create a reservation for it.
-            let bearer = self
-                .placement_bearer(preflight_deadline, || self.wait_expired(cut_off))
-                .await?;
+            let bearer = if self.is_in_line() && !recovery_probe {
+                let mut limit = LeaseDeadline::Queue {
+                    budget: &mut *budget,
+                    storage,
+                    job: id,
+                };
+                Box::pin(self.bearer_in_line(&mut limit, cut_off)).await?
+            } else {
+                self.placement_bearer(preflight_deadline, || self.wait_expired(cut_off))
+                    .await?
+            };
             // Even if the lease response is lost, the broker may have issued a
             // token. Wait past its possible issue second before requesting another:
             // the host accepts a replacement run token only with a greater iat.
@@ -2841,8 +2895,9 @@ impl Client {
     /// the last definite placement or transport answer is returned. Replacement
     /// fences preserve that answer; before any answer, `cut_off` describes the
     /// caller's own wait. Connection failures, lost replies, and transient broker
-    /// server errors retry the same body for at most one minute, bounded by the
-    /// remaining queue wait.
+    /// server errors retry the same body. For the first request of a new job that
+    /// takes at most one minute. A job in line goes on until its queue wait ends,
+    /// and its clock runs meanwhile.
     async fn post_ready_authorized<T: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
@@ -2894,31 +2949,19 @@ impl Client {
                         busy = true;
                         boat_deadline = None;
                     }
-                    None | Some(Err(Error::BrokerTransport)) => {}
+                    // Nobody knows whether the checkout is still busy.
+                    None | Some(Err(Error::BrokerTransport)) => busy &= recovery_probe,
                     Some(_) => busy = false,
                 }
+                // A grant stops the clock for good and is stored with that.
+                limit.set_clock(!busy, !matches!(&reply, Some(Ok(_))))?;
             }
-            if let LeaseDeadline::Queue {
-                budget,
-                storage,
-                job,
-            } = &mut limit
-            {
-                if busy != was_busy {
-                    if busy {
-                        budget.pause();
-                    } else {
-                        budget.run();
-                    }
-                    // A grant stops the clock for good and is stored with that.
-                    if !matches!(&reply, Some(Ok(_))) {
-                        let saved = budget.saved();
-                        storage
-                            .hosted_update(*job, |state| state.queue_budget = Some(saved))
-                            .map_err(|_| Error::Broker)?;
-                    }
-                }
-            }
+            let unanswered = match &reply {
+                None => deadline != Some(request_deadline),
+                Some(Err(error)) => outage::is_outage(*error),
+                Some(Ok(_)) => false,
+            };
+            let outage_ended = !unanswered && reply.is_some() && self.answered();
             if let Some(Err(error)) = &reply {
                 let hint = {
                     let mut answers = self.wait_answers.lock().unwrap();
@@ -2933,18 +2976,35 @@ impl Client {
                 // An answer that gives no wait of its own can still end the one
                 // shown: the checkout is free, or the broker's queue is unknown.
                 let queue_withdrawn = queue_known && hint.queue.is_none();
-                if wait.is_some() || queue_withdrawn || (was_busy && !busy) {
+                if wait.is_some() || queue_withdrawn || outage_ended || (was_busy && !busy) {
                     self.progress.report_hosted_lease_wait(wait);
                     self.progress.report_placement_hint(hint);
                 }
                 if let Some(id) = offer {
                     self.progress.offer_first(&wait_hint::first_offer(id));
                 }
-            } else if was_busy && !busy {
+            } else if outage_ended || (was_busy && !busy) {
                 self.progress.report_hosted_lease_wait(None);
             }
             if self.cancel_pending() && !matches!(&reply, Some(Ok(_))) {
                 return Err(Error::Cancelled);
+            }
+            if unanswered && self.is_in_line() && matches!(limit, LeaseDeadline::Queue { .. }) {
+                // The broker may have booked the lease before its reply was lost,
+                // and it keeps the job's age under its queue key. So the same body
+                // goes out again.
+                pending = Error::BrokerTransport;
+                let deadline = limit.at().unwrap_or(request_bound);
+                let retry_at = (tokio::time::Instant::now() + self.unanswered()).min(deadline);
+                #[cfg(test)]
+                tracing::info!(path, "hosted broker outage wait");
+                self.while_placing(tokio::time::sleep_until(retry_at))
+                    .await?;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(self.wait_expired(pending));
+                }
+                bearer = Box::pin(self.bearer_in_line(&mut limit, pending)).await?;
+                continue;
             }
             match reply {
                 None if deadline != Some(request_deadline) => {
@@ -3035,6 +3095,11 @@ impl Client {
                         .await?;
                     if path == "/v1/leases" && matches!(error, Error::ReplacePending(_)) {
                         return Err(pending);
+                    }
+                    if matches!(limit, LeaseDeadline::Queue { .. }) {
+                        bearer = Box::pin(self.bearer_in_line(&mut limit, pending)).await?;
+                        busy &= !limit.clock_runs();
+                        continue;
                     }
                     let bearer_deadline = deadline
                         .unwrap_or_else(|| tokio::time::Instant::now() + BROKER_TRANSPORT_BUDGET);

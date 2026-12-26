@@ -179,6 +179,11 @@ impl BrokerQueue {
     }
 }
 
+/// The minute in which something began.
+pub(super) fn utc_since(at_ms: u64, now_ms: u64) -> String {
+    utc_time(at_ms - at_ms % 60_000, now_ms)
+}
+
 /// A time to the minute, rounded up, with its date unless that is today.
 fn utc_time(at_ms: u64, now_ms: u64) -> String {
     const DAY_MINUTES: u64 = 24 * 60;

@@ -1,0 +1,106 @@
+//! A job in line while nobody answers: the broker, or the account service whose
+//! token the broker wants. Such a job keeps its place. It asks again, less and less
+//! often, until its queue-wait limit ends.
+
+use super::*;
+
+/// How a wait for a service that doesn't answer begins. The time since when follows.
+pub(crate) const UNREACHABLE_LABEL: &str = "CortexKit (can't be reached";
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+/// The longest pause between two requests.
+const MAX_PAUSE: Duration = Duration::from_secs(30);
+
+/// Since when nobody answers, and the pauses so far.
+#[derive(Clone, Copy)]
+pub(super) struct Outage {
+    since_ms: u64,
+    next_pause: Duration,
+}
+
+/// Whether `error` says that nobody answered. The broker's own refusals don't.
+pub(super) fn is_outage(error: Error) -> bool {
+    matches!(error, Error::BrokerTransport | Error::AccountTransient(_))
+}
+
+impl Client {
+    /// The broker gave a real answer. Says whether that ended an outage.
+    pub(super) fn answered(&self) -> bool {
+        self.in_line
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.outage.lock().unwrap().take().is_some()
+    }
+
+    /// Whether this job may have a place in line, which an outage must not cost it.
+    pub(super) fn is_in_line(&self) -> bool {
+        self.in_line.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tells the job's caller that nobody answers, and gives the pause before the
+    /// next request.
+    pub(super) fn unanswered(&self) -> Duration {
+        let now_ms = crate::storage::now_ms();
+        let mut current = self.outage.lock().unwrap();
+        let outage = current.get_or_insert(Outage {
+            since_ms: now_ms,
+            next_pause: FIRST_PAUSE,
+        });
+        let pause = outage.next_pause;
+        outage.next_pause = (pause * 2).min(MAX_PAUSE);
+        let since = wait_hint::utc_since(outage.since_ms, now_ms);
+        drop(current);
+        self.progress.hosted_rebook_wait(
+            Some(LeaseWait {
+                cause: WaitCause::Unreachable,
+                text: format!("{UNREACHABLE_LABEL} since {since})"),
+            }),
+            WaitHint::default(),
+        );
+        pause
+    }
+
+    /// Adds since when nobody answers to the detail of a job that ends of it.
+    pub(super) fn append_outage(&self, error: Error, detail: &mut String) {
+        if let Some(outage) = self.outage.lock().unwrap().filter(|_| is_outage(error)) {
+            let since = wait_hint::utc_since(outage.since_ms, crate::storage::now_ms());
+            detail.push_str(&format!("; can't be reached since {since}"));
+        }
+    }
+
+    /// A bearer for a job in line. While the account service gives none, the clock
+    /// of the job's queue-wait limit runs, also if it stood still for a busy
+    /// checkout.
+    pub(super) async fn bearer_in_line(
+        &self,
+        limit: &mut LeaseDeadline<'_>,
+        pending: Error,
+    ) -> Result<String, Error> {
+        loop {
+            // While the clock stands still, no limit ends the wait for one answer.
+            let deadline = limit
+                .at()
+                .filter(|_| limit.clock_runs())
+                .unwrap_or_else(|| tokio::time::Instant::now() + BROKER_TRANSPORT_BUDGET);
+            let fetch = tokio::time::timeout_at(deadline, self.bearer_answer(false));
+            let error = match self.while_placing(fetch).await? {
+                Ok(Err(error @ Error::AccountTransient(_))) => error,
+                Ok(result) => return result,
+                Err(_) if limit.clock_runs() => return Err(self.wait_expired(pending)),
+                Err(_) => Error::AccountTransient(None),
+            };
+            limit.set_clock(true, true)?;
+            let deadline = limit.at().unwrap_or(deadline);
+            let pause = self.unanswered();
+            let pause = error.retry_after_ms().map_or(pause, |ms| {
+                Duration::from_millis(ms).clamp(FIRST_PAUSE, MAX_PAUSE)
+            });
+            #[cfg(test)]
+            tracing::info!("hosted account retry wait");
+            let retry_at = (tokio::time::Instant::now() + pause).min(deadline);
+            self.while_placing(tokio::time::sleep_until(retry_at))
+                .await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error);
+            }
+        }
+    }
+}
