@@ -664,6 +664,8 @@ struct Fingerprint {
     staged_ignored: BTreeSet<PathBuf>,
     /// The files that HEAD doesn't have, as far as they aren't ignored.
     untracked: Vec<PathBuf>,
+    /// The ignored files that the capture takes along.
+    named: Vec<Option<FileStamp>>,
     /// The submodules in HEAD.
     gitlinks: Rc<BTreeSet<PathBuf>>,
 }
@@ -848,7 +850,14 @@ impl Fingerprint {
             })
     }
 
-    fn same_content_ignoring_directory_entry_churn(&self, other: &Self) -> bool {
+    /// Whether nothing changed except perhaps the named ignored files.
+    fn same_source(&self, other: &Self) -> bool {
+        self.head == other.head
+            && self.staged_ignored == other.staged_ignored
+            && self.files == other.files
+    }
+
+    fn same_source_ignoring_directory_entry_churn(&self, other: &Self) -> bool {
         self.head == other.head
             && self.staged_ignored == other.staged_ignored
             && self.files.len() == other.files.len()
@@ -1005,8 +1014,7 @@ fn force_add_staged_ignored(
 }
 
 /// `earlier` is a fingerprint of the same checkout. Listing the whole tree of
-/// HEAD again is needless while HEAD is still the same commit. `named_files` are
-/// the ignored files that the capture takes along.
+/// HEAD again is needless while HEAD is still the same commit.
 fn fingerprint(
     path: &Path,
     index: &Index,
@@ -1044,9 +1052,6 @@ fn fingerprint(
         )));
     }
     let mut paths = BTreeSet::from([PathBuf::new()]);
-    // Not their folders: those are ignored, and what else changes there is not
-    // in the snapshot.
-    paths.extend(named_files.iter().map(PathBuf::from));
     let staged_ignored = staged_ignored_paths(path)?;
     // These files bypass the temporary index's ignore rules during capture.
     // Watch their membership and metadata as well as the rest of the inventory.
@@ -1162,11 +1167,18 @@ fn fingerprint(
             entry.insert(stamp);
         }
     }
+    // Not their folders: those are ignored, and what else changes there is not
+    // in the snapshot.
+    let mut named = Vec::new();
+    for name in named_files {
+        named.push(inspect(Path::new(name))?.0);
+    }
     Ok(Fingerprint {
         head,
         files,
         staged_ignored,
         untracked,
+        named,
         gitlinks,
     })
 }
@@ -1367,10 +1379,20 @@ fn snapshot_with_hook_and_timeout(
                 }
             }
             index_modes::adopt_staged(path, &index, &listed.stdout)?;
-            named_ignored::add_to_index(path, &index, &named_entries)?;
-            let mut cmd = command(path);
-            cmd.env("GIT_INDEX_FILE", &index.0).arg("write-tree");
-            let tree = output(&mut cmd)?;
+            let write_tree = || {
+                output(
+                    command(path)
+                        .env("GIT_INDEX_FILE", &index.0)
+                        .arg("write-tree"),
+                )
+            };
+            let source_tree = write_tree()?;
+            let tree = if named_entries.is_empty() {
+                source_tree.clone()
+            } else {
+                named_ignored::add_to_index(path, &index, &named_entries)?;
+                write_tree()?
+            };
             after_capture(attempt);
             // If a writer overlapped capture, wait for it and rebuild from its final HEAD.
             if wait_for_index_lock_clear(path, &lock, deadline)? {
@@ -1380,12 +1402,16 @@ fn snapshot_with_hook_and_timeout(
             // Rebuild the index on each retry and compare HEAD and the complete path
             // inventory, including newly created untracked files and symlink metadata.
             match fingerprint(path, &index, named_files, Some(&before)) {
-                Ok(after) if before == after => {}
+                // A program can write a named file all the time, such as a log or a
+                // database. Waiting longer doesn't help then, so the last attempt
+                // takes the file as it was read.
                 Ok(after)
-                    if prior_tree.as_deref() == Some(tree.as_str())
-                        && before.same_content_ignoring_directory_entry_churn(&after) => {}
+                    if (before.named == after.named || attempt == 2)
+                        && (before.same_source(&after)
+                            || (prior_tree.as_ref() == Some(&source_tree)
+                                && before.same_source_ignoring_directory_entry_churn(&after))) => {}
                 Ok(after) => {
-                    previous_tree = Some(tree.clone());
+                    previous_tree = Some(source_tree);
                     if attempt == 2 {
                         let change = before
                             .first_change(&after)
@@ -3078,6 +3104,58 @@ mod tests {
             "{}",
             failure.check
         );
+    }
+
+    #[test]
+    fn a_named_ignored_file_that_never_rests_is_taken_as_it_was_read_last() {
+        // A database also creates and removes a file beside it.
+        for (journal, change_source) in [(false, false), (true, false), (false, true)] {
+            let (_scratch, checkout, spool, _) = repository();
+            fs::write(checkout.join(".gitignore"), "/data*\n").unwrap();
+            fs::write(checkout.join("data"), "0").unwrap();
+            let write = |name: &str, attempt: usize| {
+                fs::write(checkout.join(name), "x".repeat(attempt + 2)).unwrap();
+            };
+            let mut attempts = 0;
+            let captured = snapshot_with_hook_and_timeout(
+                &checkout,
+                "repo".into(),
+                &spool,
+                0,
+                false,
+                INDEX_LOCK_WAIT,
+                &["data".to_owned()],
+                |attempt| {
+                    attempts += 1;
+                    write("data", attempt);
+                    if journal {
+                        write("data-journal", attempt);
+                        fs::remove_file(checkout.join("data-journal")).unwrap();
+                    }
+                    if change_source {
+                        write("source.txt", attempt);
+                    }
+                },
+            );
+            assert_eq!(attempts, 3);
+            match captured {
+                Ok(captured) => {
+                    assert!(!change_source);
+                    let object = format!("{}:data", captured.commit);
+                    // What the second attempt had written.
+                    assert_eq!(git(&checkout, &["show", &object]).unwrap(), "xxx");
+                }
+                Err(failure) => {
+                    assert!(change_source, "{}", failure.check);
+                    assert!(
+                        failure.check.starts_with(CHECKOUT_CHANGED)
+                            && failure.check.ends_with(" source.txt"),
+                        "{}",
+                        failure.check
+                    );
+                }
+            }
+        }
     }
 
     #[test]

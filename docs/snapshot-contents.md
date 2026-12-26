@@ -196,8 +196,14 @@ Folders can also change because of ignored files, such as a build tool creating 
 cache folder. When only folder timestamps or sizes changed and two captures in a
 row produced the same tree, the capture is accepted.
 
+A program can write a named ignored file (rule 2.6) all the time, such as a log
+or a database. If nothing else changed in the third attempt, the capture is
+accepted with the file as that attempt read it. A database copied while it is
+written can be inconsistent, so copy it with its own tools first if that matters.
+
 Tests:
 `changing_checkout_is_refused_after_three_capture_attempts`,
+`a_named_ignored_file_that_never_rests_is_taken_as_it_was_read_last` (`snapshot.rs`),
 `one_checkout_change_retries_then_captures_the_quiet_state`,
 `capture_fingerprint_detects_transient_untracked_files_and_head_changes`,
 `fingerprint_includes_ignored_ignore_and_attribute_files`.
