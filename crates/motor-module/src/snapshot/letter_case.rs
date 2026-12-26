@@ -1,4 +1,4 @@
-use super::{command, from_git, output_bytes, shown_name, Index};
+use super::{command, from_git, output_bytes, runner_owned, shown_name, Index};
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
     fs,
@@ -120,42 +120,77 @@ struct Entry<'a> {
 /// the other's content, although the caller changed neither. A name keeps what is
 /// committed, unless the file on the disk has a content that none of them has.
 pub(super) fn separate(path: &Path, head: &str, index: &Index) -> io::Result<Vec<SharedFiles>> {
+    separate_with(path, head, index, exact_name)
+}
+
+fn separate_with(
+    path: &Path,
+    head: &str,
+    index: &Index,
+    exact_name: impl Fn(&Path, &Path) -> io::Result<Option<bool>>,
+) -> io::Result<Vec<SharedFiles>> {
     let listed = output_bytes(
         command(path)
             .env("GIT_INDEX_FILE", &index.0)
             .args(["ls-files", "-s", "-z"]),
     )?;
-    // Two passes, because nearly every checkout ends after the first one.
+    // Two passes, because nearly every checkout has no colliding names.
+    let folded = |name: &[u8]| String::from_utf8_lossy(name).to_lowercase();
     let key = |name: &[u8]| {
         let mut hasher = DefaultHasher::new();
-        String::from_utf8_lossy(name)
-            .to_lowercase()
-            .hash(&mut hasher);
+        folded(name).hash(&mut hasher);
         hasher.finish()
     };
     let mut seen = HashSet::new();
-    let twice: HashSet<_> = entries(&listed)
+    let mut twice: HashSet<_> = entries(&listed)
         .map(|entry| key(entry.name))
         .filter(|key| !seen.insert(*key))
         .collect();
+    // When core.ignorecase is false, Git for Windows' filesystem cache can
+    // report a differently cased path as missing, even though it opens on disk.
+    let deleted = deleted_paths(path, head, Some(index))?;
+    let deleted: HashSet<_> = deleted
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty() && !runner_owned(name) && seen.contains(&key(name)))
+        .collect();
+    twice.extend(deleted.iter().map(|name| key(name)));
     drop(seen);
     if twice.is_empty() {
         return Ok(Vec::new());
     }
     let mut groups = HashMap::<_, Vec<Entry>>::new();
     for entry in entries(&listed).filter(|entry| twice.contains(&key(entry.name))) {
-        let name = String::from_utf8_lossy(entry.name).to_lowercase();
-        groups.entry(name).or_default().push(entry);
+        groups.entry(folded(entry.name)).or_default().push(entry);
     }
     let committed = output_bytes(command(path).args(["ls-tree", "-r", "-z", head]))?;
     let committed: HashMap<_, _> = entries(&committed)
         .filter(|entry| twice.contains(&key(entry.name)))
         .map(|entry| (entry.name, entry))
         .collect();
+    if !deleted.is_empty() {
+        // A deletion staged by the caller is not a missing alias to recover.
+        let staged = deleted_paths(path, head, None)?;
+        let staged: HashSet<_> = staged.split(|&byte| byte == 0).collect();
+        for name in deleted.iter().filter(|name| !staged.contains(*name)) {
+            let Some(entry) = committed.get(name) else {
+                continue;
+            };
+            if let Some(group) = groups.get_mut(&folded(name)) {
+                if exact_name(path, &from_git(name))? == Some(false) {
+                    // Use the committed blob as a placeholder for the entry Git dropped.
+                    group.push(*entry);
+                }
+            }
+        }
+    }
     let (mut shared, mut updates) = (Vec::new(), Vec::new());
     let mut groups: Vec<_> = groups
         .into_values()
         .filter(|group| group.len() > 1)
+        .map(|mut group| {
+            group.sort_unstable_by_key(|entry| entry.name);
+            group
+        })
         .collect();
     groups.sort_unstable_by_key(|group| group[0].name);
     for group in groups {
@@ -173,6 +208,14 @@ pub(super) fn separate(path: &Path, head: &str, index: &Index) -> io::Result<Vec
         if !exact.contains(&Some(false)) {
             continue;
         }
+        // At least one name still in the snapshot index must open on disk.
+        if !group
+            .iter()
+            .zip(&exact)
+            .any(|(entry, exact)| exact.is_some() && !deleted.contains(entry.name))
+        {
+            continue;
+        }
         let mut wanted = committed.clone();
         let changed = changed_content(&group, &committed, &exact);
         if let Some((position, content)) = changed {
@@ -180,7 +223,7 @@ pub(super) fn separate(path: &Path, head: &str, index: &Index) -> io::Result<Vec
             wanted[position].object = content.object;
         }
         for (listed, wanted) in group.iter().zip(&wanted) {
-            if listed != wanted {
+            if listed != wanted || deleted.contains(listed.name) {
                 for part in [wanted.mode, b" ", wanted.object, b"\t", wanted.name, b"\0"] {
                     updates.extend_from_slice(part);
                 }
@@ -197,6 +240,22 @@ pub(super) fn separate(path: &Path, head: &str, index: &Index) -> io::Result<Vec
         update_index(path, index, &["-c", "core.ignorecase=false"], &updates)?;
     }
     Ok(shared)
+}
+
+fn deleted_paths(path: &Path, head: &str, index: Option<&Index>) -> io::Result<Vec<u8>> {
+    let mut cmd = command(path);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", &index.0);
+    }
+    output_bytes(cmd.args([
+        "diff-index",
+        "--cached",
+        "--no-renames",
+        "--diff-filter=D",
+        "--name-only",
+        "-z",
+        head,
+    ]))
 }
 
 fn entries(listed: &[u8]) -> impl Iterator<Item = Entry<'_>> {
@@ -293,7 +352,8 @@ fn update_index(path: &Path, index: &Index, settings: &[&str], entries: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::super::{git, snapshot, tests::repository};
-    use std::fs;
+    use super::{command, output_bytes, separate_with, Index, SharedFiles};
+    use std::{fs, path::Path};
 
     #[test]
     fn a_folder_renamed_only_in_case_keeps_its_new_name_and_new_files() {
@@ -344,7 +404,7 @@ mod tests {
     }
 
     /// Commits `upper` as `Foo.rs` and `lower` as `foo.rs`, whatever the disk can hold.
-    fn commit_both(checkout: &std::path::Path) {
+    fn commit_both(checkout: &Path) {
         git(checkout, &["config", "core.ignorecase", "false"]).unwrap();
         for (name, text) in [("Foo.rs", "upper\n"), ("foo.rs", "lower\n")] {
             let source = checkout.join("text");
@@ -366,6 +426,74 @@ mod tests {
         git(checkout, &["update-ref", "HEAD", &commit]).unwrap();
     }
 
+    fn blob(checkout: &Path, tree: &str, name: &str) -> Option<Vec<u8>> {
+        output_bytes(command(checkout).args(["cat-file", "blob", &format!("{tree}:{name}")])).ok()
+    }
+
+    #[test]
+    fn a_colliding_entry_dropped_from_the_snapshot_index_is_recovered() {
+        for (aliases, staged, text, upper, lower, changed) in [
+            (true, false, "upper\n", Some("upper\n"), "lower\n", None),
+            (
+                true,
+                false,
+                "mine\n",
+                Some("upper\n"),
+                "mine\n",
+                Some("foo.rs"),
+            ),
+            (false, false, "mine\n", None, "mine\n", None),
+            (true, true, "mine\n", None, "mine\n", None),
+        ] {
+            let (_scratch, checkout, spool, _) = repository();
+            commit_both(&checkout);
+            let head = git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+            let index = Index(spool.join("snapshot-index"));
+            let temp = |args: &[&str]| {
+                output_bytes(
+                    command(&checkout)
+                        .env("GIT_INDEX_FILE", &index.0)
+                        .args(args),
+                )
+            };
+            temp(&["read-tree", &head]).unwrap();
+            temp(&["update-index", "--force-remove", "--", "Foo.rs"]).unwrap();
+            if staged {
+                git(
+                    &checkout,
+                    &["update-index", "--force-remove", "--", "Foo.rs"],
+                )
+                .unwrap();
+            }
+            fs::write(checkout.join("foo.rs"), text).unwrap();
+            temp(&["add", "--", "foo.rs"]).unwrap();
+
+            // Model a disk on which the dropped spelling still opens the surviving file.
+            let shared = separate_with(&checkout, &head, &index, |_, name| {
+                Ok(if name == Path::new("foo.rs") {
+                    Some(true)
+                } else {
+                    assert_eq!(name, Path::new("Foo.rs"));
+                    aliases.then_some(false)
+                })
+            })
+            .unwrap();
+            let tree = temp(&["write-tree"]).unwrap();
+            let tree = str::from_utf8(&tree).unwrap().trim_end();
+            let contents = |name| blob(&checkout, tree, name);
+            assert_eq!(contents("Foo.rs").as_deref(), upper.map(str::as_bytes));
+            assert_eq!(contents("foo.rs").as_deref(), Some(lower.as_bytes()));
+            let expected: Vec<_> = upper
+                .map(|_| SharedFiles {
+                    names: vec!["Foo.rs".into(), "foo.rs".into()],
+                    changed: changed.map(str::to_owned),
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(shared, expected);
+        }
+    }
+
     #[test]
     fn two_files_that_share_one_place_on_the_disk_keep_their_own_contents() {
         let (_scratch, checkout, spool, _) = repository();
@@ -376,11 +504,11 @@ mod tests {
         for (number, (on_disk, text, upper, lower)) in [
             // The file that Git wrote last, the other one's after a pull that changed
             // only that, and one that the caller changed.
-            ("foo.rs", "lower\n", "upper", "lower"),
-            ("foo.rs", "upper\n", "upper", "lower"),
-            ("foo.rs", "mine\n", "upper", "mine"),
-            ("Foo.rs", "lower\n", "upper", "lower"),
-            ("Foo.rs", "mine\n", "mine", "lower"),
+            ("foo.rs", "lower\n", "upper\n", "lower\n"),
+            ("foo.rs", "upper\n", "upper\n", "lower\n"),
+            ("foo.rs", "mine\n", "upper\n", "mine\n"),
+            ("Foo.rs", "lower\n", "upper\n", "lower\n"),
+            ("Foo.rs", "mine\n", "mine\n", "lower\n"),
         ]
         .into_iter()
         .enumerate()
@@ -398,29 +526,35 @@ mod tests {
                 let _ = fs::remove_file(checkout.join("foo.rs"));
                 fs::write(checkout.join(on_disk), text).unwrap();
                 let captured = snapshot(&checkout, "test".into(), &spool, number, false).unwrap();
-                let shows = |name: &str| {
-                    git(
-                        &checkout,
-                        &["show", &format!("{}:{name}", captured.tree_hash)],
-                    )
-                    .ok()
-                };
+                let contents = |name| blob(&checkout, &captured.tree_hash, name);
                 let case = format!("{on_disk} {text:?} {setting}");
                 if ignores_case {
-                    assert_eq!(shows("Foo.rs").as_deref(), Some(upper), "{case}");
-                    assert_eq!(shows("foo.rs").as_deref(), Some(lower), "{case}");
+                    assert_eq!(
+                        contents("Foo.rs").as_deref(),
+                        Some(upper.as_bytes()),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        contents("foo.rs").as_deref(),
+                        Some(lower.as_bytes()),
+                        "{case}"
+                    );
                     assert_eq!(captured.shared_files.len(), 1, "{case}");
                     let changed = (text == "mine\n").then(|| on_disk.to_owned());
                     assert_eq!(captured.shared_files[0].changed, changed, "{case}");
                 } else {
                     // Here the caller deleted the other file.
-                    assert_eq!(shows(on_disk).as_deref(), Some(text.trim_end()), "{case}");
+                    assert_eq!(
+                        contents(on_disk).as_deref(),
+                        Some(text.as_bytes()),
+                        "{case}"
+                    );
                     let other = if on_disk == "foo.rs" {
                         "Foo.rs"
                     } else {
                         "foo.rs"
                     };
-                    assert_eq!(shows(other), None, "{case}");
+                    assert_eq!(contents(other), None, "{case}");
                     assert!(captured.shared_files.is_empty(), "{case}");
                 }
             }
