@@ -53,10 +53,9 @@ impl Motor {
                 .finish(id, Some(&terminal), &self.storage)
                 .await?;
         }
-        if let Err(error) = self
-            .cleanup_hosted_once_with_deadline(id, false, None)
-            .await
-        {
+        let cleanup: JobFuture<'_, io::Result<bool>> =
+            Box::pin(self.cleanup_hosted_once_with_deadline(id, false, None));
+        if let Err(error) = cleanup.await {
             self.log_hosted_failure(id, "cancel_placement_settlement", error);
         }
         // Failed releases and finishes retain their durable retry owner.

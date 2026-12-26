@@ -5,9 +5,6 @@ use tokio::time::Instant;
 pub(super) const NOTICE: &str = "resuming after a Remote Builds restart";
 pub(super) use crate::hosted::CUT_UPLOAD_LABEL as CUT_UPLOAD_NOTICE;
 
-type JobFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>;
-
 /// Why a submission is placing its job again, while it still owns the job.
 pub(super) struct Resuming {
     notice: &'static str,

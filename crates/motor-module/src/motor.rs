@@ -53,6 +53,11 @@ impl JobStream {
     }
 }
 
+/// A step of a job as a box of one size. What it holds then counts neither for the
+/// stack frame of its caller nor for the depth of the caller's type.
+type JobFuture<'a, T = io::Result<()>> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 #[derive(Clone)]
 pub struct Motor {
     config: Config,
@@ -920,7 +925,10 @@ impl Motor {
         if let Some(hash) = hash {
             terminal = terminal.with_tree_hash(hash);
         }
-        self.refused_terminal(terminal, None, tx).await
+        // A submission can be refused in many places. Without the box, each takes
+        // the size of this future on the stack while the job runs.
+        let refused: JobFuture<'_> = Box::pin(self.refused_terminal(terminal, None, tx));
+        refused.await
     }
     async fn refused_terminal(
         &self,
@@ -2063,7 +2071,13 @@ impl Motor {
     pub(crate) fn pending(&self, id: Uuid) -> bool {
         self.storage.pending_cancel(id)
     }
-    async fn send_cancel(&self, id: Uuid) -> io::Result<()> {
+    // `finish_hosted`, `send_cancel` and `open_job_channel_at` are awaited in many
+    // places of the functions that follow a job. Without the boxes, each place takes
+    // several kilobytes of those functions' stack frames, which nest.
+    fn send_cancel(&self, id: Uuid) -> JobFuture<'_> {
+        Box::pin(self.send_cancel_inner(id))
+    }
+    async fn send_cancel_inner(&self, id: Uuid) -> io::Result<()> {
         if self.hosted_state(id).is_none() {
             return self.send_cancel_once(id).await;
         }
@@ -2229,7 +2243,15 @@ impl Motor {
         self.open_job_channel_at(id, crate::hosted::now_s().saturating_mul(1000), initiator)
             .await
     }
-    async fn open_job_channel_at(
+    fn open_job_channel_at(
+        &self,
+        id: Uuid,
+        now: u64,
+        initiator: &'static str,
+    ) -> JobFuture<'_, Result<Channel, crate::hosted::Error>> {
+        Box::pin(self.open_job_channel_at_inner(id, now, initiator))
+    }
+    async fn open_job_channel_at_inner(
         &self,
         id: Uuid,
         now: u64,
@@ -2339,7 +2361,15 @@ impl Motor {
             .map_err(|_| crate::hosted::Error::Connect)
         }
     }
-    async fn finish_hosted(
+    fn finish_hosted<'a>(
+        &'a self,
+        id: Uuid,
+        unavailable: bool,
+        tx: &'a mpsc::Sender<io::Result<StreamRecord>>,
+    ) -> JobFuture<'a> {
+        Box::pin(self.finish_hosted_inner(id, unavailable, tx))
+    }
+    async fn finish_hosted_inner(
         &self,
         id: Uuid,
         unavailable: bool,
