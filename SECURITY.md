@@ -41,9 +41,10 @@ private `/tmp` and devices, no new privileges and no capabilities.
   When outbound access is enabled on both client and runner and the job asks for
   it, it can reach public IPv4 addresses only: not the host, its gateway,
   private or link-local ranges, or anything else on the server's network.
-- **The shared caches.** The Cargo registry, Git sources and the compile cache
-  are mounted read-only. A job, its build scripts and procedural macros cannot
-  add or change cache entries.
+- **The shared caches.** The Cargo registry and Git sources are mounted
+  read-only. A job reaches its account's remote compile cache through a socket
+  and never sees the keys. It can only read, unless the account lets its jobs
+  add new entries.
 - **Credentials.** Only build variables (`RUST_*`, `CARGO_*`, `NEXTEST_*` and a
   few others) cross from the caller, and names containing `TOKEN`, `SECRET`,
   `PASSWORD`, `KEY` or `CREDENTIAL` are dropped. The SSH signing key never
@@ -55,20 +56,28 @@ private `/tmp` and devices, no new privileges and no capabilities.
 
 ### What a Windows job is isolated from
 
-A Windows job runs as a standard user inside a fresh QEMU/KVM virtual machine
-booted from a copy-on-write overlay of a sealed image. The VM has no network
-device. On the host, QEMU runs as the separate `motor-qemu` account in a
-confined systemd unit that can open only `/dev/kvm`, its overlay, its cache
-disk and its control socket. The overlay is deleted after the job, so nothing
-written to the system disk reaches a later job. Dependency preparation runs on
-the host as a third account, `motor-prep`, before the VM boots.
+A Windows job runs in its own Hyper-V virtual machine on a registered Windows
+host, as a standard user without administrator rights.
+
+- **Other jobs.** The VM starts from a new copy-on-write disk over a sealed
+  image, whose hash the runner checks. The disk is deleted after the job, so
+  nothing written to the system disk reaches a later job. Only the build-cache
+  disk is kept, and only for later jobs of the same workspace.
+- **The network.** The VM has no network device. The job can use its own
+  loopback only, and a request for outbound network is refused.
+- **The host.** `motor-runner` manages the VMs as a SYSTEM service. The job's
+  command and Cargo run only inside the VM. On the host, the runner downloads
+  the crates named in `Cargo.lock` from crates.io, checks their checksums and
+  copies them into the VM.
 
 ### What is not isolated
 
 - **The Linux kernel.** The Linux sandbox is a namespace and credential
   boundary on a shared kernel, not a virtual machine. A kernel vulnerability
-  reachable by an unprivileged process escapes it. The Firecracker microVM
-  components in this repository are not used by any runner backend.
+  reachable by an unprivileged process escapes it. On a hosted server each Linux
+  job also has its own Firecracker virtual machine, so such an escape reaches
+  that VM, not the server or another job. Jobs of a runner that runs directly on
+  a Linux server share its kernel.
 - **Jobs in the same workspace.** A workspace persists between jobs for the
   same checkout, and so does its build output and, on Windows, its cache disk.
   A job can leave files that the next job in that workspace reads.
@@ -81,26 +90,10 @@ the host as a third account, `motor-prep`, before the VM boots.
   the shared filesystem while it runs. Admission refuses new work below a
   free-space floor, but does not stop a running job. When the host is
   oversubscribed, CPU sets overlap.
-- **Merged default-branch code, for the compile cache.** Before reporting a
-  fill tip, `ck-motor` confirms that the local default branch's name and commit
-  match the default branch advertised by the configured `origin`. Successful
-  checks are cached for at most 24 hours; changing the local tip or origin URL
-  requires another check. Moving local branches or remote-tracking refs alone
-  no longer authorizes a fill. A mismatch or failed check skips the fill, not
-  the job. Failures suppress repeat queries and warnings for the same repository,
-  URL, branch and commit for 60 seconds in memory only; they never authorize a
-  fill. Tests: `local_tip_ahead_of_remote_has_no_tip`,
-  `forged_origin_head_cannot_authorize_a_remote_feature_branch`,
-  `current_client_unverified_default_tip_runs_and_prepares_without_fills`.
-  Code admitted to the remote default branch, including build scripts, still
-  runs as `motor-cache` and can write cache entries other repositories read.
-  Callers sharing an instance must trust each other's merged default-branch
-  code. The configured origin URL is not pinned: an agent that rewrites it can
-  point verification elsewhere. That more visible configuration change is an
-  accepted limit. The local module, its stored verification results and Git
-  credential configuration remain trusted; the runner does not independently
-  attest the tip or protect against a modified client. See
-  [compile-cache.md](docs/compile-cache.md#verifying-the-fill-tip).
+- **Jobs of one account, through its remote compile cache.** If an account lets
+  its jobs write to the cache, each of them can add entries that the account's
+  other repositories use later. It can't replace or delete an entry. See
+  [compile-cache.md](docs/compile-cache.md#job-writes-to-the-remote-cache).
 - **The SSH key holder.** Anyone holding the runner account's SSH access
   controls the runner: the protocol has no per-caller authorization below SSH,
   and the same socket accepts `drain` and `resume`. Caller authorization happens
@@ -143,10 +136,10 @@ the host as a third account, `motor-prep`, before the VM boots.
 | Sibling checkouts it requested | Read-only | Copies inside the VM |
 | Other workspaces, runner state, mirrors | No | No |
 | Toolchains | Host's, read-only | Baseline's, read-only |
-| Shared compile cache | Read-only | Its workspace's own cache disk, read-write |
+| Compile cache | The account's remote cache: read, and add entries if the account allows it | Its workspace's own cache disk, read-write |
 | Network | Loopback; public IPv4 only if granted | Loopback inside the VM only |
 | Caller's machine | No | No |
-| Host kernel | Shared | Separated by KVM |
+| Host kernel | Separated by a VM on hosted servers; shared on a direct runner | Separated by Hyper-V |
 
 ## Supported versions
 
