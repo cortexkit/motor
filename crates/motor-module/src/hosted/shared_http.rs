@@ -1,22 +1,24 @@
 //! One HTTP client for each broker, so that a job can use the connection that
 //! the job before it opened. Nothing in it belongs to an account: every request
 //! brings its own credentials.
+use cortexkit_tls::proxy::Proxy;
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 
 /// Well below the time after which servers and home routers forget an idle
 /// connection, so that a request rarely finds a dead one.
 const IDLE: Duration = Duration::from_secs(30);
 
-/// The client for this broker. Another proxy setting makes a new one, and the
-/// connections through the old proxy end.
-pub(super) async fn client(broker_url: &str) -> reqwest::Client {
+/// The client for this broker, and the proxy that it takes. Another proxy setting
+/// makes a new client, and the connections through the old proxy end.
+pub(super) async fn client(broker_url: &str) -> (reqwest::Client, Option<Proxy>) {
     let url = broker_url.to_owned();
     // Reading the computer's settings can take seconds.
     let proxy = tokio::task::spawn_blocking(move || super::proxy::for_url(&url))
         .await
         .ok()
         .flatten();
-    client_via(broker_url, proxy)
+    let client = client_via(broker_url, proxy.as_ref().map(Proxy::url));
+    (client, proxy)
 }
 
 fn client_via(broker_url: &str, proxy: Option<String>) -> reqwest::Client {
@@ -234,6 +236,25 @@ mod tests {
             let repeats = requests.iter().filter(|request| *request == last).count();
             assert_eq!(repeats, 2, "{requests:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_fails_looks_up_its_proxy_once() {
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", unused.local_addr().unwrap());
+        drop(unused);
+        let config = Config {
+            broker_url: Some(url.clone()),
+            ..Config::default()
+        };
+        let error = Client::new(HostedJobState::new(&config))
+            .post_once("/v1/leases", &serde_json::json!({}), "token")
+            .await
+            .unwrap_err();
+        assert_eq!(error, Error::BrokerTransport);
+        let lookups = crate::hosted::proxy::LOOKUPS.lock().unwrap();
+        let lookups = lookups.iter().filter(|asked| asked.starts_with(&url));
+        assert_eq!(lookups.count(), 1);
     }
 
     #[tokio::test]

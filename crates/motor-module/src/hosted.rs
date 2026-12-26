@@ -1747,10 +1747,10 @@ impl Client {
             }
         }
     }
-    async fn http(&self) -> reqwest::Client {
+    async fn http(&self) -> (reqwest::Client, Option<cortexkit_tls::proxy::Proxy>) {
         #[cfg(test)]
         if let Some(http) = &self.http {
-            return http.clone();
+            return (http.clone(), None);
         }
         shared_http::client(&self.route.broker_url).await
     }
@@ -1764,9 +1764,8 @@ impl Client {
         *self.broker_status.lock().unwrap() = None;
         let url = format!("{}{path}", self.route.broker_url.trim_end_matches('/'));
         *self.proxy_fault.lock().unwrap() = None;
-        let reply = self
-            .http()
-            .await
+        let (http, proxy) = self.http().await;
+        let reply = http
             .post(&url)
             .bearer_auth(bearer)
             .json(body)
@@ -1774,7 +1773,8 @@ impl Client {
             .await
             .map_err(|error| {
                 *self.broker_failure.lock().unwrap() = Some(format!("transport: {error}"));
-                *self.proxy_fault.lock().unwrap() = proxy::request_fault(&url, &error);
+                *self.proxy_fault.lock().unwrap() =
+                    proxy::request_fault(proxy.as_ref(), &url, &error);
                 tracing::info!(
                     path,
                     connect = error.is_connect(),

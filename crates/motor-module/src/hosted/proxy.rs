@@ -10,14 +10,20 @@ pub(super) fn for_reqwest() -> reqwest::Proxy {
     reqwest::Proxy::custom(|url| proxy_of(url).map(|proxy| proxy.url()))
 }
 
+/// Every address that a proxy was looked up for.
+#[cfg(test)]
+pub(super) static LOOKUPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 fn proxy_of(url: &reqwest::Url) -> Option<proxy::Proxy> {
+    #[cfg(test)]
+    LOOKUPS.lock().unwrap().push(url.to_string());
     proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)
 }
 
-/// The address of the proxy for requests to `url`, if there is one. Reading the
-/// computer's settings can take seconds.
-pub(super) fn for_url(url: &str) -> Option<String> {
-    proxy_of(&reqwest::Url::parse(url).ok()?).map(|proxy| proxy.url())
+/// The proxy for requests to `url`, if there is one. Reading the computer's
+/// settings can take seconds.
+pub(super) fn for_url(url: &str) -> Option<proxy::Proxy> {
+    proxy_of(&reqwest::Url::parse(url).ok()?)
 }
 
 /// The address of the proxy for a Git repository, if there is one for it.
@@ -29,10 +35,16 @@ pub(crate) fn for_repository(url: &str) -> Option<String> {
     proxy_of(&url).map(|proxy| proxy.url())
 }
 
-/// What the proxy did to a request that reqwest could not send, for people.
-pub(super) fn request_fault(url: &str, error: &reqwest::Error) -> Option<String> {
+/// What `proxy` did to a request to `url` that reqwest could not send, for
+/// people. The caller passes the proxy that the request took: the settings can
+/// have changed since, and reading them again would hold up other jobs.
+pub(super) fn request_fault(
+    proxy: Option<&proxy::Proxy>,
+    url: &str,
+    error: &reqwest::Error,
+) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;
-    let fault = ProxyError::from_fault(&proxy_of(&url)?, cortexkit_tls::fault(error))?;
+    let fault = ProxyError::from_fault(proxy?, cortexkit_tls::fault(error))?;
     let port = url.port_or_known_default()?;
     Some(sentence(&fault, &format!("{}:{port}", url.host_str()?)))
 }
@@ -202,11 +214,19 @@ mod tests {
             .send()
             .await
             .unwrap_err();
-        let refused = request_fault(url, &error).unwrap();
+        let used = for_url(url).unwrap();
+        let refused = request_fault(Some(&used), url, &error).unwrap();
         assert!(
             refused.ends_with("has to allow connections to broker.example:443."),
             "{refused}"
         );
+        // The sentence is about the proxy that the request took, whatever the
+        // settings of the computer say by now.
+        std::env::set_var("HTTPS_PROXY", "http://later.example:3128");
+        let same = request_fault(Some(&used), url, &error).unwrap();
+        std::env::set_var("HTTPS_PROXY", &proxy);
+        assert_eq!(same, refused);
+        assert_eq!(request_fault(None, url, &error), None);
 
         assert!(!ssh_is_direct().await);
         let repository = |url| for_repository(url);
