@@ -242,7 +242,7 @@ fn identity_prepared_bind_list_case(enabled: bool) {
         base_commit: None,
     }];
     with_capture_host(|| {
-        let sandbox = Sandbox::prepare(
+        let sandbox = Sandbox::prepare_with_dependencies(
             Uuid::now_v7(),
             &config.state_dir(),
             plan.host.as_path(),

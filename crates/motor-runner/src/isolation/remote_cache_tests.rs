@@ -258,7 +258,7 @@ fn prepare_job_in(
 ) -> Sandbox {
     let target = workspace.with_extension("job-target");
     fs::create_dir_all(&target).unwrap();
-    Sandbox::prepare(
+    Sandbox::prepare_with_dependencies(
         Uuid::now_v7(),
         &f.state,
         workspace,
@@ -336,7 +336,7 @@ fn ccache_outputs_are_preallocated_bound_and_granted() {
         || {
             let target = f.scratch.join("ccache-job-target");
             fs::create_dir_all(&target).unwrap();
-            let sandbox = Sandbox::prepare(
+            let sandbox = Sandbox::prepare_with_dependencies(
                 Uuid::now_v7(),
                 &f.state,
                 &f.workspace,

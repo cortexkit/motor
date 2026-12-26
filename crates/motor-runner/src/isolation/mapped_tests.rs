@@ -88,7 +88,7 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
     };
     let caller = Path::new(CALLER_WORKSPACE);
     super::compatibility::with_capture_host(|| {
-        let sandbox = Sandbox::prepare(
+        let sandbox = Sandbox::prepare_with_dependencies(
             Uuid::now_v7(),
             &f.state,
             crate::caller_path::JobTree::new(&host_workspace, caller),

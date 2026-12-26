@@ -679,10 +679,10 @@ fn with_prepared_boat_sandbox(inspect: impl FnOnce(&Fixture, Sandbox)) {
         Box::new(|command| fake_privileged_output(command).unwrap_or_else(|| command.output())),
         || {
             let javascript = JavascriptTools::for_role(ToolchainRole::Boat);
-            let sandbox = Sandbox::prepare(
+            let sandbox = Sandbox::prepare_with_dependencies(
                 id,
                 &f.state,
-                &f.workspace,
+                f.workspace.as_path(),
                 &target,
                 &[],
                 None,
