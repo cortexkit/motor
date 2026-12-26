@@ -70,7 +70,7 @@ pub(super) fn boot(jobs: &LinuxJobs, artifacts: &Artifacts, mut start: Start) ->
     let (registry, disk) =
         workspace::open_disk(&jobs.workspaces, &start.account, &start.workspace_disk_id)?;
     let meta = disk.metadata()?;
-    let index = network::allocate(&[], &jobs.records())?;
+    let index = network::allocate(&[], jobs.select(Record::tap))?;
     let record = Record::new(start.clone(), uid, meta.dev(), meta.ino(), Some(index));
     jobs.launch_record(_admission, record, |state| {
         let id = &start.job_id;

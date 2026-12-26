@@ -147,9 +147,9 @@ fn an_older_registration_reserves_its_tap_whatever_else_it_holds() {
     )
     .unwrap();
     assert_eq!((tap.tap_index, tap.uid), (7, 400007));
-    assert_eq!(allocate(&[tap], &BTreeMap::new()).unwrap(), 1);
+    assert_eq!(allocate(&[tap], Vec::new()).unwrap(), 1);
     let first = registered_tap(r#"{"tap_index":1}"#).unwrap();
-    assert_eq!(allocate(&[first], &BTreeMap::new()).unwrap(), 2);
+    assert_eq!(allocate(&[first], Vec::new()).unwrap(), 2);
     assert!(registered_tap("{}").is_err());
 }
 
@@ -196,9 +196,10 @@ pub(in crate::linux) fn check_startup(
     Ok(())
 }
 
-pub(super) fn allocate(tenants: &[Tap], records: &BTreeMap<String, Record>) -> Result<u8> {
+/// The lowest free TAP index beside those of older registrations and of jobs.
+pub(super) fn allocate(tenants: &[Tap], jobs: Vec<Tap>) -> Result<u8> {
     let mut taps = tenants.to_vec();
-    taps.extend(records.values().filter_map(Record::tap));
+    taps.extend(jobs);
     tenant_network::validate_taps(&taps)?;
     (1..=254)
         .find(|index| taps.iter().all(|tap| tap.tap_index != *index))

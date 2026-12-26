@@ -148,6 +148,27 @@ impl LinuxJobs {
         self.status(&id)
     }
 
+    /// Reads every published record in place. A server keeps the records of two
+    /// days of finished jobs, so requests take what they need this way instead
+    /// of copying them all. `read` runs under the registry lock: memory only.
+    pub(super) fn select<T>(&self, read: impl FnMut(&Record) -> Option<T>) -> Vec<T> {
+        self.registry
+            .lock()
+            .values()
+            .map(|entry| &entry.view.record)
+            .filter_map(read)
+            .collect()
+    }
+
+    pub(super) fn any_record(&self, test: impl FnMut(&Record) -> bool) -> bool {
+        self.registry
+            .lock()
+            .values()
+            .map(|entry| &entry.view.record)
+            .any(test)
+    }
+
+    #[cfg(test)]
     pub(super) fn records(&self) -> BTreeMap<String, Record> {
         self.registry
             .lock()

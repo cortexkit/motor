@@ -68,6 +68,52 @@ fn expected(count: u64) -> ExitReport {
 }
 
 #[test]
+fn exit_polls_and_the_search_for_a_uid_copy_no_finished_jobs_record() {
+    let base = scratch();
+    let mut jobs = fixture(&base);
+    jobs.settings.as_mut().unwrap().uid_base = 700_000;
+    jobs.settings.as_mut().unwrap().uid_count = 20;
+    let add = |n: u64, change: &dyn Fn(&mut Record)| {
+        let mut record = record();
+        record.start.job_id = job::test_id(n);
+        change(&mut record);
+        jobs.insert_record(record);
+    };
+    for n in 100..600 {
+        add(n, &|record| {
+            record.released = true;
+            record.oom_kill = Some(0);
+            record.exit_acknowledged = true;
+        });
+    }
+    // Ten running jobs hold the lowest uids; one job's exit is unreported.
+    for n in 0..10 {
+        add(n + 1, &|record| record.uid = 700_000 + n as u32);
+    }
+    add(50, &|record| {
+        record.released = true;
+        record.oom_kill = Some(3);
+    });
+    let copies = || RECORD_COPIES.with(std::cell::Cell::get);
+    let before = copies();
+    let Reply::JobExits { exits } = jobs.handle(Operation::Exits, peer()).unwrap().reply else {
+        panic!("not an exit poll");
+    };
+    assert_eq!(exits.len(), 1);
+    assert_eq!(
+        (&exits[0].job_id, exits[0].oom_kill),
+        (&job::test_id(50), 3)
+    );
+    let uid = jobs.allocate_uid(jobs.settings.as_ref().unwrap()).unwrap();
+    assert_eq!(uid, 700_010);
+    assert_eq!(copies() - before, 0, "records copied");
+    // The counter works: this copies one.
+    assert!(jobs.view(&job::test_id(50)).is_some());
+    assert_eq!(copies() - before, 1);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn missing_oom_evidence_names_path_and_retries_without_inventing_zero() {
     let base = scratch();
     let mut jobs = fixture(&base);

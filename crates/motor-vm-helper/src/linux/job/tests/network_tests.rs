@@ -166,16 +166,15 @@ fn job_indices_are_disjoint_and_reserved_even_by_a_released_crash_record() {
         tap_index: 1,
         uid: 400001,
     }];
-    let mut records = BTreeMap::new();
     let mut job = record();
-    job.tap_index = Some(2);
-    job.released = true;
-    records.insert(job.start.job_id.clone(), job);
-    assert_eq!(allocate(&tenants, &records).unwrap(), 3);
-    records.values_mut().next().unwrap().tap_index = None;
-    assert_eq!(allocate(&tenants, &records).unwrap(), 2);
-    records.values_mut().next().unwrap().tap_index = Some(1);
-    assert!(allocate(&tenants, &records)
+    let mut allocate_beside = |tap_index| {
+        job.tap_index = tap_index;
+        job.released = true;
+        allocate(&tenants, job.tap().into_iter().collect())
+    };
+    assert_eq!(allocate_beside(Some(2)).unwrap(), 3);
+    assert_eq!(allocate_beside(None).unwrap(), 2);
+    assert!(allocate_beside(Some(1))
         .unwrap_err()
         .0
         .contains("duplicate"));
@@ -183,7 +182,7 @@ fn job_indices_are_disjoint_and_reserved_even_by_a_released_crash_record() {
         &(1..=254)
             .map(|tap_index| Tap { tap_index, uid: 1 })
             .collect::<Vec<_>>(),
-        &BTreeMap::new()
+        Vec::new()
     )
     .is_err());
 }

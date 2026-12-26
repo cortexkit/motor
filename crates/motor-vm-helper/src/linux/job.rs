@@ -64,7 +64,8 @@ pub(super) fn network_allocations() -> Result<Vec<Tap>> {
     Ok(taps)
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(not(test), derive(Clone))]
 // Rollbacks must be able to read records written by a newer helper.
 struct Record {
     start: Start,
@@ -79,6 +80,30 @@ struct Record {
     tap_index: Option<u8>,
     #[serde(default)]
     egress_bytes: Option<u64>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many records this thread has copied.
+    static RECORD_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Clone for Record {
+    fn clone(&self) -> Self {
+        RECORD_COPIES.with(|copies| copies.set(copies.get() + 1));
+        Self {
+            start: self.start.clone(),
+            uid: self.uid,
+            disk_device: self.disk_device,
+            disk_inode: self.disk_inode,
+            released: self.released,
+            oom_kill: self.oom_kill,
+            exit_acknowledged: self.exit_acknowledged,
+            tap_index: self.tap_index,
+            egress_bytes: self.egress_bytes,
+        }
+    }
 }
 
 impl Record {
@@ -227,11 +252,7 @@ impl LinuxJobs {
         // Keep the generation check and fencing rename in one admission hold;
         // a start must see either the reservation or the renamed generation.
         let _admission = self.admission.lock();
-        if self
-            .records()
-            .values()
-            .any(|r| !r.released && &r.start.image_generation_id == id)
-        {
+        if self.any_record(|r| !r.released && &r.start.image_generation_id == id) {
             return Err(Error("image generation is held by a VM".into()));
         }
         operation(op)
@@ -335,17 +356,15 @@ impl LinuxJobs {
             self.adopt_record(record)?;
         }
         let mut taps = tenants;
-        taps.extend(self.records().values().filter_map(Record::tap));
+        taps.extend(self.select(Record::tap));
         super::tenant_network::validate_taps(&taps)?;
         // Reconcile finishes collection before serving requests or starting the
         // watcher, so adopted records have the same durable exit decisions.
         self.collect_exits()?;
         self.maintain()?;
         let retained = self
-            .records()
-            .values()
-            .filter(|r| !r.is_tombstone())
-            .map(|r| r.start.job_id.clone())
+            .select(|r| (!r.is_tombstone()).then(|| r.start.job_id.clone()))
+            .into_iter()
             .collect();
         self.network.reconcile_namespaces(&retained)
     }
@@ -870,7 +889,7 @@ impl LinuxJobs {
                 let forked =
                     workspace::fork_bound(&self.workspaces, &fork, grant.as_ref(), |id, meta| {
                         self.disk_available_identity(id)?;
-                        if self.records().values().any(|r| {
+                        if self.any_record(|r| {
                             !r.released && (r.disk_device, r.disk_inode) == (meta.dev(), meta.ino())
                         }) {
                             return Err(Error("fork donor is attached or awaiting cleanup".into()));
@@ -883,11 +902,10 @@ impl LinuxJobs {
                 let exclusive_bytes = (|| -> Result<u64> {
                     let (_, disk) = workspace::open_disk(&self.workspaces, &account, &disk_id)?;
                     let meta = disk.metadata()?;
-                    if let Some(record) = self
-                        .records()
-                        .values()
-                        .find(|r| !r.released && r.start.workspace_disk_id == disk_id)
-                    {
+                    let holder = self.select(|r| {
+                        (!r.released && r.start.workspace_disk_id == disk_id).then(|| r.clone())
+                    });
+                    if let Some(record) = holder.first() {
                         if record.start.account != account
                             || (meta.dev(), meta.ino()) != (record.disk_device, record.disk_inode)
                             || ![0, record.uid].contains(&meta.uid())
@@ -953,11 +971,7 @@ impl LinuxJobs {
                 })
             }
             Operation::Exits => {
-                let exits = self
-                    .records()
-                    .values()
-                    .filter_map(Record::pending_exit)
-                    .collect();
+                let exits = self.select(Record::pending_exit);
                 self.exit_checkpoint(ExitStep::Delivery)?;
                 Ok(Response::new(Reply::JobExits { exits }))
             }
@@ -966,11 +980,7 @@ impl LinuxJobs {
     }
 
     fn disk_available_identity(&self, disk_id: &str) -> Result<()> {
-        if self
-            .records()
-            .values()
-            .any(|r| !r.released && r.start.workspace_disk_id == disk_id)
-        {
+        if self.any_record(|r| !r.released && r.start.workspace_disk_id == disk_id) {
             return Err(Error("workspace disk still held by a VM".into()));
         }
         Ok(())
@@ -1039,7 +1049,7 @@ impl LinuxJobs {
     }
 
     fn disk_available(&self, start: &Start, device: u64, inode: u64) -> Result<()> {
-        if self.records().values().any(|r| {
+        if self.any_record(|r| {
             !r.released
                 && ((r.start.account == start.account
                     && r.start.workspace_disk_id == start.workspace_disk_id)
@@ -1055,8 +1065,13 @@ impl LinuxJobs {
     fn allocate_uid(&self, settings: &JobVms) -> Result<u32> {
         // Uids are separate from host accounts.
         // Never reuse one while its previous jail still owns disk resources.
+        // The caller holds admission, so no other start can take one meanwhile.
+        let taken: BTreeSet<u32> = self
+            .select(|r| (!r.released).then_some(r.uid))
+            .into_iter()
+            .collect();
         for uid in settings.uid_base..settings.uid_base + settings.uid_count {
-            if self.records().values().any(|r| !r.released && r.uid == uid) {
+            if taken.contains(&uid) {
                 continue;
             }
             process::refuse_passwd_entries(uid, 1)?;
@@ -1171,7 +1186,7 @@ impl LinuxJobs {
         let tap_index = if start.kind == job::VmKind::Recovery {
             None
         } else {
-            Some(network::allocate(&tenants, &self.records())?)
+            Some(network::allocate(&tenants, self.select(Record::tap))?)
         };
         let host_score = host_oom_score(peer.uid)?;
         let helper_score = read_oom_score(std::process::id())?;
