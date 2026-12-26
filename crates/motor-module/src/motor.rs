@@ -1616,8 +1616,9 @@ impl Motor {
                 }
             };
             // Even a job that has waited its whole limit gets the start its server
-            // offers at once: it was granted this server within the limit.
-            let wire_wait = budget.map_or(wait, |budget| budget.left_s());
+            // offers at once: it was granted this server within the limit. With a
+            // limit of zero, the server's first heartbeat would withdraw it.
+            let wire_wait = budget.map_or(wait, |budget| budget.left_s().max(1));
             let run = Run {
                 return_chunked: returns.return_chunked && !returns.return_paths.is_empty(),
                 return_paths: returns.return_paths,

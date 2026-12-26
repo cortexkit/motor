@@ -981,9 +981,9 @@ async fn no_boot_before_first_frame_and_busy_disk_has_queue_frames() {
     assert!(!storage.spool(JOB2).exists());
     {
         let mut host = runtime.host.lock().unwrap();
-        assert_eq!(host.free_mem_mib(unix_ms()), 950);
+        assert_eq!(host.job_free_mem_mib(unix_ms()), 950);
         host.job_runner_hello(JOB2).unwrap();
-        assert_eq!(host.free_mem_mib(unix_ms()), 950);
+        assert_eq!(host.job_free_mem_mib(unix_ms()), 950);
     }
     drop(client);
     task.await.unwrap().unwrap();

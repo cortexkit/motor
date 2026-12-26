@@ -54,8 +54,8 @@ impl QueueBudget {
             + Duration::from_millis(self.limit_ms.saturating_sub(self.spent_ms))
     }
 
-    /// What `Run` carries as the job's limit on its server. Zero still gives the
-    /// job the start that a server with room offers it at once.
+    /// What `Run` carries as the job's limit on its server, at least one second
+    /// there.
     pub(crate) fn left_s(&self) -> u64 {
         self.limit_ms.saturating_sub(self.spent_ms()).div_ceil(1000)
     }

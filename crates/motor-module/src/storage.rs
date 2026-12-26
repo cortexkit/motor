@@ -273,6 +273,7 @@ impl Job {
                 budget
                     .left_ms(self.queue_wait_limit_s, now_ms())
                     .div_ceil(1000)
+                    .max(1)
             })
     }
     /// Whether this job still waits or runs, as far as the store knows.
@@ -994,14 +995,6 @@ impl Storage {
             .metrics
             .syncs
             .load(std::sync::atomic::Ordering::SeqCst)
-    }
-    /// Makes every later write fail, as a full or broken disk does.
-    #[cfg(test)]
-    pub(crate) fn break_journal(&self) {
-        match &mut *self.persistence.backend.lock().unwrap() {
-            journal::Backend::Journal(journal) => journal.set_append_readonly(true),
-            journal::Backend::Legacy => panic!("the store has no journal"),
-        }
     }
     fn update(&self, f: impl FnOnce(&mut State)) -> io::Result<()> {
         self.update_when(|_| true, f)

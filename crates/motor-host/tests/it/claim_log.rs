@@ -148,7 +148,7 @@ fn job_reconnect_and_storage_refusal_are_logged_without_replacement_launch() {
 #[test]
 fn quarantine_has_its_own_cause_but_keeps_the_capacity_wire_reason() {
     for settings in host_settings() {
-        let mode = settings.mode();
+        let mode = settings.name();
         // The disk lifecycle supplies this cause when it refuses a quarantined
         // workspace; the claim log must distinguish it from permit exhaustion.
         let lines = capture(|| {

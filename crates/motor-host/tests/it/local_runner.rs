@@ -615,7 +615,7 @@ async fn operator_macos_tls_job_through_local_runner_channels() {
         assert!(heartbeat.free_mem_mib >= 6144);
     }
     let metrics = crate::metrics::Sampler::default()
-        .sample(&runtime, f._scratch.path(), unix_ms())
+        .sample(f._scratch.path(), unix_ms())
         .unwrap();
     assert!(metrics.cpu.is_none());
     assert!(metrics.mem.is_none());

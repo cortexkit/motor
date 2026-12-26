@@ -755,6 +755,7 @@ async fn restart_after_old_release_retires_unsent_fresh_request_without_releasin
                 &mut body,
                 &storage,
                 false,
+                None,
                 RebookCause::ConnectCapacity("first-host"),
             )
             .unwrap();

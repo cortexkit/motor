@@ -1085,7 +1085,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .any(|frame| { matches!(frame, Frame::Run(run) if run.queue_wait_limit_s == 0) }));
+            .any(|frame| { matches!(frame, Frame::Run(run) if run.queue_wait_limit_s == 1) }));
         after.close().await;
     }
 

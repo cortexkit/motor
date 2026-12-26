@@ -2176,7 +2176,7 @@ fn cached_commits<'a>(
     found
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn cached_commit(home: &Path, url: &str, commit: &str) -> Option<PathBuf> {
     let sources = BTreeMap::from([(url.to_owned(), vec![commit.to_owned()])]);
     let mut found = cached_commits(home, &sources);

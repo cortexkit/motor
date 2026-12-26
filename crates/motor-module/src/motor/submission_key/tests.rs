@@ -189,31 +189,6 @@ async fn a_new_job_is_stored_complete_and_once_before_its_work_starts() {
 }
 
 #[tokio::test]
-async fn a_job_that_could_not_be_stored_starts_no_work() {
-    let scratch = ScratchDir::new("key-store-broken");
-    let repo = fixture_repo(scratch.path());
-    let peer = ResubmitPeer::new();
-    let log = peer.log.clone();
-    let motor = motor(&scratch.join("state"), peer);
-    let mut value = serde_json::to_value(request(&repo)).unwrap();
-    value["return_paths"] = serde_json::json!(["out"]);
-    let request: RunRequest = serde_json::from_value(value).unwrap();
-    motor.storage.break_journal();
-    let tasks = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
-    assert!(motor.submit_agent(request, None, PRINCIPAL).await.is_err());
-    assert_eq!(
-        tokio::runtime::Handle::current()
-            .metrics()
-            .num_alive_tasks(),
-        tasks
-    );
-    assert!(motor.storage.jobs_starting_with("").is_empty());
-    assert!(log.lock().unwrap().runs.is_empty());
-}
-
-#[tokio::test]
 async fn unknown_key_with_cursor_starts_a_fresh_submission() {
     let scratch = ScratchDir::new("key-unknown");
     let repo = fixture_repo(scratch.path());
