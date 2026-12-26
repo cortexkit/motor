@@ -771,6 +771,51 @@ async fn return_reservation_stays_full_while_collecting() {
 }
 
 #[tokio::test]
+async fn a_finished_return_never_holds_more_budget_than_was_reserved_for_it() {
+    let f = Fixture::new();
+    let runner = Runner::open(large_config(&f)).unwrap();
+    // Together these fill two chunks exactly, but the first file's single byte
+    // takes a chunk of its own and pushes the second file into a third.
+    let (mut request, bytes) = chunked_request(
+        &f,
+        "printf x > one; head -c 1048575 /dev/zero > two",
+        &["one", "two"],
+    );
+    request.return_max_bytes = 1_048_576;
+    f.submit(&runner, &request, &bytes);
+    runner.tick().unwrap();
+    let reserved = runner.core.inner.lock().unwrap().jobs[&request.job_id].return_reserved_bytes;
+    terminal(&runner, request.job_id).await;
+    let retained = runner.core.inner.lock().unwrap().jobs[&request.job_id].return_reserved_bytes;
+    assert_eq!(retained, 1_048_576 + 3 * 8192 + 64 * 8192);
+    assert!(
+        retained <= Config::return_charge(request.return_max_bytes),
+        "{retained} bytes are held, more than one request can reserve"
+    );
+    // The job may already have finished when its reservation was read above.
+    assert!(retained <= reserved);
+}
+
+#[test]
+fn the_most_scattered_return_fits_its_reservation() {
+    let chunk = RETURN_CHUNK_MAX_BYTES as u64;
+    for cap in [64, chunk, 10_485_760, RETURN_LARGE_MAX_BYTES_CAP] {
+        // 63 files of one byte, and one file with the rest.
+        let chunks = 63 + (cap - 63).div_ceil(chunk);
+        assert!(
+            Config::return_chunk_charge(cap, chunks) <= Config::return_charge(cap),
+            "{cap}"
+        );
+    }
+    let paths: Vec<_> = (0..=MAX_RETURN_PATHS)
+        .map(|index| format!("/work/{index}"))
+        .collect();
+    let allowed = MAX_RETURN_PATHS as usize;
+    assert!(validate_return_request("/work", &paths[..allowed], 1, true).is_ok());
+    assert!(validate_return_request("/work", &paths, 1, true).is_err());
+}
+
+#[tokio::test]
 async fn return_reservation_waits_for_deletion_and_survives_restart_and_replay_lease() {
     let f = Fixture::new();
     let config = large_config(&f);

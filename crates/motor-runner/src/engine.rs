@@ -88,6 +88,8 @@ use pending_start::*;
 
 /// Disk headroom for concurrent build-target growth and scratch files, not a quota.
 pub const DEFAULT_FREE_SPACE_FLOOR_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+/// How many returned files `validate_return_request` lets one job name.
+const MAX_RETURN_PATHS: u64 = 64;
 /// The disk reserve a Boat sandbox keeps (see `Config::disk_reserve_bytes`):
 /// enough for terminal records, the catalog and the endpoint's journal to be
 /// written after a job has used up every other byte.
@@ -793,8 +795,14 @@ impl Config {
             .unwrap_or(RETURN_CHUNKED_MAX_BYTES_CAP)
     }
 
+    /// The most disk budget one request for up to `cap` bytes can need. Every
+    /// file starts a chunk of its own, so each file after the first can add a
+    /// partly filled chunk to those the bytes alone would fill.
     fn return_charge(cap: u64) -> u64 {
-        Self::return_chunk_charge(cap, cap.div_ceil(RETURN_CHUNK_MAX_BYTES as u64))
+        Self::return_chunk_charge(
+            cap,
+            cap.div_ceil(RETURN_CHUNK_MAX_BYTES as u64) + MAX_RETURN_PATHS - 1,
+        )
     }
 
     fn return_chunk_charge(bytes: u64, chunks: u64) -> u64 {

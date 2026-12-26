@@ -866,6 +866,9 @@ record itself still lives for the usual 24 hours.
 The runner's `--return-budget-bytes` disk budget covers chunked returned files
 only, including reservation overhead. A job whose returned files need disk
 budget waits in the queue for it and is never cut down to a smaller limit.
+The reservation covers the requested limit in up to 64 files, each of which
+starts a chunk of its own, so a finished return never needs more than was
+reserved.
 While collection is in progress, the job keeps its requested reservation. When
 collection finishes, the reservation shrinks to the committed chunk bytes plus
 filesystem overhead for those chunks, and stays reserved until the chunks are
