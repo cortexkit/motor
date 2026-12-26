@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -413,6 +414,52 @@ trap 'if [ "$BASH_COMMAND" = account ]; then echo "account stage reached" >&2; e
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("FAIL: storage is not a private mount", result.stderr)
         self.assertIn("1 preflight problem(s); not installed", result.stderr)
+
+    def test_configs_are_staged_where_the_helper_trusts_every_folder(self):
+        # The helper checks a staged config with the rule that hosted.trusted
+        # repeats. These are the modes of the standard folders on Ubuntu; every
+        # other path is the private folder that mktemp makes.
+        modes = {"/": 0o755, "/run": 0o755, "/var": 0o755, "/dev": 0o755,
+                 "/tmp": 0o1777, "/var/tmp": 0o1777, "/dev/shm": 0o1777, "/run/lock": 0o1777}
+
+        def lstat(path):
+            return mock.Mock(st_uid=0, st_mode=stat.S_IFDIR | modes.get(str(path), 0o700))
+
+        # Without a template mktemp uses TMPDIR or /tmp.
+        staged = re.findall(r"^scratch=\$\(mktemp -d (/\S+)\)$", self.script, re.M)
+        self.assertEqual(len(staged), 1, "one private folder with an absolute path")
+        self.assertIn('> "$scratch/helper.json"', self.script)
+        with mock.patch.object(Path, "lstat", lstat), \
+                mock.patch.object(Path, "is_symlink", lambda _path: False):
+            hosted.trusted(Path(staged[0]) / "helper.json")
+            with self.assertRaisesRegex(ValueError, "non-writable"):
+                hosted.trusted(Path("/tmp/tmp.XXXXXXXXXX/helper.json"))
+
+    def test_helper_validator_refusal_replaces_no_installed_file(self):
+        dispatch = self.script[self.script.index("\nstage_host_config\n"):]
+        fail = next(line for line in self.script.splitlines() if line.startswith("fail()"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "release").mkdir()
+            validator = root / "release/motor-vm-helper"
+            validator.write_text('#!/usr/bin/env bash\n[ "$1" = check-config ] && [ -f "$2" ] || exit 99\n'
+                                 "echo 'validator rejection' >&2\nexit 23\n")
+            validator.chmod(0o755)
+            script = fail + '''
+mode=install check=0 problems=0 skipped=0 helper_staged=0 scratch=$1 target_dir=$1 HOST_USER=motor-host
+host_id=test-host uplink=eth0 public_ip=8.8.8.8 per_job_settings=$1/settings.json job_vm_settings= jwks_url=
+id() { echo 990; }
+render() { echo '{}'; }
+stage_host_config() { :; }
+preflight() { :; }
+account() { :; }
+binaries() { echo "binaries reached" >&2; exit 97; }
+''' + self.function("stage_helper_config") + dispatch
+            result = subprocess.run(["bash", "-ec", script, "_", directory], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("validator rejection", result.stderr)
+        self.assertIn("FAIL: rendered helper configuration", result.stderr)
+        self.assertIn("no binary, config or unit was replaced", result.stderr)
 
     def test_per_job_install_arguments_refuse_missing_settings(self):
         base = ["bash", str(HERE / "install.sh"), "--checkout", str(REPO),

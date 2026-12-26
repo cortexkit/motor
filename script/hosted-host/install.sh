@@ -23,8 +23,10 @@
 # then opens the agent's firewall port and enables and starts both units: the
 # broker places work on this host from its first signed heartbeat, so this is
 # the only step that puts it into service, and an enabled unit would otherwise
-# start on the next reboot. --stop is the rollback: it disables and stops both
-# units and closes the port, keeping keys, journal, configs and job storage.
+# start on the next reboot. --stop takes the host out of service: it disables and
+# stops both units and closes the port, keeping keys, journal, configs and job
+# storage. It doesn't end jobs: job VMs keep running and the next start adopts
+# them. Wait until none is left before stopping.
 set -euo pipefail
 
 HOST_USER=motor-host
@@ -103,7 +105,9 @@ import json, sys
 value = json.load(open(sys.argv[1]))[sys.argv[2]]
 print(value.rsplit(":", 1)[1] if sys.argv[2] == "listen" else value)' "$1" "$2"
 }
-scratch=$(mktemp -d)
+# The helper refuses a config below a folder that others can write to, as /tmp
+# is, so its config can't be staged and checked there.
+scratch=$(mktemp -d /run/motor-install.XXXXXX)
 trap 'rm -rf "$scratch"' EXIT
 
 # The mode string stat prints for a file: owner:group octal-mode.
@@ -282,8 +286,11 @@ managed_config() {
   fi
 }
 
-configs() {
-  local uid gid host_validator helper_validator
+# Render the helper config and let the helper binary that will read it check it:
+# the built one when installing, the installed one otherwise.
+helper_staged=0
+stage_helper_config() {
+  local uid gid
   uid=$(id -u "$HOST_USER" 2>/dev/null) || { fail "cannot render configs without $HOST_USER"; return; }
   gid=$(id -g "$HOST_USER")
   local helper_args=(helper --uid "$uid" --gid "$gid" --host-id "$host_id" --uplink "$uplink"
@@ -292,13 +299,19 @@ configs() {
   [ -z "$jwks_url" ] || helper_args+=(--jwks-url "$jwks_url")
   render "${helper_args[@]}" > "$scratch/helper.json" || { fail "cannot render helper config"; return; }
   if [ "$check" = 1 ]; then
-    helper_validator=$HELPER_BINARY
-    host_validator=$HOST_BINARY
-    "$helper_validator" check-config "$HELPER_CONFIG" || { fail "installed helper configuration"; return; }
+    "$HELPER_BINARY" check-config "$HELPER_CONFIG" || { fail "installed helper configuration"; return; }
   else
-    helper_validator=$target_dir/release/motor-vm-helper
+    "$target_dir/release/motor-vm-helper" check-config "$scratch/helper.json" || { fail "rendered helper configuration"; return; }
+  fi
+  helper_staged=1
+}
+
+configs() {
+  [ "$helper_staged" = 1 ] || return 0
+  local host_validator=$HOST_BINARY helper_validator=$HELPER_BINARY
+  if [ "$check" = 0 ]; then
     host_validator=$target_dir/release/motor-host
-    "$helper_validator" check-config "$scratch/helper.json" || { fail "rendered helper configuration"; return; }
+    helper_validator=$target_dir/release/motor-vm-helper
   fi
   directory /etc/motor-host root:root 755
   directory "$KEY_DIR" "$HOST_USER:$HOST_USER" 700
@@ -314,7 +327,8 @@ host_configs() {
     directory /etc/needrestart/conf.d root:root 755
     cat > "$scratch/needrestart.conf" <<'NEEDRESTART'
 # Never let package installs restart services on a hosted host: restarting
-# motor-vm-helper stops job VMs and ends their jobs. List only.
+# motor-vm-helper also restarts motor-host and cuts every connected client off.
+# Job VMs keep running and are adopted at the next start. List only.
 $nrconf{restart} = "l";
 NEEDRESTART
     place config "$scratch/needrestart.conf" /etc/needrestart/conf.d/90-motor-list-only.conf root:root 644
@@ -396,8 +410,9 @@ start_units() {
 }
 
 stop_units() {
-  # Stop the agent first so it sends no further heartbeat, then the helper,
-  # which stops job VMs before it exits. Nothing on disk is removed.
+  # Stop the agent first so it sends no further heartbeat, then the helper.
+  # Job VMs keep running and are adopted at the next start. Nothing on disk is
+  # removed.
   systemctl disable --now motor-host.service || fail "cannot stop motor-host.service"
   systemctl disable --now motor-vm-helper.service || fail "cannot stop motor-vm-helper.service"
   # Delete the agent rule by number, highest first so earlier numbers stay valid.
@@ -449,6 +464,11 @@ if [ "$mode" = install ] && [ "$problems" != 0 ]; then
   exit 1
 fi
 account
+stage_helper_config
+if [ "$mode" = install ] && [ "$problems" != 0 ]; then
+  echo "$problems problem(s); no binary, config or unit was replaced" >&2
+  exit 1
+fi
 binaries
 configs
 host_configs
