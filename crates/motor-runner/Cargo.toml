@@ -19,7 +19,6 @@ motor-winagent = { path = "../motor-winagent" }
 tar = "0.4"
 base64 = "0.22"
 fs2 = "0.4"
-glob = "0.3"
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -50,6 +49,7 @@ webpki-roots = "1"
 motor-macvm = { path = "../motor-macvm" }
 
 [target.'cfg(windows)'.dependencies]
+glob = "0.3"
 # Schannel uses Windows' TLS implementation without building a Rustls crypto
 # provider during Linux-to-Windows Clippy.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls"] }
@@ -63,4 +63,6 @@ cortexkit-test-support = "=0.1.10"
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
+# Unix tests exercise Windows Cargo workspace selection too.
+glob = "0.3"
 motor-macagent = { path = "../motor-macagent" }
