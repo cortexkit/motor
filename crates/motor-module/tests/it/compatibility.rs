@@ -6,10 +6,13 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::{net::TcpListener, process::Command};
 
 #[tokio::test]
@@ -92,6 +95,31 @@ struct RunnerHello {
     proxy: Arc<Proxy>,
     frame: Arc<Mutex<Option<Frame>>>,
     legacy_reply: bool,
+    /// How many payload records passed, in either direction.
+    payload_records: Arc<AtomicUsize>,
+}
+
+/// Copies whole frames as they are, and counts those that are payload records.
+async fn copy_frames(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    payload_records: &AtomicUsize,
+) -> io::Result<()> {
+    loop {
+        let length = match from.read_u32().await {
+            Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut body = vec![0; length as usize];
+        from.read_exact(&mut body).await?;
+        if body.first() == Some(&0) {
+            payload_records.fetch_add(1, Ordering::SeqCst);
+        }
+        to.write_u32(length).await?;
+        to.write_all(&body).await?;
+        to.flush().await?;
+    }
 }
 
 fn legacy_hello() -> Frame {
@@ -119,10 +147,11 @@ impl Connector for RunnerHello {
             let (client, bridge) = tokio::io::duplex(262144);
             let hello = self.frame.clone();
             let legacy_reply = self.legacy_reply;
+            let payload_records = self.payload_records.clone();
             tokio::spawn(async move {
                 let (mut cr, mut cw) = tokio::io::split(bridge);
                 let (mut sr, mut sw) = tokio::io::split(upstream);
-                let up = tokio::io::copy(&mut cr, &mut sw);
+                let up = copy_frames(&mut cr, &mut sw, &payload_records);
                 let down = async {
                     let mut frame = read_frame_async(&mut sr)
                         .await?
@@ -138,10 +167,10 @@ impl Connector for RunnerHello {
                     *hello.lock().unwrap() = Some(frame.clone());
                     write_frame_async(&mut cw, &frame).await?;
                     cw.flush().await?;
-                    tokio::io::copy(&mut sr, &mut cw).await.map(|_| ())
+                    copy_frames(&mut sr, &mut cw, &payload_records).await
                 };
                 tokio::select! {
-                    result = up => result.map(|_| ()),
+                    result = up => result,
                     result = down => result,
                 }
             });
@@ -206,6 +235,7 @@ async fn legacy_runner_refuses_non_neighbour_siblings_before_run() {
             proxy: f.proxy.clone(),
             frame: Arc::new(Mutex::new(None)),
             legacy_reply: true,
+            payload_records: Arc::default(),
         }),
     )
     .unwrap();
@@ -245,6 +275,7 @@ async fn new_direct_client_negotiates_gate_mark_with_pinned_runner() {
     assert_eq!(ready, "ready\n", "pinned runner failed before serving");
     f.use_external_runner_socket(socket);
     let hello = Arc::new(Mutex::new(None));
+    let payload_records = Arc::new(AtomicUsize::new(0));
     let motor = crate::Motor::with_test_fixture_direct_route(
         f.config.clone(),
         &f.scratch.join("module-state"),
@@ -252,6 +283,7 @@ async fn new_direct_client_negotiates_gate_mark_with_pinned_runner() {
             proxy: f.proxy.clone(),
             frame: hello.clone(),
             legacy_reply: false,
+            payload_records: payload_records.clone(),
         }),
     )
     .unwrap();
@@ -276,6 +308,22 @@ async fn new_direct_client_negotiates_gate_mark_with_pinned_runner() {
     .await
     .unwrap();
     assert_eq!(output, b"old-runner-gate");
+    // This client offers payload records, and the older server knows nothing of
+    // them. The upload to it has to stay JSON, or it would drop the connection.
+    {
+        let frames = f.proxy.frames.lock().unwrap();
+        assert!(frames.iter().any(|frame| matches!(
+            frame,
+            Frame::Hello {
+                payload_records: true,
+                ..
+            }
+        )));
+        assert!(frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::BundleChunk { .. })));
+    }
+    assert_eq!(payload_records.load(Ordering::SeqCst), 0);
     let gate_jobs = runner_gate_jobs(&hello);
     {
         let frames = f.proxy.frames.lock().unwrap();
@@ -361,6 +409,7 @@ async fn new_agent_chunked_return_is_refused_by_pinned_runner_before_run() {
             proxy: f.proxy.clone(),
             frame: hello.clone(),
             legacy_reply: false,
+            payload_records: Arc::default(),
         }),
     )
     .unwrap();
@@ -419,6 +468,7 @@ async fn legacy_runner_hello_omits_direct_gate_mark() {
             proxy: f.proxy.clone(),
             frame: hello.clone(),
             legacy_reply: true,
+            payload_records: Arc::default(),
         }),
     )
     .unwrap();
