@@ -150,24 +150,6 @@ impl Connector for RunnerHello {
     }
 }
 
-fn commit_checkout(path: &std::path::Path) -> String {
-    crate::snapshot::git(path, &["add", "-A"]).unwrap();
-    crate::snapshot::git(
-        path,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-m",
-            "lockfile change",
-        ],
-    )
-    .unwrap();
-    crate::snapshot::git(path, &["rev-parse", "HEAD"]).unwrap()
-}
-
 async fn successful_run(motor: &crate::Motor, request: RunRequest) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut stream = motor.run(request).unwrap();
@@ -481,149 +463,33 @@ async fn legacy_runner_hello_omits_direct_gate_mark() {
     assert_eq!(job["base"], false);
 }
 
-async fn idle(f: &Fixture) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let status = f.runner.runner_status();
-            if status.queue_depth == 0 && status.running_jobs.is_empty() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("runner never became idle");
-}
-
 #[tokio::test]
-async fn current_client_root_and_linked_branch_fill_only_remote_confirmed_default_tip() {
-    let f = Fixture::with_runner_config(Cut::None, 28, None, |config| {
-        config.base_commands = vec!["test \"$(cat Cargo.lock)\" = '# reviewed lockfile'".into()];
-    })
-    .await;
+async fn current_client_offers_and_sends_no_default_branch_tip() {
+    let f = Fixture::new(Cut::None, 28).await;
     crate::snapshot::git(&f.main, &["branch", "-m", "main"]).unwrap();
-    fs::write(f.main.join("Cargo.lock"), "# reviewed lockfile\n").unwrap();
-    let tip = commit_checkout(&f.main);
     let remote = f.scratch.join("origin.git");
     crate::snapshot::git(
         &f.main,
-        &[
-            "clone",
-            "--bare",
-            "-q",
-            f.main.to_str().unwrap(),
-            remote.to_str().unwrap(),
-        ],
+        &["clone", "--bare", "-q", ".", remote.to_str().unwrap()],
     )
     .unwrap();
-    crate::snapshot::git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
     crate::snapshot::git(
         &f.main,
         &["remote", "add", "origin", remote.to_str().unwrap()],
     )
     .unwrap();
-    crate::snapshot::git(&f.main, &["checkout", "-b", "unmerged"]).unwrap();
-    fs::write(f.main.join("Cargo.lock"), "# unmerged lockfile\n").unwrap();
-    let root_feature = commit_checkout(&f.main);
-    fs::write(f.key.join("Cargo.lock"), "# unmerged lockfile\n").unwrap();
-    let linked_feature = commit_checkout(&f.key);
-    assert_ne!(root_feature, tip);
-    assert_ne!(linked_feature, tip);
-
-    let motor = f.motor();
-    let mut root_request = f.request("test \"$(cat Cargo.lock)\" = '# unmerged lockfile'");
-    root_request.workspace_key = f.main.to_str().unwrap().into();
-    root_request.cwd = root_request.workspace_key.clone();
-    successful_run(&motor, root_request).await;
-    successful_run(
-        &motor,
-        f.request("test \"$(cat Cargo.lock)\" = '# unmerged lockfile'"),
-    )
-    .await;
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if f.jobs()
-                .iter()
-                .any(|job| job["base"] == true && !job["terminal"].is_null())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("current client never completed a fill");
-    idle(&f).await;
-    let jobs = f.jobs();
-    let writers: Vec<_> = jobs.iter().filter(|job| job["base"] == true).collect();
-    assert_eq!(writers.len(), 1, "repeated default tips must coalesce");
-    let writer: Run = serde_json::from_value(writers[0]["request"].clone()).unwrap();
-    assert_eq!(writer.snapshot_commit, tip);
-    assert!(writer.siblings.is_empty());
-    assert_eq!(
-        fs::read_to_string(std::path::Path::new(&writer.cwd).join("Cargo.lock")).unwrap(),
-        "# reviewed lockfile\n"
-    );
-    let terminal: TerminalRecord = serde_json::from_value(writers[0]["terminal"].clone()).unwrap();
-    assert_eq!(terminal.outcome, Outcome::Exit { code: 0 });
-    let frames = f.proxy.frames.lock().unwrap();
-    let runs: Vec<_> = frames
-        .iter()
-        .filter_map(|frame| match frame {
-            Frame::Run(run) => Some(run),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(runs.len(), 2);
-    assert!(runs.iter().all(|run| run.integration_tip == tip));
-}
-
-#[tokio::test]
-async fn current_client_without_default_branch_sends_empty_tips_and_never_fills() {
-    let f = Fixture::new(Cut::None, 28).await;
-    crate::snapshot::git(&f.main, &["branch", "-m", "feature"]).unwrap();
     let motor = f.motor();
     successful_run(&motor, f.request("true")).await;
     assert_eq!(f.recorded_run().integration_tip, "");
-    idle(&f).await;
-    assert!(f.jobs().iter().all(|job| job["base"] != true));
-}
-
-#[tokio::test]
-async fn current_client_unverified_default_tip_runs_without_fills() {
-    let f = Fixture::new(Cut::None, 28).await;
-    crate::snapshot::git(&f.main, &["branch", "-m", "main"]).unwrap();
-    let remote = f.scratch.join("origin.git");
-    crate::snapshot::git(
-        &f.main,
-        &[
-            "clone",
-            "--bare",
-            "-q",
-            f.main.to_str().unwrap(),
-            remote.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    crate::snapshot::git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
-    crate::snapshot::git(
-        &f.main,
-        &["remote", "add", "origin", remote.to_str().unwrap()],
-    )
-    .unwrap();
-    fs::write(f.main.join("Cargo.lock"), "# unmerged lockfile\n").unwrap();
-    let ahead = commit_checkout(&f.main);
-    crate::snapshot::git(&f.main, &["update-ref", "refs/remotes/origin/main", &ahead]).unwrap();
-    let motor = f.motor();
-    for offline in [false, true] {
-        if offline {
-            fs::rename(&remote, remote.with_extension("offline")).unwrap();
-        }
-        successful_run(&motor, f.request("true")).await;
-        assert_eq!(f.recorded_run().integration_tip, "");
-    }
-    idle(&f).await;
-    assert!(f.jobs().iter().all(|job| job["base"] != true));
+    let frames = f.proxy.frames.lock().unwrap();
+    let mut hellos = frames.iter().filter_map(|frame| match frame {
+        Frame::Hello {
+            default_branch_tip, ..
+        } => Some(*default_branch_tip),
+        _ => None,
+    });
+    assert_eq!(hellos.next(), Some(false));
+    assert!(hellos.all(|offered| !offered));
 }
 
 async fn records(mut command: Command) -> Vec<StreamRecord> {

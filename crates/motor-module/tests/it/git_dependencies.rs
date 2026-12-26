@@ -4,7 +4,7 @@ use crate::snapshot::{self, Snapshots};
 use cortexkit_test_support::ScratchDir;
 use motor_protocol::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -98,7 +98,6 @@ async fn run_lockfile_source_is_commit_not_worktree() {
         &f.scratch.join("spool"),
         Uuid::now_v7(),
         None,
-        &crate::storage::Storage::open(&f.scratch.join("capture-store")).unwrap(),
     )
     .unwrap_or_else(|_| panic!("snapshot failed"));
     fs::write(f.key.join("Cargo.lock"), lock(&[format!("git+{url}#{b}")])).unwrap();
@@ -119,13 +118,13 @@ async fn run_lockfile_source_is_commit_not_worktree() {
             .is_empty()
     );
 }
-fn isolated_tip_cargo_home(test: &str) -> bool {
-    const CHILD: &str = "MOTOR_TEST_TIP_DEPENDENCIES_CHILD";
+fn isolated_cargo_home(test: &str) -> bool {
+    const CHILD: &str = "MOTOR_TEST_DEPENDENCIES_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         return false;
     }
     // Cargo-home selection is process-wide; isolate it from parallel tests.
-    let home = ScratchDir::new("motor-tip-cargo-home");
+    let home = ScratchDir::new("motor-dependencies-cargo-home");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -138,7 +137,7 @@ fn isolated_tip_cargo_home(test: &str) -> bool {
         .unwrap();
     assert!(
         output.status.success(),
-        "tip dependency job failed:\n{}\n{}",
+        "dependency job failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -162,75 +161,44 @@ fn commit_all(path: &Path, message: &str) -> String {
     git(path, &["rev-parse", "HEAD"])
 }
 
-fn tip_cargo_home() -> PathBuf {
+fn own_cargo_home() -> PathBuf {
     PathBuf::from(std::env::var_os("CARGO_HOME").unwrap())
 }
 
-const TIP_URL: &str = "https://example.invalid/commons.git";
+const COMMONS_URL: &str = "https://example.invalid/commons.git";
 
-async fn tip_dependency_fixture(cache_tip: bool) -> (Fixture, String, String) {
+/// The default branch locks another commit, which is on neither this computer nor
+/// the runner. A worktree's job needs only the commit that its own lockfile names.
+#[tokio::test]
+async fn cached_dependency_is_offered_without_changing_snapshot() {
+    if isolated_cargo_home("cached_dependency_is_offered_without_changing_snapshot") {
+        return;
+    }
+    use super::recovery::{collect, terminal};
     let f = Fixture::new(Cut::None, 28).await;
     let dependency = f.scratch.join("dependency");
     fs::create_dir(&dependency).unwrap();
     git(&dependency, &["init"]);
-    fs::write(dependency.join("source"), "revision A\n").unwrap();
-    let a = commit_all(&dependency, "dependency A");
-    let cache = tip_cargo_home().join("git/db/commons-test");
-    fs::create_dir_all(&cache).unwrap();
-    git(&cache, &["init", "--bare"]);
+    fs::write(dependency.join("source"), "dependency\n").unwrap();
+    let commit = commit_all(&dependency, "dependency");
+    let cache = own_cargo_home().join("git/db/commons-test");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
     git(
-        &cache,
-        &[
-            "fetch",
-            dependency.to_str().unwrap(),
-            &format!("{a}:refs/heads/cached"),
-        ],
+        &dependency,
+        &["clone", "--bare", ".", cache.to_str().unwrap()],
     );
-    fs::write(dependency.join("source"), "revision B\n").unwrap();
-    let b = commit_all(&dependency, "dependency B");
-    if cache_tip {
-        git(
-            &cache,
-            &[
-                "fetch",
-                dependency.to_str().unwrap(),
-                &format!("{b}:refs/heads/cached"),
-            ],
-        );
+    let missing = "b".repeat(40);
+    for (checkout, locked) in [(&f.main, &missing), (&f.key, &commit)] {
+        fs::write(
+            checkout.join("Cargo.lock"),
+            lock(&[format!("git+{COMMONS_URL}#{locked}")]),
+        )
+        .unwrap();
+        commit_all(checkout, "lock");
     }
-    git(&f.main, &["branch", "-M", "main"]);
-    fs::write(
-        f.main.join("Cargo.lock"),
-        lock(&[format!("git+{TIP_URL}#{b}")]),
-    )
-    .unwrap();
-    commit_all(&f.main, "default branch locks B");
-    let origin = f.scratch.join("origin.git");
-    git(&f.main, &["clone", "--bare", ".", origin.to_str().unwrap()]);
-    git(
-        &f.main,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
-    fs::write(
-        f.key.join("Cargo.lock"),
-        lock(&[format!("git+{TIP_URL}#{a}")]),
-    )
-    .unwrap();
-    commit_all(&f.key, "worktree locks A");
-    (f, a, b)
-}
-
-#[tokio::test]
-async fn cached_tip_dependency_is_offered_without_changing_snapshot() {
-    if isolated_tip_cargo_home("cached_tip_dependency_is_offered_without_changing_snapshot") {
-        return;
-    }
-    use super::recovery::{collect, terminal};
-    let (f, a, b) = tip_dependency_fixture(true).await;
     let snapshot = git(&f.key, &["rev-parse", "HEAD"]);
     let tree = git(&f.key, &["rev-parse", "HEAD^{tree}"]);
-    let tip = git(&f.main, &["rev-parse", "HEAD"]);
-    let cache_before = bytes(&tip_cargo_home());
+    let cache_before = bytes(&own_cargo_home());
     let motor = f.motor();
     for cold in [true, false] {
         f.proxy.frames.lock().unwrap().clear();
@@ -246,43 +214,36 @@ async fn cached_tip_dependency_is_offered_without_changing_snapshot() {
             .unwrap();
         assert_eq!(run.snapshot_commit, snapshot);
         assert_eq!(run.tree_hash, tree);
-        assert_eq!(run.integration_tip, tip);
-        assert_eq!(run.git_dependencies.len(), 2, "tip-only B was not offered");
-        for commit in [&a, &b] {
-            let dependency = run
-                .git_dependencies
-                .iter()
-                .find(|dependency| {
-                    dependency.url == TIP_URL && dependency.commits == [commit.clone()]
-                })
-                .expect("locked commit offered");
-            assert_eq!(dependency.bundle.is_some(), cold);
-            if let Some(bundle) = &dependency.bundle {
-                assert_eq!(bundle.repository, TIP_URL);
-                assert!(bundle.length > 0);
-                assert!(frames.iter().any(|frame| matches!(frame, Frame::BundleChunk { index, .. } if *index == bundle.index)));
-            }
+        assert_eq!(run.git_dependencies.len(), 1);
+        let dependency = &run.git_dependencies[0];
+        assert_eq!(dependency.url, COMMONS_URL);
+        assert_eq!(dependency.commits, std::slice::from_ref(&commit));
+        assert_eq!(dependency.bundle.is_some(), cold);
+        if let Some(bundle) = &dependency.bundle {
+            assert_eq!(bundle.repository, COMMONS_URL);
+            assert!(bundle.length > 0);
+            assert!(frames.iter().any(
+                |frame| matches!(frame, Frame::BundleChunk { index, .. } if *index == bundle.index)
+            ));
         }
         if cold {
-            assert_eq!(bytes(&tip_cargo_home()), cache_before);
+            assert_eq!(bytes(&own_cargo_home()), cache_before);
             // The caller must find the required commit locally before asking
             // the runner. Supply it from ck-motor's cache instead of Cargo's.
-            let cargo = tip_cargo_home().join("git/db/commons-test");
-            seed_motor_cache(&f, TIP_URL, &cargo);
-            fs::remove_dir_all(cargo).unwrap();
+            seed_motor_cache(&f, COMMONS_URL, &cache);
+            fs::remove_dir_all(&cache).unwrap();
         }
     }
-    assert!(snapshot::cached_commit(&tip_cargo_home(), TIP_URL, &b).is_none());
     assert_eq!(git(&f.key, &["rev-parse", "HEAD"]), snapshot);
     assert_eq!(
         fs::read_to_string(f.key.join("Cargo.lock")).unwrap(),
-        lock(&[format!("git+{TIP_URL}#{a}")])
+        lock(&[format!("git+{COMMONS_URL}#{commit}")])
     );
 }
 
 #[tokio::test]
 async fn next_locked_commit_uploads_only_what_the_runner_lacks() {
-    if isolated_tip_cargo_home("next_locked_commit_uploads_only_what_the_runner_lacks") {
+    if isolated_cargo_home("next_locked_commit_uploads_only_what_the_runner_lacks") {
         return;
     }
     use super::recovery::{collect, terminal};
@@ -301,7 +262,7 @@ async fn next_locked_commit_uploads_only_what_the_runner_lacks() {
     let held = commit_all(&dependency, "held");
     fs::write(dependency.join("source"), "next\n").unwrap();
     let next = commit_all(&dependency, "next");
-    let cache = tip_cargo_home().join("git/db/commons-test");
+    let cache = own_cargo_home().join("git/db/commons-test");
     fs::create_dir_all(cache.parent().unwrap()).unwrap();
     git(
         &dependency,
@@ -312,7 +273,7 @@ async fn next_locked_commit_uploads_only_what_the_runner_lacks() {
     for commit in [&held, &next, &oldest] {
         fs::write(
             f.key.join("Cargo.lock"),
-            lock(&[format!("git+{TIP_URL}#{commit}")]),
+            lock(&[format!("git+{COMMONS_URL}#{commit}")]),
         )
         .unwrap();
         commit_all(&f.key, "lock");
@@ -339,68 +300,6 @@ async fn next_locked_commit_uploads_only_what_the_runner_lacks() {
         matches!(lengths[..], [Some(full), Some(delta), None] if full > large && delta < large / 20),
         "{large} bytes of history: {lengths:?}"
     );
-}
-
-#[tokio::test]
-async fn missing_tip_only_dependency_does_not_block_job() {
-    if isolated_tip_cargo_home("missing_tip_only_dependency_does_not_block_job") {
-        return;
-    }
-    use super::recovery::{collect, terminal};
-    let (f, a, b) = tip_dependency_fixture(false).await;
-    // A new URL at the tip must participate in Have even when it cannot be
-    // supplied. The required snapshot URL still carries only its cached A.
-    let extra_url = "https://example.invalid/new-tip-dependency.git";
-    let unsupported = "file:///unavailable-tip-dependency";
-    fs::write(
-        f.main.join("Cargo.lock"),
-        lock(&[
-            format!("git+{TIP_URL}#{b}"),
-            format!("git+{extra_url}#{b}"),
-            format!("git+{unsupported}#{b}"),
-        ]),
-    )
-    .unwrap();
-    commit_all(&f.main, "default branch adds dependency URL");
-    git(
-        &f.scratch.join("origin.git"),
-        &[
-            "fetch",
-            f.main.to_str().unwrap(),
-            "refs/heads/main:refs/heads/main",
-        ],
-    );
-    let snapshots = Snapshots::build(
-        &f.config,
-        f.key.to_str().unwrap(),
-        f.main.to_str().unwrap(),
-        &[],
-        &f.scratch.join("spool"),
-        Uuid::now_v7(),
-        None,
-        &crate::storage::Storage::open(&f.scratch.join("capture-store")).unwrap(),
-    )
-    .unwrap_or_else(|_| panic!("snapshot failed"));
-    assert!(snapshots.git_dependencies[TIP_URL].contains(&b));
-    assert!(snapshots.git_dependencies.contains_key(extra_url));
-    assert!(!snapshots.git_dependencies.contains_key(unsupported));
-    assert!(snapshot::cached_commit(&tip_cargo_home(), TIP_URL, &b).is_none());
-    let motor = f.motor();
-    let records = collect(motor.run(f.request("true")).unwrap()).await;
-    assert_eq!(terminal(&records).outcome, Outcome::Exit { code: 0 });
-    let frames = f.proxy.frames.lock().unwrap();
-    assert!(frames.iter().any(|frame| matches!(frame, Frame::Have { git_dependencies, .. } if git_dependencies.contains(&TIP_URL.into()) && git_dependencies.contains(&extra_url.into()))));
-    let run = frames
-        .iter()
-        .find_map(|frame| match frame {
-            Frame::Run(run) => Some(run),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(run.git_dependencies.len(), 1);
-    assert_eq!(run.git_dependencies[0].url, TIP_URL);
-    assert_eq!(run.git_dependencies[0].commits, vec![a]);
-    assert!(run.git_dependencies[0].bundle.is_some());
 }
 
 #[test]
@@ -458,7 +357,6 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
     let mut upload = vec![];
     let deps = snapshot::dependency_bundles(
         &sources,
-        &BTreeSet::new(),
         Some(&held),
         false,
         &home,
@@ -499,7 +397,6 @@ fn cache_lookup_bundle_is_complete_single_ref_and_cache_byte_identical() {
     }];
     assert!(snapshot::dependency_bundles(
         &sources,
-        &BTreeSet::new(),
         Some(&held),
         false,
         &home,
@@ -600,7 +497,6 @@ fn old_runner_without_capability_receives_no_dependency_chunks() {
     let mut upload = vec![];
     assert!(snapshot::dependency_bundles(
         &sources,
-        &BTreeSet::new(),
         None,
         false,
         &home,
@@ -616,7 +512,6 @@ fn old_runner_without_capability_receives_no_dependency_chunks() {
     assert_eq!(
         snapshot::dependency_bundles(
             &sources,
-            &BTreeSet::new(),
             Some(&[]),
             false,
             &home,

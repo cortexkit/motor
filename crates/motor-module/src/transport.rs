@@ -83,10 +83,6 @@ pub(crate) struct Channel {
     /// The runner's Hello advertised Git dependency bundles with prerequisites.
     pub dependency_deltas: bool,
     pub platforms: Vec<String>,
-    /// This client's Hello advertised default-branch tips, so a Run on this
-    /// channel carries the resolved integration tip and the runner may fill
-    /// its cache from it. Boat never gets them: it only reads the cache.
-    pub fill_tips: bool,
     tx: mpsc::Sender<WriteRequest>,
     rx: mpsc::Receiver<io::Result<Incoming>>,
     pending: VecDeque<io::Result<Incoming>>,
@@ -275,12 +271,7 @@ impl Channel {
     /// Exchange hello once on a TLS connection already authenticated by its lease.
     /// Preserve explicit host refusals before starting the generic frame reader;
     /// retryable transport failures need a fresh lease, never SSH's retry loop.
-    /// `fill_tips` offers default-branch tips. Only a runner that fills its own
-    /// cache from them accepts the offer in its reply; no per-job VM does.
-    pub(crate) async fn from_hosted(
-        mut pipe: Box<dyn Duplex>,
-        fill_tips: bool,
-    ) -> io::Result<Self> {
+    pub(crate) async fn from_hosted(mut pipe: Box<dyn Duplex>) -> io::Result<Self> {
         write_frame_async(
             &mut pipe,
             &Frame::Hello {
@@ -293,7 +284,7 @@ impl Channel {
                 dependency_deltas: false,
                 protocol_version: PROTOCOL_VERSION,
                 started: true,
-                default_branch_tip: fill_tips,
+                default_branch_tip: false,
                 gate_jobs: true,
                 platforms: Vec::new(),
             },
@@ -328,7 +319,6 @@ impl Channel {
                     return_chunked,
                     return_chunked_max_bytes,
                     sibling_paths,
-                    default_branch_tip,
                     dependency_deltas,
                     ..
                 } => {
@@ -341,7 +331,6 @@ impl Channel {
                         .unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
                     channel.sibling_paths = sibling_paths;
                     channel.dependency_deltas = dependency_deltas;
-                    channel.fill_tips = fill_tips && default_branch_tip;
                     channel.enable_heartbeats();
                     return Ok(channel);
                 }
@@ -412,7 +401,7 @@ impl Channel {
                     channel
                         .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, dependency_deltas: false, protocol_version: PROTOCOL_VERSION,
                         started: true,
-                        default_branch_tip: true,
+                        default_branch_tip: false,
                         gate_jobs: true,
                         platforms: Vec::new(), })
                         .await
@@ -434,7 +423,6 @@ impl Channel {
                             channel.return_chunked_max_bytes = return_chunked_max_bytes.unwrap_or(motor_protocol::RETURN_CHUNKED_MAX_BYTES_CAP);
                             channel.sibling_paths = sibling_paths;
                             channel.dependency_deltas = dependency_deltas;
-                            channel.fill_tips = true;
                             channel.enable_heartbeats();
                             tracing::info!(job_or_workspace_id = %id, elapsed_ms = started.elapsed().as_millis() as u64, "runner handshake complete");
                             Ok(channel)
@@ -603,7 +591,6 @@ impl Channel {
             sibling_paths: false,
             dependency_deltas: false,
             platforms: Vec::new(),
-            fill_tips: false,
             tx,
             rx,
             pending: VecDeque::new(),
@@ -705,28 +692,26 @@ mod hello_tests {
         }
     }
 
-    /// Boat only reads the cache, so its Hello offers no default-branch tips;
-    /// a registered host's tenant runner fills its own cache, so its Hello
-    /// offers them. A runner there that doesn't fill declines the offer.
     #[tokio::test]
-    async fn hosted_hello_advertises_fill_support_only_to_registered_host_tenants() {
-        for (fill_tips, runner_fills) in [(false, true), (true, false), (true, true)] {
+    async fn hosted_hello_offers_no_default_branch_tip_and_keeps_the_runners_capabilities() {
+        for capable in [false, true] {
             let (client, mut peer) = tokio::io::duplex(4096);
             let server = async {
                 let hello = read_frame_async(&mut peer).await.unwrap().unwrap();
-                assert!(
-                    matches!(
-                        hello,
-                        Frame::Hello { default_branch_tip, .. } if default_branch_tip == fill_tips
-                    ),
-                    "{fill_tips}"
-                );
+                assert!(matches!(
+                    hello,
+                    Frame::Hello {
+                        default_branch_tip: false,
+                        gate_jobs: true,
+                        ..
+                    }
+                ));
                 write_frame_async(
                     &mut peer,
                     &Frame::Hello {
                         protocol_version: PROTOCOL_VERSION,
                         started: true,
-                        default_branch_tip: runner_fills,
+                        default_branch_tip: capable,
                         gate_jobs: true,
                         return_paths: false,
                         return_chunked_max_bytes: None,
@@ -734,24 +719,22 @@ mod hello_tests {
                         return_chunked: false,
                         queue_move: false,
                         sibling_paths: true,
-                        dependency_deltas: fill_tips,
+                        dependency_deltas: capable,
                         platforms: vec!["linux".into()],
                     },
                 )
                 .await
                 .unwrap();
             };
-            let (channel, ()) =
-                tokio::join!(Channel::from_hosted(Box::new(client), fill_tips), server);
+            let (channel, ()) = tokio::join!(Channel::from_hosted(Box::new(client)), server);
             let channel = channel.unwrap();
             assert!(channel.sibling_paths);
-            assert_eq!(channel.dependency_deltas, fill_tips);
-            assert_eq!(channel.fill_tips, fill_tips && runner_fills);
+            assert_eq!(channel.dependency_deltas, capable);
         }
     }
 
     #[tokio::test]
-    async fn hello_advertises_default_branch_tip_on_the_wire() {
+    async fn hello_leaves_out_default_branch_tip_on_the_wire() {
         let (client, mut peer) = tokio::io::duplex(4096);
         let connector = OneConnection(StdMutex::new(Some(client)));
         let read_hello = async {
@@ -759,14 +742,10 @@ mod hello_tests {
             peer.read_exact(&mut header).await.unwrap();
             let mut payload = vec![0; u32::from_be_bytes(header) as usize];
             peer.read_exact(&mut payload).await.unwrap();
-            assert!(matches!(
-                serde_json::from_slice::<Frame>(&payload).unwrap(),
-                Frame::Hello {
-                    default_branch_tip: true,
-                    gate_jobs: true,
-                    ..
-                }
-            ));
+            let hello: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(hello["type"], "hello");
+            assert_eq!(hello["gate_jobs"], true);
+            assert!(hello.get("default_branch_tip").is_none(), "{hello}");
             write_active(
                 &mut peer,
                 &Frame::Hello {

@@ -31,17 +31,8 @@ async fn upload_with_checkpoints(
     let id = Uuid::now_v7();
     motor.storage.create(id, budget, None, None, false).unwrap();
     let path = repo.to_str().unwrap();
-    let snapshots = Snapshots::build(
-        &motor.config,
-        path,
-        path,
-        &[],
-        scratch.path(),
-        id,
-        None,
-        &motor.storage,
-    )
-    .unwrap();
+    let snapshots =
+        Snapshots::build(&motor.config, path, path, &[], scratch.path(), id, None).unwrap();
     // Use the production upload loop and 64 MiB cap, not a large-frame writer
     // shortcut. Sparse zero bytes keep the fixture independent of Git compression.
     let length = motor_host::jobs::SPOOL_LIMIT + 65536;
@@ -167,7 +158,7 @@ async fn upload_with_checkpoints(
         .await
         .unwrap();
     });
-    let mut channel = Channel::from_hosted(Box::new(client), false).await.unwrap();
+    let mut channel = Channel::from_hosted(Box::new(client)).await.unwrap();
     channel.send(Frame::Run(run)).await.unwrap();
     assert!(matches!(
         channel.next().await.unwrap(),

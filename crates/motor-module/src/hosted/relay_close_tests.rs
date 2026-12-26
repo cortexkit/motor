@@ -354,9 +354,7 @@ async fn accepted_hosted_job_queued_past_read_inactivity_keeps_heartbeats_and_de
     )
     .await
     .unwrap();
-    let mut first = Channel::from_hosted(Box::new(first_pipe), false)
-        .await
-        .unwrap();
+    let mut first = Channel::from_hosted(Box::new(first_pipe)).await.unwrap();
     let (unlock, unlock_rx) = std::sync::mpsc::channel();
     let release = ReleaseQueuedJob {
         unlock,

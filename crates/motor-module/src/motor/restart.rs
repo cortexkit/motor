@@ -491,7 +491,6 @@ mod tests {
             &motor.spool_root,
             id,
             None,
-            &motor.storage,
         )
         .unwrap();
         motor

@@ -44,17 +44,8 @@ async fn post_connect_refusals_and_admission_failure_log_the_cause() {
         motor.storage.hosted_route(id, h.route.clone()).unwrap();
         let path = repo.to_str().unwrap();
         let request = RunRequest::new(path, path, path, "true").with_timeout(30);
-        let snapshots = Snapshots::build(
-            &motor.config,
-            path,
-            path,
-            &[],
-            scratch.path(),
-            id,
-            None,
-            &motor.storage,
-        )
-        .unwrap();
+        let snapshots =
+            Snapshots::build(&motor.config, path, path, &[], scratch.path(), id, None).unwrap();
         if fault == "bundles" {
             std::fs::remove_dir_all(&snapshots.spool.0).unwrap();
         }
@@ -129,7 +120,7 @@ fn hosted_motor(scratch: &Path) -> (Motor, Uuid) {
 
 async fn connected_channel() -> (Channel, tokio::io::DuplexStream) {
     let (client, mut peer) = tokio::io::duplex(65536);
-    let (channel, peer) = tokio::join!(Channel::from_hosted(Box::new(client), false), async move {
+    let (channel, peer) = tokio::join!(Channel::from_hosted(Box::new(client)), async move {
         assert!(matches!(
             read_frame_async(&mut peer).await.unwrap(),
             Some(Frame::Hello { .. })

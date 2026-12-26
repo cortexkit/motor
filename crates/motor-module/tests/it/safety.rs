@@ -146,12 +146,11 @@ async fn failed_bundle_deletes_temporary_refs_and_ignored_files_never_transfer()
         &f.scratch.join("spool"),
         id,
         None,
-        &crate::storage::Storage::open(&f.scratch.join("capture-store")).unwrap(),
     )
     .ok()
     .unwrap();
     fs::create_dir(s.spool.0.join("bundle-0")).unwrap();
-    assert!(s.bundle(id, &[], true).is_err());
+    assert!(s.bundle(id, &[]).is_err());
     assert_eq!(before, state(&f.key));
     assert!(git(&f.key, &["for-each-ref", "refs/ck-motor/"]).is_empty());
     drop(s);
@@ -1306,7 +1305,7 @@ async fn second_worktree_bytes(f: &Fixture, history: Option<&[u8]>) -> (u64, u64
     }
     let tip = git(&f.main, &["rev-parse", "HEAD"]);
     git(&f.key, &["reset", "-q", "--hard", &tip]);
-    let first_branch = commit(&f.key, "unmerged first worktree");
+    commit(&f.key, "unmerged first worktree");
     let first = collect(motor.run(f.request("true")).unwrap()).await;
     assert_eq!(terminal(&first).outcome, Outcome::Exit { code: 0 });
     // Drop the first workspace on the runner so its snapshot is not kept for reuse.
@@ -1325,7 +1324,7 @@ async fn second_worktree_bytes(f: &Fixture, history: Option<&[u8]>) -> (u64, u64
     let mut text = fs::read(&changed).unwrap();
     text.extend_from_slice(b"\none changed line\n");
     fs::write(&changed, text).unwrap();
-    let next_tip = commit(&f.main, "one changed file");
+    commit(&f.main, "one changed file");
     let next = f.key.parent().unwrap().join("b");
     git(
         &f.main,
@@ -1338,7 +1337,7 @@ async fn second_worktree_bytes(f: &Fixture, history: Option<&[u8]>) -> (u64, u64
             next.to_str().unwrap(),
         ],
     );
-    let second_branch = commit(&next, "unmerged second worktree");
+    commit(&next, "unmerged second worktree");
     let request: RunRequest = serde_json::from_value(serde_json::json!({
         "workspace_key": next, "repository_root": f.main, "cwd": next,
         "command": "true", "env": {}, "siblings": [f.sibling], "queue_wait_limit_s": 900
@@ -1346,29 +1345,16 @@ async fn second_worktree_bytes(f: &Fixture, history: Option<&[u8]>) -> (u64, u64
     .unwrap();
     let second = collect(motor.run(request).unwrap()).await;
     assert_eq!(terminal(&second).outcome, Outcome::Exit { code: 0 });
-    assert!(
-        f.jobs()
-            .iter()
-            .filter(|job| job["base"] == true)
-            .all(|job| {
-                let commit = job["request"]["snapshot_commit"].as_str().unwrap();
-                (commit == tip || commit == next_tip)
-                    && commit != first_branch
-                    && commit != second_branch
-            }),
-        "current clients must fill only from local default tips, never unmerged worktree commits"
-    );
     (
         terminal(&first).bundle_bytes,
         terminal(&second).bundle_bytes,
     )
 }
 
-/// The second job's candidates (its worktree HEAD, snapshot and the new main
-/// tip) are all commits the runner has never seen, and the first workspace's
-/// snapshot was dropped with it. The runner pins integration tips independently
-/// of cache fills and must still report the retained tip, so the second transfer
-/// carries the one change instead of the whole history again.
+/// The runner has never seen the second job's worktree HEAD or the new commit on
+/// main, and the first workspace is gone. The first job's record still keeps its
+/// snapshot, and the runner must report the history both share, so the second
+/// transfer carries the one change instead of the whole history again.
 #[tokio::test]
 async fn second_worktree_after_main_moves_sends_only_the_change() {
     use rand::{rngs::StdRng, RngCore, SeedableRng};

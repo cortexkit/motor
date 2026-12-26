@@ -1535,7 +1535,6 @@ impl Motor {
             let network = request.network == Some(Network::Outbound);
             let git_dependency_cache = self.git_dependency_cache.clone();
             let dependency_deltas = channel.dependency_deltas;
-            let fill_tip = !hosted || channel.fill_tips;
             let bundles = tokio::task::spawn_blocking(move || {
                 transfer_snapshots.transfer_bundles(
                     id,
@@ -1544,7 +1543,6 @@ impl Motor {
                     dependency_deltas,
                     &git_dependency_cache,
                     network,
-                    fill_tip,
                 )
             })
             .await
@@ -1639,12 +1637,8 @@ impl Motor {
                 } else {
                     hash
                 },
-                // The fill tip goes only to a runner that fills its own cache.
-                integration_tip: if fill_tip {
-                    snapshots.main.tip.clone().unwrap_or_default()
-                } else {
-                    String::new()
-                },
+                // The wire requires this field, but no runner needs a tip.
+                integration_tip: String::new(),
                 siblings: snapshots.sibling_frames(),
                 bundles: bundles.clone(),
                 git_dependencies,

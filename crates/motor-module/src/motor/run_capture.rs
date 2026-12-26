@@ -45,7 +45,6 @@ impl Motor {
         let config = self.config.clone();
         let r = request.clone();
         let parent = self.spool_root.clone();
-        let storage = self.storage.clone();
         let cache = self.git_dependency_cache.clone();
         let cwd = relative_cwd.clone();
         let snapshots = tokio::task::spawn_blocking(move || {
@@ -62,7 +61,6 @@ impl Motor {
                     &parent,
                     id,
                     None,
-                    &storage,
                     &r.ignored_files,
                 )
                 .and_then(|snapshots| {

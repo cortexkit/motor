@@ -132,17 +132,7 @@ async fn hosted_runner_refusals_preserve_typed_code_reason_and_detail() {
             motor.storage.hosted_route(id, h.route.clone()).unwrap();
             let path = repo.to_str().unwrap();
             let snapshots = Arc::new(
-                Snapshots::build(
-                    &motor.config,
-                    path,
-                    path,
-                    &[],
-                    root.path(),
-                    id,
-                    None,
-                    &motor.storage,
-                )
-                .unwrap(),
+                Snapshots::build(&motor.config, path, path, &[], root.path(), id, None).unwrap(),
             );
             let tree_hash = snapshots.main.tree_hash.clone();
             let (tx, mut records) = mpsc::channel(32);

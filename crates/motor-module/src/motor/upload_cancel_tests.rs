@@ -345,17 +345,7 @@ async fn queued_upload(length: u64) -> (QueuedUpload, Motor, Channel, Accepted) 
         .unwrap();
     let repo = super::queue_tests::fixture_repo(scratch.path());
     let path = repo.to_str().unwrap();
-    let snapshots = Snapshots::build(
-        &config,
-        path,
-        path,
-        &[],
-        scratch.path(),
-        id,
-        None,
-        &motor.storage,
-    )
-    .unwrap();
+    let snapshots = Snapshots::build(&config, path, path, &[], scratch.path(), id, None).unwrap();
     std::fs::create_dir_all(&snapshots.spool.0).unwrap();
     std::fs::File::create(snapshots.spool.0.join("bundle-0"))
         .unwrap()
@@ -372,7 +362,7 @@ async fn queued_upload(length: u64) -> (QueuedUpload, Motor, Channel, Accepted) 
         "siblings":[],"bundles":[bundle],
     }))
     .unwrap();
-    let mut channel = Channel::from_hosted(connector.connect(id).await.unwrap(), false)
+    let mut channel = Channel::from_hosted(connector.connect(id).await.unwrap())
         .await
         .unwrap();
     motor.storage.run_sent(id, true).unwrap();

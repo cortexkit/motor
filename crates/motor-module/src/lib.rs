@@ -7,7 +7,6 @@ mod caller_paths;
 mod child_process;
 pub mod cli;
 mod config;
-mod default_tip;
 mod diagnostics;
 #[doc(hidden)]
 pub mod doctor;
