@@ -1,4 +1,5 @@
 use super::{fs::Dir, Control, Trees};
+use crate::javascript::{is_workspace_member, package_workspaces};
 use crate::storage::invalid;
 use motor_protocol::GitDependency;
 use std::{
@@ -35,17 +36,8 @@ fn local_directory(
             "absolute or invalid local dependency: {source}"
         )));
     }
-    let mut resolved = base.to_path_buf();
-    for c in Path::new(source).components() {
-        match c {
-            Component::Normal(n) => resolved.push(n),
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::CurDir => {}
-            _ => return Err(invalid(format!("invalid local dependency: {source}"))),
-        }
-    }
+    let resolved = lexical(source, base)
+        .ok_or_else(|| invalid(format!("invalid local dependency: {source}")))?;
     if !roots.iter().any(|root| resolved.starts_with(root)) {
         return Err(invalid(format!("out-of-tree local dependency: {source}")));
     }
@@ -56,6 +48,21 @@ fn local_directory(
         }
     }
     Ok(resolved)
+}
+/// `source` relative to `base`, without looking at the disk.
+fn lexical(source: &str, base: &Path) -> Option<PathBuf> {
+    let mut resolved = base.to_path_buf();
+    for c in Path::new(source).components() {
+        match c {
+            Component::Normal(n) => resolved.push(n),
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(resolved)
 }
 fn cargo(value: &toml::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
     if let Some(workspace) = value
@@ -150,14 +157,15 @@ fn lock(text: &str) -> io::Result<()> {
     }
     Ok(())
 }
-fn npm(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
+/// Checks a package source. Returns the folder a local source names.
+fn npm(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<Option<PathBuf>> {
     if let Some(relative) = source
         .strip_prefix("file:")
         .or_else(|| source.strip_prefix("link:"))
     {
-        local(relative, base, roots)
-            .map_err(|e| invalid(format!("package source {source}: {e}")))?;
-        return Ok(());
+        return local(relative, base, roots)
+            .map(Some)
+            .map_err(|e| invalid(format!("package source {source}: {e}")));
     }
     if let Some(relative) = source.strip_prefix("workspace:") {
         if matches!(relative, "*" | "^" | "~")
@@ -165,10 +173,9 @@ fn npm(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
                 .bytes()
                 .all(|c| c.is_ascii_digit() || b".^~*>=<| -".contains(&c))
         {
-            return Ok(());
+            return Ok(None);
         }
-        local(relative, base, roots)?;
-        return Ok(());
+        return local(relative, base, roots).map(Some);
     }
     // An npm alias (`npm:<name>@<range>`) also parses as a URL with an `npm`
     // scheme, so it is checked as a registry range below, not as a URL.
@@ -184,7 +191,7 @@ fn npm(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
                 Some("registry.npmjs.org" | "registry.yarnpkg.com" | "codeload.github.com")
             ) || (url.host_str() == Some("github.com") && url.path().contains("/archive/")))
         {
-            return Ok(());
+            return Ok(None);
         }
         return Err(invalid(format!("unsupported package dependency: {source}")));
     }
@@ -196,11 +203,14 @@ fn npm(source: &str, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
         && (!range.contains('/') || source.starts_with("npm:"))
         && !range.starts_with('.')
     {
-        return Ok(());
+        return Ok(None);
     }
     Err(invalid(format!("unsupported package dependency: {source}")))
 }
-fn package(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
+/// Checks the sources a `package.json` names. Returns the folders of its local
+/// dependencies.
+fn package(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut locals = Vec::new();
     if let Some(workspaces) = value.get("workspaces") {
         let entries = workspaces
             .as_array()
@@ -231,12 +241,29 @@ fn package(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Res
     ] {
         if let Some(deps) = value.get(key).and_then(serde_json::Value::as_object) {
             for (name, version) in deps {
-                npm_values(version, base, roots)
+                npm_values(version, base, roots, &mut locals)
                     .map_err(|e| invalid(format!("package {name}: {e}")))?;
             }
         }
     }
-    Ok(())
+    // Bun reads catalogs beside or inside `workspaces`.
+    for holder in [Some(value), value.get("workspaces")].into_iter().flatten() {
+        for key in ["catalog", "catalogs"] {
+            if let Some(catalog) = holder.get(key) {
+                npm_values(catalog, base, roots, &mut locals)
+                    .map_err(|e| invalid(format!("package {key}: {e}")))?;
+            }
+        }
+    }
+    Ok(locals)
+}
+/// `catalog:` and `catalog:<name>` point to a version in the project's own
+/// catalogs, which `package` checks where they are defined.
+fn catalog_reference(source: &str) -> bool {
+    source.strip_prefix("catalog:").is_some_and(|name| {
+        name.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"@/._-".contains(&c))
+    })
 }
 fn workspace_path(
     source: &str,
@@ -261,12 +288,21 @@ fn workspace_path(
         .map_err(|e| invalid(format!("workspace {source}: {e}")))?;
     Ok(())
 }
-fn npm_values(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
+fn npm_values(
+    value: &serde_json::Value,
+    base: &Path,
+    roots: &[PathBuf],
+    locals: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     match value {
-        serde_json::Value::String(s) => npm(s, base, roots),
+        serde_json::Value::String(s) if catalog_reference(s) => Ok(()),
+        serde_json::Value::String(s) => {
+            locals.extend(npm(s, base, roots)?);
+            Ok(())
+        }
         serde_json::Value::Object(o) => {
             for v in o.values() {
-                npm_values(v, base, roots)?;
+                npm_values(v, base, roots, locals)?;
             }
             Ok(())
         }
@@ -331,7 +367,10 @@ fn bun_json(text: &str) -> io::Result<serde_json::Value> {
     }
     serde_json::from_slice(&bytes).map_err(invalid)
 }
-fn bun(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<()> {
+/// Checks the sources in a `bun.lock`. Returns the folders of the workspace
+/// members and local packages it names.
+fn bun(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut locals = Vec::new();
     if let Some(workspaces) = value
         .get("workspaces")
         .and_then(serde_json::Value::as_object)
@@ -342,7 +381,8 @@ fn bun(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<
             } else {
                 local(path, base, roots)?
             };
-            package(workspace, &base, roots)?;
+            locals.extend(package(workspace, &base, roots)?);
+            locals.push(base);
         }
     }
     if let Some(packages) = value.get("packages").and_then(serde_json::Value::as_object) {
@@ -359,20 +399,23 @@ fn bun(value: &serde_json::Value, base: &Path, roots: &[PathBuf]) -> io::Result<
                 .unwrap_or(spec)
                 .split_once('@')
                 .map_or(spec, |(_, version)| version);
-            npm(source, base, roots).map_err(|e| invalid(format!("locked package {name}: {e}")))?;
+            locals.extend(
+                npm(source, base, roots)
+                    .map_err(|e| invalid(format!("locked package {name}: {e}")))?,
+            );
             for metadata in tuple.iter().filter(|v| v.is_object()) {
-                package(metadata, base, roots)?;
+                locals.extend(package(metadata, base, roots)?);
             }
             if let Some(resolved) = tuple
                 .get(1)
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                npm(resolved, base, roots)?;
+                locals.extend(npm(resolved, base, roots)?);
             }
         }
     }
-    Ok(())
+    Ok(locals)
 }
 /// The patch files an installation root's `package.json` and `bun.lock` name in
 /// `patchedDependencies`, as plain paths below that root. Any other path is left
@@ -422,84 +465,270 @@ pub(super) const MAX_NESTED_CARGO_FETCHES: usize = 16;
 pub(super) struct Validated {
     pub(super) routes: BTreeMap<String, PathBuf>,
     pub(super) nested_cargo: Vec<PathBuf>,
+    /// Nested Cargo projects left out because a manifest they need can't be
+    /// parsed.
+    pub(super) nested_unreadable: Vec<PathBuf>,
     pub(super) nested_limit_reached: bool,
 }
 
+/// The manifests in the staged inputs, by folder. One that doesn't parse, such
+/// as a template with placeholders, matters only when the build reads it.
+#[derive(Default)]
+struct Manifests {
+    cargo: BTreeMap<PathBuf, Result<toml::Value, String>>,
+    package: BTreeMap<PathBuf, Result<serde_json::Value, String>>,
+}
+
+fn parse<T, E: std::fmt::Display>(
+    text: io::Result<String>,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> io::Result<Result<T, String>> {
+    match text {
+        Ok(text) => Ok(parse(&text).map_err(|error| error.to_string())),
+        // The file is not UTF-8.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(Err(error.to_string())),
+        Err(error) => Err(error),
+    }
+}
+
+/// The folders whose manifests Cargo can read because of this one: every path
+/// it names, the members of the workspace it declares, and the enclosing
+/// workspace it can inherit from.
+fn cargo_neighbours(
+    value: &toml::Value,
+    base: &Path,
+    roots: &[PathBuf],
+    manifests: &Manifests,
+) -> Vec<PathBuf> {
+    fn paths(value: &toml::Value, base: &Path, found: &mut Vec<PathBuf>) {
+        if let Some(table) = value.as_table() {
+            if let Some(path) = table.get("path").and_then(toml::Value::as_str) {
+                found.extend(lexical(path, base));
+            }
+            for child in table.values() {
+                paths(child, base, found);
+            }
+        } else if let Some(array) = value.as_array() {
+            for child in array {
+                paths(child, base, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    paths(value, base, &mut found);
+    found.extend(
+        value
+            .get("package")
+            .and_then(|package| package.get("workspace"))
+            .and_then(toml::Value::as_str)
+            .and_then(|path| lexical(path, base)),
+    );
+    let Some(workspace) = value.get("workspace") else {
+        for directory in base.ancestors().skip(1) {
+            if !roots.iter().any(|root| directory.starts_with(root)) {
+                break;
+            }
+            if let Some(manifest) = manifests.cargo.get(directory) {
+                // Cargo looks no further than the first workspace, and stops
+                // at a manifest it can't parse.
+                if !matches!(manifest, Ok(manifest) if manifest.get("workspace").is_none()) {
+                    found.push(directory.to_path_buf());
+                    break;
+                }
+            }
+        }
+        return found;
+    };
+    let list = |key: &str| {
+        workspace
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+    };
+    let members: Vec<_> = list("members").chain(list("default-members")).collect();
+    // To Cargo a leading `!` is part of the name, not an exclusion.
+    let patterns: Vec<_> = members
+        .iter()
+        .map(|member| match member.strip_prefix('!') {
+            Some(rest) => format!("?{rest}"),
+            None => (*member).to_owned(),
+        })
+        .collect();
+    let below = |directory: &Path, path: &str| {
+        lexical(path, base).is_some_and(|path| directory.starts_with(path))
+    };
+    for directory in manifests.cargo.keys() {
+        // `exclude` applies to what a pattern matched, not to a named member.
+        if is_workspace_member(&patterns, base, directory)
+            && (members.iter().any(|member| below(directory, member))
+                || !list("exclude").any(|path| below(directory, path)))
+        {
+            found.push(directory.clone());
+        }
+    }
+    found
+}
+
+/// Checks every manifest Cargo can read for the project in `start`. Returns the
+/// path and error of one that doesn't parse.
+fn check_cargo(
+    start: &Path,
+    roots: &[PathBuf],
+    manifests: &Manifests,
+    control: &Control,
+) -> io::Result<Option<String>> {
+    let mut pending = vec![start.to_path_buf()];
+    let mut visited = BTreeSet::new();
+    let mut unreadable = None;
+    while let Some(directory) = pending.pop() {
+        control.check()?;
+        if !visited.insert(directory.clone()) {
+            continue;
+        }
+        match manifests.cargo.get(&directory) {
+            None => {}
+            Some(Ok(value)) => {
+                cargo(value, &directory, roots)?;
+                pending.extend(cargo_neighbours(value, &directory, roots, manifests));
+            }
+            Some(Err(error)) => {
+                unreadable = Some(format!(
+                    "{}: {error}",
+                    directory.join("Cargo.toml").display()
+                ));
+            }
+        }
+    }
+    Ok(unreadable)
+}
+
+/// Checks the lockfile and every manifest Bun can read for an install in
+/// `root`, the only folder of a checkout where the host runs it.
+fn check_javascript(
+    root: &Path,
+    roots: &[PathBuf],
+    manifests: &Manifests,
+    control: &Control,
+) -> io::Result<()> {
+    let folder = Dir::open(root, false)?;
+    if folder.contains("bun.lockb".as_ref())? {
+        return Err(invalid(format!(
+            "unsupported binary Bun lockfile: {}; convert it with `bun install --save-text-lockfile` and commit bun.lock",
+            root.join("bun.lockb").display()
+        )));
+    }
+    let mut pending = vec![root.to_path_buf()];
+    if folder.contains("bun.lock".as_ref())? {
+        pending.extend(bun(
+            &bun_json(&folder.text("bun.lock".as_ref())?)?,
+            root,
+            roots,
+        )?);
+    }
+    if let Some(Ok(manifest)) = manifests.package.get(root) {
+        let patterns = package_workspaces(manifest);
+        pending.extend(
+            manifests
+                .package
+                .keys()
+                .filter(|directory| is_workspace_member(&patterns, root, directory))
+                .cloned(),
+        );
+    }
+    let mut visited = BTreeSet::new();
+    while let Some(directory) = pending.pop() {
+        control.check()?;
+        if !visited.insert(directory.clone()) {
+            continue;
+        }
+        match manifests.package.get(&directory) {
+            None => {}
+            Some(Ok(value)) => pending.extend(package(value, &directory, roots)?),
+            Some(Err(error)) => {
+                return Err(invalid(format!(
+                    "{}: {error}",
+                    directory.join("package.json").display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks what Cargo and Bun will read on the host before either runs: the
+/// manifests of the projects they prepare, and every Cargo.lock.
 pub(super) fn validate(
     roots: &[PathBuf],
     deps: &[GitDependency],
     trees: &Trees,
     control: &Control,
 ) -> io::Result<Validated> {
-    #[allow(clippy::too_many_arguments)]
+    struct Walk<'a> {
+        deps: &'a [GitDependency],
+        trees: &'a Trees,
+        control: &'a Control,
+        manifests: Manifests,
+        routes: BTreeMap<String, PathBuf>,
+        /// Folders with their own Cargo.lock that no workspace encloses.
+        nested: Vec<PathBuf>,
+    }
     fn walk(
         dir: &Dir,
         base: &Path,
-        roots: &[PathBuf],
-        deps: &[GitDependency],
-        trees: &Trees,
-        validated: &mut Validated,
-        control: &Control,
+        found: &mut Walk<'_>,
         enclosing_workspace: bool,
     ) -> io::Result<()> {
         // Read the manifest before the subfolders, so they know whether an
         // enclosing workspace already owns them.
         let manifest_name = std::ffi::OsStr::new("Cargo.toml");
-        let manifest = if dir.contains(manifest_name)? {
-            let value =
-                toml::from_str::<toml::Value>(&dir.text(manifest_name)?).map_err(invalid)?;
-            cargo(&value, base, roots)?;
-            Some(value)
-        } else {
-            None
-        };
-        let declares_workspace = manifest
-            .as_ref()
-            .is_some_and(|manifest| manifest.get("workspace").is_some());
+        let has_manifest = dir.contains(manifest_name)?;
+        let mut declares_workspace = false;
+        if has_manifest {
+            let manifest = parse(dir.text(manifest_name), |text| {
+                toml::from_str::<toml::Value>(text)
+            })?;
+            declares_workspace = manifest
+                .as_ref()
+                .is_ok_and(|manifest| manifest.get("workspace").is_some());
+            found.manifests.cargo.insert(base.to_path_buf(), manifest);
+        }
         let mut cargo_lock = false;
         // The prep copy already drops target/ and .git/ and bounds tree depth.
         for name in dir.names()? {
-            control.check()?;
+            found.control.check()?;
             let path = base.join(&name);
             if dir.kind(&name)? == libc::S_IFDIR {
                 walk(
                     &dir.child(&name, false)?,
                     &path,
-                    roots,
-                    deps,
-                    trees,
-                    validated,
-                    control,
+                    found,
                     enclosing_workspace || declares_workspace,
                 )?;
                 continue;
             }
             match name.to_str() {
-                // Validated above, before the subfolders.
-                Some("Cargo.toml") => {}
                 Some("Cargo.lock") => {
                     let text = dir.text(&name)?;
                     lock(&text)?;
-                    let (found, missing) =
-                        trees.dependency_fetch_routes_checked(deps, &text, Some(&|| control.check()))?;
+                    let control = found.control;
+                    let (routes, missing) = found.trees.dependency_fetch_routes_checked(
+                        found.deps,
+                        &text,
+                        Some(&|| control.check()),
+                    )?;
                     if !missing.is_empty() {
                         return Err(invalid(missing.join("; ")));
                     }
-                    validated.routes.extend(found);
+                    found.routes.extend(routes);
                     cargo_lock = true;
                 }
-                Some("package.json") => package(
-                    &serde_json::from_str::<serde_json::Value>(&dir.text(&name)?)
-                        .map_err(invalid)?,
-                    base,
-                    roots,
-                )?,
-                Some("bun.lock") => bun(&bun_json(&dir.text(&name)?)?, base, roots)?,
-                Some("bun.lockb") => {
-                    return Err(invalid(format!(
-                        "unsupported binary Bun lockfile: {}; convert it with `bun install --save-text-lockfile` and commit bun.lock",
-                        path.display()
-                    )))
+                Some("package.json") => {
+                    let manifest = parse(dir.text(&name), |text| {
+                        serde_json::from_str::<serde_json::Value>(text)
+                    })?;
+                    found.manifests.package.insert(base.to_path_buf(), manifest);
                 }
                 _ => {}
             }
@@ -511,27 +740,47 @@ pub(super) fn validate(
         // its upstream lockfile, which Cargo ignores there and which can't be
         // fetched on its own.
         let own_root = declares_workspace || !enclosing_workspace;
-        if manifest.is_some() && cargo_lock && own_root && !roots.iter().any(|root| root == base) {
-            if validated.nested_cargo.len() < MAX_NESTED_CARGO_FETCHES {
-                validated.nested_cargo.push(base.to_path_buf());
-            } else {
-                validated.nested_limit_reached = true;
-            }
+        if has_manifest && cargo_lock && own_root {
+            found.nested.push(base.to_path_buf());
         }
         Ok(())
     }
-    let mut validated = Validated::default();
+    let mut found = Walk {
+        deps,
+        trees,
+        control,
+        manifests: Manifests::default(),
+        routes: BTreeMap::new(),
+        nested: Vec::new(),
+    };
     for root in roots {
-        walk(
-            &Dir::open(root, false)?,
-            root,
-            roots,
-            deps,
-            trees,
-            &mut validated,
-            control,
-            false,
-        )?;
+        walk(&Dir::open(root, false)?, root, &mut found, false)?;
+    }
+    let mut validated = Validated {
+        routes: found.routes,
+        ..Validated::default()
+    };
+    for root in roots {
+        if let Some(error) = check_cargo(root, roots, &found.manifests, control)? {
+            return Err(invalid(error));
+        }
+        check_javascript(root, roots, &found.manifests, control)?;
+    }
+    for folder in found.nested {
+        if roots.contains(&folder) {
+            continue;
+        }
+        if validated.nested_cargo.len() == MAX_NESTED_CARGO_FETCHES {
+            validated.nested_limit_reached = true;
+            break;
+        }
+        // Cargo must not read what couldn't be checked, so a project with a
+        // manifest that doesn't parse isn't fetched.
+        if check_cargo(&folder, roots, &found.manifests, control)?.is_some() {
+            validated.nested_unreadable.push(folder);
+        } else {
+            validated.nested_cargo.push(folder);
+        }
     }
     Ok(validated)
 }

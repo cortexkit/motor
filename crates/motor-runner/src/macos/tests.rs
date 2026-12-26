@@ -744,6 +744,157 @@ fn preflight_rejects_sources_before_fetch_and_never_publishes() {
 }
 
 #[test]
+fn preflight_accepts_catalogs_and_ignores_manifests_the_build_does_not_read() {
+    let mut f = Fixture::new();
+    f.staging.tools.cargo = tool(f.scratch.join("tools/cargo"), "#!/bin/sh\n");
+    f.staging.tools.bun = tool(f.scratch.join("tools/bun"), "#!/bin/sh\n");
+    for (path, text) in [
+        (
+            "package.json",
+            r#"{"workspaces":{"packages":["packages/*"],"catalog":{"react":"^19.0.0"},"catalogs":{"old":{"react":"^18.0.0"}}}}"#,
+        ),
+        (
+            "packages/app/package.json",
+            r#"{"name":"app","dependencies":{"react":"catalog:"},"devDependencies":{"react-old":"catalog:old"}}"#,
+        ),
+        (
+            "bun.lock",
+            r#"{"workspaces":{"":{},"packages/app":{"name":"app","dependencies":{"react":"catalog:"}}},"packages":{"react":["react@19.0.0","",{},"sha512-x"]}}"#,
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['crates/*']\nexclude=['crates/template']\n",
+        ),
+        ("Cargo.lock", "version=4\n"),
+        (
+            "crates/lib/Cargo.toml",
+            "[package]\nname='lib'\nversion='0.1.0'\n",
+        ),
+        ("crates/template/Cargo.toml", "name = {{crate_name}}"),
+        ("templates/web/package.json", "{{name}}"),
+        (
+            "templates/other/package.json",
+            r#"{"dependencies":{"x":"file:../../../../outside"}}"#,
+        ),
+        ("templates/other/bun.lockb", "binary"),
+    ] {
+        write(&f.source.join(path), text);
+    }
+    let prepared = f
+        .staging
+        .prepare(&f.request(), Cancellation::default())
+        .unwrap();
+    assert_eq!(prepared.warnings, "");
+}
+
+#[test]
+fn preflight_checks_every_manifest_the_build_reads() {
+    let outside = r#"{"dependencies":{"x":"file:../../../../../outside"}}"#;
+    let crate_outside =
+        "[package]\nname='x'\nversion='0.1.0'\n[dependencies]\nx={path='../../../../../outside'}\n";
+    for (files, expected) in [
+        (
+            &[
+                ("package.json", r#"{"workspaces":["packages/*"]}"#),
+                ("packages/app/package.json", outside),
+            ][..],
+            "outside",
+        ),
+        (
+            &[
+                ("package.json", r#"{"dependencies":{"a":"file:a"}}"#),
+                ("a/package.json", r#"{"dependencies":{"b":"link:../b/c"}}"#),
+                ("b/c/package.json", outside),
+            ],
+            "outside",
+        ),
+        (
+            &[("package.json", r#"{"catalog":{"x":"git+file:///private"}}"#)],
+            "git+file:///private",
+        ),
+        (
+            &[
+                ("package.json", "{}"),
+                ("bun.lock", r#"{"packages":{"x":["x@catalog:","",{},""]}}"#),
+            ],
+            "catalog:",
+        ),
+        (
+            &[
+                ("package.json", r#"{"workspaces":["packages/*"]}"#),
+                ("packages/app/package.json", "{{name}}"),
+            ],
+            "packages/app/package.json",
+        ),
+        (
+            &[
+                ("Cargo.toml", "[workspace]\nmembers=['crates/*']\n"),
+                ("crates/lib/Cargo.toml", crate_outside),
+            ],
+            "outside",
+        ),
+        (
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='r'\nversion='0.1.0'\n[dependencies]\na={path='own/a'}\n",
+                ),
+                (
+                    "own/a/Cargo.toml",
+                    "[package]\nname='a'\nversion='0.1.0'\n[dependencies]\nx={workspace=true}\n",
+                ),
+                (
+                    "own/Cargo.toml",
+                    "[workspace.dependencies]\nx={path='../../../../../outside'}\n",
+                ),
+            ],
+            "outside",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let marker = f.scratch.join("fetch-ran");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        f.staging.tools.cargo = tool(f.scratch.join("tools/cargo"), &script);
+        f.staging.tools.bun = tool(f.scratch.join("tools/bun"), &script);
+        for (path, text) in files {
+            write(&f.source.join(path), text);
+        }
+        let error = f
+            .staging
+            .prepare(&f.request(), Cancellation::default())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(expected), "{expected}: {error}");
+        assert!(!marker.exists(), "{expected}");
+    }
+}
+
+#[test]
+fn nested_cargo_project_with_an_unreadable_manifest_is_not_fetched() {
+    let mut f = Fixture::new();
+    let marker = f.scratch.join("fetch-ran");
+    f.staging.tools.cargo = tool(
+        f.scratch.join("tools/cargo"),
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
+    write(
+        &f.source.join("templates/tool/Cargo.toml"),
+        "name = {{crate_name}}",
+    );
+    write(&f.source.join("templates/tool/Cargo.lock"), "version=4\n");
+    let prepared = f
+        .staging
+        .prepare(&f.request(), Cancellation::default())
+        .unwrap();
+    assert_eq!(
+        prepared.warnings,
+        "warning: nested Cargo fetch skipped because of a Cargo.toml that can't be read in \"/Users/motor/project/templates/tool\"\n",
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
 fn prep_copies_only_allowlisted_inputs_and_disables_scripts() {
     let mut f = Fixture::new();
     let marker = f.scratch.join("marker");

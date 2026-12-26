@@ -449,6 +449,7 @@ impl Staging {
         let preflight::Validated {
             routes,
             nested_cargo,
+            nested_unreadable,
             nested_limit_reached,
         } = preflight::validate(
             &prep_roots,
@@ -515,6 +516,21 @@ impl Staging {
         }
         steps.done("cargo_fetch");
         let mut warnings = String::new();
+        // Quote untrusted folder names so even embedded newlines stay on one line.
+        let mut warn_nested = |problem: &str, directory: &Path| {
+            let folder = Path::new("/").join(directory.strip_prefix(&prep).map_err(invalid)?);
+            writeln!(
+                warnings,
+                "warning: nested Cargo fetch {problem} in {folder:?}"
+            )
+            .map_err(invalid)
+        };
+        for directory in &nested_unreadable {
+            warn_nested(
+                "skipped because of a Cargo.toml that can't be read",
+                directory,
+            )?;
+        }
         let mut nested_aliases_touched = false;
         // Fetch all Cargo graphs while the trees still contain only the inputs
         // preflight validated, before Bun adds packages and links.
@@ -543,9 +559,7 @@ impl Staging {
                 fetched_graphs.push((directory, true));
             } else {
                 control.check()?;
-                let folder = Path::new("/").join(directory.strip_prefix(&prep).map_err(invalid)?);
-                // Quote untrusted folder names so even embedded newlines stay on one line.
-                writeln!(warnings, "warning: nested Cargo fetch failed in {folder:?}").unwrap();
+                warn_nested("failed", &directory)?;
             }
         }
         steps.done("nested_cargo_fetch");

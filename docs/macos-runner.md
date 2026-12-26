@@ -96,11 +96,21 @@ workspace, such as a vendored crate wired in through `[patch]`, is skipped even
 when it carries a lockfile. This is best effort: a nested fetch that fails adds a warning to the
 job's output naming the folder, and the job still starts.
 
+Before Cargo or Bun runs on the host, the runner checks the dependency sources
+in every `Cargo.lock`, in the root's `bun.lock`, and in the manifests those
+tools will read: the projects they prepare, their workspace members, their local
+dependencies and an enclosing workspace. Other manifests in the checkout, such
+as a template with placeholders, are not read. If a nested Cargo project needs a
+manifest that can't be parsed, only its fetch is skipped, with a warning. Bun's
+`catalog:` and `catalog:<name>` versions are accepted; the catalogs themselves
+are checked like dependencies.
+
 ### Bun lockfiles
 
-Host preparation supports the text `bun.lock` format. Binary `bun.lockb` files
-are refused before dependency fetching or publication because host preflight
-does not decode the binary format. The refusal names the `bun.lockb` path.
+Host preparation supports the text `bun.lock` format. A binary `bun.lockb` file
+at the root of a checkout is refused before dependency fetching or publication
+because host preflight does not decode the binary format. The refusal names the
+`bun.lockb` path.
 
 In the caller checkout, convert the lockfile with:
 
