@@ -49,8 +49,8 @@ pub struct AccountTokens {
 #[derive(Clone, Copy, Default)]
 struct LastTransient {
     count: u64,
-    /// The retry delay that the vault named in the latest.
-    hint: Option<u64>,
+    /// The latest, with the retry delay that the vault named.
+    error: Option<Error>,
 }
 
 #[derive(Clone, Default)]
@@ -107,12 +107,13 @@ impl AccountTokens {
         let mut backoff = startup::Backoff::default();
         loop {
             let answer = self.fetch(refresh).await;
-            let (Err(Error::AccountTransient(hint)), Some(until)) =
-                (&answer.1, self.starting_until())
-            else {
+            let (Some(error), Some(until)) = (
+                answer.1.as_ref().err().filter(|error| error.no_token_yet()),
+                self.starting_until(),
+            ) else {
                 return answer;
             };
-            tokio::time::sleep_until(backoff.next(*hint, until)).await;
+            tokio::time::sleep_until(backoff.next(error.retry_after_ms(), until)).await;
         }
     }
 
@@ -155,7 +156,7 @@ impl AccountTokens {
         // check wants an answer of its own.
         let transient = *self.transient.lock().unwrap();
         if !refresh && transient.count > failures_before {
-            let error = Error::AccountTransient(transient.hint);
+            let error = transient.error.unwrap_or(Error::AccountTransient(None));
             return (self.identity.borrow().clone(), Err(error));
         }
         *cached = None;
@@ -194,10 +195,10 @@ impl AccountTokens {
                 Err(error)
             }
         };
-        if let Err(Error::AccountTransient(hint)) = bearer {
+        if let Some(error) = bearer.as_ref().err().filter(|error| error.no_token_yet()) {
             let mut transient = self.transient.lock().unwrap();
             transient.count += 1;
-            transient.hint = hint;
+            transient.error = Some(*error);
         }
         (self.identity.borrow().clone(), bearer)
     }
@@ -308,6 +309,9 @@ fn decode(reply: Value) -> Result<Token, Error> {
         // the permission are both refused with this code, as `permanent`.
         if error["code"] == "not_found" {
             return Err(Error::AccountNotFound);
+        }
+        if error["code"] == crate::hosted_salt::VAULT_LOCKED {
+            return Err(Error::Vault(crate::hosted_salt::Failure::Locked));
         }
         return Err(match error.get("class").and_then(Value::as_str) {
             Some("auth_required") => Error::AccountAuthRequired,

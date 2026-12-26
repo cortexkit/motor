@@ -541,3 +541,20 @@ async fn a_vault_refusal_is_final_after_the_window_or_the_first_token() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_locked_vault_is_named_and_shared_like_another_wait_for_a_token() {
+    use crate::hosted_salt::Failure;
+    let locked = json!({"result":{"error":{"class":"transient", "code":"vault_locked"}}});
+    let vault = FakeVault::new(vec![Ok(locked), Ok(token("later.jwt.fixture"))]);
+    let client = vault.client();
+    let error = client.bearer().await.unwrap_err();
+    assert_eq!(error, Error::Vault(Failure::Locked));
+    assert!(error.no_token_yet());
+    assert_eq!(
+        error.detail(),
+        "hosted_vault_locked: the vault is locked since this computer started; run `ck auth unlock`"
+    );
+    // The password was typed meanwhile.
+    assert_eq!(client.bearer().await.unwrap(), "later.jwt.fixture");
+}

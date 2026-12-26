@@ -740,6 +740,7 @@ impl Error {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Vault(crate::hosted_salt::Failure::Unavailable) => "hosted_vault_unavailable",
+            Self::Vault(crate::hosted_salt::Failure::Locked) => "hosted_vault_locked",
             Self::Vault(crate::hosted_salt::Failure::TooOld) => "hosted_vault_too_old",
             Self::Vault(crate::hosted_salt::Failure::NotAttested) => "hosted_vault_not_attested",
             Self::Vault(crate::hosted_salt::Failure::Mismatch) => "hosted_vault_mismatch",
@@ -787,7 +788,9 @@ impl Error {
     pub(crate) fn reason(self) -> RefusalReason {
         match self {
             Self::Vault(
-                crate::hosted_salt::Failure::TooOld | crate::hosted_salt::Failure::NotAttested,
+                crate::hosted_salt::Failure::TooOld
+                | crate::hosted_salt::Failure::NotAttested
+                | crate::hosted_salt::Failure::Locked,
             ) => RefusalReason::RunnerAuthenticationFailed,
             Self::Vault(_) => RefusalReason::Unreachable,
             Self::Auth
@@ -825,6 +828,9 @@ impl Error {
             let detail = match failure {
                 crate::hosted_salt::Failure::Unavailable => {
                     "the vault is unavailable for hosted placement"
+                }
+                crate::hosted_salt::Failure::Locked => {
+                    "the vault is locked since this computer started; run `ck auth unlock`"
                 }
                 crate::hosted_salt::Failure::TooOld => {
                     "the vault is too old for module secrets; update claustrum"
@@ -930,6 +936,14 @@ impl Error {
             Some(code) => format!("{}: broker {code}", self.detail()),
             None => self.detail(),
         }
+    }
+    /// There is no account token now, but there may be one later without another
+    /// sign-in. A job that waits in line waits this out.
+    pub(crate) fn no_token_yet(&self) -> bool {
+        matches!(
+            self,
+            Self::AccountTransient(_) | Self::Vault(crate::hosted_salt::Failure::Locked)
+        )
     }
     pub(crate) fn retry_after_ms(self) -> Option<u64> {
         match self {
@@ -1409,7 +1423,9 @@ impl WaitAnswers {
             Error::HostFull | Error::Capacity => Error::NoCapacity(HOST_FULL_RETRY_MS),
             // The old host's withdrawal isn't a new answer to the wait, and the account
             // service says nothing about the broker.
-            Error::ReplacePending(_) | Error::AccountTransient(_) => {
+            Error::ReplacePending(_)
+            | Error::AccountTransient(_)
+            | Error::Vault(crate::hosted_salt::Failure::Locked) => {
                 self.last_response = Some(error);
                 return;
             }
@@ -1835,7 +1851,7 @@ impl Client {
                 ))
                 .await?
             {
-                Ok(Err(error @ Error::AccountTransient(hint))) => (error, hint),
+                Ok(Err(error)) if error.no_token_yet() => (error, error.retry_after_ms()),
                 Ok(result) => return result,
                 Err(_) => return Err(last_transient.unwrap_or_else(on_timeout)),
             };
@@ -3241,7 +3257,8 @@ impl Client {
                 // goes out again.
                 pending = Error::BrokerTransport;
                 let deadline = limit.at().unwrap_or(request_bound);
-                let retry_at = (tokio::time::Instant::now() + self.unanswered()).min(deadline);
+                let retry_at =
+                    (tokio::time::Instant::now() + self.unanswered(pending)).min(deadline);
                 #[cfg(test)]
                 tracing::info!(path, "hosted broker outage wait");
                 self.while_placing(tokio::time::sleep_until(retry_at))

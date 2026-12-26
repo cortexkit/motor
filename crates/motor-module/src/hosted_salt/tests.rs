@@ -461,6 +461,12 @@ async fn vault_refusal_details_distinguish_old_attestation_limit_and_mismatch() 
             RefusalReason::RunnerAuthenticationFailed,
         ),
         (
+            "locked",
+            "hosted_vault_locked",
+            "the vault is locked since this computer started; run `ck auth unlock`",
+            RefusalReason::RunnerAuthenticationFailed,
+        ),
+        (
             "limit",
             "hosted_vault_unavailable",
             "the vault is unavailable",
@@ -481,6 +487,12 @@ async fn vault_refusal_details_distinguish_old_attestation_limit_and_mismatch() 
             "old" => vault.get_errors.lock().unwrap().push_back(
                 cortexkit_claustrum_client::decode_wire_error(
                     br#"{"code":"unknown_method","message":"unknown method"}"#,
+                )
+                .into(),
+            ),
+            "locked" => vault.get_errors.lock().unwrap().push_back(
+                cortexkit_claustrum_client::decode_wire_error(
+                    br#"{"code":"vault_locked","class":"transient"}"#,
                 )
                 .into(),
             ),

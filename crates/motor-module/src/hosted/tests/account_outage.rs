@@ -272,3 +272,51 @@ async fn a_resumed_job_that_gets_no_token_names_the_account_service_at_the_end()
         "{detail}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_job_in_line_waits_for_the_vaults_password_and_says_so() {
+    let _clock = hold_clock();
+    let logs = crate::logging::Captured::default();
+    let _logs = crate::logging::scoped(logs.clone());
+    let h = Harness::new(Behavior::CompleteRun).await;
+    h.lease_replies.lock().unwrap().push_back((
+        503,
+        serde_json::json!({"error":"no_capacity"}),
+        "1",
+    ));
+    let (scratch, repo) = committed_repo();
+    let locked = || {
+        let error = serde_json::json!({"class":"transient", "code":"vault_locked"});
+        Ok(serde_json::json!({"result": {"error": error}}))
+    };
+    let vault = FakeVault::new(vec![
+        Ok(token("hosted-test-bearer")),
+        locked(),
+        Ok(token("hosted-test-bearer")),
+    ]);
+    let tokens = vault.client();
+    let motor = account_motor(&h, &scratch, &vault).with_account_tokens(tokens.clone());
+    let stream = motor.run(Harness::request(&repo)).unwrap();
+    let id = stream.job_id;
+    let job = tokio::spawn(terminal_and_progress(stream));
+    until("the broker's first answer", || {
+        logs.text().contains("hosted broker retry wait")
+    })
+    .await;
+    // The vault restarted, and its password is missing now.
+    crate::hosted::account::tests::expire_cached_token(&tokens).await;
+    time::advance(Duration::from_millis(1_001)).await;
+    until("a wait for the vault", || {
+        logs.text().contains("hosted account retry wait")
+    })
+    .await;
+    let waiting = motor.job_status(id).await.unwrap().waiting_on.unwrap();
+    assert!(
+        waiting.starts_with("the vault, which is locked; run `ck auth unlock` (since "),
+        "{waiting}"
+    );
+    time::advance(Duration::from_millis(1_001)).await;
+    until("the job's end after the password", || job.is_finished()).await;
+    let (terminal, _) = job.await.unwrap();
+    assert_eq!(terminal.outcome, Outcome::Exit { code: 23 }, "{terminal:?}");
+}

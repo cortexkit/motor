@@ -7,6 +7,8 @@ use super::*;
 /// How a wait for a service that doesn't answer begins. The time since when follows.
 pub(crate) const UNREACHABLE_LABEL: &str = "CortexKit (can't be reached";
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
+/// How a wait for the vault's password begins.
+pub(crate) const VAULT_LOCKED_LABEL: &str = "the vault, which is locked";
 /// The longest pause between two requests.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 
@@ -19,7 +21,7 @@ pub(super) struct Outage {
 
 /// Whether `error` says that nobody answered. The broker's own refusals don't.
 pub(super) fn is_outage(error: Error) -> bool {
-    matches!(error, Error::BrokerTransport | Error::AccountTransient(_))
+    error == Error::BrokerTransport || error.no_token_yet()
 }
 
 impl Client {
@@ -35,9 +37,9 @@ impl Client {
         self.in_line.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Tells the job's caller that nobody answers, and gives the pause before the
-    /// next request.
-    pub(super) fn unanswered(&self) -> Duration {
+    /// Tells the job's caller that nobody answers because of `error`, and gives the
+    /// pause before the next request.
+    pub(super) fn unanswered(&self, error: Error) -> Duration {
         let now_ms = crate::storage::now_ms();
         let mut current = self.outage.lock().unwrap();
         let outage = current.get_or_insert(Outage {
@@ -48,13 +50,18 @@ impl Client {
         outage.next_pause = (pause * 2).min(MAX_PAUSE);
         let since = wait_hint::utc_since(outage.since_ms, now_ms);
         drop(current);
-        self.progress.hosted_rebook_wait(
-            Some(LeaseWait {
+        let wait = match error {
+            Error::Vault(_) => LeaseWait {
+                cause: WaitCause::VaultLocked,
+                text: format!("{VAULT_LOCKED_LABEL}; run `ck auth unlock` (since {since})"),
+            },
+            _ => LeaseWait {
                 cause: WaitCause::Unreachable,
                 text: format!("{UNREACHABLE_LABEL} since {since})"),
-            }),
-            WaitHint::default(),
-        );
+            },
+        };
+        self.progress
+            .hosted_rebook_wait(Some(wait), WaitHint::default());
         pause
     }
 
@@ -63,6 +70,8 @@ impl Client {
         if let Some(outage) = self.outage.lock().unwrap().filter(|_| is_outage(error)) {
             let since = wait_hint::utc_since(outage.since_ms, crate::storage::now_ms());
             let who = match error {
+                // Its own text says enough.
+                Error::Vault(_) => return,
                 Error::AccountTransient(_) => "the account service ",
                 _ => "",
             };
@@ -95,7 +104,7 @@ impl Client {
                     .hosted_update(id, |state| state.queue_budget = Some(budget))
                     .map_err(|_| Error::Broker)?;
             }
-            let pause = self.unanswered();
+            let pause = self.unanswered(error);
             tracing::info!(job_id = %id, code = error.code(), pause_s = pause.as_secs(),
                 "the previous hosted booking can't be released yet");
             self.while_placing(tokio::time::sleep(pause)).await?;
@@ -118,14 +127,14 @@ impl Client {
                 .unwrap_or_else(|| tokio::time::Instant::now() + BROKER_TRANSPORT_BUDGET);
             let fetch = tokio::time::timeout_at(deadline, self.bearer_answer(false));
             let error = match self.while_placing(fetch).await? {
-                Ok(Err(error @ Error::AccountTransient(_))) => error,
+                Ok(Err(error)) if error.no_token_yet() => error,
                 Ok(result) => return result,
                 Err(_) if limit.clock_runs() => return Err(self.wait_expired(pending)),
                 Err(_) => Error::AccountTransient(None),
             };
             limit.set_clock(true, true)?;
             let deadline = limit.at().unwrap_or(deadline);
-            let pause = self.unanswered();
+            let pause = self.unanswered(error);
             let pause = error.retry_after_ms().map_or(pause, |ms| {
                 Duration::from_millis(ms).clamp(FIRST_PAUSE, MAX_PAUSE)
             });

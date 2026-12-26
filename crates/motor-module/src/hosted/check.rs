@@ -36,6 +36,7 @@ impl Check {
                 Error::AccountAuthRequired => "auth_required",
                 Error::AccountNotFound => "not_found",
                 Error::AccountTransient(_) => "transient",
+                Error::Vault(crate::hosted_salt::Failure::Locked) => "vault_locked",
                 Error::AccountPermanent => "permanent",
                 _ => "invalid",
             }

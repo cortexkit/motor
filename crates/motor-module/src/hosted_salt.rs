@@ -7,10 +7,14 @@ use std::{
 };
 
 const NAME: &str = "hosted-salt";
+/// The vault's code for this. Its class is `transient`, but only a person ends it.
+pub(crate) const VAULT_LOCKED: &str = "vault_locked";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     Unavailable,
+    /// The computer started and nobody has typed the vault's password yet.
+    Locked,
     TooOld,
     NotAttested,
     Mismatch,
@@ -19,6 +23,7 @@ pub(crate) enum Failure {
 impl From<ModuleSecretError> for Failure {
     fn from(error: ModuleSecretError) -> Self {
         match error {
+            ModuleSecretError::Other(error) if error.code() == VAULT_LOCKED => Self::Locked,
             ModuleSecretError::Other(error) if error.code() == "unknown_method" => Self::TooOld,
             ModuleSecretError::Other(error)
                 if error.class == CredentialErrorClass::CredentialAbsent =>
@@ -72,12 +77,16 @@ impl HostedSalt {
                 let mut backoff = startup::Backoff::default();
                 loop {
                     let loaded = self.load(resolver.as_ref()).await;
-                    let (Err(Failure::NotAttested | Failure::Unavailable), Some(until)) = (
+                    let (
+                        Err(Failure::NotAttested | Failure::Unavailable | Failure::Locked),
+                        Some(until),
+                    ) = (
                         &loaded,
                         resolver
                             .starting_until()
                             .filter(|until| tokio::time::Instant::now() < *until),
-                    ) else {
+                    )
+                    else {
                         return loaded.map(Secret::new);
                     };
                     tracing::info!("the vault has not recognised ck-motor yet");

@@ -425,3 +425,28 @@ fn an_account_that_is_not_enabled_is_not_called_available() {
         assert!(report(enabled).contains("linux: available (requests accepted)"));
     }
 }
+
+#[test]
+fn a_locked_vault_asks_for_the_password_and_not_for_a_sign_in() {
+    let now = Instant::now();
+    let mut cache = HealthCache::default();
+    cache.update(Some(true), now);
+    let check = crate::hosted::check::Check {
+        status: "vault_locked".into(),
+        retry_after_ms: None,
+        claims: None,
+        broker_status: None,
+    };
+    cache.account = Some(account_health(check, None));
+    let report = cache.report(now);
+    let (detail, summary) = (report.detail.unwrap(), report.summary.unwrap());
+    for text in [&detail, &summary] {
+        assert!(
+            text.contains("locked since this computer started"),
+            "{text}"
+        );
+        assert!(text.contains("`ck auth unlock`"), "{text}");
+        assert!(!text.contains("sign in with ck"), "{text}");
+        assert!(!text.contains("account login"), "{text}");
+    }
+}

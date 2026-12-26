@@ -41,6 +41,10 @@ pub(crate) fn availability(status: &str, reason: Option<&str>) -> Value {
     value
 }
 
+const VAULT_LOCKED: &str =
+    "not confirmed; the vault is locked since this computer started; run `ck auth unlock`";
+const VAULT_LOCKED_SUMMARY: &str =
+    "The vault is locked since this computer started. Run `ck auth unlock`";
 const NOT_SIGNED_IN: &str = "not signed in; sign in with ck";
 /// Shown to a person instead of "Running normally". Being signed out is no
 /// fault, so the status stays ok, but no build can run until somebody signs in.
@@ -56,6 +60,7 @@ pub(crate) fn account_health(check: crate::hosted::check::Check, enabled: Option
         "sign_in": match check.status.as_str() {
             "ok" if !refused => "signed in",
             "transient" => "not confirmed; retry sign-in",
+            "vault_locked" => VAULT_LOCKED,
             _ => NOT_SIGNED_IN,
         },
         "broker": if accepted { "ok" } else { "unavailable" },
@@ -123,6 +128,11 @@ impl HealthCache {
             availability(
                 "unavailable",
                 Some("checking your sign-in; try again shortly"),
+            )
+        } else if connection["sign_in"] == VAULT_LOCKED {
+            availability(
+                "unavailable",
+                Some("unlock the vault with `ck auth unlock`, then retry"),
             )
         } else if connection["sign_in"] != "signed in" {
             availability("unavailable", Some("sign in with ck, then retry"))
@@ -205,9 +215,13 @@ impl HealthCache {
         if jobs.is_none() {
             detail.push_str("; job state not confirmed yet");
         }
-        let signed_out = refusal.is_none() && connection["sign_in"] == NOT_SIGNED_IN;
+        let summary = match connection["sign_in"].as_str() {
+            Some(NOT_SIGNED_IN) => Some(SIGN_IN_SUMMARY),
+            Some(VAULT_LOCKED) => Some(VAULT_LOCKED_SUMMARY),
+            _ => None,
+        };
         HealthReport {
-            summary: signed_out.then(|| SIGN_IN_SUMMARY.into()),
+            summary: summary.filter(|_| refusal.is_none()).map(Into::into),
             status: if refusal.is_some() {
                 HealthStatus::Failing
             } else if degraded {

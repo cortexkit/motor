@@ -534,6 +534,8 @@ The report turns unhealthy when background checks keep failing or haven't succee
 
 **"sign-in: not signed in; sign in with ck", or a platform is unavailable.** Run `ck account login`, then try again.
 
+**"the vault is locked since this computer started", or `hosted_vault_locked`.** Your sign-in is fine. On a computer without an open keyring, the vault that keeps it has a password, which somebody has to type after each restart. Run `ck auth unlock`. Builds that already wait in line go on then. See [On a server, from cron](#on-a-server-from-cron).
+
 **"broker unavailable" or "broker connection not confirmed".** Your computer can't reach CortexKit's broker. Check your network connection and try again.
 
 **`hosted_platform_unsupported` or `hosted_no_host_fits`.** The broker could not place the requested platform for your account, or no eligible host fits the requested size. These refusals happen before upload. The detail retains the broker's reason and size limits when provided. Remote Builds does not retry at a smaller size or fall back to SSH.
