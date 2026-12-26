@@ -247,11 +247,32 @@ async fn replace_retries_server_error_and_releases_original_on_final_refusal() {
 async fn lost_lease_reply_still_releases_booking() {
     let h = Harness::new(Behavior::ConnectFailure).await;
     h.drop_lease.store(true, Ordering::SeqCst);
+    // The probe's time limit ends before the broker is asked again.
+    let report = probe(
+        config(&h),
+        Some(tokens()),
+        request(Mode::Release),
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(report.status, "refused");
+    assert!(report.placement.is_none());
+    assert_eq!(h.lease_bodies.lock().unwrap().len(), 1);
+    assert_released(&h, report.job_id);
+}
+
+#[tokio::test]
+async fn a_lost_lease_reply_is_asked_for_again_and_released_once() {
+    let h = Harness::new(Behavior::ConnectFailure).await;
+    h.drop_lease.store(true, Ordering::SeqCst);
     let report = run(config(&h), Some(tokens()), request(Mode::Release))
         .await
         .unwrap();
-    assert_eq!(report.status, "refused");
-    assert!(report.placement.is_none());
+    assert_eq!(report.status, "ok", "{:?}", report.error);
+    assert!(report.placement.is_some());
+    let bodies = h.lease_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0], bodies[1], "another booking was asked for");
     assert_released(&h, report.job_id);
 }
 
