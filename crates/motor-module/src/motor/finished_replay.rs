@@ -10,10 +10,34 @@ use tokio::time::Instant;
 /// long for ck-motor itself.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 
+/// For the terminal of a caller who waits that long.
+pub(crate) const OUT_OF_REACH_NOTICE: &str =
+    "the job has ended, but its server can't be reached; trying for up to 10 min to get its output";
+
+/// The job has ended, and its output can't be fetched for now. The text says so.
+#[derive(Clone, Debug)]
+pub(crate) struct OutputUnavailable(pub(crate) String);
+
+impl std::fmt::Display for OutputUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutputUnavailable {}
+
+impl OutputUnavailable {
+    pub(crate) fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
 /// How a replay goes on after a failure.
 pub(super) enum Next {
     /// Over a new connection, from the last record that arrived.
     Retry,
+    /// The same, and the caller has to be told why nothing arrives.
+    TellAndRetry,
     /// The output is gone.
     Expired,
     /// Not now. The error tells the caller why.
@@ -28,6 +52,8 @@ pub(super) struct FinishedReplay {
     /// Whether the server may still hold an older connection of this replay.
     attached: bool,
     refusals: u32,
+    /// Whether the caller was told that the server can't be reached.
+    told: bool,
 }
 
 impl FinishedReplay {
@@ -38,12 +64,22 @@ impl FinishedReplay {
             failures: 0,
             attached: false,
             refusals: 0,
+            told: false,
         }
     }
 
-    /// This replay had a connection before, or its owner fetches the output again.
-    pub(super) fn attached(&mut self) {
+    /// The owner fetches the output again, possibly for a new caller.
+    pub(super) fn rewound(&mut self) {
         self.attached = true;
+        self.told = false;
+    }
+
+    fn tell(&mut self, next: Next) -> Next {
+        if matches!(next, Next::Retry) && !self.told {
+            self.told = true;
+            return Next::TellAndRetry;
+        }
+        next
     }
 
     /// The replay reached `cursor` and then lost its connection for `cause`.
@@ -55,8 +91,14 @@ impl FinishedReplay {
         wanted: bool,
         job: Option<&TerminalRecord>,
     ) -> Next {
-        self.attached();
-        self.failed(cursor, cause, wanted, job)
+        self.attached = true;
+        let next = self.failed(cursor, cause, wanted, job);
+        // The first new connection often works at once.
+        if self.failures > 1 {
+            self.tell(next)
+        } else {
+            next
+        }
     }
 
     fn failed(
@@ -115,7 +157,10 @@ impl FinishedReplay {
             | Error::Capacity
             | Error::NoCapacity(_)
             | Error::StorageFull
-            | Error::InternalFailure => self.failed(cursor, error.code(), wanted, job),
+            | Error::InternalFailure => {
+                let next = self.failed(cursor, error.code(), wanted, job);
+                self.tell(next)
+            }
             // Asking again gives the same answer, for example without an account.
             error => Next::GiveUp(give_up(job, &error.detail())),
         }
@@ -130,10 +175,10 @@ fn give_up(job: Option<&TerminalRecord>, cause: &str) -> io::Error {
         Some(Outcome::Cancelled) => "the job was cancelled".into(),
         _ => "the job has ended".into(),
     };
-    io::Error::other(format!(
+    io::Error::other(OutputUnavailable(format!(
         "{ended}, but its output can't be fetched now: {cause}. \
          The output may still be there; attach again later"
-    ))
+    )))
 }
 
 impl Motor {
@@ -159,6 +204,25 @@ impl Motor {
     ) -> Option<io::Result<bool>> {
         match next {
             Next::Retry => None,
+            Next::TellAndRetry => {
+                // Agents get progress only if they ask for it, and this caller's
+                // attach can't say. A direct job belongs to somebody's terminal.
+                let direct = self
+                    .storage
+                    .job(id)
+                    .is_some_and(|job| job.direct_secret_hash.is_some());
+                if !direct {
+                    return None;
+                }
+                let notice =
+                    Progress::new(ProgressPhase::Connect, 0, Some(OUT_OF_REACH_NOTICE.into()))
+                        .expect("the notice is valid progress")
+                        .with_job_id(id);
+                emit(tx, StreamRecord::Progress(notice))
+                    .await
+                    .err()
+                    .map(Err)
+            }
             Next::Expired => Some(self.hosted_history_expired(id, tx).await.map(|_| false)),
             Next::GiveUp(error) => Some(Err(error)),
         }

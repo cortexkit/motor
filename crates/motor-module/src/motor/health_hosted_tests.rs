@@ -1328,12 +1328,21 @@ async fn hosted_finished_replay_says_at_the_end_that_the_server_is_out_of_reach(
         .storage
         .hosted_update(id, |state| state.broker_url = "http://127.0.0.1:1".into())
         .unwrap();
+    // A person's terminal waits for this job.
+    motor.storage.set_direct_secret_hash(id, [0; 32]).unwrap();
     // The clock jumps over the pauses between the attempts.
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     let mut caller = motor.attach(AttachRequest::new(id, 1)).unwrap();
+    // It is told once, and before the ten minutes are over, why nothing arrives.
+    assert!(matches!(
+        caller.records.recv().await.unwrap().unwrap(),
+        StreamRecord::Progress(progress) if progress.detail() == Some(OUT_OF_REACH_NOTICE)
+    ));
+    assert!(started.elapsed() < Duration::from_secs(600));
     let error = caller.records.recv().await.unwrap().unwrap_err();
     assert!(started.elapsed() >= Duration::from_secs(600));
+    assert!(OutputUnavailable::of(&error).is_some());
     let error = error.to_string();
     for part in [
         "exit code 41",

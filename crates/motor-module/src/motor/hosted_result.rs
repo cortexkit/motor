@@ -51,6 +51,31 @@ pub(super) struct Owner {
     transport_events: Mutex<Vec<(std::time::SystemTime, &'static str)>>,
 }
 
+/// A failure that each subscriber gets as an error of its own.
+#[derive(Clone)]
+enum Failure {
+    OutputUnavailable(OutputUnavailable),
+    Other(String),
+}
+
+impl From<&io::Error> for Failure {
+    fn from(error: &io::Error) -> Self {
+        OutputUnavailable::of(error).map_or_else(
+            || Self::Other(error.to_string()),
+            |error| Self::OutputUnavailable(error.clone()),
+        )
+    }
+}
+
+impl From<Failure> for io::Error {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::OutputUnavailable(error) => Self::other(error),
+            Failure::Other(error) => Self::other(error),
+        }
+    }
+}
+
 struct State {
     ring: VecDeque<(u64, usize, StreamRecord)>,
     bytes: usize,
@@ -66,7 +91,7 @@ struct State {
     accepted: Option<Accepted>,
     terminal: Option<TerminalRecord>,
     reply: Option<JobStatusReply>,
-    error: Option<String>,
+    error: Option<Failure>,
     finished: bool,
     closing: bool,
     ingress_records: u64,
@@ -236,7 +261,7 @@ impl Owner {
                     }
                 }
             }
-            Err(error) => state.error = Some(error.to_string()),
+            Err(error) => state.error = Some((&error).into()),
         }
         drop(state);
         self.changed.send_replace(());
@@ -523,7 +548,11 @@ impl Motor {
             loop {
                 let (records, terminal, error, request) = {
                     let mut state = owner.state.lock().unwrap();
-                    let subscriber_error = state.subscriber_errors.get(&subscriber).cloned();
+                    let subscriber_error = state
+                        .subscriber_errors
+                        .get(&subscriber)
+                        .cloned()
+                        .map(Failure::Other);
                     let rewind = subscriber_error.is_none() && cursor < state.floor;
                     let request = rewind && state.rewind.is_none_or(|old| cursor < old);
                     if request {
@@ -590,7 +619,7 @@ impl Motor {
                     owner.changed.send_replace(());
                 }
                 if let Some(error) = error {
-                    let _ = tx.send(Err(io::Error::other(error))).await;
+                    let _ = tx.send(Err(error.into())).await;
                     return;
                 }
                 if let Some(terminal) = terminal {
@@ -936,7 +965,9 @@ impl Motor {
                 let mut state = owner.state.lock().unwrap();
                 state.closing = true;
                 state.finished = true;
-                state.error = Some("hosted result collection is shutting down".into());
+                state.error = Some(Failure::Other(
+                    "hosted result collection is shutting down".into(),
+                ));
             }
             owner.stopped.send_replace(true);
             return (owner, false);

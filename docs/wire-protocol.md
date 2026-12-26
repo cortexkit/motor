@@ -436,10 +436,15 @@ output is replayed, `ck-motor` connects again and goes on after the last record.
 It reports `history_expired` only if the broker or the server says that the record
 is gone. If nothing new arrives for ten minutes, the attach ends with an error that
 names the job's exit code and says that the server can't be reached and that the
-output may still be there. Tests:
+output may still be there. For `ck motor`, this error has the code
+`motor_output_unavailable`, and one `progress` record says at the start that the
+server can't be reached and that `ck-motor` goes on trying. Other callers get
+`exec_remote_error` as before, and no such record. Tests:
 `hosted_finished_replay_continues_after_a_lost_connection`,
 `hosted_finished_replay_waits_for_a_broker_that_cannot_be_reached`,
-`hosted_finished_replay_says_at_the_end_that_the_server_is_out_of_reach`.
+`hosted_finished_replay_says_at_the_end_that_the_server_is_out_of_reach`,
+`output_out_of_reach_has_a_code_of_its_own`,
+`output_out_of_reach_is_said_once_and_without_doubt_about_the_job`.
 
 7.3. When retained output has been evicted, the first replayed `output` carries
 `truncated_before_seq`, the sequence number before which records were dropped,

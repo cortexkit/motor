@@ -382,7 +382,7 @@ Exit status:
 | The command's own code | The command exited. |
 | 128 + N | Signal N killed the command. |
 | 200 | Refused before start: nothing ran. The reason is printed. |
-| 201 | Outcome unknown, or the connection was lost. The job ID is printed. |
+| 201 | Outcome unknown, or the connection was lost. The job ID is printed. Also when the job has ended, but its output can't be fetched for now; the message then says how the job ended. |
 | 202 | The command reached its timeout and was stopped. |
 | 203 | The job was cancelled. |
 | 204 | The request couldn't be built on your computer (bad arguments, or a problem with the checkout or Git). Nothing was sent. |

@@ -142,6 +142,7 @@ impl Drop for CancelInFlight {
     }
 }
 mod finished_replay;
+pub(crate) use finished_replay::{OutputUnavailable, OUT_OF_REACH_NOTICE};
 #[cfg(test)]
 #[path = "hosted/account/boundary_tests.rs"]
 mod hosted_account_tests;
@@ -2698,7 +2699,7 @@ impl Motor {
                     }
                     cursor = from;
                     delivery_cursor = from;
-                    replay.attached();
+                    replay.rewound();
                     if !self
                         .hosted_state(id)
                         .is_some_and(|state| state.awaiting_cancel_terminal())

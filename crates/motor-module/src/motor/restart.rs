@@ -37,7 +37,10 @@ pub(super) fn cut_upload(error: &io::Error) -> Option<&TerminalRecord> {
 }
 
 pub(super) fn is_notice(detail: &str) -> bool {
-    matches!(detail, NOTICE | CUT_UPLOAD_NOTICE)
+    matches!(
+        detail,
+        NOTICE | CUT_UPLOAD_NOTICE | finished_replay::OUT_OF_REACH_NOTICE
+    )
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -1563,6 +1563,11 @@ async fn consume<C: ExecClient + ?Sized>(
                 return EXIT_UNKNOWN;
             }
             Err(failure) => {
+                if failure.code.as_deref() == Some(crate::module::OUTPUT_UNAVAILABLE) {
+                    // The job's end is known, so nothing here is uncertain but the output.
+                    let _ = writeln!(err, "ck motor {name}: {}", failure.message);
+                    return EXIT_UNKNOWN;
+                }
                 if name == "run"
                     && recovery.is_some()
                     && !matches!(
@@ -1837,6 +1842,15 @@ async fn consume<C: ExecClient + ?Sized>(
                 if name == "run" {
                     queue_display.started(err);
                 }
+            }
+            StreamRecord::Progress(progress)
+                if progress.detail() == Some(crate::motor::OUT_OF_REACH_NOTICE) =>
+            {
+                let _ = writeln!(
+                    err,
+                    "ck motor {name}: {}",
+                    crate::motor::OUT_OF_REACH_NOTICE
+                );
             }
             StreamRecord::Progress(progress) if name == "run" => {
                 if progress.inputs_captured_at_ms().is_some() {

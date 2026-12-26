@@ -775,6 +775,23 @@ pub fn direct_timeout_refusal(timeout: Option<u64>, cap: u64) -> Option<String> 
 /// serve, because it has no broker URL or no broker token source. Nothing was
 /// created; the CLI exits with its bad-arguments status.
 pub(crate) const HOSTED_TEST_UNAVAILABLE: &str = "motor_hosted_test_unavailable";
+/// The error code of a direct attach to a job that has ended, when its output can't
+/// be fetched for now. The message says all of it.
+pub(crate) const OUTPUT_UNAVAILABLE: &str = "motor_output_unavailable";
+
+/// How a direct attach ended, for its caller.
+fn attach_outcome(result: io::Result<()>) -> io::Result<HandlerOutcome> {
+    match result {
+        Ok(()) => Ok(HandlerOutcome::Streamed),
+        Err(error) if crate::motor::OutputUnavailable::of(&error).is_some() => {
+            Ok(HandlerOutcome::Error {
+                code: OUTPUT_UNAVAILABLE.into(),
+                message: error.to_string(),
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// What a direct caller gets for a job its route did not start. The bytes are
 /// the same whether the job belongs to another caller or does not exist, so a
@@ -1035,9 +1052,7 @@ impl Handler {
                     tracing::info!(job_id = %request.job_id, caller_principal = "direct",
                         route_id = ?route, "hosted caller attach requested");
                 }
-                pump_direct(&ctx, self.initialized()?.attach(request)?)
-                    .await
-                    .map(|()| HandlerOutcome::Streamed)
+                attach_outcome(pump_direct(&ctx, self.initialized()?.attach(request)?).await)
             }
             "exec.cancel" => {
                 let motor = self.initialized()?;
@@ -1775,6 +1790,27 @@ fn direct_record(
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod attach_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn output_out_of_reach_has_a_code_of_its_own() {
+        let text = "the job ended with exit code 3, but its output can't be fetched now";
+        let unavailable = crate::motor::OutputUnavailable(text.into());
+        assert!(matches!(
+            attach_outcome(Err(io::Error::other(unavailable))),
+            Ok(HandlerOutcome::Error { code, message })
+                if code == OUTPUT_UNAVAILABLE && message == text
+        ));
+        assert!(attach_outcome(Err(io::Error::other(text))).is_err());
+        assert!(matches!(
+            attach_outcome(Ok(())),
+            Ok(HandlerOutcome::Streamed)
+        ));
+    }
 }
 
 #[cfg(test)]
