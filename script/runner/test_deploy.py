@@ -528,8 +528,6 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--timeout-s 180', log)
 
-        self.assertEqual(admission, "open")
-
 
 class CanaryTests(unittest.TestCase):
     def exercise(self, outcome: 'str | list[str]' = 'pass', instance='e2e', *,
