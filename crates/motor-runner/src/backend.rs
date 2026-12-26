@@ -104,14 +104,13 @@ pub(crate) struct Setup {
     pub cpus: Vec<u32>,
     pub memory_mib: Option<u64>,
     pub request: Run,
-    pub base: bool,
     /// Sibling checkout paths mapped to their commits when setup was reserved.
     /// Checkout compares these with the requested commits before reusing files.
     /// Empty in sibling snapshot mode, which never checks a sibling out.
     pub recorded: BTreeMap<String, String>,
-    /// In sibling snapshot mode, for a job that is not a warm build: its
-    /// siblings' snapshots, resolved by the setup thread before
-    /// materialization. `None` when siblings are checked out in place.
+    /// In sibling snapshot mode: the job's siblings' snapshots, resolved by
+    /// the setup thread before materialization. `None` when siblings are
+    /// checked out in place.
     pub snapshots: Option<crate::sibling_snapshots::JobSiblings>,
     /// Previous snapshot of the reserved checkout, before setup records the new one.
     #[cfg(target_os = "linux")]
@@ -127,9 +126,9 @@ pub(crate) struct Prepared {
     pub vm: Option<std::sync::Mutex<Option<Box<dyn Execution>>>>,
 }
 
-/// Environment inputs available after tree verification, before building the
-/// supervisor or preparing a sandbox. Remote inputs must name the transport
-/// selected for this unit, not a later read of the runner's active generation.
+/// What a prepared unit contributes to its job's environment. Remote inputs
+/// name the transport selected for this unit, not a later read of the runner's
+/// active generation.
 pub(crate) struct EnvironmentInputs<'a> {
     // Only Linux's isolated Rust jobs read it, to find a configured wrapper.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -142,39 +141,6 @@ pub(crate) struct EnvironmentInputs<'a> {
         &'a crate::remote_cache::provisioning::ActiveGeneration,
         &'a [crate::remote_cache::transport::Forwarder],
     )>,
-}
-
-#[cfg(target_os = "linux")]
-impl<'a> EnvironmentInputs<'a> {
-    /// Plan an isolated unit's environment after verifying its checkout and
-    /// selecting its remote transport, but before compiling any wrapper. The
-    /// same transport must be passed to sandbox preparation; failed preparation
-    /// must not seed or publish using a different environment.
-    pub(crate) fn before_setup(
-        config: &Config,
-        setup: &Setup,
-        host_cwd: &'a Path,
-        target: &'a Path,
-        remote: Option<(
-            &'a crate::remote_cache::provisioning::ActiveGeneration,
-            &'a [crate::remote_cache::transport::Forwarder],
-        )>,
-    ) -> io::Result<Self> {
-        if !config.isolate_jobs {
-            return Err(invalid("build-base environment requires isolation"));
-        }
-        let supervisor = config.shared_compile_cache()
-            && paths::host_run(config, &setup.request)
-                .host_workspace
-                .join("crates/prefrontal-build-slot/src/main.rs")
-                .is_file();
-        Ok(Self {
-            host_cwd,
-            target,
-            wrapper: supervisor.then(|| Path::new("/motor-tools/prefrontal-build-slot")),
-            remote,
-        })
-    }
 }
 
 impl Prepared {
@@ -211,10 +177,6 @@ impl JobResources {
 /// Owns the prepared service and mount configuration. Tests can substitute a
 /// launcher to observe dispatch without requiring systemd or a job account.
 pub(crate) trait IsolationLauncher: Send + Sync {
-    #[cfg(target_os = "linux")]
-    fn seeded(&self) -> bool {
-        false
-    }
     fn prepared_javascript_directories(&self) -> &[PathBuf] {
         &[]
     }
@@ -264,55 +226,12 @@ impl IsolationLauncher for crate::isolation::Sandbox {
     }
 }
 
-#[cfg(target_os = "linux")]
-struct SeededSandbox(crate::isolation::Sandbox);
-
-#[cfg(target_os = "linux")]
-impl IsolationLauncher for SeededSandbox {
-    fn seeded(&self) -> bool {
-        true
-    }
-    fn prepared_javascript_directories(&self) -> &[PathBuf] {
-        self.0.prepared_javascript_directories()
-    }
-    fn cache_generation(
-        &self,
-    ) -> Option<(
-        &crate::remote_cache::provisioning::ActiveGeneration,
-        &[crate::remote_cache::transport::Forwarder],
-    )> {
-        self.0.cache_generation()
-    }
-    fn launch(
-        &self,
-        command: &str,
-        cwd: &Path,
-        env: &[(String, String)],
-        cpus: &[u32],
-        resources: JobResources,
-        sources: crate::source_seal::Sources<'_>,
-    ) -> io::Result<platform::Launch> {
-        self.0.launch_durable_for_resources(
-            command,
-            cwd,
-            env,
-            cpus,
-            resources,
-            sources.preserve_seed_times(),
-        )
-    }
-}
-
 /// The engine persists the process identity before opening the execution gate.
 /// It drains stdout and stderr before persisting the final job outcome.
 pub(crate) struct Launch {
     pub process: Option<platform::ProcessIdentity>,
     pub durable_output: bool,
     pub execution: Box<dyn Execution>,
-    /// The write ledgers of the unit's cache sockets; empty for a unit that is
-    /// not a fill or has no remote cache.
-    #[cfg(unix)]
-    pub cache_ledgers: Vec<std::sync::Arc<crate::remote_cache::gateway::WriteLedger>>,
 }
 
 pub(crate) struct Output {
@@ -497,17 +416,9 @@ pub(crate) fn host_unit_name(id: Uuid) -> String {
 // floor, then scale at 3.5 GiB per vCPU to leave host headroom for larger jobs.
 const MEMORY_BYTES_PER_VCPU: u64 = 7 * (1 << 29);
 const MEMORY_FLOOR_GIB: u64 = 16;
-// Default-branch cache builds have measured peaks above 16 GiB, even at 4 vCPUs.
-#[cfg(target_os = "linux")]
-const WRITER_MEMORY_FLOOR_GIB: u64 = 24;
 
 fn memory_max_with_floor(vcpus: u32, floor_gib: u64) -> u64 {
     (u64::from(vcpus) * MEMORY_BYTES_PER_VCPU).max(floor_gib.saturating_mul(1 << 30))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn writer_memory_max(vcpus: u32) -> u64 {
-    memory_max_with_floor(vcpus, WRITER_MEMORY_FLOOR_GIB)
 }
 
 #[cfg(not(test))]
@@ -730,70 +641,53 @@ impl Backend for HostBackend {
         // below uses their host forms, and only the sandbox sees caller paths.
         let mapped = paths::mapped_run(config, r);
         // In-place population and repair use caller-spelled sibling paths.
-        // Mapped non-base jobs with siblings must resolve snapshots first.
-        if mapped && !s.base && !r.siblings.is_empty() && s.snapshots.is_none() {
+        // Mapped jobs with siblings must resolve snapshots first.
+        if mapped && !r.siblings.is_empty() && s.snapshots.is_none() {
             return Err(invalid("mapped siblings require resolved snapshots"));
         }
         let host = paths::host_run(config, r);
         let host_siblings = paths::host_siblings(config, &r.siblings);
         let validate = || -> io::Result<()> {
             if mapped {
-                let authorized = paths::validate_mapped_run(config, r, s.base)?;
-                if !s.base {
-                    crate::writer::validate_paths(
-                        config,
-                        paths::host(&authorized.host_workspace),
-                        authorized.host_cwd.as_deref().map(paths::host),
-                        &authorized.host_siblings,
-                        &[],
-                    )?;
-                }
-                return Ok(());
+                let authorized = paths::validate_mapped_run(config, r)?;
+                return paths::protected::validate_paths(
+                    config,
+                    paths::host(&authorized.host_workspace),
+                    authorized.host_cwd.as_deref().map(paths::host),
+                    &authorized.host_siblings,
+                    &[],
+                );
             }
             workspace::validate_destinations(
                 &config.owned_workspace_roots,
-                crate::caller_path::host_str(if s.base {
-                    paths::run(r).caller_cwd.text()
-                } else {
-                    paths::request(r).caller_workspace_key.text()
-                }),
+                crate::caller_path::host_str(paths::request(r).caller_workspace_key.text()),
                 Some(paths::run(r).host_cwd),
                 &r.siblings,
             )?;
-            if config.sibling_snapshot_mode() && !s.base {
+            if config.sibling_snapshot_mode() {
                 workspace::validate_request(paths::request(r), &r.siblings, true)?;
                 workspace::validate_alias_destinations(
                     &config.owned_workspace_roots,
                     &workspace::sibling_aliases(paths::request(r).host_workspace, &r.siblings)?,
                 )?;
             }
-            if !s.base {
-                crate::writer::validate_paths(
-                    config,
-                    paths::request(r).host_workspace,
-                    Some(paths::run(r).host_cwd),
-                    &r.siblings,
-                    &[],
-                )?;
-            }
-            Ok(())
-        };
-        if s.base {
-            validate()?;
-            if !config.writer_enabled() {
-                return Err(io::Error::other("dependency writer account is unavailable"));
-            }
-        } else {
-            // These checks read inside the workspace before the access reclaim
-            // below runs, and the previous job may have locked the runner out
-            // of it (see `workspace_access`).
-            crate::workspace_access::validate_with_repair(
+            paths::protected::validate_paths(
                 config,
-                paths::host(&host.host_workspace),
-                &host_siblings,
-                validate,
-            )?;
-        }
+                paths::request(r).host_workspace,
+                Some(paths::run(r).host_cwd),
+                &r.siblings,
+                &[],
+            )
+        };
+        // These checks read inside the workspace before the access reclaim
+        // below runs, and the previous job may have locked the runner out
+        // of it (see `workspace_access`).
+        crate::workspace_access::validate_with_repair(
+            config,
+            paths::host(&host.host_workspace),
+            &host_siblings,
+            validate,
+        )?;
         let path = host.host_workspace.clone();
         #[cfg(target_os = "linux")]
         if config.boat_profile && path.exists() {
@@ -818,18 +712,6 @@ impl Backend for HostBackend {
                 crate::isolation::restore_runner_checkout_root(&path).map_err(|error| {
                     io::Error::other(format!("restore workspace root ownership: {error}"))
                 })?;
-                if s.base && path.join(".git").is_dir() {
-                    // Writer sandbox setup owns the checkout root and .git as
-                    // motor-cache. Git's repository safety checks include both
-                    // owners, so restore them before the daemon synchronizes.
-                    crate::isolation::restore_runner_checkout_root(&path.join(".git")).map_err(
-                        |error| {
-                            io::Error::other(format!(
-                                "restore writer Git directory ownership: {error}"
-                            ))
-                        },
-                    )?;
-                }
             }
         }
         // A sibling checkout can also be another job's own workspace (for
@@ -840,10 +722,9 @@ impl Backend for HostBackend {
         // workspace yet while its siblings can already exist. Admission never
         // lets a sibling be prepared while a job is running in it, so no job is
         // affected. A job that mounts its siblings from snapshots never reads
-        // or writes their host paths, so it leaves them alone. Writer sandboxes
-        // mount no siblings, so base builds need no sibling repair either.
+        // or writes their host paths, so it leaves them alone.
         #[cfg(target_os = "linux")]
-        if config.isolate_jobs && !s.base && s.snapshots.is_none() {
+        if config.isolate_jobs && s.snapshots.is_none() {
             for sibling in &r.siblings {
                 let sibling = paths::sibling(sibling).host.as_path();
                 if !sibling.is_dir() {
@@ -863,58 +744,38 @@ impl Backend for HostBackend {
                 })?;
             }
         }
-        #[cfg(target_os = "linux")]
-        if !s.base {
-            setup_step(
-                "settle seed intent",
-                crate::seed::settle(&config.state_dir(), &path),
-            )?;
-        }
-        if s.base {
-            setup_step(
-                "checkout workspace",
-                trees.sync_workspace(
+        let caller_commit = r.base_commit.clone().unwrap_or_else(|| {
+            workspace::resolve_caller_commit(
+                &trees.mirror(paths::request(r).caller_repository_root.text()),
+                &r.snapshot_commit,
+            )
+        });
+        setup_step(
+            "populate workspace",
+            crate::setup_log::phase("populate workspace", || match &s.snapshots {
+                // Each sibling comes from its snapshot, mounted at the
+                // sibling's path by the sandbox: only the main workspace
+                // is checked out on the host.
+                Some(_) => trees.populate_main(
+                    paths::host(&path),
                     paths::request(r).caller_repository_root.text(),
-                    crate::caller_path::host(&path),
                     &r.snapshot_commit,
                     &r.tree_hash,
-                    &r.snapshot_commit,
+                    &caller_commit,
                 ),
-            )?;
-        } else {
-            let caller_commit = r.base_commit.clone().unwrap_or_else(|| {
-                workspace::resolve_caller_commit(
-                    &trees.mirror(paths::request(r).caller_repository_root.text()),
+                None => trees.populate(
+                    paths::host(&path),
+                    paths::request(r).caller_repository_root.text(),
                     &r.snapshot_commit,
-                )
-            });
-            setup_step(
-                "populate workspace",
-                crate::setup_log::phase("populate workspace", || match &s.snapshots {
-                    // Each sibling comes from its snapshot, mounted at the
-                    // sibling's path by the sandbox: only the main workspace
-                    // is checked out on the host.
-                    Some(_) => trees.populate_main(
-                        paths::host(&path),
-                        paths::request(r).caller_repository_root.text(),
-                        &r.snapshot_commit,
-                        &r.tree_hash,
-                        &caller_commit,
-                    ),
-                    None => trees.populate(
-                        paths::host(&path),
-                        paths::request(r).caller_repository_root.text(),
-                        &r.snapshot_commit,
-                        &r.siblings,
-                        &s.recorded,
-                        &r.tree_hash,
-                        &caller_commit,
-                    ),
-                }),
-            )?;
-        }
+                    &r.siblings,
+                    &s.recorded,
+                    &r.tree_hash,
+                    &caller_commit,
+                ),
+            }),
+        )?;
         #[cfg(target_os = "linux")]
-        if config.isolate_jobs && !s.base {
+        if config.isolate_jobs {
             setup_step(
                 "rematerialize hard-linked source",
                 crate::source_seal::refresh::linked_sources(config, trees, r),
@@ -940,44 +801,19 @@ impl Backend for HostBackend {
         if mapped && cwd != host.host_cwd {
             return Err(invalid("mapped cwd does not resolve to its host path"));
         }
-        let target = if s.base {
-            #[cfg(target_os = "linux")]
-            if let Some(target) = crate::build_base::prepare_target(config, r)? {
-                target
-            } else {
-                let target = config.writer_scratch_dir().join(s.id.to_string());
-                setup_step("create writer scratch", fs::create_dir_all(&target))?;
-                target
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let target = config.writer_scratch_dir().join(s.id.to_string());
-                setup_step("create writer scratch", fs::create_dir_all(&target))?;
-                target
-            }
-        } else {
-            path.join("target")
-        };
+        let target = path.join("target");
         #[cfg(target_os = "linux")]
-        if !s.base {
-            crate::version_sweep::prepare(config, trees, s, &path);
-        }
+        crate::version_sweep::prepare(config, trees, s, &path);
         #[cfg(target_os = "linux")]
         let remote_plan = config
             .isolate_jobs
-            .then(|| config.unit_remote_cache(s.base))
+            .then(|| config.unit_remote_cache())
             .flatten();
         #[cfg(target_os = "linux")]
         let remote = if let (Some((generation, forwarders)), Some(runtime)) =
             (&remote_plan, &config.remote_cache_runtime)
         {
-            let tools = cache_tools(
-                config,
-                trees,
-                s,
-                path.join("Cargo.toml").is_file(),
-                forwarders,
-            );
+            let tools = cache_tools(path.join("Cargo.toml").is_file(), forwarders);
             if tools.is_empty() {
                 None
             } else {
@@ -995,54 +831,6 @@ impl Backend for HostBackend {
             tracing::warn!(job_id = %s.id, "job cache write credentials unavailable or account changed; binding read-only");
         }
         #[cfg(target_os = "linux")]
-        let mut seeded_environment = None;
-        #[cfg(target_os = "linux")]
-        let mut seeded = if config.isolate_jobs
-            && !s.base
-            && fixed.is_some()
-            && r.siblings.is_empty()
-        {
-            let forwarders: Vec<_> = remote_plan
-                .as_ref()
-                .zip(remote.as_ref())
-                .into_iter()
-                .flat_map(|((_, forwarders), transport)| {
-                    forwarders
-                        .iter()
-                        .filter(|f| transport.has_tool(f.tool()))
-                        .cloned()
-                })
-                .collect();
-            let selected = remote_plan
-                .as_ref()
-                .filter(|_| !forwarders.is_empty())
-                .map(|(generation, _)| (generation.as_ref(), forwarders.as_slice()));
-            let inputs = EnvironmentInputs::before_setup(config, s, &cwd, &target, selected)?;
-            match job_environment(config, trees, s, &inputs, s.cpus.len() as u32) {
-                Ok(env) => {
-                    let seeded = crate::seed::seed(config, trees, s, fixed.as_ref(), &env)?;
-                    if seeded {
-                        seeded_environment = Some(env);
-                    }
-                    seeded
-                }
-                Err(error) => {
-                    tracing::warn!(job_id = %s.id, %error, "build base seed identity unavailable; building without seed");
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        #[cfg(target_os = "linux")]
-        let seed_target = seeded.then(|| crate::seed::pin_target(&path)).transpose()?;
-        #[cfg(all(test, target_os = "linux"))]
-        if seeded {
-            if let Some(hook) = &config.after_seed {
-                hook(&target)?;
-            }
-        }
-        #[cfg(target_os = "linux")]
         if config.isolate_jobs && rust_job(config, s) {
             // Materialization holds the workspace reservation, not the global
             // state lock. Finish target maintenance before granting the sandbox.
@@ -1056,7 +844,7 @@ impl Backend for HostBackend {
             // the embedded source invalidate the cache.
             trees.state.join(format!(
                 "prefrontal-build-slot-{}",
-                crate::build_base::supervisor_digest()
+                crate::compile_cache::supervisor_digest()
             ))
         } else {
             wrapper
@@ -1108,7 +896,7 @@ impl Backend for HostBackend {
                 &r.snapshot_commit,
                 &r.siblings,
             );
-            let network = !s.base && r.network == Some(Network::Outbound);
+            let network = r.network == Some(Network::Outbound);
             let undeclared_git = if network {
                 workspace::dependencies::undeclared_locked_git_commits(
                     &lockfiles,
@@ -1121,15 +909,12 @@ impl Backend for HostBackend {
                 .dependency_fetch_routes_for_lockfiles(&r.git_dependencies, &lockfiles)
             {
                 Ok(routes) => routes,
-                Err(error) if !s.base && r.network == Some(Network::Outbound) => {
+                Err(error) if r.network == Some(Network::Outbound) => {
                     tracing::warn!(job_id = %s.id, %error, "dependency mirror route selection unavailable; prefetch will use upstream sources");
                     (BTreeMap::new(), Vec::new())
                 }
                 Err(error) => return Err(error),
             };
-            if s.base && !missing.is_empty() {
-                return Err(invalid(missing.join("; ")));
-            }
             let locks: Vec<_> = routes
                 .values()
                 .map(|mirror| trees.dependency_lock(mirror))
@@ -1144,7 +929,7 @@ impl Backend for HostBackend {
                 .collect::<io::Result<_>>()?;
             if let Err(error) = trees.refresh_dependency_aliases_for_lockfiles(&lockfiles, &routes)
             {
-                if !s.base && r.network == Some(Network::Outbound) {
+                if r.network == Some(Network::Outbound) {
                     tracing::warn!(job_id = %s.id, %error, "dependency mirror aliases unavailable; prefetch will use upstream sources");
                     routes.clear();
                 } else {
@@ -1163,55 +948,34 @@ impl Backend for HostBackend {
             let sandbox = setup_step(
                 "prepare isolated job sandbox",
                 crate::setup_log::phase("prepare isolated sandbox", || {
-                    if s.base {
-                        crate::isolation::Sandbox::prepare_writer(
-                            s.id,
-                            &trees.state,
-                            paths::JobTree::new(&path, paths::caller_checkout(r))
-                                .with_fixed(fixed.as_ref()),
-                            &target,
-                            wrapper.as_deref(),
-                            &config.build_slot_root,
-                            config.rustc_slots,
-                            &routes,
-                            &r.tree_hash,
-                            &crate::isolation::JavascriptTools::for_config(config),
-                            config.boat_profile,
-                            config.tenant_vm,
-                            config.shared_compile_cache(),
-                            remote.as_ref(),
-                            config.cargo_home.as_deref(),
-                        )
-                    } else {
-                        let returned_paths: Vec<_> = crate::caller_path::run(r)
-                            .caller_return_paths
-                            .iter()
-                            .filter_map(|path| crate::return_paths::relative(r, path).ok())
-                            .collect();
-                        crate::isolation::Sandbox::prepare_with_dependencies(
-                            s.id,
-                            &trees.state,
-                            paths::JobTree::new(&path, paths::caller_checkout(r))
-                                .with_fixed(fixed.as_ref()),
-                            &target,
-                            &r.siblings,
-                            wrapper.as_deref(),
-                            &config.build_slot_root,
-                            config.rustc_slots,
-                            &routes,
-                            &undeclared_git,
-                            &r.tree_hash,
-                            paths::request(r).caller_repository_root.text(),
-                            config.tenant_vm,
-                            config.shared_compile_cache(),
-                            snapshots.as_ref(),
-                            &crate::isolation::JavascriptTools::for_config(config),
-                            remote.as_ref(),
-                            network,
-                            config.cargo_home.as_deref(),
-                            &returned_paths,
-                        )
-                    }
+                    let returned_paths: Vec<_> = crate::caller_path::run(r)
+                        .caller_return_paths
+                        .iter()
+                        .filter_map(|path| crate::return_paths::relative(r, path).ok())
+                        .collect();
+                    crate::isolation::Sandbox::prepare_with_dependencies(
+                        s.id,
+                        &trees.state,
+                        paths::JobTree::new(&path, paths::caller_checkout(r))
+                            .with_fixed(fixed.as_ref()),
+                        &target,
+                        &r.siblings,
+                        wrapper.as_deref(),
+                        &config.build_slot_root,
+                        config.rustc_slots,
+                        &routes,
+                        &undeclared_git,
+                        &r.tree_hash,
+                        paths::request(r).caller_repository_root.text(),
+                        config.tenant_vm,
+                        config.shared_compile_cache(),
+                        snapshots.as_ref(),
+                        &crate::isolation::JavascriptTools::for_config(config),
+                        remote.as_ref(),
+                        network,
+                        config.cargo_home.as_deref(),
+                        &returned_paths,
+                    )
                     // When a job ends, the engine checks whether systemd stopped its
                     // unit for exceeding the memory limit (Result=oom-kill), then
                     // resets the unit so systemd unloads it. Keep it loaded until then.
@@ -1221,7 +985,6 @@ impl Backend for HostBackend {
                         #[cfg(test)]
                         let sandbox = sandbox.with_memory_floor_gib(config.memory_floor_gib);
                         sandbox
-                            .with_writer_runtime_limit(config.writer_runtime_limit)
                             .retaining_failed_units()
                             .in_tenant_vm(config.tenant_vm)
                             .with_cargo_image(config.per_job.then(|| config.image_cargo.clone()))
@@ -1245,7 +1008,7 @@ impl Backend for HostBackend {
                         }
                     })
                     .map(|sandbox| {
-                        if !s.base && motor_winagent::pipestatus::wanted(&r.command) {
+                        if motor_winagent::pipestatus::wanted(&r.command) {
                             sandbox.recording_pipestatus()
                         } else {
                             sandbox
@@ -1260,26 +1023,6 @@ impl Backend for HostBackend {
                     })
                 }),
             )?;
-            if let Some(target_pin) = &seed_target {
-                let actual = job_environment(
-                    config,
-                    trees,
-                    s,
-                    &EnvironmentInputs {
-                        host_cwd: &cwd,
-                        target: &target,
-                        wrapper: sandbox.wrapper.as_deref(),
-                        remote: sandbox.cache_generation(),
-                    },
-                    s.cpus.len() as u32,
-                )?;
-                seeded = crate::seed::confirm_environment(
-                    target_pin,
-                    seeded_environment.as_ref().unwrap(),
-                    &actual,
-                    s.id,
-                )?;
-            }
             let sandbox = sandbox.tracking_cleanup(config.background_deletes.clone());
             let sandbox = if config.boat_profile {
                 let sandbox = sandbox.with_boat_temporary_paths()?;
@@ -1300,11 +1043,7 @@ impl Backend for HostBackend {
                 sandbox
             };
             wrapper = sandbox.wrapper.clone();
-            Some(if seeded {
-                Box::new(SeededSandbox(sandbox)) as Box<dyn IsolationLauncher>
-            } else {
-                Box::new(sandbox) as Box<dyn IsolationLauncher>
-            })
+            Some(Box::new(sandbox) as Box<dyn IsolationLauncher>)
         } else {
             None
         };
@@ -1400,31 +1139,21 @@ impl Backend for HostBackend {
                 &s.cpus,
                 JobResources {
                     vcpus: weight,
-                    memory_mib: (config.tenant_vm && !config.boat_profile && !s.base)
+                    memory_mib: (config.tenant_vm && !config.boat_profile)
                         .then_some(s.memory_mib)
                         .flatten(),
                 },
                 #[cfg(target_os = "linux")]
-                if s.base {
-                    crate::source_seal::Sources::CompileCacheWriter
-                } else {
-                    crate::source_seal::Sources::snapshot(config, trees, r)
-                },
+                crate::source_seal::Sources::snapshot(config, trees, r),
             )
         } else {
             // The non-isolated host backend is development-only and does not pin CPUs.
             platform::launch(&s.request.command, &prepared.host_cwd, &env)
         }?;
-        #[cfg(target_os = "linux")]
-        let cache_ledgers = launch.cache_ledgers();
-        #[cfg(all(unix, not(target_os = "linux")))]
-        let cache_ledgers = Vec::new();
         Ok(Launch {
             process: Some(launch.identity),
             durable_output: launch.durable_output,
             execution: Box::new(launch),
-            #[cfg(unix)]
-            cache_ledgers,
         })
     }
 
@@ -1501,9 +1230,6 @@ impl Backend for HostBackend {
         trees: &Trees,
         job: &Job,
     ) -> io::Result<Option<Vec<String>>> {
-        if job.base {
-            return Ok(None);
-        }
         trees
             .changes_for_request(
                 &paths::job_workspace(config, job),
@@ -1565,52 +1291,22 @@ impl Execution for platform::Launch {
     }
 }
 
+/// The cache tools a job's unit gets a socket for: sccache only for a Cargo
+/// workspace, ccache whenever the host offers it.
 #[cfg(target_os = "linux")]
 pub(crate) fn cache_tools(
-    config: &Config,
-    trees: &Trees,
-    setup: &Setup,
     cargo: bool,
     forwarders: &[crate::remote_cache::transport::Forwarder],
 ) -> Vec<crate::remote_cache::gateway::Tool> {
-    let declaration = if setup.base && config.base_commands.is_empty() {
-        crate::writer::declaration::read(
-            &trees.mirror(paths::request(&setup.request).caller_repository_root.text()),
-            &setup.request.snapshot_commit,
-        )
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    use crate::remote_cache::gateway::Tool;
     forwarders
         .iter()
         .map(|f| f.tool())
-        .filter(|tool| match tool {
-            crate::remote_cache::gateway::Tool::Sccache => {
-                cargo
-                    || (setup.base
-                        && declaration.as_ref().is_some_and(|d| {
-                            d.fills
-                                .iter()
-                                .any(|f| f.tool == crate::writer::declaration::Tool::Sccache)
-                        }))
-            }
-            crate::remote_cache::gateway::Tool::Ccache => {
-                !setup.base
-                    || declaration.as_ref().is_some_and(|d| {
-                        d.fills
-                            .iter()
-                            .any(|f| f.tool == crate::writer::declaration::Tool::Ccache)
-                    })
-            }
-        })
+        .filter(|tool| cargo || matches!(tool, Tool::Ccache))
         .collect()
 }
 
-/// Assemble the effective environment before seeding and again for launch.
-/// The caller supplies the same selected wrapper and remote transport to both;
-/// no generated wrapper executable is needed to compute these values.
+/// The effective environment of a prepared job.
 pub(crate) fn job_environment(
     config: &Config,
     trees: &Trees,
@@ -1619,21 +1315,8 @@ pub(crate) fn job_environment(
     weight: u32,
 ) -> io::Result<BTreeMap<String, String>> {
     // Sandbox preparation changes checkout ownership and Git visibility. Read
-    // profile inputs from the same immutable mirror before seeding and launch.
+    // profile inputs from the immutable mirror instead of the checkout.
     let repository = trees.mirror(paths::request(&s.request).caller_repository_root.text());
-    job_environment_in(config, trees, s, prepared, weight, &repository)
-}
-
-/// Use the same environment assembly for a checkout and a mirror-only fill
-/// plan. Profile settings always come from the requested immutable Git tree.
-pub(crate) fn job_environment_in(
-    config: &Config,
-    trees: &Trees,
-    s: &Setup,
-    prepared: &EnvironmentInputs<'_>,
-    weight: u32,
-    repository: &Path,
-) -> io::Result<BTreeMap<String, String>> {
     let r = &s.request;
     let mut env = BTreeMap::new();
     for &key in JOB_BASE_ENV {
@@ -1708,14 +1391,14 @@ pub(crate) fn job_environment_in(
         "CARGO_TARGET_DIR".to_string(),
         job_path(prepared.target).to_string_lossy().to_string(),
     );
-    compile_cache_environment_in(config, s, prepared, &mut env, repository)?;
+    compile_cache_environment_in(config, s, prepared, &mut env, &repository)?;
     // Sandbox::command enforces these even when the local compiler cache is off.
     #[cfg(target_os = "linux")]
     if config.isolate_jobs {
         env.insert("CARGO_HOME".into(), crate::compile_cache::CARGO_HOME.into());
         crate::isolation::cargo_offline_environment(&mut env, r.network == Some(Network::Outbound));
-        // The launch adds these too; the environment fingerprint that base
-        // records compare must describe the environment the job really gets.
+        // The launch adds these too; keep this map the environment the job
+        // really gets.
         crate::isolation::cross_compilers::arm64_windows(
             &mut env,
             &crate::isolation::cross_compilers::root(),
@@ -1785,20 +1468,11 @@ fn compile_cache_environment_in(
             &setup.request.tree_hash,
             config.sccache_size_gib,
         );
-        if setup.base {
-            env.insert("SCCACHE_LOCAL_RW_MODE".into(), "READ_WRITE".into());
-            env.insert("CARGO_INCREMENTAL".into(), "1".into());
-            env.insert(
-                "SCCACHE_SERVER_UDS".into(),
-                config.writer_sccache_server_uds(setup.id),
-            );
-        }
         if prepared.wrapper.is_none()
-            && (setup.base
-                || !crate::compile_cache::configured_wrapper(
-                    &paths::host_run(config, &setup.request).host_workspace,
-                    prepared.host_cwd,
-                )?)
+            && !crate::compile_cache::configured_wrapper(
+                &paths::host_run(config, &setup.request).host_workspace,
+                prepared.host_cwd,
+            )?
         {
             env.insert("RUSTC_WRAPPER".into(), "sccache".into());
         }
@@ -1826,14 +1500,13 @@ fn compile_cache_environment_in(
     Ok(())
 }
 
-/// A cache fill, or a job whose workspace root is a Cargo workspace.
+/// A job whose workspace root is a Cargo workspace.
 #[cfg(target_os = "linux")]
 fn rust_job(config: &Config, setup: &Setup) -> bool {
-    setup.base
-        || paths::host_run(config, &setup.request)
-            .host_workspace
-            .join("Cargo.toml")
-            .is_file()
+    paths::host_run(config, &setup.request)
+        .host_workspace
+        .join("Cargo.toml")
+        .is_file()
 }
 
 /// Remove inherited cache settings before adding runner-generated values.
@@ -1855,21 +1528,18 @@ pub(crate) fn scrub_inherited_cache_environment(
     if !local && !remote {
         return;
     }
-    // Declared C/C++ fills and jobs need not contain a Cargo manifest.
+    // C/C++ jobs need not contain a Cargo manifest.
     env.retain(|key, _| !key.starts_with("CCACHE_"));
     #[cfg(target_os = "linux")]
-    if !(setup.base || rust_job(config, setup)) {
-        return;
+    if rust_job(config, setup) {
+        env.retain(|key, _| {
+            !crate::remote_cache::environment::INHERITED_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        });
     }
     #[cfg(not(target_os = "linux"))]
-    if !setup.base {
-        return;
-    }
-    env.retain(|key, _| {
-        !crate::remote_cache::environment::INHERITED_PREFIXES
-            .iter()
-            .any(|prefix| key.starts_with(prefix))
-    });
+    let _ = setup;
 }
 
 /// The remote cache's job delta, when the integration is on for this unit.
@@ -1902,18 +1572,12 @@ fn remote_cache_environment(
         crate::remote_cache::provisioning::HostRole::of(config),
         forwarders,
         generation,
-        if setup.base {
-            crate::remote_cache::environment::Mode::Fill
-        } else if job_cache_write(config, setup, generation) {
+        if job_cache_write(config, setup, generation) {
             crate::remote_cache::environment::Mode::JobWrite
         } else {
             crate::remote_cache::environment::Mode::JobRead
         },
-        if setup.base {
-            paths::run(&setup.request).caller_cwd.text()
-        } else {
-            paths::request(&setup.request).caller_workspace_key.text()
-        },
+        paths::request(&setup.request).caller_workspace_key.text(),
         env,
     );
     Ok(())
@@ -2000,9 +1664,7 @@ pub(crate) fn remote_cache_job_environment(
         .filter(|_| crate::remote_cache::ccache::installed(role))
     {
         delta.extend(crate::remote_cache::ccache::environment(
-            forwarder,
-            mode == crate::remote_cache::environment::Mode::Fill,
-            workspace,
+            forwarder, workspace,
         ));
     }
     env.extend(delta);

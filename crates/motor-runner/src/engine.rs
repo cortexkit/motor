@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use crate::remote_cache::publication;
 use crate::{
     backend::{self, setup_step, Backend, BackendKind, Prepared, Setup},
     caller_path as paths,
@@ -7,7 +5,6 @@ use crate::{
     platform,
     storage::*,
     workspace::{self, Trees},
-    writer::declaration::Compilers,
 };
 use fs2::FileExt;
 use motor_protocol::*;
@@ -23,18 +20,6 @@ use std::{
 // Backfill unused capacity briefly, then drain for the oldest waiting head.
 // Rotation alone lets a stream of new workspaces starve a recently used one.
 const BACKFILL_GRACE_MS: u64 = 60_000;
-
-fn resumable_base(job: &Job) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        job.base && job.base_launch.is_some() && job.durable_output
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = job;
-        false
-    }
-}
 
 /// How long the refs a have reply pins (`workspace::HELD_REFS`) outlive the
 /// reply. The bundle built from the reply arrives after the sender builds and
@@ -60,8 +45,6 @@ mod guest_disk;
 mod health;
 #[cfg(target_os = "linux")]
 mod host_storage;
-#[path = "migration.rs"]
-mod migration;
 #[path = "mirror_reports.rs"]
 mod mirror_reports;
 mod pending_start;
@@ -73,9 +56,6 @@ mod remote_cache_engine;
 #[path = "retirement.rs"]
 mod retirement;
 mod scheduling;
-#[cfg(target_os = "linux")]
-#[path = "seed_build_log.rs"]
-mod seed_build_log;
 mod setup_watch;
 #[path = "sibling_eviction.rs"]
 mod sibling_eviction;
@@ -194,8 +174,6 @@ pub struct Config {
     pub rustc_slots: u32,
     /// Maximum size of the per-instance compiler cache, in GiB.
     pub sccache_size_gib: u64,
-    #[cfg(target_os = "linux")]
-    pub(crate) writer_account: Option<crate::isolation::WriterAccount>,
     pub backend: BackendKind,
     pub vm_config: Option<PathBuf>,
     /// Allow an explicitly selected host backend on a macOS development host only.
@@ -259,9 +237,6 @@ pub struct Config {
     /// Time limit of one sibling snapshot helper unit running a JavaScript
     /// install while a snapshot is created.
     pub snapshot_javascript_timeout: Duration,
-    /// Runtime cap for a cache fill or base build, independent of queue/setup
-    /// time. Linux also enforces it in the writer unit if the daemon stops.
-    pub writer_runtime_limit: Duration,
     /// Most entries one workspace's freshness record keeps per sibling; older
     /// closed entries are folded into one `unknown` entry beyond it (see
     /// `sibling_snapshots::freshness`). At least 2.
@@ -301,25 +276,6 @@ pub struct Config {
     pub(crate) job_network_hook: Option<crate::network::Hook>,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) background_deletes: Arc<std::sync::atomic::AtomicUsize>,
-    /// The background warm build's commands, run in order with `&&`. Empty
-    /// (the default) derives them per repository from the tree being warmed,
-    /// see `workspace::warm_command`; a non-empty list overrides that for
-    /// every repository.
-    pub base_commands: Vec<String>,
-    /// How long a published fill of the remote cache stays fresh. Every
-    /// repository with a local fill record is refilled within this period, so
-    /// it must stay well below the store's 30-day lifecycle (see
-    /// [`crate::remote_cache::publication::validate_bounds`]).
-    pub refresh_period: Duration,
-    /// How long a descriptor that failed to publish waits before a fill of it
-    /// may be queued again. It must stay below `refresh_period`, and
-    /// `refresh_period` plus the fixed 48 h refill bound plus this must stay
-    /// below the store's lifecycle.
-    pub publish_retry_interval: Duration,
-    /// Keep fixtures focused on foreground jobs without using drain to suppress
-    /// maintenance: draining also refuses accepted jobs that are still queued.
-    #[cfg(test)]
-    pub(crate) disable_warm_builds: bool,
     pub(crate) setup_limits: setup_watch::SetupLimits,
     /// Let fixtures advance the scheduler explicitly when observations must not
     /// be consumed by a concurrent background tick.
@@ -330,25 +286,9 @@ pub struct Config {
     #[cfg(test)]
     pub(crate) manual_maintenance: bool,
     #[cfg(test)]
-    pub(crate) writer_unavailable: bool,
-    /// Stands in for whether a tenant VM's provisioning holds a write key.
-    /// Portable fixtures run without job isolation, so they never start the
-    /// remote cache runtime that reads the real provisioning files.
-    #[cfg(test)]
-    pub(crate) tenant_write_key: Option<bool>,
-    #[cfg(test)]
     pub(crate) before_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) fail_materialize: bool,
-    /// Only the negative control proving that a seed without source time-setting
-    /// can build stale may disable the time step. No production switch exists.
-    /// Seeding runs only on Linux, so these hooks exist only in Linux tests.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) seed_without_times: bool,
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) before_seed_launch: Option<JobWriteHook>,
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) after_seed: Option<JobWriteHook>,
     #[cfg(test)]
     pub(crate) cpu_topology: Option<CpuTopology>,
     #[cfg(test)]
@@ -497,15 +437,10 @@ pub(crate) fn workspace_setup_detail(step: &str, error: &io::Error) -> String {
 /// Request environment values shorter than this stay visible in refusal details.
 pub(crate) const REDACTED_ENV_VALUE_MIN_BYTES: usize = 8;
 
-/// vCPUs a background warm build claims when the host has them.
-const WARM_BUILD_VCPUS: u32 = 4;
-
 /// Default time limit of each sibling snapshot helper unit. A cold Cargo
 /// registry or JavaScript package cache can take minutes to fill; a helper
 /// still running after this is stuck.
 const DEFAULT_SNAPSHOT_HELPER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-// Cold repository builds include test artifacts and a clippy warm-up pass.
-pub(crate) const DEFAULT_WRITER_RUNTIME_LIMIT: Duration = Duration::from_secs(90 * 60);
 
 /// Default of `Config::sibling_snapshot_cap`. With the 24-hour idle expiry
 /// it bounds snapshot disk use at about 3 GiB in the worst case for the four
@@ -611,8 +546,6 @@ impl Config {
             reserve_daemon_core: true,
             rustc_slots: 24,
             sccache_size_gib: 200,
-            #[cfg(target_os = "linux")]
-            writer_account: None,
             backend: BackendKind::Host,
             vm_config: None,
             // Library fixtures exercise the portable executor on native macOS.
@@ -652,7 +585,6 @@ impl Config {
             drop_timeout: Duration::from_secs(60),
             snapshot_prefetch_timeout: DEFAULT_SNAPSHOT_HELPER_TIMEOUT,
             snapshot_javascript_timeout: DEFAULT_SNAPSHOT_HELPER_TIMEOUT,
-            writer_runtime_limit: DEFAULT_WRITER_RUNTIME_LIMIT,
             sibling_freshness_entries: crate::sibling_snapshots::freshness::DEFAULT_RECORD_ENTRIES,
             sibling_snapshot_cap: DEFAULT_SIBLING_SNAPSHOT_CAP,
             sibling_snapshot_idle: DEFAULT_SIBLING_SNAPSHOT_IDLE,
@@ -682,31 +614,15 @@ impl Config {
                     .as_millis() as u64
             }),
             background_deletes: Arc::default(),
-            base_commands: Vec::new(),
-            refresh_period: crate::remote_cache::publication::default_refresh_period(),
-            publish_retry_interval:
-                crate::remote_cache::publication::default_publish_retry_interval(),
             setup_limits: Default::default(),
-            #[cfg(test)]
-            disable_warm_builds: false,
             #[cfg(test)]
             manual_tick: false,
             #[cfg(test)]
             manual_maintenance: false,
             #[cfg(test)]
-            writer_unavailable: false,
-            #[cfg(test)]
-            tenant_write_key: None,
-            #[cfg(test)]
             before_gate: None,
             #[cfg(test)]
             fail_materialize: false,
-            #[cfg(all(test, target_os = "linux"))]
-            seed_without_times: false,
-            #[cfg(all(test, target_os = "linux"))]
-            before_seed_launch: None,
-            #[cfg(all(test, target_os = "linux"))]
-            after_seed: None,
             #[cfg(test)]
             cpu_topology: None,
             #[cfg(test)]
@@ -762,11 +678,6 @@ impl Config {
     /// Validate serve options without opening the state directory or taking locks.
     pub fn check_options(&self) -> io::Result<()> {
         crate::tenant_local::check_vm_options(self)?;
-        if self.writer_runtime_limit.is_zero() {
-            return Err(io::Error::other(
-                "--writer-runtime-limit-secs must be positive",
-            ));
-        }
         if self.per_job && (!self.tenant_vm || self.boat_profile) {
             return Err(io::Error::other("--per-job requires a tenant runner"));
         }
@@ -847,8 +758,7 @@ impl Config {
     }
 
     pub(crate) fn shared_compile_cache(&self) -> bool {
-        // Hosted runners have no cache writer to populate a shared reader.
-        // Even in read-only mode, sccache's C preprocessor tries to create a
+        // Hosted runners have no shared disk cache. Even in read-only mode, sccache's C preprocessor tries to create a
         // directory in an empty cache, which fails on the read-only mount.
         !self.boat_profile && !self.tenant_vm
     }
@@ -862,117 +772,20 @@ impl Config {
     #[cfg(target_os = "linux")]
     pub(crate) fn unit_remote_cache(
         &self,
-        fill: bool,
     ) -> Option<(
         std::sync::Arc<crate::remote_cache::provisioning::ActiveGeneration>,
         Vec<crate::remote_cache::transport::Forwarder>,
     )> {
-        self.remote_cache_available(fill)?;
+        self.remote_cache_available()?;
         let runtime = self.remote_cache_runtime.as_ref()?;
         Some((runtime.watch.admit()?, runtime.forwarders()))
     }
-    /// Whether the remote compile cache can be on for a job or a fill of this
-    /// runner at all, before provisioning is read: the runner switch must be
-    /// set, that switch must be honoured (which needs job isolation), and the
-    /// role must be one that may write. The build server and a tenant VM may
-    /// fill; Boat only ever reads, so no Boat unit can have a fill with it on.
-    ///
-    /// This is about the role, not about whether a writer account or a write
-    /// key exists right now: a role that may write is a role whose unit gets
-    /// the cache environment. A missing account fails the fill itself later,
-    /// and a tenant without a write key never queues one (see
-    /// [`Config::writer_enabled`]).
+    /// Whether the remote compile cache can be on for a job of this runner at
+    /// all, before provisioning is read: the runner switch must be set, and it
+    /// is honoured only with job isolation and without a job VM backend.
     #[cfg(unix)]
-    pub(crate) fn remote_cache_available(&self, fill: bool) -> Option<()> {
-        if !self.remote_cache || !self.isolate_jobs || self.vm_instance() {
-            return None;
-        }
-        if fill && self.boat_profile {
-            return None;
-        }
-        Some(())
-    }
-    /// Whether a tenant VM's provisioning holds a read-write key that a fill
-    /// admitted now would sign with. The store policy confines that key to the
-    /// tenant's own prefix, so the runner needs nothing beyond the configured
-    /// prefix to keep a fill inside it.
-    #[cfg(unix)]
-    pub(crate) fn tenant_write_key_held(&self) -> bool {
-        #[cfg(test)]
-        if let Some(held) = self.tenant_write_key {
-            return held;
-        }
-        self.remote_cache_available(true).is_some()
-            && self.remote_cache_runtime.as_ref().is_some_and(|runtime| {
-                runtime
-                    .watch
-                    .admit()
-                    .is_some_and(|generation| generation.write_key.is_some())
-            })
-    }
-    /// Job VMs never run maintenance fills. Shared tenants need a write key.
-    pub(crate) fn tenant_fills(&self) -> bool {
-        if self.per_job {
-            return false;
-        }
-        #[cfg(unix)]
-        return self.tenant_write_key_held();
-        #[cfg(not(unix))]
-        false
-    }
-    /// Endpoint for one trusted Linux build that populates the compiler cache,
-    /// independent of the runner's state paths.
-    #[cfg(target_os = "linux")]
-    pub fn writer_sccache_server_uds(&self, fill: Uuid) -> String {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        use sha2::{Digest, Sha256};
-
-        // sccache expects the literal backslash-x00 prefix for abstract sockets.
-        // Hash the instance to bound the name even for long instance names. Linux
-        // abstract sockets belong to the network namespace: the writer unit's
-        // private network lets only its own processes reach this server.
-        let instance = URL_SAFE_NO_PAD.encode(Sha256::digest(self.instance.as_bytes()));
-        format!(r"\x00motor-sccache-{instance}-{fill}")
-    }
-    pub(crate) fn writer_scratch_dir(&self) -> PathBuf {
-        self.state_dir().join("writer-scratch")
-    }
-    pub(crate) fn writer_enabled(&self) -> bool {
-        if self.macos_instance() {
-            return false;
-        }
-        #[cfg(windows)]
-        if self.windows_instance() {
-            return false;
-        }
-        // Boat spends leased CPU time on a single job: even an idle-started
-        // fill can consume the next job's quota or hold a setup lock after it
-        // arrives, and Boat only ever reads the cache.
-        if self.boat_profile {
-            return false;
-        }
-        // A tenant VM fills only when its tenant was given a write key. A
-        // keyed tenant accepts the delay an idle-started fill can cause a job
-        // placed after it, because it fills its own cache with its own
-        // capacity, as the build server does: within the CPU its leases
-        // already hold, or the idle quota of one vCPU. The fill's permits are
-        // reported in health, so the host advertises less free capacity while
-        // it runs and the broker places new jobs elsewhere.
-        if self.tenant_vm && !self.tenant_fills() {
-            return false;
-        }
-        #[cfg(test)]
-        if self.writer_unavailable {
-            return false;
-        }
-        if !self.isolate_jobs {
-            // Portable fixtures model maintenance without host accounts.
-            return true;
-        }
-        #[cfg(target_os = "linux")]
-        return self.writer_account.is_some();
-        #[cfg(not(target_os = "linux"))]
-        false
+    pub(crate) fn remote_cache_available(&self) -> Option<()> {
+        (self.remote_cache && self.isolate_jobs && !self.vm_instance()).then_some(())
     }
     /// The execution backend, not the runner host OS, determines the platform.
     pub fn served_platform(&self) -> Platform {
@@ -1216,17 +1029,6 @@ struct Inner {
     /// Reserve-file allocation claims the idle interval, then releases the state
     /// lock while writing and syncing the file.
     restoring_reserve: bool,
-    writer: Option<Uuid>,
-    #[cfg(target_os = "linux")]
-    cache_fills: BTreeMap<Uuid, crate::writer::CacheFill>,
-    /// Per fill, the write ledgers of its cache sockets, kept until its
-    /// publication is decided.
-    #[cfg(unix)]
-    fill_ledgers: BTreeMap<Uuid, Vec<std::sync::Arc<crate::remote_cache::gateway::WriteLedger>>>,
-    base_finishes: BTreeMap<Uuid, BaseFinish>,
-    /// Settlement workers cannot share execution's `finalizing` claim: an
-    /// exiting launch/monitor may clear that claim while cleanup still runs.
-    base_settling: BTreeSet<Uuid>,
     drain_deadline: Option<std::time::Instant>,
     jobs: BTreeMap<Uuid, Job>,
     queue_wait_history: queue_wait::QueueWaitHistory,
@@ -1242,17 +1044,8 @@ struct Inner {
     evicting_caches: BTreeSet<PathBuf>,
     /// The maintenance worker advances this after a pass, skipping elapsed turns.
     maintained_ms: u64,
-    /// The remote cache's switch state this runner last acted on; saved with
-    /// the catalog so a change made while it was stopped is still a
-    /// transition at the first re-read.
-    publishing_seen: crate::remote_cache::publishing::Seen,
-    /// When the remote cache's refresh timer last ran, in runner-clock
-    /// milliseconds. Only a publishing runner uses it.
-    #[cfg(unix)]
-    refreshed_ms: Option<u64>,
-    /// Workspaces being set up without the state lock held, by workspace key
-    /// (`base:<root>` for a warm build): a prepare materializing a workspace,
-    /// or a job whose checkout and target are being made ready before launch.
+    /// Workspaces being set up without the state lock held, by workspace
+    /// key: a prepare materializing a workspace, or a job whose checkout and target are being made ready before launch.
     /// Scheduling treats a reserved key, and the siblings it checks out, as in
     /// use.
     reserved: BTreeMap<String, Reservation>,
@@ -1320,7 +1113,7 @@ fn nested_workspace_detail(
             .map(|s| paths::sibling(s).caller.text().as_str()),
     ) {
         if paths::mapped_root(config, candidate).is_some() {
-            if let Some(detail) = mapped_nested_detail(inner, config, candidate, false) {
+            if let Some(detail) = mapped_nested_detail(inner, config, candidate) {
                 return Some(detail);
             }
         }
@@ -1344,9 +1137,6 @@ fn nested_workspace_detail(
         for request in inner
             .jobs
             .values()
-            // Cache-fill jobs use base:<root> as a scheduling key, not a filesystem
-            // path. Writer-path validation checks each fill job's actual checkout cwd.
-            .filter(|job| !job.base)
             // Settled terminal jobs no longer own paths; created workspaces are
             // in the catalog. Cancellation can publish a terminal record while
             // setup is still creating its checkout, so keep including that
@@ -1418,20 +1208,15 @@ fn nested_workspace_detail(
     })
 }
 
-fn mapped_nested_detail(
-    inner: &Inner,
-    config: &Config,
-    candidate: &str,
-    fill: bool,
-) -> Option<String> {
-    let mut known: Vec<(String, bool)> = Vec::new();
+fn mapped_nested_detail(inner: &Inner, config: &Config, candidate: &str) -> Option<String> {
+    let mut known: Vec<String> = Vec::new();
     for (key, record) in paths::entries(&inner.catalog.workspaces) {
-        known.push((key.caller.text().clone(), false));
+        known.push(key.caller.text().clone());
         known.extend(
             record
                 .siblings
                 .iter()
-                .map(|s| (paths::sibling(s).caller.text().clone(), false)),
+                .map(|s| paths::sibling(s).caller.text().clone()),
         );
     }
     for request in inner
@@ -1441,144 +1226,35 @@ fn mapped_nested_detail(
         .filter_map(|job| job.request.as_ref())
         .chain(inner.admitting.values())
     {
-        let checkout = paths::run(request).workspace;
-        known.push((
-            checkout.checkout().caller.text().clone(),
-            matches!(checkout, paths::WorkspacePlan::Fill { .. }),
-        ));
+        known.push(paths::run(request).workspace.caller.text().clone());
         known.extend(
             request
                 .siblings
                 .iter()
-                .map(|s| (paths::sibling(s).caller.text().clone(), false)),
+                .map(|s| paths::sibling(s).caller.text().clone()),
         );
     }
     for request in inner.preparing.values() {
-        known.push((
-            paths::request(request).caller_workspace_key.text().clone(),
-            false,
-        ));
+        known.push(paths::request(request).caller_workspace_key.text().clone());
         known.extend(
             request
                 .siblings
                 .iter()
-                .map(|s| (paths::sibling(s).caller.text().clone(), false)),
+                .map(|s| paths::sibling(s).caller.text().clone()),
         );
     }
-    for (repository, record) in paths::entries(&inner.catalog.repositories) {
-        if let Some(desired) = &record.desired {
-            if let Ok(checkout) = paths::fill_checkout(
-                config,
-                paths::base(desired).caller.text(),
-                repository.caller.text(),
-            ) {
-                known.push((checkout.to_string_lossy().into_owned(), true));
-            }
-        }
-    }
     let candidate_path = Path::new(candidate);
-    known.into_iter().find_map(|(other, other_fill)| {
-        if paths::mapped_root(config, &other).is_none() || (fill && other_fill && candidate_path == Path::new(&other)) {
-            return None;
-        }
-        ((candidate_path != Path::new(&other) || fill || other_fill)
-            && paths::overlaps(candidate_path, Path::new(&other))).then(|| format!(
+    known.into_iter().find_map(|other| {
+        (paths::mapped_root(config, &other).is_some()
+            && candidate_path != Path::new(&other)
+            && paths::overlaps(candidate_path, Path::new(&other)))
+        .then(|| {
+            format!(
                 "path {candidate} overlaps runner workspace or sibling {other}; nested workspaces aren't supported"
-            ))
+            )
+        })
     })
 }
-
-/// What `Runner::queue_base_planned` reads from a repository's mirror for one
-/// tip, read by `Runner::base_plan` before the state lock is taken.
-struct BasePlan {
-    tip: String,
-    command: String,
-    explicit_command: bool,
-    descriptor: io::Result<String>,
-    dependency_free: bool,
-    #[cfg(target_os = "linux")]
-    base: Option<(PathBuf, crate::build_base::Compatibility)>,
-    /// `None` until read; `queue_base_planned` then reads it itself if it
-    /// queues a fill job.
-    fill: Option<FillInputs>,
-}
-
-/// The inputs of a new warm-build fill job.
-struct FillInputs {
-    git_dependencies: io::Result<Vec<GitDependency>>,
-    /// Read only when `git_dependencies` is `Ok`.
-    tree: Option<io::Result<String>>,
-}
-
-fn fill_request(
-    id: Uuid,
-    root: &str,
-    checkout: &Path,
-    tip: &str,
-    tree: String,
-    command: String,
-    git_dependencies: Vec<GitDependency>,
-) -> Run {
-    Run {
-        return_paths: Vec::new(),
-        return_max_bytes: motor_protocol::RETURN_MAX_BYTES,
-        return_chunked: false,
-        gate_job: false,
-        network: None,
-        platform: None,
-        workspace_kind: None,
-        job_id: id,
-        workspace_key: format!("base:{root}"),
-        repository_root: root.to_string(),
-        cwd: checkout.to_string_lossy().to_string(),
-        command,
-        env: BTreeMap::new(),
-        weight_hint: Some(4),
-        timeout: None,
-        queue_wait_limit_s: u64::MAX,
-        snapshot_commit: tip.to_string(),
-        tree_hash: tree,
-        integration_tip: tip.to_string(),
-        siblings: vec![],
-        bundles: vec![],
-        git_dependencies,
-        base_commit: Some(tip.to_string()),
-    }
-}
-
-/// The change tracking of a warm build's compiler cache fill, begun when the
-/// build is dispatched. Only Linux tracks fills; elsewhere this type has no
-/// values, so there is never a fill to finish.
-#[cfg(target_os = "linux")]
-type CacheFill = crate::writer::CacheFill;
-#[cfg(not(target_os = "linux"))]
-enum CacheFill {}
-
-/// The results of the parts of finishing a warm build that wait on child
-/// processes and the disk (see `Runner::clean_base`), for
-/// `Runner::record_base`.
-struct BaseCleanup {
-    /// The cache fill's ACL repair, when the build had a fill.
-    fill: Option<io::Result<()>>,
-    /// Discarding the build's scratch directory, after restoring the
-    /// runner's access to it when Linux job isolation is on.
-    scratch: io::Result<()>,
-    #[cfg(unix)]
-    publication: Option<(StoreIdentity, publication::Outcome)>,
-}
-
-/// Retained until a fill's terminal and catalog result are durably saved.
-/// A failed thread spawn or a worker unwind leaves it available to the timer.
-struct BaseFinish {
-    request: Run,
-    success: bool,
-    failure: Option<String>,
-    recorded: bool,
-    cleanup: Option<BaseCleanup>,
-    terminal: Option<Job>,
-}
-
-const BASE_SCRATCH_CLEANUP_ATTEMPTS: usize = 3;
 
 /// Clears an in-memory marker that was set under the state lock. Its owner
 /// normally clears it with `clear`, under a state lock it already holds; if
@@ -1692,13 +1368,6 @@ struct Core {
     setup_overdue: Mutex<Option<String>>,
     #[cfg(target_os = "linux")]
     guest_disk: Mutex<Option<(std::time::Instant, motor_protocol::GuestDisk)>>,
-    /// Set while a tenant VM queues no fills for want of a write key, so the
-    /// reason is logged once when that starts rather than at every tick.
-    tenant_fills_off_logged: std::sync::atomic::AtomicBool,
-    /// How many times that reason was logged. Tests read it, because a log
-    /// line is captured only on the thread whose subscriber is installed.
-    #[cfg(test)]
-    tenant_fills_off_logs: std::sync::atomic::AtomicUsize,
     draining: std::sync::atomic::AtomicBool,
     hold: Option<Mutex<crate::hold::State>>,
     service_stop: tokio::sync::watch::Sender<bool>,
@@ -1708,11 +1377,6 @@ struct Core {
     config: Config,
     backend: Box<dyn Backend>,
     trees: Trees,
-    /// The last-seen state of the remote cache's provisioning, and the
-    /// publication state derived from it. Without a configuration that is
-    /// publishing, this holds a policy that changes nothing.
-    #[cfg(unix)]
-    publishing: Mutex<crate::remote_cache::publishing::State>,
     /// Creates sibling snapshots and serializes work on each one; used only
     /// in sibling snapshot mode.
     snapshots: crate::sibling_snapshots::store::SnapshotStore,
@@ -1757,18 +1421,6 @@ struct Core {
     background_deletes: Arc<std::sync::atomic::AtomicUsize>,
     _lock: File,
     rustc_version: String,
-    #[cfg(target_os = "linux")]
-    base_toolchain: crate::build_base::RunnerToolchain,
-    #[cfg(target_os = "linux")]
-    base_removal_logged: Mutex<BTreeSet<Uuid>>,
-    #[cfg(all(test, target_os = "linux"))]
-    /// Privileged integration tests authorize only their own scratch instance.
-    /// Production Core has no policy override and loads the installed authority.
-    fixture_base_authority: Option<Arc<crate::source_seal::authority::Authority>>,
-    /// Build server compiler versions a declared fill's descriptor extends. They
-    /// are read once, at startup, so one runner's descriptors do not move under
-    /// a host whose tools change.
-    compilers: Compilers,
     cpus: CpuTopology,
 }
 
@@ -1852,8 +1504,6 @@ struct JobLog {
     cancels_admitted: std::sync::Condvar,
     retention: Mutex<ReplayRetention>,
     output_streams: Mutex<[crate::output_rewrite::Stream; 2]>,
-    #[cfg(target_os = "linux")]
-    seed_build: Mutex<Option<seed_build_log::FirstBuild>>,
 }
 
 #[derive(Default)]
@@ -2110,104 +1760,13 @@ impl Runner {
             .reuse_parent_verification_for_qualification();
         Self::open(config)
     }
-    /// The publication policy every fill, reuse decision and record reads, as
-    /// the latest re-read of the provisioning files left it.
-    #[cfg(unix)]
-    pub(crate) fn publishing_policy(&self) -> crate::remote_cache::publication::PublishPolicy {
-        #[cfg(unix)]
-        if let Some(runtime) = &self.core.config.remote_cache_runtime {
-            self.core
-                .publishing
-                .lock()
-                .unwrap()
-                .write_breaker_open_until = runtime.gateway.write_breaker_open_until();
-        }
-        self.core
-            .publishing
-            .lock()
-            .unwrap()
-            .policy(&self.core.config)
-    }
-    /// The store identity the active generation addresses while the cache is
-    /// publishing, if any.
-    #[cfg(unix)]
-    pub(crate) fn publishing_identity(&self) -> Option<StoreIdentity> {
-        self.core.publishing.lock().unwrap().identity()
-    }
-    /// Applies one re-read of the provisioning files: stores the new state,
-    /// forgets invalidated records, saves the catalog without engine locks and
-    /// queues any newly unpublished desired tips immediately.
-    #[cfg(unix)]
-    pub(crate) fn observe_publishing(
-        &self,
-        reread: crate::remote_cache::provisioning::Reread,
-    ) -> io::Result<bool> {
-        let (catalog, desired) = {
-            let mut inner = self.core.inner.lock().unwrap();
-            let mut state = self.core.publishing.lock().unwrap();
-            let was = state.clone();
-            state.observe(reread);
-            let changed = state.reconcile(&was, &mut inner.catalog);
-            let seen = state.seen();
-            let seen_changed = inner.publishing_seen != seen;
-            inner.catalog.publishing_seen = seen.clone();
-            inner.publishing_seen = seen;
-            if !changed.refill && !seen_changed {
-                return Ok(false);
-            }
-            let desired: Vec<_> = if changed.refill {
-                inner.refreshed_ms = None;
-                crate::caller_path::entries(&inner.catalog.repositories)
-                    .map(|(path, record)| (path.caller.text(), record))
-                    .filter_map(|(root, record)| {
-                        record
-                            .desired
-                            .clone()
-                            .map(|desired| (root.clone(), desired))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (self.catalog_snapshot(&inner)?, desired)
-        };
-        self.write_catalog(catalog)?;
-        for (root, desired) in desired {
-            self.queue_next_base(&root, &desired)?;
-        }
-        Ok(true)
-    }
     /// Opening a table performs crash recovery before any channel is served.
     /// An exclusive instance lock prevents a second daemon from recovering live jobs.
     pub fn open(config: Config) -> io::Result<Self> {
         let backend = backend::select(&config)?;
         Self::open_with_backend(config, backend)
     }
-    fn open_with_backend(config: Config, backend: Box<dyn Backend>) -> io::Result<Self> {
-        Self::open_body(
-            config,
-            backend,
-            #[cfg(all(test, target_os = "linux"))]
-            None,
-        )
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    fn open_with_fixture_authority(
-        config: Config,
-        authority: crate::source_seal::authority::Authority,
-    ) -> io::Result<Self> {
-        let backend = backend::select(&config)?;
-        Self::open_body(config, backend, Some(Arc::new(authority)))
-    }
-
-    fn open_body(
-        mut config: Config,
-        backend: Box<dyn Backend>,
-        #[cfg(all(test, target_os = "linux"))] fixture_base_authority: Option<
-            Arc<crate::source_seal::authority::Authority>,
-        >,
-    ) -> io::Result<Self> {
+    fn open_with_backend(mut config: Config, backend: Box<dyn Backend>) -> io::Result<Self> {
         config.check_options()?;
         paths::owner::check(&config)?;
         #[cfg(target_os = "linux")]
@@ -2246,15 +1805,6 @@ impl Runner {
         {
             return Err(invalid("invalid runner configuration"));
         }
-        // The remote cache's refresh and retry periods have to leave room for a
-        // failed refresh to be retried before the store's lifecycle deletes
-        // the entries, so a configuration that breaks that is refused here, at
-        // load, rather than after an outage.
-        #[cfg(unix)]
-        crate::remote_cache::publication::validate_bounds(
-            config.refresh_period,
-            config.publish_retry_interval,
-        )?;
         if config.boat_profile != config.boat_memory_max_bytes.is_some()
             || config
                 .boat_memory_max_bytes
@@ -2444,26 +1994,6 @@ impl Runner {
         if config.sibling_snapshot_mode() {
             crate::sibling_snapshots::helper::stop_stale(&config)?;
         }
-        #[cfg(target_os = "linux")]
-        if config.isolate_jobs && !config.windows_instance() {
-            // A bad cache account must not take the foreground runner down.
-            // Keep the validated identity only after its storage is also safe.
-            let javascript = crate::isolation::JavascriptTools::for_config(&config);
-            config.writer_account =
-                match crate::isolation::validate_writer_account().and_then(|account| {
-                    crate::isolation::prepare_writer_shared_read_access(
-                        &javascript,
-                        config.cargo_home.as_deref(),
-                    )?;
-                    Ok(account)
-                }) {
-                    Ok(account) => Some(account),
-                    Err(error) => {
-                        tracing::warn!(%error, "dependency writer disabled; cache reads may miss");
-                        None
-                    }
-                };
-        }
         #[cfg(unix)]
         if config.windows_instance() {
             use std::os::unix::fs::PermissionsExt;
@@ -2586,91 +2116,27 @@ impl Runner {
         if config.windows_instance() {
             private_state_directory(&state.join("spools"))?;
         }
+        // An older runner also recorded builds of its own, which no caller
+        // waits for. Stop one that still runs and drop the record.
+        let own_builds: Vec<_> = jobs
+            .values()
+            .filter(|job| job.base)
+            .map(|job| job.id)
+            .collect();
+        for id in own_builds {
+            let job = jobs.remove(&id).expect("listed from this table");
+            if job.terminal.is_none() && job.process.is_some() {
+                backend.cancel(&config, &job, true)?;
+            }
+            fs::remove_dir_all(state.join("jobs").join(id.to_string()))?;
+        }
         let interrupted: Vec<_> = jobs
             .values()
             .filter(|job| job.terminal.is_none())
             .cloned()
             .collect();
-        let interrupted_writers: Vec<_> = interrupted
-            .iter()
-            .filter(|job| job.base && job.writer_descriptor.is_some())
-            .cloned()
-            .collect();
-        // Dependency-writer services may outlive the daemon. Stop their entire
-        // process group before removing active build files or starting another
-        // cache-writing service; foreground services still use normal recovery.
-        for job in interrupted
-            .iter()
-            .filter(|job| job.base && !resumable_base(job))
-        {
-            if let Some(unit) = job.process.and_then(|p| p.unit) {
-                #[cfg(any(target_os = "linux", test))]
-                {
-                    let name = backend.unit_name(&config, unit);
-                    let stopped = backend::systemctl(&config, &["stop", &name])?;
-                    if !stopped.status.success()
-                        && backend.unit_alive(&config, job.process)? == Some(true)
-                    {
-                        return Err(io::Error::other("cannot stop surviving dependency writer"));
-                    }
-                    let _ = backend::systemctl(&config, &["reset-failed", &name]);
-                }
-                #[cfg(not(any(target_os = "linux", test)))]
-                {
-                    let _ = unit;
-                    backend.cancel(&config, job, true)?;
-                }
-            } else {
-                backend.cancel(&config, job, true)?;
-            }
-            if job.process.is_some_and(|p| p.unit.is_some())
-                && backend.unit_alive(&config, job.process)? != Some(false)
-            {
-                return Err(io::Error::other("dependency writer survived startup stop"));
-            }
-        }
-        for mut job in interrupted
-            .iter()
-            .filter(|job| job.base && !resumable_base(job))
-            .cloned()
-        {
-            refuse_before_start(
-                &health,
-                &mut job,
-                RefusalReason::LostToRestart,
-                "runner restarted during a background fill",
-                Some("runner restarted during a background fill".into()),
-                None,
-                now,
-            );
-            atomic_json(
-                &state
-                    .join("jobs")
-                    .join(job.id.to_string())
-                    .join("record.json"),
-                &job,
-            )?;
-            jobs.insert(job.id, job);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(account) = config.writer_account.filter(|_| quarantined.is_empty()) {
-            if let Err(error) =
-                crate::isolation::prepare_writer_cache(&config.sccache_dir(), account)
-            {
-                tracing::warn!(%error, "dependency writer disabled; cache storage is unavailable");
-                config.writer_account = None;
-            }
-        }
-        let foreground: Vec<_> = interrupted
-            .iter()
-            .filter(|job| !job.base || resumable_base(job))
-            .cloned()
-            .collect();
-        let reattached = backend.reconcile(&config, &foreground)?;
-        for mut job in interrupted
-            .into_iter()
-            .filter(|job| !job.base || resumable_base(job))
-        {
+        let reattached = backend.reconcile(&config, &interrupted)?;
+        for mut job in interrupted {
             let record = state
                 .join("jobs")
                 .join(job.id.to_string())
@@ -2707,80 +2173,6 @@ impl Runner {
             // even to look: an entry from an older catalog is dropped unread.
             catalog.workspaces.clear();
             catalog.sibling_commits.clear();
-            catalog.repositories.clear();
-        }
-        if !config.vm_instance() {
-            migration::identify_legacy_checkouts(&mut catalog, &jobs, &config.instance);
-        }
-        // A saved dependency-writer job also preserves an approved tip if the
-        // daemon stopped between persisting the job and its catalog request.
-        for job in interrupted_writers {
-            let Some(request) = job.request else { continue };
-            let repository = catalog
-                .repositories
-                .entry(
-                    paths::request(&request)
-                        .caller_repository_root
-                        .text()
-                        .clone(),
-                )
-                .or_default();
-            if repository.requested_descriptor.is_none() {
-                repository.requested_descriptor = job.writer_descriptor;
-                repository.desired = Some(BaseRequest {
-                    workspace: paths::run(&request).caller_cwd.text().clone(),
-                    tip: request.snapshot_commit,
-                    siblings: vec![],
-                    git_dependencies: vec![],
-                    command: Some(request.command),
-                });
-            }
-        }
-        // The fill records describe the shared compiler cache's contents. A
-        // cache found empty here was emptied while the runner was down: by
-        // hand, or by an eviction that moved it aside but did not live to
-        // save the catalog. Its fills are gone, so each repository's next
-        // pass must fill it again rather than reuse its record. With a writer
-        // account the directory always exists by now (prepared just above);
-        // without one no job mounts it, so an absent directory is left alone.
-        // The shared compiler cache exists only on Linux runners.
-        #[cfg(target_os = "linux")]
-        if !config.windows_instance() && config.sccache_dir().is_dir() {
-            let fleet = config.sccache_dir();
-            match crate::compile_cache::holds_entries(&fleet) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if catalog
-                        .repositories
-                        .values()
-                        .any(|repository| !repository.filled_descriptors.is_empty())
-                    {
-                        tracing::info!("compiler cache is empty; forgetting recorded fills");
-                    }
-                    catalog.forget_compiler_cache_fills();
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "cannot inspect the compiler cache; keeping recorded fills")
-                }
-            }
-        }
-        for repository in catalog.repositories.values_mut() {
-            // Descriptors are recorded only for clients advertising a trusted
-            // default-branch tip; older clients' arbitrary HEAD tips cannot be
-            // replayed with write access to the shared compiler cache.
-            if repository.requested_descriptor.is_none() {
-                repository.desired = None;
-            }
-            repository.failed_descriptor = None;
-            #[cfg(unix)]
-            for failure in repository.publish_failures.values_mut() {
-                if failure.attempts >= publication::PUBLISH_RETRY_ATTEMPTS {
-                    failure.attempts = 0;
-                }
-            }
-            if repository.desired.is_some() {
-                repository.requested_descriptor = Some("restart".into());
-            }
         }
         // A workspace was last used no earlier than its jobs finished. A crash
         // after a terminal record was saved but before the catalog recorded
@@ -2789,7 +2181,7 @@ impl Runner {
         // workspace of a job that has only just finished.
         for job in jobs
             .values()
-            .filter(|job| !job.base && job.started_ms.is_some())
+            .filter(|job| job.started_ms.is_some())
         {
             if let (Some(finished_ms), Some(workspace)) = (
                 job.finished_ms,
@@ -2832,36 +2224,16 @@ impl Runner {
             None
         };
         let sibling_fences = config.sibling_fences();
-        // The switch is honoured only with job isolation, and only on roles
-        // that may write the cache: the build server and a tenant VM. A tenant
-        // without a write key queues no fills, so publishing changes nothing
-        // there until a key arrives.
-        let publishing_switch = config.remote_cache
-            && config.isolate_jobs
-            && !config.boat_profile
-            && !config.vm_instance();
-        // A configuration flipped while the runner was stopped is still a
-        // transition, not a first read: the switch state the previous run
-        // last acted on is restored before the first re-read.
-        #[cfg(unix)]
-        let mut publishing_state = crate::remote_cache::publishing::State::new(publishing_switch);
-        #[cfg(unix)]
-        crate::remote_cache::publishing::State::restore(
-            &mut publishing_state,
-            publishing_switch,
-            catalog.publishing_seen.clone(),
-        );
-        let publishing_seen = catalog.publishing_seen.clone();
         if config.remote_cache && !config.isolate_jobs {
             config.remote_cache_error = Some("isolate_jobs is off; runner switch ignored".into());
             tracing::warn!("remote cache switch ignored: isolate_jobs is off");
         }
         #[cfg(unix)]
-        if config.remote_cache_available(false).is_none() {
+        if config.remote_cache_available().is_none() {
             config.remote_cache_runtime = None;
         }
         #[cfg(unix)]
-        if config.remote_cache_available(false).is_some() && config.remote_cache_runtime.is_none() {
+        if config.remote_cache_available().is_some() && config.remote_cache_runtime.is_none() {
             match crate::remote_cache::runtime::Runtime::start(&config) {
                 Ok(runtime) => config.remote_cache_runtime = Some(runtime),
                 Err(reason) => {
@@ -2881,13 +2253,8 @@ impl Runner {
         let runner = Self {
             core: Arc::new(Core {
                 reserve_restore: Mutex::new(()),
-                #[cfg(unix)]
-                publishing: Mutex::new(publishing_state),
                 tenant_events,
                 setup_overdue: Mutex::default(),
-                tenant_fills_off_logged: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                tenant_fills_off_logs: std::sync::atomic::AtomicUsize::new(0),
                 draining: std::sync::atomic::AtomicBool::new(persisted_drain),
                 hold,
                 service_stop: tokio::sync::watch::channel(false).0,
@@ -2910,16 +2277,6 @@ impl Runner {
                     #[cfg(target_os = "linux")]
                     source_seals,
                     restoring_reserve: false,
-                    writer: jobs
-                        .values()
-                        .find(|job| job.base && job.terminal.is_none() && resumable_base(job))
-                        .map(|job| job.id),
-                    #[cfg(target_os = "linux")]
-                    cache_fills: BTreeMap::new(),
-                    #[cfg(unix)]
-                    fill_ledgers: BTreeMap::new(),
-                    base_finishes: BTreeMap::new(),
-                    base_settling: BTreeSet::new(),
                     drain_deadline: persisted_drain.then(std::time::Instant::now),
                     jobs,
                     pending_replays: BTreeSet::new(),
@@ -2931,9 +2288,6 @@ impl Runner {
                     dispatch: 0,
                     dropping: BTreeSet::new(),
                     maintained_ms: now,
-                    publishing_seen,
-                    #[cfg(unix)]
-                    refreshed_ms: None,
                     reserved: BTreeMap::new(),
                     starting: BTreeSet::new(),
                     setups: BTreeMap::new(),
@@ -2992,13 +2346,6 @@ impl Runner {
                 ),
                 _lock: lock,
                 rustc_version,
-                #[cfg(target_os = "linux")]
-                base_toolchain: crate::build_base::RunnerToolchain::probe(),
-                #[cfg(target_os = "linux")]
-                base_removal_logged: Mutex::new(BTreeSet::new()),
-                #[cfg(all(test, target_os = "linux"))]
-                fixture_base_authority,
-                compilers: Compilers::probe(&["cc", "c++", "ccache"]),
                 cpus,
             }),
         };
@@ -3007,21 +2354,6 @@ impl Runner {
         {
             let hold = runner.observe_hold();
             runner.refresh_hold(&runner.core.inner.lock().unwrap(), hold);
-        }
-        if !publishing_switch {
-            let snapshot = {
-                let mut inner = runner.core.inner.lock().unwrap();
-                if inner.publishing_seen.switch {
-                    inner.publishing_seen = crate::remote_cache::publishing::Seen::default();
-                    inner.catalog.publishing_seen = inner.publishing_seen.clone();
-                    Some(runner.catalog_snapshot(&inner)?)
-                } else {
-                    None
-                }
-            };
-            if let Some(snapshot) = snapshot {
-                runner.write_catalog(snapshot)?;
-            }
         }
         // The slice's memory ceiling decides admission, and admission runs
         // under the state lock; read it here, once, before any job is served.
@@ -3035,19 +2367,6 @@ impl Runner {
             }
             paths::owner::purge_trash(&runner.core.config)?;
             runner.clean_sibling_snapshot_leftovers();
-            runner.migrate_legacy_storage()?;
-        }
-        let scratch = runner.core.config.writer_scratch_dir();
-        #[cfg(target_os = "linux")]
-        if runner.core.quarantined.is_empty() {
-            runner.clean_build_base_leftovers()?;
-        }
-        if scratch.exists() && runner.core.quarantined.is_empty() {
-            #[cfg(target_os = "linux")]
-            if runner.core.config.isolate_jobs {
-                crate::isolation::restore_runner_access(&scratch)?;
-            }
-            runner.discard(&scratch)?;
         }
         runner.refresh_quarantine_admission(true);
         runner.check_mirrors();
@@ -3384,10 +2703,7 @@ impl Runner {
             ("admitting", inner.admitting.len()),
             ("admission_save", inner.admission_saves.len()),
             ("terminal_save", inner.terminal_saves.len()),
-            ("base_finish", inner.base_finishes.len()),
-            ("base_settle", inner.base_settling.len()),
             ("finalizing", inner.finalizing.len()),
-            ("writer", usize::from(inner.writer.is_some())),
         ] {
             if count != 0 {
                 waits.push(format!("{name}={count}"));
@@ -3409,15 +2725,7 @@ impl Runner {
                 inner
                     .jobs
                     .values()
-                    .filter(|job| job.state == JobState::Running && !job.base)
-                    .count(),
-            ),
-            (
-                "fill",
-                inner
-                    .jobs
-                    .values()
-                    .filter(|job| job.terminal.is_none() && job.base)
+                    .filter(|job| job.state == JobState::Running)
                     .count(),
             ),
             ("starting", inner.starting.len()),
@@ -3425,10 +2733,7 @@ impl Runner {
             ("preparing", inner.preparing.len()),
             ("admitting", inner.admitting.len()),
             ("admission_save", inner.admission_saves.len()),
-            ("base_finish", inner.base_finishes.len()),
-            ("base_settle", inner.base_settling.len()),
             ("finalizing", inner.finalizing.len()),
-            ("writer", usize::from(inner.writer.is_some())),
         ];
         if let Some((reason, count)) = counts.into_iter().find(|(_, count)| *count != 0) {
             return (Some(reason.into()), count as u64);
@@ -3442,37 +2747,16 @@ impl Runner {
         (None, 0)
     }
     fn caller_work(inner: &Inner, usage: &health::RepositoryUsage) -> u64 {
-        let caller = |id: &Uuid| !inner.jobs.get(id).is_some_and(|job| job.base);
-        // Unknown lifecycle owners fail closed. A fill is exempt only when its
-        // trusted job record identifies it, never from a caller-supplied key.
-        let active = usage.active.keys().filter(|id| caller(id)).count();
-        let lifecycle = inner
-            .starting
-            .iter()
-            .chain(&inner.finalizing)
-            .filter(|id| caller(id))
-            .count();
-        let reservations = inner
-            .reserved
-            .keys()
-            .filter(|key| {
-                !inner
-                    .jobs
-                    .values()
-                    .any(|job| job.base && crate::caller_path::job_key(job) == *key)
-            })
-            .count();
-        (active
-            + lifecycle
-            + reservations
+        (usage.active.len()
+            + inner.starting.len()
+            + inner.finalizing.len()
+            + inner.reserved.len()
             + inner.preparing.len()
             + inner.admitting.len()
-            + inner.admission_saves.len()
-            + usize::from(inner.writer.as_ref().is_some_and(caller))) as u64
+            + inner.admission_saves.len()) as u64
     }
 
-    /// Activation stops this runner, so trusted fills need not finish. Caller
-    /// work must still settle before that stop, including admission in flight.
+    /// Activation stops this runner. Caller work must still settle before that stop, including admission in flight.
     pub(crate) fn drain_for_activation(&self) -> u64 {
         let mut inner = self.core.inner.lock().unwrap();
         inner.drain_deadline = Some(std::time::Instant::now());
@@ -3649,10 +2933,7 @@ impl Runner {
             && inner.reserved.is_empty()
             && inner.preparing.is_empty()
             && inner.admitting.is_empty()
-            && inner.base_finishes.is_empty()
-            && inner.base_settling.is_empty()
             && inner.finalizing.is_empty()
-            && inner.writer.is_none()
         {
             let jobs = inner.jobs.values().filter(|j| j.terminal.is_none()).count() as u64;
             state.result = Some(DrainResult::Recoverable { jobs });
@@ -3758,10 +3039,7 @@ impl Runner {
     }
     pub(crate) fn tenant_idle(&self) -> bool {
         let inner = self.core.inner.lock().unwrap();
-        let idle = inner.jobs.values().all(|job| job.terminal.is_some()) && inner.writer.is_none();
-        #[cfg(target_os = "linux")]
-        let idle = idle && inner.cache_fills.is_empty();
-        idle
+        inner.jobs.values().all(|job| job.terminal.is_some())
     }
     pub(crate) fn has_job_record(&self, id: Uuid) -> bool {
         self.core.quarantined.contains_key(&id)
@@ -3946,17 +3224,10 @@ impl Runner {
     }
     /// Move a directory out of the way now and delete it on a background
     /// thread. Callers hold the state lock: the rename is immediate and frees
-    /// the path for reuse, while deleting a workspace or a warm target
-    /// (hundreds of thousands of files) takes minutes, and holding the lock
+    /// the path for reuse, while deleting a workspace (hundreds
+    /// of thousands of files) takes minutes, and holding the lock
     /// that long stalls every other job, transfer and status request.
     fn discard(&self, path: &Path) -> io::Result<()> {
-        self.discard_tree(path)?;
-        #[cfg(target_os = "linux")]
-        crate::seed::forget(&self.core.trees.state, path)?;
-        Ok(())
-    }
-
-    fn discard_tree(&self, path: &Path) -> io::Result<()> {
         if path.parent() == Some(self.core.trees.mirrors.as_path()) {
             self.report_retired_mirror(path)?;
         }
@@ -4117,13 +3388,11 @@ impl Runner {
 
     /// In snapshot mode, whether `job` still binds its siblings from their
     /// host paths: it has no `sibling_sources`, so an older runner, or one
-    /// with in-place siblings, started it. Warm builds never mount siblings.
-    /// This term only matters until the jobs started before the switch to
+    /// with in-place siblings, started it. This term only matters until the jobs started before the switch to
     /// snapshots have ended.
     fn legacy_sibling_user(inner: &Inner, job: &Job) -> bool {
         inner.sibling_fences == crate::sibling_snapshots::SiblingFences::Legacy
             && job.state == JobState::Running
-            && !job.base
             && job.sibling_sources.is_none()
     }
 
@@ -4174,7 +3443,7 @@ impl Runner {
                 self.now(),
             );
         } else if if paths::mapped_root(&self.core.config, key).is_some() {
-            paths::authorize(&self.core.config, key, false).is_ok_and(|host| host.exists())
+            paths::authorize(&self.core.config, key).is_ok_and(|host| host.exists())
         } else {
             plan.host.as_path().exists()
         } {
@@ -4190,7 +3459,7 @@ impl Runner {
 
     #[cfg(target_os = "linux")]
     fn adoption_path(&self, roots: &Path, caller: &str) -> io::Result<PathBuf> {
-        let host = paths::authorize(&self.core.config, caller, false)?;
+        let host = paths::authorize(&self.core.config, caller)?;
         if self.core.config.boat_profile {
             return Ok(host);
         }
@@ -4230,35 +3499,13 @@ impl Runner {
             &source,
             &destination,
             || {
-                let host = paths::host_path(&self.core.config, &donor);
-                let intent = self
-                    .core
-                    .trees
-                    .state
-                    .join("seed-intents")
-                    .join(workspace::name(&host.to_string_lossy()));
-                if intent.try_exists()? {
-                    tracing::info!(%donor, "settling interrupted seed before checkout adoption");
-                    crate::seed::settle(&self.core.trees.state, &host)?;
-                }
-                Ok(())
-            },
-            || {
                 rekeyed = true;
                 let mut workspace = inner.catalog.workspaces.remove(&donor).unwrap();
                 workspace.last_job_id = None;
                 inner.catalog.workspaces.insert(caller.clone(), workspace);
-                // These two maps describe the old filesystem location, not
-                // objects borrowed by the checkout. Forget their cached claims.
+                // This describes the old filesystem location, not objects
+                // borrowed by the checkout.
                 inner.catalog.sibling_commits.remove(&donor);
-                inner.catalog.legacy_checkouts.remove(&donor);
-                for repository in inner.catalog.repositories.values_mut() {
-                    if let Some(desired) = &mut repository.desired {
-                        if paths::base(desired).caller.text() == &donor {
-                            desired.workspace = caller.clone();
-                        }
-                    }
-                }
                 self.catalog(inner)
             },
         );
@@ -4320,10 +3567,6 @@ impl Runner {
             }) {
                 Ok(path) => {
                     self.discard(&path)?;
-                    crate::seed::forget(
-                        &self.core.trees.state,
-                        &paths::host_path(&self.core.config, key),
-                    )?;
                 }
                 Err(error) => {
                     tracing::info!(workspace = %key, reason = %error, "retiring unaddressable inherited catalog entry without touching its tree")
@@ -4335,7 +3578,6 @@ impl Runner {
         self.discard(&destination)?;
         inner.catalog.workspaces.clear();
         inner.catalog.sibling_commits.clear();
-        inner.catalog.legacy_checkouts.clear();
         for key in keys.iter().chain(std::iter::once(caller)) {
             inner.build_swept_ms.remove(key);
             inner.build_guard_pending.remove(key);
@@ -4868,7 +4110,7 @@ impl Runner {
             &request.siblings,
         ) {
             Some((RefusalReason::WorkspaceSetupFailed, detail))
-        } else if let Err(error) = self.validate_request_writer_paths_with_catalog(
+        } else if let Err(error) = self.validate_request_paths_with_catalog(
             inner,
             paths::request(request),
             Some(paths::run(request).caller_cwd),
@@ -4882,7 +4124,7 @@ impl Runner {
         }
     }
 
-    fn validate_request_writer_paths_with_catalog(
+    fn validate_request_paths_with_catalog(
         &self,
         inner: &Inner,
         plan: paths::RequestPlan<'_>,
@@ -4890,7 +4132,7 @@ impl Runner {
         siblings: &[SiblingSnapshot],
     ) -> io::Result<()> {
         if self.core.config.caller_roots.is_empty() {
-            return self.validate_writer_paths_with_catalog(
+            return self.validate_storage_paths_with_catalog(
                 inner,
                 plan.host_workspace,
                 cwd.map(|cwd| paths::host_str(cwd.text())),
@@ -4898,7 +4140,7 @@ impl Runner {
             );
         }
         let authorized = paths::authorize_request(&self.core.config, plan, cwd, siblings)?;
-        self.validate_writer_paths_with_catalog(
+        self.validate_storage_paths_with_catalog(
             inner,
             paths::host(&authorized.host_workspace),
             authorized.host_cwd.as_deref().map(paths::host),
@@ -4906,20 +4148,20 @@ impl Runner {
         )
     }
 
-    fn validate_request_writer_paths(
+    fn validate_request_paths(
         &self,
         plan: paths::RequestPlan<'_>,
         cwd: Option<paths::CallerPath<'_>>,
         siblings: &[SiblingSnapshot],
     ) -> io::Result<()> {
         if self.core.config.caller_roots.is_empty() {
-            return self.validate_writer_paths(
+            return self.validate_storage_paths(
                 plan.host_workspace,
                 cwd.map(|cwd| paths::host_str(cwd.text())),
                 siblings,
             );
         }
-        self.validate_request_writer_paths_with_catalog(
+        self.validate_request_paths_with_catalog(
             &self.core.inner.lock().unwrap(),
             plan,
             cwd,
@@ -4927,7 +4169,7 @@ impl Runner {
         )
     }
 
-    fn validate_writer_paths(
+    fn validate_storage_paths(
         &self,
         workspace: paths::HostPath<'_>,
         cwd: Option<paths::HostPath<'_>>,
@@ -4942,7 +4184,7 @@ impl Runner {
                 .iter()
                 .any(|root| workspace.as_path().starts_with(&root.host_root))
             {
-                return self.validate_writer_paths_with_catalog(
+                return self.validate_storage_paths_with_catalog(
                     &self.core.inner.lock().unwrap(),
                     workspace,
                     cwd,
@@ -4957,7 +4199,7 @@ impl Runner {
             workspace,
             siblings,
             || {
-                self.validate_writer_paths_with_catalog(
+                self.validate_storage_paths_with_catalog(
                     &self.core.inner.lock().unwrap(),
                     workspace,
                     cwd,
@@ -4970,9 +4212,8 @@ impl Runner {
     /// Give the runner back read access to the checkouts an admission must
     /// read, if a job locked it out. Runs without the state lock; admission
     /// then validates again under it and describes any failure with what was
-    /// tried here. The probe is the writer-path check admission runs, minus
-    /// the catalogued checkouts that need the state lock: those are runner
-    /// storage, not checkouts a job owned.
+    /// tried here. The probe is the storage-path check admission runs, minus
+    /// the catalogued workspaces that need the state lock.
     fn reclaim_workspace_access(&self, request: &Run) -> crate::workspace_access::Repairs {
         let mut repairs = crate::workspace_access::Repairs::default();
         // Mapping refusals are not access failures. Never repair an unchecked
@@ -5007,7 +4248,7 @@ impl Runner {
             &request.siblings,
             &mut repairs,
             || {
-                crate::writer::validate_paths(
+                paths::protected::validate_paths(
                     &self.core.config,
                     paths::request(request).host_workspace,
                     Some(paths::run(request).host_cwd),
@@ -5046,7 +4287,7 @@ impl Runner {
         )
     }
 
-    fn validate_writer_paths_with_catalog(
+    fn validate_storage_paths_with_catalog(
         &self,
         inner: &Inner,
         workspace: paths::HostPath<'_>,
@@ -5056,76 +4297,35 @@ impl Runner {
         if self.core.config.vm_instance() {
             return Ok(());
         }
-        let mut known = Vec::new();
-        let mut derive = |workspace: paths::HostPath<'_>, repository: &str| {
-            if workspace::absolute(&workspace.as_path().to_string_lossy()) {
-                if let Some(parent) = workspace.as_path().parent() {
-                    known.push(parent.join(format!(
-                        ".motor-base-{}-{}",
-                        self.core.config.instance,
-                        workspace::name(repository)
-                    )));
+        // A runner checkout beside every known workspace is off limits. That
+        // also refuses a folder that contains another job's workspace: its
+        // checkout would clean the inner one away.
+        let known: Vec<_> = paths::entries(&inner.catalog.workspaces)
+            .filter_map(|(workspace, record)| {
+                let host = paths::host_path(&self.core.config, workspace.caller.text());
+                if !workspace::absolute(&host.to_string_lossy()) {
+                    return None;
                 }
-            }
-        };
-        for (workspace, record) in paths::entries(&inner.catalog.workspaces) {
-            derive(
-                paths::host(&paths::host_path(
-                    &self.core.config,
-                    workspace.caller.text(),
-                )),
-                paths::workspace_record(record).repository.caller.text(),
-            );
-        }
-        for (repository, record) in paths::entries(&inner.catalog.repositories) {
-            derive(
-                paths::host(&paths::host_path(
-                    &self.core.config,
-                    repository.caller.text(),
-                )),
-                repository.caller.text(),
-            );
-            if let Some(desired) = &record.desired {
-                derive(
-                    paths::host(&paths::host_path(
-                        &self.core.config,
-                        paths::base(desired).caller.text(),
-                    )),
-                    repository.caller.text(),
-                );
-            }
-        }
-        for request in inner
-            .jobs
-            .values()
-            .filter(|job| {
-                job.base
-                    && (job.terminal.is_none()
-                        || job.request.as_ref().is_some_and(|r| {
-                            paths::host_path(&self.core.config, paths::run(r).caller_cwd.text())
-                                .exists()
-                        }))
+                Some(host.parent()?.join(format!(
+                    ".motor-base-{}-{}",
+                    self.core.config.instance,
+                    workspace::name(paths::workspace_record(record).repository.caller.text())
+                )))
             })
-            .filter_map(|job| job.request.as_ref())
-        {
-            known.push(paths::host_path(
-                &self.core.config,
-                paths::run(request).caller_cwd.text(),
-            ));
-        }
+            .collect();
         if !self.core.config.caller_roots.is_empty() {
             paths::validate_host_destinations(&self.core.config, workspace, cwd, siblings)?;
-            crate::writer::validate_paths(&self.core.config, workspace, cwd, siblings, &known)?;
-            crate::writer::validate_alias_paths(
+            paths::protected::validate_paths(&self.core.config, workspace, cwd, siblings, &known)?;
+            paths::protected::validate_alias_paths(
                 &self.core.config,
                 &paths::host_aliases(&self.core.config, workspace, siblings)?,
                 &known,
             )?;
             return Ok(());
         }
-        crate::writer::validate_paths(&self.core.config, workspace, cwd, siblings, &known)?;
+        paths::protected::validate_paths(&self.core.config, workspace, cwd, siblings, &known)?;
         if self.core.config.sibling_snapshot_mode() {
-            crate::writer::validate_alias_paths(
+            paths::protected::validate_alias_paths(
                 &self.core.config,
                 &workspace::sibling_aliases(workspace, siblings)?,
                 &known,
@@ -5222,12 +4422,7 @@ impl Runner {
     /// fetch runs without the state lock: indexing a large bundle takes from
     /// seconds to minutes, and the scheduler, output persistence and every
     /// other request need that lock meanwhile.
-    pub(crate) fn fetch_run(
-        &self,
-        request: &Run,
-        directory: &Path,
-        default_branch_tip: bool,
-    ) -> io::Result<()> {
+    pub(crate) fn fetch_run(&self, request: &Run, directory: &Path) -> io::Result<()> {
         let id = request.job_id;
         let awaiting = |inner: &Inner| {
             inner
@@ -5242,7 +4437,7 @@ impl Runner {
         self.long_work("fetch");
         let trees = &self.core.trees;
         let fetched = self
-            .validate_request_writer_paths(
+            .validate_request_paths(
                 paths::request(request),
                 Some(paths::run(request).caller_cwd),
                 &request.siblings,
@@ -5259,20 +4454,6 @@ impl Runner {
                 )
             })
             .and_then(|()| trees.import_dependencies(directory, &request.git_dependencies));
-        // Legacy clients may name an unmerged job branch, so only a tip the
-        // client marks as the default branch's (`default_branch_tip`) may
-        // queue a cache fill. What that needs from the mirror is read here,
-        // before the state lock is taken: each read runs git.
-        let plan = (default_branch_tip
-            && fetched.is_ok()
-            && self.warm_builds_enabled(&request.integration_tip))
-        .then(|| {
-            self.base_plan(
-                paths::request(request).caller_repository_root.text(),
-                &request.integration_tip,
-                false,
-            )
-        });
         let _refs = self.core.ref_mutation.lock().unwrap();
         let fetched = fetched.and_then(|()| {
             trees.pin(
@@ -5350,27 +4531,12 @@ impl Runner {
             queued.start_queue_wait(queued_ms);
         }
         tracing::info!(job_id = %id, elapsed_ms = started.elapsed().as_millis() as u64, "bundles fetched; job queued");
-        let Some(plan) = plan else {
-            return Ok(());
-        };
-        let catalog = if self.queue_base_planned(
-            &mut inner,
-            paths::request(request).caller_repository_root.text(),
-            paths::request(request).caller_workspace_key.text(),
-            plan,
-        )? {
-            Some(self.catalog_snapshot(&inner)?)
-        } else {
-            None
-        };
-        drop(inner);
-        drop(_refs);
-        catalog.map_or(Ok(()), |catalog| self.write_catalog(catalog))
+        Ok(())
     }
     pub(crate) fn fetch_prepare(&self, request: &Prepare, directory: &Path) -> io::Result<()> {
         self.allow_prepare()?;
         self.claim_prepare_workspace(paths::request(request).caller_workspace_key.text())?;
-        self.validate_request_writer_paths(paths::request(request), None, &request.siblings)?;
+        self.validate_request_paths(paths::request(request), None, &request.siblings)?;
         self.core
             .trees
             .validate_dependency_bundles(directory, &request.git_dependencies)?;
@@ -5432,7 +4598,7 @@ impl Runner {
             .filter(|j| j.state == JobState::Running)
             .any(|j| {
                 let Some(r) = j.request.as_ref() else { return false; };
-                Self::workspace_uses_sibling(if j.base { paths::run(r).caller_cwd.text() } else { paths::request(r).caller_workspace_key.text() }, siblings)
+                Self::workspace_uses_sibling(paths::request(r).caller_workspace_key.text(), siblings)
                 || r.siblings.iter().any(|active| {
                     siblings.iter().any(|s| {
                         paths::sibling(s).caller.text() == paths::sibling(active).caller.text() && s.commit != active.commit
@@ -5457,7 +4623,7 @@ impl Runner {
     /// Materialize a workspace at the caller's base commit without the state
     /// lock. A reservation protects the workspace and its siblings, so a burst
     /// of prepares cannot hold up transfers and job starts.
-    pub(crate) fn prepare(&self, r: &Prepare, default_branch_tip: bool) -> io::Result<()> {
+    pub(crate) fn prepare(&self, r: &Prepare) -> io::Result<()> {
         self.allow_prepare()?;
         self.claim_prepare_workspace(paths::request(r).caller_workspace_key.text())?;
         let authorized = if self.core.config.caller_roots.is_empty() {
@@ -5479,7 +4645,7 @@ impl Runner {
             .as_ref()
             .map(|plan| paths::host(&plan.host_workspace))
             .unwrap_or(paths::request(r).host_workspace);
-        self.validate_request_writer_paths(paths::request(r), None, &r.siblings)?;
+        self.validate_request_paths(paths::request(r), None, &r.siblings)?;
         let snapshot_mode = self.core.config.sibling_snapshot_mode();
         let (recorded, prior) = {
             let _restore = self.reserve_restore_barrier();
@@ -5618,18 +4784,6 @@ impl Runner {
             // keeps its own snapshots.
             self.cap_sibling_snapshots(&r.siblings);
         }
-        // What a warm build of the tip needs from the mirror is read before
-        // the state lock is taken: each read runs git.
-        let plan = (default_branch_tip
-            && populated.is_ok()
-            && self.warm_builds_enabled(&r.integration_tip))
-        .then(|| {
-            self.base_plan(
-                paths::request(r).caller_repository_root.text(),
-                &r.integration_tip,
-                false,
-            )
-        });
         let mut inner = self.core.inner.lock().unwrap();
         self.note_workspace(
             &mut inner,
@@ -5666,20 +4820,7 @@ impl Runner {
             return Err(error);
         }
         tracing::info!(workspace = %paths::request(r).caller_workspace_key.text(), elapsed_ms = started.elapsed().as_millis() as u64, "workspace prepared");
-        let Some(plan) = plan else {
-            return Ok(());
-        };
-        if !self.queue_base_planned(
-            &mut inner,
-            paths::request(r).caller_repository_root.text(),
-            paths::request(r).caller_workspace_key.text(),
-            plan,
-        )? {
-            return Ok(());
-        }
-        let catalog = self.catalog_snapshot(&inner)?;
-        drop(inner);
-        self.write_catalog(catalog)
+        Ok(())
     }
     fn claim_prepare_workspace(&self, key: &str) -> io::Result<()> {
         if self.core.config.per_job {
@@ -5704,503 +4845,6 @@ impl Runner {
             Ok(())
         }
     }
-    /// Record `tip` as the repository's desired warm build and queue a fill
-    /// job when one is needed, with the state lock held throughout, then
-    /// save the catalog. Callers that can release the lock read the mirror
-    /// first (`base_plan`) and call `queue_base_planned` instead.
-    #[cfg(test)]
-    fn queue_base(
-        &self,
-        inner: &mut Inner,
-        root: &str,
-        tip: &str,
-        workspace: &str,
-        _siblings: &[SiblingSnapshot],
-        _git_dependencies: &[GitDependency],
-    ) -> io::Result<()> {
-        if !self.warm_builds_enabled(tip) || self.admission_closed(inner) {
-            return Ok(());
-        }
-        let plan = self.base_plan(root, tip, false);
-        if self.queue_base_planned(inner, root, workspace, plan)? {
-            self.catalog(inner)?;
-        }
-        Ok(())
-    }
-    /// Whether warm builds may be queued for `tip` at all, from configuration
-    /// alone; `queue_base_planned` also checks for a drain under the lock.
-    fn warm_builds_enabled(&self, tip: &str) -> bool {
-        if self.core.config.per_job {
-            return false;
-        }
-        #[cfg(test)]
-        if self.core.config.disable_warm_builds {
-            return false;
-        }
-        if self.core.config.tenant_vm && !self.core.config.boat_profile && !tip.is_empty() {
-            self.note_tenant_fill_key();
-        }
-        !tip.is_empty()
-            && !self.core.config.vm_instance()
-            && self.core.config.writer_enabled()
-            && self.core.quarantined.is_empty()
-    }
-    /// Logs, once each time it starts, that a tenant VM queues no fills
-    /// because its provisioning holds no remote cache write key. Its jobs
-    /// still read the cache when a read key is provisioned.
-    fn note_tenant_fill_key(&self) {
-        let off = !self.core.config.tenant_fills();
-        let was_off = self
-            .core
-            .tenant_fills_off_logged
-            .swap(off, std::sync::atomic::Ordering::Relaxed);
-        if off && !was_off {
-            #[cfg(test)]
-            self.core
-                .tenant_fills_off_logs
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::info!(
-                "tenant cache fills off: no remote cache write key is provisioned; jobs run without filling the cache"
-            );
-        }
-    }
-    /// Read what `queue_base_planned` needs from the repository's mirror.
-    /// Each read runs git, which is slow on a loaded host, so callers do this
-    /// before taking the state lock where they can. A commit's contents never
-    /// change, so the reads stay valid until the plan is used. With
-    /// `with_fill`, it also reads the inputs of a new fill job, otherwise
-    /// `queue_base_planned` reads them if it queues one.
-    /// Read what `queue_base_planned` needs from the repository's mirror.
-    /// Each read runs git, which is slow on a loaded host, so callers do this
-    /// before taking the state lock where they can. A commit's contents never
-    /// change, so the reads stay valid until the plan is used. With
-    /// `with_fill`, it also reads the inputs of a new fill job, otherwise
-    /// `queue_base_planned` reads them if it queues one.
-    fn base_plan(&self, root: &str, tip: &str, with_fill: bool) -> BasePlan {
-        let mirror = self.core.trees.mirror(root);
-        // The override, the repository's declaration and Cargo's own warm
-        // command are all read here so `fill_identity` can tell which of them
-        // produced the command the fill will run.
-        let overridden = !self.core.config.base_commands.is_empty();
-        let (command, declared) = if overridden {
-            (self.core.config.base_commands.join(" && "), false)
-        } else {
-            let (steps, declared) = workspace::warm_steps(&mirror, tip);
-            (steps.join(" && "), declared)
-        };
-        let explicit_command = overridden || declared;
-        let (descriptor, dependency_free) = self.fill_identity(&mirror, tip, &command, overridden);
-        BasePlan {
-            #[cfg(target_os = "linux")]
-            base: self.planned_build_base(&self.core.config, root, tip, &command),
-            tip: tip.to_owned(),
-            command,
-            explicit_command,
-            descriptor,
-            dependency_free,
-            fill: with_fill.then(|| self.fill_inputs(root, tip)),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn planned_build_base(
-        &self,
-        config: &Config,
-        root: &str,
-        tip: &str,
-        command: &str,
-    ) -> Option<(PathBuf, crate::build_base::Compatibility)> {
-        let request = fill_request(
-            Uuid::nil(),
-            root,
-            Path::new(root),
-            tip,
-            tip.to_owned(),
-            command.into(),
-            vec![],
-        );
-        let fixed = paths::fixed_paths(config, &request).ok().flatten()?;
-        let setup = Setup {
-            cache_write_account: None,
-            id: request.job_id,
-            request,
-            cpus: vec![],
-            memory_mib: None,
-            base: true,
-            recorded: BTreeMap::new(),
-            snapshots: None,
-            #[cfg(target_os = "linux")]
-            previous_snapshot: None,
-        };
-        let mirror = self.core.trees.mirror(root);
-        let identity = match self.planned_fill_environment(config, &setup, &mirror) {
-            Ok(env) => crate::build_base::compatibility(
-                &self.core.base_toolchain,
-                &mirror,
-                tip,
-                &env,
-                &PathBuf::from(std::env::var_os("CARGO_HOME").unwrap_or_default())
-                    .join("bin/sccache"),
-            ),
-            Err(error) => crate::build_base::Compatibility::Unavailable(error.to_string()),
-        };
-        Some((fixed.checkout, identity))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn planned_fill_environment(
-        &self,
-        config: &Config,
-        setup: &Setup,
-        mirror: &Path,
-    ) -> io::Result<BTreeMap<String, String>> {
-        let tip = &setup.request.snapshot_commit;
-        let supervisor = crate::build_base::snapshot_file(
-            mirror,
-            tip,
-            "crates/prefrontal-build-slot/src/main.rs",
-        )? && config.shared_compile_cache();
-        let cargo = crate::build_base::snapshot_file(mirror, tip, "Cargo.toml")?;
-        let mut remote = config.unit_remote_cache(true);
-        if let Some((_, forwarders)) = &mut remote {
-            let tools = backend::cache_tools(config, &self.core.trees, setup, cargo, forwarders);
-            forwarders.retain(|f| tools.contains(&f.tool()));
-        }
-        let prepared = backend::EnvironmentInputs {
-            host_cwd: mirror,
-            target: Path::new(crate::compile_cache::TARGET),
-            wrapper: supervisor.then(|| Path::new("/motor-tools/prefrontal-build-slot")),
-            remote: remote.as_ref().map(|(g, f)| (g.as_ref(), f.as_slice())),
-        };
-        backend::job_environment_in(
-            config,
-            &self.core.trees,
-            setup,
-            &prepared,
-            WARM_BUILD_VCPUS,
-            mirror,
-        )
-    }
-    /// The tip's fill descriptor and whether the dependency-free shortcut may
-    /// stand in for a fill.
-    ///
-    /// Both readers of a descriptor (queueing a fill, and a reader miss asking
-    /// for a refill) go through here, so they always agree on it. A declaration
-    /// that does not parse fails the tip the way an unavailable tip does.
-    /// `Config::base_commands` overrides every command, including a declared
-    /// one, so a declaration only takes part while it is in effect.
-    fn fill_identity(
-        &self,
-        mirror: &Path,
-        tip: &str,
-        command: &str,
-        overridden: bool,
-    ) -> (io::Result<String>, bool) {
-        let declares = !overridden;
-        let declaration = if declares {
-            // A declaration that does not parse fails the tip: a fill of
-            // something other than what the repository declared is worse than
-            // no fill, since its descriptor would name inputs nobody checked.
-            match crate::writer::declaration::read(mirror, tip) {
-                Ok(declaration) => declaration,
-                Err(error) => return (Err(error), false),
-            }
-        } else {
-            None
-        };
-        let compilers = if declares {
-            self.core.compilers.clone()
-        } else {
-            Compilers::default()
-        };
-        let descriptor = crate::writer::fill::descriptor(
-            mirror,
-            tip,
-            &self.core.rustc_version,
-            command,
-            declaration.as_ref(),
-            &compilers,
-        );
-        // A declaration's steps are always run, so the shortcut that records a
-        // fill without running one only applies to a graph that has neither a
-        // declaration nor an override.
-        let dependency_free = descriptor.is_ok()
-            && crate::writer::fill::dependency_free(mirror, tip, declaration.as_ref())
-                .unwrap_or(false);
-        (descriptor, dependency_free)
-    }
-    /// A new fill job's locked git dependencies and, when those are usable,
-    /// the tip's tree.
-    fn fill_inputs(&self, root: &str, tip: &str) -> FillInputs {
-        let git_dependencies = crate::writer::fill::locked_git(&self.core.trees, root, tip)
-            .and_then(|dependencies| {
-                let (_, missing) = self.core.trees.dependency_routes(&dependencies)?;
-                if !missing.is_empty() {
-                    return Err(invalid(missing.join("; ")));
-                }
-                Ok(dependencies)
-            });
-        let tree = git_dependencies.is_ok().then(|| {
-            workspace::git(
-                &self.core.trees.mirror(root),
-                &["rev-parse", &format!("{tip}^{{tree}}")],
-            )
-        });
-        FillInputs {
-            git_dependencies,
-            tree,
-        }
-    }
-    /// The decision part of `queue_base`, from a `base_plan`. Changes the
-    /// catalog only in memory and returns whether it may have changed it, so
-    /// the caller saves it, possibly after releasing the state lock. The
-    /// record of a newly queued fill job is saved here, before the job is
-    /// inserted.
-    fn queue_base_planned(
-        &self,
-        inner: &mut Inner,
-        root: &str,
-        workspace: &str,
-        plan: BasePlan,
-    ) -> io::Result<bool> {
-        if self.admission_closed(inner) {
-            return Ok(false);
-        }
-        let checkout = paths::fill_checkout(&self.core.config, workspace, root)?;
-        if !self.core.config.caller_roots.is_empty() {
-            for (value, fill) in [
-                (root, false),
-                (workspace, false),
-                (
-                    checkout
-                        .to_str()
-                        .ok_or_else(|| invalid("fill checkout encoding"))?,
-                    true,
-                ),
-            ] {
-                if let Err(error) = paths::authorize(&self.core.config, value, fill) {
-                    tracing::warn!(%root, %error, "dependency writer skips unauthorized fill");
-                    return Ok(false);
-                }
-            }
-        }
-        let nested_fill = paths::mapped_root(&self.core.config, &checkout.to_string_lossy())
-            .and_then(|_| {
-                mapped_nested_detail(inner, &self.core.config, &checkout.to_string_lossy(), true)
-            });
-        let settling = Self::base_settlement_pending(inner, root);
-        #[cfg(target_os = "linux")]
-        let base = plan.base;
-        let BasePlan {
-            tip,
-            command,
-            explicit_command,
-            descriptor,
-            dependency_free,
-            fill,
-            ..
-        } = plan;
-        let tip = tip.as_str();
-        let repository = inner
-            .catalog
-            .repositories
-            .entry(root.to_string())
-            .or_default();
-        repository.desired = Some(BaseRequest {
-            tip: tip.to_string(),
-            workspace: workspace.to_string(),
-            siblings: vec![],
-            git_dependencies: vec![],
-            command: Some(command.clone()),
-        });
-        if let Some(detail) = nested_fill {
-            tracing::warn!(%root, %detail, "dependency writer skips nested fill; retrying next rebuild pass");
-            return Ok(true);
-        }
-        let descriptor = match descriptor {
-            Ok(descriptor) => descriptor,
-            Err(error) => {
-                tracing::warn!(%root, %tip, %error, "dependency writer skips unavailable integration tip");
-                repository.result = Some(RebuildResult::Failed);
-                repository.requested_descriptor = Some(format!("unavailable:{tip}"));
-                repository.failed_descriptor = repository.requested_descriptor.clone();
-                return Ok(true);
-            }
-        };
-        repository.requested_descriptor = Some(descriptor.clone());
-        if settling {
-            // Keep the latest desired tip, but do not queue a successor until
-            // the previous attempt's result and cleanup have been settled.
-            return Ok(true);
-        }
-        #[cfg(target_os = "linux")]
-        let base_due = base.is_some_and(|(fixed, identity)| {
-            let now = self.now();
-            // Clamp once and persist the correction. A clock rollback must
-            // delay the next refill by one interval, not until the old date.
-            if let Some(last) = &mut repository.last_base_fill_started_ms {
-                *last = (*last).min(now);
-            }
-            repository.last_base_fill_started_ms.is_none_or(|last| {
-                now.saturating_sub(last) >= crate::build_base::REFILL_INTERVAL_MS
-            }) && crate::build_base::needs_fill(
-                &self.core.trees.state,
-                root,
-                tip,
-                &fixed,
-                &identity,
-            )
-        });
-        #[cfg(not(target_os = "linux"))]
-        let base_due = false;
-        if !base_due && !explicit_command && dependency_free {
-            // With no dependency units to cache, recording success is the fill.
-            // Remember no-op records so a later explicit command with identical
-            // text cannot mistake them for an executed fill.
-            if !repository.filled_descriptors.contains_key(&descriptor) {
-                repository
-                    .recorded_without_writer
-                    .insert(descriptor.clone());
-            }
-            let finished = *repository
-                .filled_descriptors
-                .entry(descriptor.clone())
-                .or_insert(self.now());
-            repository.filled_descriptor = Some(descriptor);
-            repository.commit = Some(tip.into());
-            repository.finished_ms = Some(finished);
-            repository.result = Some(RebuildResult::Ok);
-            return Ok(true);
-        }
-        #[cfg(unix)]
-        if !base_due {
-            // One policy decides reuse, the publication gate and the retry cap,
-            // and it changes nothing while the remote cache is not publishing.
-            let publishing = self.publishing_policy();
-            let now = self.now();
-            if let Some(finished) = repository
-                .filled_descriptors
-                .get(&descriptor)
-                .copied()
-                .filter(|_| {
-                    !explicit_command || !repository.recorded_without_writer.contains(&descriptor)
-                })
-                .filter(|_| publication::reusable(&publishing, repository, &descriptor, now))
-            {
-                repository.filled_descriptor = Some(descriptor);
-                repository.commit = Some(tip.into());
-                repository.finished_ms = Some(finished);
-                repository.result = Some(RebuildResult::Ok);
-                return Ok(true);
-            }
-            if repository.failed_descriptor.as_ref() == Some(&descriptor)
-                && !(publishing.publishing()
-                    && repository.publications.contains_key(&descriptor)
-                    && repository
-                        .publish_failures
-                        .get(&descriptor)
-                        .is_some_and(|failure| {
-                            failure.attempts < publication::PUBLISH_RETRY_ATTEMPTS
-                        }))
-            {
-                repository.result = Some(RebuildResult::Failed);
-                return Ok(true);
-            }
-            match publication::gate(&publishing, repository, &descriptor, now) {
-                publication::Gate::Queue => {}
-                publication::Gate::Wait => {
-                    // The publication failed recently; the refresh timer queues it
-                    // again once the retry interval has passed.
-                    repository.result = Some(RebuildResult::Failed);
-                    return Ok(true);
-                }
-                publication::Gate::Held => {
-                    // Repeated failed publications hold this descriptor like a
-                    // fill that failed as a build until it changes or the runner
-                    // restarts.
-                    if repository.failed_descriptor.as_ref() != Some(&descriptor) {
-                        repository.failed_descriptor = Some(descriptor.clone());
-                        repository.failure_detail = Some(format!(
-                            "publishing {descriptor} failed {} times in a row; the descriptor is held until it changes or the runner restarts",
-                            publication::PUBLISH_RETRY_ATTEMPTS
-                        ));
-                    }
-                    repository.result = Some(RebuildResult::Failed);
-                    return Ok(true);
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        if let Some(finished) = repository
-            .filled_descriptors
-            .get(&descriptor)
-            .copied()
-            .filter(|_| {
-                !explicit_command || !repository.recorded_without_writer.contains(&descriptor)
-            })
-        {
-            repository.filled_descriptor = Some(descriptor);
-            repository.commit = Some(tip.into());
-            repository.finished_ms = Some(finished);
-            repository.result = Some(RebuildResult::Ok);
-            return Ok(true);
-        }
-        #[cfg(not(unix))]
-        if repository.failed_descriptor.as_ref() == Some(&descriptor) {
-            repository.result = Some(RebuildResult::Failed);
-            return Ok(true);
-        }
-        repository.result = Some(RebuildResult::Building);
-        if inner.jobs.values().any(|j| {
-            j.base
-                && j.terminal.is_none()
-                && j.request
-                    .as_ref()
-                    .is_some_and(|r| paths::request(r).caller_repository_root.text() == root)
-        }) {
-            return Ok(true);
-        }
-        if Self::pending_count(inner) >= self.core.config.max_queue_depth {
-            return Ok(true);
-        }
-        let id = Uuid::now_v7();
-        let cwd = checkout;
-        let FillInputs {
-            git_dependencies,
-            tree,
-        } = fill.unwrap_or_else(|| self.fill_inputs(root, tip));
-        let git_dependencies = match git_dependencies {
-            Ok(dependencies) => dependencies,
-            Err(error) => {
-                let g = inner.catalog.repositories.get_mut(root).unwrap();
-                g.failed_descriptor = Some(descriptor);
-                g.result = Some(RebuildResult::Failed);
-                tracing::warn!(%root, %tip, %error, "dependency writer skips missing git dependency");
-                return Ok(true);
-            }
-        };
-        let tree = tree.expect("the tree is read whenever the git dependencies are usable")?;
-        inner.order += 1;
-        let request = fill_request(id, root, &cwd, tip, tree, command.clone(), git_dependencies);
-        // Warm builds use 4 vCPUs, or the whole allocatable set on a smaller
-        // host, where a fixed 4 would be refused and the target never warmed.
-        let claim = WARM_BUILD_VCPUS
-            .min(self.core.cpus.capacity())
-            .min(self.max_cpu_claim());
-        let mut job = Job::new(id, Some(request), self.now(), inner.order, claim);
-        job.base = true;
-        job.writer_descriptor = Some(descriptor);
-        #[cfg(unix)]
-        {
-            job.fill_started_ms = Some(self.now());
-        }
-        job.state = JobState::Queued;
-        self.save(&job)?;
-        tracing::info!(job_id = %id, repository = %root, commit = %tip, %command, "warm build queued");
-        inner.jobs.insert(id, job);
-        Ok(true)
-    }
-
     #[cfg(test)]
     pub(crate) fn replay(&self, id: Uuid, from: u64) -> io::Result<Vec<Frame>> {
         Ok(self.replay_page(id, from, true)?.0)
@@ -6475,23 +5119,7 @@ impl Runner {
             queue_depth,
             running,
             !self.core.config.backend_degraded() && !self.qualification_required(),
-            crate::caller_path::entries(&inner.catalog.repositories)
-                .map(|(path, record)| (path.caller.text(), record))
-                .map(|(root, g)| {
-                    let mut status = RepositoryStatus::new(root.clone());
-                    if let Some(finished_ms) = g.finished_ms {
-                        status = status
-                            .with_warm_target_age_s(self.now().saturating_sub(finished_ms) / 1000);
-                    }
-                    if let Some(commit) = &g.commit {
-                        status = status.with_published_commit(commit.clone());
-                    }
-                    if let Some(result) = &g.result {
-                        status = status.with_last_rebuild_result(result.clone());
-                    }
-                    status
-                })
-                .collect(),
+            Vec::new(),
             self.core.rustc_version.clone(),
         )
     }
@@ -6640,7 +5268,7 @@ impl Runner {
                 .backend
                 .cancel(&self.core.config, &inner.jobs[&id], true)?;
         }
-        if inner.finalizing.contains(&id) || inner.base_finishes.contains_key(&id) {
+        if inner.finalizing.contains(&id) {
             tracing::info!(job_id = %id, elapsed_ms = elapsed_ms(), "cancel found job already finishing");
             return Ok(());
         }
@@ -6668,7 +5296,7 @@ impl Runner {
             drop(inner);
             let signalling = log.lock_signalling();
             inner = self.core.inner.lock().unwrap();
-            if inner.finalizing.contains(&id) || inner.base_finishes.contains_key(&id) {
+            if inner.finalizing.contains(&id) {
                 tracing::info!(job_id = %id, elapsed_ms = elapsed_ms(), "cancel found job already finishing");
                 return Ok(());
             }
@@ -6688,7 +5316,6 @@ impl Runner {
                 );
             }
             tracing::info!(job_id = %id, elapsed_ms = elapsed_ms(), "cancel checked unit is alive");
-            self.log_writer(&job, "kill_requested");
             if let Err(error) = self.core.backend.cancel(&self.core.config, &job, false) {
                 tracing::warn!(job_id = %id, %error, "cancel stop failed; intent retained for scheduler retry");
                 return Err(error);
@@ -6734,8 +5361,8 @@ impl Runner {
     /// Both the per-job status reply and the queue-wait refusal detail report
     /// this one label, so a client reading either sees the same reason. When
     /// the job would fit and a head ahead of it holds the queue, the label
-    /// names that head's kind: a gate job, a cache fill, or an older job past
-    /// its backfill grace, waiting for enough free permits (the scheduler
+    /// names that head's kind: a gate job or an older job past its
+    /// backfill grace, waiting for enough free permits (the scheduler
     /// stops smaller jobs overtaking it so it cannot starve).
     fn queue_wait_label(
         &self,
@@ -6762,7 +5389,6 @@ impl Runner {
             "permits"
                 | "returned bytes budget"
                 | "gate job ahead"
-                | "cache fill ahead needs more free permits"
                 | "older job ahead needs more free permits"
         )
     }
@@ -6788,9 +5414,7 @@ impl Runner {
 
     /// Whether queue head `head` stops later heads from being started for
     /// capacity, mirroring dispatch's stop rule: a head whose withdrawal is
-    /// being saved; or a gate job, a cache fill that may start (the writer
-    /// slot is free, the cache is not being evicted, and the fill may pass
-    /// queued foreground jobs; see `fill_passes_queue`), or a non-base job
+    /// being saved; or a gate job, or a job
     /// queued past BACKFILL_GRACE_MS, whose weight added to the `held`
     /// (already occupied) permits exceeds the runner's permit limit, or that
     /// is waiting out its start retry delay (such a head keeps its claim on
@@ -6804,14 +5428,7 @@ impl Runner {
         if self.core.config.cleanup_pending(head.id) || !self.return_budget_available(inner, head) {
             return false;
         }
-        let fill = head.base
-            && inner.writer.is_none()
-            && !inner
-                .evicting_caches
-                .contains(&self.core.config.sccache_dir())
-            && (self.fill_passes_queue(head.weight)
-                || !Self::scheduler_jobs(inner).any(|job| !job.base && job.pending()));
-        (fill || scheduling::foreground_stops_backfill(head, now))
+        scheduling::foreground_stops_backfill(head, now)
             && (held.saturating_add(head.weight) > self.core.config.max_weight
                 || Self::start_deferred(inner, head.id, now))
     }
@@ -6820,9 +5437,8 @@ impl Runner {
     /// out, or `None` when waiting cannot help it. Only the wait phases that
     /// clear on their own get one: enough free permits, or a workspace or
     /// checkout that the running job holding it will release. A job waiting
-    /// behind a gate job, a cache fill, an older job, or an upload or setup step
-    /// has nothing that a wait is known to end. The value is the median queue
-    /// wait of jobs started in the last hour (`health.queue_wait_1h.p50_ms`),
+    /// behind a gate job, an older job, or an upload or setup step has nothing
+    /// that a wait is known to end. The value is the median queue wait of jobs started in the last hour (`health.queue_wait_1h.p50_ms`),
     /// clamped to `CAPACITY_RETRY_MIN_MS..=CAPACITY_RETRY_MAX_MS` for the
     /// reasons on those constants, and omitted when no job started in that
     /// window: there is then no wait to report, and a zero would read as one.
@@ -6847,14 +5463,6 @@ impl Runner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .recent_queue_wait_p50(self.now())
             .map(|p50_ms| p50_ms.clamp(CAPACITY_RETRY_MIN_MS, CAPACITY_RETRY_MAX_MS))
-    }
-
-    /// Whether a cache fill of `weight` permits may start while foreground
-    /// jobs are queued: only when it leaves at least as many permits as it
-    /// takes. A fill's weight is fixed (`WARM_BUILD_VCPUS`, or the whole
-    /// host when that is smaller), so on all but the smallest hosts it does.
-    fn fill_passes_queue(&self, weight: u32) -> bool {
-        weight.saturating_mul(2) <= self.core.config.max_weight
     }
 
     /// Whether `id`'s last start failed and its retry delay has not passed.
@@ -7031,7 +5639,7 @@ impl Runner {
         if self.core.config.caller_roots.is_empty() {
             self.validate_destinations(paths::host_str(&key), None, &[])?;
         } else {
-            paths::authorize(&self.core.config, &key, false)?;
+            paths::authorize(&self.core.config, &key)?;
         }
         self.ensure_reconciled()?;
         let host = paths::host_path(&self.core.config, &key);
@@ -7113,10 +5721,6 @@ impl Runner {
             runner.validate_destinations(host_path, None, &[])?;
             let mut inner = runner.core.inner.lock().unwrap();
             let dropped = inner.catalog.workspaces.contains_key(&key);
-            #[cfg(target_os = "linux")]
-            if !dropped {
-                crate::seed::forget(&runner.core.trees.state, host_path.as_path())?;
-            }
             let catalog = if dropped {
                 runner.discard(host_path.as_path())?;
                 inner.catalog.workspaces.remove(&key);
@@ -7413,7 +6017,6 @@ impl Runner {
         let expired_job = |inner: &Inner, j: &Job| {
             j.return_reserved_bytes == 0
                 && !self.core.config.cleanup_pending(j.id)
-                && !inner.base_finishes.contains_key(&j.id)
                 && j.finished_ms.is_some_and(|t| {
                     self.now().saturating_sub(t.max(mint_ms(j.id))) >= RETENTION_MS
                 })
@@ -7508,56 +6111,6 @@ impl Runner {
                 continue;
             }
             inner.catalog.workspaces.remove(&key);
-        }
-        // A repository inside another runner workspace can no longer be admitted,
-        // but an entry recorded before that refusal existed still fences the
-        // outer workspace through its derived fill checkout. Remove such entries
-        // once nothing depends on them. A missing path alone isn't stale: main
-        // checkouts used only through linked worktrees never exist on this host,
-        // and their failed-fill records stop a failing fill from rerunning.
-        let nested_in_workspace = |repository: &str| {
-            let path = Path::new(repository);
-            crate::caller_path::keys(&inner.catalog.workspaces)
-                .map(|path| path.caller.text())
-                .any(|workspace| {
-                    let workspace = Path::new(workspace);
-                    path != workspace && path.starts_with(workspace)
-                })
-        };
-        let stale_repositories: Vec<_> = crate::caller_path::entries(&inner.catalog.repositories)
-            .map(|(path, record)| (path.caller.text(), record))
-            .filter_map(|(repository, record)| {
-                let has_unfinished_job = inner.jobs.values().any(|job| {
-                    job.terminal.is_none()
-                        && job.request.as_ref().is_some_and(|request| {
-                            paths::request(request)
-                                .caller_repository_root
-                                .text()
-                                .as_str()
-                                == repository.as_str()
-                        })
-                });
-                let fill_in_progress = record.result.as_ref() == Some(&RebuildResult::Building);
-                // Preserve a new descriptor until its first fill attempt reports a result.
-                let waiting_for_first_attempt = record.result.is_none()
-                    && record
-                        .requested_descriptor
-                        .as_ref()
-                        .is_some_and(|requested| {
-                            record.failed_descriptor.as_ref() != Some(requested)
-                        });
-                (nested_in_workspace(repository)
-                    && !has_unfinished_job
-                    && !fill_in_progress
-                    && !waiting_for_first_attempt
-                    && record.filled_descriptor.is_none()
-                    && record.filled_descriptors.is_empty())
-                .then(|| repository.clone())
-            })
-            .collect();
-        for repository in stale_repositories {
-            inner.catalog.repositories.remove(&repository);
-            tracing::info!(repository = %repository, "removed stale writer repository record");
         }
         let active_transfers = inner.transfers.clone();
         inner.catalog.transferred.retain(|id, t| {
@@ -7701,38 +6254,6 @@ impl Runner {
         }
     }
 
-    fn log_writer(&self, job: &Job, event: &'static str) {
-        if !job.base {
-            return;
-        }
-        let repository = job
-            .request
-            .as_ref()
-            .map(|r| {
-                crate::caller_path::request(r)
-                    .caller_repository_root
-                    .text()
-                    .as_str()
-            })
-            .unwrap_or("unknown");
-        let unit = job
-            .process
-            .and_then(|process| process.unit)
-            .map(|unit| self.core.backend.unit_name(&self.core.config, unit));
-        #[cfg(target_os = "linux")]
-        let kind = if job.base_launch.is_some() {
-            "base_build"
-        } else {
-            "compile_cache_fill"
-        };
-        #[cfg(not(target_os = "linux"))]
-        let kind = "compile_cache_fill";
-        tracing::info!(job_id = %job.id, unit = unit.as_deref().unwrap_or("not_started"),
-            kind, event, started_ms = job.started_ms, age_ms = job.started_ms.map(|start| self.now().saturating_sub(start)),
-            outcome = ?job.terminal.as_ref().map(|terminal| &terminal.outcome), kill = ?job.kill, repository,
-            "writer lifecycle");
-    }
-
     fn enforce_kills(&self, instant: std::time::Instant) -> io::Result<()> {
         let now = self.now();
         let ids: Vec<_> = self
@@ -7761,20 +6282,11 @@ impl Runner {
             else {
                 continue;
             };
-            let timeout_ms = if job.base {
-                Some(
-                    self.core
-                        .config
-                        .writer_runtime_limit
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64,
-                )
-            } else {
-                job.request
-                    .as_ref()
-                    .and_then(|request| request.timeout)
-                    .map(|seconds| seconds.saturating_mul(1000))
-            };
+            let timeout_ms = job
+                .request
+                .as_ref()
+                .and_then(|request| request.timeout)
+                .map(|seconds| seconds.saturating_mul(1000));
             if job.kill.is_none()
                 && timeout_ms
                     .is_some_and(|limit| now.saturating_sub(job.started_ms.unwrap()) >= limit)
@@ -7790,7 +6302,7 @@ impl Runner {
                 inner = self.core.inner.lock().unwrap();
                 inner.jobs.insert(id, updated);
             }
-            if inner.finalizing.contains(&id) || inner.base_finishes.contains_key(&id) {
+            if inner.finalizing.contains(&id) {
                 continue;
             }
             let job = inner.jobs[&id].clone();
@@ -7830,8 +6342,7 @@ impl Runner {
                     let hard = now.saturating_sub(killed_at) >= 2000;
                     if (hard && attempts < 3) || (!hard && attempts == 0) {
                         let lateness_ms = self.now().saturating_sub(killed_at);
-                        self.log_writer(&job, "kill_requested");
-                        let stopped = self.core.backend.cancel(&self.core.config, &job, hard);
+                                    let stopped = self.core.backend.cancel(&self.core.config, &job, hard);
                         if stopped.is_ok()
                             && matches!(job.kill, Some((Killed::Deadline, _)))
                             && !log
@@ -7873,10 +6384,6 @@ impl Runner {
         let mut inner = self.core.inner.lock().unwrap();
         self.retry_start_refusals(&mut inner);
         self.refresh_hold(&inner, hold);
-        for id in inner.base_finishes.keys().copied().collect::<Vec<_>>() {
-            self.start_base_finish(&mut inner, id)?;
-        }
-        let mut now = self.now();
         if self.admission_closed(&inner) {
             // Do not start queued commands during a deploy. Refuse them durably
             // before acknowledging the drain so callers can retry without the
@@ -7904,208 +6411,12 @@ impl Runner {
                     self.now(),
                 );
                 self.save(&job)?;
-                let request = job.request.clone();
-                let base = job.base;
                 inner.jobs.insert(job.id, job);
-                if base {
-                    self.finish_base(&mut inner, request.as_ref().unwrap(), false, None)?;
-                }
             }
             return Ok(());
         }
-        // Queue warm builds for repositories that want one. What queuing one
-        // needs from the mirror is read without the state lock (each read runs
-        // git); then the list is made again under the lock, and only
-        // repositories still wanting the same build are queued.
-        #[cfg(unix)]
-        let policy = self.publishing_policy();
-        // The refresh timer runs on its own schedule: it needs no job arrival,
-        // and it queues through the publication gate like every other caller.
-        #[cfg(unix)]
-        let refresh_due = policy.publishing()
-            && inner
-                .refreshed_ms
-                .is_none_or(|last| now.saturating_sub(last) >= publication::REFRESH_TICK_MS);
-        #[cfg(unix)]
-        if refresh_due {
-            inner.refreshed_ms = Some(now);
-        }
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut wanted: Vec<(String, BaseRequest)> = Self::desired_bases(&inner)
-            .into_iter()
-            .filter(|(_, desired)| self.warm_builds_enabled(&desired.tip))
-            .collect();
-        #[cfg(target_os = "linux")]
-        for (root, desired) in self.build_base_candidates(&inner, &self.core.config) {
-            if !wanted.iter().any(|(queued, _)| *queued == root) {
-                wanted.push((root, desired));
-            }
-        }
-        #[cfg(unix)]
-        if refresh_due {
-            // A refresh is a fill like any other: a runner that may not fill
-            // now (a tenant whose write key was withdrawn) queues none.
-            for (root, desired) in self
-                .refresh_bases(&inner, &policy, now)
-                .into_iter()
-                .filter(|_| self.core.config.writer_enabled())
-            {
-                if !wanted.iter().any(|(queued, _)| *queued == root) {
-                    wanted.push((root, desired));
-                }
-            }
-        }
-        let desired = wanted;
-        let mut queued = Ok(false);
-        if !desired.is_empty() {
-            drop(inner);
-            self.long_work("base_plan");
-            let plans: Vec<_> = desired
-                .into_iter()
-                .map(|(root, desired)| {
-                    let plan = self.base_plan(&root, &desired.tip, true);
-                    (root, desired, plan)
-                })
-                .collect();
-            inner = self.core.inner.lock().unwrap();
-            // Dispatch below changes queue clocks at the current time, not at
-            // one taken before the mirror reads.
-            now = self.now();
-            if self.admission_closed(&inner) {
-                // A drain began meanwhile. Start nothing: the next tick
-                // refuses the queued jobs first.
-                return Ok(());
-            }
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut current = Self::desired_bases(&inner);
-            #[cfg(target_os = "linux")]
-            current.extend(self.build_base_candidates(&inner, &self.core.config));
-            #[cfg(unix)]
-            if refresh_due {
-                current.extend(self.refresh_bases(&inner, &self.publishing_policy(), now));
-            }
-            for (root, desired, plan) in plans {
-                if !current.iter().any(|(r, d)| {
-                    *r == root && d.tip == desired.tip && d.workspace == desired.workspace
-                }) {
-                    continue;
-                }
-                match self.queue_base_planned(&mut inner, &root, &desired.workspace, plan) {
-                    Ok(changed) => queued = queued.map(|before| before || changed),
-                    Err(error) => {
-                        queued = Err(error);
-                        break;
-                    }
-                }
-            }
-        }
-        // The catalog is saved after the state lock is released, as is each
-        // started job's setup record (see `start`).
-        let catalog = match &queued {
-            Ok(false) => None,
-            _ => Some(self.catalog_snapshot(&inner)?),
-        };
-        let dispatched = if queued.is_ok() {
-            self.dispatch_pending(inner, now)
-        } else {
-            drop(inner);
-            Ok(())
-        };
-        if let Some(catalog) = catalog {
-            self.write_catalog(catalog)?;
-        }
-        queued?;
-        dispatched
-    }
-
-    /// Repositories the refresh timer wants a recache fill of now: a local fill
-    /// record whose publication is no longer fresh, and no fill already queued
-    /// or running for them. The fill is at the repository's recorded `desired`
-    /// tip, with no fetch. A dependency-free shortcut record has nothing to
-    /// publish and is never queued here.
-    #[cfg(unix)]
-    fn refresh_bases(
-        &self,
-        inner: &Inner,
-        policy: &publication::PublishPolicy,
-        now: u64,
-    ) -> Vec<(String, BaseRequest)> {
-        crate::caller_path::entries(&inner.catalog.repositories)
-            .map(|(path, record)| (path.caller.text(), record))
-            .filter(|(root, repository)| {
-                !Self::base_settlement_pending(inner, root)
-                    && !inner.jobs.values().any(|j| {
-                        j.base
-                            && j.terminal.is_none()
-                            && j.request.as_ref().is_some_and(|r| {
-                                paths::request(r).caller_repository_root.text() == root.as_str()
-                            })
-                    })
-                    && repository
-                        .filled_descriptor
-                        .as_deref()
-                        .is_some_and(|descriptor| {
-                            publication::expired(policy, repository, descriptor, now)
-                        })
-            })
-            .filter_map(|(root, repository)| {
-                repository
-                    .desired
-                    .clone()
-                    .map(|desired| (root.clone(), desired))
-            })
-            .collect()
-    }
-
-    /// Base storage is independent of descriptor reuse and publication state.
-    /// In particular, enabling a previously warmed repository needs no request.
-    #[cfg(target_os = "linux")]
-    fn build_base_candidates(&self, inner: &Inner, config: &Config) -> Vec<(String, BaseRequest)> {
-        crate::caller_path::entries(&inner.catalog.repositories)
-            .filter(|(path, _)| {
-                config
-                    .fixed_path_repositories
-                    .iter()
-                    .any(|root| root == "*" || root == path.caller.text())
-            })
-            .filter_map(|(path, record)| {
-                let desired = record.desired.as_ref()?;
-                self.warm_builds_enabled(&desired.tip)
-                    .then(|| (path.caller.text().to_owned(), desired.clone()))
-            })
-            .collect()
-    }
-
-    /// Repositories whose desired warm build is not filled, has not failed
-    /// and has no fill job yet, with that build.
-    fn desired_bases(inner: &Inner) -> Vec<(String, BaseRequest)> {
-        crate::caller_path::entries(&inner.catalog.repositories)
-            .map(|(path, record)| (path.caller.text(), record))
-            .filter_map(|(root, g)| {
-                let desired = g.desired.as_ref()?;
-                (g.requested_descriptor != g.filled_descriptor
-                    && !Self::base_settlement_pending(inner, root)
-                    && (g.failed_descriptor.is_none()
-                        || g.failed_descriptor != g.requested_descriptor)
-                    && !inner.jobs.values().any(|j| {
-                        j.base
-                            && j.terminal.is_none()
-                            && j.request.as_ref().is_some_and(|r| {
-                                paths::request(r).caller_repository_root.text() == root.as_str()
-                            })
-                    }))
-                .then(|| (root.clone(), desired.clone()))
-            })
-            .collect()
-    }
-
-    fn base_settlement_pending(inner: &Inner, root: &str) -> bool {
-        inner.base_finishes.values().any(|pending| {
-            paths::request(&pending.request)
-                .caller_repository_root
-                .text()
-                == root
-        })
+        let now = self.now();
+        self.dispatch_pending(inner, now)
     }
 
     fn return_budget_charge(&self, job: &Job) -> Option<u64> {
@@ -8201,22 +6512,6 @@ impl Runner {
                 }
                 let job = &inner.jobs[&id];
                 let request = job.request.as_ref().unwrap();
-                // One cache fill at a time (the writer slot), and none while
-                // the cache is being evicted. A fill does not wait for queued
-                // foreground jobs: under steady load the queue never empties,
-                // and an emptied cache would then never be filled again. On a
-                // host so small that the fill would take over half of it, it
-                // still waits for the foreground queue to empty.
-                if job.base
-                    && (inner.writer.is_some()
-                        || !inner.base_finishes.is_empty()
-                        || inner
-                            .evicting_caches
-                            .contains(&self.core.config.sccache_dir())
-                        || (index.foreground_pending != 0 && !self.fill_passes_queue(job.weight)))
-                {
-                    continue;
-                }
                 if (!self.core.config.windows_instance()
                     && self.deleting(
                         inner,
@@ -8268,11 +6563,10 @@ impl Runner {
                 if index.weight.saturating_add(job.weight) > self.core.config.max_weight
                     || Self::start_deferred(inner, id, now)
                 {
-                    // Gates, the fill that may start and aged heads stop
-                    // backfill only for capacity, after their checkout
-                    // conflicts have already been excluded. Running jobs keep
-                    // their permits; the fill waits for permits to come free.
-                    if job.base || scheduling::foreground_stops_backfill(job, now) {
+                    // Gates and aged heads stop backfill only for capacity,
+                    // after their checkout conflicts have already been
+                    // excluded. Running jobs keep their permits.
+                    if scheduling::foreground_stops_backfill(job, now) {
                         Self::remember_held_back(inner, &index, now);
                         return Ok(None);
                     }
@@ -8299,7 +6593,7 @@ impl Runner {
         Ok(None)
     }
     /// Reserve a queued job's workspace and set it up on its own thread.
-    /// Checking out a workspace and cloning a warm target can take minutes;
+    /// Checking out a workspace can take minutes;
     /// the scheduler keeps the state lock only to reserve and, afterwards, to
     /// launch, so other jobs, transfers and requests proceed meanwhile.
     fn start(
@@ -8311,25 +6605,9 @@ impl Runner {
         if inner.restoring_reserve {
             return Ok(());
         }
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut job = inner.jobs[&id].clone();
-        #[cfg(unix)]
-        if job.base {
-            job.fill_started_ms = Some(self.now());
-            job.fill_identity = self.publishing_identity();
-        }
+        let job = inner.jobs[&id].clone();
         let r = job.request.clone().unwrap();
-        // Recovered warm builds bypass external admission. Boat must never run
-        // them: writer units expose a shared cache outside the job project.
-        let refusal = if self.core.config.boat_profile && job.base {
-            Some((
-                RefusalReason::WorkspaceSetupFailed,
-                "Boat jobs cannot use dependency writer units".to_owned(),
-            ))
-        } else {
-            self.cpu_refusal(job.weight)
-        };
-        if let Some((reason, detail)) = refusal {
+        if let Some((reason, detail)) = self.cpu_refusal(job.weight) {
             let safe_detail = self.safe_refusal_detail(&detail, r.env.values().cloned());
             let mut refused = job.clone();
             refuse_before_start(
@@ -8343,35 +6621,14 @@ impl Runner {
             );
             self.save(&refused)?;
             inner.jobs.insert(id, refused);
-            if job.base {
-                self.finish_base(inner, &r, false, None)?;
-            }
             return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        if job.base {
-            self.record_build_base_start(inner, &self.core.config, &r, self.now())?;
-        }
-        if job.base {
-            inner.writer = Some(id);
-            #[cfg(target_os = "linux")]
-            if self.core.config.isolate_jobs {
-                match crate::writer::CacheFill::begin(&self.core.config) {
-                    Ok(fill) => {
-                        inner.cache_fills.insert(id, fill);
-                    }
-                    Err(error) => {
-                        return self.fail_cache_fill(inner, &job, error);
-                    }
-                }
-            }
         }
         let mut queued_job = job.clone();
         let placement = self
             .core
             .cpus
             .place_with_status(job.weight, claims.values().map(Vec::as_slice));
-        tracing::info!(job_id = %id, cache_fill = job.base, requested_cpus = job.weight,
+        tracing::info!(job_id = %id, requested_cpus = job.weight,
             cpus = ?placement.cpus, windows_active = ?placement.windows_active,
             avoided_cpus = ?placement.avoided_cpus, "placed job CPUs");
         queued_job.cpus = placement.cpus;
@@ -8413,7 +6670,7 @@ impl Runner {
         // In snapshot mode no sibling is checked out in place, so the
         // in-place sibling commits are not needed; the freshness record and
         // the start time the switch touch needs are taken here instead,
-        // while the workspace is reserved. A warm build mounts no siblings.
+        // while the workspace is reserved.
         let snapshot_mode = self.core.config.sibling_snapshot_mode();
         let setup = Setup {
             cache_write_account: job
@@ -8423,20 +6680,19 @@ impl Runner {
             id,
             cpus,
             memory_mib: job.memory_limit_mib(),
-            base: job.base,
             recorded: if snapshot_mode {
                 BTreeMap::new()
             } else {
                 inner.catalog.sibling_commits.clone()
             },
-            snapshots: (snapshot_mode && !job.base).then(|| {
+            snapshots: snapshot_mode.then(|| {
                 crate::sibling_snapshots::JobSiblings::reserve(
                     &inner.catalog,
                     paths::request(&r).caller_workspace_key.text(),
                 )
             }),
             #[cfg(target_os = "linux")]
-            previous_snapshot: if self.core.config.per_job && !job.base {
+            previous_snapshot: if self.core.config.per_job {
                 inner
                     .catalog
                     .workspaces
@@ -8457,7 +6713,6 @@ impl Runner {
             .caller_workspace_key
             .text()
             .clone();
-        let base = job.base;
         let undo = (job, rotation);
         let kept = undo.clone();
         let runner = self.clone();
@@ -8468,7 +6723,6 @@ impl Runner {
                 runner: runner.clone(),
                 id,
                 workspace: thread_workspace,
-                base,
                 undo: Some(undo),
             };
             if !runner.persist_setup(&setup, &mut pending) {
@@ -8485,7 +6739,6 @@ impl Runner {
                 runner: self.clone(),
                 id,
                 workspace,
-                base,
                 undo: Some(kept),
             };
             pending.requeue(inner, &format!("setup thread not started: {error}"));
@@ -8533,11 +6786,6 @@ impl Runner {
                         .reserved
                         .remove(paths::request(&s.request).caller_workspace_key.text());
                     inner.setups.remove(&s.id);
-                    if s.base {
-                        if let Err(error) = self.finish_base(&mut inner, &s.request, false, None) {
-                            tracing::error!(job_id = %s.id, %error, "warm build bookkeeping failed");
-                        }
-                    }
                     return false;
                 }
             }
@@ -8556,7 +6804,7 @@ impl Runner {
     /// before materializing the workspace, holding the workspace's
     /// reservation and no lock.
     fn setup(&self, s: &mut Setup) -> io::Result<Prepared> {
-        crate::setup_log::materialize(s.id, s.base, self.core.tenant_events.clone(), || {
+        crate::setup_log::materialize(s.id, self.core.tenant_events.clone(), || {
             if let Some(full) =
                 crate::setup_log::phase("disk admission", || self.ensure_disk_space())?
             {
@@ -8575,7 +6823,7 @@ impl Runner {
                 let r = &s.request;
                 // Validated before a sibling's mirror is read for it.
                 if paths::mapped_run(&self.core.config, r) {
-                    paths::validate_mapped_run(&self.core.config, r, false)?;
+                    paths::validate_mapped_run(&self.core.config, r)?;
                 } else {
                     workspace::validate_destinations(
                         &self.core.config.owned_workspace_roots,
@@ -8655,12 +6903,11 @@ impl Runner {
     /// Finish a job's start: record its workspace, and launch it unless setup
     /// failed or it was cancelled or withdrawn meanwhile. On the launch path
     /// the catalog write, the launch itself (a process spawn) and the Started
-    /// record save run without the state lock; a warm build that does not
-    /// launch still saves the catalog under it, in `finish_base`. The job stays in `starting`, and keeps its
-    /// workspace reservation, until it is Running in memory or its start is
-    /// given up, so no dispatch pass starts it again and no other job takes
-    /// its workspace meanwhile. Cancel and withdraw wait for this job's log
-    /// lock, held throughout.
+    /// record save run without the state lock. The job stays in `starting`,
+    /// and keeps its workspace reservation, until it is Running in memory or
+    /// its start is given up, so no dispatch pass starts it again and no other
+    /// job takes its workspace meanwhile. Cancel and withdraw wait for this
+    /// job's log lock, held throughout.
     fn launch(
         &self,
         mut s: Setup,
@@ -8680,41 +6927,33 @@ impl Runner {
         let sibling_sources = snapshots.as_ref().map(|snapshots| snapshots.sources());
         let config = self.job_config(id);
         let mut inner = self.core.inner.lock().unwrap();
-        if s.base {
-            // A warm build never checks its siblings out, and in snapshot
-            // mode nothing records in-place sibling commits any more.
-            if prepared.is_ok() && !self.core.config.sibling_snapshot_mode() {
-                workspace::record_siblings(&mut inner.catalog, &r.siblings);
+        self.note_workspace(
+            &mut inner,
+            paths::request(&r).workspace_path(),
+            paths::request(&r).caller_repository_root.text(),
+            &r.snapshot_commit,
+            &r.siblings,
+            prepared.is_ok(),
+            snapshots.is_none(),
+            r.workspace_kind,
+        );
+        if prepared.is_ok() {
+            if let Some(workspace) = inner
+                .catalog
+                .workspaces
+                .get_mut(paths::request(&r).caller_workspace_key.text())
+            {
+                workspace.last_job_id = Some(id);
+                workspace.fixed_path = boat_checkout::fixed_path(&config, &r);
             }
-        } else {
-            self.note_workspace(
-                &mut inner,
-                paths::request(&r).workspace_path(),
-                paths::request(&r).caller_repository_root.text(),
-                &r.snapshot_commit,
-                &r.siblings,
-                prepared.is_ok(),
-                snapshots.is_none(),
-                r.workspace_kind,
+        }
+        // Only a setup that completed, and so completed its switch touch,
+        // updates the workspace's sibling freshness record.
+        if let Some(snapshots) = snapshots.filter(|_| prepared.is_ok()) {
+            snapshots.apply(
+                &mut inner.catalog,
+                paths::request(&r).caller_workspace_key.text(),
             );
-            if prepared.is_ok() {
-                if let Some(workspace) = inner
-                    .catalog
-                    .workspaces
-                    .get_mut(paths::request(&r).caller_workspace_key.text())
-                {
-                    workspace.last_job_id = Some(id);
-                    workspace.fixed_path = boat_checkout::fixed_path(&config, &r);
-                }
-            }
-            // Only a setup that completed, and so completed its switch
-            // touch, updates the workspace's sibling freshness record.
-            if let Some(snapshots) = snapshots.filter(|_| prepared.is_ok()) {
-                snapshots.apply(
-                    &mut inner.catalog,
-                    paths::request(&r).caller_workspace_key.text(),
-                );
-            }
         }
         let live = inner
             .jobs
@@ -8739,11 +6978,7 @@ impl Runner {
                 self.now(),
             );
             j.state = JobState::Tombstone;
-            self.save(j)?;
-            if s.base {
-                self.finish_base(inner, &r, false, None)?;
-            }
-            Ok(())
+            self.save(j)
         };
         // A failed setup, or a job ended while it was being set up, gives
         // back its reservation and finishes here.
@@ -8787,30 +7022,16 @@ impl Runner {
                     };
                     refuse(&mut inner, reason, detail, &error)
                 }
-                _ if s.base => self.finish_base(&mut inner, &r, false, None),
                 _ => Ok(()),
             };
-            // A warm build's `finish_base` saved the catalog already;
-            // otherwise it is written after the state lock is released.
-            let catalog = (!s.base).then(|| self.catalog_snapshot(&inner)).transpose();
+            let catalog = self.catalog_snapshot(&inner);
             drop(inner);
-            let written =
-                catalog.and_then(|catalog| catalog.map_or(Ok(()), |c| self.write_catalog(c)));
+            let written = catalog.and_then(|catalog| self.write_catalog(catalog));
             return written.and(finished);
         }
         let Ok(prepared) = prepared else {
             unreachable!("a failed setup returned above");
         };
-        #[cfg(target_os = "linux")]
-        if prepared
-            .sandbox
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.seeded())
-        {
-            *log.seed_build.lock().unwrap() = Some(seed_build_log::FirstBuild::new(
-                paths::caller_checkout(&r).to_owned(),
-            ));
-        }
         let catalog = self.catalog_snapshot(&inner);
         let mut job = inner.jobs[&id].clone();
         drop(inner);
@@ -8828,62 +7049,7 @@ impl Runner {
         // From here until the job's process is recorded, a live unit of this
         // job can exist that the job does not name yet.
         self.core.inner.lock().unwrap().launching.insert(id);
-        tracing::info!(job_id = %id, cache_fill = s.base, "handing materialized job to execution");
-        #[cfg(target_os = "linux")]
-        if s.base {
-            if let Some(fixed) = paths::fixed_paths(&self.core.config, &r).ok().flatten() {
-                let identity = backend::job_environment(
-                    &self.core.config,
-                    &self.core.trees,
-                    &s,
-                    &prepared.environment_inputs(),
-                    job.weight,
-                )
-                .map(|env| {
-                    crate::build_base::compatibility(
-                        &self.core.base_toolchain,
-                        &self
-                            .core
-                            .trees
-                            .mirror(paths::request(&r).caller_repository_root.text()),
-                        &r.tree_hash,
-                        &env,
-                        &PathBuf::from(std::env::var_os("CARGO_HOME").unwrap_or_default())
-                            .join("bin/sccache"),
-                    )
-                });
-                match identity
-                    .as_ref()
-                    .map_err(ToString::to_string)
-                    .and_then(|value| value.for_publication().map_err(str::to_owned))
-                    .and_then(|inputs| {
-                        crate::build_base::Timestamp::reference()
-                            .map(|reference| (inputs, reference))
-                            .map_err(|error| error.to_string())
-                    }) {
-                    Ok((inputs, reference)) => {
-                        job.base_launch = Some(crate::build_base::FillLaunch {
-                            inputs: inputs.clone(),
-                            fixed_path: fixed.checkout,
-                            reference,
-                        })
-                    }
-                    Err(reason) => {
-                        tracing::warn!(job_id = %id, %reason, "build base publication unavailable at launch")
-                    }
-                }
-            }
-        }
-        #[cfg(all(test, target_os = "linux"))]
-        if prepared
-            .sandbox
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.seeded())
-        {
-            if let Some(hook) = &self.core.config.before_seed_launch {
-                hook(&prepared.host_cwd)?;
-            }
-        }
+        tracing::info!(job_id = %id, "handing materialized job to execution");
         let launch =
             match self
                 .core
@@ -8941,17 +7107,6 @@ impl Runner {
             .as_ref()
             .map(|sandbox| sandbox.prepared_javascript_directories().to_vec())
             .unwrap_or_default();
-        // A fill's write sockets record what its PUTs did, so its publication
-        // is decided from them once no PUT is in flight any more.
-        #[cfg(unix)]
-        if job.base {
-            self.core
-                .inner
-                .lock()
-                .unwrap()
-                .fill_ledgers
-                .insert(id, launch.cache_ledgers);
-        }
         // Saved with the process and Started below, before the execution gate
         // opens: a job with this field mounts no sibling host path, so no
         // sibling fence applies to it, even after a restart.
@@ -8967,11 +7122,6 @@ impl Runner {
         }
         let started_ms = self.now();
         job.started_ms = Some(started_ms);
-        #[cfg(unix)]
-        if job.base {
-            job.fill_started_ms = Some(started_ms);
-            job.fill_identity = self.publishing_identity();
-        }
         // Persist start progress with the timeout origin before opening the
         // execution gate; setup and permit reservation do not start the command.
         assert_eq!(
@@ -8990,13 +7140,6 @@ impl Runner {
         // Started that is not durable.
         let saved = self.save(&job);
         let mut inner = self.core.inner.lock().unwrap();
-        #[cfg(target_os = "linux")]
-        let saved = saved.and_then(|()| {
-            if job.base {
-                self.record_build_base_start(&mut inner, &self.core.config, &r, started_ms)?;
-            }
-            Ok(())
-        });
         // The start is settled either way: the job is published Running, or
         // `failed_launch` stops its process and refuses it.
         pending.settled();
@@ -9016,7 +7159,7 @@ impl Runner {
         inner.starting.remove(&id);
         inner.start_retries.remove(&id);
         inner.jobs.insert(id, job);
-        tracing::info!(job_id = %id, cache_fill = s.base, "job Started recorded");
+        tracing::info!(job_id = %id, "job Started recorded");
         self.core
             .health
             .lock()
@@ -9075,8 +7218,7 @@ impl Runner {
             drop(inner);
             return self.failed_launch(id, execution, error, false, "release_failed");
         }
-        tracing::info!(job_id = %id, workspace = %paths::request(&r).caller_workspace_key.text(), base = s.base, permits = weight, since_ms = started_ms, "job started");
-        self.log_writer(&inner.jobs[&id], "started");
+        tracing::info!(job_id = %id, workspace = %paths::request(&r).caller_workspace_key.text(), permits = weight, since_ms = started_ms, "job started");
         drop(inner);
         if launch.durable_output {
             if let Some(output) = output {
@@ -9125,37 +7267,6 @@ impl Runner {
             }
         });
         Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    fn fail_cache_fill(&self, inner: &mut Inner, job: &Job, error: io::Error) -> io::Result<()> {
-        let mut failed = job.clone();
-        failed.terminal_ended(Outcome::OutcomeUnknown, self.now());
-        failed.monitoring_error = Some(error.to_string());
-        let evidence = self.execution_evidence(&failed);
-        let detail = self.explained_terminal(
-            &failed,
-            "cache_fill_setup_failed",
-            &error.to_string(),
-            &evidence,
-        );
-        failed.terminal = failed
-            .terminal
-            .take()
-            .map(|t| t.with_refusal_detail(detail));
-        // Preserve the intended terminal before any fallible disk work. The
-        // settlement worker saves it without holding the scheduler state lock.
-        inner
-            .base_finishes
-            .entry(job.id)
-            .or_insert_with(|| BaseFinish {
-                request: job.request.as_ref().unwrap().clone(),
-                success: false,
-                failure: Some(error.to_string()),
-                recorded: false,
-                cleanup: None,
-                terminal: Some(failed),
-            });
-        self.start_base_finish(inner, job.id)
     }
     fn failed_launch(
         &self,
@@ -9263,9 +7374,6 @@ impl Runner {
                 inner.jobs.insert(id, finished.clone());
                 inner.starting.remove(&id);
                 inner.finalizing.remove(&id);
-                if finished.base {
-                    self.finish_base(&mut inner, finished.request.as_ref().unwrap(), false, None)?;
-                }
                 return Ok(());
             }
             tracing::warn!(job_id = %id, error = %saved.unwrap_err(), "launch cleanup record failed; retrying");
@@ -9633,7 +7741,6 @@ impl Runner {
             let _signalling = log.lock_signalling();
             let mut inner = self.core.inner.lock().unwrap();
             if inner.jobs[&id].terminal.is_some()
-                || inner.base_finishes.contains_key(&id)
                 || !inner.finalizing.insert(id)
             {
                 return Ok(());
@@ -9677,14 +7784,6 @@ impl Runner {
                     inner.ended_executions.remove(&id);
                     inner.kill_retries.remove(&id);
                     inner.cpu_times.remove(&id);
-                    if finished.base {
-                        self.finish_base(
-                            &mut inner,
-                            finished.request.as_ref().unwrap(),
-                            false,
-                            None,
-                        )?;
-                    }
                     let catalog = self.catalog_snapshot(&inner)?;
                     drop(inner);
                     return self.write_catalog(catalog);
@@ -9881,15 +7980,6 @@ impl Runner {
                 // durable stream offsets. A failed index save leaves an unreferenced
                 // tail, never a visible cursor pointing at uncommitted data.
                 self.save(&job)?;
-                #[cfg(target_os = "linux")]
-                if stream == OutputStream::Stdout {
-                    if let Some(build) = log.seed_build.lock().unwrap().as_mut() {
-                        if let Some(count) = build.push(&page.bytes) {
-                            tracing::info!(job_id = %id, compiled_local_crates = count,
-                                "seeded job first Cargo build completed");
-                        }
-                    }
-                }
                 let previous = self.core.inner.lock().unwrap().jobs.insert(id, job);
                 drop(previous);
                 log.retire(retired);
@@ -10252,7 +8342,7 @@ impl Runner {
             if execution_ended || status.is_ok() {
                 inner.ended_executions.insert(id);
             }
-            if inner.base_finishes.contains_key(&id) || !inner.finalizing.insert(id) {
+            if !inner.finalizing.insert(id) {
                 return Ok(());
             }
             inner.jobs[&id].clone()
@@ -10266,25 +8356,6 @@ impl Runner {
         let ended_ms = self.now();
         job.mem_working_peak_mib.stop();
         let evidence = self.execution_evidence(&job);
-        if job.base && evidence.runtime_timed_out() && job.kill.is_none() {
-            // The unit enforces its deadline even while the daemon is stopped.
-            // Retain that result before any publication can trust an exit file.
-            // Clone under the output-write lock so this save cannot roll back
-            // stream progress committed after finalization was claimed.
-            let log = self.job_log(id);
-            let _write = log.lock_write();
-            let mut updated = self.core.inner.lock().unwrap().jobs[&id].clone();
-            updated.kill.get_or_insert((Killed::Deadline, self.now()));
-            self.save(&updated)?;
-            self.core
-                .inner
-                .lock()
-                .unwrap()
-                .jobs
-                .insert(id, updated.clone());
-            job = updated;
-            self.log_writer(&job, "runtime_expired");
-        }
         let oom_stopped = evidence.oom_killed()
             || self
                 .core
@@ -10332,7 +8403,7 @@ impl Runner {
         // workspace, and so the next admission on it can; the next setup
         // reclaims the rest of the tree. A failure here only loses the scan.
         #[cfg(target_os = "linux")]
-        if self.core.config.isolate_jobs && !job.base && !self.core.config.vm_instance() {
+        if self.core.config.isolate_jobs && !self.core.config.vm_instance() {
             let root = paths::job_workspace(&self.core.config, &job);
             let root = root.as_path();
             if fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
@@ -10365,51 +8436,6 @@ impl Runner {
                 std::process::ExitStatus::from_raw(libc::SIGKILL),
             ));
         }
-        let lock_check = if job.base {
-            let r = job.request.as_ref().unwrap();
-            let checkout = paths::host_run(&self.core.config, r).host_cwd;
-            (|| -> io::Result<()> {
-                #[cfg(target_os = "linux")]
-                if self.core.config.isolate_jobs && job.base_launch.is_none() {
-                    // Fills with saved launch inputs got runner read/search
-                    // access during sandbox preparation. Publication compares
-                    // source ctimes with the saved pre-launch time, so changing
-                    // their ACLs now would falsely look like source changes.
-                    // Unreadable sources must refuse publication, not be repaired.
-                    crate::isolation::restore_runner_access(&checkout)?;
-                }
-                for (path, bytes) in crate::writer::fill::lockfiles(
-                    &self
-                        .core
-                        .trees
-                        .mirror(paths::request(r).caller_repository_root.text()),
-                    &r.snapshot_commit,
-                    &checkout,
-                )? {
-                    let original = workspace::blob(
-                        &self
-                            .core
-                            .trees
-                            .mirror(paths::request(r).caller_repository_root.text()),
-                        &format!("{}:{path}", r.snapshot_commit),
-                    )?;
-                    if bytes != original {
-                        return Err(io::Error::other(format!(
-                            "{path} differs from integration tip {}",
-                            r.snapshot_commit
-                        )));
-                    }
-                }
-                Ok(())
-            })()
-        } else {
-            Ok(())
-        };
-        let writer_stats = if job.base && job.durable_output {
-            crate::writer::fill::statistics(&self.core.trees.state, id).map(|_| ())
-        } else {
-            Ok(())
-        };
         #[cfg(unix)]
         let job_puts = self
             .core
@@ -10428,76 +8454,7 @@ impl Runner {
         } else {
             None
         };
-        // Settling a warm build waits on child processes and the disk (see
-        // `clean_base`), seconds on a loaded host, so that part runs here,
-        // without the state lock. Until `record_base` runs below, the build
-        // still holds the writer slot, so no other warm build starts and the
-        // compiler cache is not evicted meanwhile; and it has no terminal
-        // yet, so no second warm build is queued for its repository.
-        let base_cleanup = job.base.then(|| {
-            #[cfg(unix)]
-            let ledgers;
-            let fill = {
-                let mut inner = self.core.inner.lock().unwrap();
-                let fill = Self::take_cache_fill(&mut inner, id);
-                #[cfg(unix)]
-                {
-                    ledgers = inner.fill_ledgers.remove(&id).unwrap_or_default();
-                }
-                fill
-            };
-            self.long_work("base_cleanup");
-            #[cfg(target_os = "linux")]
-            self.publish_build_base(
-                id,
-                status.as_ref().is_ok_and(|status| status.success())
-                    && lock_check.is_ok()
-                    && writer_stats.is_ok(),
-            );
-            let cleanup = self.clean_base(id, fill);
-            #[cfg(unix)]
-            let cleanup = {
-                let mut cleanup = cleanup;
-                cleanup.publication = job.fill_identity.clone().map(|identity| {
-                    let outcome = self.fill_publication(&identity, id, &ledgers);
-                    (identity, outcome)
-                });
-                cleanup
-            };
-            cleanup
-        });
-        let mut fill_failure = Vec::new();
-        if job.base && matches!(job.kill, Some((Killed::Deadline, _))) {
-            fill_failure.push("writer runtime limit exceeded".into());
-        }
-        if let Err(error) = &lock_check {
-            fill_failure.push(format!("lockfile integrity: {error}"));
-        }
-        if let Err(error) = &writer_stats {
-            fill_failure.push(format!("writer statistics: {error}"));
-        }
         let mut delay = Duration::from_millis(50);
-        let reader_descriptor =
-            if !job.base && crate::writer::fill::reader_missed(&self.core.trees.state, id) {
-                let r = job.request.as_ref().unwrap();
-                let mirror = self
-                    .core
-                    .trees
-                    .mirror(paths::request(r).caller_repository_root.text());
-                let (steps, declared) = if self.core.config.base_commands.is_empty() {
-                    workspace::warm_steps(&mirror, &r.snapshot_commit)
-                } else {
-                    (self.core.config.base_commands.clone(), false)
-                };
-                let (command, declared) = (steps.join(" && "), declared);
-                let overridden = !self.core.config.base_commands.is_empty();
-                let _ = declared;
-                self.fill_identity(&mirror, &r.snapshot_commit, &command, overridden)
-                    .0
-                    .ok()
-            } else {
-                None
-            };
         if let Some(exit) = self.core.inner.lock().unwrap().exit_statuses.get(&id) {
             status = Ok(*exit);
         }
@@ -10602,7 +8559,7 @@ impl Runner {
         self.finish_step(id, &job.kill, "returned files collected", finish_started);
         // The last persistence error, logged at WARN only when it changes.
         let mut failing: Option<String> = None;
-        let (mut inner, success) = loop {
+        let inner = loop {
             let write = log.lock_write();
             let mut inner = self.core.inner.lock().unwrap();
             self.finish_step(
@@ -10625,10 +8582,6 @@ impl Runner {
             if let Some(exit) = inner.exit_statuses.get(&id) {
                 status = Ok(*exit);
             }
-            let success = (!job.base || inner.jobs[&id].kill.is_none())
-                && lock_check.is_ok()
-                && writer_stats.is_ok()
-                && status.as_ref().is_ok_and(|s| s.success());
             let monitoring_error = status
                 .as_ref()
                 .err()
@@ -10737,9 +8690,8 @@ impl Runner {
             if let Some(changes) = &changes {
                 finished.terminal.as_mut().unwrap().workspace_changes = Some(changes.clone());
             }
-            // A job that is not a warm build, and whose workspace is in the
-            // catalog, updates that workspace's last use (and any warm-cache
-            // miss). The catalog is written before the terminal record, and
+            // A job whose workspace is in the catalog updates that workspace's
+            // last use. The catalog is written before the terminal record, and
             // the terminal is published only after both, so at every point a
             // crash leaves the catalog at least as new as the terminal record:
             // startup never finds a finished job whose workspace looks unused
@@ -10751,22 +8703,13 @@ impl Runner {
             //
             // Every job also counts as a use of the shared compiler cache,
             // which jobs mount read-only so nothing on disk shows their reads;
-            // disk eviction ages the cache by this time. A warm build's catalog
-            // is saved with its result, below.
+            // disk eviction ages the cache by this time.
             inner.catalog.compile_cache_used_ms = Some(self.now());
-            let catalog = if job.base {
-                Ok(None)
-            } else {
-                self.note_finished_workspace(
-                    &mut inner,
-                    job.request.as_ref().unwrap(),
-                    reader_descriptor.as_ref(),
-                );
-                self.catalog_snapshot(&inner).map(Some)
-            };
+            self.note_finished_workspace(&mut inner, job.request.as_ref().unwrap());
+            let catalog = self.catalog_snapshot(&inner);
             drop(inner);
             let saved = catalog
-                .and_then(|catalog| catalog.map_or(Ok(()), |catalog| self.write_catalog(catalog)))
+                .and_then(|catalog| self.write_catalog(catalog))
                 .and_then(|()| {
                     // Every backend's change scan reaches this boundary. Publish
                     // the same bounded record in memory and on disk so live
@@ -10799,9 +8742,7 @@ impl Runner {
                             });
                     }
                     inner.kill_retries.remove(&id);
-                    if !job.base {
-                        inner.finalizing.remove(&id);
-                    }
+                    inner.finalizing.remove(&id);
                     inner.exit_statuses.remove(&id);
                     inner.pipestatuses.remove(&id);
                     inner.ended_executions.remove(&id);
@@ -10809,7 +8750,7 @@ impl Runner {
                     if failing.is_some() {
                         tracing::info!(%id, "terminal persisted after failed attempts");
                     }
-                    break (inner, success);
+                    break inner;
                 }
                 Err(error) => {
                     let message = error.to_string();
@@ -10837,73 +8778,17 @@ impl Runner {
         let kill = job.kill.clone();
         let job = &inner.jobs[&id];
         let request = job.request.as_ref().unwrap().clone();
-        let base = job.base;
-        tracing::info!(job_id = %id, outcome = ?job.terminal.as_ref().unwrap().outcome, base,
+        tracing::info!(job_id = %id, outcome = ?job.terminal.as_ref().unwrap().outcome,
             finish_ms = finish_started.elapsed().as_millis() as u64, "job finished");
-        self.log_writer(job, "finished");
-        if base {
-            if !status.as_ref().is_ok_and(|s| s.success()) {
-                fill_failure.push(format!(
-                    "command/preflight exit: {}",
-                    match &status {
-                        Ok(s) => format!("{:?}", s.wire()),
-                        Err(e) => e.to_string(),
-                    }
-                ));
-            }
-            // The warm build's result reaches the catalog with its terminal,
-            // under this lock hold; the catalog is saved, and the next warm
-            // build is planned from the mirror, after it is released.
-            let cleanup = base_cleanup.expect("a warm build is cleaned up before its terminal");
-            if cleanup.scratch.is_err() {
-                inner.base_finishes.entry(id).or_insert_with(|| BaseFinish {
-                    request,
-                    success,
-                    failure: (!fill_failure.is_empty()).then(|| fill_failure.join("; ")),
-                    recorded: false,
-                    cleanup: Some(cleanup),
-                    terminal: None,
-                });
-                let spawned = self.start_base_finish(&mut inner, id);
-                drop(inner);
-                spawned?;
-                return Ok(());
-            }
-            self.record_base(
-                &mut inner,
-                &request,
-                success,
-                (!fill_failure.is_empty()).then(|| fill_failure.join("; ")),
-                cleanup,
-            )?;
-            let catalog = self.catalog_snapshot(&inner)?;
-            let next = inner.catalog.repositories
-                [paths::request(&request).caller_repository_root.text()]
-            .desired
-            .clone()
-            .filter(|desired| {
-                self.warm_builds_enabled(&desired.tip) && !self.admission_closed(&inner)
-            });
-            drop(inner);
-            self.finish_step(id, &kill, "state lock released", finish_started);
-            self.write_catalog(catalog)?;
-            if let Some(desired) = next {
-                self.queue_next_base(
-                    paths::request(&request).caller_repository_root.text(),
-                    &desired,
-                )?;
-            }
-        } else {
-            drop(inner);
-            // Replay waits for the state lock, so the terminal reaches clients
-            // only after this point.
-            self.finish_step(id, &kill, "state lock released", finish_started);
-            // Runner-wide cumulative totals, not per-job: jobs overlap, so the
-            // gateway cannot attribute counts to this job. No state change and
-            // no lock held while reading the counters.
-            self.log_remote_cache_totals(id);
-            self.guard_build_folder(paths::request(&request).caller_workspace_key.text());
-        }
+        drop(inner);
+        // Replay waits for the state lock, so the terminal reaches clients
+        // only after this point.
+        self.finish_step(id, &kill, "state lock released", finish_started);
+        // Runner-wide cumulative totals, not per-job: jobs overlap, so the
+        // gateway cannot attribute counts to this job. No state change and
+        // no lock held while reading the counters.
+        self.log_remote_cache_totals(id);
+        self.guard_build_folder(paths::request(&request).caller_workspace_key.text());
         self.release_return_reservations();
         self.prune_refs()?;
         // The finalizing guard also takes the state lock when it is dropped.
@@ -10913,15 +8798,9 @@ impl Runner {
         Ok(())
     }
 
-    /// Note in the catalog that a finished job (not a warm build) last used
-    /// its workspace now, and handle a warm-cache miss it reported. A
+    /// Note in the catalog that a finished job last used its workspace now. A
     /// workspace the catalog does not know is left alone.
-    fn note_finished_workspace(
-        &self,
-        inner: &mut Inner,
-        request: &Run,
-        reader_descriptor: Option<&String>,
-    ) {
+    fn note_finished_workspace(&self, inner: &mut Inner, request: &Run) {
         let Some(w) = inner
             .catalog
             .workspaces
@@ -10937,26 +8816,6 @@ impl Runner {
         inner
             .build_guard_pending
             .insert(paths::request(request).caller_workspace_key.text().clone());
-        if let Some(descriptor) = reader_descriptor {
-            if let Some(g) = inner
-                .catalog
-                .repositories
-                .get_mut(paths::request(request).caller_repository_root.text())
-            {
-                // Aggregate misses cannot identify individual units. Restrict
-                // refills to matching graphs and one attempt per approved tip
-                // so a feature/profile the warm command omits cannot loop.
-                if let Some(tip) = g.desired.as_ref().map(|d| &d.tip) {
-                    if g.filled_descriptor.as_ref() == Some(descriptor)
-                        && g.miss_refills.insert(format!("{tip}:{descriptor}"))
-                    {
-                        if let Some(filled) = g.filled_descriptor.take() {
-                            g.filled_descriptors.remove(&filled);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Log the gateway's cumulative per-tool totals at job end, one line per
@@ -11034,694 +8893,6 @@ impl Runner {
         }
     }
 
-    /// Schedule settlement of a warm build that already has its terminal.
-    /// Called under the state lock; the worker drains sockets, reads stats,
-    /// cleans scratch and saves the catalog without engine locks. The writer
-    /// slot stays reserved through cleanup. Normal completion performs the
-    /// same unlocked work in `finish_execution` before publishing its terminal.
-    fn finish_base(
-        &self,
-        inner: &mut Inner,
-        r: &Run,
-        success: bool,
-        failure: Option<String>,
-    ) -> io::Result<()> {
-        inner
-            .base_finishes
-            .entry(r.job_id)
-            .or_insert_with(|| BaseFinish {
-                request: r.clone(),
-                success,
-                failure,
-                recorded: false,
-                cleanup: None,
-                terminal: None,
-            });
-        self.start_base_finish(inner, r.job_id)
-    }
-
-    /// Claim a pending settlement while holding state, then do its work on a
-    /// separate thread. No cleanup resources move until that thread starts.
-    fn start_base_finish(&self, inner: &mut Inner, id: Uuid) -> io::Result<()> {
-        if !inner.base_settling.insert(id) {
-            return Ok(());
-        }
-        let runner = self.clone();
-        let spawned = self.spawn_setup(move || {
-            if let Err(error) = runner.settle_base(id) {
-                tracing::warn!(job_id = %id, %error, "warm build settlement will be retried");
-            }
-        });
-        if spawned.is_err() {
-            inner.base_settling.remove(&id);
-        }
-        spawned
-    }
-
-    fn settle_base(&self, id: Uuid) -> io::Result<()> {
-        let marker = Marker::new(self, move |inner| {
-            if let Some(pending) = inner.base_finishes.get_mut(&id) {
-                if !pending.recorded {
-                    // An interrupted worker may have consumed its write ledger
-                    // or ACL result. Retrying must not turn missing evidence
-                    // into a successful publication.
-                    pending.success = false;
-                    pending.failure.get_or_insert_with(|| {
-                        "fill settlement was interrupted before recording its result".into()
-                    });
-                }
-            }
-            inner.base_settling.remove(&id);
-        });
-        let (request, success, failure, recorded, prepared, terminal) = {
-            let mut inner = self.core.inner.lock().unwrap();
-            let pending = inner.base_finishes.get_mut(&id).unwrap();
-            (
-                pending.request.clone(),
-                pending.success,
-                pending.failure.clone(),
-                pending.recorded,
-                pending.cleanup.take(),
-                pending.terminal.clone(),
-            )
-        };
-        if let Some(terminal) = terminal {
-            let mut delay = Duration::from_millis(50);
-            loop {
-                self.long_work("base_terminal_save");
-                match self.save(&terminal) {
-                    Ok(()) => break,
-                    Err(error) => {
-                        tracing::warn!(job_id = %id, %error, "fill setup terminal save will be retried");
-                        std::thread::park_timeout(delay);
-                        delay = (delay * 2).min(Duration::from_secs(5));
-                    }
-                }
-            }
-            let mut inner = self.core.inner.lock().unwrap();
-            inner.jobs.insert(id, terminal);
-            inner.base_finishes.get_mut(&id).unwrap().terminal = None;
-        }
-        if !recorded {
-            #[cfg(unix)]
-            let (ledgers, identity);
-            let fill = {
-                let mut inner = self.core.inner.lock().unwrap();
-                let fill = Self::take_cache_fill(&mut inner, id);
-                #[cfg(unix)]
-                {
-                    ledgers = inner.fill_ledgers.remove(&id).unwrap_or_default();
-                    identity = inner.jobs[&id].fill_identity.clone();
-                }
-                fill
-            };
-            self.long_work("base_cleanup");
-            let mut cleanup = prepared.unwrap_or_else(|| self.clean_base(id, fill));
-            let mut delay = Duration::from_millis(50);
-            for _ in 1..BASE_SCRATCH_CLEANUP_ATTEMPTS {
-                let Err(error) = &cleanup.scratch else {
-                    break;
-                };
-                #[cfg(target_os = "linux")]
-                let already_logged = self.core.base_removal_logged.lock().unwrap().contains(&id);
-                #[cfg(not(target_os = "linux"))]
-                let already_logged = false;
-                if !already_logged {
-                    tracing::warn!(job_id = %id, %error, "warm build scratch cleanup will be retried");
-                }
-                std::thread::park_timeout(delay);
-                delay = (delay * 2).min(Duration::from_secs(5));
-                self.long_work("base_scratch_retry");
-                cleanup.scratch = self.clean_base(id, None).scratch;
-            }
-            #[cfg(unix)]
-            if cleanup.publication.is_none() {
-                cleanup.publication = identity.map(|identity| {
-                    let outcome = self.fill_publication(&identity, id, &ledgers);
-                    (identity, outcome)
-                });
-            }
-            let mut inner = self.core.inner.lock().unwrap();
-            self.record_base(&mut inner, &request, success, failure, cleanup)?;
-            // Re-running record_base would count the same failed build twice.
-            inner.base_finishes.get_mut(&id).unwrap().recorded = true;
-        }
-        let mut delay = Duration::from_millis(50);
-        loop {
-            let catalog = self.catalog_snapshot(&self.core.inner.lock().unwrap())?;
-            match self.write_catalog(catalog) {
-                Ok(()) => break,
-                Err(error) => {
-                    tracing::warn!(job_id = %id, %error, "warm build catalog save will be retried");
-                    std::thread::park_timeout(delay);
-                    delay = (delay * 2).min(Duration::from_secs(5));
-                }
-            }
-        }
-        let next = {
-            let mut inner = self.core.inner.lock().unwrap();
-            inner.base_finishes.remove(&id);
-            marker.clear(&mut inner);
-            inner.catalog.repositories[paths::request(&request).caller_repository_root.text()]
-                .desired
-                .clone()
-        };
-        if let Some(next) = next {
-            self.queue_next_base(
-                paths::request(&request).caller_repository_root.text(),
-                &next,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Take the cache fill begun when warm build `id` was dispatched, if any,
-    /// to finish it with `clean_base`.
-    fn take_cache_fill(inner: &mut Inner, id: Uuid) -> Option<CacheFill> {
-        #[cfg(target_os = "linux")]
-        return inner.cache_fills.remove(&id);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (inner, id);
-            None
-        }
-    }
-
-    /// The parts of settling warm build `id` that wait on child processes and
-    /// the disk. Call without engine locks: finishing the cache fill repairs the ACL of
-    /// each cache entry the build changed, one setfacl each, and the build's
-    /// scratch directory is moved to the trash, after (when Linux job
-    /// isolation is on) a recursive setfacl restores the runner's access.
-    fn clean_base(&self, id: Uuid, fill: Option<CacheFill>) -> BaseCleanup {
-        #[cfg(target_os = "linux")]
-        let fill = fill.map(CacheFill::finish);
-        #[cfg(not(target_os = "linux"))]
-        let fill = fill.map(|fill| match fill {});
-        let scratch = self.core.config.writer_scratch_dir().join(id.to_string());
-        let scratch = (|| {
-            #[cfg(target_os = "linux")]
-            self.remove_build_base_staging(id)?;
-            if scratch.exists() {
-                #[cfg(target_os = "linux")]
-                if self.core.config.isolate_jobs {
-                    crate::isolation::restore_runner_access(&scratch)?;
-                }
-                self.discard(&scratch)?;
-            }
-            Ok(())
-        })();
-        BaseCleanup {
-            fill,
-            scratch,
-            #[cfg(unix)]
-            publication: None,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn base_unit_stopped(&self, id: Uuid) -> io::Result<bool> {
-        // Enabled fills use their runner-minted job ID as the durable unit ID,
-        // including the crash window before the process record is saved.
-        let unit = self.core.backend.unit_name(&self.core.config, id);
-        let output = backend::systemctl(
-            &self.core.config,
-            &[
-                "show",
-                "--property=LoadState",
-                "--property=ActiveState",
-                &unit,
-            ],
-        )?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        if text.lines().any(|line| {
-            matches!(
-                line,
-                "ActiveState=active" | "ActiveState=activating" | "ActiveState=deactivating"
-            )
-        }) {
-            return Ok(false);
-        }
-        if text.lines().any(|line| line == "LoadState=not-found") {
-            return Ok(true);
-        }
-        if output.status.success() && text.lines().any(|line| line == "ActiveState=inactive") {
-            return Ok(true);
-        }
-        Err(io::Error::other(format!(
-            "cannot prove fill unit stopped: {text}"
-        )))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn publish_build_base(&self, id: Uuid, success: bool) {
-        let job = self.core.inner.lock().unwrap().jobs[&id].clone();
-        let Some(request) = &job.request else { return };
-        let generation = crate::build_base::staging(
-            &self.core.trees.state,
-            paths::request(request).caller_repository_root.text(),
-            id,
-        );
-        if fs::symlink_metadata(&generation).is_err() {
-            return;
-        }
-        let result = (|| {
-            crate::build_base::publication_eligible(&job, success)?;
-            if !self.base_unit_stopped(id)? {
-                return Err(io::Error::other("fill unit not proven stopped"));
-            }
-            #[cfg(test)]
-            if let Some(authority) = &self.core.fixture_base_authority {
-                return crate::build_base::publish_with_authority(
-                    &self.core.trees.state,
-                    &self.core.trees,
-                    &paths::job_workspace(&self.core.config, &job),
-                    &job,
-                    success,
-                    authority,
-                );
-            }
-            crate::build_base::publish(
-                &self.core.config,
-                &self.core.trees,
-                &paths::job_workspace(&self.core.config, &job),
-                &job,
-                success,
-            )
-        })();
-        if let Err(reason) = result {
-            tracing::warn!(job_id = %id, %reason, "build base publication refused");
-            if let Err(error) = self.output(
-                id,
-                OutputStream::Stderr,
-                format!("runner: build base publication refused: {reason}\n").as_bytes(),
-            ) {
-                tracing::warn!(job_id = %id, %error, "build base refusal could not be persisted to fill output");
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn remove_build_base_staging(&self, id: Uuid) -> io::Result<()> {
-        let result = self.try_remove_build_base_staging(id);
-        if let Err(reason) = &result {
-            if self.core.base_removal_logged.lock().unwrap().insert(id) {
-                tracing::warn!(job_id = %id, %reason, "build base staging removal failed");
-                if let Err(error) = self.output(
-                    id,
-                    OutputStream::Stderr,
-                    format!("runner: build base staging removal failed: {reason}\n").as_bytes(),
-                ) {
-                    tracing::warn!(job_id = %id, %error, "build base removal error could not be persisted to fill output");
-                }
-            }
-        } else {
-            self.core.base_removal_logged.lock().unwrap().remove(&id);
-        }
-        result
-    }
-
-    #[cfg(target_os = "linux")]
-    fn try_remove_build_base_staging(&self, id: Uuid) -> io::Result<()> {
-        let job = self.core.inner.lock().unwrap().jobs[&id].clone();
-        let Some(request) = job.request else {
-            return Ok(());
-        };
-        let generation = crate::build_base::staging(
-            &self.core.trees.state,
-            paths::request(&request).caller_repository_root.text(),
-            id,
-        );
-        if fs::symlink_metadata(generation).is_ok() {
-            if !self.base_unit_stopped(id)? {
-                return Err(io::Error::other(
-                    "cannot remove staging: fill unit not proven stopped",
-                ));
-            }
-            self.remove_base_generation(
-                &workspace::name(paths::request(&request).caller_repository_root.text()),
-                id,
-            )?;
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn clean_build_base_leftovers(&self) -> io::Result<()> {
-        let root = self.core.trees.state.join("build-bases");
-        let entries = match fs::read_dir(root) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        for repository in entries {
-            let repository = repository?;
-            if !repository.file_type()?.is_dir() {
-                continue;
-            }
-            let key = repository.file_name().to_string_lossy().into_owned();
-            for generation in fs::read_dir(repository.path())? {
-                let generation = generation?;
-                let name = generation.file_name().to_string_lossy().into_owned();
-                if name.starts_with("retired-") {
-                    // Retired generations already passed the link check and
-                    // belong to the runner; no privileged metadata repair.
-                    fs::remove_dir_all(generation.path())?;
-                } else if let Some(id) = name
-                    .strip_prefix("staging-")
-                    .and_then(|s| s.parse::<Uuid>().ok())
-                {
-                    let terminal_or_unknown = self
-                        .core
-                        .inner
-                        .lock()
-                        .unwrap()
-                        .jobs
-                        .get(&id)
-                        .is_none_or(|job| job.terminal.is_some());
-                    let stopped = match self.base_unit_stopped(id) {
-                        Ok(stopped) => stopped,
-                        Err(reason) => {
-                            tracing::warn!(job_id = %id, %reason, "build base startup unit proof unavailable; staging retained");
-                            false
-                        }
-                    };
-                    if terminal_or_unknown && stopped {
-                        if let Err(reason) = self.remove_base_generation(&key, id) {
-                            tracing::warn!(job_id = %id, %reason, "build base startup removal deferred");
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn remove_base_generation(&self, key: &str, id: Uuid) -> io::Result<()> {
-        #[cfg(test)]
-        if let Some(authority) = &self.core.fixture_base_authority {
-            return crate::permissions::staging_authorized(
-                authority,
-                "remove-staging",
-                &self.core.trees.state,
-                key,
-                id,
-            );
-        }
-        crate::permissions::staging_operation("remove-staging", &self.core.config, key, id)
-    }
-
-    /// Persist the attempt before setup can start, then advance it to the
-    /// command's actual start before releasing execution. Failed setup attempts
-    /// are bounded too; a queued job that has not reserved resources is not.
-    #[cfg(target_os = "linux")]
-    fn record_build_base_start(
-        &self,
-        inner: &mut Inner,
-        config: &Config,
-        request: &Run,
-        now: u64,
-    ) -> io::Result<()> {
-        if paths::fixed_paths(config, request).ok().flatten().is_some() {
-            inner
-                .catalog
-                .repositories
-                .get_mut(paths::request(request).caller_repository_root.text())
-                .ok_or_else(|| io::Error::other("base fill has no repository catalog record"))?
-                .last_base_fill_started_ms = Some(now);
-            self.catalog(inner)?;
-        }
-        Ok(())
-    }
-
-    /// Record a settled warm build in memory, from `clean_base`'s results:
-    /// give back the writer slot and record the fill's result in the
-    /// catalog. The caller saves the catalog. After bounded cleanup retries,
-    /// a scratch error fails the attempt but releases the writer; the leftover
-    /// directory remains for startup garbage collection.
-    fn record_base(
-        &self,
-        inner: &mut Inner,
-        r: &Run,
-        success: bool,
-        failure: Option<String>,
-        cleanup: BaseCleanup,
-    ) -> io::Result<()> {
-        let mut failure = failure;
-        let success = if let Some(Err(error)) = cleanup.fill {
-            let detail = format!("cache ACL repair/tracking: {error}");
-            failure = Some(failure.map(|f| format!("{f}; {detail}")).unwrap_or(detail));
-            false
-        } else {
-            success
-        };
-        let success = if let Err(error) = cleanup.scratch {
-            let detail = format!("scratch cleanup deferred to garbage collection: {error}");
-            failure = Some(
-                failure
-                    .map(|previous| format!("{previous}; {detail}"))
-                    .unwrap_or(detail),
-            );
-            false
-        } else {
-            success
-        };
-        if inner.writer == Some(r.job_id) {
-            inner.writer = None;
-        }
-        let descriptor = inner.jobs[&r.job_id].writer_descriptor.clone();
-        #[cfg(unix)]
-        let mut fill_failure_detail = None;
-        let g = inner
-            .catalog
-            .repositories
-            .get_mut(paths::request(r).caller_repository_root.text())
-            .unwrap();
-        if success {
-            g.failure_detail = None;
-            if let Some(descriptor) = &descriptor {
-                g.recorded_without_writer.remove(descriptor);
-                g.filled_descriptors.insert(descriptor.clone(), self.now());
-            }
-            if g.requested_descriptor == descriptor {
-                g.filled_descriptor = descriptor.clone();
-                g.finished_ms = Some(self.now());
-                g.commit = g.desired.as_ref().map(|d| d.tip.clone());
-                g.result = Some(RebuildResult::Ok);
-            } else if g.result != Some(RebuildResult::Ok) {
-                // A newer descriptor can be queued while this fill runs. Its
-                // status stays building/failed, but this success still becomes
-                // the published fallback. Do not replace a newer reused tip.
-                g.filled_descriptor = descriptor.clone();
-                g.finished_ms = Some(self.now());
-                g.commit = Some(r.integration_tip.clone());
-            }
-        } else {
-            let detail = failure
-                .or_else(|| {
-                    inner.jobs[&r.job_id]
-                        .terminal
-                        .as_ref()
-                        .and_then(|t| t.refusal_detail.clone())
-                })
-                .or_else(|| inner.jobs[&r.job_id].monitoring_error.clone())
-                .unwrap_or_else(|| "command/setup did not complete successfully".into());
-            tracing::warn!(job_id = %r.job_id, repository = %paths::request(r).caller_repository_root.text(), reason = %detail, "dependency writer fill failed");
-            #[cfg(unix)]
-            {
-                fill_failure_detail = Some(detail.clone());
-            }
-            g.failure_detail = Some(detail);
-            // A fill that failed as a fill keeps today's hold on its descriptor.
-            // With a publication record, the publish-failure marker below is what
-            // holds it, and after the retry cap leaves it to this same hold.
-            g.failed_descriptor = descriptor.clone();
-            if g.requested_descriptor == descriptor {
-                g.result = Some(RebuildResult::Failed);
-            }
-        }
-        // Drain and statistics collection run without the state lock. After
-        // reacquiring it, recheck the identity so a provisioning change
-        // cannot install an old store's publication after forgetting it.
-        #[cfg(unix)]
-        if let (Some(descriptor), Some((identity, mut outcome))) = (descriptor, cleanup.publication)
-        {
-            let started_ms = inner.jobs[&r.job_id]
-                .fill_started_ms
-                .unwrap_or_else(|| self.now());
-            if self.publishing_identity().as_ref() == Some(&identity) {
-                if !success {
-                    outcome = publication::Outcome::Failed {
-                        reason: fill_failure_detail
-                            .unwrap_or_else(|| "the fill failed as a build".into()),
-                    };
-                }
-                let g = inner
-                    .catalog
-                    .repositories
-                    .get_mut(paths::request(r).caller_repository_root.text())
-                    .unwrap();
-                publication::record(
-                    g,
-                    &descriptor,
-                    started_ms,
-                    &outcome,
-                    Some(&identity),
-                    success,
-                );
-                match &outcome {
-                    publication::Outcome::Published { keys } => tracing::info!(
-                        job_id = %r.job_id,
-                        repository = %paths::request(r).caller_repository_root.text(),
-                        %descriptor,
-                        keys = keys.len(),
-                        "remote cache fill published"
-                    ),
-                    publication::Outcome::Failed { reason } => {
-                        if success {
-                            g.failure_detail = Some(format!("remote cache publication: {reason}"));
-                        }
-                        tracing::warn!(
-                            job_id = %r.job_id,
-                            repository = %paths::request(r).caller_repository_root.text(),
-                            %descriptor,
-                            reason = %reason,
-                            "remote cache fill did not publish"
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether fill `id` published every entry it wrote, and which keys it
-    /// wrote, or why it did not.
-    ///
-    /// The decision reads the write sockets the gateway served this fill: it
-    /// waits until no PUT is in flight, then fails the fill if any PUT was
-    /// refused, answered by a breaker or limit, given a non-2xx upstream
-    /// status, or ended before the store's 2xx; and if any PUT was signed under
-    /// a store identity other than the one the fill started with, or that
-    /// identity is no longer the active one. The fill must also have run
-    /// successfully, since a fill that failed as a build wrote only part of
-    /// what it would have.
-    ///
-    /// Only the tools the plan ran decide the result: statistics of another
-    /// tool on the host matter neither way. GET and HEAD outcomes, such as the
-    /// `.sccache_check` probe on an empty prefix, never affect it.
-    #[cfg(unix)]
-    fn fill_publication(
-        &self,
-        identity: &StoreIdentity,
-        id: Uuid,
-        ledgers: &[Arc<crate::remote_cache::gateway::WriteLedger>],
-    ) -> publication::Outcome {
-        self.long_work("publication_drain");
-        if ledgers.is_empty() {
-            return publication::Outcome::Failed {
-                reason: "no cache write sockets".into(),
-            };
-        }
-        let (mut keys, mut reason): (Vec<PublishedKey>, Option<String>) = (Vec::new(), None);
-        for ledger in ledgers {
-            if let Err(error) = ledger.drained() {
-                reason = reason.or(Some(error));
-            }
-            let summary = ledger.summary();
-            if summary.in_flight > 0 {
-                reason = reason.or(Some(format!(
-                    "{} {} write(s) still in flight",
-                    summary.in_flight,
-                    ledger.tool().id()
-                )));
-            }
-            if summary.puts_failed > 0 {
-                reason = reason.or(Some(format!(
-                    "{} {} write(s) failed",
-                    summary.puts_failed,
-                    ledger.tool().id()
-                )));
-            }
-            if summary
-                .identities
-                .iter()
-                .any(|signed| signed.recorded() != *identity)
-            {
-                reason = reason.or_else(|| {
-                    Some(format!(
-                        "{} was signed for another store",
-                        ledger.tool().id()
-                    ))
-                });
-            }
-            for key in summary.key_sample {
-                keys.push(PublishedKey {
-                    tool: ledger.tool().id().to_string(),
-                    key,
-                });
-            }
-        }
-        // The tools the plan ran are the ones with a write socket. Their final
-        // statistics must exist and report no remote write failure; a tool on
-        // the host that the plan did not run has no socket and so decides
-        // nothing.
-        for ledger in ledgers {
-            let statistics = match ledger.tool() {
-                crate::remote_cache::gateway::Tool::Sccache => {
-                    crate::writer::fill::sccache_write_failures(&self.core.trees.state, id)
-                }
-                crate::remote_cache::gateway::Tool::Ccache => {
-                    crate::writer::fill::ccache_write_failures(&self.core.trees.state, id)
-                }
-            };
-            match statistics {
-                Ok(0) => {}
-                Ok(failures) => {
-                    reason = reason.or(Some(format!(
-                        "{} reported {} remote write failure(s)",
-                        ledger.tool().id(),
-                        failures
-                    )));
-                }
-                Err(error) => {
-                    reason = reason.or(Some(format!("{} statistics: {error}", ledger.tool().id())));
-                }
-            }
-        }
-        match reason {
-            None => publication::Outcome::Published { keys },
-            Some(reason) => publication::Outcome::Failed { reason },
-        }
-    }
-
-    /// Queue the warm build that repository `root` wants after one of its
-    /// warm builds finished, as `queue_base` does, but plan it from the
-    /// mirror before taking the state lock. `desired` is the build the repository wanted
-    /// when the finished one was settled; if it wants another by the time
-    /// the lock is taken, nothing is queued here (the request that changed
-    /// it queues that one, or the scheduler's next pass does).
-    fn queue_next_base(&self, root: &str, desired: &BaseRequest) -> io::Result<()> {
-        self.long_work("base_plan");
-        let plan = self.base_plan(root, &desired.tip, true);
-        let mut inner = self.core.inner.lock().unwrap();
-        let current = inner
-            .catalog
-            .repositories
-            .get(root)
-            .and_then(|repository| repository.desired.as_ref());
-        if !current.is_some_and(|current| {
-            current.tip == desired.tip && current.workspace == desired.workspace
-        }) {
-            return Ok(());
-        }
-        if !self.queue_base_planned(&mut inner, root, &desired.workspace, plan)? {
-            return Ok(());
-        }
-        let catalog = self.catalog_snapshot(&inner)?;
-        drop(inner);
-        self.write_catalog(catalog)
-    }
 }
 
 /// The `waiting_on` value for a job whose own workspace has no job of its own
@@ -11743,11 +8914,6 @@ struct DispatchIndex {
     sealed_paths: BTreeSet<String>,
     weight: u32,
     holder_ids: BTreeSet<Uuid>,
-    foreground_pending: usize,
-    /// For each repository root, the `order` of its most recently accepted
-    /// foreground job, retained records included. The next cache fill is the
-    /// one for the repository whose jobs arrived most recently.
-    newest_arrivals: BTreeMap<String, u64>,
     workspaces: BTreeSet<String>,
     sibling_paths: BTreeSet<String>,
     running_paths: BTreeSet<String>,
@@ -11805,9 +8971,6 @@ impl DispatchIndex {
                     index.add_sibling_user(job);
                 }
             }
-            if !job.base && job.pending() {
-                index.foreground_pending += 1;
-            }
             if !job.claimed_cpus().is_empty() {
                 index.claims.insert(job.id, job.claimed_cpus().to_vec());
             }
@@ -11823,11 +8986,9 @@ impl DispatchIndex {
                     .workspaces
                     .insert(crate::caller_path::job_key(job).to_owned());
                 if let Some(request) = &job.request {
-                    index.running_paths.insert(if job.base {
-                        paths::run(request).caller_cwd.text().clone()
-                    } else {
-                        paths::request(request).caller_workspace_key.text().clone()
-                    });
+                    index
+                        .running_paths
+                        .insert(paths::request(request).caller_workspace_key.text().clone());
                     for sibling in &request.siblings {
                         if index.in_place || Runner::legacy_sibling_user(inner, job) {
                             index
@@ -11848,20 +9009,6 @@ impl DispatchIndex {
         for (key, reservation) in &inner.reserved {
             if !excluded_reservations.contains(key) {
                 index.reserve(key, &reservation.siblings);
-            }
-        }
-        for job in inner.jobs.values().filter(|job| !job.base) {
-            if let Some(request) = &job.request {
-                let newest = index
-                    .newest_arrivals
-                    .entry(
-                        paths::request(request)
-                            .caller_repository_root
-                            .text()
-                            .clone(),
-                    )
-                    .or_default();
-                *newest = (*newest).max(job.order);
             }
         }
         index
@@ -11960,9 +9107,6 @@ impl DispatchIndex {
         queue.retain(|queued| *queued != id);
         if queue.is_empty() {
             self.queued.remove(key);
-        }
-        if !job.base && !job.pending() {
-            self.foreground_pending -= 1;
         }
         if job.claimed_cpus().is_empty() {
             self.claims.remove(&id);

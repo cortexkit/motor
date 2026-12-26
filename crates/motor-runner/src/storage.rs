@@ -214,24 +214,10 @@ pub(crate) struct Job {
     #[serde(default)]
     pub cpus: Vec<u32>,
     pub order: u64,
+    /// Always written false, because older runners refuse a record without it.
+    /// They set it on builds of their own, which no caller waits for: startup
+    /// drops such a record instead of running it.
     pub base: bool,
-    #[serde(default)]
-    pub writer_descriptor: Option<String>,
-    /// Available build-base inputs and the post-preparation reference time,
-    /// saved before opening the execution gate and reused after a restart.
-    #[cfg(target_os = "linux")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_launch: Option<crate::build_base::FillLaunch>,
-    /// When this fill started, in runner-clock milliseconds. A publication
-    /// record ages from here, and an operator reads it as the time the entries
-    /// of that fill were written.
-    #[cfg(unix)]
-    #[serde(default)]
-    pub fill_started_ms: Option<u64>,
-    /// Store active when fill setup began, updated when the command launches.
-    #[cfg(unix)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fill_identity: Option<StoreIdentity>,
     pub kill: Option<(Killed, u64)>,
     /// Durable isolated stream positions, advanced atomically with replay chunks.
     #[serde(default)]
@@ -360,11 +346,9 @@ impl QuarantinedJob {
 
 impl Job {
     pub fn gate_job(&self) -> bool {
-        !self.base
-            && self
-                .request
-                .as_ref()
-                .is_some_and(|request| request.gate_job)
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.gate_job)
     }
     pub fn new(id: Uuid, request: Option<Run>, now: u64, order: u64, weight: u32) -> Self {
         Self {
@@ -398,13 +382,6 @@ impl Job {
             cpus: Vec::new(),
             order,
             base: false,
-            writer_descriptor: None,
-            #[cfg(target_os = "linux")]
-            base_launch: None,
-            #[cfg(unix)]
-            fill_started_ms: None,
-            #[cfg(unix)]
-            fill_identity: None,
             kill: None,
             stdout_offset: 0,
             stderr_offset: 0,
@@ -596,118 +573,6 @@ pub(crate) struct Workspace {
     pub fixed_path: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StoreIdentity {
-    pub endpoint: String,
-    pub bucket: String,
-    pub prefix: String,
-}
-
-pub(crate) use crate::remote_cache::publishing::Seen;
-
-/// The persisted form of a provisioning store identity. The gateway's identity
-/// type lives where it is used to sign; records and comparisons use this one.
-pub(crate) fn encode_identity(
-    identity: &crate::remote_cache::provisioning::StoreIdentity,
-) -> StoreIdentity {
-    StoreIdentity {
-        endpoint: identity.endpoint.clone(),
-        bucket: identity.bucket.clone(),
-        prefix: identity.prefix.clone(),
-    }
-}
-
-impl StoreIdentity {
-    /// The same identity in the form the gateway signs and tags requests with.
-    #[cfg(all(test, unix))]
-    pub(crate) fn provisioned(&self) -> crate::remote_cache::provisioning::StoreIdentity {
-        crate::remote_cache::provisioning::StoreIdentity {
-            endpoint: self.endpoint.clone(),
-            bucket: self.bucket.clone(),
-            prefix: self.prefix.clone(),
-        }
-    }
-}
-
-/// A key a fill's PUTs stored in the remote store, with the tool whose socket
-/// wrote it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PublishedKey {
-    pub tool: String,
-    pub key: String,
-}
-
-/// A fill of one descriptor that published every entry it wrote to the remote
-/// store. The operator reads it to check that a repository's cache is fresh.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PublicationRecord {
-    /// The store the fill published into. A record belongs to one identity; a
-    /// key rotation keeps it, a prefix or bucket change forgets it.
-    pub identity: StoreIdentity,
-    /// When the published fill started. Age is measured from here, so a fill
-    /// that ran for hours still counts as fresh when it started.
-    pub started_ms: u64,
-    /// Bare keys (no tenant prefix and no credentials) that the fill's PUTs
-    /// stored, in the order they were first stored, up to the gateway's
-    /// sample size. Operators read this record, so it must stay free of
-    /// anything secret.
-    #[serde(default)]
-    pub keys: Vec<PublishedKey>,
-}
-
-/// The last fill of one descriptor that failed to publish, with the number of
-/// consecutive attempts that failed as builds (not merely remote writes).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PublishFailure {
-    pub started_ms: u64,
-    pub attempts: u32,
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct Repository {
-    /// Last base-fill start in runner-clock milliseconds. The base scheduler
-    /// reads this to bound refills across restarts, even after base eviction.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_base_fill_started_ms: Option<u64>,
-    pub failure_detail: Option<String>,
-    pub filled_descriptor: Option<String>,
-    pub filled_descriptors: BTreeMap<String, u64>,
-    pub recorded_without_writer: BTreeSet<String>,
-    pub miss_refills: BTreeSet<String>,
-    pub failed_descriptor: Option<String>,
-    pub requested_descriptor: Option<String>,
-    pub commit: Option<String>,
-    pub finished_ms: Option<u64>,
-    pub result: Option<RebuildResult>,
-    pub desired: Option<BaseRequest>,
-    /// Per descriptor, the last fill that published it.
-    pub publications: BTreeMap<String, PublicationRecord>,
-    /// Per descriptor, the last fill that failed to publish, while no later
-    /// fill has published.
-    pub publish_failures: BTreeMap<String, PublishFailure>,
-}
-
-/// Exact catalog-owned checkout paths awaiting cheap retirement into trash.
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct LegacyCheckout {
-    pub repository: String,
-    pub tip: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct BaseRequest {
-    pub tip: String,
-    pub workspace: String,
-    pub siblings: Vec<SiblingSnapshot>,
-    #[serde(default)]
-    pub git_dependencies: Vec<GitDependency>,
-    /// The warm command derived for `tip`; absent in catalogs written before
-    /// warm commands were per repository.
-    #[serde(default)]
-    pub command: Option<String>,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RetainedTransfer {
     pub repository: String,
@@ -717,20 +582,20 @@ pub(crate) struct RetainedTransfer {
     pub finished_ms: u64,
 }
 
-fn pending_legacy_generations() -> bool {
-    true
+fn discard_records<'de, D: serde::Deserializer<'de>>(
+    records: D,
+) -> Result<BTreeMap<String, ()>, D::Error> {
+    serde::de::IgnoredAny::deserialize(records)?;
+    Ok(BTreeMap::new())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Catalog {
     pub workspaces: BTreeMap<String, Workspace>,
-    pub repositories: BTreeMap<String, Repository>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub legacy_checkouts: BTreeMap<String, LegacyCheckout>,
-    #[serde(default = "pending_legacy_generations")]
-    pub legacy_generations_pending: bool,
-    #[serde(default)]
-    pub generation_migration_complete: bool,
+    /// Always written empty, because older runners refuse a catalog without
+    /// it. The records they keep here are dropped when the catalog is read.
+    #[serde(default, deserialize_with = "discard_records")]
+    pub repositories: BTreeMap<String, ()>,
     pub sibling_commits: BTreeMap<String, String>,
     #[serde(default)]
     pub transferred: BTreeMap<Uuid, RetainedTransfer>,
@@ -745,42 +610,6 @@ pub(crate) struct Catalog {
     /// flight counts as use at the current time without being recorded here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_used_ms: Option<u64>,
-    /// The remote cache's switch state this runner last acted on, so a change
-    /// made while it was stopped is still a transition at the first re-read.
-    #[serde(default, skip_serializing_if = "Seen::is_default")]
-    pub publishing_seen: Seen,
-}
-
-impl Default for Catalog {
-    fn default() -> Self {
-        Self {
-            workspaces: BTreeMap::new(),
-            repositories: BTreeMap::new(),
-            legacy_checkouts: BTreeMap::new(),
-            legacy_generations_pending: true,
-            generation_migration_complete: false,
-            sibling_commits: BTreeMap::new(),
-            transferred: BTreeMap::new(),
-            mirror_used_ms: BTreeMap::new(),
-            compile_cache_used_ms: None,
-            publishing_seen: Seen::default(),
-        }
-    }
-}
-
-impl Catalog {
-    /// Forget every repository's record of what the shared compiler cache
-    /// holds. Call whenever the cache's contents go, however that happens:
-    /// a repository whose fill is still recorded is never filled again until
-    /// its dependencies change, and every job compiles uncached meanwhile.
-    pub(crate) fn forget_compiler_cache_fills(&mut self) {
-        for repository in self.repositories.values_mut() {
-            repository.filled_descriptor = None;
-            repository.filled_descriptors.clear();
-            repository.recorded_without_writer.clear();
-            repository.miss_refills.clear();
-        }
-    }
 }
 
 pub(crate) fn invalid(message: impl ToString) -> io::Error {

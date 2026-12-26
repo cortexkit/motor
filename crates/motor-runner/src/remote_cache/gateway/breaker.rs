@@ -8,7 +8,7 @@
 //! probe. A probe that succeeds closes the breaker; one that fails reopens it
 //! for another window at once. While the probe is in flight the read endpoint
 //! answers other requests at once, and the write endpoint holds them until the
-//! probe resolves, so a fill's concurrent PUTs are not refused against a store
+//! probe resolves, so concurrent PUTs are not refused against a store
 //! that has recovered.
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;

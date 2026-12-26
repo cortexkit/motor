@@ -785,18 +785,6 @@ async fn write_endpoint_puts_with_the_storage_class_and_the_write_key() {
     assert_eq!((got.status, got.body.len()), (200, body.len()));
     assert_eq!(h.store.seen()[1].access_key_id(), "WRITE-1");
 
-    assert_eq!(writer.ledger().unwrap().tool(), Tool::Sccache);
-    let ledger = writer.ledger().unwrap().summary();
-    assert_eq!(
-        ledger,
-        LedgerSummary {
-            in_flight: 0,
-            puts_stored: 1,
-            puts_failed: 0,
-            identities: vec![generation("1", TENANT).identity()],
-            key_sample: vec!["ab/put-1".to_string()],
-        }
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -930,9 +918,6 @@ async fn both_endpoints_refuse_other_methods_queries_encodings_and_bad_paths() {
     assert_eq!(h.gateway.stats(Tool::Ccache).read_refusals, 1);
     // Nothing refused reached the store; only the '.'-segment GET did.
     assert_eq!(h.store.seen_count(), 1);
-    // Refused PUTs are failed PUTs of the fill.
-    let ledger = writer.ledger().unwrap().summary();
-    assert_eq!((ledger.puts_stored, ledger.puts_failed), (0, 5));
 }
 
 #[tokio::test(start_paused = true)]
@@ -979,8 +964,6 @@ async fn object_size_limits_refuse_large_puts_and_abort_large_responses() {
     assert_eq!(stats.oversize, 2);
     assert_eq!((stats.hits, stats.errors), (1, 0));
     assert_eq!(h.gateway.read_breaker_open_until(), None);
-    let ledger = writer.ledger().unwrap().summary();
-    assert_eq!((ledger.puts_stored, ledger.puts_failed), (1, 1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1043,9 +1026,6 @@ async fn an_unavailable_cache_answers_without_contacting_the_store() {
     assert_eq!(h.put(&writer, &s3("k"), b"v").await.status, 503);
     assert_eq!(h.get(&reader, &s3("k")).await.status, 404);
     assert_eq!(h.store.connects(), 1, "only the last GET reached the store");
-    let ledger = writer.ledger().unwrap().summary();
-    assert_eq!((ledger.puts_stored, ledger.puts_failed), (0, 2));
-    assert!(ledger.identities.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1140,7 +1120,6 @@ async fn a_reset_before_any_response_byte_is_retried_once() {
     h.store.set(|k| k.reset_next = 1);
     assert_eq!(h.put(&writer, &s3("p"), b"body").await.status, 503);
     assert_eq!(h.store.seen_count(), 5);
-    assert_eq!(writer.ledger().unwrap().summary().puts_failed, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1683,7 +1662,7 @@ async fn a_one_gib_object_at_healthy_throughput_over_30_s_is_not_a_failure() {
 }
 
 // ---------------------------------------------------------------------------
-// Generations and the write ledger
+// Generations
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
@@ -1708,7 +1687,7 @@ async fn requests_sign_with_the_generation_they_were_admitted_under() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn each_put_is_tagged_with_the_store_identity_that_signed_it() {
+async fn each_put_goes_to_the_store_of_the_generation_that_signed_it() {
     let h = Harness::new();
     let writer = h.writer();
     assert_eq!(h.put(&writer, &s3("a"), b"v").await.status, 200);
@@ -1718,7 +1697,7 @@ async fn each_put_is_tagged_with_the_store_identity_that_signed_it() {
     // Another bucket is another store identity.
     let mut moved = generation("3", TENANT);
     moved.bucket = "fleet-cache-2".to_string();
-    h.generations.set(Some(moved.clone()));
+    h.generations.set(Some(moved));
     assert_eq!(h.put(&writer, "/fleet-cache-2/c", b"v").await.status, 200);
     let seen = h.store.seen();
     assert_eq!(seen[1].access_key_id(), "WRITE-2");
@@ -1727,42 +1706,12 @@ async fn each_put_is_tagged_with_the_store_identity_that_signed_it() {
         format!("/fleet-cache-2/{}sccache/c", derived_prefix(TENANT))
     );
     assert_eq!(seen[2].access_key_id(), "WRITE-3");
-    let ledger = writer.ledger().unwrap().summary();
-    assert_eq!(
-        ledger.identities,
-        vec![generation("1", TENANT).identity(), moved.identity()]
-    );
-    assert_eq!(ledger.key_sample, ["a", "b", "c"]);
-    assert_eq!(ledger.puts_stored, 3);
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_write_ledger_tracks_in_flight_puts_and_failed_ones() {
+async fn a_put_cut_off_mid_body_says_nothing_about_the_store() {
     let h = Harness::new();
-    let writer = h.writer();
-    let ledger = writer.ledger().unwrap().clone();
-    h.store
-        .set(|k| k.respond_after = Some(Duration::from_secs(3)));
-    let put = {
-        let (h, writer) = (h.clone(), writer.clone());
-        tokio::spawn(async move { h.put(&writer, &s3("slow"), b"v").await.status })
-    };
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(ledger.summary().in_flight, 1);
-    assert_eq!(
-        ledger.summary().puts_stored,
-        0,
-        "not stored before the store answers"
-    );
-    ledger.idle().await;
-    let summary = ledger.summary();
-    assert_eq!((summary.in_flight, summary.puts_stored), (0, 1));
-    assert_eq!(put.await.unwrap(), 200);
-
-    // A fill that goes away mid-body: the PUT failed, and the breaker learns
-    // nothing from it.
-    h.store.set(|k| k.respond_after = None);
-    let mut conn = h.open(&writer);
+    let mut conn = h.open(&h.writer());
     conn.write_all(
         format!(
             "PUT {} HTTP/1.1\r\nhost: x\r\ncontent-length: 1000\r\n\r\npartial",
@@ -1775,10 +1724,6 @@ async fn the_write_ledger_tracks_in_flight_puts_and_failed_ones() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     drop(conn);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    ledger.idle().await;
-    let summary = ledger.summary();
-    assert_eq!((summary.puts_stored, summary.puts_failed), (1, 1));
-    assert_eq!(summary.key_sample, ["slow"]);
     assert_eq!(h.gateway.stats(Tool::Sccache).errors, 0);
 }
 

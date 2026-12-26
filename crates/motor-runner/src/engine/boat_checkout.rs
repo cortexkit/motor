@@ -229,7 +229,7 @@ impl Runner {
         }
         // Moving a path ordinary admission would refuse must not happen,
         // notably a bind root itself rather than a checkout below that root.
-        if let Err(error) = paths::authorize_run(config, request, false) {
+        if let Err(error) = paths::authorize_run(config, request) {
             return TakeOver::Refused(error.to_string());
         }
         if !inner.starting.is_empty()
@@ -237,8 +237,6 @@ impl Runner {
             || !inner.reserved.is_empty()
             || !inner.finalizing.is_empty()
             || !inner.terminal_saves.is_empty()
-            || !inner.base_finishes.is_empty()
-            || !inner.base_settling.is_empty()
         {
             return TakeOver::CleaningUp("an earlier job is being settled");
         }

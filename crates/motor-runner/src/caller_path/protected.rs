@@ -1,19 +1,12 @@
-//! Cache-path validation still runs when the writer account is missing: caller
-//! paths must never cause checkout ownership repair to hand cache storage to
-//! the foreground job account, motor-job.
+//! Keeps caller paths out of the runner's own storage: a workspace, working
+//! directory or sibling there would let checkout ownership repair hand that
+//! storage to the job account, motor-job.
 use crate::{engine::Config, workspace, workspace_access::Unreadable};
 use motor_protocol::SiblingSnapshot;
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-
-#[cfg(target_os = "linux")]
-mod cache;
-pub(crate) mod declaration;
-pub(crate) mod fill;
-#[cfg(target_os = "linux")]
-pub use cache::CacheFill;
 
 /// Resolve symlinks in existing ancestors without requiring a not-yet-created
 /// checkout to exist. A dangling symlink or a permission failure is not a safe
@@ -43,8 +36,8 @@ fn resolve_canonical_future(path: &Path) -> io::Result<PathBuf> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 match fs::symlink_metadata(existing) {
                     // Created after canonicalize looked, by a setup running
-                    // alongside (a first workspace and a cache fill both
-                    // create the shared parent folder): look once more.
+                    // alongside (two first workspaces both create the shared
+                    // parent folder): look once more.
                     Ok(metadata) if !metadata.file_type().is_symlink() && !looked_again => {
                         looked_again = true;
                         continue;
@@ -87,19 +80,18 @@ fn contains_base_checkout(_config: &Config, path: &Path, prefix: &str) -> io::Re
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Ok(false);
     }
-    // Legacy base checkouts are siblings of workspaces. Catalog/base-job paths
-    // cover deeper containment; inspecting direct children also fences unknown
-    // checkouts. Never walk a workspace's retained target/ build directory: its
+    // A runner checkout sits beside the workspaces it belongs to, so its
+    // direct parent is the folder to refuse. Never walk a workspace's retained target/ build directory: its
     // private job-owned directories may be unreadable to the runner, and build
     // trees can be enormous.
     #[cfg(test)]
     if let Some(hook) = &_config.long_work {
-        hook("writer_base_checkout_metadata");
+        hook("protected_checkout_metadata");
     }
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,
         // Snapshot-mode siblings can be retired after the metadata read. A
-        // missing directory cannot contain a writer checkout to hand to a job.
+        // missing directory cannot contain a runner checkout to hand to a job.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
             return Err(Unreadable::wrap(
@@ -170,7 +162,7 @@ fn validate_resolved_paths(
 ) -> io::Result<()> {
     let mut protected = vec![
         canonical_runner_path(&config.state_dir().join("sccache"))?,
-        canonical_runner_path(&config.writer_scratch_dir())?,
+        canonical_runner_path(&config.state_dir().join("writer-scratch"))?,
     ];
     for trash in config
         .boat_workspace_trash_roots()
@@ -211,4 +203,5 @@ fn canonical_runner_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
+#[path = "protected_tests.rs"]
 mod tests;

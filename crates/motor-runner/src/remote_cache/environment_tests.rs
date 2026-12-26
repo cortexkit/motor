@@ -20,7 +20,7 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 print(json.dumps(
     {role: {mode: module.environment(role, mode=mode)
-            for mode in ('job-read', 'job-write', 'fill')}
+            for mode in ('job-read', 'job-write')}
      for role in module.JOB_ENVIRONMENT_BY_ROLE},
     sort_keys=True,
 ))
@@ -42,11 +42,7 @@ print(json.dumps(
         ("boat", HostRole::Boat),
         ("tenant", HostRole::TenantVm),
     ] {
-        for (mode, rust_mode) in [
-            ("job-read", Mode::JobRead),
-            ("job-write", Mode::JobWrite),
-            ("fill", Mode::Fill),
-        ] {
+        for (mode, rust_mode) in [("job-read", Mode::JobRead), ("job-write", Mode::JobWrite)] {
             let forwarder = Forwarder::new(Tool::Sccache, 4181);
             let here = delta_for_mode(
                 expected,
@@ -138,47 +134,10 @@ fn a_job_write_delta_changes_only_the_sccache_write_mode() {
     }
 }
 
-/// A fill writes every writable level and waits for each of them so its
-/// statistics include remote write failures.
-#[test]
-fn a_fill_adds_the_write_error_policy_and_writes_every_level() {
-    assert_eq!(
-        fill_values(),
-        BTreeMap::from([(
-            "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY".to_string(),
-            "all".to_string()
-        )])
-    );
-    assert!(
-        !small_values(HostRole::BuildServer).contains_key("SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY")
-    );
-    assert!(!small_values(HostRole::Boat).contains_key("SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY"));
-    assert_eq!(READ_ONLY_MODE, "READ_ONLY");
-    assert_eq!(READ_WRITE_MODE, "READ_WRITE");
-    assert_eq!(
-        small_values(HostRole::Boat)["SCCACHE_S3_RW_MODE"],
-        READ_ONLY_MODE
-    );
-    for role in [HostRole::BuildServer, HostRole::TenantVm] {
-        let forwarders = [Forwarder::new(Tool::Sccache, 4181)];
-        let mut expected = delta(role, &forwarders, "bucket", "region");
-        expected.extend([
-            ("SCCACHE_S3_RW_MODE".into(), "READ_WRITE".into()),
-            ("SCCACHE_RECACHE".into(), "1".into()),
-            ("SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY".into(), "all".into()),
-        ]);
-        assert_eq!(
-            delta_for_mode(role, Mode::Fill, &forwarders, "bucket", "region"),
-            expected,
-            "{role:?}"
-        );
-    }
-}
-
 /// A forwarder for a tool the unit does not run must not become the endpoint.
 #[test]
 fn a_unit_without_an_sccache_socket_gets_no_endpoint() {
-    for mode in [Mode::JobRead, Mode::JobWrite, Mode::Fill] {
+    for mode in [Mode::JobRead, Mode::JobWrite] {
         let env = delta_for_mode(
             HostRole::TenantVm,
             mode,

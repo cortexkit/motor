@@ -435,7 +435,7 @@ impl Runner {
         let workspace = crate::caller_path::evidence_volume(&self.core.config, job);
         evidence.workspace = VolumeEvidence::read(&workspace);
         #[cfg(target_os = "linux")]
-        if !job.base && job.request.is_some() && !self.core.config.windows_instance() {
+        if job.request.is_some() && !self.core.config.windows_instance() {
             evidence.disk_pressure.observe(&evidence.workspace);
             evidence
                 .disk_pressure
@@ -464,7 +464,7 @@ impl Runner {
             self.output_terminal_note(job, &detail);
         }
         #[cfg(target_os = "linux")]
-        if !job.base && !evidence.output_storage_full {
+        if !evidence.output_storage_full {
             self.output_disk_limit(job, evidence);
         }
     }

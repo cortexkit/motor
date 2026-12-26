@@ -42,7 +42,6 @@ pub(crate) mod readable;
 mod target;
 
 const USER: &str = "motor-job";
-pub(crate) const WRITER_USER: &str = "motor-cache";
 /// The job's /etc/hosts. `localhost` maps to IPv4 only, as on the build server
 /// and Ubuntu: a client that tried ::1 first would be refused by servers that
 /// listen on 127.0.0.1 alone.
@@ -77,30 +76,7 @@ pub(crate) fn job_identity() -> io::Result<pid_init::JobIdentity> {
 }
 
 pub(crate) fn validate_account() -> io::Result<()> {
-    validate_identity(
-        USER,
-        account_uid(USER)?,
-        &[],
-        account_groups(USER)?.as_deref(),
-    )
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct WriterAccount {
-    pub(crate) uid: u32,
-}
-
-pub(crate) fn validate_writer_account() -> io::Result<WriterAccount> {
-    let uid = account_uid(WRITER_USER)?;
-    let job_uid = account_uid(USER)?
-        .ok_or_else(|| io::Error::other("provision motor-job before starting the runner"))?;
-    validate_identity(
-        WRITER_USER,
-        uid,
-        &[job_uid],
-        account_groups(WRITER_USER)?.as_deref(),
-    )?;
-    Ok(WriterAccount { uid: uid.unwrap() })
+    validate_identity(USER, account_uid(USER)?, account_groups(USER)?.as_deref())
 }
 
 fn account_uid(user: &str) -> io::Result<Option<u32>> {
@@ -120,17 +96,12 @@ fn account_groups(user: &str) -> io::Result<Option<String>> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
-fn validate_identity(
-    user: &str,
-    uid: Option<u32>,
-    forbidden: &[u32],
-    groups: Option<&str>,
-) -> io::Result<()> {
+fn validate_identity(user: &str, uid: Option<u32>, groups: Option<&str>) -> io::Result<()> {
     let uid = uid
         .ok_or_else(|| io::Error::other(format!("provision {user} before starting the runner")))?;
-    if uid == 0 || uid == unsafe { libc::geteuid() } || forbidden.contains(&uid) {
+    if uid == 0 || uid == unsafe { libc::geteuid() } {
         return Err(io::Error::other(format!(
-            "{user} must differ from root, the runner and other sandbox accounts"
+            "{user} must differ from root and the runner"
         )));
     }
     if groups.is_none_or(|groups| {
@@ -144,23 +115,6 @@ fn validate_identity(
         )));
     }
     Ok(())
-}
-
-/// Both access and default ACLs are replaced, not merged: a legacy permissive
-/// group or named-user ACL must never give a foreground job cache-write access.
-fn writer_cache_acl(directory: bool, runner_write: bool) -> String {
-    let access = if directory { "r-x" } else { "r--" };
-    let owner = if directory { "rwx" } else { "rw-" };
-    let runner_access = if runner_write { owner } else { access };
-    let runner = unsafe { libc::geteuid() };
-    let acl = format!(
-        "u::{owner},u:{USER}:{access},u:{runner}:{runner_access},g::---,m::{runner_access},o::---"
-    );
-    if directory {
-        format!("{acl},d:u::rwx,d:u:{USER}:r-x,d:u:{runner}:r-x,d:g::---,d:m::r-x,d:o::---")
-    } else {
-        acl
-    }
 }
 
 pub(crate) fn prepare_private_state(state: &Path) -> io::Result<()> {
@@ -180,115 +134,6 @@ pub(crate) fn prepare_private_state(state: &Path) -> io::Result<()> {
     )
 }
 
-pub(crate) fn prepare_writer_cache(fleet: &Path, account: WriterAccount) -> io::Result<()> {
-    let root = fleet
-        .parent()
-        .ok_or_else(|| io::Error::other("cache has no parent"))?;
-    let state = root
-        .parent()
-        .ok_or_else(|| io::Error::other("cache has no state directory"))?;
-    // sccache 0.18 in READ_ONLY mode tries to create `preprocessor/` inside the
-    // cache and fails every C compile (cc-rs exit 254) on the read-only job
-    // mount when it is missing, so a new or freshly evicted cache needs it from
-    // the start rather than after the writer's first fill.
-    let preprocessor = fleet.join("preprocessor");
-    // Do not repair a symlink into somebody else's tree. Storage is fixed under
-    // the instance state directory, never supplied by a job or a repository.
-    for directory in [root, fleet, preprocessor.as_path()] {
-        match fs::symlink_metadata(directory) {
-            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
-                return Err(io::Error::other(
-                    "compiler cache must be a physical directory",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                checked(
-                    crate::privilege::command("/usr/bin/mkdir")
-                        .args(["-p", "--"])
-                        .arg(directory),
-                )?;
-            }
-            Err(error) => return Err(error),
-        }
-        // Adopt only an empty directory. Existing cache trees were created by
-        // the writer; recursively repairing arbitrary old contents would both
-        // trust an unknown owner and walk a potentially 200-GiB cache.
-        if fs::symlink_metadata(directory)?.uid() != account.uid
-            && fs::read_dir(directory)?.next().is_some()
-        {
-            return Err(io::Error::other(
-                "nonempty compiler cache has an unexpected owner",
-            ));
-        }
-        checked(
-            crate::privilege::command("/usr/bin/chown")
-                .args(["-P", &writer_cache_owner(account), "--"])
-                .arg(directory),
-        )?;
-        repair_writer_cache_path(directory, true)?;
-    }
-    // Allow the runner to remove entries from the cache parent. Cross-parent
-    // eviction also repairs fleet itself immediately before the rename.
-    checked(
-        crate::privilege::command("/usr/bin/setfacl")
-            .args([
-                "-m",
-                &format!("u:{}:rwx,m::rwx", unsafe { libc::geteuid() }),
-                "--",
-            ])
-            .arg(root),
-    )?;
-    // State ancestors need traversal, not list or write access. ACLs on the
-    // cache directories themselves give reads, including future writer entries.
-    prepare_private_state(state)?;
-    for ancestor in state.ancestors() {
-        checked(
-            crate::privilege::command("/usr/bin/setfacl")
-                .args(["-m", &format!("u:{USER}:--x,u:{WRITER_USER}:--x"), "--"])
-                .arg(ancestor),
-        )?;
-    }
-    Ok(())
-}
-
-fn writer_cache_owner(account: WriterAccount) -> String {
-    format!("{}:{WRITER_USER}", account.uid)
-}
-
-pub(crate) fn repair_writer_cache_path(path: &Path, directory: bool) -> io::Result<()> {
-    checked(
-        crate::privilege::command("/usr/bin/setfacl")
-            .args(["-P", "--set", &writer_cache_acl(directory, false), "--"])
-            .arg(path),
-    )
-}
-
-pub(crate) fn retire_writer_cache(fleet: &Path, retired: &Path) -> io::Result<()> {
-    let root = fleet
-        .parent()
-        .ok_or_else(|| io::Error::other("cache has no parent"))?;
-    // Linux requires write/search on the source parent and write on a directory
-    // moved across parents, to update its '..' entry. Repair both at eviction:
-    // older caches lack the parent grant, and chmod can close an ACL's mask.
-    // Replace ACLs rather than widening a mask over latent job-write grants;
-    // only the runner gains write access, without walking the cache contents.
-    for directory in [root, fleet] {
-        let metadata = fs::symlink_metadata(directory)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(io::Error::other(
-                "compiler cache must be a physical directory",
-            ));
-        }
-        checked(
-            crate::privilege::command("/usr/bin/setfacl")
-                .args(["-P", "--set", &writer_cache_acl(true, true), "--"])
-                .arg(directory),
-        )?;
-    }
-    fs::rename(fleet, retired)
-}
-
 /// Prepare the immutable host trees mounted into jobs. Existing entries get
 /// access ACLs once at daemon startup; recursive default ACLs on every Cargo
 /// cache directory let trusted Cargo fetches add readable content between jobs
@@ -297,7 +142,11 @@ pub(crate) fn prepare_shared_read_access(
     javascript: &JavascriptTools,
     cargo_home: Option<&Path>,
 ) -> io::Result<()> {
-    prepare_shared_read_access_as(USER, javascript, cargo_home)
+    let cargo_home = shared_cargo_home(cargo_home)?;
+    let rustup_home = PathBuf::from(
+        std::env::var_os("RUSTUP_HOME").ok_or_else(|| io::Error::other("RUSTUP_HOME unset"))?,
+    );
+    prepare_shared_read_access_from(&cargo_home, &rustup_home, Some(javascript.bun_dir()))
 }
 
 pub(crate) fn shared_cargo_home(configured: Option<&Path>) -> io::Result<PathBuf> {
@@ -331,61 +180,32 @@ pub(crate) fn prepare_job_vm_read_access(
                 layer.lower.display()
             )));
         }
-        grant_read_only_tree_as(&layer.upper, true, USER)?;
+        grant_read_only_tree(&layer.upper, true)?;
     }
     let rustup = PathBuf::from(
         std::env::var_os("RUSTUP_HOME").ok_or_else(|| io::Error::other("RUSTUP_HOME unset"))?,
     );
-    grant_read_only_tree_as(&rustup, false, USER)?;
-    grant_read_only_tree_as(&home.join("bin"), false, USER)?;
-    grant_read_only_tree_as(javascript.bun_dir(), false, USER)
+    grant_read_only_tree(&rustup, false)?;
+    grant_read_only_tree(&home.join("bin"), false)?;
+    grant_read_only_tree(javascript.bun_dir(), false)
 }
 
-pub(crate) fn prepare_writer_shared_read_access(
-    javascript: &JavascriptTools,
-    cargo_home: Option<&Path>,
-) -> io::Result<()> {
-    prepare_shared_read_access_as(WRITER_USER, javascript, cargo_home)
-}
-
-fn prepare_shared_read_access_as(
-    user: &str,
-    javascript: &JavascriptTools,
-    cargo_home: Option<&Path>,
-) -> io::Result<()> {
-    let cargo_home = shared_cargo_home(cargo_home)?;
-    let rustup_home = PathBuf::from(
-        std::env::var_os("RUSTUP_HOME").ok_or_else(|| io::Error::other("RUSTUP_HOME unset"))?,
-    );
-    prepare_shared_read_access_from_as(&cargo_home, &rustup_home, Some(javascript.bun_dir()), user)
-}
-
-#[cfg(test)]
 pub(crate) fn prepare_shared_read_access_from(
     cargo_home: &Path,
     rustup_home: &Path,
     bun_bin: Option<&Path>,
 ) -> io::Result<()> {
-    prepare_shared_read_access_from_as(cargo_home, rustup_home, bun_bin, USER)
-}
-
-fn prepare_shared_read_access_from_as(
-    cargo_home: &Path,
-    rustup_home: &Path,
-    bun_bin: Option<&Path>,
-    user: &str,
-) -> io::Result<()> {
     for name in ["registry", "git"] {
         let path = cargo_home.join(name);
         fs::create_dir_all(&path)?;
-        grant_read_only_tree_as(&path, true, user)?;
+        grant_read_only_tree(&path, true)?;
     }
-    grant_read_only_tree_as(rustup_home, false, user)?;
-    grant_read_only_tree_as(&cargo_home.join("bin"), false, user)?;
+    grant_read_only_tree(rustup_home, false)?;
+    grant_read_only_tree(&cargo_home.join("bin"), false)?;
 
     if let Some(bun) = bun_bin {
         if path_is_directory_without_following(bun)? {
-            grant_read_only_tree_as(bun, false, user)?;
+            grant_read_only_tree(bun, false)?;
         }
     }
     Ok(())
@@ -403,7 +223,7 @@ fn path_is_directory_without_following(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn grant_read_only_tree_as(path: &Path, inherit: bool, user: &str) -> io::Result<()> {
+fn grant_read_only_tree(path: &Path, inherit: bool) -> io::Result<()> {
     let _access = crate::tree_access::lock_for_setup(crate::caller_path::host(path))?;
     if !path_is_directory_without_following(path)? {
         return Err(io::Error::other(format!(
@@ -411,13 +231,13 @@ fn grant_read_only_tree_as(path: &Path, inherit: bool, user: &str) -> io::Result
             path.display()
         )));
     }
-    let acl = format!("u:{user}:rX");
+    let acl = format!("u:{USER}:rX");
     // Rewriting every ACL is the slow part of runner startup on a large tree,
     // and on a tenant VM's overlay it copies the whole toolchain into memory.
     // Skip it when the tree already gives this account read access.
-    if let Some(uid) = account_uid(user)? {
+    if let Some(uid) = account_uid(USER)? {
         if readable::already_readable(path, uid, inherit) {
-            tracing::info!(path = %path.display(), user, inherit, "shared tree already readable; ACL grant skipped");
+            tracing::info!(path = %path.display(), user = USER, inherit, "shared tree already readable; ACL grant skipped");
             return Ok(());
         }
     }
@@ -443,7 +263,7 @@ fn grant_read_only_tree_as(path: &Path, inherit: bool, user: &str) -> io::Result
 
 /// Leaves the job account read and search access to a sibling snapshot tree,
 /// and no write access through any ACL entry or mode bit. Unlike
-/// `grant_read_only_tree_as`, this always rewrites the ACLs: that function
+/// `grant_read_only_tree`, this always rewrites the ACLs: that function
 /// only adds a read grant, keeps any write grant already present, and skips
 /// the grant entirely when mode bits allow reading, even on a 0666 entry.
 /// Every extended entry, including default ACLs, is removed first, since
@@ -1872,8 +1692,8 @@ fn job_bun_mount(javascript: &JavascriptTools) -> io::Result<Option<(String, Pat
 const SHELL_GATE: &str = "IFS= read -r -n 1 || exit 125; umask 022; ";
 
 /// Inserts the start of each remote cache forwarder right after the gate, so
-/// the forwarders are listening before anything else of the unit runs, the
-/// writer's preflight included. Without forwarders the shell is unchanged.
+/// the forwarders are listening before anything else of the unit runs.
+/// Without forwarders the shell is unchanged.
 fn with_cache_forwarders<'a>(
     shell: &'a str,
     forwarders: &[transport::Forwarder],
@@ -1890,13 +1710,15 @@ fn with_cache_forwarders<'a>(
     )))
 }
 
-/// The same list drives preallocation, bind mounts and writer grants.
-fn output_names(ccache: bool, writer: bool) -> Vec<&'static str> {
-    let mut names = vec!["stdout", "stderr", "exit", "cache-stats"];
-    // Nobody reads a pipeline report for a cache fill.
-    if !writer {
-        names.push(pipestatus::RECORD_FILE);
-    }
+/// The same list drives preallocation and bind mounts.
+fn output_names(ccache: bool) -> Vec<&'static str> {
+    let mut names = vec![
+        "stdout",
+        "stderr",
+        "exit",
+        "cache-stats",
+        pipestatus::RECORD_FILE,
+    ];
     if ccache {
         names.push(crate::remote_cache::ccache::STATS_FILE);
     }
@@ -2306,56 +2128,6 @@ mod runner_access_tests {
     }
 }
 
-/// Only call after the stopped fill's entire generation passed the helper link
-/// check. Permission changes must never reach an inode linked outside it.
-pub(crate) fn reclaim_build_base(path: &Path) -> io::Result<()> {
-    // Read/search access suffices until chown. Keep every directory's ACL mask
-    // non-writable so remove-staging can also settle a crash during reclamation.
-    let acl = format!("u:{}:r-X,g::r-x,m::r-x", unsafe { libc::geteuid() });
-    checked(
-        crate::privilege::command("/usr/bin/setfacl")
-            .args(["-R", "-P", "-m", &acl, "--"])
-            .arg(path),
-    )?;
-    let owner = format!("{}:{}", unsafe { libc::geteuid() }, unsafe {
-        libc::getegid()
-    });
-    checked(
-        crate::privilege::command("/usr/bin/chown")
-            .args(["-R", "-P", &owner, "--"])
-            .arg(path),
-    )?;
-    crate::permissions::repair_tree(crate::permissions::Policy::OwnerWrite, &[path])?;
-    // Drop named and default ACLs, including entries hidden by the old mask.
-    checked(
-        crate::privilege::command("/usr/bin/setfacl")
-            .args(["-R", "-P", "-b", "-k", "--"])
-            .arg(path),
-    )?;
-    checked(
-        crate::privilege::command("/usr/bin/chmod")
-            .args(["-R", "go-w", "--"])
-            .arg(path),
-    )
-}
-
-pub(crate) fn own_build_base_staging(path: &Path) -> io::Result<()> {
-    let account = validate_writer_account()?;
-    let owner = writer_cache_owner(account);
-    checked(
-        crate::privilege::command("/usr/bin/chown")
-            .args([&owner, "--"])
-            .arg(path),
-    )?;
-    // The runner must still traverse the generation to prepare target's bind.
-    let acl = format!("u:{}:r-x", unsafe { libc::geteuid() });
-    checked(
-        crate::privilege::command("/usr/bin/setfacl")
-            .args(["-P", "-m", &acl, "--"])
-            .arg(path),
-    )
-}
-
 /// Give the runner account back read access to a caller checkout a job
 /// locked it out of, without changing any owner or the job's own permission
 /// bits. It walks the whole tree as the next setup's reclaim does, so a
@@ -2392,37 +2164,6 @@ pub(crate) fn restore_runner_root_access(path: &Path) -> io::Result<()> {
     )
 }
 
-fn prepare_writer_trees(paths: &[&Path], account: WriterAccount) -> io::Result<()> {
-    // Use the same canonical path order for every batch, so concurrent batches
-    // cannot acquire overlapping tree guards in opposite orders.
-    let mut guard_paths: Vec<_> = paths
-        .iter()
-        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
-        .collect();
-    guard_paths.sort();
-    guard_paths.dedup();
-    let _access: Vec<_> = guard_paths
-        .iter()
-        .map(|path| crate::tree_access::lock_for_setup(crate::caller_path::host(path)))
-        .collect::<io::Result<_>>()?;
-    #[cfg(test)]
-    for path in paths {
-        crate::test_cleanup::record_checkout_work("prepare_writer_tree", path);
-    }
-    checked(
-        crate::privilege::command("/usr/bin/chown")
-            .args(["-R", "-P", &writer_cache_owner(account), "--"])
-            .args(paths),
-    )?;
-    checked(
-        crate::privilege::command("/usr/bin/setfacl")
-            .args(["-R", "-P", "-b", "-k", "--"])
-            .args(paths),
-    )?;
-    crate::permissions::repair_tree(crate::permissions::Policy::Private, paths)?;
-    Ok(())
-}
-
 fn tenant_unit_properties() -> [&'static str; 3] {
     [
         "--property=TasksMax=4096",
@@ -2456,10 +2197,6 @@ pub(crate) struct Sandbox {
     /// The jobs slice's limits, as observed when this sandbox started its unit.
     /// The unit's `MemoryMax` is clamped to the slice's.
     slice_budget: std::sync::Mutex<Option<crate::systemd::JobMemoryBudget>>,
-    // Operator fixtures reuse the production mount layout with the writer identity.
-    user: &'static str,
-    writer: bool,
-    writer_runtime_limit: Duration,
     network: bool,
     tenant_vm: bool,
     private_pids: bool,
@@ -2497,15 +2234,6 @@ pub(crate) fn recovered_runtime(state: &Path, id: Uuid) -> RuntimeDir {
     )
 }
 impl RuntimeDir {
-    /// The write ledgers of the unit's cache sockets, empty unless they are a
-    /// fill's write sockets.
-    pub(crate) fn cache_ledgers(
-        &self,
-    ) -> Vec<std::sync::Arc<crate::remote_cache::gateway::WriteLedger>> {
-        self.2
-            .get()
-            .map_or_else(Vec::new, |sockets| sockets.ledgers())
-    }
     pub(crate) fn tracking(self, count: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
         self.track(count);
         self
@@ -2822,14 +2550,12 @@ fn known_checkout_git_commits(
     Ok(commits.into_iter().collect())
 }
 
-/// Populate sources as the trusted daemon, never as the cache-writing account.
-/// Writer inputs are its mirror-materialized tip, not the requesting branch.
+/// Populate sources as the trusted daemon, never as the job account.
 /// With `snapshots`, every fetch runs in a helper unit that shows the job's
 /// sibling snapshots at the siblings' paths.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(crate) fn prefetch_cargo_dependencies<'a>(
-    writer: bool,
     tenant_vm: bool,
     state: &Path,
     job_tree: impl Into<crate::caller_path::JobTree<'a>>,
@@ -2842,7 +2568,6 @@ pub(crate) fn prefetch_cargo_dependencies<'a>(
 ) -> io::Result<bool> {
     let mut advisory = false;
     prefetch_cargo_dependencies_with_advisory(
-        writer,
         tenant_vm,
         state,
         job_tree,
@@ -2862,7 +2587,6 @@ pub(crate) fn prefetch_cargo_dependencies<'a>(
 /// jobs ignore ordinary prefetch failures and still start.
 #[allow(clippy::too_many_arguments)]
 fn prefetch_cargo_dependencies_with_advisory<'a>(
-    writer: bool,
     tenant_vm: bool,
     state: &Path,
     job_tree: impl Into<crate::caller_path::JobTree<'a>>,
@@ -2877,11 +2601,7 @@ fn prefetch_cargo_dependencies_with_advisory<'a>(
 ) -> io::Result<()> {
     let job_tree = job_tree.into();
     let workspace = job_tree.host.as_path();
-    let stage = if writer {
-        "fetch integration-tip dependencies (Cargo.lock)"
-    } else {
-        "fetch job dependencies (Cargo.lock)"
-    };
+    let stage = "fetch job dependencies (Cargo.lock)";
     let view = snapshots
         .map(|snapshots| {
             crate::sibling_snapshots::helper::View::prefetch_tree(
@@ -3101,7 +2821,7 @@ fn sibling_mounts<'a>(
 
 /// Mirror the complete checkout mount stack, not just its root bind. Otherwise
 /// an alias could bypass a read-only overlay such as `.git`, or miss a writable
-/// writer target. Mount words contain no colon, so the first one separates source and destination.
+/// target. Mount words contain no colon, so the first one separates source and destination.
 fn repeat_checkout_mounts(
     caller: &Path,
     fixed: &Path,
@@ -3230,104 +2950,6 @@ impl Sandbox {
         cargo_home: Option<&Path>,
         returned_paths: &[&Path],
     ) -> io::Result<Self> {
-        Self::prepare_role(
-            id,
-            state,
-            workspace,
-            target,
-            siblings,
-            wrapper,
-            slots,
-            limit,
-            dependency_routes,
-            undeclared_git,
-            tree,
-            repository,
-            false,
-            tenant_vm,
-            shared_compile_cache,
-            snapshots,
-            javascript,
-            remote,
-            network,
-            cargo_home,
-            returned_paths,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_writer<'a>(
-        id: Uuid,
-        state: &Path,
-        workspace: impl Into<crate::caller_path::JobTree<'a>>,
-        target: &Path,
-        wrapper: Option<&Path>,
-        slots: &Path,
-        limit: u32,
-        dependency_routes: &BTreeMap<String, PathBuf>,
-        tree: &str,
-        javascript: &JavascriptTools,
-        boat_profile: bool,
-        tenant_vm: bool,
-        shared_compile_cache: bool,
-        remote: Option<&Transport>,
-        cargo_home: Option<&Path>,
-    ) -> io::Result<Self> {
-        // On a tenant VM the caller sets `tenant_vm`, so the fill fetches
-        // dependencies the way tenant jobs do, and clears
-        // `shared_compile_cache`: tenant jobs have no local compile cache to
-        // read, so a tenant fill writes only the remote cache.
-        let workspace = workspace.into();
-        Self::prepare_role(
-            id,
-            state,
-            workspace,
-            target,
-            &[],
-            wrapper,
-            slots,
-            limit,
-            dependency_routes,
-            &BTreeMap::new(),
-            tree,
-            &workspace.host.as_path().to_string_lossy(),
-            true,
-            tenant_vm,
-            shared_compile_cache,
-            None,
-            javascript,
-            remote,
-            false,
-            cargo_home,
-            &[],
-        )
-        .map(|sandbox| sandbox.with_boat_profile(boat_profile, true, None))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_role<'a>(
-        id: Uuid,
-        state: &Path,
-        workspace: impl Into<crate::caller_path::JobTree<'a>>,
-        target: &Path,
-        siblings: &[SiblingSnapshot],
-        wrapper: Option<&Path>,
-        slots: &Path,
-        limit: u32,
-        dependency_routes: &BTreeMap<String, PathBuf>,
-        undeclared_git: &BTreeMap<String, BTreeSet<String>>,
-        tree: &str,
-        repository: &str,
-        writer: bool,
-        tenant_vm: bool,
-        shared_compile_cache: bool,
-        snapshots: Option<&SnapshotSiblings<'_>>,
-        javascript: &JavascriptTools,
-        remote: Option<&Transport>,
-        network: bool,
-        cargo_home: Option<&Path>,
-        returned_paths: &[&Path],
-    ) -> io::Result<Self> {
         // Every filesystem step uses the host checkout; bind destinations,
         // safe.directory entries and the prefetch view use the caller path.
         let job_tree = workspace.into();
@@ -3338,11 +2960,6 @@ impl Sandbox {
         let sibling_mounts = sibling_mounts(job_tree, siblings, snapshots)?;
         let declared_hosts = hosts::from_tree(workspace, tree)?;
         validate_account()?;
-        let writer_account = if writer {
-            Some(validate_writer_account()?)
-        } else {
-            None
-        };
         // Fetch from a neutral directory: Cargo does not load an uploaded
         // .cargo/config.toml (credential providers/rustc wrappers can execute
         // programs). No build.rs or test runs in this trusted preparation step.
@@ -3360,7 +2977,6 @@ impl Sandbox {
                 id,
                 network,
                 prefetch_cargo_dependencies_with_advisory(
-                    writer,
                     tenant_vm,
                     state,
                     job_tree,
@@ -3384,7 +3000,7 @@ impl Sandbox {
         // Offline jobs have no route to package registries. Resolve only from
         // a checked-in lockfile while still trusted, and never run package
         // lifecycle scripts as the daemon.
-        let mut prepared_javascript = if !writer {
+        let mut prepared_javascript =
             crate::setup_log::phase("prepare javascript dependencies", || {
                 prepare_javascript_checkouts(
                     workspace,
@@ -3401,10 +3017,7 @@ impl Sandbox {
                         )
                     },
                 )
-            })?
-        } else {
-            JavascriptPreparation::default()
-        };
+            })?;
         if let Some(warning) = cargo_git_warning {
             prepared_javascript.warnings.insert(0, warning);
         }
@@ -3463,11 +3076,9 @@ impl Sandbox {
         let output = runtime.0.join("output");
         fs::create_dir_all(&output)?;
         let mut grant_paths = Vec::new();
-        let mut writer_grants = Vec::new();
         let mut remote = remote;
         let output_names = output_names(
             remote.is_some_and(|r| r.has_tool(crate::remote_cache::gateway::Tool::Ccache)),
-            writer,
         );
         for name in &output_names {
             let file = output.join(name);
@@ -3545,16 +3156,10 @@ impl Sandbox {
             bind(&host_home, &home)?,
             bind(&tmp, &runner_binds.private["tmp"])?,
         ];
-        if cached_rust && writer {
-            fs::create_dir_all(workspace.join("target"))?;
-            read_write.push(bind(target, &caller_workspace.join("target"))?);
-            mount_destinations.push(caller_workspace.join("target"));
-        }
         compile_cache_mounts(
             state,
             workspace,
             target,
-            writer,
             shared_compile_cache,
             &mut read_only,
             &mut read_write,
@@ -3582,7 +3187,7 @@ impl Sandbox {
         let tools = runtime.0.join("tools");
         // With a remote cache the tool directory carries the forwarder, so it
         // is mounted even where the shared compile cache is off.
-        if cached_rust || wrapper.is_some() || remote.is_some() || writer {
+        if cached_rust || wrapper.is_some() || remote.is_some() {
             use std::os::unix::fs::PermissionsExt;
             fs::create_dir_all(&tools)?;
             fs::set_permissions(&tools, fs::Permissions::from_mode(0o755))?;
@@ -3615,21 +3220,6 @@ impl Sandbox {
                 )?;
                 path = format!("/motor-tools:{path}");
             }
-            if writer {
-                fs::write(
-                    tools.join("writer-preflight.py"),
-                    crate::writer::fill::PREFLIGHT,
-                )?;
-                fs::set_permissions(
-                    tools.join("writer-preflight.py"),
-                    fs::Permissions::from_mode(0o644),
-                )?;
-                // The writer shell decides from the working tree whether
-                // Cargo has anything to check.
-                let cargo_check = tools.join("writer-cargo-check.sh");
-                fs::write(&cargo_check, crate::writer::fill::CARGO_CHECK)?;
-                fs::set_permissions(cargo_check, fs::Permissions::from_mode(0o755))?;
-            }
             if let Some(transport) = remote {
                 // The forwarder holds no key, so the unit may read and run it.
                 let forwarder = tools.join(transport::FORWARDER_NAME);
@@ -3649,13 +3239,8 @@ impl Sandbox {
         if let Some(remote) = remote {
             let directory = runtime.0.join("gateway");
             let job = id.to_string();
-            let (role, account) = if writer {
-                (transport::Role::Fill, WRITER_USER)
-            } else {
-                (transport::Role::Job(&job), USER)
-            };
-            let sockets = remote.open(&directory, role).and_then(|sockets| {
-                grant_sockets(&sockets.paths(), account)?;
+            let sockets = remote.open(&directory, &job).and_then(|sockets| {
+                grant_sockets(&sockets.paths(), USER)?;
                 Ok(sockets)
             });
             // Connecting needs write access to the socket file. Only this
@@ -3704,9 +3289,6 @@ impl Sandbox {
                     .write(true)
                     .open(&path)?;
                 grant_paths.push(path.clone());
-                if writer {
-                    writer_grants.push(path.clone());
-                }
                 let slot_destination = Path::new("/motor-slots").join(name);
                 read_write.push(bind(&path, &slot_destination)?);
                 mount_destinations.push(slot_destination);
@@ -3747,41 +3329,11 @@ impl Sandbox {
         }
         self::grant_paths(&grant_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
         prepare_job_checkout_root(workspace)?;
-        if !writer {
-            target::restrict_directories(target, target_uid, target_repaired)?;
-        }
-        if let Some(account) = writer_account {
-            prepare_writer_trees(&[workspace, target, &host_home, &tmp], account)?;
-            if job_tree.fixed.is_some() {
-                // Publication's stat-only source check cannot repair metadata
-                // after the fill. Grant the runner read/search now, before the
-                // launch reference time; build output and private home stay private.
-                let acl = format!("u:{}:r-X", unsafe { libc::geteuid() });
-                checked(
-                    crate::privilege::command("/usr/bin/setfacl")
-                        .args(["-R", "-P", "-m", &acl, "--"])
-                        .arg(workspace),
-                )?;
-            }
-            for name in &output_names {
-                writer_grants.push(output.join(name));
-            }
-            checked(
-                crate::privilege::command("/usr/bin/setfacl")
-                    .args(["-m", &format!("u:{WRITER_USER}:rw"), "--"])
-                    .args(writer_grants),
-            )?;
-        }
+        target::restrict_directories(target, target_uid, target_repaired)?;
         Ok(Self {
             // Caller IDs can repeat across instances, so their units need fresh
-            // identities. Enabled fills already have runner-minted, single-launch
-            // IDs; keeping that identity lets recovery prove a staging fill stopped
-            // even if the daemon crashed before saving its process record.
-            id: if writer && job_tree.fixed.is_some() {
-                id
-            } else {
-                Uuid::now_v7()
-            },
+            // identities.
+            id: Uuid::now_v7(),
             root,
             home,
             cargo,
@@ -3798,9 +3350,6 @@ impl Sandbox {
             #[cfg(test)]
             memory_floor_gib: None,
             slice_budget: std::sync::Mutex::new(None),
-            user: if writer { WRITER_USER } else { USER },
-            writer,
-            writer_runtime_limit: crate::engine::DEFAULT_WRITER_RUNTIME_LIMIT,
             network: false,
             tenant_vm: false,
             private_pids: true,
@@ -3837,11 +3386,6 @@ impl Sandbox {
         self.cache_generation
             .as_deref()
             .map(|generation| (generation, self.cache_forwarders.as_slice()))
-    }
-
-    pub(crate) fn with_writer_runtime_limit(mut self, limit: Duration) -> Self {
-        self.writer_runtime_limit = limit;
-        self
     }
 
     /// See [`Sandbox::retain_failed`].
@@ -3987,9 +3531,6 @@ impl Sandbox {
             parent_umask: 0o022,
             memory_floor_gib: None,
             slice_budget: std::sync::Mutex::new(None),
-            user: USER,
-            writer: false,
-            writer_runtime_limit: crate::engine::DEFAULT_WRITER_RUNTIME_LIMIT,
         };
         let command = sandbox.command("true", scratch, env, false, &[], 2)?;
         Ok(command.get_args().map(|arg| arg.to_owned()).collect())
@@ -4024,12 +3565,6 @@ impl Sandbox {
         cpus: &[u32],
         resources: crate::backend::JobResources,
     ) -> io::Result<Command> {
-        if self.boat_profile && self.writer {
-            return Err(io::Error::other(
-                "Boat jobs cannot use dependency writer units",
-            ));
-        }
-        let user = self.user;
         let pid_init = if self.uses_pid_init() {
             Some(self.pid_init.as_ref().ok_or_else(|| {
                 io::Error::other(
@@ -4052,14 +3587,10 @@ impl Sandbox {
         // so an exit file cannot be created or replaced by rename here. A normal
         // exit overwrites a preallocated block without truncation; if the shell is killed mid-write, the failed
         // unit retains its status for the engine's systemd fallback to read.
-        let shell = if durable && self.writer {
-            "IFS= read -r -n 1 || exit 125; umask 022; /bin/bash /motor-tools/writer-cargo-check.sh >/motor-output/stdout 2>/motor-output/stderr; code=$?; if test \"$code\" = 0; then /bin/bash -c \"$1\" </dev/null >>/motor-output/stdout 2>>/motor-output/stderr; code=$?; fi; sccache --show-stats --stats-format=json >/motor-output/cache-stats 2>>/motor-output/stderr || true; printf '%s\\n' \"$code\" 1<>/motor-output/exit; exit \"$code\""
-        } else if durable && cached {
+        let shell = if durable && cached {
             "IFS= read -r -n 1 || exit 125; umask 022; /bin/bash -c \"$1\" </dev/null >/motor-output/stdout 2>/motor-output/stderr; code=$?; sccache --show-stats --stats-format=json >/motor-output/cache-stats 2>/dev/null || true; printf '%s\\n' \"$code\" 1<>/motor-output/exit; exit \"$code\""
         } else if durable {
             "IFS= read -r -n 1 || exit 125; umask 022; /bin/bash -c \"$1\" </dev/null >/motor-output/stdout 2>/motor-output/stderr; code=$?; printf '%s\\n' \"$code\" 1<>/motor-output/exit; exit \"$code\""
-        } else if self.writer {
-            "IFS= read -r -n 1 || exit 125; umask 022; /bin/bash /motor-tools/writer-cargo-check.sh || exit $?; exec /bin/bash -c \"$1\" </dev/null"
         } else {
             "IFS= read -r -n 1 || exit 125; umask 022; exec /bin/bash -c \"$1\" </dev/null"
         };
@@ -4102,17 +3633,8 @@ impl Sandbox {
         .arg(format!("--unit={}", unit(self.id)));
         cmd.args(crate::systemd::JOB_MEMORY_PROPERTIES);
         // Repository builds need more than systemd's 1024 soft default; keep
-        // its existing hard ceiling, including for cache fills that build code.
+        // its existing hard ceiling.
         cmd.arg("--property=LimitNOFILE=65536:524288");
-        if self.writer {
-            if self.writer_runtime_limit.is_zero() {
-                return Err(io::Error::other("writer runtime limit must be positive"));
-            }
-            cmd.arg(format!(
-                "--property=RuntimeMaxSec={}ms",
-                self.writer_runtime_limit.as_millis()
-            ));
-        }
         if self.tenant_vm {
             cmd.args(tenant_unit_properties());
         }
@@ -4193,12 +3715,9 @@ impl Sandbox {
         let memory_max = crate::backend::memory_max(resources.vcpus, self.memory_floor_gib);
         #[cfg(not(test))]
         let memory_max = crate::backend::memory_max(resources.vcpus);
-        // Writers need their own build-memory floor regardless of the job
-        // that triggered them. Only ordinary tenant jobs use a host-verified
-        // cap; all limits still pass through the slice clamp below.
-        let memory_max = if self.writer {
-            crate::backend::writer_memory_max(resources.vcpus)
-        } else if self.tenant_vm && !self.boat_profile {
+        // Only tenant jobs use a host-verified cap; all limits still pass
+        // through the slice clamp below.
+        let memory_max = if self.tenant_vm && !self.boat_profile {
             resources
                 .memory_mib
                 .map(|mib| mib.saturating_mul(1 << 20))
@@ -4229,8 +3748,8 @@ impl Sandbox {
         // The PID namespace init must start as root. It drops to the same
         // identity itself, from the job account's numeric ids.
         if pid_init.is_none() {
-            cmd.arg(format!("--property=User={user}"))
-                .arg(format!("--property=Group={user}"));
+            cmd.arg(format!("--property=User={USER}"))
+                .arg(format!("--property=Group={USER}"));
         }
         for property in [
             "NoNewPrivileges=yes",
@@ -4297,8 +3816,8 @@ impl Sandbox {
             ("HOME", self.home.to_string_lossy().into_owned()),
             ("CARGO_HOME", self.cargo.to_string_lossy().into_owned()),
             ("RUSTUP_HOME", self.rustup.to_string_lossy().into_owned()),
-            ("USER", user.into()),
-            ("LOGNAME", user.into()),
+            ("USER", USER.into()),
+            ("LOGNAME", USER.into()),
             ("SHELL", "/bin/bash".into()),
             // Override inherited/caller paths even if a client bypasses the
             // engine's allowlist. All temp-directory conventions use job scratch.
@@ -4323,7 +3842,7 @@ impl Sandbox {
         // one-byte release switches the command's stdin to /dev/null so the
         // still-open gate writer cannot block ordinary input reads.
         // Cancellation cannot precede creation of an untracked privileged job.
-        let wrapper = ["/bin/bash", "-c", &*shell, user, command];
+        let wrapper = ["/bin/bash", "-c", &*shell, USER, command];
         match pid_init {
             Some(identity) => cmd.args(pid_init::exec_start(identity, &wrapper)),
             None => cmd.args(wrapper),
@@ -4357,17 +3876,15 @@ impl Sandbox {
         resources: crate::backend::JobResources,
         sources: crate::source_seal::Sources<'_>,
     ) -> io::Result<platform::Launch> {
-        let sealed = sources.seal(self.id, self.writer, &self.prepared_javascript_directories)?;
+        let sealed = sources.seal(self.id, &self.prepared_javascript_directories)?;
         let launched = self.launch_inner(command, cwd, env, true, cpus, resources);
         if launched.is_err() {
-            if let Some(seal) = sealed {
-                discard_unstarted(self.id);
-                if let Err(cleanup) = seal.failed_launch() {
-                    return Err(io::Error::other(format!(
-                        "{}; source unseal: {cleanup}",
-                        launched.err().unwrap()
-                    )));
-                }
+            discard_unstarted(self.id);
+            if let Err(cleanup) = sealed.failed_launch() {
+                return Err(io::Error::other(format!(
+                    "{}; source unseal: {cleanup}",
+                    launched.err().unwrap()
+                )));
             }
         }
         launched
@@ -4526,7 +4043,7 @@ impl Sandbox {
 mod tests;
 
 #[cfg(test)]
-mod seed_time_tests {
+mod javascript_time_tests {
     use super::*;
     use std::{
         os::unix::fs::symlink,
@@ -4544,7 +4061,7 @@ mod seed_time_tests {
 
     #[test]
     fn javascript_preparation_raises_each_tracked_parent_of_recreated_modules() {
-        let scratch = cortexkit_test_support::ScratchDir::new("javascript-seed-times");
+        let scratch = cortexkit_test_support::ScratchDir::new("javascript-module-times");
         let root = scratch.join("repo");
         let tools_dir = scratch.join("tools");
         fs::create_dir(&root).unwrap();
@@ -4602,17 +4119,15 @@ pub(crate) fn compile_cache_mounts(
     state: &Path,
     workspace: &Path,
     target: &Path,
-    writer: bool,
     shared_compile_cache: bool,
     read_only: &mut Vec<String>,
     read_write: &mut Vec<String>,
     destinations: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
-    if !writer && !workspace.join("Cargo.toml").is_file() {
+    if !workspace.join("Cargo.toml").is_file() {
         return Ok(());
     }
-    // Rust jobs and warm-build commands use this fixed CARGO_TARGET_DIR, even
-    // when a warm checkout has no Cargo.toml. Bind their own target folder
+    // Rust jobs use this fixed CARGO_TARGET_DIR. Bind their own target folder
     // whether or not the runner has a shared compile cache.
     read_write.push(bind(target, Path::new(crate::compile_cache::TARGET))?);
     destinations.push(PathBuf::from(crate::compile_cache::TARGET));
@@ -4622,14 +4137,10 @@ pub(crate) fn compile_cache_mounts(
     // Eviction may remove this root between setup and unit launch. An
     // optional bind lets the job start and compile misses locally.
     let cache = state.join("sccache/fleet");
-    if writer {
-        read_write.push(bind(&cache, Path::new(crate::compile_cache::CACHE))?);
-    } else {
-        read_only.push(format!(
-            "-{}",
-            bind(&cache, Path::new(crate::compile_cache::CACHE))?
-        ));
-    }
+    read_only.push(format!(
+        "-{}",
+        bind(&cache, Path::new(crate::compile_cache::CACHE))?
+    ));
     destinations.push(PathBuf::from(crate::compile_cache::CACHE));
     Ok(())
 }
@@ -4698,7 +4209,7 @@ const SYSTEM_READ_PATHS: [&str; 13] = [
 ];
 
 /// Runner-owned mounts, independent of workspace, target-folder and sibling
-/// binds. Admission reserves destinations across all job and writer variants,
+/// binds. Admission reserves destinations across all job variants,
 /// including optional tools and compile-cache mounts, not their host sources.
 struct RunnerBindPlan {
     read_only: Vec<(PathBuf, PathBuf)>,
@@ -4767,7 +4278,7 @@ pub(crate) fn reserved_destinations(config: &crate::Config) -> Vec<PathBuf> {
     destinations
 }
 
-/// Host sources shared by job, writer and snapshot-helper sandboxes.
+/// Host sources shared by job and snapshot-helper sandboxes.
 pub(crate) fn reserved_bind_sources(config: &crate::Config) -> Vec<PathBuf> {
     let mut sources: Vec<_> = SYSTEM_READ_PATHS.into_iter().map(PathBuf::from).collect();
     if let Ok(cargo) = config.cargo_home() {

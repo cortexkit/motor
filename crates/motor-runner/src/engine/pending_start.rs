@@ -12,7 +12,6 @@ pub(super) struct PendingStart {
     pub(super) runner: Runner,
     pub(super) id: Uuid,
     pub(super) workspace: String,
-    pub(super) base: bool,
     /// The job as dispatch found it and the workspace's rotation before
     /// `start`. `None` once settled.
     pub(super) undo: Option<(Job, Option<u64>)>,
@@ -21,8 +20,7 @@ pub(super) struct PendingStart {
 impl PendingStart {
     /// Undo the dispatch: release the reservation and put the job back in
     /// the queue with its CPUs, setup time and workspace rotation as they
-    /// were and its queue clock running again, giving back the writer slot
-    /// of a warm build.
+    /// were and its queue clock running again.
     /// `reason` is why the start failed. The job is not dispatched again
     /// before a delay that doubles with each consecutive failure, up to
     /// `START_RETRY_MAX_MS` (see `StartRetry`), so a failure that persists (a full disk, say) does not
@@ -38,13 +36,6 @@ impl PendingStart {
             Some(previous) => inner.rotation.insert(self.workspace.clone(), previous),
             None => inner.rotation.remove(&self.workspace),
         };
-        if self.base {
-            if inner.writer == Some(self.id) {
-                inner.writer = None;
-            }
-            #[cfg(target_os = "linux")]
-            inner.cache_fills.remove(&self.id);
-        }
         // `start` stopped the queue-wait clock, which this job shares with
         // its copies, keeping the wait accrued until then. It runs again
         // from now: the failed attempt's setup time is not queue wait.
@@ -109,12 +100,7 @@ impl Drop for PendingStart {
         inner.starting.remove(&self.id);
         inner.setups.remove(&self.id);
         inner.reserved.remove(&self.workspace);
-        let request = self.undo.take().and_then(|(job, _)| job.request);
-        if let (true, Some(request)) = (self.base, request) {
-            if let Err(error) = runner.finish_base(&mut inner, &request, false, None) {
-                tracing::error!(job_id = %self.id, %error, "warm build bookkeeping failed");
-            }
-        }
+        self.undo = None;
     }
 }
 

@@ -418,7 +418,7 @@ fn collection_root(
         .text();
     if let Some(config) = config.filter(|config| !config.caller_roots.is_empty()) {
         let host =
-            crate::caller_path::authorize(config, caller, false).map_err(|_| Cause::Escape)?;
+            crate::caller_path::authorize(config, caller).map_err(|_| Cause::Escape)?;
         if crate::caller_path::mapped_root(config, caller).is_some() {
             return open_mapped_directory(&host).map(|file| (file, PathBuf::from(caller)));
         }

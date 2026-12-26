@@ -902,7 +902,7 @@ pub(crate) const HELD_REFS: &str = "refs/held/";
 /// `refs/seeds/<commit>`. No job, workspace or catalog record mentions a seeded
 /// repository, so a snapshot or tip ref would be pruned at the first startup;
 /// ref pruning does not look at this namespace. Only `Trees::have` reads it. It
-/// is not a default-branch tip and never causes a warm build, and it goes away
+/// is not a default-branch tip, and it goes away
 /// when the unused mirror itself is retired.
 #[cfg(unix)]
 pub(crate) const SEED_REFS: &str = "refs/seeds/";
@@ -1109,124 +1109,6 @@ pub(crate) fn record_siblings(catalog: &mut Catalog, siblings: &[SiblingSnapshot
         catalog
             .sibling_commits
             .insert(paths::sibling(s).caller.text().clone(), s.commit.clone());
-    }
-}
-
-/// The warm build for `commit` of a repository, read from the root
-/// `Cargo.toml` in its tree. A repository declares its own commands as
-///
-/// ```toml
-/// [workspace.metadata.motor]
-/// warm-commands = ["cargo nextest run --workspace --no-run"]
-/// ```
-///
-/// (or under `[package.metadata.motor]` for a single-package repository), and
-/// they run in order. A Cargo project that declares nothing builds every
-/// target of its whole workspace, and a tree with no root `Cargo.toml` has
-/// nothing to warm from Cargo. The runner never assumes a particular
-/// repository's package names.
-#[cfg(test)]
-pub(crate) fn warm_command(mirror: &Path, commit: &str) -> String {
-    warm_plan(mirror, commit).0
-}
-
-/// Keep whether the command was explicitly requested, even when it equals the
-/// default: a requested command must run rather than take a no-dependency shortcut.
-///
-/// A tree with no root `Cargo.toml` has no Cargo fill, so whatever its
-/// `.motor/cache.toml` declares is the whole warm plan. Its steps are
-/// explicit for the same reason, and a tree that declares nothing still runs
-/// `true`.
-///
-/// The one command a fill runs is the plan's steps joined with `&&`, which is
-/// what [`warm_steps`] returns separately for a caller that keeps the steps.
-#[cfg(test)]
-pub(crate) fn warm_plan(mirror: &Path, commit: &str) -> (String, bool) {
-    let (steps, explicit) = warm_steps(mirror, commit);
-    (steps.join(" && "), explicit)
-}
-
-/// The warm build as the ordered steps a fill runs, together with whether any
-/// of them was explicitly requested.
-///
-/// A Cargo tree warms with Cargo's own command, then with whatever
-/// `.motor/cache.toml` declares. A tree with no root `Cargo.toml` has no Cargo
-/// command and warms from its declaration alone. Steps run in this order in one
-/// shell, so a failing declared step fails the fill. Cargo trees finish with a
-/// best-effort clippy pass that does not change the warm build's result.
-pub(crate) fn warm_steps(mirror: &Path, commit: &str) -> (Vec<String>, bool) {
-    let declared: Vec<String> = crate::writer::declaration::read(mirror, commit)
-        .ok()
-        .flatten()
-        .map(|declaration| {
-            declaration
-                .fills
-                .iter()
-                .map(crate::writer::declaration::Step::command)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut steps = Vec::new();
-    let mut explicit = false;
-    let manifest = git(mirror, &["show", &format!("{commit}:Cargo.toml")]).ok();
-    if let Some(manifest) = &manifest {
-        let (command, requested) = manifest_warm_plan(manifest, commit);
-        steps.push(command);
-        explicit = requested;
-    }
-    // Declared steps follow the Cargo warm command in the same fill, so a Cargo
-    // tree that also declares a ccache step runs both. A tree with neither
-    // warms with `true`, as it did before declarations existed.
-    steps.extend(declared.iter().cloned());
-    explicit |= !declared.is_empty();
-    if manifest.is_some() {
-        // Clippy checks dependencies with --emit=metadata, so its jobs read
-        // check-mode dependency cache keys, not the compiled-artifact keys a
-        // normal build writes. Warm both in the same fill, but keep lint/compile
-        // failures from failing a successful warm build or changing its refill
-        // schedule. An operator's base_commands override replaces this derived
-        // plan, including the clippy pass.
-        let clippy = concat!(
-            "(clippy_status=0; cargo clippy --workspace --all-targets || clippy_status=$?; ",
-            "printf 'cargo clippy warm-up exited with status %s\\n' \"$clippy_status\"; exit 0)"
-        );
-        steps.push(clippy.to_string());
-    }
-    if steps.is_empty() {
-        steps.push("true".to_string());
-    }
-    (steps, explicit)
-}
-
-fn manifest_warm_plan(manifest: &str, commit: &str) -> (String, bool) {
-    const DEFAULT: &str = "cargo build --workspace --all-targets";
-    let table = match manifest.parse::<toml::Table>() {
-        Ok(table) => table,
-        Err(error) => {
-            tracing::warn!(%commit, %error, "unreadable Cargo.toml; warming the whole workspace");
-            return (DEFAULT.to_string(), false);
-        }
-    };
-    let declared = ["workspace", "package"].iter().find_map(|section| {
-        table
-            .get(*section)?
-            .get("metadata")?
-            .get("motor")?
-            .get("warm-commands")
-    });
-    let Some(declared) = declared else {
-        return (DEFAULT.to_string(), false);
-    };
-    let commands: Option<Vec<&str>> = declared
-        .as_array()
-        .map(|a| a.iter().map(|c| c.as_str()).collect::<Option<_>>())
-        .unwrap_or(None);
-    match commands {
-        Some(commands) if !commands.is_empty() => (commands.join(" && "), true),
-        _ => {
-            tracing::warn!(%commit, "warm-commands is not a list of strings; warming the whole workspace");
-            (DEFAULT.to_string(), false)
-        }
     }
 }
 

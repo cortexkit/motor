@@ -4,8 +4,8 @@
 //! that repository's history. A mirror no job has used for 30 days is
 //! deleted, together with everything derived from that one repository that
 //! would otherwise keep the mirror (or the repository's code) alive: its Head
-//! workspaces, its sibling checkout, its sibling snapshots, its warm-build
-//! record and fill checkout, and its JavaScript install and manager caches.
+//! workspaces, its sibling checkout, its sibling snapshots, and its
+//! JavaScript install and manager caches.
 //! Shared caches not keyed to one repository (the Cargo registry, the
 //! compile cache) are not touched.
 use super::*;
@@ -33,7 +33,7 @@ impl Runner {
     /// the catalog) up to date for the rest.
     ///
     /// Use is read from the dependents' own timestamps (job acceptance and
-    /// finish, workspace use, transfer finish, warm-build finish). Only work
+    /// finish, workspace use, transfer finish). Only work
     /// in flight right now (a prepare, a workspace setup, an admission) counts
     /// as use at the current time, and none of it survives a restart, so a
     /// restart neither resets the clock nor counts as use. A mirror first seen
@@ -125,7 +125,7 @@ impl Runner {
         };
         // A retained job (finished within the 24-hour retention, or still
         // queued, fetching or running) may still read the mirror: a rerun,
-        // a Windows staging copy, a warm build or a checkout of its siblings.
+        // a Windows staging copy or a checkout of its siblings.
         for job in inner.jobs.values() {
             let Some(request) = &job.request else {
                 continue;
@@ -205,21 +205,6 @@ impl Runner {
             {
                 touch(&repository, now, Some("admission"));
             }
-        }
-        for checkout in inner.catalog.legacy_checkouts.values() {
-            touch(&checkout.repository, 0, Some("legacy checkout"));
-        }
-        // A warm-build record retires with its repository unless a fill is
-        // running; its unfinished base job is a retained job above.
-        for (root, record) in crate::caller_path::entries(&inner.catalog.repositories)
-            .map(|(path, record)| (path.caller.text(), record))
-        {
-            let building = record.result.as_ref() == Some(&RebuildResult::Building);
-            touch(
-                root,
-                record.finished_ms.unwrap_or(0),
-                building.then_some("warm-build fill"),
-            );
         }
         // A sibling checkout lives at its repository's own path and borrows
         // that repository's mirror objects; it retires with the repository.
@@ -306,31 +291,6 @@ impl Runner {
                     &mut removed,
                 )?;
                 inner.catalog.sibling_commits.remove(repository);
-            }
-            if let Some(record) = inner.catalog.repositories.get(repository) {
-                // The warm build's own checkout, derived as `queue_base` does.
-                if let Some(parent) = record.desired.as_ref().and_then(|d| {
-                    crate::caller_path::host_path(
-                        &self.core.config,
-                        crate::caller_path::base(d).caller.text(),
-                    )
-                    .parent()
-                    .map(Path::to_path_buf)
-                }) {
-                    let checkout = parent.join(format!(
-                        ".motor-base-{}-{}",
-                        self.core.config.instance,
-                        workspace::name(repository)
-                    ));
-                    self.discard_dependent(
-                        crate::caller_path::host(&checkout),
-                        "warm-build checkout",
-                        &mut discarded,
-                        &mut removed,
-                    )?;
-                }
-                inner.catalog.repositories.remove(repository);
-                removed.push(format!("warm-build record {repository}"));
             }
         }
         for kind in ["js-installs", "js-manager-caches"] {

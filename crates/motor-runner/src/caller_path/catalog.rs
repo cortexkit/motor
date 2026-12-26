@@ -15,8 +15,6 @@ pub(crate) struct Entry<T> {
 #[serde(default)]
 pub(crate) struct CallerCatalog {
     pub workspaces: BTreeMap<String, Entry<Workspace>>,
-    pub repositories: BTreeMap<String, Entry<Repository>>,
-    pub legacy_checkouts: BTreeMap<String, Entry<LegacyCheckout>>,
     pub sibling_commits: BTreeMap<String, Entry<String>>,
     pub transferred: BTreeMap<Uuid, Entry<RetainedTransfer>>,
 }
@@ -26,8 +24,6 @@ impl CallerCatalog {
         self.workspaces
             .values()
             .flat_map(|e| &e.mappings)
-            .chain(self.repositories.values().flat_map(|e| &e.mappings))
-            .chain(self.legacy_checkouts.values().flat_map(|e| &e.mappings))
             .chain(self.sibling_commits.values().flat_map(|e| &e.mappings))
             .chain(self.transferred.values().flat_map(|e| &e.mappings))
             .cloned()
@@ -35,8 +31,6 @@ impl CallerCatalog {
     }
     fn is_empty(&self) -> bool {
         self.workspaces.is_empty()
-            && self.repositories.is_empty()
-            && self.legacy_checkouts.is_empty()
             && self.sibling_commits.is_empty()
             && self.transferred.is_empty()
     }
@@ -90,21 +84,6 @@ impl Split {
                         ),
                 )
             }),
-            repositories: partition(&mut identity.repositories, |key, record| {
-                let mut paths = vec![key.as_str()];
-                if let Some(base) = &record.desired {
-                    paths.push(&base.workspace);
-                    paths.extend(
-                        base.siblings
-                            .iter()
-                            .map(|s| super::sibling(s).caller.text().as_str()),
-                    );
-                }
-                mappings(roots, paths)
-            }),
-            legacy_checkouts: partition(&mut identity.legacy_checkouts, |key, record| {
-                mappings(roots, [key.as_str(), record.repository.as_str()])
-            }),
             sibling_commits: partition(&mut identity.sibling_commits, |key, _| {
                 mappings(roots, [key.as_str()])
             }),
@@ -143,8 +122,6 @@ impl Split {
                 catalog.workspaces.insert(key.clone(), entry.record.clone());
             }
         }
-        merge(&mut catalog.repositories, &self.caller.repositories);
-        merge(&mut catalog.legacy_checkouts, &self.caller.legacy_checkouts);
         merge(&mut catalog.sibling_commits, &self.caller.sibling_commits);
         merge(&mut catalog.transferred, &self.caller.transferred);
         catalog
@@ -170,14 +147,6 @@ impl Split {
             let mut additions = self.clone();
             union(&mut additions.identity.workspaces, old.identity.workspaces);
             union(
-                &mut additions.identity.repositories,
-                old.identity.repositories,
-            );
-            union(
-                &mut additions.identity.legacy_checkouts,
-                old.identity.legacy_checkouts,
-            );
-            union(
                 &mut additions.identity.sibling_commits,
                 old.identity.sibling_commits,
             );
@@ -186,11 +155,6 @@ impl Split {
                 old.identity.transferred,
             );
             union(&mut additions.caller.workspaces, old.caller.workspaces);
-            union(&mut additions.caller.repositories, old.caller.repositories);
-            union(
-                &mut additions.caller.legacy_checkouts,
-                old.caller.legacy_checkouts,
-            );
             union(
                 &mut additions.caller.sibling_commits,
                 old.caller.sibling_commits,

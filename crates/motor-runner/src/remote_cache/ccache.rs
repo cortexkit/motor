@@ -5,24 +5,21 @@
 //! `remote_only` and `CCACHE_RECACHE`; no shared local ccache tier is used.
 //!
 //! Activation is explicit: a repository invokes `ccache cc` / `ccache c++` in
-//! its build and declares trusted fill commands in `.motor/cache.toml` with
-//! `tool = "ccache"`. The generic fill planner hashes the declaration, matched
-//! descriptor inputs and compiler/tool versions and refills on their change.
+//! its build.
 //! We do not set CC, CXX, a compiler masquerade directory or a prefix command:
 //! cc-rs compiles already routed through sccache must not be wrapped again.
 //!
-//! `base_dir` is the unit's checkout root, not the fill's host path. Commands
-//! must use relative source/include paths and, for debug builds, matching
-//! `-fdebug-prefix-map=$PWD=.` flags in fill and reader. Disabling `hash_dir`
-//! then permits hits across their different checkout paths without embedding
-//! the fill directory in debug information. `compiler_check=content` avoids
+//! `base_dir` is the unit's checkout root. Commands must use relative
+//! source/include paths and, for debug builds, the same
+//! `-fdebug-prefix-map=$PWD=.` flags. Disabling `hash_dir` then permits hits
+//! across different checkout paths without embedding the folder of the first
+//! compile in debug information. `compiler_check=content` avoids
 //! relying on installation mtimes; different native compilers miss cleanly.
 //!
 //! Counter names below are from this release's `--print-stats`, not the
-//! human-readable `--show-stats`. Remote errors and timeouts veto publication
-//! even when no PUT reached the gateway. Qualification requires a reader run
-//! with remote hits > 0 and both failure counters = 0; local hits do not satisfy
-//! that check. Ordinary cold readers may miss and compile normally.
+//! human-readable `--show-stats`. Local hits do not prove remote reads:
+//! qualification requires remote hits > 0 and both failure counters = 0.
+//! Ordinary cold readers may miss and compile normally.
 use std::collections::BTreeMap;
 use std::io;
 
@@ -57,33 +54,26 @@ pub(crate) fn installed(role: HostRole) -> bool {
 
 pub(crate) fn environment(
     forwarder: &Forwarder,
-    fill: bool,
     workspace: &str,
 ) -> BTreeMap<String, String> {
-    let remote = if fill {
-        forwarder.url()
-    } else {
-        format!("{}|read-only", forwarder.url())
-    };
-    let mut env = BTreeMap::from([
-        ("CCACHE_REMOTE_STORAGE".into(), remote),
+    BTreeMap::from([
+        (
+            "CCACHE_REMOTE_STORAGE".into(),
+            format!("{}|read-only", forwarder.url()),
+        ),
         ("CCACHE_REMOTE_ONLY".into(), "true".into()),
-        // /tmp is a fresh private bind mount for each job and each fill.
+        // /tmp is a fresh private bind mount for each job.
         ("CCACHE_DIR".into(), "/tmp/motor-ccache".into()),
         // Ignore both host configuration and repository-supplied ccache.conf.
         ("CCACHE_CONFIGPATH".into(), "/dev/null".into()),
         ("CCACHE_COMPILERCHECK".into(), "content".into()),
         ("CCACHE_NOHASHDIR".into(), "true".into()),
         ("CCACHE_BASEDIR".into(), workspace.into()),
-    ]);
-    if fill {
-        env.insert("CCACHE_RECACHE".into(), "true".into());
-    }
-    env
+    ])
 }
 
 /// Parse machine statistics strictly: missing, duplicated or malformed remote
-/// counters cannot turn an incomplete statistics file into a publication.
+/// counters cannot turn an incomplete statistics file into job totals.
 pub(crate) fn statistics(bytes: &[u8]) -> io::Result<BTreeMap<String, u64>> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| io::Error::other("ccache statistics are not text"))?;

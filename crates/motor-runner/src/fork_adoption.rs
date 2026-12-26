@@ -210,7 +210,6 @@ pub(crate) fn move_checkout(
     roots: &Path,
     source: &Path,
     destination: &Path,
-    repair: impl FnOnce() -> io::Result<()>,
     commit: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), MoveError> {
     let device = fs::symlink_metadata(roots)?.dev();
@@ -218,7 +217,6 @@ pub(crate) fn move_checkout(
     components(roots, destination, device)?;
     directory(source, device)?;
     empty_chain(destination, device, Some(source))?;
-    repair()?;
     let staging = roots.join(format!(".adopt-{}", uuid::Uuid::now_v7()));
     fs::rename(source, &staging)?;
     let mut removed = Vec::new();
@@ -286,7 +284,7 @@ mod tests {
     use cortexkit_test_support::ScratchDir;
 
     fn move_to(roots: &Path, source: &Path, destination: &Path) -> Result<(), MoveError> {
-        move_checkout(roots, source, destination, || Ok(()), || Ok(()))
+        move_checkout(roots, source, destination, || Ok(()))
     }
 
     #[test]
@@ -390,19 +388,7 @@ mod tests {
         fs::create_dir(&source).unwrap();
         fs::create_dir_all(destination.join("one")).unwrap();
         fs::create_dir_all(destination.join("two")).unwrap();
-        let repaired = std::cell::Cell::new(false);
-        assert!(move_checkout(
-            &roots,
-            &source,
-            &destination,
-            || {
-                repaired.set(true);
-                Ok(())
-            },
-            || Ok(())
-        )
-        .is_err());
-        assert!(!repaired.get());
+        assert!(move_checkout(&roots, &source, &destination, || Ok(())).is_err());
         assert!(source.is_dir());
         assert!(destination.join("one").is_dir());
         assert!(destination.join("two").is_dir());
@@ -427,7 +413,6 @@ mod tests {
                 &roots,
                 &source,
                 &destination,
-                || Ok(()),
                 || Err(refusal("catalog persistence failed")),
             )
             .unwrap_err();
@@ -460,7 +445,6 @@ mod tests {
             &roots,
             &source,
             &destination,
-            || Ok(()),
             || Err(refusal("catalog full")),
         )
         .unwrap_err();

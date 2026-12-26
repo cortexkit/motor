@@ -2,7 +2,10 @@
 
 use motor_protocol::{RemoteCacheTotals, Uuid};
 use serde_json::Value;
-use std::path::Path;
+use std::{io, path::Path};
+
+/// The biggest statistics file the runner reads back from a sandbox.
+const MAX_STATISTICS_BYTES: u64 = 64 * 1024;
 
 /// Read only bounded, no-follow output files. Missing or incomplete statistics
 /// (for example after a killed shell) must not change the job's outcome.
@@ -11,10 +14,12 @@ pub(crate) fn read(
     id: Uuid,
     puts: super::gateway::JobPutTotals,
 ) -> Option<RemoteCacheTotals> {
-    let sccache = crate::writer::fill::statistics(state, id)
+    let sccache = read_output(state, id, "cache-stats")
         .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|value| sccache(&value));
-    let ccache = crate::writer::fill::ccache_statistics(state, id)
+    let ccache = read_output(state, id, super::ccache::STATS_FILE)
+        .and_then(|bytes| super::ccache::statistics(&bytes))
         .ok()
         .and_then(|stats| {
             Some(RemoteCacheTotals {
@@ -40,6 +45,31 @@ pub(crate) fn read(
     totals.puts_refused = puts.refused;
     totals.put_bytes_accepted = puts.accepted_bytes;
     (totals != RemoteCacheTotals::default()).then_some(totals)
+}
+
+/// A statistics file a compiler server left in the job's output directory.
+pub(crate) fn read_output(state: &Path, id: Uuid, name: &str) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let path = state
+        .join("sandboxes")
+        .join(id.to_string())
+        .join("output")
+        .join(name);
+    let file = crate::filesystem::read_nofollow(&path)
+        .map_err(|e| io::Error::other(format!("cannot read {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATISTICS_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(io::Error::other(format!(
+            "empty statistics file: {}",
+            path.display()
+        )));
+    }
+    if bytes.len() as u64 > MAX_STATISTICS_BYTES {
+        return Err(io::Error::other("statistics exceed 64 KiB"));
+    }
+    Ok(bytes)
 }
 
 fn sccache(value: &Value) -> Option<RemoteCacheTotals> {

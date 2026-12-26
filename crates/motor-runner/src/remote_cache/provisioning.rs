@@ -7,10 +7,10 @@
 //! `generation`. They live in `cache-provisioning/` under the runner's state
 //! directory (created 0700 by the runner), or in `/run/motor/cache/` on Boat.
 //! The build server always has a `write-key`; a tenant VM has one only when
-//! its tenant fills its own cache, and Boat never has one.
+//! its jobs may write the cache, and Boat never has one.
 //! Every file must be a regular file owned by the runner's account; a key file
-//! must be readable by that account alone, so the job account (`motor-job`) and
-//! the fill account (`motor-cache`) cannot open it.
+//! must be readable by that account alone, so the job account (`motor-job`)
+//! cannot open it.
 //!
 //! A generation is the config plus every key file the host expects, all with
 //! one `generation` value. A new generation becomes active only when the whole
@@ -55,11 +55,11 @@ pub(crate) const WATCH_POLL: Duration = Duration::from_secs(1);
 /// The host type decides where the files live and which keys it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostRole {
-    /// Holds the read-only key for jobs and the read-write key for fills.
+    /// Holds the read-only key for jobs and a read-write key.
     BuildServer,
     /// Holds the read-only key, and may also hold a read-write key for its
-    /// own fills. The store policy confines that key to this tenant's prefix.
-    /// Without it the tenant never fills, but its jobs still read the cache.
+    /// jobs' writes. The store policy confines that key to this tenant's
+    /// prefix. Without it the tenant's jobs only read the cache.
     TenantVm,
     /// Holds only the read-only key, delivered by CLOUD's broker.
     Boat,
@@ -98,7 +98,8 @@ impl HostRole {
 pub(crate) enum KeyRole {
     /// The read-only store user, used by the gateway's read endpoint.
     Read,
-    /// The read-write store user, used only by the write endpoint for fills.
+    /// The read-write store user, used for a granted job's create-only writes
+    /// and by the operator's probe.
     Write,
 }
 
@@ -433,7 +434,7 @@ fn parse_config(bytes: &[u8]) -> Result<ConfigFile, String> {
     }
     let endpoint = url::Url::parse(&config.endpoint)
         .map_err(|e| format!("{CONFIG_FILE}: endpoint is not a URL: {e}"))?;
-    // Bodies are sent as UNSIGNED-PAYLOAD, so only TLS protects what a fill
+    // Bodies are sent as UNSIGNED-PAYLOAD, so only TLS protects what a job
     // writes; a plain-http store could be fed altered objects on the way.
     if endpoint.scheme() != "https"
         || endpoint.host_str().is_none()
@@ -583,20 +584,12 @@ pub(crate) fn derived_prefix(tenant: &str) -> String {
     format!("tenant/{}/", tenant.replace(':', "-"))
 }
 
-/// The store a generation addresses. Records of published fills belong to
-/// one identity; a key rotation keeps it unchanged.
+/// The store a generation addresses; a key rotation keeps it unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoreIdentity {
     pub(crate) endpoint: String,
     pub(crate) bucket: String,
     pub(crate) prefix: String,
-}
-
-impl StoreIdentity {
-    /// The same identity in the form the catalog records and compares.
-    pub(crate) fn recorded(&self) -> crate::storage::StoreIdentity {
-        crate::storage::encode_identity(self)
-    }
 }
 
 /// A complete provisioning generation: the config without `enabled`, plus

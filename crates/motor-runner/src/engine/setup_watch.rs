@@ -358,11 +358,8 @@ impl Runner {
             inner
                 .jobs
                 .values()
-                // A cache fill has no caller to send elsewhere. It waits.
                 .filter(|job| {
-                    !job.base
-                        && !inner.starting.contains(&job.id)
-                        && !inner.terminal_saves.contains(&job.id)
+                    !inner.starting.contains(&job.id) && !inner.terminal_saves.contains(&job.id)
                 })
                 .map(|job| job.id)
                 .collect()

@@ -129,18 +129,16 @@ impl Runner {
                 for s in &r.siblings {
                     known.insert(paths::sibling(s).caller.text().clone());
                 }
-                if !job.base {
-                    snapshot(
-                        &mut known,
-                        &mut held,
-                        paths::request(r).caller_repository_root.text(),
-                        &r.snapshot_commit,
-                        &r.siblings,
-                    );
-                    held.entry(paths::request(r).caller_repository_root.text().clone())
-                        .or_default()
-                        .insert(format!("refs/tips/{}", r.integration_tip));
-                }
+                snapshot(
+                    &mut known,
+                    &mut held,
+                    paths::request(r).caller_repository_root.text(),
+                    &r.snapshot_commit,
+                    &r.siblings,
+                );
+                held.entry(paths::request(r).caller_repository_root.text().clone())
+                    .or_default()
+                    .insert(format!("refs/tips/{}", r.integration_tip));
             }
         }
         for t in inner.catalog.transferred.values() {
@@ -169,39 +167,6 @@ impl Runner {
         }
         for r in inner.reserved.values() {
             snapshot(&mut known, &mut held, &r.repository, &r.commit, &r.siblings);
-        }
-        for (root, g) in crate::caller_path::entries(&inner.catalog.repositories)
-            .map(|(path, record)| (path.caller.text(), record))
-        {
-            known.insert(root.clone());
-            if let Some(commit) = &g.commit {
-                held.entry(root.clone())
-                    .or_default()
-                    .insert(format!("refs/tips/{commit}"));
-            }
-        }
-        for checkout in inner.catalog.legacy_checkouts.values() {
-            known.insert(paths::legacy_checkout(checkout).caller.text().clone());
-            if let Some(tip) = &checkout.tip {
-                held.entry(paths::legacy_checkout(checkout).caller.text().clone())
-                    .or_default()
-                    .insert(format!("refs/tips/{tip}"));
-            }
-        }
-        for job in inner
-            .jobs
-            .values()
-            .filter(|j| j.base && j.terminal.is_none())
-        {
-            let r = job.request.as_ref().unwrap();
-            held.entry(paths::request(r).caller_repository_root.text().clone())
-                .or_default()
-                .insert(format!("refs/tips/{}", r.integration_tip));
-            for s in &r.siblings {
-                held.entry(paths::sibling(s).caller.text().clone())
-                    .or_default()
-                    .insert(format!("refs/snapshots/{}", s.commit));
-            }
         }
         known
             .into_iter()

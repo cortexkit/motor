@@ -338,9 +338,6 @@ impl Backend for WindowsBackend {
             }),
             durable_output: false,
             execution,
-            // A VM job never mounts a fill's write sockets.
-            #[cfg(unix)]
-            cache_ledgers: Vec::new(),
         })
     }
     fn cancel(&self, config: &Config, job: &Job, hard: bool) -> io::Result<()> {

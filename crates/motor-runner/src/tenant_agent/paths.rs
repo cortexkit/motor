@@ -475,13 +475,9 @@ mod job_layout_tests {
             },
         );
         catalog.mirror_used_ms.insert("repo".into(), 42);
-        catalog.legacy_checkouts.insert(
-            "/home/retiring-checkout".into(),
-            crate::storage::LegacyCheckout {
-                repository: "/home/repo".into(),
-                tip: Some("retiring-tip".into()),
-            },
-        );
+        catalog
+            .sibling_commits
+            .insert("/home/sibling".into(), "sibling-pin".into());
         let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
         fs::write(state.join("catalog.json"), &catalog_bytes).unwrap();
         layout.clear_execution_history().unwrap();
@@ -493,12 +489,7 @@ mod job_layout_tests {
         let kept: crate::storage::Catalog = serde_json::from_slice(&kept_bytes).unwrap();
         assert_eq!(kept.workspaces["/home/workspace"].snapshot, "snapshot-pin");
         assert_eq!(kept.mirror_used_ms["repo"], 42);
-        assert_eq!(
-            kept.legacy_checkouts["/home/retiring-checkout"]
-                .tip
-                .as_deref(),
-            Some("retiring-tip")
-        );
+        assert_eq!(kept.sibling_commits["/home/sibling"], "sibling-pin");
         for name in preserved {
             assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
         }

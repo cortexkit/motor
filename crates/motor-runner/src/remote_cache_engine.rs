@@ -1,8 +1,5 @@
 use super::*;
-use motor_protocol::{
-    RemoteCacheHealth, RemoteCacheRepositoryHealth, RemoteCacheState, RemoteCacheToolHealth,
-};
-use sha2::{Digest, Sha256};
+use motor_protocol::{RemoteCacheHealth, RemoteCacheState, RemoteCacheToolHealth};
 
 impl Config {
     pub(super) fn tenant_cache_grant(&self, job: Uuid, account: Option<&str>) -> Option<String> {
@@ -12,7 +9,7 @@ impl Config {
             && !self.per_job
             && !self.boat_profile
             && self
-                .unit_remote_cache(false)
+                .unit_remote_cache()
                 .is_some_and(|(generation, _)| {
                     generation.tenant == account && generation.write_key.is_some()
                 })
@@ -63,7 +60,6 @@ impl Runner {
         let Some(runtime) = &self.core.config.remote_cache_runtime else {
             return;
         };
-        let weak = Arc::downgrade(&self.core);
         let mut last_reason = None;
         let mut report = move |reread: crate::remote_cache::provisioning::Reread| {
             let reason = crate::remote_cache::runtime::reason(&reread.status);
@@ -73,11 +69,6 @@ impl Runner {
                 }
                 last_reason = reason;
             }
-            if let Some(core) = weak.upgrade() {
-                if let Err(error) = (Runner { core }).observe_publishing(reread) {
-                    tracing::warn!(kind = ?error.kind(), "remote cache publication state could not be saved");
-                }
-            }
         };
         report(runtime.watch.reread());
         let watch = runtime.watch.clone();
@@ -86,16 +77,12 @@ impl Runner {
             .spawn(watch.run(Duration::from_secs(1), Duration::from_secs(10), report));
     }
 
-    pub(super) fn remote_cache_health(&self, now: u64) -> RemoteCacheHealth {
-        snapshot(
-            &self.core.config,
-            &self.core.inner.lock().unwrap().catalog,
-            now,
-        )
+    pub(super) fn remote_cache_health(&self) -> RemoteCacheHealth {
+        snapshot(&self.core.config)
     }
 }
 
-pub(super) fn snapshot(config: &Config, catalog: &Catalog, now: u64) -> RemoteCacheHealth {
+pub(super) fn snapshot(config: &Config) -> RemoteCacheHealth {
     let mut result = RemoteCacheHealth {
         state: RemoteCacheState::Off,
         reason: None,
@@ -137,39 +124,6 @@ pub(super) fn snapshot(config: &Config, catalog: &Catalog, now: u64) -> RemoteCa
                 }
             }
         }
-    }
-    // Bound the wire block independently of repository history and URLs.
-    // Operators can read the full publication records from catalog.json.
-    for (root, record) in crate::caller_path::entries(&catalog.repositories)
-        .map(|(path, record)| (path.caller.text(), record))
-    {
-        if record.filled_descriptor.is_none() && record.failed_descriptor.is_none() {
-            continue;
-        }
-        if result.repositories.len() == 16 {
-            result.repositories_omitted += 1;
-            continue;
-        }
-        let current = record
-            .requested_descriptor
-            .as_ref()
-            .or(record.filled_descriptor.as_ref());
-        let latest = record
-            .publications
-            .values()
-            .map(|record| record.started_ms)
-            .max();
-        result.repositories.insert(
-            format!("{:x}", Sha256::digest(root.as_bytes())),
-            RemoteCacheRepositoryHealth {
-                publication_age_ms: latest.map(|at| now.saturating_sub(at)),
-                shortcut: current.is_some_and(|d| record.recorded_without_writer.contains(d)),
-                held_descriptor: record
-                    .failed_descriptor
-                    .as_ref()
-                    .map(|d| d.chars().take(128).collect()),
-            },
-        );
     }
     result
 }

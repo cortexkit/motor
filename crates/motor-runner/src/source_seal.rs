@@ -72,19 +72,13 @@ impl Owners {
     }
 }
 
-/// A real sandbox must receive either a trusted snapshot source or the
-/// explicit compile-cache writer exemption. Resolution happens at its launch
-/// boundary, not in callers that only construct or inspect a launch plan.
-pub(crate) enum Sources<'a> {
-    Snapshot(Snapshot<'a>),
-    CompileCacheWriter,
-}
-
-pub(crate) struct Snapshot<'a> {
+/// The trusted snapshot a job's checkout is sealed against. Resolution happens
+/// at the sandbox's launch boundary, not in callers that only construct or
+/// inspect a launch plan.
+pub(crate) struct Sources<'a> {
     config: &'a Config,
     trees: &'a crate::workspace::Trees,
     request: &'a Run,
-    preserve_seed_times: bool,
 }
 
 impl<'a> Sources<'a> {
@@ -93,71 +87,44 @@ impl<'a> Sources<'a> {
         trees: &'a crate::workspace::Trees,
         request: &'a Run,
     ) -> Self {
-        Self::Snapshot(Snapshot {
+        Self {
             config,
             trees,
             request,
-            preserve_seed_times: false,
+        }
+    }
+
+    pub(crate) fn seal(self, id: Uuid, prepared: &[PathBuf]) -> io::Result<ActiveSeal> {
+        let mirror = self
+            .trees
+            .mirror(paths::request(self.request).caller_repository_root.text());
+        let tree = step(
+            &mirror,
+            "enumerate snapshot",
+            crate::workspace::snapshot_tree(&mirror, &self.request.tree_hash),
+        )?;
+        let root = paths::host_run(self.config, self.request).host_workspace;
+        let mut plan = step(
+            &root,
+            "compute sealed set",
+            plan(self.config, self.request, prepared, &tree),
+        )?;
+        step(
+            &root,
+            "rematerialize sources linked by preparation",
+            refresh::planned_sources(&plan, &tree, &mirror),
+        )?;
+        plan.unit = id;
+        let job_id = self.request.job_id;
+        self.config
+            .source_seals
+            .seal(&self.trees.state, job_id, plan)?;
+        Ok(ActiveSeal {
+            runtime: self.config.source_seals.clone(),
+            state: self.trees.state.clone(),
+            id: job_id,
+            unit: id,
         })
-    }
-
-    /// Build-base seeding calls this at launch only after this setup seeded and
-    /// time-set the checkout, never for build folders retained from earlier jobs.
-    #[allow(dead_code)]
-    pub(crate) fn preserve_seed_times(mut self) -> Self {
-        if let Self::Snapshot(snapshot) = &mut self {
-            snapshot.preserve_seed_times = true;
-        }
-        self
-    }
-
-    pub(crate) fn seal(
-        self,
-        id: Uuid,
-        writer: bool,
-        prepared: &[PathBuf],
-    ) -> io::Result<Option<ActiveSeal>> {
-        match self {
-            Self::CompileCacheWriter if writer => Ok(None),
-            Self::Snapshot(snapshot) if !writer => {
-                let mirror = snapshot.trees.mirror(
-                    paths::request(snapshot.request)
-                        .caller_repository_root
-                        .text(),
-                );
-                let tree = step(
-                    &mirror,
-                    "enumerate snapshot",
-                    crate::workspace::snapshot_tree(&mirror, &snapshot.request.tree_hash),
-                )?;
-                let root = paths::host_run(snapshot.config, snapshot.request).host_workspace;
-                let mut plan = step(
-                    &root,
-                    "compute sealed set",
-                    plan(snapshot.config, snapshot.request, prepared, &tree),
-                )?;
-                step(
-                    &root,
-                    "rematerialize sources linked by preparation",
-                    refresh::planned_sources(&plan, &tree, &mirror, snapshot.preserve_seed_times),
-                )?;
-                plan.unit = id;
-                let job_id = snapshot.request.job_id;
-                snapshot
-                    .config
-                    .source_seals
-                    .seal(&snapshot.trees.state, job_id, plan)?;
-                Ok(Some(ActiveSeal {
-                    runtime: snapshot.config.source_seals.clone(),
-                    state: snapshot.trees.state.clone(),
-                    id: job_id,
-                    unit: id,
-                }))
-            }
-            _ => Err(io::Error::other(
-                "sandbox role does not match required source protection",
-            )),
-        }
     }
 }
 
@@ -566,7 +533,7 @@ pub(crate) fn plan(
     let workspace = paths::host_run(config, request).host_workspace;
     // The collector strips the caller workspace prefix, not cwd. Requests
     // already contain absolute caller return paths, including a subfolder cwd.
-    let caller = paths::run(request).workspace.checkout().caller.text();
+    let caller = paths::run(request).workspace.caller.text();
     let returns = paths::run(request)
         .caller_return_paths
         .iter()

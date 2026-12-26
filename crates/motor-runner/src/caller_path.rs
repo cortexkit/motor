@@ -2,7 +2,7 @@
 //!
 //! Wire and catalog keys stay in caller form. Authorization resolves mapped
 //! destinations on the host without consulting the caller's filesystem tree.
-use crate::storage::{BaseRequest, Job, LegacyCheckout, RetainedTransfer, Workspace};
+use crate::storage::{Job, RetainedTransfer, Workspace};
 use motor_protocol::{Prepare, Run, SiblingSnapshot};
 use std::path::Path;
 use std::{fs, io, path::PathBuf};
@@ -12,6 +12,7 @@ pub(crate) mod fixed_options;
 #[cfg(target_os = "linux")]
 pub(crate) mod forget;
 pub(crate) mod owner;
+pub(crate) mod protected;
 pub(crate) mod startup;
 pub(crate) mod trash;
 pub use startup::CallerRoot;
@@ -184,35 +185,9 @@ pub(crate) fn keys<T>(
     records.keys().map(identity)
 }
 
-pub(crate) fn entries_mut<T>(
-    records: &mut std::collections::BTreeMap<String, T>,
-) -> impl Iterator<Item = (PathPlan<'_>, &mut T)> {
-    records
-        .iter_mut()
-        .map(|(key, record)| (identity(key), record))
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum WorkspacePlan<'a> {
-    Workspace(PathPlan<'a>),
-    Fill {
-        /// An opaque job key, never a checkout or a mount destination.
-        identifier: &'a str,
-        checkout: PathPlan<'a>,
-    },
-}
-
-impl<'a> WorkspacePlan<'a> {
-    pub(crate) fn checkout(self) -> PathPlan<'a> {
-        match self {
-            Self::Workspace(path) | Self::Fill { checkout: path, .. } => path,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RunPlan<'a> {
-    pub(crate) workspace: WorkspacePlan<'a>,
+    pub(crate) workspace: PathPlan<'a>,
     pub(crate) caller_cwd: CallerPath<'a>,
     pub(crate) host_cwd: HostPath<'a>,
     pub(crate) caller_return_paths: &'a Vec<String>,
@@ -220,14 +195,7 @@ pub(crate) struct RunPlan<'a> {
 
 pub(crate) fn run(request: &Run) -> RunPlan<'_> {
     RunPlan {
-        workspace: if request.workspace_key.starts_with("base:") {
-            WorkspacePlan::Fill {
-                identifier: &request.workspace_key,
-                checkout: identity(&request.cwd),
-            }
-        } else {
-            WorkspacePlan::Workspace(identity(&request.workspace_key))
-        },
+        workspace: identity(&request.workspace_key),
         caller_cwd: CallerPath(&request.cwd),
         host_cwd: HostPath(Path::new(&request.cwd)),
         caller_return_paths: &request.return_paths,
@@ -292,7 +260,7 @@ impl<'a> Request<'a> for &'a Run {
     fn paths(self) -> RequestPlan<'a> {
         RequestPlan {
             caller_workspace_key: CallerPath(&self.workspace_key),
-            host_workspace: run(self).workspace.checkout().host,
+            host_workspace: run(self).workspace.host,
             caller_repository_root: CallerPath(&self.repository_root),
             host_repository_root: HostPath(Path::new(&self.repository_root)),
         }
@@ -309,22 +277,18 @@ pub(crate) fn drop_request(request: &motor_protocol::DropRequest) -> PathPlan<'_
 
 pub(crate) fn job_key(job: &Job) -> &str {
     match job.request.as_ref() {
-        Some(request) => match run(request).workspace {
-            WorkspacePlan::Fill { identifier, .. } => identifier,
-            WorkspacePlan::Workspace(path) => path.caller.text(),
-        },
+        Some(request) => run(request).workspace.caller.text(),
         None => "",
     }
 }
 
 /// The path whose volume a job's terminal evidence reports: the job's key in
-/// host form. A fill's key is its opaque scheduling identifier, which names
-/// no file and so reports no volume, as it always has.
+/// host form.
 pub(crate) fn evidence_volume(config: &crate::Config, job: &Job) -> PathBuf {
     host_path(config, job_key(job))
 }
 
-/// The host checkout of a job's workspace (a fill's checkout for a fill).
+/// The host checkout of a job's workspace.
 pub(crate) fn job_workspace(config: &crate::Config, job: &Job) -> PathBuf {
     job.request
         .as_ref()
@@ -349,14 +313,6 @@ pub(crate) fn retained_transfer(record: &RetainedTransfer) -> RecordPlan<'_> {
         repository: identity(&record.repository),
         caller_siblings: &record.siblings,
     }
-}
-
-pub(crate) fn legacy_checkout(record: &LegacyCheckout) -> PathPlan<'_> {
-    identity(&record.repository)
-}
-
-pub(crate) fn base(record: &BaseRequest) -> PathPlan<'_> {
-    identity(&record.workspace)
 }
 
 /// Each record pins only the mappings referenced by its own paths.
@@ -504,8 +460,7 @@ fn check_no_symlinks(root: &CallerRoot, value: &str, host: &Path) -> io::Result<
     }
 }
 
-/// `fill` is reserved for runner-derived checkout paths, never wire fields.
-pub(crate) fn authorize(config: &crate::Config, value: &str, fill: bool) -> io::Result<PathBuf> {
+pub(crate) fn authorize(config: &crate::Config, value: &str) -> io::Result<PathBuf> {
     if config.caller_roots.is_empty() {
         crate::workspace::validate_destinations(
             &config.owned_workspace_roots,
@@ -525,11 +480,10 @@ pub(crate) fn authorize(config: &crate::Config, value: &str, fill: bool) -> io::
                 "expected a canonical path strictly beneath the prefix",
             ));
         }
-        if !fill
-            && relative
-                .components()
-                .next()
-                .is_some_and(|part| part.as_os_str().to_string_lossy().starts_with(".motor-"))
+        if relative
+            .components()
+            .next()
+            .is_some_and(|part| part.as_os_str().to_string_lossy().starts_with(".motor-"))
         {
             return Err(conflict(
                 value,
@@ -537,12 +491,12 @@ pub(crate) fn authorize(config: &crate::Config, value: &str, fill: bool) -> io::
                 "runner-reserved name beneath caller prefix",
             ));
         }
-        let fill_prefix = format!(".motor-base-{}-", config.instance);
-        if !fill
-            && relative
-                .components()
-                .any(|part| part.as_os_str().to_string_lossy().starts_with(&fill_prefix))
-        {
+        let checkout_prefix = format!(".motor-base-{}-", config.instance);
+        if relative.components().any(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .starts_with(&checkout_prefix)
+        }) {
             return Err(conflict(
                 value,
                 &root.caller_prefix,
@@ -584,21 +538,6 @@ pub(crate) fn authorize(config: &crate::Config, value: &str, fill: bool) -> io::
         &[],
     )?;
     Ok(PathBuf::from(value))
-}
-
-pub(crate) fn fill_checkout(
-    config: &crate::Config,
-    workspace: &str,
-    repository: &str,
-) -> io::Result<PathBuf> {
-    Ok(Path::new(workspace)
-        .parent()
-        .ok_or_else(|| io::Error::other("workspace parent"))?
-        .join(format!(
-            ".motor-base-{}-{}",
-            config.instance,
-            crate::workspace::name(repository)
-        )))
 }
 
 pub(crate) struct AuthorizedRequest {
@@ -711,11 +650,11 @@ pub(crate) fn authorize_request(
             "mapped siblings require isolation",
         ));
     }
-    let host_workspace = authorize(config, workspace, false)?;
-    let host_repository = authorize(config, repository, false)?;
+    let host_workspace = authorize(config, workspace)?;
+    let host_repository = authorize(config, repository)?;
     let host_cwd = cwd
         .map(|cwd| {
-            let host = authorize(config, cwd.text(), false)?;
+            let host = authorize(config, cwd.text())?;
             if !Path::new(cwd.text()).starts_with(workspace) {
                 return Err(conflict(cwd.text(), workspace, "cwd outside workspace"));
             }
@@ -725,7 +664,7 @@ pub(crate) fn authorize_request(
     let mut host_siblings = Vec::new();
     for sibling in siblings {
         let mut sibling = sibling.clone();
-        sibling.canonical_path = authorize(config, &sibling.canonical_path, false)?
+        sibling.canonical_path = authorize(config, &sibling.canonical_path)?
             .to_string_lossy()
             .into_owned();
         host_siblings.push(sibling);
@@ -779,8 +718,8 @@ fn caller_from_host(config: &crate::Config, host: &Path) -> String {
     caller_form(config, host).to_string_lossy().into_owned()
 }
 
-/// Whether any tree a Run names (its workspace, repository, cwd, a fill's
-/// checkout or a sibling) lies beneath a caller prefix.
+/// Whether any tree a Run names (its workspace, repository, cwd or a
+/// sibling) lies beneath a caller prefix.
 pub(crate) fn mapped_run(config: &crate::Config, request: &Run) -> bool {
     [
         &request.workspace_key,
@@ -792,8 +731,7 @@ pub(crate) fn mapped_run(config: &crate::Config, request: &Run) -> bool {
     .any(|value| mapped_root(config, value).is_some())
 }
 
-/// The host trees a Run's job uses: the checkout it runs in (its workspace,
-/// or a fill's checkout) and its cwd. Admission and setup authorize them
+/// The host trees a Run's job uses: its workspace and its cwd. Admission and setup authorize them
 /// first; identity runs keep their caller spelling exactly.
 pub(crate) struct HostRun {
     pub(crate) host_workspace: PathBuf,
@@ -803,16 +741,15 @@ pub(crate) struct HostRun {
 pub(crate) fn host_run(config: &crate::Config, request: &Run) -> HostRun {
     let plan = run(request);
     HostRun {
-        host_workspace: host_path(config, plan.workspace.checkout().caller.text()),
+        host_workspace: host_path(config, plan.workspace.caller.text()),
         host_cwd: host_path(config, plan.caller_cwd.text()),
     }
 }
 
-/// The caller-form checkout a Run's job sees: its workspace, or a fill's
-/// checkout. Used only to plan Linux sandbox binds.
+/// The caller-form workspace a Run's job sees. Used only to plan Linux sandbox binds.
 #[cfg(target_os = "linux")]
 pub(crate) fn caller_checkout(request: &Run) -> &Path {
-    Path::new(run(request).workspace.checkout().caller.text())
+    Path::new(run(request).workspace.caller.text())
 }
 
 /// Siblings with each canonical path in host form, for host-side access
@@ -834,35 +771,17 @@ pub(crate) fn host_siblings(
 }
 
 /// Authorizes a Run's trees again at setup, as admission did, and returns
-/// their host forms. A fill's checkout is runner-derived, so it may carry the
-/// `.motor-base-` name that caller-supplied paths may not.
+/// their host forms.
 pub(crate) fn authorize_run(
     config: &crate::Config,
     request: &Run,
-    fill: bool,
 ) -> io::Result<AuthorizedRequest> {
-    if !fill {
-        return authorize_request(
-            config,
-            self::request(request),
-            Some(run(request).caller_cwd),
-            &request.siblings,
-        );
-    }
-    let checkout = authorize(config, run(request).caller_cwd.text(), true)?;
-    let mut host_siblings = Vec::new();
-    for sibling in &request.siblings {
-        let mut sibling = sibling.clone();
-        sibling.canonical_path = authorize(config, &sibling.canonical_path, false)?
-            .to_string_lossy()
-            .into_owned();
-        host_siblings.push(sibling);
-    }
-    Ok(AuthorizedRequest {
-        host_workspace: checkout.clone(),
-        host_cwd: Some(checkout),
-        host_siblings,
-    })
+    authorize_request(
+        config,
+        self::request(request),
+        Some(run(request).caller_cwd),
+        &request.siblings,
+    )
 }
 
 /// Setup's destination check for a mapped Run: authorization, then the
@@ -870,9 +789,8 @@ pub(crate) fn authorize_run(
 pub(crate) fn validate_mapped_run(
     config: &crate::Config,
     request: &Run,
-    fill: bool,
 ) -> io::Result<AuthorizedRequest> {
-    let authorized = authorize_run(config, request, fill)?;
+    let authorized = authorize_run(config, request)?;
     validate_host_destinations(
         config,
         host(&authorized.host_workspace),
@@ -929,7 +847,7 @@ pub(crate) fn validate_host_destinations(
                 "untranslated caller path in host operation",
             ))
         } else {
-            authorize(config, &value, false).map(|_| ())
+            authorize(config, &value).map(|_| ())
         }
     };
     validate(workspace)?;
@@ -983,9 +901,6 @@ mod tests {
         request.workspace_key = "/elsewhere/second".into();
         request.cwd = "/elsewhere/second/subdir".into();
         assert_eq!(fixed_paths(&config, &request).unwrap(), Some(first.clone()));
-        request.workspace_key = "base:/home/main/repository".into();
-        request.cwd = "/elsewhere/.motor-base-repository".into();
-        assert_eq!(fixed_paths(&config, &request).unwrap(), Some(first.clone()));
         config.fixed_path_repositories = vec!["*".into()];
         request.repository_root = "/other/main/repository".into();
         let other = fixed_paths(&config, &request).unwrap().unwrap();
@@ -1030,36 +945,6 @@ mod tests {
             let plan = identity(&value);
             assert_eq!(plan.caller.text(), text);
             assert_eq!(plan.host.as_path().as_os_str(), text);
-        }
-    }
-
-    #[test]
-    fn fill_identifiers_never_become_checkout_paths() {
-        let job: Job = serde_json::from_str(include_str!(
-            "../test-fixtures/compatibility/job-record.json"
-        ))
-        .unwrap();
-        let mut wire = job.request.unwrap();
-        for (repository, checkout) in [
-            ("/home/repo", "/home/.motor-base-main-repo"),
-            ("/home/u/repo", "/home/u/.motor-base-main-repo"),
-        ] {
-            wire.repository_root = repository.into();
-            wire.workspace_key = format!("base:{repository}");
-            wire.cwd = checkout.into();
-            let plan = run(&wire);
-            match plan.workspace {
-                WorkspacePlan::Fill {
-                    identifier,
-                    checkout: path,
-                } => {
-                    assert_eq!(identifier, format!("base:{repository}"));
-                    assert_eq!(path.caller.text(), checkout);
-                    assert_eq!(path.host.as_path(), Path::new(checkout));
-                }
-                WorkspacePlan::Workspace(_) => panic!("fill identifier became a workspace path"),
-            }
-            assert_eq!(request(&wire).host_workspace.as_path(), Path::new(checkout));
         }
     }
 }

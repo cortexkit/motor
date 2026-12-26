@@ -13,7 +13,6 @@ thread_local! {
 
 pub(crate) fn materialize<T>(
     job_id: Uuid,
-    cache_fill: bool,
     events: Option<Arc<crate::tenant::EventLog>>,
     setup: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
@@ -28,9 +27,9 @@ pub(crate) fn materialize<T>(
     }
     let _reset = Reset(JOB.replace(Some(job_id)), EVENTS.replace(events));
     let started = Instant::now();
-    tracing::info!(%job_id, cache_fill, "materialize started");
+    tracing::info!(%job_id, "materialize started");
     let result = phase("materialize", setup);
-    tracing::info!(%job_id, cache_fill, elapsed_ms = started.elapsed().as_millis() as u64,
+    tracing::info!(%job_id, elapsed_ms = started.elapsed().as_millis() as u64,
         success = result.is_ok(), "materialize finished");
     result
 }

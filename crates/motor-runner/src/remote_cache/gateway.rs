@@ -3,8 +3,9 @@
 //! It runs inside the runner process and is the only part of the runner that
 //! signs with a cache key; the provisioning layer only reads the keys for it. Tools reach it through Unix sockets the runner binds into
 //! their sandbox: a read socket per job and tool, signing with the read-only
-//! key and allowing GET and HEAD, and a write socket per trusted fill and
-//! tool, signing with the read-write key and also allowing PUT. Each socket is
+//! key and allowing GET and HEAD, or for a job with a write grant a socket that
+//! signs with the read-write key and creates objects without overwriting any.
+//! Only the operator's probe writes unconditionally, in process. Each socket is
 //! bound to exactly one adapter (wire format) and one tool id; the tool id is
 //! never taken from a request.
 //!
@@ -26,7 +27,7 @@ mod write_block;
 pub(crate) use metrics::ToolStats;
 pub(crate) use upstream::{Connector, Target, TcpConnector};
 
-use super::provisioning::{ActiveGeneration, Credential, StoreIdentity, Watch};
+use super::provisioning::{ActiveGeneration, Credential, Watch};
 use breaker::{Admission, Breaker, Outcome, Ticket, WhileProbing};
 use inbound::{HeadError, Inbound, RequestHead};
 use metrics::{bump, ToolCounters};
@@ -51,8 +52,6 @@ pub(crate) const SLOW_WINDOW: Duration = Duration::from_secs(10);
 const SLOW_TICK: Duration = Duration::from_secs(1);
 /// The pause after a failed accept (out of descriptors, for instance).
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
-/// Keys written by a fill that its write ledger keeps as a sample.
-pub(crate) const KEY_SAMPLE: usize = 32;
 
 /// A build tool the gateway serves. Its id names the directory under the
 /// tenant prefix that holds its objects.
@@ -121,7 +120,8 @@ impl Adapter {
 }
 
 /// Socket permissions. Job-create reads use the read endpoint's policy;
-/// its PUTs have a breaker separate from trusted fill writes.
+/// its PUTs have a breaker separate from the operator probe's unconditional
+/// writes, which use `Write`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
     Read,
@@ -138,7 +138,7 @@ impl Endpoint {
     }
 
     /// The answer to a failure before response headers: a miss for readers,
-    /// an error for fills.
+    /// an error for writers.
     fn failure_status(self) -> u16 {
         match self {
             Self::Read => 404,
@@ -150,8 +150,6 @@ impl Endpoint {
 /// Gateway limits; the defaults are the configured defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
-    /// Job VMs may use create-only cache writes, but cannot bind fill writers.
-    pub(crate) fill_write_allowed: bool,
     /// Largest object a PUT may send or a response may carry.
     pub(crate) max_object_bytes: u64,
     /// Longest full upstream key, prefix included.
@@ -183,7 +181,7 @@ pub(crate) struct Limits {
     pub(crate) idle_timeout: Duration,
     /// How long a request head may take to arrive once its first byte has.
     pub(crate) head_timeout: Duration,
-    /// Open connections one job (or one fill's socket) may hold.
+    /// Open connections one job may hold.
     pub(crate) max_job_connections: usize,
     /// Open connections across the gateway.
     pub(crate) max_total_connections: usize,
@@ -192,7 +190,6 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            fill_write_allowed: true,
             max_object_bytes: 1 << 30,
             max_key_bytes: 1024,
             stream_buffer_bytes: 1 << 20,
@@ -216,7 +213,6 @@ impl Default for Limits {
 impl Limits {
     pub(crate) fn for_config(config: &crate::Config) -> Self {
         Self {
-            fill_write_allowed: !config.per_job,
             max_job_put_objects: config.remote_cache_max_job_put_objects,
             max_job_put_bytes: config.remote_cache_max_job_put_bytes,
             max_job_puts: config.remote_cache_max_job_puts,
@@ -238,7 +234,7 @@ impl Generations for Watch {
     }
 }
 
-/// What a job's read sockets, or one fill's write socket, hold between them;
+/// What a job's sockets hold between them;
 /// the admission caps apply to these counts.
 #[derive(Debug)]
 struct Owner {
@@ -303,7 +299,6 @@ pub(crate) struct Binding {
     tenant: String,
     /// Shared by all of a job's sockets, read-only or job-create.
     owner: Arc<Owner>,
-    ledger: Option<Arc<WriteLedger>>,
     job_puts: Option<Arc<Mutex<JobPutState>>>,
     // Only the in-process admin probe observes store statuses before the job
     // response policy maps duplicates to 200 and failures to 503.
@@ -321,108 +316,6 @@ impl Binding {
     pub(crate) fn tool(&self) -> Tool {
         self.tool
     }
-    /// The PUT record of a write socket.
-    pub(crate) fn ledger(&self) -> Option<&Arc<WriteLedger>> {
-        self.ledger.as_ref()
-    }
-}
-
-/// What a fill's write socket saw, for deciding whether the fill published.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LedgerSummary {
-    /// Requests on the socket not yet answered.
-    pub(crate) in_flight: usize,
-    /// PUTs the store answered 2xx after receiving the whole body.
-    pub(crate) puts_stored: u64,
-    /// Every other PUT: refused, answered by a breaker or limit, given a
-    /// non-2xx status, or ended before the store's answer.
-    pub(crate) puts_failed: u64,
-    /// The store identity of every generation a PUT was signed under, in
-    /// first-seen order.
-    pub(crate) identities: Vec<StoreIdentity>,
-    /// Up to [`KEY_SAMPLE`] bare keys of stored PUTs, in order.
-    pub(crate) key_sample: Vec<String>,
-}
-
-/// The PUT record of one write socket.
-#[derive(Debug)]
-pub(crate) struct WriteLedger {
-    tool: Tool,
-    state: Mutex<LedgerSummary>,
-    idle: Notify,
-}
-
-impl WriteLedger {
-    pub(crate) fn tool(&self) -> Tool {
-        self.tool
-    }
-    pub(crate) fn summary(&self) -> LedgerSummary {
-        self.state.lock().unwrap().clone()
-    }
-
-    /// Waits until no request on the socket is in flight.
-    pub(crate) async fn idle(&self) {
-        loop {
-            let notified = self.idle.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.state.lock().unwrap().in_flight == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    fn begin(self: &Arc<Self>) -> Flight {
-        self.state.lock().unwrap().in_flight += 1;
-        Flight(self.clone())
-    }
-}
-
-struct Flight(Arc<WriteLedger>);
-
-impl Drop for Flight {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
-        state.in_flight -= 1;
-        if state.in_flight == 0 {
-            self.0.idle.notify_waiters();
-        }
-    }
-}
-
-/// One PUT on a write socket may take this long, past the end of the unit's
-/// command, to be answered before the fill's decision gives up on it. The
-/// gateway's own deadline already bounds every request; this only stops a
-/// socket that stopped being served from holding the decision forever.
-const DRAIN_LIMIT: Duration = Duration::from_secs(30);
-
-impl WriteLedger {
-    /// Blocks until no request on the socket is in flight, so a fill's
-    /// publication is decided after its last PUT was answered. Returns an
-    /// error naming the tool when the socket stayed busy past [`DRAIN_LIMIT`];
-    /// the decision then fails rather than guesses.
-    pub(crate) fn drained(&self) -> Result<(), String> {
-        let deadline = std::time::Instant::now() + DRAIN_LIMIT;
-        while self.state.lock().unwrap().in_flight > 0 {
-            if std::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "{} write socket still had a request in flight after the fill",
-                    self.tool.id()
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        Ok(())
-    }
-}
-
-/// One PUT on a write socket; it is recorded as failed unless marked stored.
-struct PutRecord {
-    ledger: Arc<WriteLedger>,
-    identity: Option<StoreIdentity>,
-    key: Option<String>,
-    stored: bool,
 }
 
 /// Job-create PUT outcomes, kept by job id across sockets and key rotations.
@@ -500,32 +393,6 @@ impl Drop for JobPutRecord {
             JobPutOutcome::Duplicate => totals.duplicate += 1,
             JobPutOutcome::Failed => totals.failed += 1,
             JobPutOutcome::Refused => totals.refused += 1,
-        }
-    }
-}
-
-struct PutRecords {
-    fill: Option<PutRecord>,
-    job: Option<JobPutRecord>,
-}
-
-impl Drop for PutRecord {
-    fn drop(&mut self) {
-        let mut state = self.ledger.state.lock().unwrap();
-        if self.stored {
-            state.puts_stored += 1;
-            if state.key_sample.len() < KEY_SAMPLE {
-                if let Some(key) = self.key.take() {
-                    state.key_sample.push(key);
-                }
-            }
-        } else {
-            state.puts_failed += 1;
-        }
-        if let Some(identity) = self.identity.take() {
-            if !state.identities.contains(&identity) {
-                state.identities.push(identity);
-            }
         }
     }
 }
@@ -929,15 +796,14 @@ impl Gateway {
             adapter,
             tenant: tenant.to_string(),
             owner,
-            ledger: None,
             job_puts,
             probe_status: None,
             probe_sent: None,
         })
     }
 
-    /// A write socket's binding for one fill and the cache tenant it was
-    /// created for, with a fresh PUT ledger.
+    /// A binding that overwrites objects of one cache tenant, for the
+    /// in-process operator probe. [`Gateway::listen`] refuses it a socket.
     pub(crate) fn write_binding(&self, tenant: &str, tool: Tool, adapter: Adapter) -> Arc<Binding> {
         Arc::new(Binding {
             endpoint: Endpoint::Write,
@@ -945,11 +811,6 @@ impl Gateway {
             adapter,
             tenant: tenant.to_string(),
             owner: Arc::new(Owner::default()),
-            ledger: Some(Arc::new(WriteLedger {
-                tool,
-                state: Mutex::new(LedgerSummary::default()),
-                idle: Notify::new(),
-            })),
             job_puts: None,
             probe_status: None,
             probe_sent: None,
@@ -1001,10 +862,10 @@ impl Gateway {
     /// runner binds it into. Dropping the returned listener also ends every
     /// connection accepted on it.
     pub(crate) fn listen(&self, path: &Path, binding: Arc<Binding>) -> io::Result<Listener> {
-        if binding.endpoint == Endpoint::Write && !self.shared.limits.fill_write_allowed {
+        if binding.endpoint == Endpoint::Write {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "job VMs cannot bind fill cache writers",
+                "unconditional cache writes have no socket",
             ));
         }
         let mut stopped = binding.owner.stopped.subscribe();
@@ -1082,9 +943,7 @@ impl Gateway {
                     return;
                 }
             };
-            let flight = binding.ledger.as_ref().map(|ledger| ledger.begin());
             let next = self.handle(&binding, &mut client, head).await;
-            drop(flight);
             if next == Next::Close {
                 client.shutdown().await;
                 return;
@@ -1244,16 +1103,7 @@ impl Gateway {
         let deadline = received + limits.deadline;
         let endpoint = binding.endpoint;
         let body_free = head.body_free();
-        let fill = (head.method == "PUT")
-            .then(|| binding.ledger.clone())
-            .flatten()
-            .map(|ledger| PutRecord {
-                ledger,
-                identity: None,
-                key: None,
-                stored: false,
-            });
-        let job = (head.method == "PUT")
+        let mut put = (head.method == "PUT")
             .then(|| binding.job_puts.clone())
             .flatten()
             .map(|state| JobPutRecord {
@@ -1261,7 +1111,6 @@ impl Gateway {
                 outcome: JobPutOutcome::Refused,
                 reserved: false,
             });
-        let mut put = PutRecords { fill, job };
         let Some(request) = parse_request(&head, endpoint) else {
             self.refused(binding, endpoint, "method, query or encoding");
             return self
@@ -1326,7 +1175,7 @@ impl Gateway {
             Endpoint::Read => &generation.read_key,
             Endpoint::Write | Endpoint::JobCreate => match &generation.write_key {
                 Some(key) => key,
-                // Without a write key neither fill nor job PUTs can be signed.
+                // Without a write key no PUT can be signed.
                 None => {
                     return self
                         .answer(client, failure, body_free, close_requested, deadline)
@@ -1354,20 +1203,13 @@ impl Gateway {
             }
         };
         let probe = binding.tool == Tool::Sccache && bare == SCCACHE_CHECK_KEY;
-        if let Some(job) = &mut put.job {
+        if let Some(job) = &mut put {
             if !job.reserve(limits, request.content_length, probe) {
                 self.refused(binding, endpoint, "job PUT budget");
                 return self
                     .answer(client, failure, body_free, close_requested, deadline)
                     .await;
             }
-        }
-        if let Some(put) = &mut put.fill {
-            // Every PUT is tagged with the store identity of the generation
-            // that signs it, so a fill can tell whether all of its PUTs went
-            // to the store it started with.
-            put.identity = Some(generation.identity());
-            put.key = Some(bare.to_string());
         }
         let exchange = Exchange {
             request: &request,
@@ -1627,7 +1469,7 @@ impl Gateway {
         client: &mut Inbound<S>,
         exchange: &Exchange<'_>,
         ticket: &mut Ticket,
-        put: &mut PutRecords,
+        put: &mut Option<JobPutRecord>,
         probe: bool,
     ) -> Next
     where
@@ -1639,7 +1481,7 @@ impl Gateway {
         let endpoint = binding.endpoint.for_method(request.method);
         let failure = endpoint.failure_status();
         let counters = self.counters(binding.tool);
-        if let Some(job) = &mut put.job {
+        if let Some(job) = put {
             job.outcome = JobPutOutcome::Failed;
         }
         let mut body_started = false;
@@ -1679,7 +1521,7 @@ impl Gateway {
                 }
                 Err(AttemptError::Blocked) => {
                     ticket.report(Outcome::Neutral);
-                    if let Some(job) = &mut put.job {
+                    if let Some(job) = put {
                         job.outcome = JobPutOutcome::Refused;
                     }
                     self.refused(binding, endpoint, "emergency write block");
@@ -1705,7 +1547,7 @@ impl Gateway {
         if endpoint == Endpoint::JobCreate {
             if status == 412 {
                 ticket.report(Outcome::Success);
-                if let Some(job) = &mut put.job {
+                if let Some(job) = put {
                     job.outcome = JobPutOutcome::Duplicate;
                 }
                 return self
@@ -1718,7 +1560,7 @@ impl Gateway {
                     .answer(client, failure, body_complete, close_requested, deadline)
                     .await;
             }
-            if let Some(job) = &mut put.job {
+            if let Some(job) = put {
                 job.outcome = JobPutOutcome::Accepted(request.content_length);
             }
         }
@@ -1736,9 +1578,6 @@ impl Gateway {
                 return self
                     .answer(client, failure, true, close_requested, deadline)
                     .await;
-            }
-            if let Some(put) = put.fill.as_mut() {
-                put.stored = true;
             }
             if reusable {
                 if let Some(io) = conn.into_io() {

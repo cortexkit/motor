@@ -179,80 +179,6 @@ fn tools_and_ports_must_be_distinct_and_ports_nonzero() {
 }
 
 #[test]
-fn a_fill_puts_through_its_forwarder_and_write_socket() {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let scratch = cortexkit_test_support::ScratchDir::new("cache-transport");
-    let cache = FakeCache::new();
-    let directory = scratch.join("gateway");
-    let port = free_port();
-    let ccache_port = free_port();
-    let sockets = cache
-        .transport(&[(Tool::Sccache, port), (Tool::Ccache, ccache_port)])
-        .open(&directory, Role::Fill)
-        .unwrap();
-    assert_eq!(
-        sockets.paths(),
-        [
-            directory.join("sccache.sock"),
-            directory.join("ccache.sock")
-        ]
-    );
-    for path in sockets.paths() {
-        let metadata = std::fs::symlink_metadata(&path).unwrap();
-        assert!(metadata.file_type().is_socket());
-        assert_eq!(metadata.mode() & 0o777, 0o600, "{}", path.display());
-    }
-    assert_eq!(std::fs::metadata(&directory).unwrap().mode() & 0o777, 0o755);
-    for listener in sockets.listeners() {
-        assert_eq!(listener.binding().endpoint(), Endpoint::Write);
-        assert!(listener.binding().ledger().is_some());
-    }
-    let forwarders = sockets.forwarders();
-    assert_eq!(
-        forwarders
-            .iter()
-            .map(|f| (f.tool(), f.port(), f.socket(), f.url()))
-            .collect::<Vec<_>>(),
-        [
-            (
-                Tool::Sccache,
-                port,
-                "/motor-gateway/sccache.sock".to_string(),
-                format!("http://127.0.0.1:{port}")
-            ),
-            (
-                Tool::Ccache,
-                ccache_port,
-                "/motor-gateway/ccache.sock".to_string(),
-                format!("http://127.0.0.1:{ccache_port}")
-            ),
-        ]
-    );
-    let binary = forwarder_binary(scratch.path());
-    let (status, _group) = start_forwarder(&binary, &directory, port, "sccache.sock");
-    assert!(status.success());
-    // The forwarder's start returned, so its port already accepts.
-    assert_eq!(http(port, "PUT", &s3_path("obj"), b"hello").unwrap().0, 200);
-    assert_eq!(
-        http(port, "GET", &s3_path("obj"), b"").unwrap(),
-        (200, b"hello".to_vec())
-    );
-    let put = cache
-        .store
-        .seen()
-        .into_iter()
-        .find(|seen| seen.method == "PUT")
-        .unwrap();
-    assert_eq!(
-        (put.path.as_str(), put.body.as_slice()),
-        (stored_sccache("obj").as_str(), &b"hello"[..])
-    );
-    let ledger = sockets.listeners()[0].binding().ledger().unwrap().summary();
-    assert_eq!((ledger.puts_stored, ledger.puts_failed), (1, 0));
-    assert_eq!(ledger.key_sample, ["obj"]);
-}
-
-#[test]
 fn a_jobs_read_socket_serves_gets_and_refuses_puts() {
     let scratch = cortexkit_test_support::ScratchDir::new("cache-transport");
     let cache = FakeCache::new();
@@ -261,11 +187,10 @@ fn a_jobs_read_socket_serves_gets_and_refuses_puts() {
     let port = free_port();
     let sockets = cache
         .transport(&[(Tool::Sccache, port)])
-        .open(&directory, Role::Job("job-a"))
+        .open(&directory, "job-a")
         .unwrap();
     let binding = sockets.listeners()[0].binding();
     assert_eq!(binding.endpoint(), Endpoint::Read);
-    assert!(binding.ledger().is_none());
     let binary = forwarder_binary(scratch.path());
     let (status, _group) = start_forwarder(&binary, &directory, port, "sccache.sock");
     assert!(status.success());
@@ -286,7 +211,7 @@ fn a_forwarder_whose_socket_is_gone_closes_the_tools_connection() {
     let port = free_port();
     let sockets = cache
         .transport(&[(Tool::Sccache, port)])
-        .open(&directory, Role::Job("job-a"))
+        .open(&directory, "job-a")
         .unwrap();
     let binary = forwarder_binary(scratch.path());
     let (status, _group) = start_forwarder(&binary, &directory, port, "sccache.sock");
@@ -311,6 +236,7 @@ fn a_forwarder_whose_socket_is_gone_closes_the_tools_connection() {
 
 #[test]
 fn a_write_enabled_job_gets_one_create_socket_and_a_read_only_ccache_socket() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let scratch = cortexkit_test_support::ScratchDir::new("cache-transport");
     let cache = FakeCache::new();
     let directory = scratch.join("gateway");
@@ -318,7 +244,8 @@ fn a_write_enabled_job_gets_one_create_socket_and_a_read_only_ccache_socket() {
     let ccache_port = free_port();
     let sockets = cache
         .transport(&[(Tool::Sccache, port), (Tool::Ccache, ccache_port)])
-        .open(&directory, Role::JobWrite("job-a"))
+        .job_write(true)
+        .open(&directory, "job-a")
         .unwrap();
     assert_eq!(
         sockets.paths(),
@@ -327,16 +254,39 @@ fn a_write_enabled_job_gets_one_create_socket_and_a_read_only_ccache_socket() {
             directory.join("ccache.sock")
         ]
     );
+    for path in sockets.paths() {
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.mode() & 0o777, 0o600, "{}", path.display());
+    }
+    assert_eq!(std::fs::metadata(&directory).unwrap().mode() & 0o777, 0o755);
     assert_eq!(sockets.listeners().len(), 2);
     assert_eq!(
         sockets.listeners()[0].binding().endpoint(),
         Endpoint::JobCreate
     );
     assert_eq!(sockets.listeners()[1].binding().endpoint(), Endpoint::Read);
-    assert!(sockets
-        .listeners()
-        .iter()
-        .all(|listener| listener.binding().ledger().is_none()));
+    assert_eq!(
+        sockets
+            .forwarders()
+            .iter()
+            .map(|f| (f.tool(), f.port(), f.socket(), f.url()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                Tool::Sccache,
+                port,
+                "/motor-gateway/sccache.sock".to_string(),
+                format!("http://127.0.0.1:{port}")
+            ),
+            (
+                Tool::Ccache,
+                ccache_port,
+                "/motor-gateway/ccache.sock".to_string(),
+                format!("http://127.0.0.1:{ccache_port}")
+            ),
+        ]
+    );
     let binary = forwarder_binary(scratch.path());
     let (status, _group) = start_forwarder(&binary, &directory, port, "sccache.sock");
     assert!(status.success());
@@ -383,7 +333,7 @@ fn sockets_bind_under_a_directory_longer_than_a_socket_address() {
     let port = free_port();
     let sockets = cache
         .transport(&[(Tool::Sccache, port)])
-        .open(&directory, Role::Job("job-a"))
+        .open(&directory, "job-a")
         .unwrap();
     let path = directory.join("sccache.sock");
     assert!(path.as_os_str().len() > 108);

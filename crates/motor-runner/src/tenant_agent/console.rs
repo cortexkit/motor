@@ -116,11 +116,8 @@ impl Relay {
                 }
                 self.panic_body = panic_header;
             } else if line.starts_with("[motor-runner] INFO motor_runner::")
-                && (redacted.starts_with("build base seed ")
-                    || redacted.starts_with("build base published")
-                    || redacted.starts_with("Cargo build-folder maintenance ")
+                && (redacted.starts_with("Cargo build-folder maintenance ")
                     || redacted.starts_with("Cargo profile lookup failed ")
-                    || redacted.starts_with("runner build base eviction ")
                     || redacted.starts_with("runner admission cleared its own build outputs ")
                     || redacted.starts_with("runner terminal memory wait "))
             {
@@ -267,18 +264,17 @@ mod tests {
     }
 
     #[test]
-    fn successful_job_seed_decisions_reach_console_without_a_runner_failure() {
+    fn successful_job_cache_decisions_reach_console_without_a_runner_failure() {
         let mut relay = Relay::default();
-        let id = "01a1d8c8-f1ac-7333-b943-a32753fd8936";
         let mut output = relay.entry(&runner(
-            "[motor-runner] INFO motor_runner::seed: build base seed refused: record mismatch inputs_match=false times_valid=true workspace=/SECRET"
+            "[motor-runner] INFO motor_runner::cargo_build_dir: Cargo build-folder maintenance legacy_candidates=4 foreign_candidates=2 success=true path=/SECRET"
         ));
-        output.extend(relay.entry(&runner(&format!(
-            "[motor-runner] INFO motor_runner::seed: build base seed skipped job_id={id} reason=record_mismatch"
-        ))));
+        output.extend(relay.entry(&runner(
+            "[motor-runner] INFO motor_runner::compile_cache: Cargo profile lookup failed source=manifest reason=git_tree"
+        )));
         assert_eq!(output.len(), 2);
-        assert!(output[0].contains("inputs_match=false times_valid=true"));
-        assert!(output[1].contains(&format!("job_id={id} reason=record_mismatch")));
+        assert!(output[0].contains("legacy_candidates=4 foreign_candidates=2 success=true"));
+        assert!(output[1].contains("source=manifest reason=git_tree"));
         assert!(!output.concat().contains("SECRET"));
         assert!(relay.entry(&exited()).is_empty());
     }
@@ -287,12 +283,12 @@ mod tests {
     fn cache_decision_relay_is_bounded_and_excludes_job_units_and_other_info() {
         let mut relay = Relay::default();
         let message =
-            "[motor-runner] INFO motor_runner::seed: build base seed skipped reason=no_base";
+            "[motor-runner] INFO motor_runner::compile_cache: Cargo profile lookup failed source=manifest reason=git_tree";
         let mut job = runner(message);
         job["_SYSTEMD_UNIT"] = json!("motor-job-123.service");
         assert!(relay.entry(&job).is_empty());
         assert!(relay
-            .entry(&runner("[motor-runner] INFO motor_runner::seed: SECRET"))
+            .entry(&runner("[motor-runner] INFO motor_runner::compile_cache: SECRET"))
             .is_empty());
         let mut output = Vec::new();
         for _ in 0..100 {

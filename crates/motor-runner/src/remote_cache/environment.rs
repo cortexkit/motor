@@ -23,7 +23,6 @@ pub(crate) const READ_WRITE_MODE: &str = "READ_WRITE";
 pub(crate) enum Mode {
     JobRead,
     JobWrite,
-    Fill,
 }
 
 /// The switch-on environment of one host type, as that role's switch-off
@@ -38,7 +37,7 @@ pub(crate) fn delta(
     delta_for_mode(role, Mode::JobRead, forwarders, bucket, region)
 }
 
-/// Selects write settings for tenant jobs in job-write mode and for fills.
+/// Selects write settings for tenant jobs in job-write mode.
 /// Build-server and Boat jobs keep the read-only delta even if job-write is requested.
 pub(crate) fn delta_for_mode(
     role: HostRole,
@@ -51,16 +50,8 @@ pub(crate) fn delta_for_mode(
     // Each tool's forwarder exposes that tool's own socket as a URL.
     if let Some(forwarder) = forwarders.iter().find(|f| f.tool() == Tool::Sccache) {
         env.extend(small_values(role));
-        match mode {
-            Mode::JobWrite if role == HostRole::TenantVm => {
-                env.insert("SCCACHE_S3_RW_MODE".into(), READ_WRITE_MODE.into());
-            }
-            Mode::Fill => {
-                env.extend(fill_values());
-                env.insert("SCCACHE_RECACHE".into(), "1".into());
-                env.insert("SCCACHE_S3_RW_MODE".into(), READ_WRITE_MODE.into());
-            }
-            Mode::JobRead | Mode::JobWrite => {}
+        if mode == Mode::JobWrite && role == HostRole::TenantVm {
+            env.insert("SCCACHE_S3_RW_MODE".into(), READ_WRITE_MODE.into());
         }
         env.insert("SCCACHE_BUCKET".into(), bucket.into());
         env.insert("SCCACHE_REGION".into(), region.into());
@@ -103,16 +94,6 @@ pub(crate) fn small_values(role: HostRole) -> BTreeMap<String, String> {
         }
     }
     env
-}
-
-/// What a fill adds to a job's delta: each put waits for every read-write
-/// level and fails if any fails, so a remote write failure shows up in the
-/// fill's own statistics.
-pub(crate) fn fill_values() -> BTreeMap<String, String> {
-    BTreeMap::from([(
-        "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY".to_string(),
-        "all".to_string(),
-    )])
 }
 
 #[cfg(test)]

@@ -261,7 +261,7 @@ async fn job_totals_include_refusals_and_survive_new_bindings_and_key_rotation()
 }
 
 #[tokio::test(start_paused = true)]
-async fn fill_duplicates_stay_failures_and_keep_the_write_ledger_unchanged() {
+async fn unconditional_duplicates_stay_failures() {
     let h = Harness::new();
     let writer = h.writer();
     assert_eq!(h.put(&writer, &s3("key"), b"original").await.status, 200);
@@ -270,9 +270,6 @@ async fn fill_duplicates_stay_failures_and_keep_the_write_ledger_unchanged() {
     assert_eq!(h.put(&writer, &s3("key"), b"failed").await.status, 503);
     h.store.status(None);
     assert_eq!(h.get(&writer, &s3("key")).await.body, b"replacement");
-    let ledger = writer.ledger().unwrap().summary();
-    assert_eq!(ledger.puts_stored, 2);
-    assert_eq!(ledger.puts_failed, 1);
     assert_eq!(h.gateway.stats(Tool::Sccache).errors, 0);
     assert!(h
         .store

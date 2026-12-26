@@ -20,7 +20,7 @@ const MARKER: &str = ".motor-build-dir-v1";
 
 pub(crate) fn prepare(config: &Config, request: &Run, target: &Path) {
     let fixed = paths::fixed_paths(config, request).ok().flatten();
-    let workspace = paths::run(request).workspace.checkout().caller;
+    let workspace = paths::run(request).workspace.caller;
     let roots: Vec<_> = std::iter::once(Path::new(workspace.text()))
         .chain(
             request

@@ -32,7 +32,6 @@ impl Backend for HoldBackend {
         Ok(backend::Launch {
             process: None,
             durable_output: false,
-            cache_ledgers: Vec::new(),
             execution: Box::new(HoldExecution(
                 self.0.lock().unwrap().remove(&setup.id).unwrap(),
             )),

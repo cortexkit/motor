@@ -477,7 +477,7 @@ async fn crash_after_move_before_rekey_next_job_sets_up_complete_destination() {
     until(|| runner.core.inner.lock().unwrap().finalizing.is_empty()).await;
     drop(runner);
     next_boot(&config, true);
-    crate::fork_adoption::move_checkout(&roots, source, &destination, || Ok(()), || Ok(()))
+    crate::fork_adoption::move_checkout(&roots, source, &destination, || Ok(()))
         .unwrap();
     let runner = reopen(config);
     {

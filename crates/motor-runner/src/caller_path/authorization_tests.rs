@@ -65,10 +65,10 @@ fn mapped_authorization_spelling_and_component_table() {
         "/home/u/./repo",
         "/home/u/../repo",
     ] {
-        assert!(authorize(&f.config, path, false).is_err(), "{path}");
+        assert!(authorize(&f.config, path).is_err(), "{path}");
     }
     assert_eq!(
-        authorize(&f.config, "/home/u/repo", false).unwrap(),
+        authorize(&f.config, "/home/u/repo").unwrap(),
         f.scratch.join("mapped/u/repo")
     );
     for path in ["/home2/x", "/homeX/x"] {
@@ -78,12 +78,12 @@ fn mapped_authorization_spelling_and_component_table() {
             .owned_workspace_roots
             .push(PathBuf::from(path).parent().unwrap().into());
         assert_eq!(
-            authorize(&identity, path, false).unwrap(),
+            authorize(&identity, path).unwrap(),
             PathBuf::from(path)
         );
     }
     for path in ["relative/path", "/home2/../home/u/repo"] {
-        assert!(authorize(&f.config, path, false).is_err(), "{path}");
+        assert!(authorize(&f.config, path).is_err(), "{path}");
     }
     assert!(authorize(
         &f.config,
@@ -104,15 +104,15 @@ fn mapped_authorization_reserved_names_and_fill_exemption() {
     ] {
         for suffix in ["", "/secret"] {
             let path = format!("/home/{name}{suffix}");
-            assert!(authorize(&f.config, &path, false).is_err(), "{path}");
+            assert!(authorize(&f.config, &path).is_err(), "{path}");
         }
     }
     let checkout = fill_checkout(&f.config, "/home/repo", "/home/repo").unwrap();
     assert!(authorize(&f.config, checkout.to_str().unwrap(), true).is_ok());
-    assert!(authorize(&f.config, checkout.to_str().unwrap(), false).is_err());
+    assert!(authorize(&f.config, checkout.to_str().unwrap()).is_err());
     let nested = fill_checkout(&f.config, "/home/u/repo", "/home/u/repo").unwrap();
     assert!(authorize(&f.config, nested.to_str().unwrap(), true).is_ok());
-    assert!(authorize(&f.config, nested.to_str().unwrap(), false).is_err());
+    assert!(authorize(&f.config, nested.to_str().unwrap()).is_err());
 }
 
 #[test]
@@ -131,12 +131,12 @@ fn mapped_authorization_rejects_namespace_crossings_and_symlinks() {
         "{error}"
     );
     symlink(f.identity.clone(), f.scratch.join("mapped/link")).unwrap();
-    assert!(authorize(&f.config, "/mcaller/link/repo", false)
+    assert!(authorize(&f.config, "/mcaller/link/repo")
         .unwrap_err()
         .to_string()
         .contains("symlink in mapped destination"));
     symlink("missing", f.scratch.join("mapped/dangling")).unwrap();
-    assert!(authorize(&f.config, "/mcaller/dangling/repo", false).is_err());
+    assert!(authorize(&f.config, "/mcaller/dangling/repo").is_err());
 }
 
 fn sibling(path: &str) -> SiblingSnapshot {
@@ -210,7 +210,7 @@ fn collision_table_uses_components_and_bind_plan() {
             .borrow_mut()
             .push((f.scratch.join("source"), PathBuf::from("/home/u/new-tool")))
     });
-    let result = authorize(&f.config, "/home/u/new-tool/child", false);
+    let result = authorize(&f.config, "/home/u/new-tool/child");
     crate::isolation::EXTRA_RUNNER_BINDS.with(|binds| binds.borrow_mut().clear());
     let error = result.unwrap_err().to_string();
     assert!(

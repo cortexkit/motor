@@ -822,7 +822,7 @@ impl Runner {
             }
         }
         if let Err(error) =
-            self.validate_request_writer_paths(crate::caller_path::request(r), None, &r.siblings)
+            self.validate_request_paths(crate::caller_path::request(r), None, &r.siblings)
         {
             return Ok(Err(refusal(
                 RefusalReason::WorkspaceKeyRejected,
@@ -994,7 +994,7 @@ impl Runner {
     pub fn runner_status(&self) -> RunnerStatusReply {
         let now = self.now();
         // Keep retained job history out of the state-lock path of each probe.
-        let (status, permits_held, fill_permits, held_workspaces, oldest_wait_s, caller_work) = {
+        let (status, permits_held, held_workspaces, oldest_wait_s, caller_work) = {
             let inner = self.core.inner.lock().unwrap();
             let usage = self.core.repository_usage.lock().unwrap();
             let active = &usage.active;
@@ -1015,16 +1015,6 @@ impl Runner {
                 .filter(|(id, (_, pending, _))| !pending || inner.starting.contains(id))
                 .map(|(_, (job, _, _))| job.weight)
                 .sum();
-            // Only a tenant VM reports its fill: its host subtracts these
-            // permits from the capacity it advertises, so the broker places
-            // new jobs elsewhere meanwhile.
-            let fill_permits = self.core.config.tenant_vm.then(|| {
-                inner
-                    .writer
-                    .and_then(|id| inner.jobs.get(&id))
-                    .filter(|job| job.terminal.is_none())
-                    .map_or(0, |job| job.weight)
-            });
             // Catalog removal is shared by pressure eviction and idle expiry;
             // retained job history alone cannot establish cache membership.
             let mut held_workspaces: Vec<_> = if self.core.config.tenant_vm {
@@ -1047,7 +1037,6 @@ impl Runner {
             (
                 self.status_with_jobs(&inner, queue_depth, running),
                 permits,
-                fill_permits,
                 held_workspaces,
                 oldest_wait_s,
                 Self::caller_work(&inner, &usage),
@@ -1097,7 +1086,7 @@ impl Runner {
         let health = {
             // VM backends do not participate in the Linux compile cache.
             let remote_cache =
-                (!self.core.config.vm_instance()).then(|| self.remote_cache_health(now));
+                (!self.core.config.vm_instance()).then(|| self.remote_cache_health());
             let mut counters = self.core.health.lock().unwrap();
             RunnerHealth {
                 admission_blocked: self.admission_blocked(),
@@ -1135,7 +1124,8 @@ impl Runner {
                 mem_available_bytes,
                 permits_held: Some(permits_held),
                 permits_cap: Some(self.core.config.max_weight),
-                fill_permits,
+                // motor-host subtracts these from the capacity it advertises.
+                fill_permits: self.core.config.tenant_vm.then_some(0),
                 held_workspaces,
                 queue_wait_1h: Some(counters.queue_wait(now)),
                 windows_guest_agent: self.core.config.windows_runtime.guest_agent_readiness(),
@@ -1169,22 +1159,16 @@ impl Runner {
         // Every claim is in host form: a mapped caller path names no host
         // file, and resolving it on the host could land in an unrelated tree.
         let host = |caller: &str| crate::caller_path::host_path(&self.core.config, caller);
-        let mut passive: Vec<_> = crate::caller_path::keys(&inner.catalog.repositories)
-            .chain(crate::caller_path::keys(&inner.catalog.sibling_commits))
+        let mut passive: Vec<_> = crate::caller_path::keys(&inner.catalog.sibling_commits)
             .map(|path| host(path.caller.text()))
             .collect();
         passive.extend(passive.clone().iter().filter_map(|p| p.canonicalize().ok()));
         for job in inner.jobs.values() {
             if let Some(r) = &job.request {
-                if job.base {
-                    protected.push(host(crate::caller_path::run(r).caller_cwd.text()));
-                }
                 if job.terminal.is_none() || inner.starting.contains(&job.id) {
-                    if !job.base {
-                        protected.push(host(
-                            crate::caller_path::request(r).caller_workspace_key.text(),
-                        ));
-                    }
+                    protected.push(host(
+                        crate::caller_path::request(r).caller_workspace_key.text(),
+                    ));
                     protected.extend(
                         r.siblings
                             .iter()
@@ -1419,13 +1403,13 @@ impl Runner {
             }
         }
         let fleet = self.core.config.sccache_dir();
-        if inner.writer.is_none() && !inner.evicting_caches.contains(&fleet) {
+        if !inner.evicting_caches.contains(&fleet) {
             if let Ok(metadata) = fs::symlink_metadata(&fleet) {
                 if metadata.is_dir() && !metadata.file_type().is_symlink() {
                     // Jobs read the cache through a read-only mount, so the
-                    // directory's own time shows only when the writer last
-                    // added a top-level entry. Its last use is the latest of
-                    // that, the last job to finish, and now while any job is
+                    // directory's own time shows only when a top-level entry
+                    // was last added. Its last use is the latest of that, the
+                    // last job to finish, and now while any job is
                     // admitted, queued or running: each of those reads it.
                     let modified_ms = metadata
                         .modified()?
@@ -1516,14 +1500,11 @@ impl Runner {
     /// Records the outcome of one pressure deletion: the eviction and its
     /// catalog changes, or a failure, which holds the path back from
     /// eviction for a while. A failed deletion of a path that no longer
-    /// exists is not a failure. `cache_cleared` says the shared compiler
-    /// cache was moved away from its path, which empties it even when a
-    /// later step of its deletion failed.
+    /// exists is not a failure.
     fn record_disk_removal(
         &self,
         candidate: &Candidate,
         deleted: io::Result<u64>,
-        cache_cleared: bool,
         report: &mut PressurePass,
     ) {
         let disappeared = deleted.is_err()
@@ -1539,14 +1520,6 @@ impl Runner {
             inner.dropping.remove(key);
             if deleted.is_ok() || disappeared {
                 inner.build_folder_sizes.remove(key);
-            }
-        }
-        // The fill records describe the cache's contents, so they go with
-        // them, also when the deletion failed after the cache had left.
-        if cache_cleared || (deleted.is_ok() && candidate.path == self.core.config.sccache_dir()) {
-            inner.catalog.forget_compiler_cache_fills();
-            if deleted.is_err() {
-                catalog = Some(self.catalog_snapshot(&inner));
             }
         }
         match deleted {
@@ -2024,7 +1997,6 @@ impl Runner {
         let used = {
             let mut inner = self.core.inner.lock().unwrap();
             if !self.core.config.boat_profile
-                || setup.base
                 || !inner.starting.contains(&setup.id)
                 || !inner.reserved.contains_key(key)
                 || crate::caller_path::job_key(&inner.jobs[&setup.id]) != key.as_str()
@@ -2261,7 +2233,7 @@ impl Runner {
                     Ok(Some(bytes)) => Ok(bytes),
                     Err(error) => Err(error),
                 };
-                self.record_disk_removal(&candidate, deleted, false, report);
+                self.record_disk_removal(&candidate, deleted, report);
                 free = probe()?;
                 if free >= soft && !sweep_idle_workspaces && !self.core.config.boat_profile {
                     self.core.health.lock().unwrap().record(self.now(), |c| {
@@ -2375,7 +2347,6 @@ impl Runner {
             });
             #[cfg(not(target_os = "linux"))]
             let access: io::Result<()> = authorization;
-            let mut cache_cleared = false;
             let deleted = access.and_then(|()| {
                 if candidate.path.parent() == Some(self.core.trees.state.join("git-deps").as_path())
                 {
@@ -2399,23 +2370,7 @@ impl Runner {
                 } else if candidate.path == self.core.config.sccache_dir() {
                     let trash = self.trash().join(format!("sccache-{}", Uuid::now_v7()));
                     fs::create_dir_all(self.trash())?;
-                    #[cfg(target_os = "linux")]
-                    if self.core.config.writer_account.is_some() {
-                        crate::isolation::retire_writer_cache(&candidate.path, &trash)?;
-                    } else {
-                        fs::rename(&candidate.path, &trash)?;
-                    }
-                    #[cfg(not(target_os = "linux"))]
                     fs::rename(&candidate.path, &trash)?;
-                    // From here on jobs see an empty cache, whatever fails next.
-                    cache_cleared = true;
-                    #[cfg(target_os = "linux")]
-                    if let Some(account) = self.core.config.writer_account {
-                        crate::isolation::prepare_writer_cache(&candidate.path, account)?;
-                    } else {
-                        fs::create_dir_all(&candidate.path)?;
-                    }
-                    #[cfg(not(target_os = "linux"))]
                     fs::create_dir_all(&candidate.path)?;
                     fs::remove_dir_all(trash)?;
                 } else {
@@ -2423,69 +2378,13 @@ impl Runner {
                 }
                 Ok(bytes)
             });
-            #[cfg(target_os = "linux")]
-            let deleted = deleted.and_then(|bytes| {
-                if candidate.workspace.is_some() {
-                    crate::seed::forget(&self.core.trees.state, &candidate.path)?;
-                }
-                Ok(bytes)
-            });
-            self.record_disk_removal(&candidate, deleted, cache_cleared, report);
+            self.record_disk_removal(&candidate, deleted, report);
             free = probe()?;
             if free >= soft && !sweep_idle_workspaces && !self.core.config.boat_profile {
                 self.core.health.lock().unwrap().record(self.now(), |c| {
                     c.skipped_recent += skipped_recent.len() as u64;
                 });
                 return Ok(None);
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if free < soft {
-            // Bases share the job filesystem, but are not workspace build
-            // folders. Sacrifice their warmth only after all three old passes.
-            let candidates = crate::build_base::eviction_candidates(&self.core.trees.state)
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "cannot enumerate build bases for disk eviction");
-                    Vec::new()
-                });
-            for candidate in candidates {
-                if free >= soft {
-                    break;
-                }
-                let deleted = (|| -> io::Result<Option<u64>> {
-                    let Some(retired) = crate::build_base::claim_eviction(&candidate)? else {
-                        return Ok(None);
-                    };
-                    let bytes = allocated_bytes(&retired, device)?;
-                    crate::build_base::remove_retired(&retired)?;
-                    Ok(Some(bytes))
-                })();
-                let before = free;
-                free = probe()?;
-                match deleted {
-                    Ok(Some(bytes)) => {
-                        let path = candidate.store.join("current");
-                        report.record(bytes);
-                        let eviction = DiskEviction {
-                            path: path.to_string_lossy().into_owned(),
-                            bytes,
-                            last_used_ms: candidate.last_used_ms,
-                            evicted_ms: self.now(),
-                        };
-                        self.core.health.lock().unwrap().record(self.now(), |c| {
-                            c.evictions += 1;
-                            c.eviction_bytes += bytes;
-                        });
-                        self.core.inner.lock().unwrap().last_eviction = Some(eviction);
-                        tracing::info!(repository = %candidate.store.display(), generation = "current",
-                            last_used_ms = candidate.last_used_ms, bytes_freed = free.saturating_sub(before),
-                            allocated_bytes = bytes, pass = 4, "runner build base eviction");
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(repository = %candidate.store.display(), %error, "runner build base eviction failed");
-                    }
-                }
             }
         }
         #[cfg(target_os = "linux")]

@@ -30,7 +30,7 @@ fn hold_commitments(inner: &Inner) -> Result<(Option<u64>, u32), Option<String>>
     for job in inner.jobs.values().filter(|job| job.terminal.is_none()) {
         // An upload, queued job or setup in flight already has a claim on
         // a slot but no start time. Don't queue more work behind it.
-        if job.state != JobState::Running || job.base {
+        if job.state != JobState::Running {
             return Err(None);
         }
         let timeout = job
@@ -138,8 +138,6 @@ impl Runner {
                 && inner.admitting.is_empty()
                 && inner.admission_saves.is_empty()
                 && inner.terminal_saves.is_empty()
-                && inner.base_finishes.is_empty()
-                && inner.base_settling.is_empty()
                 && inner.finalizing.is_empty()
                 && !self.core.config.hold_blocked_by_backend()
                 && self.core.quarantined.is_empty();

@@ -35,7 +35,7 @@ impl Runner {
 const GATE_PRIORITY_WAIT_MS: u64 = 10 * 60 * 1_000;
 
 fn priority(job: &Job, now: u64) -> bool {
-    !job.base && (job.gate_job() || job.queue_wait_ms(now) >= GATE_PRIORITY_WAIT_MS)
+    job.gate_job() || job.queue_wait_ms(now) >= GATE_PRIORITY_WAIT_MS
 }
 
 fn past_backfill_grace(job: &Job, now: u64) -> bool {
@@ -43,7 +43,7 @@ fn past_backfill_grace(job: &Job, now: u64) -> bool {
 }
 
 pub(super) fn foreground_stops_backfill(job: &Job, now: u64) -> bool {
-    !job.base && (priority(job, now) || past_backfill_grace(job, now))
+    priority(job, now) || past_backfill_grace(job, now)
 }
 
 fn workspace_head<'a>(inner: &'a Inner, queue: &[Uuid], now: u64) -> Option<&'a Job> {
@@ -91,9 +91,9 @@ impl DispatchIndex {
     /// job to start on a workspace therefore holds back every job that
     /// declares an overlapping sibling and was accepted after it. Holding
     /// only later arrivals keeps the waits acyclic: two repositories that
-    /// name each other as siblings cannot hold each other back. Cache-fill
-    /// jobs and jobs that can never fit the runner do not hold anyone. With
-    /// snapshot siblings there is no shared checkout, so nobody is held.
+    /// name each other as siblings cannot hold each other back. Jobs that can
+    /// never fit the runner do not hold anyone. With snapshot siblings there
+    /// is no shared checkout, so nobody is held.
     pub(super) fn held_by_queued_workspace(
         &self,
         inner: &Inner,
@@ -117,7 +117,6 @@ impl DispatchIndex {
                 .any(|sibling| Self::overlap(key, paths::sibling(sibling).caller.text()))
                 && workspace_head(inner, queue, now).is_some_and(|head| {
                     head.id != job.id
-                        && !head.base
                         && head.weight <= max_weight
                         && head.order < job.order
                 })
@@ -125,8 +124,7 @@ impl DispatchIndex {
     }
 
     /// Choose each workspace's head by priority and arrival. Dispatch tries
-    /// priority heads first, then cache fills for the repositories whose
-    /// foreground jobs arrived most recently, then heads queued for at least
+    /// priority heads first, then heads queued for at least
     /// `BACKFILL_GRACE_MS`, then the rest, rotating between workspaces.
     pub(super) fn heads(&self, inner: &Inner, now: u64) -> Vec<Uuid> {
         let mut heads: Vec<_> = self
@@ -136,22 +134,11 @@ impl DispatchIndex {
             .map(|job| {
                 if priority(job, now) {
                     (0, job.order, 0, job.id)
-                } else if job.base {
-                    let newest = job
-                        .request
-                        .as_ref()
-                        .and_then(|request| {
-                            self.newest_arrivals
-                                .get(paths::request(request).caller_repository_root.text())
-                        })
-                        .copied()
-                        .unwrap_or(0);
-                    (1, u64::MAX - newest, job.order, job.id)
                 } else if past_backfill_grace(job, now) {
-                    (2, job.order, 0, job.id)
+                    (1, job.order, 0, job.id)
                 } else {
                     (
-                        3,
+                        2,
                         inner
                             .rotation
                             .get(crate::caller_path::job_key(job))

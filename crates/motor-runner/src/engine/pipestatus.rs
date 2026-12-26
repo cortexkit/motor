@@ -24,7 +24,7 @@ impl Runner {
         let record = directory.join(motor_winagent::pipestatus::RECORD_FILE);
         match crate::filesystem::read_nofollow(&record).and_then(motor_winagent::pipestatus::read) {
             Ok(codes) => self.report_pipestatus(id, codes),
-            // Cache fills and jobs started by an older runner have no record.
+            // Jobs started by an older runner have no record.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::warn!(job_id = %id, %error, "pipeline exit codes unavailable");

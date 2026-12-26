@@ -5,10 +5,6 @@ mod backend;
 mod boat_quota;
 #[cfg(target_os = "linux")]
 mod boat_quota_events;
-// Storage and seeding callers consume these inputs in the build-base lifecycle.
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
-mod build_base;
 mod caller_path;
 #[cfg(target_os = "linux")]
 mod cargo_build_dir;
@@ -52,13 +48,7 @@ mod platform;
 mod privilege;
 mod return_paths;
 #[cfg(target_os = "linux")]
-mod seed;
-#[cfg(target_os = "linux")]
-mod seed_times;
-#[cfg(target_os = "linux")]
 mod source_seal;
-// Cache records and publication policy are portable; the sandbox transport is
-// Unix-only.
 mod job_memory_budget;
 #[cfg_attr(any(not(test), not(target_os = "linux")), allow(dead_code))]
 mod remote_cache;
@@ -124,9 +114,6 @@ mod vsock;
 mod windows;
 mod workspace;
 mod workspace_access;
-mod writer;
-#[cfg(target_os = "linux")]
-pub use writer::CacheFill;
 
 pub use backend::BackendKind;
 #[cfg(target_os = "linux")]
@@ -149,11 +136,6 @@ pub fn physical_chmod(args: &[String]) -> std::io::Result<()> {
 #[doc(hidden)]
 pub fn dispatch_permission_helper(args: &[String]) -> Option<std::io::Result<()>> {
     permissions::helper_dispatch(args)
-}
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub fn staging_generation_helper(action: &str, args: &[String]) -> std::io::Result<()> {
-    permissions::staging_helper(action, args)
 }
 #[cfg(target_os = "linux")]
 pub fn source_seal_helper(action: &str, args: &[String]) -> std::io::Result<()> {

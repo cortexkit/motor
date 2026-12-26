@@ -339,8 +339,7 @@ fn net_fetches_missing_crate_without_writing_shared_cache(per_job: bool) {
     for name in ["registry", "git"] {
         // Production defaults name both reader accounts. Exercise ACL copy-up
         // as well as file data, and leave the shared ACLs untouched.
-        grant_read_only_tree_as(&source.join(name), true, USER).unwrap();
-        grant_read_only_tree_as(&source.join(name), true, WRITER_USER).unwrap();
+        grant_read_only_tree(&source.join(name), true).unwrap();
     }
     let image_before = image.as_ref().map(|image| CacheSnapshot::capture(image));
     let mut mounts = SourceMounts(Vec::new());
@@ -350,7 +349,7 @@ fn net_fetches_missing_crate_without_writing_shared_cache(per_job: bool) {
                 fs::create_dir_all(path).unwrap();
             }
             fs::create_dir(layer.upper.join("cache")).unwrap();
-            grant_read_only_tree_as(&layer.upper, true, USER).unwrap();
+            grant_read_only_tree(&layer.upper, true).unwrap();
             checked(
                 crate::privilege::command("/usr/bin/mount")
                     .args(["-t", "overlay", "-o", &layer.options(), "overlay"])

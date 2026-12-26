@@ -138,16 +138,12 @@ fn blocker(value: &Value) -> &'static str {
     match value.as_str() {
         Some("queued") => "queued",
         Some("running") => "running",
-        Some("fill") => "fill",
         Some("starting") => "starting",
         Some("reserved") => "reserved",
         Some("preparing") => "preparing",
         Some("admitting") => "admitting",
         Some("admission_save") => "admission_save",
-        Some("base_finish") => "base_finish",
-        Some("base_settle") => "base_settle",
         Some("finalizing") => "finalizing",
-        Some("writer") => "writer",
         _ => "status_unavailable",
     }
 }
@@ -564,7 +560,6 @@ mod tests {
             "starting",
             "running",
             "finalizing",
-            "fill",
             "admission_save",
         ] {
             let reply = activate(

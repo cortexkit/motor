@@ -1,13 +1,12 @@
-//! How build tools inside a job or fill sandbox reach the gateway.
+//! How build tools inside a job sandbox reach the gateway.
 //!
-//! Jobs and fills run with a private network namespace, so no TCP port on the
-//! host can reach them. Instead the runner creates, per unit, one Unix socket
+//! Jobs run with a private network namespace, so no TCP port on the host can
+//! reach them. Instead the runner creates, per unit, one Unix socket
 //! per active tool in the unit's private runtime directory and binds that
 //! directory read-only into the unit's sandbox at [`SANDBOX_SOCKETS`]. A job's
 //! sockets are read or create-only sockets owned by that job, so every read
-//! connection is attributed to exactly one job; a fill's sockets are write sockets, each
-//! with its own PUT ledger. No socket is ever bound into another unit's
-//! sandbox, so a job has no path at all to a fill's write endpoint.
+//! connection is attributed to exactly one job. No socket is ever bound into
+//! another unit's sandbox.
 //!
 //! Tools that need an `http://` URL reach their socket through a forwarder
 //! (built from `cache-forwarder.rs.in`) that the unit's fixed shell starts
@@ -48,18 +47,6 @@ pub(crate) struct Transport {
     tools: Vec<(Tool, u16)>,
     job_write: bool,
     fault: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
-}
-
-/// Whose sockets a unit gets.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Role<'a> {
-    /// A job's sockets; read-only unless its transport carries a stored write grant.
-    /// The job id identifies the job these sockets belong to.
-    Job(&'a str),
-    /// A job's create-only sccache socket; ccache remains read-only.
-    JobWrite(&'a str),
-    /// A trusted fill's write sockets.
-    Fill,
 }
 
 impl Transport {
@@ -109,7 +96,7 @@ impl Transport {
 
     #[cfg(target_os = "linux")]
     /// The trusted backend selects this from the job's recorded grant and keys.
-    /// It changes only a job's sccache socket, never ccache or a fill endpoint.
+    /// It changes only the sccache socket, never ccache.
     pub(crate) fn job_write(mut self, enabled: bool) -> Self {
         self.job_write = enabled;
         self
@@ -145,11 +132,7 @@ impl Transport {
     /// unit's account access to [`Sockets::paths`] and binds `directory` at
     /// [`SANDBOX_SOCKETS`] in that unit's sandbox only. Each socket is served
     /// until the returned value is dropped.
-    pub(crate) fn open(&self, directory: &Path, role: Role<'_>) -> io::Result<Sockets> {
-        let role = match role {
-            Role::Job(job) if self.job_write => Role::JobWrite(job),
-            role => role,
-        };
+    pub(crate) fn open(&self, directory: &Path, job: &str) -> io::Result<Sockets> {
         std::fs::DirBuilder::new().mode(0o755).create(directory)?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?;
         // Binding a listener spawns its accept task on the runner's runtime;
@@ -160,17 +143,11 @@ impl Transport {
             forwarders: Vec::new(),
         };
         for &(tool, port) in &self.tools {
-            let binding = match role {
-                Role::JobWrite(job) if tool == Tool::Sccache => {
-                    self.gateway.job_create_binding(job, &self.tenant)
-                }
-                Role::Job(job) | Role::JobWrite(job) => {
-                    self.gateway
-                        .read_binding(job, &self.tenant, tool, adapter(tool))
-                }
-                Role::Fill => self
-                    .gateway
-                    .write_binding(&self.tenant, tool, adapter(tool)),
+            let binding = if self.job_write && tool == Tool::Sccache {
+                self.gateway.job_create_binding(job, &self.tenant)
+            } else {
+                self.gateway
+                    .read_binding(job, &self.tenant, tool, adapter(tool))
             };
             let path = directory.join(socket_name(tool));
             let listener = self.gateway.listen(&path, binding)?;
@@ -205,14 +182,6 @@ impl Sockets {
     /// The forwarders the unit's shell starts, one per tool.
     pub(crate) fn forwarders(&self) -> &[Forwarder] {
         &self.forwarders
-    }
-    /// The write ledgers of a fill's sockets, one per tool the fill runs.
-    /// A read socket has none, so this is empty for a job.
-    pub(crate) fn ledgers(&self) -> Vec<std::sync::Arc<super::gateway::WriteLedger>> {
-        self.listeners
-            .iter()
-            .filter_map(|listener| listener.binding().ledger().cloned())
-            .collect()
     }
 }
 

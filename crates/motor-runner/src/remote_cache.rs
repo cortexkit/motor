@@ -5,8 +5,7 @@
 //! sockets and signs their requests with that generation; the transport
 //! creates each unit's sockets and the forwarders that expose them inside the
 //! unit's sandbox. The runtime starts them only for an isolated, opted-in runner.
-//! Records and publication policy are shared across platforms; provisioning
-//! file access, gateways and sandbox transports are Unix-only.
+//! Provisioning file access, gateways and sandbox transports are Unix-only.
 pub(crate) const DEFAULT_JOB_PUT_OBJECTS: u64 = 5_000;
 pub(crate) const DEFAULT_JOB_PUT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub(crate) const DEFAULT_JOB_PUTS: usize = 16;
@@ -20,8 +19,6 @@ pub(crate) mod gateway;
 #[cfg(unix)]
 pub(crate) mod job_totals;
 pub(crate) mod provisioning;
-pub(crate) mod publication;
-pub(crate) mod publishing;
 #[cfg(unix)]
 pub(crate) mod runtime;
 #[cfg(unix)]

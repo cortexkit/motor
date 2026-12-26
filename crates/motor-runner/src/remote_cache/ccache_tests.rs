@@ -34,7 +34,7 @@ fn all_roles_use_private_remote_only_ccache_without_compiler_wrappers() {
     for role in [HostRole::BuildServer, HostRole::Boat, HostRole::TenantVm] {
         let mut env =
             super::super::environment::delta(role, std::slice::from_ref(&forwarder), "b", "r");
-        env.extend(environment(&forwarder, false, "/caller/project"));
+        env.extend(environment(&forwarder, "/caller/project"));
         assert_eq!(
             env,
             BTreeMap::from([
@@ -51,11 +51,6 @@ fn all_roles_use_private_remote_only_ccache_without_compiler_wrappers() {
             ])
         );
     }
-    let fill = environment(&forwarder, true, "/fill/project");
-    assert_eq!(fill["CCACHE_REMOTE_STORAGE"], "http://127.0.0.1:4182");
-    assert_eq!(fill["CCACHE_RECACHE"], "true");
-    assert_eq!(fill["CCACHE_REMOTE_ONLY"], "true");
-    assert_eq!(fill["CCACHE_BASEDIR"], "/fill/project");
 }
 
 #[test]
@@ -88,7 +83,10 @@ fn ccache_statistics_reader_rejects_symlinks_and_oversized_output() {
         .join(id.to_string())
         .join("output");
     fs::create_dir_all(&output).unwrap();
-    let read = || crate::writer::fill::ccache_statistics(&scratch, id);
+    let read = || {
+        super::super::job_totals::read_output(&scratch, id, STATS_FILE)
+            .and_then(|bytes| statistics(&bytes))
+    };
     assert!(read().is_err());
     fs::write(output.join(STATS_FILE), b"").unwrap();
     assert!(read().is_err());
@@ -106,17 +104,4 @@ fn ccache_statistics_reader_rejects_symlinks_and_oversized_output() {
     fs::remove_file(output.join(STATS_FILE)).unwrap();
     fs::copy(&outside, output.join(STATS_FILE)).unwrap();
     assert_eq!(read().unwrap()[REMOTE_HIT], 1);
-    assert_eq!(
-        crate::writer::fill::ccache_write_failures(&scratch, id).unwrap(),
-        0
-    );
-    fs::write(
-        output.join(STATS_FILE),
-        "remote_storage_hit 0\nremote_storage_error 2\nremote_storage_timeout 3\n",
-    )
-    .unwrap();
-    assert_eq!(
-        crate::writer::fill::ccache_write_failures(&scratch, id).unwrap(),
-        5
-    );
 }

@@ -1,6 +1,6 @@
-//! Shared sandbox paths and Cargo inputs for dependency cache keys.
-//! Matching these inputs between motor-cache fills and motor-job readers is necessary for dependency
-//! hits; otherwise identical sources produce unrelated cache entries.
+//! Shared sandbox paths and Cargo inputs for compile-cache keys. Every job
+//! builds with the same ones, otherwise identical sources produce unrelated
+//! cache entries.
 //!
 //! [sccache 0.20.0's Rust key inputs](https://github.com/mozilla/sccache/blob/v0.20.0/src/compiler/rust.rs#L2155-L2280), in order:
 //! 1. Cache format version.
@@ -23,115 +23,26 @@
 //! such as arguments, the cwd and environment values, except dep-info variables
 //! named in `SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`. Motor does not set these options
 //! for the shared cache. Registry/git dependencies compile from their package
-//! directory under the shared Cargo home, not from the workspace; both accounts
-//! therefore see the same working directory. The writer forces Cargo's local crates incremental,
-//! including release builds. The trusted shim strips CARGO_INCREMENTAL and
+//! directory under the shared Cargo home, not from the workspace; every job
+//! therefore sees the same working directory. The trusted shim strips CARGO_INCREMENTAL and
 //! CARGO_BUILD_INCREMENTAL after Cargo has emitted per-crate incremental flags:
 //! by default [sccache rejects a literal `1`](https://github.com/mozilla/sccache/blob/v0.20.0/src/commands.rs#L996-L1014)
-//! in either variable even for cacheable dependencies. Stripping them also
-//! matches reader keys when a job explicitly enables incremental compilation.
+//! in either variable even for cacheable dependencies.
 //! `OUT_DIR` is hashed as environment input only when dep-info names it.
-//!
-//! Reader misses are aggregate, not per-unit. They request at most one refill per
-//! repository/default-branch-tip/descriptor, only when the submitted snapshot's
-//! descriptor matches. The persisted bound prevents features or profiles omitted
-//! by the warm command from causing endless fills. If the same tip is evicted
-//! again after that refill, it stays partly cold until a default-branch change.
-//! Descriptors include the repository's warm command, not the job's command,
-//! in-command features, rustflags or submitted environment.
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 pub(crate) const TARGET: &str = "/run/motor/target";
 pub(crate) const CACHE: &str = "/motor-cache";
 pub(crate) const CARGO_HOME: &str = "/motor-home/cargo";
 
-/// Format-1 build-base environment key for reusing Cargo build artifacts, not
-/// sccache's compile key. Frame names and values to distinguish swapped values,
-/// empty values and missing variables.
+/// Identifies the build-slot supervisor source embedded in this runner.
 #[cfg(target_os = "linux")]
-pub(crate) fn environment_fingerprint(env: &BTreeMap<String, String>) -> String {
+pub(crate) fn supervisor_digest() -> String {
     use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for (name, value) in env {
-        if (name.starts_with("CARGO_")
-            || matches!(
-                name.as_str(),
-                "RUSTFLAGS" | "RUSTDOCFLAGS" | "RUSTC_WRAPPER"
-            ))
-            && !matches!(name.as_str(), "CARGO_BUILD_JOBS" | "CARGO_INCREMENTAL")
-        {
-            for input in [name, value] {
-                hash.update(
-                    u32::try_from(input.len())
-                        .expect("environment input exceeds u32")
-                        .to_be_bytes(),
-                );
-                hash.update(input.as_bytes());
-            }
-        }
-    }
-    format!("{:x}", hash.finalize())
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod fingerprint_tests {
-    use super::*;
-
-    #[test]
-    fn environment_fingerprint_uses_sorted_length_framed_names_and_values() {
-        let env = BTreeMap::from([
-            ("RUSTFLAGS".into(), "-C debuginfo=1".into()),
-            ("CARGO_Z".into(), "".into()),
-            ("CARGO_A".into(), "x".into()),
-        ]);
-        // Independently encoded as u32 big-endian byte lengths, in name order.
-        assert_eq!(
-            environment_fingerprint(&env),
-            "d781bb0df880ed0548e7bda8d7b04640f855ee280e2e2bd40be953ff63b2c945"
-        );
-        let mut changed = env.clone();
-        changed.insert("CARGO_A".into(), "".into());
-        changed.insert("CARGO_Z".into(), "x".into());
-        assert_ne!(
-            environment_fingerprint(&env),
-            environment_fingerprint(&changed)
-        );
-        changed = env.clone();
-        changed.remove("CARGO_Z");
-        assert_ne!(
-            environment_fingerprint(&env),
-            environment_fingerprint(&changed)
-        );
-        for name in [
-            "CARGO_FUTURE_VARIABLE",
-            "RUSTFLAGS",
-            "RUSTDOCFLAGS",
-            "RUSTC_WRAPPER",
-        ] {
-            changed = env.clone();
-            changed.insert(name.into(), "é=value".into());
-            assert_ne!(
-                environment_fingerprint(&env),
-                environment_fingerprint(&changed),
-                "{name}"
-            );
-        }
-        for name in [
-            "CARGO_BUILD_JOBS",
-            "CARGO_INCREMENTAL",
-            "RUST_TEST_THREADS",
-            "NEXTEST_TEST_THREADS",
-            "SCCACHE_BUCKET",
-        ] {
-            changed = env.clone();
-            changed.insert(name.into(), "different".into());
-            assert_eq!(
-                environment_fingerprint(&env),
-                environment_fingerprint(&changed),
-                "{name}"
-            );
-        }
-    }
+    format!(
+        "{:x}",
+        Sha256::digest(include_bytes!("../../prefrontal-build-slot/src/main.rs"))
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -139,7 +50,7 @@ pub(crate) fn build_directory() -> String {
     format!("{TARGET}/bd/{{workspace-path-hash}}")
 }
 
-/// Set the output layout shared by isolated Linux jobs and cache fills.
+/// Set the output layout shared by isolated Linux jobs.
 pub(crate) fn target_environment(env: &mut BTreeMap<String, String>) {
     env.insert("CARGO_TARGET_DIR".into(), TARGET.into());
     // macOS and Windows keep Cargo's existing intermediate-output layout.
@@ -147,7 +58,7 @@ pub(crate) fn target_environment(env: &mut BTreeMap<String, String>) {
     env.insert("CARGO_BUILD_BUILD_DIR".into(), build_directory());
 }
 
-/// Keep profile defaults identical for fills and readers: they affect rustc's
+/// Keep profile defaults identical for all jobs: they affect rustc's
 /// arguments and sccache also hashes the Cargo profile environment values.
 /// Explicit job or repository settings win over the space-saving Linux default.
 #[cfg(target_os = "linux")]
@@ -240,14 +151,12 @@ fn snapshot_profile(repository: &Path, tree: &str, file: &str) -> Option<String>
         .ok()
 }
 
-/// Use the same Cargo output layout and dependency inputs for readers and fills.
+/// Use the same Cargo output layout and dependency inputs for all jobs.
 /// sccache hashes `CARGO_HOME` and profile debug defaults directly. The trusted
 /// compiler shim hides `CARGO_NET_OFFLINE` from sccache so network jobs can use
-/// the same Rust cache keys as offline jobs and fills. `CARGO_TARGET_DIR` and
+/// the same Rust cache keys as offline jobs. `CARGO_TARGET_DIR` and
 /// `CARGO_BUILD_BUILD_DIR` set Cargo's output layout; they only affect sccache
 /// through hashed arguments or rustc's dependency-information files.
-/// Writers enable incremental in Cargo; the compiler shim strips the environment
-/// flags before sccache sees them, preserving Cargo's per-crate flags.
 pub(crate) fn cargo_environment(env: &mut BTreeMap<String, String>, repository: &Path, tree: &str) {
     env.remove("CARGO_INCREMENTAL");
     target_environment(env);
@@ -277,22 +186,6 @@ pub(crate) fn reader_environment(
     ] {
         env.insert(key.into(), value);
     }
-}
-
-/// Whether any top-level shard may hold compiled entries. sccache 0.20.0
-/// uses one-hex-digit shard directories (see `writer::cache`); neither
-/// `preprocessor/` nor `CACHEDIR.TAG` is a compiled entry. A missing cache is empty.
-/// Only the Linux runner has a shared cache to inspect.
-#[cfg(target_os = "linux")]
-pub(crate) fn holds_entries(fleet: &Path) -> io::Result<bool> {
-    for shard in "0123456789abcdef".chars() {
-        match fs::symlink_metadata(fleet.join(shard.to_string())) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
 }
 
 /// Follow Cargo's ancestor search and its preference for config over config.toml.

@@ -197,9 +197,6 @@ impl Runner {
         let blocking = blocking_head();
         let label = match blocking {
             Some((_, true)) => "gate job ahead",
-            Some((head, false)) if inner.jobs[&head].base => {
-                "cache fill ahead needs more free permits"
-            }
             Some((_, false)) => "older job ahead needs more free permits",
             None => {
                 if let Some(reason) = inner.queue_wait_history.vm_start.borrow().get(&id) {

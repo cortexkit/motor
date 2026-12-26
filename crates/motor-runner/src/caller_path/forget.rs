@@ -150,12 +150,6 @@ pub(crate) fn load_plan(config: &Config, prefix: &str) -> io::Result<Plan> {
     for entry in split.caller.workspaces.values() {
         note(&entry.mappings)?;
     }
-    for entry in split.caller.repositories.values() {
-        note(&entry.mappings)?;
-    }
-    for entry in split.caller.legacy_checkouts.values() {
-        note(&entry.mappings)?;
-    }
     for entry in split.caller.sibling_commits.values() {
         note(&entry.mappings)?;
     }
@@ -308,35 +302,6 @@ pub(crate) fn step_two(config: &Config, plan: &Plan) -> io::Result<()> {
             push(key, &entry.mappings);
         }
     }
-    for (key, entry) in &plan.split.caller.repositories {
-        if !pins_prefix(&entry.mappings, &plan.prefix)
-            || plan.split.identity.repositories.contains_key(key)
-        {
-            continue;
-        }
-        if let Some(desired) = entry.record.desired.as_ref() {
-            let checkout = Path::new(&desired.workspace)
-                .parent()
-                .map(|parent| {
-                    parent.join(format!(
-                        ".motor-base-{}-{}",
-                        config.instance,
-                        crate::workspace::name(key)
-                    ))
-                })
-                .and_then(|path| path.to_str().map(str::to_owned));
-            if let Some(checkout) = checkout {
-                push(&checkout, &entry.mappings);
-            }
-        }
-    }
-    for (key, entry) in &plan.split.caller.legacy_checkouts {
-        if pins_prefix(&entry.mappings, &plan.prefix)
-            && !plan.split.identity.legacy_checkouts.contains_key(key)
-        {
-            push(key, &entry.mappings);
-        }
-    }
     for (host, root) in targets {
         match root {
             Some(root) => {
@@ -472,26 +437,6 @@ pub(crate) fn step_four(config: &Config, plan: &Plan) -> io::Result<Vec<String>>
     drop_collection("workspace", workspaces.clone());
     for key in &workspaces {
         caller.workspaces.remove(key);
-    }
-    let repositories: Vec<_> = caller
-        .repositories
-        .iter()
-        .filter(|(_, entry)| pins_prefix(&entry.mappings, &plan.prefix))
-        .map(|(key, _)| key.clone())
-        .collect();
-    drop_collection("repository", repositories.clone());
-    for key in &repositories {
-        caller.repositories.remove(key);
-    }
-    let legacy: Vec<_> = caller
-        .legacy_checkouts
-        .iter()
-        .filter(|(_, entry)| pins_prefix(&entry.mappings, &plan.prefix))
-        .map(|(key, _)| key.clone())
-        .collect();
-    drop_collection("legacy-checkout", legacy.clone());
-    for key in &legacy {
-        caller.legacy_checkouts.remove(key);
     }
     let commits: Vec<_> = caller
         .sibling_commits
