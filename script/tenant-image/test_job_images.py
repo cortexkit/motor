@@ -122,7 +122,9 @@ class JobImageTests(unittest.TestCase):
     def test_verifier_refuses_fifo_and_socket_fixtures(self):
         self.split()
         fifo = self.tools / "fifo"
-        os.mkfifo(fifo, 0o644)
+        os.mkfifo(fifo)
+        # The umask takes bits away from the mode of a new pipe.
+        fifo.chmod(0o644)
         with self.assertRaisesRegex(ValueError, "unsupported toolchain file type"):
             job_images.verify_toolchain(self.tools, self.job_uid, owner=os.geteuid(), group=os.getegid())
         fifo.unlink()

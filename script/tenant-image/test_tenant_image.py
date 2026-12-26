@@ -348,7 +348,7 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "test-1")
         self.assertEqual(manifest["kernel_sha256"], hashlib.sha256(b"kernel").hexdigest())
         self.assertEqual(manifest["rootfs_sha256"], hashlib.sha256(b"root filesystem").hexdigest())
-        self.assertEqual(manifest["runner_sha256"], "069f73902805b426f72c61c743c034fef0262f96a32a363c8b514b6f342c8403")
+        self.assertEqual(manifest["runner_sha256"], hashlib.sha256(self.runner.read_bytes()).hexdigest())
         self.assertIn("root=/dev/vda ro init=/sbin/motor-init", manifest["boot_args"])
         self.assertFalse((target / ".work").exists())
         self.assertEqual((target / "rootfs").stat().st_mode & 0o222, 0)
