@@ -367,6 +367,52 @@ async fn a_slow_caller_that_keeps_reading_gets_its_whole_frame() {
     server.abort();
 }
 
+#[tokio::test]
+async fn an_idle_caller_reads_the_replay_only_when_it_changes() {
+    let (runtime, _, _) = fixture();
+    let c = claims(JOB);
+    claim(&runtime, &c);
+    let started = json!({"type":"started","job_id":JOB,"seq":0});
+    append(&runtime, started.clone()).await;
+    let stream = runtime.job_stream(JOB).unwrap();
+    let (mut client, mut server) = tokio::io::duplex(8192);
+    let serving = runtime.clone();
+    let server = tokio::spawn(async move {
+        serve_stream(&serving, &c, &mut server, false, Reader::default(), true).await
+    });
+    assert_eq!(read_frame(&mut client).await.unwrap(), started);
+    let reads = || stream.with_store(|store| Ok(store.cursor_reads())).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = reads();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(reads(), before);
+
+    // Below the host's heartbeat interval, which would also wake the caller.
+    let limit = Duration::from_secs(5);
+    for seq in 1..=50 {
+        let output = json!({"type":"output","seq":seq,"stream":"stdout","bytes":"eA=="});
+        append(&runtime, output.clone()).await;
+        let frame = tokio::time::timeout(limit, read_frame(&mut client))
+            .await
+            .expect("a stored frame must wake the caller")
+            .unwrap();
+        assert_eq!(frame, output);
+    }
+    // A replay that fails wakes the caller too.
+    assert!(stream
+        .with_store(|_| Err::<(), _>(anyhow::anyhow!("disk failed")))
+        .is_err());
+    let frame = tokio::time::timeout(limit, read_frame(&mut client))
+        .await
+        .expect("a failed replay must wake the caller")
+        .unwrap();
+    assert_eq!(frame["outcome"]["type"], "outcome_unknown");
+    assert!(matches!(
+        server.await.unwrap().unwrap(),
+        ConnectionEnd::SentFinalFrames
+    ));
+}
+
 #[test]
 fn replay_timeout_logs_frame_progress() {
     let frame = json!({"type":"started","job_id":JOB,"seq":0});

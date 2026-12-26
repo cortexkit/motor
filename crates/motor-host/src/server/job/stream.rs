@@ -108,6 +108,8 @@ pub(crate) struct Stream {
     store: Mutex<std::result::Result<Store, String>>,
     input: Mutex<Option<mpsc::Sender<Input>>>,
     runner_heartbeat: watch::Sender<Option<Vec<u8>>>,
+    /// Wakes callers that have read everything when the store changes.
+    store_changed: watch::Sender<()>,
     running: AtomicBool,
     upload_detached: AtomicBool,
     caller_upload: Mutex<CallerUpload>,
@@ -197,6 +199,7 @@ impl Stream {
     pub(super) fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut store = self.store.lock().expect("replay store");
         let already_quarantined = store.is_err();
+        let before = store.as_ref().ok().map(Store::revision);
         let result = match &mut *store {
             Ok(store) => f(store),
             Err(error) => Err(anyhow::anyhow!("quarantined job replay: {error}")),
@@ -211,6 +214,9 @@ impl Stream {
         } else {
             None
         };
+        if store.as_ref().ok().map(Store::revision) != before {
+            self.store_changed.send_replace(());
+        }
         if let Some(completion) = completion {
             self.host
                 .lock()
@@ -234,15 +240,17 @@ impl Runtime {
         // Serialize with job_stream's open and with existing readers and
         // writers. Stream operations take the store lock before the host lock.
         let streams = self.job_streams.lock().expect("job streams");
-        let mut store = streams
-            .get(job)
-            .map(|stream| stream.store.lock().expect("replay store"));
+        let stream = streams.get(job);
+        let mut store = stream.map(|stream| stream.store.lock().expect("replay store"));
         let mut host = self.host.lock().expect("host lock");
         // If deletion is interrupted, the durable quarantine prevents Attach
         // from reopening a partial store; the removal worker can retry it.
         host.job_replay_closed(job, ReplayCompletion::Quarantined)?;
         if let Some(store) = store.as_deref_mut() {
             *store = Err("closed account replay expired".into());
+        }
+        if let Some(stream) = stream {
+            stream.store_changed.send_replace(());
         }
         if let Some(directory) = host.journal_directory() {
             crate::replay::erase(&directory, job)?;
@@ -329,6 +337,7 @@ impl Runtime {
             store: Mutex::new(store),
             input: Mutex::new(None),
             runner_heartbeat: watch::channel(None).0,
+            store_changed: watch::channel(()).0,
             running: AtomicBool::new(false),
             upload_detached: AtomicBool::new(false),
             caller_upload: Mutex::new(CallerUpload {
@@ -1199,6 +1208,7 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
     // Subscribing starts after the latest heartbeat: only a new runner frame
     // can describe the queue state of this caller's live attachment.
     let mut heartbeats = stream.runner_heartbeat.subscribe();
+    let mut store_changed = stream.store_changed.subscribe();
     let status_started = tokio::time::Instant::now();
     let mut queue_updates = motor_protocol::QueueStatusUpdates::default();
     stream.expire_chunks(unix_ms())?;
@@ -1244,6 +1254,8 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
         note_input("terminal_delivery", &liveness);
         let delivery = stream.terminal_delivery.lock().await;
         note_input("replay_cursor", &liveness);
+        // Before the read: a frame stored during it then ends the wait below.
+        store_changed.mark_unchanged();
         let s = stream.clone();
         let reading_returns = returns_reader.is_some();
         let frame = tokio::task::spawn_blocking(move || {
@@ -1483,24 +1495,23 @@ pub(super) async fn serve_with_progress<S: AsyncRead + AsyncWrite + Unpin>(
                 result.map_err(anyhow::Error::from).map_err(client_io)?;
                 last_write = tokio::time::Instant::now();
             }
-            _ = tokio::time::sleep(Duration::from_millis(20)) => {
-                if attached && last_write.elapsed() >= CLIENT_HEARTBEAT {
-                    if started {
-                        liveness.queue_frame(&json!({"type":"heartbeat"}))?;
-                    } else if let Some(bytes) = &last_runner_heartbeat {
-                        liveness.queue(bytes.clone());
-                    } else {
-                        // No live runner queue sample has reached this attachment.
-                        // Keep the caller's capacity-queue budget paused rather
-                        // than clearing its deadline with a bare heartbeat.
-                        let mut frame = json!({"type":"heartbeat","queue_wait_ms":0});
-                        if let Some(status) = queue_updates.update(queue_status(runtime, claims), u64::try_from(status_started.elapsed().as_millis()).unwrap_or(u64::MAX)) {
-                            frame["queue_status"] = serde_json::to_value(status)?;
-                        }
-                        liveness.queue_frame(&frame)?;
+            _ = store_changed.changed() => {}
+            _ = tokio::time::sleep_until(last_write + CLIENT_HEARTBEAT), if attached => {
+                if started {
+                    liveness.queue_frame(&json!({"type":"heartbeat"}))?;
+                } else if let Some(bytes) = &last_runner_heartbeat {
+                    liveness.queue(bytes.clone());
+                } else {
+                    // No live runner queue sample has reached this attachment.
+                    // Keep the caller's capacity-queue budget paused rather
+                    // than clearing its deadline with a bare heartbeat.
+                    let mut frame = json!({"type":"heartbeat","queue_wait_ms":0});
+                    if let Some(status) = queue_updates.update(queue_status(runtime, claims), u64::try_from(status_started.elapsed().as_millis()).unwrap_or(u64::MAX)) {
+                        frame["queue_status"] = serde_json::to_value(status)?;
                     }
-                    last_write = tokio::time::Instant::now();
+                    liveness.queue_frame(&frame)?;
                 }
+                last_write = tokio::time::Instant::now();
             }
         }
     }

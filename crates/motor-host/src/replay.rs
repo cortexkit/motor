@@ -288,6 +288,8 @@ pub(crate) struct Store {
     index: Index,
     /// Whether `index` holds the return manifest. Readers ask for every frame.
     has_manifest: bool,
+    /// Counts the changes to `index` since the store was opened.
+    revision: u64,
     #[cfg(test)]
     crash_before_index: bool,
     #[cfg(test)]
@@ -300,6 +302,7 @@ pub(crate) struct Store {
 struct Costs {
     index_encodings: std::cell::Cell<usize>,
     file_scans: std::cell::Cell<usize>,
+    cursor_reads: std::cell::Cell<usize>,
 }
 
 fn name(value: &str) -> Result<CString> {
@@ -470,6 +473,7 @@ pub(crate) fn unlink(journal: &Path, job: &str) -> Result<()> {
         directory,
         index: Index::default(),
         has_manifest: false,
+        revision: 0,
         #[cfg(test)]
         crash_before_index: false,
         #[cfg(test)]
@@ -512,6 +516,7 @@ pub(crate) fn remove(journal: &Path, job: &str) -> Result<()> {
             ..Default::default()
         },
         has_manifest: false,
+        revision: 0,
         #[cfg(test)]
         crash_before_index: false,
         #[cfg(test)]
@@ -564,6 +569,7 @@ impl Store {
             directory,
             index,
             has_manifest: false,
+            revision: 0,
             #[cfg(test)]
             crash_before_index: false,
             #[cfg(test)]
@@ -758,6 +764,13 @@ impl Store {
     pub(crate) fn last_seq(&self) -> Option<u64> {
         self.index.last_seq
     }
+    #[cfg(test)]
+    pub(crate) fn cursor_reads(&self) -> usize {
+        self.costs.cursor_reads.get()
+    }
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
     pub(crate) fn ended(&self) -> bool {
         self.index.terminal
     }
@@ -782,6 +795,10 @@ impl Store {
         cursor: u64,
         from_seq: u64,
     ) -> Result<Option<(u64, Vec<u8>)>> {
+        #[cfg(test)]
+        self.costs
+            .cursor_reads
+            .set(self.costs.cursor_reads.get() + 1);
         // Entries are numbered in the order they are stored.
         let start = self
             .index
@@ -890,6 +907,7 @@ impl Store {
             .iter()
             .any(|entry| entry.kind.as_deref() == Some("return_manifest"));
         self.index = next;
+        self.revision += 1;
     }
     fn publish(&mut self, next: Index, dropped: bool) -> Result<()> {
         let encoded = self.encode_index(&next)?;
