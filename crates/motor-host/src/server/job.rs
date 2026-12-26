@@ -539,6 +539,11 @@ impl Runtime {
                             continue;
                         }
                         if observation.boundary(&frame)? {
+                            let mut host = runtime.host.lock().expect("host lock");
+                            let seq = host.snapshot.vms.get(&job).map_or(0, |vm| vm.event_seq);
+                            if observation.caught_up(seq) {
+                                host.job_seen_running(&job);
+                            }
                             continue;
                         }
                         ensure!(frame["type"] == "event", "invalid job lifecycle frame");
@@ -547,12 +552,18 @@ impl Runtime {
                             event.jti.is_none_or(|id| id.to_string() == job),
                             "foreign job lifecycle frame"
                         );
-                        runtime.host.lock().expect("host lock").event_observed(
-                            &job,
-                            &event,
-                            unix_ms(),
-                            observation.is_live(event.event_seq),
-                        )?;
+                        {
+                            let mut host = runtime.host.lock().expect("host lock");
+                            host.event_observed(
+                                &job,
+                                &event,
+                                unix_ms(),
+                                observation.is_live(event.event_seq),
+                            )?;
+                            if observation.caught_up(event.event_seq) {
+                                host.job_seen_running(&job);
+                            }
+                        }
                         runtime.observe_overdue_setup(&job, &event, unix_ms());
                         write_json(
                             &mut stream,

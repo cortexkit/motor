@@ -258,6 +258,8 @@ pub struct Host {
     observed_at_ms: u64,
     pub(crate) restart_ms: u64,
     pub(crate) prior_alive_ms: u64,
+    /// Started jobs that this process has seen running.
+    jobs_seen_running: std::collections::BTreeSet<String>,
     pub(crate) provider_managed: bool,
     /// When the next billing-record retention pass is due; see `retention_tick`.
     pub(crate) retention_due_ms: u64,
@@ -319,6 +321,7 @@ impl Host {
             observed_at_ms: 0,
             restart_ms: 0,
             prior_alive_ms: 0,
+            jobs_seen_running: Default::default(),
             provider_managed: false,
             retention_due_ms: 0,
             storage: Default::default(),

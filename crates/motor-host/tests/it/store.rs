@@ -143,6 +143,7 @@ fn full() -> Snapshot {
                 }),
                 evidence_expired: true,
                 gone_at_ms: Some(122),
+                last_known_ms: Some(121),
                 memory: Some(motor_protocol::MemorySample {
                     jti: JOB.parse().unwrap(),
                     mem_working_peak_mib: Some(123),

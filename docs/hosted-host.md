@@ -402,6 +402,22 @@ The host also stops a job that the broker lists as `ignored` in its heartbeat re
 because it has settled the job or placed it elsewhere (`job_disowned_by_broker`).
 Tests: `crates/motor-host/src/server/job/tests/deadline_tests.rs`.
 
+#### When the host was down as a job ended
+
+`motor-host` stores at least every 15 seconds that it is alive. If a job from before
+a restart has ended and the host hasn't seen it running since, the bill runs to the
+last of those moments, never to the restart:
+
+- Its VM is gone, or the helper reports its exit: the last moment alive.
+- The guest's result comes first: the start plus the run time in that result, but no
+  earlier than the last moment alive and no later than now.
+- The guest's lifecycle report comes first: the last moment alive. The result that
+  follows doesn't change it.
+
+If the guest's reports show that the job still runs after the restart, its end is
+billed as the host sees it, as usual. Tests:
+`crates/motor-host/src/server/job/tests/settlement_tests.rs`.
+
 #### After the result
 
 Once `motor-host` has stored a job's result, the guest ends its VM by itself: it

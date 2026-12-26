@@ -33,6 +33,11 @@ impl LifecycleStream {
         self.boundary = Some(boundary.through_seq);
         Ok(true)
     }
+    /// Whether the reports from before this connection are all handled, so that
+    /// `seq`, the last one the host has, describes the present.
+    pub fn caught_up(&self, seq: u64) -> bool {
+        self.boundary.is_some_and(|through| seq >= through)
+    }
     pub fn is_live(&self, seq: u64) -> bool {
         self.boundary.is_some_and(|through| seq > through)
     }

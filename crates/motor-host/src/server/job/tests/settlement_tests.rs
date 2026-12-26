@@ -109,9 +109,147 @@ fn adopted_vm_replayed_lifecycle_uses_the_host_outage_bounds() {
         let expected_end = if last_alive == 0 { restart } else { last_alive };
         assert_eq!(host.snapshot.leases[JOB].ended_at_ms, Some(expected_end));
         assert!(!host.snapshot.billing[JOB].terminal_live);
+        // The same end arrives once more as the job's result, on a connection
+        // that doesn't say when it happened.
+        host.receive_terminal(JOB, terminal(JOB), restart + 3)
+            .unwrap();
+        assert_eq!(host.snapshot.leases[JOB].ended_at_ms, Some(expected_end));
+        host.job_exit_received(&exit(JOB, 0), restart + 4).unwrap();
+        let usage = host.snapshot.billing[JOB].usage.as_ref().unwrap();
+        assert_eq!(usage.started_at_ms, usage.ended_at_ms, "no proven run time");
         drop(host);
         runtime.stop_job(JOB, false, true).unwrap();
     }
+}
+
+/// The host stopped at `LAST_ALIVE` while a job ran that had started at 200, and
+/// begins again now, long afterwards.
+const LAST_ALIVE: u64 = 20_000;
+
+fn after_outage(directory: &std::path::Path) -> (Arc<Runtime>, Arc<Fake>) {
+    let (runtime, fake, _) = fixture();
+    reopen(&runtime, directory);
+    let mut host = runtime.host.lock().unwrap();
+    host.start_billing(unix_ms()).unwrap();
+    assert!(host.restart_ms > host.prior_alive_ms);
+    drop(host);
+    (runtime, fake)
+}
+
+fn job_during_outage() -> (Arc<Storage>, std::path::PathBuf) {
+    let storage = Storage::new();
+    let directory = storage.root.path().join("journal");
+    let (runtime, _, _) = fixture();
+    reopen(&runtime, &directory);
+    record_resources(&runtime);
+    running(&runtime, JOB, true, true);
+    let mut host = runtime.host.lock().unwrap();
+    let beat = host.heartbeat_unlogged(LAST_ALIVE, 0, true);
+    host.queue_heartbeat("host", &beat, LAST_ALIVE).unwrap();
+    drop(host);
+    (storage, directory)
+}
+
+fn billed(runtime: &Runtime) -> (u64, u64) {
+    let host = runtime.host.lock().unwrap();
+    let usage = host.snapshot.billing[JOB].usage.as_ref().unwrap();
+    (usage.started_at_ms, usage.ended_at_ms)
+}
+
+#[test]
+fn a_vm_gone_after_an_outage_is_billed_to_the_last_moment_the_host_was_alive() {
+    // The helper reports the exit, or nothing is left that could tell.
+    for reported in [true, false] {
+        let (_storage, directory) = job_during_outage();
+        let (runtime, fake) = after_outage(&directory);
+        let now = unix_ms();
+        if reported {
+            let mut host = runtime.host.lock().unwrap();
+            host.job_exit_received(&exit(JOB, 0), now).unwrap();
+        } else {
+            fake.gone.lock().unwrap().insert(JOB.into());
+            runtime.tick_jobs(now).unwrap();
+            runtime.tick_jobs(now + 1000).unwrap();
+        }
+        assert_eq!(billed(&runtime), (200, LAST_ALIVE), "{reported}");
+        let host = runtime.host.lock().unwrap();
+        let billing = &host.snapshot.billing[JOB];
+        assert_eq!(billing.usage.as_ref().unwrap().outcome, UsageOutcome::Lost);
+        // What is kept for a time after the end counts from when it was learned.
+        assert!(billing.ended_observed_ms.unwrap() >= now);
+    }
+}
+
+#[test]
+fn a_second_restart_does_not_move_the_last_known_moment() {
+    let (_storage, directory) = job_during_outage();
+    let (runtime, fake) = after_outage(&directory);
+    fake.gone.lock().unwrap().insert(JOB.into());
+    let now = unix_ms();
+    runtime.tick_jobs(now).unwrap();
+    {
+        let mut host = runtime.host.lock().unwrap();
+        let beat = host.heartbeat_unlogged(now, 0, true);
+        host.queue_heartbeat("host", &beat, now).unwrap();
+    }
+    drop(runtime);
+    let (runtime, fake) = after_outage(&directory);
+    assert_eq!(runtime.host.lock().unwrap().prior_alive_ms, now);
+    fake.gone.lock().unwrap().insert(JOB.into());
+    runtime.tick_jobs(now + 1000).unwrap();
+    assert_eq!(billed(&runtime), (200, LAST_ALIVE));
+}
+
+#[test]
+fn a_result_after_an_outage_is_billed_by_its_own_run_time_within_what_is_known() {
+    let day: u64 = 24 * 60 * 60 * 1000;
+    for (wall_ms, end) in [
+        // It ended during the outage and says when.
+        (25_000, 25_200),
+        // The host knows that it still ran then.
+        (100, LAST_ALIVE),
+        (0, LAST_ALIVE),
+        // Nobody can bill more than the time limit of 30 s.
+        (100 * 365 * day, 30_200),
+    ] {
+        let (_storage, directory) = job_during_outage();
+        let (runtime, _) = after_outage(&directory);
+        let mut frame = terminal(JOB);
+        frame["wall_ms"] = json!(wall_ms);
+        let mut host = runtime.host.lock().unwrap();
+        let now = unix_ms();
+        host.receive_terminal(JOB, frame, now).unwrap();
+        // The lifecycle report of the same end changes nothing any more.
+        let late = event(JOB, 3, TenantEventKind::Terminal);
+        host.event_observed(JOB, &late, now + 1, false).unwrap();
+        host.job_exit_received(&exit(JOB, 0), now + 2).unwrap();
+        drop(host);
+        assert_eq!(billed(&runtime), (200, end), "{wall_ms}");
+    }
+}
+
+#[test]
+fn a_job_seen_running_after_an_outage_is_billed_to_the_end_the_host_sees() {
+    let (_storage, directory) = job_during_outage();
+    let (runtime, fake) = after_outage(&directory);
+    let (host_end, guest) = UnixStream::pair().unwrap();
+    *fake.lifecycle.lock().unwrap() = Some(host_end);
+    runtime.start_job_events(JOB.into());
+    // The guest has nothing to tell from the time of the outage.
+    let mut guest = guest;
+    crate::helper::write_json(&mut guest, &json!({"type":"event_replay","through_seq":2})).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !runtime.host.lock().unwrap().job_was_seen_running(JOB) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut frame = terminal(JOB);
+    frame["wall_ms"] = json!(1);
+    let now = unix_ms();
+    let mut host = runtime.host.lock().unwrap();
+    host.receive_terminal(JOB, frame, now).unwrap();
+    assert_eq!(host.snapshot.leases[JOB].ended_at_ms, Some(now));
+    host.job_stopped(JOB, false).unwrap();
 }
 
 #[test]
@@ -750,6 +888,17 @@ fn guest_cannot_forge_a_host_stop() {
     }
 }
 
+fn record_resources(runtime: &Runtime) {
+    let mut host = runtime.host.lock().unwrap();
+    host.record_host_resources(HostResources {
+        at_ms: unix_ms(),
+        job_vm_headroom_mib: u64::MAX,
+        available_mem_mib: 1000,
+        vcpu_ceiling: 2,
+        permit_budget: 4,
+    });
+}
+
 fn reopen(runtime: &Arc<Runtime>, directory: &std::path::Path) {
     let (journal, snapshot) = crate::store::SqliteJournal::open(directory).unwrap();
     let mut host = runtime.host.lock().unwrap();
@@ -764,17 +913,7 @@ fn reboot_gap_bound_starts_at_first_gone_observation_and_survives_restart() {
     let (runtime, fake, _) = fixture();
     reopen(&runtime, &directory);
     // The host rebooted long after the VM's start. No helper evidence survived.
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .record_host_resources(HostResources {
-            at_ms: unix_ms(),
-            job_vm_headroom_mib: u64::MAX,
-            available_mem_mib: 1000,
-            vcpu_ceiling: 2,
-            permit_budget: 4,
-        });
+    record_resources(&runtime);
     running(&runtime, JOB, true, true);
     fake.gone.lock().unwrap().insert(JOB.into());
     runtime.tick_jobs(1_000_000).unwrap();

@@ -988,7 +988,7 @@ impl Host {
             return Ok(());
         }
         evidence.winner = Some(super::settlement::Winner::HostStop);
-        super::settlement::settle_failure(&mut next, job, now_ms);
+        super::settlement::settle_failure(&mut next, job, now_ms, now_ms);
         super::settlement::defer_usage(&mut next, job);
         self.save(next)
     }

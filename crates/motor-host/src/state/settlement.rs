@@ -20,6 +20,10 @@ pub struct Evidence {
     pub acknowledged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gone_at_ms: Option<u64>,
+    /// When the job was last known to run, if its VM was found gone after a
+    /// restart of the host. Another restart must not move that moment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_known_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<motor_protocol::MemorySample>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +123,54 @@ impl Receipt {
 }
 
 impl Host {
+    /// Records that a started job runs now, in this process's own time.
+    pub(crate) fn job_seen_running(&mut self, job: &str) {
+        let started = |lease: &super::Lease| lease.state == LeaseState::Started;
+        if self.snapshot.leases.get(job).is_some_and(started) {
+            let leases = &self.snapshot.leases;
+            self.jobs_seen_running
+                .retain(|job| leases.get(job).is_some_and(started));
+            self.jobs_seen_running.insert(job.into());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn job_was_seen_running(&self, job: &str) -> bool {
+        self.jobs_seen_running.contains(job)
+    }
+
+    /// The end to bill for a job whose end the host learns of at `now_ms`.
+    ///
+    /// The host can have been down when the job ended, and its own outage is not
+    /// billed. For a job that an earlier process started and this one hasn't seen
+    /// running, only the last moment at which that process was alive is known. The
+    /// guest's own run time counts from there up to now, so a guest can neither
+    /// take back time the host knows of nor add any.
+    fn job_end_ms(&self, job: &str, now_ms: u64, guest_run_ms: Option<u64>) -> u64 {
+        let execution = &self.snapshot.per_job.executions[job];
+        let earlier = self.restart_ms > 0
+            && execution
+                .boot_started_at_ms
+                .is_none_or(|boot| boot < self.restart_ms);
+        if !earlier || self.jobs_seen_running.contains(job) {
+            return now_ms;
+        }
+        let started = self.snapshot.leases.get(job).and_then(|l| l.started_at_ms);
+        let Some(started) = started else {
+            return now_ms;
+        };
+        let known = execution
+            .evidence
+            .as_ref()
+            .and_then(|evidence| evidence.last_known_ms)
+            .unwrap_or(self.prior_alive_ms)
+            .max(started)
+            .min(now_ms);
+        guest_run_ms.map_or(known, |run| {
+            started.saturating_add(run).clamp(known, now_ms)
+        })
+    }
+
     pub fn job_started(&mut self, job: &str, now_ms: u64) -> anyhow::Result<()> {
         let mut next = self.snapshot.clone();
         let execution = next
@@ -203,6 +255,7 @@ impl Host {
             .executions
             .get_mut(job)
             .ok_or(Error::Refused(Refusal::Auth))?;
+        let end_ms = self.job_end_ms(job, now_ms, None);
         let evidence = execution.evidence.get_or_insert_with(Default::default);
         if evidence.stop.is_none() {
             evidence.stop = Some(Stop {
@@ -212,7 +265,7 @@ impl Host {
         }
         if evidence.winner.is_none() {
             evidence.winner = Some(Winner::HostStop);
-            settle_stop(&mut next, job, cause, now_ms);
+            settle_stop(&mut next, job, cause, end_ms, now_ms);
             defer_usage(&mut next, job);
         }
         super::jobs::have::invalidate(&mut next, job);
@@ -245,7 +298,7 @@ impl Host {
         evidence.unclean_stop = Some(true);
         if evidence.winner.is_none() {
             evidence.winner = Some(Winner::HostStop);
-            settle_failure(&mut next, job, now_ms);
+            settle_failure(&mut next, job, self.job_end_ms(job, now_ms, None), now_ms);
             let billing = next.billing.entry(job.into()).or_default();
             let terminal = billing.terminal.get_or_insert_with(|| {
                 json!({"type":"terminal","job_id":job,
@@ -269,6 +322,7 @@ impl Host {
         let Some(execution) = next.per_job.executions.get_mut(&report.job_id) else {
             return Ok(false);
         };
+        let end_ms = self.job_end_ms(&report.job_id, now_ms, None);
         let evidence = execution.evidence.get_or_insert_with(Default::default);
         if let Some(receipt) = &evidence.exit {
             return Ok(receipt.report() == *report);
@@ -287,11 +341,17 @@ impl Host {
             }
             if evidence.winner.is_none() {
                 evidence.winner = Some(Winner::HostStop);
-                settle_stop(&mut next, &report.job_id, StopCause::HostOom, now_ms);
+                settle_stop(
+                    &mut next,
+                    &report.job_id,
+                    StopCause::HostOom,
+                    end_ms,
+                    now_ms,
+                );
             }
         } else if evidence.winner.is_none() {
             evidence.winner = Some(Winner::Exit);
-            settle_failure(&mut next, &report.job_id, now_ms);
+            settle_failure(&mut next, &report.job_id, end_ms, now_ms);
         }
         defer_usage(&mut next, &report.job_id);
         finalize_usage(&mut next, &report.job_id);
@@ -353,9 +413,13 @@ impl Host {
             .executions
             .get_mut(job)
             .ok_or(Error::Refused(Refusal::Auth))?;
+        let end_ms = self.job_end_ms(job, now_ms, None);
         let evidence = execution.evidence.get_or_insert_with(Default::default);
         if evidence.exit.is_some() {
             return Ok(());
+        }
+        if evidence.gone_at_ms.is_none() && end_ms < now_ms {
+            evidence.last_known_ms = Some(end_ms);
         }
         let first = *evidence.gone_at_ms.get_or_insert(now_ms);
         let expired = now_ms >= first.saturating_add(bound);
@@ -364,7 +428,7 @@ impl Host {
             evidence.evidence_expired = true;
             if evidence.winner.is_none() {
                 evidence.winner = Some(Winner::EvidenceExpired);
-                settle_failure(&mut next, job, now_ms);
+                settle_failure(&mut next, job, end_ms, now_ms);
             }
             defer_usage(&mut next, job);
             finalize_usage(&mut next, job);
@@ -438,8 +502,16 @@ impl Host {
             .leases
             .get_mut(job)
             .ok_or(Error::Refused(Refusal::Auth))?;
+        // The lifecycle report of this end can have come first, after an outage of
+        // the host. It has set the last moment known then.
+        let replayed = lease.state == LeaseState::Ended
+            && next.billing.get(job).is_some_and(|b| {
+                b.ended_observed_ms.is_some() && b.terminal.is_none() && !b.terminal_live
+            });
         lease.state = LeaseState::Ended;
-        lease.ended_at_ms = Some(now_ms);
+        if !replayed || lease.ended_at_ms.is_none() {
+            lease.ended_at_ms = Some(self.job_end_ms(job, now_ms, frame["wall_ms"].as_u64()));
+        }
         let memory = evidence.memory.as_ref();
         if frame["mem_over_mib_ms"].as_u64().is_none() {
             if let Some(over) = memory.and_then(|s| s.mem_over_mib_ms).flatten() {
@@ -554,9 +626,9 @@ pub(crate) fn finalize_usage(next: &mut Snapshot, job: &str) {
     });
 }
 
-fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, now_ms: u64) {
+fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, end_ms: u64, now_ms: u64) {
     if next.leases[job].started_at_ms.is_none() {
-        settle_failure(next, job, now_ms);
+        settle_failure(next, job, end_ms, now_ms);
         return;
     }
     let start = next.leases[job].started_at_ms.unwrap();
@@ -568,13 +640,13 @@ fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, now_ms: u64) {
     let over = sample.and_then(|s| s.mem_over_mib_ms).unwrap_or(None);
     let claims = &next.leases[job].claims;
     let Some(limit) = memory_limit_mib(claims) else {
-        settle_failure(next, job, now_ms);
+        settle_failure(next, job, end_ms, now_ms);
         return;
     };
     let burst = claims.mem_burst_mib.is_some();
     let b = next.billing.entry(job.into()).or_default();
     b.terminal = Some(
-        json!({"type":"terminal","job_id":job,"outcome":{"type":"signal","signal":9},"wall_ms":now_ms.saturating_sub(start),"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,"workspace_changes":null,"oom_kill":{"cause":cause.as_str()},"mem_peak_mib":null,"mem_working_peak_mib":peak,"mem_over_mib_ms":burst.then_some(over)}),
+        json!({"type":"terminal","job_id":job,"outcome":{"type":"signal","signal":9},"wall_ms":end_ms.saturating_sub(start),"queue_wait_ms":0,"bundle_bytes":0,"ran":"remote","tree_hash":null,"workspace_changes":null,"oom_kill":{"cause":cause.as_str()},"mem_peak_mib":null,"mem_working_peak_mib":peak,"mem_over_mib_ms":burst.then_some(over)}),
     );
     let fields = b.terminal.as_mut().unwrap().as_object_mut().unwrap();
     if !burst {
@@ -593,8 +665,8 @@ fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, now_ms: u64) {
     b.ended_observed_ms = Some(now_ms);
     let lease = next.leases.get_mut(job).unwrap();
     lease.state = LeaseState::Ended;
-    lease.ended_at_ms = Some(now_ms);
-    let end = now_ms
+    lease.ended_at_ms = Some(end_ms);
+    let end = end_ms
         .max(start)
         .min(start.saturating_add(lease.claims.max_s.saturating_mul(1000)));
     b.usage = Some(Usage {
@@ -621,7 +693,7 @@ fn settle_stop(next: &mut Snapshot, job: &str, cause: StopCause, now_ms: u64) {
     );
 }
 
-pub(crate) fn settle_failure(next: &mut Snapshot, job: &str, now_ms: u64) {
+pub(crate) fn settle_failure(next: &mut Snapshot, job: &str, end_ms: u64, now_ms: u64) {
     let lease = next.leases.get_mut(job).unwrap();
     if !lease.delivered {
         super::end_zero(next, job, now_ms, Some(Refusal::InternalFailure)).expect("known lease");
@@ -629,14 +701,14 @@ pub(crate) fn settle_failure(next: &mut Snapshot, job: &str, now_ms: u64) {
         return;
     }
     let b = next.billing.entry(job.into()).or_default();
-    crate::billing::settle_lost(lease, b, now_ms, now_ms);
+    crate::billing::settle_lost(lease, b, end_ms, now_ms);
     // A lost job is billed for the time it was observed running, up to when
-    // the host gave it up: never for its
+    // the host gave it up (see `job_end_ms` for an outage in between): never for its
     // whole requested runtime, which charged callers for our own failures
     // (a 16-vCPU job lost after about 90 s was billed 86,400 vCPU-s). With no
     // observed start nothing is billed.
-    let start = lease.started_at_ms.unwrap_or(now_ms);
-    let end = now_ms
+    let start = lease.started_at_ms.unwrap_or(end_ms);
+    let end = end_ms
         .max(start)
         .min(start.saturating_add(lease.claims.max_s.saturating_mul(1000)));
     b.usage = Some(Usage {
