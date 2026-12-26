@@ -972,11 +972,12 @@ before.
 A returned file never replaces a local file that changed since the job was
 submitted, or that was created since then: the local file stays, and the returned
 one is written beside it as `NAME.returned-` and the last 8 characters of the job
-ID, with one line on stderr. `ck motor run` compares size, modification time and
+ID, with one line on stderr. A copy that was edited since stays as well; the next
+one is named `NAME.returned-ID-2`, and so on up to 20. `ck motor run` compares size, modification time and
 SHA-256. `ck motor attach` has nothing to compare with and treats every local file
 with other contents as changed. A local file that already has the returned
 contents is left alone, unless the job changed its executable bit. Tests: `cli_return_keeps_a_file_that_changed_while_the_job_ran`,
-`cli_return_on_attach_replaces_only_its_own_earlier_file`,
+`cli_return_on_attach_replaces_no_file_that_was_edited`,
 `cli_return_of_two_jobs_from_the_same_minute_keeps_both_files`,
 `cli_return_of_a_file_that_became_executable_sets_the_bit`
 (`crates/motor-module/src/cli/return_tests.rs`).

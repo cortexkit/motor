@@ -707,7 +707,7 @@ async fn cli_return_keeps_a_file_that_changed_while_the_job_ran() {
 }
 
 #[tokio::test]
-async fn cli_return_on_attach_replaces_only_its_own_earlier_file() {
+async fn cli_return_on_attach_replaces_no_file_that_was_edited() {
     let some_day = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let scratch = cortexkit_test_support::ScratchDir::new("cli-return-attach");
     let root = canonicalize(scratch.path()).unwrap();
@@ -719,21 +719,37 @@ async fn cli_return_on_attach_replaces_only_its_own_earlier_file() {
         records: stream(id, &paths, true, b"new"),
         submissions: AtomicUsize::new(0),
     };
-    let beside = root.join(format!("out.returned-{}", &id.simple().to_string()[24..]));
+    let label = format!("out.returned-{}", &id.simple().to_string()[24..]);
+    let beside = root.join(&label);
+    let second = root.join(format!("{label}-2"));
     fs::write(&path, b"mine").unwrap();
-    for earlier in [None, Some("new"), Some("stale")] {
-        if let Some(earlier) = earlier {
-            fs::write(&beside, earlier).unwrap();
-            crate::local_files::set_modified(&beside, some_day).unwrap();
+    // The first attach makes a copy, the next one finds it. Once somebody has
+    // edited that copy, the file goes into a second one, which is found again.
+    for (edited, kept, copy) in [
+        (None, None, &beside),
+        (None, None, &beside),
+        (Some("edited"), Some("edited"), &second),
+        (None, Some("edited"), &second),
+    ] {
+        if let Some(edited) = edited {
+            fs::write(&beside, edited).unwrap();
+        }
+        let existed = copy.exists();
+        if existed {
+            crate::local_files::set_modified(copy, some_day).unwrap();
         }
         let (code, err) = run(&client, paths.clone(), true).await;
         assert_eq!(code, 23, "{err}");
         assert_eq!(err.matches("kept your changed").count(), 1, "{err}");
+        assert!(err.contains(&format!("as {} (", copy.display())), "{err}");
         assert_eq!(fs::read(&path).unwrap(), b"mine");
-        assert_eq!(fs::read(&beside).unwrap(), b"new");
-        let written = fs::metadata(&beside).unwrap().modified().unwrap() != some_day;
-        assert_eq!(written, earlier != Some("new"), "{earlier:?}");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(fs::read(copy).unwrap(), b"new");
+        if let Some(kept) = kept {
+            assert_eq!(fs::read(&beside).unwrap(), kept.as_bytes());
+        }
+        let written = fs::metadata(copy).unwrap().modified().unwrap() != some_day;
+        assert_eq!(written, !existed, "the same bytes stay as they are");
+        assert_eq!(second.exists(), copy == &second);
     }
     // A removed file comes back under its own name.
     fs::remove_file(&path).unwrap();

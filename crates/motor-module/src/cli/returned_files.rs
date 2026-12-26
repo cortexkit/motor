@@ -364,6 +364,9 @@ impl Delivery {
     }
 }
 
+/// How many edited copies of one returned file are kept side by side.
+const MAX_COPIES: u32 = 20;
+
 /// Puts a returned file at `path`, unless that would take away what somebody
 /// wrote there since the job got its copy. Then it goes beside the local file,
 /// and the result is where.
@@ -398,19 +401,33 @@ fn deliver(
         } else if before.is_none_or(|before| before.sha256 != local) {
             // Job numbers begin with the time, so jobs started within a minute
             // differ only towards the end.
-            let mut name = path.file_name().unwrap_or_default().to_owned();
-            name.push(format!(".returned-{}", &job.simple().to_string()[24..]));
-            let beside = path.with_file_name(name);
-            let same = |file: File| -> io::Result<bool> {
-                Ok(disk::has_mode(&file.metadata()?, mode) && digest(file)? == returned)
-            };
-            let earlier = disk::open(root, relative_path(root, &beside)?)
-                .and_then(|file| file.map(same).transpose())
-                .map_err(refused)?;
-            if earlier != Some(true) {
+            let label = format!(".returned-{}", &job.simple().to_string()[24..]);
+            // An attach delivers the file again. Somebody may have edited the
+            // copy from the first time, so only one with the same bytes is reused.
+            for copy in 1..=MAX_COPIES {
+                let mut name = path.file_name().unwrap_or_default().to_owned();
+                name.push(&label);
+                if copy > 1 {
+                    name.push(format!("-{copy}"));
+                }
+                let beside = path.with_file_name(name);
+                if let Some(file) =
+                    disk::open(root, relative_path(root, &beside)?).map_err(refused)?
+                {
+                    let has_mode = disk::has_mode(&file.metadata().map_err(refused)?, mode);
+                    if digest(file).map_err(refused)? != returned {
+                        continue;
+                    }
+                    if has_mode {
+                        return Ok(Some(beside));
+                    }
+                }
                 install(root, &beside, &mut staged.file, staged.executable)?;
+                return Ok(Some(beside));
             }
-            return Ok(Some(beside));
+            return Err(format!(
+                "read_error (you changed {MAX_COPIES} copies of the returned file)"
+            ));
         }
     }
     install(root, path, &mut staged.file, staged.executable)?;
