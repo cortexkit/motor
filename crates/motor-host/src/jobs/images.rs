@@ -179,6 +179,10 @@ impl Images {
             .map(|(id, _)| id.clone())
             .collect();
         for id in published {
+            // The helper refuses a second operation on an image instead of
+            // waiting, and a new account's first job may ask for its copy now.
+            let operation = self.operation(&id);
+            let _operation = operation.lock().expect("image operation");
             if let Err(error) = self.control.remove_job_image_originals(&id) {
                 tracing::warn!(generation = id, detail = %format!("{error:#}"), "job_image_originals_kept");
             }

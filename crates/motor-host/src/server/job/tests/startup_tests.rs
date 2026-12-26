@@ -299,6 +299,51 @@ fn the_originals_of_an_image_go_after_the_last_account_has_its_copy() {
     }
 }
 
+#[test]
+fn a_new_accounts_first_job_waits_while_the_staged_files_of_its_image_go() {
+    let (runtime, fake, _storage) = managed();
+    *fake.hang.lock().unwrap() = "originals";
+    let selecting = runtime.clone();
+    let publication = std::thread::spawn(move || {
+        selecting
+            .select_initial_job_images("gen-1", unix_ms())
+            .unwrap()
+    });
+    let deadline = std::time::Instant::now() + STUCK;
+    while !fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|call| call == "originals:gen-1")
+    {
+        assert!(std::time::Instant::now() < deadline, "publication stuck");
+        std::thread::yield_now();
+    }
+    // The image is current already, and the helper holds its lock.
+    runtime.prepare_job_startup().unwrap();
+    runtime.recover().unwrap();
+    runtime.tick(unix_ms()).unwrap();
+    claim(&runtime, &claims(JOB));
+    let execution = runtime.host.lock().unwrap().snapshot.per_job.executions[JOB].clone();
+    let preparing = runtime.clone();
+    let (sent, prepared) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(preparing.job_resources.prepare(&execution));
+    });
+    // A job that did not wait has its answer by now: the helper's refusal.
+    let early = prepared.recv_timeout(Duration::from_millis(500));
+    *fake.gate.0.lock().unwrap() = true;
+    fake.gate.1.notify_all();
+    publication.join().unwrap();
+    early
+        .or_else(|_| prepared.recv_timeout(STUCK))
+        .expect("the job never got its copy")
+        .expect("the helper refused the job's copy");
+    let host = runtime.host.lock().unwrap();
+    assert!(host.snapshot.per_job.images["gen-1"].accounts[&claims(JOB).sub]);
+}
+
 #[tokio::test]
 async fn image_managed_runtime_starts_and_serves_a_job() {
     let (runtime, fake, _storage) = managed();

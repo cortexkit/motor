@@ -110,6 +110,8 @@ struct Fake {
     fail_adopt: AtomicBool,
     fail_image_removal: AtomicBool,
     old_helper: AtomicBool,
+    /// Images that the fake helper is working on, like the real one's lock files.
+    busy_images: Mutex<BTreeSet<String>>,
     exit_polls: std::sync::atomic::AtomicU64,
     disconnect_on_run: AtomicBool,
     terminal_after_run: Mutex<Option<Value>>,
@@ -142,6 +144,13 @@ struct Fake {
     lifecycle_relays: std::sync::atomic::AtomicU64,
     ending_events: std::sync::atomic::AtomicU64,
 }
+/// The lock file of one image, held for one operation of the fake helper.
+struct ImageLock<'a>(&'a Fake, String);
+impl Drop for ImageLock<'_> {
+    fn drop(&mut self) {
+        self.0.busy_images.lock().unwrap().remove(&self.1);
+    }
+}
 /// Holds the helper's next stop of `job` until the test sends on `release`.
 struct ParkedStop {
     job: String,
@@ -163,6 +172,15 @@ impl Fake {
             release,
         });
         (arrived, go_on)
+    }
+    /// Refuses at once, as the real helper does, while another operation on
+    /// the image runs.
+    fn lock_image(&self, generation: &str) -> Result<ImageLock<'_>> {
+        ensure!(
+            self.busy_images.lock().unwrap().insert(generation.into()),
+            "image work is already in progress; retry later"
+        );
+        Ok(ImageLock(self, generation.into()))
     }
     fn wait(&self, stage: &str) {
         if *self.hang.lock().unwrap() == stage {
@@ -206,6 +224,7 @@ impl Control for Fake {
         })
     }
     fn publish_job_images(&self, generation: &str) -> Result<()> {
+        let _lock = self.lock_image(generation)?;
         self.calls
             .lock()
             .unwrap()
@@ -214,6 +233,7 @@ impl Control for Fake {
         Ok(())
     }
     fn prepare_job_images(&self, generation: &str, _: &str) -> Result<()> {
+        let _lock = self.lock_image(generation)?;
         self.calls
             .lock()
             .unwrap()
@@ -221,6 +241,7 @@ impl Control for Fake {
         Ok(())
     }
     fn remove_job_images(&self, generation: &str) -> Result<()> {
+        let _lock = self.lock_image(generation)?;
         self.calls
             .lock()
             .unwrap()
@@ -232,10 +253,12 @@ impl Control for Fake {
         Ok(())
     }
     fn remove_job_image_originals(&self, generation: &str) -> Result<()> {
+        let _lock = self.lock_image(generation)?;
         self.calls
             .lock()
             .unwrap()
             .push(format!("originals:{generation}"));
+        self.wait("originals");
         ensure!(
             !self.old_helper.load(Ordering::SeqCst),
             "unknown variant `remove_job_image_originals`"
