@@ -50,12 +50,11 @@ fn jobs_disks_and_image_generations_each_bind_the_host_to_per_job_mode() {
     let mut images = h.snapshot.per_job.clone();
     images.executions.clear();
     images.disks.clear();
-    for mode in [HostMode::Tenant, HostMode::LocalRunner] {
-        empty.check_mode(mode).unwrap();
-        for ledger in [&jobs, &disks, &images] {
-            let error = ledger.check_mode(mode).unwrap_err().to_string();
-            assert!(error.contains(mode.as_str()), "{error}");
-        }
+    let mode = HostMode::LocalRunner;
+    empty.check_mode(mode).unwrap();
+    for ledger in [&jobs, &disks, &images] {
+        let error = ledger.check_mode(mode).unwrap_err().to_string();
+        assert!(error.contains(mode.as_str()), "{error}");
     }
     for ledger in [&empty, &jobs, &disks, &images] {
         ledger.check_mode(HostMode::PerJob).unwrap();
@@ -357,23 +356,11 @@ fn isolated_tight_host_space_stops_admissions_and_publication_before_reflink_ove
             capacity.storage_margin_bytes = 16 * 1024 * 1024;
             Ok(capacity)
         }
-        fn adopt(&self, s: &str) -> anyhow::Result<bool> {
-            self.ordinary.adopt(s)
-        }
-        fn wake(&self, s: &str, g: Option<u64>) -> anyhow::Result<u64> {
-            self.ordinary.wake(s, g)
-        }
-        fn quota(&self, s: &str, n: u32) -> anyhow::Result<()> {
-            self.ordinary.quota(s, n)
-        }
         fn relay(&self, s: &str, p: u32) -> anyhow::Result<std::os::unix::net::UnixStream> {
             self.ordinary.relay(s, p)
         }
         fn admin(&self, s: &str, v: &Value) -> anyhow::Result<Value> {
             self.ordinary.admin(s, v)
-        }
-        fn suspend(&self, s: &str) -> anyhow::Result<()> {
-            self.ordinary.suspend(s)
         }
     }
     let scratch = scratch();

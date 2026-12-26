@@ -563,7 +563,7 @@ impl Host {
             .count() as u64
     }
 
-    fn checked_share(&self, tenant: &str, now_ms: u64) -> Option<u32> {
+    pub(crate) fn checked_share(&self, tenant: &str, now_ms: u64) -> Option<u32> {
         self.snapshot
             .leases
             .values()

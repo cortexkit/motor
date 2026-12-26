@@ -16,15 +16,6 @@ impl Control for Cancels {
     fn online_cpus(&self) -> anyhow::Result<u32> {
         Ok(4)
     }
-    fn adopt(&self, _: &str) -> Result<bool> {
-        Ok(true)
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        anyhow::bail!("unexpected wake")
-    }
-    fn quota(&self, _: &str, _: u32) -> Result<()> {
-        Ok(())
-    }
     fn relay(&self, _: &str, _: u32) -> Result<std::os::unix::net::UnixStream> {
         anyhow::bail!("unexpected relay")
     }
@@ -36,9 +27,6 @@ impl Control for Cancels {
                 .push(request["job_id"].as_str().unwrap().into());
         }
         Ok(json!({"ok":true}))
-    }
-    fn suspend(&self, _: &str) -> Result<()> {
-        anyhow::bail!("unexpected suspend")
     }
     fn available_bytes(&self) -> Result<u64> {
         Ok(u64::MAX)
@@ -113,7 +101,7 @@ fn revoked_live_job_cancels_but_acks_only_after_terminal_even_after_restart() {
         .revoked_ack
         .is_empty());
     h.event(
-        "tenant",
+        RUNNER,
         &event(3, TenantEventKind::Terminal, Some(JOB), None),
         NOW * 1000 + 200,
     )
@@ -241,7 +229,7 @@ fn heartbeat_ignored_running_job_is_cancelled_even_after_restart() {
         ignored(&mut h, JOB);
     }
     let h = disk_host(&path);
-    assert_eq!(h.snapshot.pending_cancels[JOB], "tenant");
+    assert_eq!(h.snapshot.pending_cancels[JOB], RUNNER);
     let control = Arc::new(Cancels::default());
     let runtime = Runtime::new("host".into(), h, control.clone());
     runtime.tick(NOW * 1000 + 100).unwrap();

@@ -8,65 +8,19 @@ fn refused<T: std::fmt::Debug>(result: Result<T, Error>, reason: Refusal) {
     );
 }
 #[test]
-fn binding_refuses_unknown_vm_cross_tenant_and_changed_job_binding_without_mutation() {
-    let mut h = host();
-    let mut bad = claims(JOB);
-    bad.placement.vm = Some("unknown".into());
-    refused(h.claim(bad, NOW * 1000), Refusal::Auth);
-    let mut bad = claims(JOB);
-    bad.sub = "org:01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
-    refused(h.claim(bad, NOW * 1000), Refusal::Auth);
-    assert!(h.snapshot.leases.is_empty());
-    h.claim(claims(JOB), NOW * 1000).unwrap();
-    let mut changed = claims(JOB);
-    changed.placement.vm = Some("other".into());
-    h.tenants.insert(
-        "other".into(),
-        Tenant {
-            tenant: "other".into(),
-            ..tenants()["vm"].clone()
-        },
-    );
-    refused(h.claim(changed, NOW * 1000), Refusal::Auth);
-}
-#[test]
-fn cold_placement_binds_the_subjects_only_tenant_and_refuses_ambiguity() {
-    // The broker's cold placement names the host but no VM (`vm: null`).
-    let mut h = host();
-    let mut cold = claims(JOB);
-    cold.placement.vm = None;
-    assert_eq!(h.binding(&cold).unwrap().tenant, "tenant");
-    let mut stranger = cold.clone();
-    stranger.sub = "org:01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
-    refused(h.binding(&stranger), Refusal::Auth);
-    // A second VM for the same subject makes a cold token ambiguous.
-    h.tenants.insert(
-        "vm-2".into(),
-        Tenant {
-            tenant: "tenant-2".into(),
-            ..tenants()["vm"].clone()
-        },
-    );
-    refused(h.binding(&cold), Refusal::Auth);
-    // A token naming a VM still binds exactly that VM.
-    assert_eq!(h.binding(&claims(JOB)).unwrap().tenant, "tenant");
-}
-#[test]
 fn every_run_checks_host_full_without_summing_memory_caps_and_attach_is_free() {
     let mut h = host();
-    h.guest_ready("tenant", 1).unwrap();
+    h.guest_ready(RUNNER, 1).unwrap();
     let (id, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
     h.delivered(id).unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(1, TenantEventKind::Admitted, Some(JOB), None),
         NOW * 1000,
     )
     .unwrap();
     h.claim(claims(JOB2), NOW * 1000).unwrap();
-    assert_eq!(h.quota("tenant", NOW * 1000), 2);
     refused(h.claim(claims(JOB3), NOW * 1000), Refusal::HostFull);
-    assert_eq!(h.quota("tenant", NOW * 1000), 2);
     assert_eq!(h.snapshot.leases.len(), 2);
     let mut attach = claims(JOB);
     attach.purpose = Purpose::Attach;
@@ -75,12 +29,12 @@ fn every_run_checks_host_full_without_summing_memory_caps_and_attach_is_free() {
     refused(h.claim(attach, NOW * 1000), Refusal::Auth);
     h.close(attach_id).unwrap();
     assert!(h.snapshot.zero_usage.is_empty());
-    assert_eq!(h.share("tenant", NOW * 1000), 2);
+    assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(2));
 }
 #[test]
 fn running_job_reattaches_after_attach_task_drops_before_connection_cleanup() {
     let mut h = host();
-    h.guest_ready("tenant", 1).unwrap();
+    h.guest_ready(RUNNER, 1).unwrap();
     let (run, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
     let _run_watch = h.watch_connection(run).unwrap();
     h.delivered(run).unwrap();
@@ -89,7 +43,7 @@ fn running_job_reattaches_after_attach_task_drops_before_connection_cleanup() {
         .enumerate()
     {
         h.event(
-            "tenant",
+            RUNNER,
             &event(seq as u64 + 1, kind, Some(JOB), None),
             NOW * 1000,
         )
@@ -114,7 +68,7 @@ fn running_job_reattaches_after_attach_task_drops_before_connection_cleanup() {
         assert!(h.connection_live(next));
         assert!(h.connection_live(run));
         assert_eq!(h.snapshot.leases[JOB].state, LeaseState::Started);
-        assert_eq!(h.share("tenant", NOW * 1000), 1);
+        assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(1));
         assert!(h.snapshot.zero_usage.is_empty());
         previous = next;
     }
@@ -133,10 +87,10 @@ fn strictly_newer_replacement_waits_for_refused_and_counts_share_once() {
     assert_eq!(status, Admission::Waiting);
     assert!(!h.connection_live(old));
     h.close(old).unwrap();
-    assert_eq!(h.share("tenant", NOW * 1000), 1);
+    assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(1));
     refused(h.claim(claims(JOB), NOW * 1000), Refusal::Auth);
     h.event(
-        "tenant",
+        RUNNER,
         &event(
             1,
             TenantEventKind::Refused,
@@ -149,7 +103,7 @@ fn strictly_newer_replacement_waits_for_refused_and_counts_share_once() {
     assert_eq!(h.pending(JOB).unwrap(), Admission::Ready);
     h.delivered(new).unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(2, TenantEventKind::Admitted, Some(JOB), None),
         NOW * 1000,
     )
@@ -168,11 +122,11 @@ fn delayed_admission_wins_over_replacement_disconnect_and_expiry() {
     newer.iat += 1;
     newer.exp += 1;
     h.claim(newer, NOW * 1000).unwrap();
-    h.events_connected("tenant", Some(NOW * 1000));
+    h.events_connected(RUNNER, Some(NOW * 1000));
     h.expire((NOW + 301) * 1000).unwrap();
-    assert_eq!(h.share("tenant", (NOW + 301) * 1000), 1);
+    assert_eq!(h.checked_share(RUNNER, (NOW + 301) * 1000), Some(1));
     h.event(
-        "tenant",
+        RUNNER,
         &event(1, TenantEventKind::Admitted, Some(JOB), None),
         (NOW + 302) * 1000,
     )
@@ -189,7 +143,7 @@ fn delivered_disconnect_requires_matching_refused_and_reconnect_does_not_settle_
     h.delivered(id).unwrap();
     h.close(id).unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(
             1,
             TenantEventKind::Refused,
@@ -199,9 +153,9 @@ fn delivered_disconnect_requires_matching_refused_and_reconnect_does_not_settle_
         NOW * 1000,
     )
     .unwrap();
-    assert_eq!(h.share("tenant", NOW * 1000), 1);
+    assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(1));
     h.event(
-        "tenant",
+        RUNNER,
         &event(
             2,
             TenantEventKind::Refused,
@@ -212,7 +166,7 @@ fn delivered_disconnect_requires_matching_refused_and_reconnect_does_not_settle_
     )
     .unwrap();
     assert_eq!(h.snapshot.leases[JOB].state, LeaseState::Released);
-    assert_eq!(h.share("tenant", NOW * 1000), 0);
+    assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(0));
     h.claim(claims(JOB), NOW * 1000).unwrap();
     assert!(h.snapshot.zero_usage.is_empty());
 }
@@ -221,7 +175,7 @@ fn close_before_delivery_releases_without_event_and_expiry_settles_once() {
     let mut h = host();
     let (id, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
     h.close(id).unwrap();
-    assert_eq!(h.share("tenant", NOW * 1000), 0);
+    assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(0));
     assert!(h.snapshot.zero_usage.is_empty());
     h.expire((NOW + 300) * 1000).unwrap();
     h.expire((NOW + 700) * 1000).unwrap();
@@ -240,7 +194,7 @@ fn delivered_expiry_needs_continuous_event_stream_and_all_refusal_causes_are_ord
         let (id, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
         h.delivered(id).unwrap();
         h.event(
-            "tenant",
+            RUNNER,
             &event(1, TenantEventKind::Refused, Some(JOB), Some(cause)),
             NOW * 1000,
         )
@@ -255,68 +209,17 @@ fn delivered_expiry_needs_continuous_event_stream_and_all_refusal_causes_are_ord
     h.delivered(id).unwrap();
     h.expire((NOW + 180) * 1000).unwrap();
     assert!(h.snapshot.zero_usage.is_empty());
-    h.events_connected("tenant", Some((NOW + 121) * 1000));
+    h.events_connected(RUNNER, Some((NOW + 121) * 1000));
     h.expire((NOW + 200) * 1000).unwrap();
     assert!(h.snapshot.zero_usage.is_empty());
     let mut h = host();
     let (id, _) = h.claim(c, NOW * 1000).unwrap();
     h.delivered(id).unwrap();
-    h.events_connected("tenant", Some(NOW * 1000));
+    h.events_connected(RUNNER, Some(NOW * 1000));
     h.expire((NOW + 179) * 1000).unwrap();
     assert!(h.snapshot.zero_usage.is_empty());
     h.expire((NOW + 180) * 1000).unwrap();
     assert_eq!(h.snapshot.zero_usage.len(), 1);
-}
-#[test]
-fn quota_stays_one_until_guest_ready_and_deadline_exclusion_survives_restart() {
-    let directory = scratch();
-    let mut h = disk_host(directory.path());
-    let mut c = claims(JOB);
-    c.vcpus = 2;
-    c.mem_mib = 16_384;
-    let (id, _) = h.claim(c, NOW * 1000).unwrap();
-    assert_eq!(h.quota("tenant", NOW * 1000), 1);
-    h.guest_ready("tenant", 7).unwrap();
-    assert_eq!(h.quota("tenant", NOW * 1000), 2);
-    h.delivered(id).unwrap();
-    h.event(
-        "tenant",
-        &event(1, TenantEventKind::Admitted, Some(JOB), None),
-        NOW * 1000,
-    )
-    .unwrap();
-    h.event(
-        "tenant",
-        &event(2, TenantEventKind::Started, Some(JOB), None),
-        NOW * 1000,
-    )
-    .unwrap();
-    assert_eq!(h.quota("tenant", (NOW + 30) * 1000), 1);
-    drop(h);
-    let mut h = disk_host(directory.path());
-    h.guest_ready("tenant", 7).unwrap();
-    assert_eq!(h.quota("tenant", (NOW + 31) * 1000), 1);
-    assert_eq!(h.snapshot.vms["tenant"].initialized_generation, Some(7));
-}
-#[test]
-fn idle_requires_runner_idle_no_relay_reserved_or_prelude_and_exact_byte_floor() {
-    let mut h = host();
-    h.guest_ready("tenant", 1).unwrap();
-    let required = 18432 * 1_048_576 + 2147483648;
-    assert!(!h.suspend_due("tenant", 0, required));
-    h.event("tenant", &event(1, TenantEventKind::Idle, None, None), 0)
-        .unwrap();
-    assert!(!h.suspend_due("tenant", 0, required));
-    assert!(!h.suspend_due("tenant", 60_000, required - 1));
-    assert!(h.suspend_due("tenant", 60_000, required));
-    h.prelude("tenant", true);
-    assert!(!h.suspend_due("tenant", 120_000, required));
-    h.prelude("tenant", false);
-    let (id, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
-    assert!(!h.suspend_due("tenant", NOW * 1000, required));
-    h.close(id).unwrap();
-    assert!(!h.suspend_due("tenant", NOW * 1000, required));
-    assert!(h.suspend_due("tenant", (NOW + 60) * 1000, required));
 }
 #[test]
 fn fsync_snapshot_retains_nonce_binding_state_and_highest_sequence() {
@@ -341,7 +244,7 @@ fn failed_journal_never_publishes_reservation_or_watermark() {
             Err(std::io::Error::other("injected fsync failure"))
         }
     }
-    let mut h = Host::new(tenants(), Snapshot::default(), Box::new(Failed));
+    let mut h = Host::new(settings(), Snapshot::default(), Box::new(Failed));
     assert!(matches!(
         h.claim(claims(JOB), NOW * 1000),
         Err(Error::Journal(_))
@@ -349,7 +252,7 @@ fn failed_journal_never_publishes_reservation_or_watermark() {
     assert!(h.snapshot.leases.is_empty());
     let mut base = host();
     base.claim(claims(JOB), NOW * 1000).unwrap();
-    let mut h = Host::new(tenants(), base.snapshot, Box::new(Failed));
+    let mut h = Host::new(settings(), base.snapshot, Box::new(Failed));
     assert!(h.watermark(JOB, 99).is_err());
     assert_eq!(h.snapshot.leases[JOB].highest_seq, 0);
 }
@@ -364,7 +267,7 @@ fn reserved_unstarted_deadline_persists_zero_and_cancel_until_acknowledged() {
     assert!(h.expire((NOW + 359) * 1000).unwrap().is_empty());
     assert_eq!(
         h.expire((NOW + 360) * 1000).unwrap(),
-        vec![("tenant".into(), JOB.into())]
+        vec![(RUNNER.into(), JOB.into())]
     );
     drop(h);
     let mut h = disk_host(directory.path());
@@ -382,7 +285,7 @@ fn admitted_unstarted_lease_survives_admission_deadline() {
     let (id, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
     h.delivered(id).unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(1, TenantEventKind::Admitted, Some(JOB), None),
         NOW * 1000,
     )
@@ -390,7 +293,7 @@ fn admitted_unstarted_lease_survives_admission_deadline() {
     assert!(h.expire((NOW + 360) * 1000).unwrap().is_empty());
     assert_eq!(h.snapshot.leases[JOB].state, LeaseState::Admitted);
     assert!(h.snapshot.zero_usage.is_empty());
-    assert_eq!(h.share("tenant", (NOW + 360) * 1000), 1);
+    assert_eq!(h.checked_share(RUNNER, (NOW + 360) * 1000), Some(1));
     assert!(h.connection_live(id));
 }
 
@@ -401,7 +304,7 @@ fn admitted_unstarted_overall_deadline_persists_zero_and_cancel_until_acknowledg
     let (id, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
     h.delivered(id).unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(1, TenantEventKind::Admitted, Some(JOB), None),
         NOW * 1000,
     )
@@ -412,10 +315,10 @@ fn admitted_unstarted_overall_deadline_persists_zero_and_cancel_until_acknowledg
     assert!(h.snapshot.zero_usage.is_empty());
     assert_eq!(
         h.expire((NOW + 630) * 1000).unwrap(),
-        vec![("tenant".into(), JOB.into())]
+        vec![(RUNNER.into(), JOB.into())]
     );
     assert_eq!(h.snapshot.leases[JOB].state, LeaseState::Ended);
-    assert_eq!(h.share("tenant", (NOW + 630) * 1000), 0);
+    assert_eq!(h.checked_share(RUNNER, (NOW + 630) * 1000), Some(0));
     assert!(!h.connection_live(id));
     drop(h);
     let mut h = disk_host(directory.path());
@@ -438,9 +341,9 @@ fn abandoned_replacement_releases_on_old_refusal_and_terminal_does_not_cut_off_r
     newer.exp += 1;
     let (new, _) = h.claim(newer.clone(), NOW * 1000).unwrap();
     h.close(new).unwrap();
-    assert_eq!(h.share("tenant", NOW * 1000), 1);
+    assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(1));
     h.event(
-        "tenant",
+        RUNNER,
         &event(
             1,
             TenantEventKind::Refused,
@@ -450,23 +353,23 @@ fn abandoned_replacement_releases_on_old_refusal_and_terminal_does_not_cut_off_r
         NOW * 1000,
     )
     .unwrap();
-    assert_eq!(h.share("tenant", NOW * 1000), 0);
+    assert_eq!(h.checked_share(RUNNER, NOW * 1000), Some(0));
     let (new, _) = h.claim(newer, NOW * 1000).unwrap();
     h.delivered(new).unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(2, TenantEventKind::Admitted, Some(JOB), None),
         NOW * 1000,
     )
     .unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(3, TenantEventKind::Started, Some(JOB), None),
         NOW * 1000,
     )
     .unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(4, TenantEventKind::Terminal, Some(JOB), None),
         NOW * 1000,
     )
@@ -535,100 +438,11 @@ fn connection_watch_tracks_lifecycle_but_not_unchanged_watermark_writes() {
         (2, TenantEventKind::Started, LeaseState::Started),
         (3, TenantEventKind::Terminal, LeaseState::Ended),
     ] {
-        h.event("tenant", &event(seq, kind, Some(JOB), None), NOW * 1000)
+        h.event(RUNNER, &event(seq, kind, Some(JOB), None), NOW * 1000)
             .unwrap();
         assert!(updates.has_changed().unwrap());
         assert_eq!(*updates.borrow_and_update(), ConnectionState::Live(state));
     }
     h.close(id).unwrap();
     assert_eq!(*updates.borrow(), ConnectionState::Closed);
-}
-
-#[test]
-fn suspend_reservation_rechecks_idle_and_preserves_new_activity() {
-    let mut h = host();
-    h.guest_ready("tenant", 1).unwrap();
-    h.event(
-        "tenant",
-        &event(1, TenantEventKind::Idle, None, None),
-        NOW * 1000,
-    )
-    .unwrap();
-    assert!(!h.suspend_candidate("tenant", NOW * 1000));
-    assert!(h.suspend_candidate("tenant", (NOW + 60) * 1000));
-    let (id, _) = h.claim(claims(JOB), (NOW + 60) * 1000).unwrap();
-    assert!(!h.begin_suspend("tenant", (NOW + 60) * 1000, u64::MAX));
-    assert!(h.connection_live(id));
-    h.close(id).unwrap();
-    assert!(!h.suspend_candidate("tenant", (NOW + 60) * 1000));
-    assert!(h.begin_suspend("tenant", (NOW + 120) * 1000, u64::MAX));
-    refused(h.claim(claims(JOB2), (NOW + 120) * 1000), Refusal::Capacity);
-    assert!(!h.snapshot.leases.contains_key(JOB2));
-    h.prelude("tenant", true);
-    assert!(!h.suspend_still_idle("tenant"));
-    assert!(!h.finish_suspend("tenant", true));
-    assert!(!h.is_ready("tenant"));
-    assert!(!h.is_suspending("tenant"));
-    h.claim(claims(JOB2), (NOW + 120) * 1000).unwrap();
-    assert_eq!(h.snapshot.leases[JOB2].state, LeaseState::Reserved);
-    assert_eq!(h.quota("tenant", (NOW + 120) * 1000), 1);
-}
-
-#[test]
-fn refused_suspend_backs_off_across_activity_and_success_resets_the_cooldown() {
-    let mut h = host();
-    h.guest_ready("tenant", 1).unwrap();
-    h.event(
-        "tenant",
-        &event(1, TenantEventKind::Idle, None, None),
-        NOW * 1000,
-    )
-    .unwrap();
-    let mut now = NOW * 1000;
-    for delay in [
-        1_800_000, 3_600_000, 7_200_000, 14_400_000, 21_600_000, 21_600_000,
-    ] {
-        assert!(!h.suspend_candidate("tenant", now));
-        now += 60_000;
-        assert!(h.begin_suspend("tenant", now, u64::MAX));
-        h.finish_suspend("tenant", false);
-        h.suspend_failed("tenant", now);
-        h.prelude("tenant", true);
-        h.prelude("tenant", false);
-        // Probe twice across a full idle interval inside the cooldown. A single
-        // probe could be refused by the idle timer even with no failure backoff.
-        assert!(!h.begin_suspend("tenant", now + 1, u64::MAX));
-        assert!(!h.begin_suspend("tenant", now + 60_001, u64::MAX));
-        assert!(!h.begin_suspend("tenant", now + delay - 60_002, u64::MAX));
-        assert!(!h.begin_suspend("tenant", now + delay - 1, u64::MAX));
-        now += delay;
-        // A fresh idle period is still required after the backoff.
-        assert!(!h.suspend_candidate("tenant", now));
-    }
-    now += 60_000;
-    assert!(h.begin_suspend("tenant", now, u64::MAX));
-    h.finish_suspend("tenant", true);
-    h.guest_ready("tenant", 2).unwrap();
-    assert!(!h.suspend_candidate("tenant", now));
-    assert!(h.begin_suspend("tenant", now + 60_000, u64::MAX));
-    h.finish_suspend("tenant", false);
-    h.suspend_failed("tenant", now + 60_000);
-    assert!(!h.suspend_candidate("tenant", now + 1_859_999));
-    assert!(!h.suspend_candidate("tenant", now + 1_860_000));
-    assert!(h.suspend_candidate("tenant", now + 1_920_000));
-}
-
-#[test]
-fn zero_idle_suspend_disables_snapshot_attempts() {
-    let mut h = host();
-    h.tenants.values_mut().next().unwrap().idle_suspend_s = 0;
-    h.guest_ready("tenant", 1).unwrap();
-    h.event(
-        "tenant",
-        &event(1, TenantEventKind::Idle, None, None),
-        NOW * 1000,
-    )
-    .unwrap();
-    assert!(!h.suspend_candidate("tenant", NOW * 1000));
-    assert!(!h.suspend_candidate("tenant", u64::MAX));
 }

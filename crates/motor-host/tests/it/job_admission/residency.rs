@@ -87,11 +87,10 @@ fn missing_and_older_than_thirty_seconds_residents_fail_safe() {
 
     let settings = host.settings.clone();
     let mut restarted = Host::new(
-        BTreeMap::new(),
+        settings,
         host.snapshot.clone(),
         Box::<MemoryJournal>::default(),
     );
-    restarted.settings = settings;
     refresh(&mut restarted, AT, 1000);
     assert_eq!(restarted.job_free_mem_mib(AT), 922);
 }

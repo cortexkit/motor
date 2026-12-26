@@ -46,11 +46,11 @@ fn assert_record(line: &str, job: &str, mode: &str, result: &str, cause: Option<
 #[test]
 fn every_run_claim_logs_result_and_refusal_cause_in_both_modes() {
     for settings in host_settings() {
-        let mode = settings.mode().as_str();
+        let mode = settings.name();
         let mut h = host();
         h.settings = settings;
         resources(&mut h);
-        h.guest_ready("tenant", 1).unwrap();
+        h.guest_ready(RUNNER, 1).unwrap();
         let lines = capture(|| {
             h.claim(claims(JOB), NOW * 1000).unwrap();
             assert!(matches!(
@@ -87,9 +87,9 @@ fn every_run_claim_logs_result_and_refusal_cause_in_both_modes() {
 }
 
 #[test]
-fn tenant_replacement_waiting_and_storage_refusal_are_logged() {
+fn a_waiting_replacement_is_logged() {
     let mut h = host();
-    h.guest_ready("tenant", 1).unwrap();
+    h.guest_ready(RUNNER, 1).unwrap();
     let (id, _) = h.claim(claims(JOB), NOW * 1000).unwrap();
     h.delivered(id).unwrap();
     h.close(id).unwrap();
@@ -101,15 +101,9 @@ fn tenant_replacement_waiting_and_storage_refusal_are_logged() {
             h.claim(replacement, NOW * 1000).unwrap().1,
             Admission::Waiting
         );
-        h.enforce_storage();
-        assert!(matches!(
-            h.claim(claims(JOB2), NOW * 1000),
-            Err(Error::Refused(Refusal::HostFull))
-        ));
     });
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert_record(&lines[0], JOB, "tenant", "waiting", None);
-    assert_record(&lines[1], JOB2, "tenant", "refused", Some("storage"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_record(&lines[0], JOB, "sandbox", "waiting", None);
 }
 
 #[test]
@@ -121,9 +115,8 @@ fn journal_failure_is_a_refused_run_claim_not_an_admission() {
         }
     }
     for settings in host_settings() {
-        let mode = settings.mode().as_str();
-        let mut h = Host::new(tenants(), Snapshot::default(), Box::new(FailedJournal));
-        h.settings = settings;
+        let mode = settings.name();
+        let mut h = Host::new(settings, Snapshot::default(), Box::new(FailedJournal));
         resources(&mut h);
         let lines = capture(|| {
             assert!(matches!(

@@ -40,7 +40,7 @@ fn sample(h: &mut Host, available_mem_mib: u64) {
 fn memory_host(available: u64) -> Host {
     configure(
         Host::new(
-            BTreeMap::new(),
+            settings(),
             Snapshot::default(),
             Box::<MemoryJournal>::default(),
         ),
@@ -51,7 +51,7 @@ fn memory_host(available: u64) -> Host {
 fn durable_host(path: &std::path::Path, available: u64) -> Host {
     let (journal, snapshot) = SqliteJournal::open(path).unwrap();
     configure(
-        Host::new(BTreeMap::new(), snapshot, Box::new(journal)),
+        Host::new(settings(), snapshot, Box::new(journal)),
         available,
     )
 }
@@ -445,10 +445,10 @@ fn boot_debits_fixed_sample_durably_before_next_launch() {
     burst.mem_burst_mib = Some(50);
     h.claim(burst, AT).unwrap();
     // Claim-time reservation charges the 120 MiB before launch, excluding burst.
-    assert_eq!(h.free_mem_mib(AT), 119);
+    assert_eq!(h.job_free_mem_mib(AT), 119);
     h.begin_job_boot(JOB).unwrap().unwrap();
     // 289 available - 50 host - (100 stated + 20 boot) = 119, not 169 or 69.
-    assert_eq!(h.free_mem_mib(AT), 119);
+    assert_eq!(h.job_free_mem_mib(AT), 119);
     assert_eq!(h.snapshot.per_job.executions[JOB].memory_debit_mib, 120);
     h.claim(job(JOB2), AT).unwrap();
     let mut other = job(JOB3);
@@ -459,14 +459,14 @@ fn boot_debits_fixed_sample_durably_before_next_launch() {
     drop(h);
     let mut h = durable_host(dir.path(), 289);
     assert_eq!(h.snapshot, saved);
-    assert_eq!(h.free_mem_mib(AT), 119);
+    assert_eq!(h.job_free_mem_mib(AT), 119);
     full(h.claim(other.clone(), AT));
     sample(&mut h, 290);
     h.claim(other, AT).unwrap();
     // The other checkout reserves the remaining 120 MiB as soon as it is claimed.
-    assert_eq!(h.free_mem_mib(AT), 0);
+    assert_eq!(h.job_free_mem_mib(AT), 0);
     h.begin_job_boot(JOB3).unwrap().unwrap();
-    assert_eq!(h.free_mem_mib(AT), 0);
+    assert_eq!(h.job_free_mem_mib(AT), 0);
     assert_eq!(h.snapshot.per_job.disks.len(), 2);
     assert_eq!(
         h.snapshot.per_job.disks[&h.snapshot.per_job.executions[JOB].disk_id].queue,
@@ -480,20 +480,20 @@ fn only_booting_debits_end_once_on_hello() {
     h.claim(job(JOB), AT).unwrap();
     h.claim(job(JOB2), AT).unwrap();
     // Only the first claim reserves 120 MiB; its same-disk waiter reserves none.
-    assert_eq!(h.free_mem_mib(AT), 830);
+    assert_eq!(h.job_free_mem_mib(AT), 830);
     assert!(h.job_runner_hello(JOB2).is_err());
     h.begin_job_boot(JOB).unwrap().unwrap();
-    assert_eq!(h.free_mem_mib(AT), 830);
+    assert_eq!(h.job_free_mem_mib(AT), 830);
     h.job_runner_hello(JOB).unwrap();
-    assert_eq!(h.free_mem_mib(AT), 950);
+    assert_eq!(h.job_free_mem_mib(AT), 950);
     h.job_runner_hello(JOB).unwrap();
-    assert_eq!(h.free_mem_mib(AT), 950);
+    assert_eq!(h.job_free_mem_mib(AT), 950);
     assert!(h.begin_job_boot(JOB2).unwrap().is_none());
     h.job_stopped(JOB, false).unwrap();
     h.begin_job_boot(JOB2).unwrap().unwrap();
-    assert_eq!(h.free_mem_mib(AT), 830);
+    assert_eq!(h.job_free_mem_mib(AT), 830);
     h.job_runner_hello(JOB2).unwrap();
-    assert_eq!(h.free_mem_mib(AT), 950);
+    assert_eq!(h.job_free_mem_mib(AT), 950);
 }
 
 #[test]
@@ -520,7 +520,7 @@ fn restart_before_and_after_launch_never_authorizes_a_second_execution() {
     h.job_runner_hello(JOB).unwrap();
     drop(h);
     let mut h = durable_host(dir.path(), 10_000);
-    assert_eq!(h.free_mem_mib(AT), 9_950);
+    assert_eq!(h.job_free_mem_mib(AT), 9_950);
     assert!(h.begin_job_boot(JOB).unwrap().is_none());
 }
 
@@ -562,7 +562,7 @@ fn missing_stale_or_far_future_memory_samples_refuse_without_reservations() {
     assert!(h.snapshot.per_job.is_empty());
     let mut h = configure(
         Host::new(
-            BTreeMap::new(),
+            settings(),
             Snapshot::default(),
             Box::<MemoryJournal>::default(),
         ),
@@ -570,8 +570,11 @@ fn missing_stale_or_far_future_memory_samples_refuse_without_reservations() {
     );
     // A restarted host must take a trusted host sample before accepting work.
     let snapshot = h.snapshot.clone();
-    h = Host::new(BTreeMap::new(), snapshot, Box::<MemoryJournal>::default());
-    h.settings = host_settings()[1].clone();
+    h = Host::new(
+        host_settings()[1].clone(),
+        snapshot,
+        Box::<MemoryJournal>::default(),
+    );
     full(h.claim(job(JOB), AT));
     assert!(h.snapshot.per_job.is_empty());
 }
@@ -606,7 +609,7 @@ fn failed_transaction_publishes_no_identity_queue_debit_or_launch() {
     h.replace_journal(Box::new(FailedJournal));
     assert!(matches!(h.claim(job(JOB), AT), Err(Error::Journal(_))));
     assert!(h.snapshot.per_job.is_empty());
-    assert_eq!(h.free_mem_mib(AT), 950);
+    assert_eq!(h.job_free_mem_mib(AT), 950);
     assert!(h.begin_job_boot(JOB).is_err());
 
     h.replace_journal(Box::<MemoryJournal>::default());
@@ -619,7 +622,7 @@ fn failed_transaction_publishes_no_identity_queue_debit_or_launch() {
     h.begin_job_boot(JOB).unwrap().unwrap();
     h.replace_journal(Box::new(FailedJournal));
     assert!(h.job_runner_hello(JOB).is_err());
-    assert_eq!(h.free_mem_mib(AT), 830);
+    assert_eq!(h.job_free_mem_mib(AT), 830);
 }
 
 #[test]

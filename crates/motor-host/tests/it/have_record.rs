@@ -188,22 +188,10 @@ impl Control for Disk {
         });
         Ok(host)
     }
-    fn adopt(&self, _: &str) -> Result<bool> {
-        unreachable!()
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        unreachable!()
-    }
-    fn quota(&self, _: &str, _: u32) -> Result<()> {
-        unreachable!()
-    }
     fn relay(&self, _: &str, _: u32) -> Result<UnixStream> {
         unreachable!()
     }
     fn admin(&self, _: &str, _: &Value) -> Result<Value> {
-        unreachable!()
-    }
-    fn suspend(&self, _: &str) -> Result<()> {
         unreachable!()
     }
     fn available_bytes(&self) -> Result<u64> {
@@ -290,8 +278,7 @@ impl Fixture {
             workspaces: Mutex::new(BTreeMap::new()),
         });
         let (journal, snapshot) = SqliteJournal::open(&root.path().join("host")).unwrap();
-        let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-        host.settings = host_settings()[1].clone();
+        let mut host = Host::new(host_settings()[1].clone(), snapshot, Box::new(journal));
         if let motor_host::config::HostSettings::PerJob(settings) = &mut host.settings {
             settings.workspace_disk_cap_bytes = WORKSPACE_DISK_BYTES;
         }

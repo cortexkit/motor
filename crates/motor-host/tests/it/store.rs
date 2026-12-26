@@ -1,4 +1,4 @@
-use super::{claims, JOB, JOB2, JOB3};
+use super::{claims, JOB, JOB2, JOB3, RUNNER};
 use motor_host::billing::{JobBilling, Request};
 use motor_host::closure::ClosedTenant;
 use motor_host::journal::{FileJournal, Journal};
@@ -15,7 +15,7 @@ fn lease(job: &str, state: LeaseState) -> Lease {
     Lease {
         claims: claims(job),
         cache_write: true,
-        tenant: "tenant".into(),
+        tenant: RUNNER.into(),
         state,
         delivered: true,
         replacing: false,
@@ -43,7 +43,7 @@ fn full() -> Snapshot {
     s.leases.insert(JOB2.into(), lease(JOB2, LeaseState::Ended));
     s.nonces.insert("nonce".into(), 99);
     s.vms.insert(
-        "tenant".into(),
+        RUNNER.into(),
         Vm {
             initialized_generation: Some(3),
             stop_pending: true,
@@ -65,7 +65,7 @@ fn full() -> Snapshot {
             oom_kill: None,
         },
     );
-    s.pending_cancels.insert(JOB.into(), "tenant".into());
+    s.pending_cancels.insert(JOB.into(), RUNNER.into());
     s.billing.insert(
         JOB2.into(),
         JobBilling {
@@ -76,7 +76,7 @@ fn full() -> Snapshot {
             ..Default::default()
         },
     );
-    s.closed.insert("tenant".into(), ClosedTenant::default());
+    s.closed.insert(RUNNER.into(), ClosedTenant::default());
     s.outbox.push(request(Some(JOB2), 10));
     s.expired_outbox.push(request(Some(JOB3), 4));
     s.rejected_outbox.push(request(None, 3));

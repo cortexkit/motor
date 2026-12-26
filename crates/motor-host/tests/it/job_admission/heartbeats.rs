@@ -11,7 +11,7 @@ const TENANT: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const HASH: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU";
 
 fn bytes(h: &mut Host, now: u64) -> String {
-    let memory = h.free_mem_mib(now);
+    let memory = h.job_free_mem_mib(now);
     let heartbeat = h.heartbeat(now, memory, true);
     assert!(motor_host::wire::heartbeat_violation(&heartbeat).is_none());
     String::from_utf8(serde_json::to_vec(&heartbeat).unwrap()).unwrap()
@@ -133,11 +133,10 @@ fn amended_contract_stale_missing_capacity_storage_and_negative_memory_bytes() {
     h.observe_storage(Err("no capacity setting".into()), Ok(u64::MAX));
     // No trusted host sample exists after a restart, even with retained disks.
     let mut restarted = Host::new(
-        h.tenants.clone(),
+        h.settings.clone(),
         h.snapshot.clone(),
         Box::<MemoryJournal>::default(),
     );
-    restarted.settings = h.settings.clone();
     restarted.enforce_storage();
     assert_eq!(bytes(&mut restarted, AT), body(0, 0, 0, "", ""));
     // Storage refusal zeros CPU independently of a still-fresh host memory sample.
@@ -187,11 +186,10 @@ async fn stored_terminal_makes_attached_disk_idle_for_at_most_sixty_seconds() {
         assert!(!h.heartbeat(AT, 0, true).warm[0].busy);
 
         let mut restarted = Host::new(
-            h.tenants.clone(),
+            h.settings.clone(),
             h.snapshot.clone(),
             Box::<MemoryJournal>::default(),
         );
-        restarted.settings = h.settings.clone();
         assert!(restarted.heartbeat(AT, 0, true).warm[0].busy);
 
         h.snapshot.per_job.disks.get_mut(&id).unwrap().quarantined = true;

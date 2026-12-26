@@ -1,19 +1,27 @@
 use super::*;
 use serde_json::Value;
 
+/// A per-job host with the free vCPUs that the pinned heartbeats state.
+fn idle_host(now_ms: u64) -> Host {
+    let mut h = host();
+    h.settings = host_settings()[1].clone();
+    h.record_host_resources(motor_host::state::jobs::HostResources {
+        at_ms: now_ms,
+        job_vm_headroom_mib: u64::MAX,
+        available_mem_mib: 300_000,
+        vcpu_ceiling: 60,
+        permit_budget: 60,
+    });
+    h
+}
+
 #[test]
 fn host_drain_heartbeat_body_matches_pinned_cloud_bytes() {
     let vector: Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/host-draining.json"
     ))
     .unwrap();
-    let mut bindings = tenants();
-    bindings.get_mut("vm").unwrap().vcpu_ceiling = 60;
-    let mut h = Host::new(
-        bindings,
-        Snapshot::default(),
-        Box::<MemoryJournal>::default(),
-    );
+    let mut h = idle_host(vector["clock_ms"].as_u64().unwrap());
     // Without a bound, full-drain and normal heartbeats retain their original bytes.
     for exchange in vector["exchanges"]
         .as_array()
@@ -57,13 +65,7 @@ fn bounded_heartbeat_body_matches_pinned_cloud_bytes_and_omits_cleared_bound() {
         .iter()
         .find(|e| e["request"]["body"]["accept_until_ms"].as_u64().is_some())
         .unwrap();
-    let mut bindings = tenants();
-    bindings.get_mut("vm").unwrap().vcpu_ceiling = 60;
-    let mut h = Host::new(
-        bindings,
-        Snapshot::default(),
-        Box::<MemoryJournal>::default(),
-    );
+    let mut h = idle_host(vector["clock_ms"].as_u64().unwrap());
     // The wire vector has no running entries; supply its bound independently
     // of the lifecycle tests that compute and promote real bounded drains.
     h.snapshot.accept_until_ms = exchange["request"]["body"]["accept_until_ms"].as_u64();
@@ -118,7 +120,7 @@ fn warm_busy_heartbeat_bytes_match_pinned_cloud_vectors() {
 }
 
 #[test]
-fn host_drain_persists_across_restart_and_does_not_refuse_binding_leases() {
+fn host_drain_persists_across_restart_and_does_not_refuse_leases() {
     let dir = scratch();
     let mut h = disk_host(dir.path());
     assert!(!h.snapshot.draining);
@@ -158,14 +160,14 @@ const MS: u64 = NOW * 1000;
 
 fn sqlite_host(path: &std::path::Path) -> Host {
     let (journal, snapshot) = motor_host::store::SqliteJournal::open(path).unwrap();
-    Host::new(tenants(), snapshot, Box::new(journal))
+    Host::new(settings(), snapshot, Box::new(journal))
 }
 
 fn admitted(h: &mut Host, job: &str, seq: u64) {
     let (id, _) = h.claim(claims(job), MS).unwrap();
     h.delivered(id).unwrap();
     h.event(
-        "tenant",
+        RUNNER,
         &event(seq, TenantEventKind::Admitted, Some(job), None),
         MS,
     )
@@ -181,7 +183,7 @@ fn bounded_drain_fixes_latest_started_or_unstarted_finish_and_never_extends() {
         let mut h = host();
         admitted(&mut h, JOB, 1);
         h.event(
-            "tenant",
+            RUNNER,
             &event(2, TenantEventKind::Started, Some(JOB), None),
             MS + 123,
         )
@@ -199,7 +201,7 @@ fn bounded_drain_fixes_latest_started_or_unstarted_finish_and_never_extends() {
     let mut h = host();
     admitted(&mut h, JOB, 1);
     h.event(
-        "tenant",
+        RUNNER,
         &event(2, TenantEventKind::Started, Some(JOB), None),
         MS + 123,
     )
@@ -257,7 +259,7 @@ fn bounded_drain_persists_promotes_atomically_and_keeps_canary_admission() {
     let stored = Arc::new(Mutex::new(Vec::new()));
     h.replace_journal(Box::new(MemoryJournal(stored.clone())));
     h.event(
-        "tenant",
+        RUNNER,
         &event(2, TenantEventKind::Terminal, Some(JOB), None),
         MS + 1000,
     )
@@ -275,7 +277,7 @@ fn bounded_drain_persists_promotes_atomically_and_keeps_canary_admission() {
     drop(h);
     let mut h = sqlite_host(dir.path());
     h.event(
-        "tenant",
+        RUNNER,
         &event(2, TenantEventKind::Terminal, Some(JOB), None),
         MS + 1000,
     )
@@ -294,7 +296,7 @@ fn bounded_drain_refuses_just_past_deadline_accepts_inside_and_allows_attach() {
         for delta in [-1i64, 0, 1] {
             let mut h = host();
             h.settings = settings.clone();
-            if matches!(settings, motor_host::config::HostSettings::PerJob(_)) {
+            if matches!(settings, HostSettings::PerJob(_)) {
                 h.record_host_resources(motor_host::state::jobs::HostResources {
                     at_ms: MS,
                     job_vm_headroom_mib: u64::MAX,
@@ -371,7 +373,7 @@ fn bounded_drain_and_promotion_are_not_published_if_the_journal_fails() {
     h.replace_journal(Box::new(Full));
     assert!(h
         .event(
-            "tenant",
+            RUNNER,
             &event(2, TenantEventKind::Terminal, Some(JOB), None),
             MS + 1
         )

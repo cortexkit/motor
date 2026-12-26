@@ -20,21 +20,19 @@ mod job_contract;
 ))]
 mod local_runner;
 mod replacement;
-mod resize;
-#[cfg(target_os = "linux")]
-mod resize_operator;
-mod rollback;
 mod store;
 mod transport;
 
+use motor_host::config::HostSettings;
 use motor_host::journal::{FileJournal, Journal};
-use motor_host::state::{Host, Snapshot, Tenant};
+use motor_host::state::{Host, Snapshot};
 use motor_lease::{Claims, Confirmation, Placement, Purpose};
 use motor_protocol::{RefusedCause, TenantEvent, TenantEventKind};
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const NOW: u64 = 1_800_000_000;
+/// What a sandbox host calls its one runner in leases, events and requests.
+const RUNNER: &str = "sandbox";
 const JOB: &str = "00000000-0000-7000-8000-000000000001";
 const JOB2: &str = "00000000-0000-7000-8000-000000000002";
 const JOB3: &str = "00000000-0000-7000-8000-000000000003";
@@ -65,19 +63,9 @@ fn claims(job: &str) -> Claims {
         },
     }
 }
-fn tenants() -> BTreeMap<String, Tenant> {
-    BTreeMap::from([(
-        "vm".into(),
-        Tenant {
-            tenant: "tenant".into(),
-            sub: claims(JOB).sub,
-            vcpu_ceiling: 2,
-            max_weight: None,
-            guest_ram_mib: 18432,
-            idle_suspend_s: 60,
-            host_floor_bytes: 2147483648,
-        },
-    )])
+/// A machine with one runner and room for two vCPUs of jobs.
+fn settings() -> HostSettings {
+    HostSettings::Sandbox { vcpu_ceiling: 2 }
 }
 #[derive(Default)]
 struct MemoryJournal(Arc<Mutex<Vec<Snapshot>>>);
@@ -89,16 +77,16 @@ impl Journal for MemoryJournal {
 }
 fn host() -> Host {
     Host::new(
-        tenants(),
+        settings(),
         Snapshot::default(),
         Box::<MemoryJournal>::default(),
     )
 }
 
-fn host_settings() -> [motor_host::config::HostSettings; 2] {
-    use motor_host::config::{HostSettings, PerJobSettings};
+fn host_settings() -> [HostSettings; 2] {
+    use motor_host::config::PerJobSettings;
     [
-        HostSettings::Tenant,
+        settings(),
         HostSettings::PerJob(PerJobSettings {
             fork_checkouts: false,
             vcpu_ceiling: 2,
@@ -140,7 +128,7 @@ fn event(
 }
 fn disk_host(path: &std::path::Path) -> Host {
     let (journal, snapshot) = FileJournal::open(path).unwrap();
-    Host::new(tenants(), snapshot, Box::new(journal))
+    Host::new(settings(), snapshot, Box::new(journal))
 }
 
 fn scratch() -> tempfile::TempDir {

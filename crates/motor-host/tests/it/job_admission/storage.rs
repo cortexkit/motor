@@ -103,22 +103,10 @@ impl Control for Storage {
             tenant_memory_reserve_bytes: 0,
         })
     }
-    fn adopt(&self, _: &str) -> anyhow::Result<bool> {
-        unreachable!()
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> anyhow::Result<u64> {
-        unreachable!()
-    }
-    fn quota(&self, _: &str, _: u32) -> anyhow::Result<()> {
-        unreachable!()
-    }
     fn relay(&self, _: &str, _: u32) -> anyhow::Result<std::os::unix::net::UnixStream> {
         unreachable!()
     }
     fn admin(&self, _: &str, _: &Value) -> anyhow::Result<Value> {
-        unreachable!()
-    }
-    fn suspend(&self, _: &str) -> anyhow::Result<()> {
         unreachable!()
     }
 }
@@ -655,18 +643,10 @@ fn operator_reservation_admin_rejects_invalid_requests() {
 }
 
 #[test]
-fn eviction_is_host_lru_idle_workspaces_and_never_tenants() {
+fn eviction_is_host_lru_of_idle_workspaces() {
     let mut h = memory_host(10_000);
-    h.tenants = tenants();
-    for tenant in h.tenants.values_mut() {
-        tenant.host_floor_bytes = 0;
-        tenant.idle_suspend_s = 0;
-    }
     let first = idle(&mut h, JOB, 1, AT);
     let second = idle(&mut h, JOB2, 2, AT + 1);
-    // Tenant files are deliberately outside the per-job catalog. Their used
-    // blocks are already absent from the trusted free-space measurement.
-    let tenants = serde_json::to_value(&h.tenants).unwrap();
     let storage = Storage::new(FLOOR + JOB_BYTES);
     enable(&mut h, &storage);
     h.claim(other(JOB3, 3), AT + 2).unwrap();
@@ -679,7 +659,6 @@ fn eviction_is_host_lru_idle_workspaces_and_never_tenants() {
     h.claim(other("00000000-0000-7000-8000-000000000004", 4), AT + 3)
         .unwrap();
     assert_eq!(storage.evicted.lock().unwrap()[1], second);
-    assert_eq!(serde_json::to_value(&h.tenants).unwrap(), tenants);
 }
 
 #[test]
