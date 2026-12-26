@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,7 +54,7 @@ if os.environ.get('FAIL_CARGO') and os.environ['FAIL_CARGO'] in ' '.join(sys.arg
     sys.exit(7)
 """)
         self.tool("ck", """#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys, time
+import json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
 cwd = pathlib.Path(args[args.index('--cwd') + 1])
 with open(os.environ['GATE_TRACE'], 'a') as out:
@@ -66,6 +67,17 @@ if expected:
         if time.monotonic() > deadline:
             sys.exit(9)
         time.sleep(.01)
+if os.environ.get('RUN_UNTIL_STOPPED'):
+    def cancel(*_):
+        # Cancelling takes a moment; the gate must keep its lock meanwhile.
+        time.sleep(.5)
+        locked = (cwd.parent / '.lock').is_dir()
+        with open(os.environ['GATE_TRACE'], 'a') as out:
+            out.write(json.dumps(['cancelled', cwd.name, locked]) + '\\n')
+        sys.exit(130)
+    signal.signal(signal.SIGTERM, cancel)
+    (cwd.parent / (cwd.name + '.ready')).touch()
+    time.sleep(60)
 if cwd.name == os.environ.get('FAIL_LANE'):
     sys.exit(8)
 if os.environ.get('EXECUTE_REMOTE'):
@@ -145,6 +157,24 @@ if os.environ.get('EXECUTE_REMOTE'):
         # Only the old-client check downloads; every other lane stays offline.
         online = [c for c in self.commands("ck") if "--net" in c]
         self.assertEqual([Path(c[c.index("--cwd") + 1]).name for c in online], ["mixed-version"])
+
+    def test_terminated_gate_cancels_its_jobs_before_it_releases_the_checkouts(self):
+        gate = subprocess.Popen(
+            ["bash", "scripts/gate.sh", "--lane", "linux-lint", "--lane", "musl"], cwd=self.root,
+            env={**self.env, "RUN_UNTIL_STOPPED": "1"}, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(gate.kill)
+        deadline = time.monotonic() + 20
+        while len(list(self.lanes.glob("*.ready"))) < 2:
+            self.assertLess(time.monotonic(), deadline, "the lanes did not start")
+            self.assertIsNone(gate.poll())
+            time.sleep(.05)
+        gate.terminate()
+        output, _ = gate.communicate(timeout=30)
+        self.assertEqual(gate.returncode, 143, output)
+        self.assertEqual(sorted(self.commands("cancelled")),
+                         [["cancelled", "linux-lint", True], ["cancelled", "musl", True]])
+        self.assertFalse((self.lanes / ".lock").exists())
 
     def test_selected_lane_keeps_source_history_and_reuses_checkout(self):
         self.put("tracked", "original")

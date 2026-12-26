@@ -192,10 +192,29 @@ logs=$(mktemp -d "$root/.cortexkit/internal-docs/gate/run.XXXXXX")
 pids=()
 locked=false
 finished=false
+# Ends the lanes and waits for them, so that the next gate doesn't reset a
+# checkout whose job still runs. Each lane is a process group: the shell that
+# leads it would not pass the signal on to `ck motor run`, which cancels its job
+# on the first signal and waits for the outcome.
+stop_lanes() {
+  local pid signal waited
+  for signal in TERM TERM KILL; do
+    waited=0
+    for pid in "${pids[@]+${pids[@]}}"; do kill "-$signal" -- "-$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]+${pids[@]}}"; do
+      while kill -0 -- "-$pid" 2>/dev/null; do
+        [ "$waited" -lt 300 ] || break 2
+        waited=$((waited + 1))
+        sleep 0.2
+      done
+    done
+    [ "$waited" -ge 300 ] || return 0
+  done
+}
 cleanup() {
-  local status=$? pid
-  for pid in "${pids[@]+${pids[@]}}"; do kill "$pid" 2>/dev/null || true; done
-  for pid in "${pids[@]+${pids[@]}}"; do wait "$pid" 2>/dev/null || true; done
+  local status=$?
+  trap '' INT TERM
+  stop_lanes
   if $locked; then
     rm -f "$lane_root/.lock/pid"
     rmdir "$lane_root/.lock"
@@ -321,6 +340,8 @@ lane_placement() {
 }
 
 echo "gate logs: $logs"
+# Job control gives each lane its own process group, see stop_lanes.
+set -m
 # lane_placement prints separate arguments on purpose.
 # shellcheck disable=SC2046
 for lane in "${lanes[@]}"; do
@@ -340,9 +361,10 @@ for lane in "${lanes[@]}"; do
       ck motor run --vcpus "$(lane_vcpus "$lane")" $(lane_placement "$lane") --cwd "$lane_root/$lane" -- "$body" >"$logs/$lane.log" 2>&1 || code=$?
     fi
     echo "$code $((SECONDS - start))" >"$logs/$lane.result"
-  ) &
+  ) </dev/null &
   pids+=("$!")
 done
+set +m
 
 failed=0
 for index in "${!lanes[@]}"; do
