@@ -82,25 +82,18 @@ pub(super) fn prepare(shared: &Path, private: &Path, commits: &[String]) -> io::
             continue;
         }
         let database = databases.child(&entry.name)?;
-        let mut wanted = Vec::new();
-        for commit in commits {
-            if git_revision(&database, true, commit)?.as_deref() == Some(commit) {
-                wanted.push(commit.clone());
-                found.insert(commit.clone());
-            }
-        }
+        let wanted = held_commits(&database, commits)?;
         if wanted.is_empty() {
             continue;
         }
+        found.extend(wanted.iter().cloned());
         let private_db = private.join("git/db").join(&entry.name);
         clone_tree(database, &private_db)?;
         let copied_db = Directory::open(&private_db)?;
-        for commit in &wanted {
-            if git_revision(&copied_db, true, commit)?.as_deref() != Some(commit) {
-                return Err(io::Error::other(
-                    "cargo_seed_source_changed: copied Git database lacks locked commit",
-                ));
-            }
+        if held_commits(&copied_db, &wanted)? != wanted {
+            return Err(io::Error::other(
+                "cargo_seed_source_changed: copied Git database lacks locked commit",
+            ));
         }
         let checkouts = match Directory::open(&shared.join("git/checkouts").join(&entry.name)) {
             Ok(directory) => directory,
@@ -114,11 +107,16 @@ pub(super) fn prepare(shared: &Path, private: &Path, commits: &[String]) -> io::
             if revision.stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
                 continue;
             }
+            // Cargo names a checkout after the start of its commit.
+            let name = revision.name.to_string_lossy();
+            if !wanted.iter().any(|commit| commit.starts_with(&*name)) {
+                continue;
+            }
             let checkout = checkouts.child(&revision.name)?;
             if checkout.stat_at(OsStr::new(".cargo-ok")).is_err() {
                 continue;
             }
-            if git_revision(&checkout, false, "HEAD")?.is_some_and(|head| wanted.contains(&head)) {
+            if checked_out_commit(&checkout)?.is_some_and(|head| wanted.contains(&head)) {
                 // Include the complete ready checkout, including initialized
                 // submodules. Cargo can otherwise need the network even offline.
                 clone_tree(checkout, &destination.join(revision.name))?;
@@ -134,7 +132,54 @@ pub(super) fn prepare(shared: &Path, private: &Path, commits: &[String]) -> io::
     Ok(())
 }
 
-fn git_revision(directory: &Directory, bare: bool, revision: &str) -> io::Result<Option<String>> {
+/// Which of `commits` the database holds. One Git process answers for all of
+/// them. A directory that is no database holds none.
+fn held_commits(database: &Directory, commits: &[String]) -> io::Result<Vec<String>> {
+    let input: String = commits
+        .iter()
+        .map(|commit| format!("{commit}^{{commit}}\n"))
+        .collect();
+    let mut command = git_in(database, true);
+    command.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
+    let output = crate::setup_control::output_with_input(&mut command, input.as_bytes())?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    // A commit that isn't there is answered with its name and "missing".
+    let answers = String::from_utf8_lossy(&output.stdout);
+    let held: std::collections::BTreeSet<_> = answers
+        .lines()
+        .filter_map(|line| line.strip_suffix(" commit"))
+        .collect();
+    Ok(commits
+        .iter()
+        .filter(|commit| held.contains(commit.as_str()))
+        .cloned()
+        .collect())
+}
+
+fn checked_out_commit(checkout: &Directory) -> io::Result<Option<String>> {
+    let mut command = git_in(checkout, false);
+    command.args(["rev-parse", "--verify", "HEAD^{commit}"]);
+    let output = crate::setup_control::output(&mut command)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .to_ascii_lowercase(),
+    ))
+}
+
+#[cfg(test)]
+thread_local! {
+    static GIT_PROCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn git_in(directory: &Directory, bare: bool) -> Command {
+    #[cfg(test)]
+    GIT_PROCESSES.set(GIT_PROCESSES.get() + 1);
     let fd = directory.fd();
     let descriptor = format!("/proc/self/fd/{fd}");
     let mut command = Command::new("/usr/bin/git");
@@ -150,7 +195,6 @@ fn git_revision(directory: &Directory, bare: bool, revision: &str) -> io::Result
     } else {
         command.args(["-C", &descriptor]);
     }
-    command.args(["rev-parse", "--verify", &format!("{revision}^{{commit}}")]);
     // Only this pinned directory is inherited, and only by the read-only query.
     unsafe {
         command.pre_exec(move || {
@@ -160,15 +204,7 @@ fn git_revision(directory: &Directory, bare: bool, revision: &str) -> io::Result
             Ok(())
         });
     }
-    let output = crate::setup_control::output(&mut command)?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    Ok(Some(
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .to_ascii_lowercase(),
-    ))
+    command
 }
 
 fn clone_tree(source: Directory, destination: &Path) -> io::Result<()> {
@@ -330,5 +366,68 @@ mod tests {
         fs::rename(&repo, scratch.path().join("hidden-repo")).unwrap();
         fs::rename(shared.join("git"), shared.join("hidden-git")).unwrap();
         fetch(&private, true);
+    }
+
+    /// A cache keeps many databases, and a project locks many commits. Neither
+    /// may multiply the Git processes a job has to wait for.
+    #[test]
+    fn one_git_process_answers_for_all_commits_of_a_database() {
+        let scratch = cortexkit_test_support::ScratchDir::new("private-seed-processes");
+        let shared = scratch.path().join("shared");
+        let mut commits = Vec::new();
+        for name in ["used", "unrelated"] {
+            let database = shared.join("git/db").join(name);
+            fs::create_dir_all(&database).unwrap();
+            git(&database, &["init", "-q", "--bare"]);
+            let tree = git(&database, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+            for message in ["one", "two", "three"] {
+                let commit = git(&database, &["commit-tree", "-m", message, &tree]);
+                git(
+                    &database,
+                    &["update-ref", &format!("refs/heads/{message}"), &commit],
+                );
+                if name == "used" {
+                    commits.push(commit);
+                }
+            }
+        }
+        for commit in &commits {
+            let checkout = shared.join("git/checkouts/used").join(&commit[..7]);
+            let source = shared.join("git/db/used");
+            git(
+                scratch.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--no-checkout",
+                    source.to_str().unwrap(),
+                    checkout.to_str().unwrap(),
+                ],
+            );
+            git(&checkout, &["update-ref", "--no-deref", "HEAD", commit]);
+            fs::write(checkout.join(".cargo-ok"), "").unwrap();
+        }
+        // The third one isn't locked any more.
+        let locked = [
+            commits[0].clone(),
+            commits[1].clone(),
+            "f".repeat(commits[0].len()),
+        ];
+        GIT_PROCESSES.set(0);
+        let private = scratch.path().join("private");
+        prepare(&shared, &private, &locked).unwrap();
+        // Two databases, the copy of one, and the two checkouts in use.
+        assert_eq!(GIT_PROCESSES.get(), 5);
+        assert!(!private.join("git/db/unrelated").exists());
+        let copied: std::collections::BTreeSet<_> =
+            fs::read_dir(private.join("git/checkouts/used"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+        let expected = locked[..2]
+            .iter()
+            .map(|commit| commit[..7].to_owned())
+            .collect();
+        assert_eq!(copied, expected);
     }
 }

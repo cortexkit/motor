@@ -3051,7 +3051,8 @@ impl Sandbox {
         // prefetch does; a sibling can lock Git commits the workspace never uses.
         // Read before dissociating: an uncommitted snapshot tree may be reachable
         // only through mirror alternates, which the repack below removes.
-        let locked_git_commits = if tenant_vm {
+        // Only a job with network access gets a private cache to seed.
+        let locked_git_commits = if tenant_vm && network {
             known_checkout_git_commits(job_tree, tree, siblings, snapshots)?
         } else {
             Vec::new()

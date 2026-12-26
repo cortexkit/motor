@@ -3083,7 +3083,7 @@ fn isolated_tenant_prepare_reads_snapshot_lockfile_before_dissociating_checkout(
         None,
         &JavascriptTools::for_role(ToolchainRole::BuildServer),
         None,
-        false,
+        true,
         None,
         &[],
     )
