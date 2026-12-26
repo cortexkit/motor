@@ -176,8 +176,21 @@ fn isolated_fork_reflinks_size_choice_and_records_verified_binding_and_provenanc
         let store = ReflinkStore::new(&base);
         jobs.workspaces = store.0.join("workspaces");
         jobs.cache_write_grants.admit(token).unwrap();
-        for (id, bytes) in [("recent", 4096), ("large", 16384), ("tie", 16384)] {
-            donor(&jobs, ACCOUNT, id, job::WorkspaceRole::Job);
+        let grant = jobs.cache_write_grants.get(&job_id).unwrap();
+        for (id, bytes) in [
+            ("read-only", 65536),
+            ("recent", 4096),
+            ("large", 16384),
+            ("tie", 16384),
+        ] {
+            let workspace = job::CreateWorkspace {
+                account: ACCOUNT.into(),
+                workspace_disk_id: id.into(),
+                size_bytes: 65536,
+                cache_write_job_id: None,
+            };
+            let writes = (id != "read-only").then_some(&grant);
+            create_bound(&jobs.workspaces, workspace, job::WorkspaceRole::Job, writes).unwrap();
             std::fs::write(
                 jobs.workspaces.join(id).join("workspace.img"),
                 vec![42; bytes],
@@ -207,7 +220,17 @@ fn isolated_fork_reflinks_size_choice_and_records_verified_binding_and_provenanc
         released.disk_inode = meta.ino();
         released.released = true;
         jobs.insert_record(released);
-        let mut bound = request(&["absent", "recent", "large", "tie"]);
+        // The disk made for a read-only job is the largest, but its copy would
+        // be allowed to write to the shared cache.
+        let mut refused = request(&["read-only"]);
+        refused.cache_write_job_id = Some(job_id.clone());
+        let error = fork(&jobs, refused).err().unwrap();
+        assert!(
+            error.0.contains("1 were made for read-only jobs"),
+            "{error}"
+        );
+        assert!(!jobs.workspaces.join("new").exists());
+        let mut bound = request(&["absent", "read-only", "recent", "large", "tie"]);
         bound.cache_write_job_id = Some(job_id.clone());
         let response = fork(&jobs, bound.clone()).unwrap();
         assert_eq!(
@@ -254,7 +277,7 @@ fn isolated_fork_reflinks_size_choice_and_records_verified_binding_and_provenanc
         // Wildcard policy allows the same operation without a grant selector.
         jobs.settings.as_mut().unwrap().fixed_path_repositories =
             [(ACCOUNT.into(), vec!["*".into()])].into();
-        let mut unbound = request(&["recent", "large"]);
+        let mut unbound = request(&["read-only"]);
         unbound.disk_id = "unbound".into();
         fork(&jobs, unbound).unwrap();
         assert!(open_disk(&jobs.workspaces, ACCOUNT, "unbound")

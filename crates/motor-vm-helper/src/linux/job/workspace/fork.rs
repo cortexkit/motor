@@ -46,6 +46,14 @@ fn choose(sizes: impl IntoIterator<Item = u128>) -> Option<usize> {
     })
 }
 
+/// Whether a copy of this disk may be bound to `workspace`, whose jobs can write
+/// to the account's shared compile cache. A disk without a binding was made for a
+/// job that could not write there, and what that job left must not get in through
+/// a copy. A copy without a binding can't write either, so any disk will do.
+fn may_seed(donor: &Workspace, workspace: Option<&str>) -> bool {
+    workspace.is_none() || donor.workspace_key_hash.is_some()
+}
+
 pub(in crate::linux::job) fn fork_bound(
     root: &Path,
     request: &job::Fork,
@@ -63,6 +71,8 @@ pub(in crate::linux::job) fn fork_bound(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    let workspace = binding(&request.account, job::WorkspaceRole::Job, grant);
+    let mut read_only = 0;
     let mut donors = Vec::new();
     for id in &request.donor_ids {
         match std::fs::symlink_metadata(root.join(id)) {
@@ -75,12 +85,21 @@ pub(in crate::linux::job) fn fork_bound(
         if registry.role != job::WorkspaceRole::Job || meta.uid() != 0 {
             return Err(Error("fork donor must be a root-owned Job disk".into()));
         }
+        if !may_seed(&registry, workspace.as_deref()) {
+            read_only += 1;
+            continue;
+        }
         available(id, &meta)?;
         // File::metadata uses fstat on the opened disk, never guest content.
         donors.push((id, disk, u128::from(meta.blocks()) * 512));
     }
     let index = choose(donors.iter().map(|(_, _, size)| *size))
-        .ok_or_else(|| Error("no fork donors exist".into()))?;
+        .ok_or_else(|| {
+            Error(match read_only {
+                0 => "no fork donors exist".into(),
+                n => format!("no fork donors for a job that writes to the cache; {n} were made for read-only jobs"),
+            })
+        })?;
     let (id, source, _) = &donors[index];
     let forked = job::Forked {
         donor_id: (*id).clone(),
@@ -160,6 +179,20 @@ pub(super) fn publish(root: &Path, staging: &str, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disk_made_for_a_read_only_job_seeds_only_read_only_copies() {
+        let disk = |hash: Option<&str>| Workspace {
+            workspace_key_hash: hash.map(str::to_owned),
+            account: "account".into(),
+            workspace_disk_id: "donor".into(),
+            role: job::WorkspaceRole::Job,
+        };
+        assert!(!may_seed(&disk(None), Some("new")));
+        assert!(may_seed(&disk(Some("old")), Some("new")));
+        assert!(may_seed(&disk(None), None));
+        assert!(may_seed(&disk(Some("old")), None));
+    }
 
     #[test]
     fn size_choice_keeps_first_at_exactly_eighty_percent() {

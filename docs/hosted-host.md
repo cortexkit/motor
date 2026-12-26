@@ -741,7 +741,9 @@ the socket.
 The helper records which workspace a disk belongs to only when it creates the
 disk for a verified grant. A disk created before that, including one first
 created for a read-only job, stays read-only for every later job until it is
-recreated. A write-enabled job VM can only create cache entries, not replace them.
+recreated. The helper also never makes a writable copy of such a disk: a new
+checkout of a write-enabled job starts empty if there is no other disk to copy.
+A write-enabled job VM can only create cache entries, not replace them.
 
 Tests (`crates/motor-vm-helper/src/cache_write_tests.rs`):
 `invalid_credentials_never_record_a_grant`,
