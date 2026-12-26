@@ -22,7 +22,7 @@ cargo --version
 MOTOR_BUILD_COMMIT=$(git rev-parse HEAD)
 export MOTOR_BUILD_COMMIT
 cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc -p motor-runner -p motor-host
-cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc --manifest-path crates/motor-winagent/Cargo.toml --features hyperv-runner
+cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc --manifest-path crates/motor-winagent/Cargo.toml
 python3 - <<'PY'
 from pathlib import Path
 import hashlib, json, subprocess

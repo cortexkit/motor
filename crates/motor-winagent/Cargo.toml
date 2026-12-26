@@ -6,12 +6,13 @@ license = "MIT"
 description = "Bounded wire protocol for Motor's Windows job agent"
 
 [features]
-# Hyper-V COM transport and diagnostics; the default agent stays on virtio.
+# Without a feature the agent is the one the Hyper-V runner ships: a Hyper-V
+# socket, a cache disk and a read-only DVD with the job's nonce. Each feature
+# builds one probe instead, which measures a transport on a disposable OS disk.
+# Probe over the emulated COM port; it wins if both features are given.
 hyperv-spike = []
-# Hyper-V experiment over a Hyper-V socket instead of the emulated COM port.
-hyperv-hvsock = ["hyperv-spike"]
-# Hyper-V runner profile: hvsock plus a small read-only per-job nonce DVD.
-hyperv-runner = ["hyperv-hvsock"]
+# Probe over a Hyper-V socket.
+hyperv-hvsock = []
 
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }

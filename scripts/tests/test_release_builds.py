@@ -7,9 +7,22 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def agent_features(args):
+    """The features that a Cargo command builds the Windows guest agent with."""
+    return args[args.index("--features") + 1] if "--features" in args else None
+
+
+def linted_agent_builds(path):
+    """The feature selections of every Windows lint of the guest agent in a script."""
+    commands = [line.split() for line in (ROOT / path).read_text().splitlines()
+                if "cargo clippy --manifest-path crates/motor-winagent/Cargo.toml" in line]
+    return {agent_features(args) for args in commands if "x86_64-pc-windows-gnu" in args}
 
 
 class ReleaseBuildTests(unittest.TestCase):
@@ -79,6 +92,15 @@ else:
         self.assertEqual(builds[0]["commit"], self.commit)
         self.assertIn("motor-runner", builds[0]["args"])
         self.assertIn("motor-host", builds[0]["args"])
+        # Checks that compile another variant of the guest agent than the
+        # released one would let a broken release through.
+        self.assertIn("crates/motor-winagent/Cargo.toml", builds[1]["args"])
+        released = agent_features(builds[1]["args"])
+        manifest = tomllib.loads((ROOT / "crates/motor-winagent/Cargo.toml").read_text())
+        for checks in ("scripts/gate.sh", ".github/workflows/ci.yml"):
+            with self.subTest(checks=checks):
+                self.assertIn(released, linted_agent_builds(checks))
+                self.assertEqual(linted_agent_builds(checks), {None, *manifest["features"]})
         provenance = json.loads((self.root / "target/windows-release-provenance.json").read_text())
         self.assertEqual(provenance["binary_source_commit"], self.commit)
         host_path = "target/x86_64-pc-windows-msvc/release/motor-host.exe"

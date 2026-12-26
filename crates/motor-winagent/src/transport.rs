@@ -1,6 +1,7 @@
 //! Transport and boot metadata shared by Hyper-V probes and runner images.
 use std::io;
 
+/// Where a probe build finds its boot nonce; the shipped agent reads a DVD.
 pub const HYPERV_NONCE_FILE: &str = r"C:\ProgramData\Motor\hyperv-nonce.txt";
 
 /// A nonce DVD contains immutable job metadata, never a host filesystem share.
@@ -50,6 +51,8 @@ pub fn nonce_dvd() -> io::Result<Option<std::path::PathBuf>> {
     }
     Ok(found)
 }
+/// The emulated serial port that the COM probe talks over.
+pub const COM_PORT: &str = r"\\.\COM1";
 pub const HYPERV_QUEUE_FILE: &str = r"C:\ProgramData\Motor\hyperv-serial-queue.txt";
 pub const HYPERV_QUEUE_BYTES: u32 = 2 * crate::MAX_FRAME_BYTES as u32;
 
@@ -184,14 +187,6 @@ pub fn hyperv_queue_bytes(text: Option<&str>) -> io::Result<u32> {
             io::ErrorKind::InvalidData,
             "Hyper-V serial queue must be 0 (diagnostic control) or 2097152",
         )),
-    }
-}
-
-pub fn port_path() -> String {
-    if cfg!(feature = "hyperv-spike") {
-        r"\\.\COM1".to_owned()
-    } else {
-        format!(r"\\.\Global\{}", crate::VIRTIO_PORT_NAME)
     }
 }
 
@@ -445,16 +440,6 @@ mod tests {
         for bad in ["", "1", "-1", "0\n1", "4294967296", "unlimited"] {
             assert!(hyperv_queue_bytes(Some(bad)).is_err());
         }
-    }
-
-    #[test]
-    fn transport_is_explicitly_build_selected() {
-        let expected = if cfg!(feature = "hyperv-spike") {
-            r"\\.\COM1"
-        } else {
-            r"\\.\Global\org.cortexkit.motor.winagent.0"
-        };
-        assert_eq!(port_path(), expected);
     }
 
     #[test]

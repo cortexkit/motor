@@ -3,7 +3,6 @@
 use std::io;
 use std::time::{Duration, Instant};
 
-pub const CACHE_DISK_SERIAL: &str = "motor-cache";
 /// `MSFT_Disk.BusType` value for SCSI.
 pub const HYPERV_SCSI_BUS_TYPE: u16 = 1;
 /// `MSFT_Disk.BusType` value for SAS. Disks on a Generation 2 VM's synthetic
@@ -69,7 +68,7 @@ pub fn join_hyperv_disk_inventory(
 }
 
 /// This runner expects the OS at SCSI LUN 0 and the cache at LUN 1. Require the
-/// complete two-disk topology, not merely the absence of a virtio serial.
+/// complete two-disk topology.
 pub fn select_hyperv_cache_disk(disks: &[HypervDisk]) -> io::Result<u32> {
     let unexpected_bus: Vec<_> = disks
         .iter()
@@ -108,19 +107,6 @@ pub fn select_hyperv_cache_disk(disks: &[HypervDisk]) -> io::Result<u32> {
         return Err(io::Error::other("duplicate Hyper-V disk number"));
     }
     Ok(cache.number)
-}
-
-pub fn select_cache_disk<'a>(disks: impl IntoIterator<Item = (u32, &'a str)>) -> io::Result<u32> {
-    let mut matches = disks
-        .into_iter()
-        .filter(|(_, serial)| *serial == CACHE_DISK_SERIAL);
-    let (number, _) = matches
-        .next()
-        .ok_or_else(|| io::Error::other("no disk has the cache serial"))?;
-    if matches.next().is_some() {
-        return Err(io::Error::other("multiple disks have the cache serial"));
-    }
-    Ok(number)
 }
 
 /// STORAGE_DEVICE_DESCRIPTOR uses byte offsets into its returned buffer. Reject
@@ -317,27 +303,9 @@ pub fn disk_identity_log(identity: &DiskIdentity) -> String {
     )
 }
 
-/// The identity rule established by disk selection, not inferred from disk
-/// fields: QEMU's virtio disk can report a SCSI address too. Serial selection
-/// pins only the serial; Hyper-V topology selection pins the entire identity
-/// read through the held handle, even when the disk reports no serial.
-pub enum CacheIdentity<'a> {
-    Serial(&'a str),
-    Hyperv(&'a DiskIdentity),
-}
-
-impl CacheIdentity<'_> {
-    pub fn difference(&self, actual: &DiskIdentity) -> Option<&'static str> {
-        match self {
-            Self::Serial(serial) => (actual.serial != *serial).then_some("serial"),
-            Self::Hyperv(expected) => difference(expected, actual),
-        }
-    }
-}
-
 /// The first field that differs, so a refusal can name it. Every field is
 /// compared, so one log line answers "what changed" without a second run.
-fn difference(expected: &DiskIdentity, actual: &DiskIdentity) -> Option<&'static str> {
+pub fn difference(expected: &DiskIdentity, actual: &DiskIdentity) -> Option<&'static str> {
     if expected.serial != actual.serial {
         Some("serial")
     } else if expected.length_bytes != actual.length_bytes {
@@ -362,11 +330,10 @@ pub struct CacheVolume {
 }
 
 /// Physical-disk queries and attribute updates use one held handle. Before
-/// changing the layout, the formatter must recheck the serial and the RAW
+/// changing the layout, the formatter must recheck the identity and the RAW
 /// layout through that handle, and confirm the disks running Windows exclude
 /// this disk.
 pub trait CacheStorage {
-    fn serial(&mut self) -> io::Result<String>;
     fn identity(&mut self) -> io::Result<DiskIdentity>;
     fn windows_disks(&mut self) -> io::Result<Vec<u32>>;
     fn layout(&mut self) -> io::Result<DiskLayout>;
@@ -457,10 +424,10 @@ pub fn wait_for_volumes<T>(
 fn check_disk(
     storage: &mut impl CacheStorage,
     number: u32,
-    expected: &CacheIdentity<'_>,
+    expected: &DiskIdentity,
 ) -> io::Result<DiskLayout> {
     let actual = storage.identity()?;
-    if let Some(field) = expected.difference(&actual) {
+    if let Some(field) = difference(expected, &actual) {
         return Err(io::Error::other(format!(
             "cache disk identity changed: {field} differs; {}",
             disk_identity_log(&actual)
@@ -498,40 +465,15 @@ fn check_disk(
     Ok(layout)
 }
 
-/// Prepare a cache disk whose virtio serial number names it. QEMU assigns
-/// that serial, and the guest re-reads it before every write.
-pub fn prepare_cache(storage: &mut impl CacheStorage, number: u32) -> io::Result<PreparedCache> {
-    prepare_cache_with_serial(storage, number, CACHE_DISK_SERIAL)
-}
-
-pub fn prepare_cache_with_serial(
-    storage: &mut impl CacheStorage,
-    number: u32,
-    serial: &str,
-) -> io::Result<PreparedCache> {
-    if serial.trim().is_empty() || serial.len() > 256 {
-        return Err(io::Error::other("cache disk lacks a bounded stable serial"));
-    }
-    prepare_cache_with_identity(storage, number, &CacheIdentity::Serial(serial))
-}
-
 /// `expected` is what pins the disk between selection and every later write:
 /// it is re-read through the same open handle before each one. A disk swapped
 /// under a running guest, or the same disk number naming a different device,
 /// therefore cannot receive a cache write meant for this cache. Which cache
 /// belongs to which job is the host's decision, made before it attaches one.
-pub fn prepare_cache_with(
+pub fn prepare_cache(
     storage: &mut impl CacheStorage,
     number: u32,
     expected: &DiskIdentity,
-) -> io::Result<PreparedCache> {
-    prepare_cache_with_identity(storage, number, &CacheIdentity::Hyperv(expected))
-}
-
-fn prepare_cache_with_identity(
-    storage: &mut impl CacheStorage,
-    number: u32,
-    expected: &CacheIdentity<'_>,
 ) -> io::Result<PreparedCache> {
     let raw = matches!(check_disk(storage, number, expected)?, DiskLayout::Raw);
     let started = Instant::now();
@@ -786,9 +728,7 @@ mod tests {
     use super::*;
 
     struct FakeStorage {
-        serial: String,
-        /// What the disk itself reports. Every fixture states it, so the two
-        /// fields cannot drift apart into a fake that is neither device.
+        /// What the disk itself reports.
         identity: DiskIdentity,
         windows_disks: Vec<u32>,
         layout: DiskLayout,
@@ -799,11 +739,7 @@ mod tests {
     impl Default for FakeStorage {
         fn default() -> Self {
             Self {
-                serial: CACHE_DISK_SERIAL.into(),
-                identity: DiskIdentity {
-                    serial: CACHE_DISK_SERIAL.into(),
-                    ..DiskIdentity::default()
-                },
+                identity: nameless_hyperv_identity(),
                 windows_disks: vec![0],
                 layout: DiskLayout::Gpt(vec![PartitionKind::Reserved, PartitionKind::BasicData]),
                 volumes: vec![CacheVolume {
@@ -818,78 +754,12 @@ mod tests {
         }
     }
 
-    fn qemu_identity() -> DiskIdentity {
-        DiskIdentity {
-            serial: CACHE_DISK_SERIAL.into(),
-            length_bytes: 42_949_672_960,
-            device_number: 1,
-            device_type: 7,
-            scsi: Some(ScsiAddress {
-                port: 3,
-                path_id: 0,
-                target_id: 0,
-                lun: 0,
-            }),
-        }
+    /// Prepare disk 7, which was `nameless_hyperv_identity` when it was selected.
+    fn prepare(storage: &mut FakeStorage) -> io::Result<PreparedCache> {
+        prepare_cache(storage, 7, &nameless_hyperv_identity())
     }
 
-    #[test]
-    fn qemu_cache_identity_checks_only_the_selected_virtio_serial() {
-        for layout in [
-            DiskLayout::Raw,
-            DiskLayout::Gpt(vec![PartitionKind::Reserved, PartitionKind::BasicData]),
-        ] {
-            let mut storage = FakeStorage {
-                identity: qemu_identity(),
-                layout,
-                ..Default::default()
-            };
-            storage.volumes[0].disks = vec![1];
-            let prepared = prepare_cache(&mut storage, 1).unwrap();
-            assert_eq!(prepared.volume, "\\\\?\\Volume{cache}\\");
-            assert_eq!(storage.mutations, 1);
-            assert_eq!(storage.formats, usize::from(prepared.freshly_formatted));
-        }
-    }
-
-    #[test]
-    fn changed_qemu_serial_is_refused_before_any_cache_write() {
-        let mut storage = FakeStorage {
-            serial: "other-disk".into(),
-            identity: DiskIdentity {
-                serial: "other-disk".into(),
-                ..qemu_identity()
-            },
-            ..Default::default()
-        };
-        storage.volumes[0].disks = vec![1];
-        let error = prepare_cache(&mut storage, 1).err().unwrap();
-        assert!(error.to_string().contains("serial differs"), "{error}");
-        assert_eq!(storage.mutations, 0);
-        assert_eq!(storage.formats, 0);
-    }
-
-    #[test]
-    fn captured_hyperv_serial_is_rechecked_before_any_cache_write() {
-        let mut storage = FakeStorage {
-            serial: "hyperv-stable-serial".into(),
-            identity: DiskIdentity {
-                serial: "hyperv-stable-serial".into(),
-                ..DiskIdentity::default()
-            },
-            ..Default::default()
-        };
-        assert!(prepare_cache_with_serial(&mut storage, 7, "different-serial").is_err());
-        assert_eq!(storage.mutations, 0);
-        assert!(prepare_cache_with_serial(&mut storage, 7, "").is_err());
-        assert_eq!(storage.mutations, 0);
-        assert!(prepare_cache_with_serial(&mut storage, 7, "hyperv-stable-serial").is_ok());
-        assert_eq!(storage.mutations, 1);
-    }
-
-    // What the Ally's Hyper-V job VM reported: an empty serial. The old code
-    // refused it before any write, which is the failure this identity path
-    // exists to replace.
+    // What a real Hyper-V job VM reported: an empty serial.
     fn nameless_hyperv_identity() -> DiskIdentity {
         DiskIdentity {
             serial: String::new(),
@@ -931,15 +801,14 @@ mod tests {
         };
         assert!(identity.has_no_serial());
         let mut storage = FakeStorage {
-            serial: String::new(),
             identity: identity.clone(),
             ..Default::default()
         };
         storage.volumes[0].disks = vec![number];
-        assert!(prepare_cache_with(&mut storage, number, &identity).is_ok());
+        assert!(prepare_cache(&mut storage, number, &identity).is_ok());
         assert_eq!(storage.mutations, 1);
         storage.identity.length_bytes += 4096;
-        let error = prepare_cache_with(&mut storage, number, &identity)
+        let error = prepare_cache(&mut storage, number, &identity)
             .err()
             .unwrap();
         assert!(
@@ -1090,14 +959,8 @@ mod tests {
             identity,
             ..Default::default()
         };
-        assert!(prepare_cache_with(&mut storage, 7, &nameless_hyperv_identity()).is_ok());
+        assert!(prepare(&mut storage).is_ok());
         assert_eq!(storage.mutations, 1);
-        // The serial-only virtio path keeps refusing this disk, so the two
-        // identification paths still disagree exactly where they should: the
-        // guest log then shows which one a job ran with.
-        let mut serial_path = FakeStorage::default();
-        assert!(prepare_cache_with_serial(&mut serial_path, 7, "").is_err());
-        assert_eq!(serial_path.mutations, 0);
     }
 
     #[test]
@@ -1138,11 +1001,10 @@ mod tests {
             },
         ] {
             let mut storage = FakeStorage {
-                serial: change.serial.clone(),
                 identity: change.clone(),
                 ..Default::default()
             };
-            let Err(failure) = prepare_cache_with(&mut storage, 7, &expected) else {
+            let Err(failure) = prepare_cache(&mut storage, 7, &expected) else {
                 panic!("{change:?} was accepted");
             };
             assert!(
@@ -1160,7 +1022,7 @@ mod tests {
             identity: expected.clone(),
             ..Default::default()
         };
-        assert!(prepare_cache_with(&mut storage, 7, &expected).is_ok());
+        assert!(prepare_cache(&mut storage, 7, &expected).is_ok());
         assert_eq!(storage.mutations, 1);
     }
 
@@ -1185,9 +1047,6 @@ mod tests {
         );
     }
     impl CacheStorage for FakeStorage {
-        fn serial(&mut self) -> io::Result<String> {
-            Ok(self.serial.clone())
-        }
         fn identity(&mut self) -> io::Result<DiskIdentity> {
             Ok(self.identity.clone())
         }
@@ -1227,7 +1086,7 @@ mod tests {
                 layout,
                 ..Default::default()
             };
-            assert!(prepare_cache(&mut fake, 7).is_err());
+            assert!(prepare(&mut fake).is_err());
             assert_eq!(fake.mutations, 0);
             assert_eq!(fake.formats, 0);
         }
@@ -1242,7 +1101,7 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(prepare_cache(&mut fake, 7).is_err());
+        assert!(prepare(&mut fake).is_err());
         assert_eq!(fake.mutations, 0);
         assert_eq!(fake.formats, 0);
     }
@@ -1256,7 +1115,7 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(prepare_cache(&mut fake, 7).is_err());
+        assert!(prepare(&mut fake).is_err());
         assert_eq!(fake.mutations, 0);
         assert_eq!(fake.formats, 0);
     }
@@ -1270,7 +1129,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let prepared = prepare_cache(&mut fake, 7).unwrap();
+        let prepared = prepare(&mut fake).unwrap();
         assert_eq!(prepared.volume, fake.volumes[0].path);
         assert_eq!(fake.mutations, 1);
         assert_eq!(fake.formats, 1);
@@ -1282,23 +1141,7 @@ mod tests {
             layout: DiskLayout::Gpt(vec![PartitionKind::Other, PartitionKind::BasicData]),
             ..Default::default()
         };
-        assert!(prepare_cache(&mut fake, 7).is_err());
-        assert_eq!(fake.mutations, 0);
-    }
-
-    #[test]
-    fn native_cache_revalidates_exact_serial_before_mutation() {
-        // Selection chose the disk number by its serial; the disk itself now
-        // reports a different one.
-        let mut fake = FakeStorage {
-            serial: CACHE_DISK_SERIAL.into(),
-            identity: DiskIdentity {
-                serial: "motor-cache-other".into(),
-                ..DiskIdentity::default()
-            },
-            ..Default::default()
-        };
-        assert!(prepare_cache(&mut fake, 7).is_err());
+        assert!(prepare(&mut fake).is_err());
         assert_eq!(fake.mutations, 0);
     }
 
@@ -1306,7 +1149,7 @@ mod tests {
     fn native_cache_rejects_two_candidate_volumes() {
         let mut fake = FakeStorage::default();
         fake.volumes.push(fake.volumes[0].clone());
-        assert!(prepare_cache(&mut fake, 7).is_err());
+        assert!(prepare(&mut fake).is_err());
     }
 
     #[test]
@@ -1318,7 +1161,7 @@ mod tests {
                 1 => fake.volumes[0].label = "other".into(),
                 _ => fake.volumes[0].disks.push(0),
             }
-            assert!(prepare_cache(&mut fake, 7).is_err(), "case {case}");
+            assert!(prepare(&mut fake).is_err(), "case {case}");
         }
     }
 
@@ -1333,7 +1176,7 @@ mod tests {
                 layout: DiskLayout::Gpt(partitions),
                 ..Default::default()
             };
-            assert!(prepare_cache(&mut fake, 7).is_err());
+            assert!(prepare(&mut fake).is_err());
             assert_eq!(fake.mutations, 0);
         }
     }
@@ -1345,7 +1188,7 @@ mod tests {
             if raw {
                 fake.layout = DiskLayout::Raw;
             }
-            let prepared = prepare_cache(&mut fake, 7).unwrap();
+            let prepared = prepare(&mut fake).unwrap();
             assert_eq!(prepared.volume, fake.volumes[0].path);
             assert_eq!(prepared.freshly_formatted, raw);
             assert_eq!(fake.mutations, 1);
@@ -1357,22 +1200,11 @@ mod tests {
     }
 
     #[test]
-    fn cache_disk_selection_requires_exactly_one_stable_identity() {
-        assert_eq!(
-            select_cache_disk([(0, "system"), (4, "motor-cache"), (7, "other")]).unwrap(),
-            4
-        );
-        assert!(select_cache_disk([(0, "system"), (1, "other")]).is_err());
-        assert!(select_cache_disk([(1, "motor-cache"), (2, "motor-cache")]).is_err());
-        assert!(select_cache_disk([(1, "motor-cache-other")]).is_err());
-    }
-
-    #[test]
     fn cache_serial_descriptor_requires_a_complete_bounded_identifier() {
         let mut descriptor = vec![0; 64];
         descriptor[24..28].copy_from_slice(&36u32.to_le_bytes());
-        descriptor[36..47].copy_from_slice(b"motor-cache");
-        assert_eq!(storage_serial(&descriptor).unwrap(), CACHE_DISK_SERIAL);
+        descriptor[36..47].copy_from_slice(b"disk-serial");
+        assert_eq!(storage_serial(&descriptor).unwrap(), "disk-serial");
         for offset in [1u32, 35, 64, u32::MAX] {
             descriptor[24..28].copy_from_slice(&offset.to_le_bytes());
             assert!(storage_serial(&descriptor).is_err(), "{offset}");
@@ -1429,7 +1261,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            prepare_cache(&mut fake, 7).err().unwrap().to_string(),
+            prepare(&mut fake).err().unwrap().to_string(),
             "cache volume not found"
         );
         assert_eq!(fake.formats, 0);
@@ -1440,7 +1272,7 @@ mod tests {
         };
         fake.volumes[0].filesystem = "RAW".into();
         fake.volumes[0].label = String::new();
-        assert!(prepare_cache(&mut fake, 7).is_err());
+        assert!(prepare(&mut fake).is_err());
         assert_eq!(fake.formats, 0);
     }
 
@@ -1463,7 +1295,7 @@ mod tests {
             layout: DiskLayout::Gpt(vec![partition_kind(BASIC_DATA_PARTITION)]),
             ..Default::default()
         };
-        let prepared = prepare_cache(&mut fake, 7).unwrap();
+        let prepared = prepare(&mut fake).unwrap();
         assert!(!prepared.freshly_formatted);
         assert_eq!(fake.formats, 0);
     }

@@ -16,11 +16,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    #[cfg(feature = "hyperv-spike")]
     if std::env::args().skip(1).eq(["--build-info"]) {
-        if cfg!(feature = "hyperv-runner") {
+        if cfg!(feature = "hyperv-spike") {
             println!(
-                "motor-winagent hyperv-runner agent_diag=3 transport=hvsock peer=parent nonce=dvd protocol={}",
+                "motor-winagent hyperv-spike agent_diag=3 transport=com partial_read=4096,250ms queue_config=0,2097152 protocol={}",
                 motor_winagent::PROTOCOL_VERSION
             );
         } else if cfg!(feature = "hyperv-hvsock") {
@@ -30,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         } else {
             println!(
-                "motor-winagent hyperv-spike agent_diag=3 transport=com partial_read=4096,250ms queue_config=0,2097152 protocol={}",
+                "motor-winagent hyperv-runner agent_diag=3 transport=hvsock peer=parent nonce=dvd protocol={}",
                 motor_winagent::PROTOCOL_VERSION
             );
         }
@@ -39,9 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     guest::run()
 }
 
-#[cfg(all(windows, feature = "hyperv-hvsock"))]
+#[cfg(all(windows, not(feature = "hyperv-spike")))]
 mod hvsock;
-#[cfg(all(windows, feature = "hyperv-spike"))]
+#[cfg(windows)]
 mod hyperv_diag;
 #[cfg(windows)]
 mod storage;
@@ -49,15 +48,11 @@ mod storage;
 #[cfg(windows)]
 mod guest {
     macro_rules! diagnostic {
-        ($($arg:tt)*) => {{ #[cfg(feature = "hyperv-spike")] crate::hyperv_diag::event(&format!($($arg)*)); }};
+        ($($arg:tt)*) => {{ crate::hyperv_diag::event(&format!($($arg)*)); }};
     }
     macro_rules! milestone {
-        ($($arg:tt)*) => {{ #[cfg(feature = "hyperv-spike")] crate::hyperv_diag::milestone(&format!($($arg)*)); }};
+        ($($arg:tt)*) => {{ crate::hyperv_diag::milestone(&format!($($arg)*)); }};
     }
-    #[cfg(not(feature = "hyperv-runner"))]
-    use motor_winagent::SMBIOS_NONCE_PREFIX;
-    #[cfg(not(feature = "hyperv-runner"))]
-    use motor_winagent::cache::{prepare_cache, select_cache_disk, storage_serial};
     use motor_winagent::{
         CACHE_INHERIT_FLAGS, CACHE_MODIFY_MASK, CACHE_MOUNT, CHUNK_BYTES, CacheAce, CacheTimings,
         Command, Frame, Inventory, JOB_USER, PROTOCOL_VERSION, Peer, Protocol, SERVICE_NAME,
@@ -69,7 +64,6 @@ mod guest {
         returned::{CacheRoot, CacheTarget, collect_with_cache_target},
         unpack_tree, write_frame,
     };
-    #[cfg(feature = "hyperv-spike")]
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use std::{
         ffi::OsString,
@@ -107,6 +101,9 @@ mod guest {
     const SOURCE_ROOT: &str = "C:\\m";
     const PASSWORD_FILE: &str = "C:\\ProgramData\\Motor\\job-password.txt";
     const BASH: &str = "C:\\Program Files\\Git\\bin\\bash.exe";
+    /// The two probe builds measure one disposable OS disk: they have no cache
+    /// disk, and read the boot nonce from a file in the OS overlay.
+    const PROBE: bool = cfg!(any(feature = "hyperv-spike", feature = "hyperv-hvsock"));
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(Some(0)).collect()
@@ -202,14 +199,12 @@ mod guest {
         }
     }
 
-    #[cfg(feature = "hyperv-spike")]
     #[derive(Default)]
     struct SessionDiagnostics {
         read_total: AtomicU64,
         write_total: AtomicU64,
         frame_handed_off: AtomicBool,
     }
-    #[cfg(feature = "hyperv-spike")]
     impl SessionDiagnostics {
         fn end(&self, event: &str, detail: std::fmt::Arguments<'_>) {
             milestone!(
@@ -242,16 +237,15 @@ mod guest {
 
     #[derive(Clone)]
     struct Port {
-        #[cfg(not(feature = "hyperv-hvsock"))]
+        #[cfg(feature = "hyperv-spike")]
         handle: Arc<Handle>,
-        #[cfg(feature = "hyperv-hvsock")]
+        #[cfg(not(feature = "hyperv-spike"))]
         socket: Arc<crate::hvsock::Socket>,
         stop: Arc<Handle>,
-        #[cfg(feature = "hyperv-spike")]
         diagnostics: Arc<SessionDiagnostics>,
     }
     impl Port {
-        #[cfg(feature = "hyperv-hvsock")]
+        #[cfg(not(feature = "hyperv-spike"))]
         fn open(stop: Arc<Handle>, diagnostics: Arc<SessionDiagnostics>) -> io::Result<Self> {
             let address = motor_winagent::transport::hvsock_listen_address(
                 match std::fs::read_to_string(motor_winagent::transport::HVSOCK_LISTEN_FILE) {
@@ -282,12 +276,9 @@ mod guest {
             })
         }
 
-        #[cfg(not(feature = "hyperv-hvsock"))]
-        fn open(
-            stop: Arc<Handle>,
-            #[cfg(feature = "hyperv-spike")] diagnostics: Arc<SessionDiagnostics>,
-        ) -> io::Result<Self> {
-            let path = wide(&motor_winagent::transport::port_path());
+        #[cfg(feature = "hyperv-spike")]
+        fn open(stop: Arc<Handle>, diagnostics: Arc<SessionDiagnostics>) -> io::Result<Self> {
+            let path = wide(motor_winagent::transport::COM_PORT);
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let handle = unsafe {
@@ -303,54 +294,47 @@ mod guest {
                 };
                 match Handle::new(handle) {
                     Ok(handle) => {
-                        #[cfg(feature = "hyperv-spike")]
-                        {
-                            let setup = motor_winagent::transport::configure_com(unsafe {
-                                std::os::windows::io::BorrowedHandle::borrow_raw(handle.0)
-                            })?;
-                            diagnostic!("COM configured {setup}");
-                        }
+                        let setup = motor_winagent::transport::configure_com(unsafe {
+                            std::os::windows::io::BorrowedHandle::borrow_raw(handle.0)
+                        })?;
+                        diagnostic!("COM configured {setup}");
                         let handle = Arc::new(handle);
-                        #[cfg(feature = "hyperv-spike")]
-                        {
-                            let monitor = handle.clone();
-                            let monitor_stop = stop.clone();
-                            thread::spawn(move || {
-                                let mut previous = None;
-                                let mut tick = 0u64;
-                                while !monitor_stop.signalled() {
-                                    let status = motor_winagent::transport::serial_status(unsafe {
-                                        std::os::windows::io::BorrowedHandle::borrow_raw(monitor.0)
-                                    });
-                                    match status {
-                                        Ok(value) => {
-                                            if value.0 != 0
-                                                || previous != Some(value)
-                                                || tick.is_multiple_of(10)
-                                            {
-                                                diagnostic!(
-                                                    "COM status errors=0x{:x} rxover={} overrun={} queued_in={} queued_out={}",
-                                                    value.0,
-                                                    value.0 & 1 != 0,
-                                                    value.0 & 2 != 0,
-                                                    value.1,
-                                                    value.2
-                                                );
-                                            }
-                                            previous = Some(value);
+                        let monitor = handle.clone();
+                        let monitor_stop = stop.clone();
+                        thread::spawn(move || {
+                            let mut previous = None;
+                            let mut tick = 0u64;
+                            while !monitor_stop.signalled() {
+                                let status = motor_winagent::transport::serial_status(unsafe {
+                                    std::os::windows::io::BorrowedHandle::borrow_raw(monitor.0)
+                                });
+                                match status {
+                                    Ok(value) => {
+                                        if value.0 != 0
+                                            || previous != Some(value)
+                                            || tick.is_multiple_of(10)
+                                        {
+                                            diagnostic!(
+                                                "COM status errors=0x{:x} rxover={} overrun={} queued_in={} queued_out={}",
+                                                value.0,
+                                                value.0 & 1 != 0,
+                                                value.0 & 2 != 0,
+                                                value.1,
+                                                value.2
+                                            );
                                         }
-                                        Err(error) => diagnostic!("COM status error: {error}"),
+                                        previous = Some(value);
                                     }
-                                    tick += 1;
-                                    crate::hyperv_diag::sync();
-                                    thread::sleep(Duration::from_millis(500));
+                                    Err(error) => diagnostic!("COM status error: {error}"),
                                 }
-                            });
-                        }
+                                tick += 1;
+                                crate::hyperv_diag::sync();
+                                thread::sleep(Duration::from_millis(500));
+                            }
+                        });
                         return Ok(Self {
                             handle,
                             stop,
-                            #[cfg(feature = "hyperv-spike")]
                             diagnostics,
                         });
                     }
@@ -369,16 +353,15 @@ mod guest {
                     "service stopped",
                 ));
             }
-            #[cfg(feature = "hyperv-hvsock")]
+            #[cfg(not(feature = "hyperv-spike"))]
             let result = self.socket.transfer(self.stop.0, bytes, length, write);
-            #[cfg(not(feature = "hyperv-hvsock"))]
-            let result = self.transfer_file(bytes, length, write);
             #[cfg(feature = "hyperv-spike")]
+            let result = self.transfer_file(bytes, length, write);
             self.diagnostics.record_transfer(&result, write);
             result
         }
 
-        #[cfg(not(feature = "hyperv-hvsock"))]
+        #[cfg(feature = "hyperv-spike")]
         fn transfer_file(&self, bytes: *mut u8, length: usize, write: bool) -> io::Result<usize> {
             let event = Handle::event()?;
             // The stack OVERLAPPED, event and caller buffer remain alive until
@@ -407,16 +390,8 @@ mod guest {
                 };
                 let last_error = if result == 0 { GetLastError() } else { 0 };
                 if result == 0 && last_error != ERROR_IO_PENDING {
-                    let error = io::Error::from_raw_os_error(last_error as i32);
-                    if !cfg!(feature = "hyperv-spike")
-                        && !write
-                        && error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32)
-                    {
-                        return Ok(0);
-                    }
-                    return Err(error);
+                    return Err(io::Error::from_raw_os_error(last_error as i32));
                 }
-                #[cfg(feature = "hyperv-spike")]
                 if result != 0 {
                     win32(GetOverlappedResult(
                         self.handle.0,
@@ -427,7 +402,6 @@ mod guest {
                     return Ok(transferred as usize);
                 }
                 let handles = [self.stop.0, event.0];
-                #[cfg(feature = "hyperv-spike")]
                 let ready = loop {
                     let ready = WaitForMultipleObjects(2, handles.as_ptr(), 0, 250);
                     if ready == WAIT_TIMEOUT {
@@ -447,14 +421,12 @@ mod guest {
                     }
                     break ready;
                 };
-                #[cfg(not(feature = "hyperv-spike"))]
-                let ready = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
                 if ready != WAIT_OBJECT_0 + 1 {
                     CancelIoEx(self.handle.0, &operation);
                     GetOverlappedResult(self.handle.0, &operation, &mut transferred, 1);
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionAborted,
-                        "virtio I/O stopped",
+                        "COM port I/O stopped",
                     ));
                 }
                 win32(GetOverlappedResult(
@@ -472,15 +444,15 @@ mod guest {
             if bytes.is_empty() {
                 Ok(0)
             } else {
-                // Only the COM port needs timeout retries; on a socket, and on
-                // virtio-serial, a zero-byte read means the host closed.
-                #[cfg(all(feature = "hyperv-spike", not(feature = "hyperv-hvsock")))]
+                // Only the COM port needs timeout retries; on a socket a
+                // zero-byte read means the host closed.
+                #[cfg(feature = "hyperv-spike")]
                 {
                     motor_winagent::transport::read_serial(bytes, |chunk| {
                         self.transfer(chunk.as_mut_ptr(), chunk.len(), false)
                     })
                 }
-                #[cfg(any(not(feature = "hyperv-spike"), feature = "hyperv-hvsock"))]
+                #[cfg(not(feature = "hyperv-spike"))]
                 {
                     self.transfer(bytes.as_mut_ptr(), bytes.len(), false)
                 }
@@ -507,10 +479,8 @@ mod guest {
                     .into(),
             );
         }
-        #[cfg(feature = "hyperv-spike")]
         crate::hyperv_diag::install_panic_hook();
         let result = service_dispatcher::start(SERVICE_NAME, ffi_service_main);
-        #[cfg(feature = "hyperv-spike")]
         crate::hyperv_diag::sync();
         result?;
         Ok(())
@@ -547,7 +517,6 @@ mod guest {
             })
         };
         report(ServiceState::Running, 0)?;
-        #[cfg(feature = "hyperv-spike")]
         if let Err(error) = crate::hyperv_diag::init() {
             report(
                 ServiceState::Stopped,
@@ -555,77 +524,31 @@ mod guest {
             )?;
             return Err(error.into());
         }
-        #[cfg(feature = "hyperv-spike")]
         let diagnostics = Arc::new(SessionDiagnostics::default());
-        let result = serve(
-            stop.clone(),
-            #[cfg(feature = "hyperv-spike")]
-            diagnostics.clone(),
-        );
-        #[cfg(feature = "hyperv-spike")]
+        let result = serve(stop.clone(), diagnostics.clone());
         diagnostics.end("session ended", format_args!("; {result:?}"));
         stop.signal();
         report(ServiceState::Stopped, if result.is_ok() { 0 } else { 1 })?;
         result.map_err(Into::into)
     }
 
-    #[cfg(not(feature = "hyperv-runner"))]
-    fn powershell(script: &str) -> io::Result<String> {
-        let output = std::process::Command::new(
-            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-        )
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ])
-        .output()?;
-        if !output.status.success() {
-            return Err(invalid(format!(
-                "trusted setup failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        String::from_utf8(output.stdout)
-            .map(|text| text.trim().to_owned())
-            .map_err(|_| invalid("PowerShell output is not UTF-8"))
-    }
     fn boot_nonce() -> io::Result<String> {
-        #[cfg(feature = "hyperv-runner")]
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            loop {
-                if let Some(media) = motor_winagent::transport::nonce_dvd()? {
-                    return motor_winagent::transport::hyperv_nonce(&std::fs::read_to_string(
-                        media.join("nonce.txt"),
-                    )?);
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(invalid("boot requires exactly one MOTORNONCE DVD"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+        if PROBE {
+            return motor_winagent::transport::hyperv_nonce(&std::fs::read_to_string(
+                motor_winagent::transport::HYPERV_NONCE_FILE,
+            )?);
         }
-        #[cfg(not(feature = "hyperv-runner"))]
-        {
-            if cfg!(feature = "hyperv-spike") {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(media) = motor_winagent::transport::nonce_dvd()? {
                 return motor_winagent::transport::hyperv_nonce(&std::fs::read_to_string(
-                    motor_winagent::transport::HYPERV_NONCE_FILE,
+                    media.join("nonce.txt"),
                 )?);
             }
-            let strings = powershell(
-                "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); (Get-CimInstance Win32_ComputerSystem).OEMStringArray",
-            )?;
-            let nonces: Vec<_> = strings
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix(SMBIOS_NONCE_PREFIX))
-                .collect();
-            if nonces.len() != 1 || nonces[0].is_empty() {
-                return Err(invalid("SMBIOS must contain exactly one motor boot nonce"));
+            if Instant::now() >= deadline {
+                return Err(invalid("boot requires exactly one MOTORNONCE DVD"));
             }
-            Ok(nonces[0].to_owned())
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -768,81 +691,19 @@ mod guest {
             }
         }
     }
-    fn cache_disk(_reporter: &CacheReporter) -> io::Result<u32> {
-        #[cfg(feature = "hyperv-runner")]
-        {
-            // Query the Storage and CIM providers in-process; PowerShell startup
-            // consumed the previous cold-boot disk-inventory budget.
-            let disks = motor_winagent::cache_format::hyperv_disk_inventory(
-                Instant::now() + motor_winagent::cache_steps::HYPERV_DISK_INVENTORY_TIMEOUT,
-            )?;
-            diagnostic!("Hyper-V cache disk inventory: {disks:?}");
-            motor_winagent::cache::select_hyperv_cache_disk(&disks)
-        }
-        #[cfg(not(feature = "hyperv-runner"))]
-        {
-            let mut disks = Vec::new();
-            // QEMU assigns a fixed serial to the cache disk. Bound enumeration
-            // and select only that serial, never a disk merely by its number.
-            for number in 0..32 {
-                let path = wide(&format!("\\\\.\\PhysicalDrive{number}"));
-                let disk = _reporter.step(CacheStep::DiskOpen, || {
-                    let raw = unsafe {
-                        CreateFileW(
-                            path.as_ptr(),
-                            0,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            null(),
-                            OPEN_EXISTING,
-                            0,
-                            null_mut(),
-                        )
-                    };
-                    if raw == INVALID_HANDLE_VALUE {
-                        let error = io::Error::last_os_error();
-                        if matches!(error.raw_os_error(), Some(2 | 3)) {
-                            return Ok(None);
-                        }
-                        return Err(error);
-                    }
-                    Ok(Some(Handle::new(raw)?))
-                })?;
-                let Some(disk) = disk else {
-                    continue;
-                };
-                // StorageDeviceProperty / PropertyStandardQuery, with no additional
-                // parameters. The descriptor includes the virtio block serial.
-                let query = [0u32; 3];
-                let mut descriptor = [0u8; 4096];
-                let mut returned = 0;
-                _reporter.step(CacheStep::DiskSerial, || unsafe {
-                    win32(DeviceIoControl(
-                        disk.0,
-                        IOCTL_STORAGE_QUERY_PROPERTY,
-                        query.as_ptr().cast(),
-                        size_of_val(&query) as u32,
-                        descriptor.as_mut_ptr().cast(),
-                        descriptor.len() as u32,
-                        &mut returned,
-                        null_mut(),
-                    ))
-                })?;
-                disks.push((
-                    number,
-                    storage_serial(&descriptor[..returned as usize])?.to_owned(),
-                ));
-            }
-            select_cache_disk(
-                disks
-                    .iter()
-                    .map(|(number, serial)| (*number, serial.as_str())),
-            )
-        }
+    fn cache_disk() -> io::Result<u32> {
+        // Query the Storage and CIM providers in-process; PowerShell startup
+        // consumed the previous cold-boot disk-inventory budget.
+        let disks = motor_winagent::cache_format::hyperv_disk_inventory(
+            Instant::now() + motor_winagent::cache_steps::HYPERV_DISK_INVENTORY_TIMEOUT,
+        )?;
+        diagnostic!("Hyper-V cache disk inventory: {disks:?}");
+        motor_winagent::cache::select_hyperv_cache_disk(&disks)
     }
     impl Cache {
         fn mount(user: &User, reporter: &CacheReporter) -> io::Result<Self> {
-            if cfg!(feature = "hyperv-spike") && !cfg!(feature = "hyperv-runner") {
-                // This spike measures one disposable OS disk, not cache reuse.
+            if PROBE {
+                // A probe measures one disposable OS disk, not cache reuse.
                 // Keep the same empty-folder checks and SID-only Modify grant;
                 // C:\t and all command writes disappear with the OS overlay.
                 reporter.step(CacheStep::MountDirectory, || {
@@ -868,20 +729,12 @@ mod guest {
                 });
             }
             let started = Instant::now();
-            let number = reporter.step(CacheStep::DiskSelection, || cache_disk(reporter))?;
+            let number = reporter.step(CacheStep::DiskSelection, cache_disk)?;
             let disk_selection_ms = started.elapsed().as_millis() as u64;
-            #[cfg(not(feature = "hyperv-runner"))]
-            let disk = prepare_cache(
-                &mut crate::storage::WindowsStorage::open(number, reporter)?,
-                number,
-            )?;
-            #[cfg(feature = "hyperv-runner")]
-            let disk = {
-                let mut storage = crate::storage::WindowsStorage::open(number, reporter)?;
-                let identity = storage.capture_identity()?;
-                diagnostic!("{}", motor_winagent::cache::disk_identity_log(&identity));
-                motor_winagent::cache::prepare_cache_with(&mut storage, number, &identity)?
-            };
+            let mut storage = crate::storage::WindowsStorage::open(number, reporter)?;
+            let identity = storage.capture_identity()?;
+            diagnostic!("{}", motor_winagent::cache::disk_identity_log(&identity));
+            let disk = motor_winagent::cache::prepare_cache(&mut storage, number, &identity)?;
             let volume = disk.volume;
             if !volume.starts_with("\\\\?\\Volume{")
                 || !volume.ends_with("}\\")
@@ -1098,7 +951,7 @@ mod guest {
             }
         }
         fn dismount(&mut self) -> io::Result<()> {
-            if cfg!(feature = "hyperv-spike") && !cfg!(feature = "hyperv-runner") {
+            if PROBE {
                 self.clean = true;
                 return Ok(());
             }
@@ -1172,7 +1025,6 @@ mod guest {
             loop {
                 match read_frame(&mut port) {
                     Ok(Some(frame)) => {
-                        #[cfg(feature = "hyperv-spike")]
                         match &frame {
                             Frame::ReceiveTree { bytes } => {
                                 diagnostic!("reader frame ReceiveTree bytes={}", bytes.len())
@@ -1185,14 +1037,11 @@ mod guest {
                             Frame::Cancel {} => diagnostic!("reader frame Cancel"),
                             _ => diagnostic!("reader unexpected host frame"),
                         }
-                        let _handed_off = post(&tx, &reader_stop, Event::Host(frame));
-                        #[cfg(feature = "hyperv-spike")]
-                        if _handed_off {
+                        if post(&tx, &reader_stop, Event::Host(frame)) {
                             port.diagnostics.frame_handed_off.store(true, Relaxed);
                         }
                     }
                     Ok(None) => {
-                        #[cfg(feature = "hyperv-spike")]
                         port.diagnostics.end(
                             "reader ended",
                             format_args!(" terminal=clean-eof; host closed the agent port"),
@@ -1202,7 +1051,7 @@ mod guest {
                             &reader_stop,
                             Event::Lost(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
-                                "host closed virtio port",
+                                "host closed the agent port",
                             )),
                         );
                         break;
@@ -1210,31 +1059,27 @@ mod guest {
                     Err(error) => {
                         // Preserve the read error before posting it: a full
                         // queue or service stop may keep it from reaching serve.
-                        #[cfg(feature = "hyperv-spike")]
-                        {
-                            use windows_sys::Win32::Networking::WinSock::{
-                                WSAECONNABORTED, WSAECONNRESET,
-                            };
+                        use windows_sys::Win32::Networking::WinSock::{
+                            WSAECONNABORTED, WSAECONNRESET,
+                        };
 
-                            let terminal = match error.raw_os_error() {
-                                Some(WSAECONNABORTED) => "reader-aborted-10053",
-                                Some(WSAECONNRESET) => "reader-reset-10054",
-                                // read_exact turns a zero-byte read in a partial
-                                // frame into UnexpectedEof without an OS error.
-                                None if error.kind() == io::ErrorKind::UnexpectedEof => "clean-eof",
-                                _ => "other",
-                            };
-                            port.diagnostics.end(
-                                "reader ended",
-                                format_args!(" terminal={terminal}; read error: {error:?}"),
-                            );
-                        }
+                        let terminal = match error.raw_os_error() {
+                            Some(WSAECONNABORTED) => "reader-aborted-10053",
+                            Some(WSAECONNRESET) => "reader-reset-10054",
+                            // read_exact turns a zero-byte read in a partial
+                            // frame into UnexpectedEof without an OS error.
+                            None if error.kind() == io::ErrorKind::UnexpectedEof => "clean-eof",
+                            _ => "other",
+                        };
+                        port.diagnostics.end(
+                            "reader ended",
+                            format_args!(" terminal={terminal}; read error: {error:?}"),
+                        );
                         post(&tx, &reader_stop, Event::Lost(error));
                         break;
                     }
                 }
                 if reader_stop.signalled() {
-                    #[cfg(feature = "hyperv-spike")]
                     port.diagnostics.end(
                         "reader ended",
                         format_args!(" terminal=other; service stopped"),
@@ -1417,7 +1262,7 @@ mod guest {
             // Create suspended, assign to the non-breakaway Job Object, and only
             // then resume. PROC_THREAD_ATTRIBUTE_HANDLE_LIST permits only stdin,
             // stdout and stderr to be inherited, excluding the service token and
-            // virtio channel from the job's process tree.
+            // host channel from the job's process tree.
             unsafe {
                 win32(CreateProcessAsUserW(
                     user.token.0,
@@ -1600,7 +1445,7 @@ mod guest {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(300);
         // Open as SYSTEM, before impersonation; this handle is never inherited by Bun.
-        // Both virtio and Hyper-V guests retain the same private phase log.
+        // Every guest build keeps the same private phase log.
         let mut log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -2125,10 +1970,7 @@ mod guest {
         }
     }
 
-    fn serve(
-        stop: Arc<Handle>,
-        #[cfg(feature = "hyperv-spike")] diagnostics: Arc<SessionDiagnostics>,
-    ) -> io::Result<()> {
+    fn serve(stop: Arc<Handle>, diagnostics: Arc<SessionDiagnostics>) -> io::Result<()> {
         for privilege in [
             "SeBackupPrivilege",
             "SeRestorePrivilege",
@@ -2139,11 +1981,7 @@ mod guest {
         let nonce = boot_nonce()?;
         diagnostic!("boot nonce={nonce}");
         let mut protocol = Protocol::new(&nonce)?;
-        let mut port = Port::open(
-            stop,
-            #[cfg(feature = "hyperv-spike")]
-            diagnostics,
-        )?;
+        let mut port = Port::open(stop, diagnostics)?;
         let (tx, rx) = mpsc::sync_channel(16);
         let _reader = reader(port.clone(), tx.clone());
         send(
@@ -2212,7 +2050,6 @@ mod guest {
                 "collection started mode=returns requested_files={}",
                 request.paths.len()
             );
-            #[cfg(feature = "hyperv-spike")]
             let (mut returned_files, mut returned_bytes) = (0, 0);
             {
                 // Every pathname and read, including the workspace ancestors,
@@ -2227,7 +2064,6 @@ mod guest {
                     cache_target.as_ref(),
                     &request,
                     |frame| {
-                        #[cfg(feature = "hyperv-spike")]
                         if let Frame::ReturnFileEnd {
                             outcome: motor_winagent::returned::Outcome::Returned { size, .. },
                         } = &frame
@@ -2254,7 +2090,6 @@ mod guest {
             struct Chunks<'a> {
                 protocol: &'a mut Protocol,
                 port: &'a mut Port,
-                #[cfg(feature = "hyperv-spike")]
                 archive_bytes: &'a mut usize,
             }
             impl Write for Chunks<'_> {
@@ -2267,17 +2102,13 @@ mod guest {
                             bytes: bytes[..n].to_vec(),
                         },
                     )?;
-                    #[cfg(feature = "hyperv-spike")]
-                    {
-                        *self.archive_bytes += n;
-                    }
+                    *self.archive_bytes += n;
                     Ok(n)
                 }
                 fn flush(&mut self) -> io::Result<()> {
                     Ok(())
                 }
             }
-            #[cfg(feature = "hyperv-spike")]
             let mut archive_bytes = 0;
             let deleted = {
                 let _identity = user.impersonate()?;
@@ -2287,12 +2118,10 @@ mod guest {
                     Chunks {
                         protocol: &mut protocol,
                         port: &mut port,
-                        #[cfg(feature = "hyperv-spike")]
                         archive_bytes: &mut archive_bytes,
                     },
                 )?
             };
-            #[cfg(feature = "hyperv-spike")]
             let deleted_entries = deleted.len();
             send(&mut protocol, &mut port, &Frame::CollectEnd { deleted })?;
             milestone!(
@@ -2311,9 +2140,9 @@ mod guest {
             &Frame::Dismounted { clean: cache.clean },
         )?;
         milestone!("Dismounted sent clean={}; protocol complete", cache.clean);
-        // QEMU must exit normally after the clean dismount acknowledgement. A
-        // service exit alone would leave the guest running until the host's
-        // unit-exit deadline and force the host to discard the cache disk.
+        // The guest must power off after the clean dismount acknowledgement. A
+        // service exit alone would leave it running until the host's exit
+        // deadline and force the host to discard the cache disk.
         let result = std::process::Command::new("C:\\Windows\\System32\\shutdown.exe")
             .args(["/s", "/t", "0"])
             .status()?;

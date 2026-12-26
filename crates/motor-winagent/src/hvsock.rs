@@ -1,10 +1,9 @@
-//! Hyper-V socket channel for the opt-in Hyper-V experiment.
+//! Hyper-V socket channel to the host.
 //!
 //! The guest agent listens on Motor's service ID and the host dials this VM's
 //! ID. The agent admits only a connection from the parent partition (the
 //! Hyper-V host), accepts exactly one, and then closes its listener, so nothing
-//! in this guest or in another VM can reach the protocol. The framing and
-//! protocol on top of the stream are the same as on virtio-serial.
+//! in this guest or in another VM can reach the protocol.
 use motor_winagent::transport::{self, ListenAddress};
 use std::{
     io,

@@ -83,7 +83,7 @@ jobs:
         run: |
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo check -p motor-host --lib --bins --locked
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo check -p motor-vm-helper --lib --bins --locked
-      # Check the Windows runner and client without linking. The C code of the
+      # Check the Windows runner, client and guest agent without linking. The C code of the
       # client's TLS and SQLite libraries still needs a compiler for Windows.
       - name: Windows Clippy
         run: |
@@ -92,6 +92,10 @@ jobs:
           sudo apt-get install -y -q gcc-mingw-w64-x86-64
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy -p motor-runner --target x86_64-pc-windows-gnu --lib --bins --locked -- -D warnings
           env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy -p motor-module --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
+          # Without a feature this is the guest agent that ships; each feature builds a probe.
+          env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+          env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --features hyperv-spike --lib --bins -- -D warnings
+          env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --features hyperv-hvsock --lib --bins -- -D warnings
       # The overflow sandbox SSH tests run against a real /usr/sbin/sshd.
       # Runner fixtures clone workspaces with FICLONE, which
       # requires native reflinks: ext4 /tmp is not a valid scratch root.

@@ -1,4 +1,4 @@
-//! Private diagnostics for the opt-in Hyper-V serial experiment.
+//! The guest agent's private diagnostic log.
 use std::{
     fs::{File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
@@ -27,14 +27,14 @@ pub fn init() -> io::Result<()> {
     writeln!(
         file,
         "agent_diag=3 feature=hyperv-spike transport={} exe={} sha256={hash:x}",
-        if cfg!(feature = "hyperv-hvsock") {
-            "hvsock"
-        } else {
+        if cfg!(feature = "hyperv-spike") {
             "com"
+        } else {
+            "hvsock"
         },
         executable.display()
     )?;
-    // Flush file creation and startup identity before any serial operation.
+    // Flush file creation and startup identity before opening the host channel.
     // A forced VM stop otherwise need not preserve an open cached log file.
     file.sync_all()?;
     let _ = SYNC.set(file.try_clone()?);

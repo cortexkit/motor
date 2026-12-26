@@ -169,7 +169,10 @@ command_for() {
       # The C code of the TLS and SQLite libraries needs x86_64-w64-mingw32-gcc.
       cargo clippy -p motor-module --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings
       cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --all-targets -- -D warnings
-      cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings' ;;
+      # Without a feature this is the agent that ships; each feature builds a probe.
+      cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+      cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --features hyperv-spike --lib --bins -- -D warnings
+      cargo clippy --manifest-path crates/motor-winagent/Cargo.toml --locked --target x86_64-pc-windows-gnu --features hyperv-hvsock --lib --bins -- -D warnings' ;;
     musl) printf '%s\n' '
       command -v musl-gcc >/dev/null || { echo "musl-gcc is required; install musl-tools" >&2; exit 1; }
       rustup target add x86_64-unknown-linux-musl

@@ -9,9 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class CacheDiskInventoryTests(unittest.TestCase):
     def test_hyperv_inventory_uses_direct_wmi_without_powershell(self):
         agent = (ROOT / "crates/motor-winagent/src/main.rs").read_text()
-        cache_disk = agent.split("fn cache_disk(", 1)[1].split(
-            '#[cfg(not(feature = "hyperv-runner"))]', 1
-        )[0]
+        cache_disk = agent.split("fn cache_disk(", 1)[1].split("impl Cache {", 1)[0]
         self.assertIn("cache_format::hyperv_disk_inventory", cache_disk)
         self.assertNotIn("powershell(", cache_disk)
         self.assertNotIn("hyperv_disk_inventory.ps1", agent)

@@ -1,7 +1,7 @@
 # Native offline Windows runner release
 
 This bundle is for a Windows 11 Pro Hyper-V host. It contains the native
-`motor-runner.exe`, a `hyperv-runner` agent (hvsock, admitting only the Hyper-V
+`motor-runner.exe`, the guest agent (hvsock, admitting only the Hyper-V
 host partition's peer VM ID, immutable nonce DVD), and the pinned **prebuilt** Rust fetch-only toolkit. The toolkit is
 not rustup and is never used to build a job on the host. Jobs build only inside
 fresh offline Generation 2 VMs. Git for Windows and Python are host
@@ -128,8 +128,7 @@ frame may be processed and no successful reply bytes may follow its reception.
 The host deliberately closes both directions rather than promising an SD_SEND
 half-close; failed write attempts after that close are not successful replies.
 Production does not wait on or depend on guest log persistence.
-The Hyper-V guest diagnostics are selected at build time (`hyperv-runner` enables
-`hyperv-hvsock` and `hyperv-spike`); that profile logs on every boot, not only when
+The guest agent always writes its diagnostic log, on every boot and not only when
 a nonce-disc flag is present. Host identity JSON is emitted without a UTF-8 BOM;
 qualification readers also accept older PowerShell 5.1 BOM-prefixed artifacts.
 

@@ -263,7 +263,7 @@ pub enum Peer {
 /// the frame type and framing are the same for both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    /// The Hyper-V/QEMU Windows agent: tree upload, cache mount, collection
+    /// The Hyper-V Windows agent: tree upload, cache mount, collection
     /// and dismount around the command.
     Windows,
     /// The macOS VM agent. The host shares the workspace into the guest, so the
@@ -660,9 +660,6 @@ impl Session {
     }
 }
 
-/// The QEMU SMBIOS type-11 string and virtio port name shared with the host.
-pub const SMBIOS_NONCE_PREFIX: &str = "motor.boot_nonce=";
-pub const VIRTIO_PORT_NAME: &str = "org.cortexkit.motor.winagent.0";
 pub const SERVICE_NAME: &str = "motor-winagent";
 pub const JOB_USER: &str = "motor-job";
 pub const CACHE_LABEL: &str = "motor-target";
@@ -1159,7 +1156,7 @@ pub fn command_with_git_cache(
             .ok_or_else(|| invalid("manifest path is not UTF-8"))?
             .replace('\\', "/")
             .replace('\'', "'\\''");
-        // Nested manifests are best-effort, as on the QEMU preparation path.
+        // Nested manifests are best-effort.
         // The caller's offline command still fails if a needed source is absent.
         script.push_str(&format!("CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path '{path}' || printf '%s\\n' 'warning: Git cache preparation failed' >&2;\n"));
     }
@@ -1365,8 +1362,8 @@ pub fn rewrite_local_registry_config(cargo_home: &std::path::Path) -> io::Result
     let config_path = cargo_home.join("config.toml");
     let metadata = match std::fs::symlink_metadata(&config_path) {
         Ok(metadata) => metadata,
-        // QEMU archives and non-Cargo snapshots need not include a generated
-        // Cargo config. Only relocate the native preparer's config when present.
+        // A snapshot of a non-Cargo project need not include a generated Cargo
+        // config. Only relocate the native preparer's config when present.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };

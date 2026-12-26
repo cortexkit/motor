@@ -475,8 +475,9 @@ are kept.
 
 ## Cache disks
 
-Each workspace has its own dynamically expanding 100 GiB build-cache disk, attached to the VM as a
-second drive with the serial `motor-cache`; the guest mounts it at `C:\t\`
+Each workspace has its own dynamically expanding 100 GiB build-cache disk,
+attached to the VM as its second SCSI disk. The guest accepts only that exact
+two-disk layout. It mounts the cache disk at `C:\t\`
 and junctions the workspace's `target` directory to that same volume root.
 Existing smaller disks remain usable and are not resized. Tests:
 `windows_backend_hyperv_cache_is_100_gib_and_usage_query_never_mounts`.

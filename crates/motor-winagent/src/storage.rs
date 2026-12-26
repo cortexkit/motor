@@ -159,17 +159,6 @@ fn command(
         }
     })
 }
-fn disk_serial(disk: &Handle, reporter: &CacheReporter) -> io::Result<String> {
-    // Request the standard storage-device descriptor, including the disk serial.
-    let bytes = query(
-        disk,
-        IOCTL_STORAGE_QUERY_PROPERTY,
-        &[0; 12],
-        reporter,
-        CacheStep::DiskSerial,
-    )?;
-    storage_serial(&bytes).map(str::to_owned)
-}
 /// Everything the guest can read that names this disk, in one pass over the
 /// same handle the cache writes go through. A Hyper-V synthetic disk reports
 /// no serial, so the bus address and the reported size carry the identity.
@@ -362,7 +351,6 @@ fn extents(volume: &str, reporter: &CacheReporter) -> io::Result<Option<Vec<u32>
 }
 
 pub struct WindowsStorage {
-    #[cfg(feature = "hyperv-runner")]
     expected_identity: DiskIdentity,
     disk: Handle,
     number: u32,
@@ -371,7 +359,6 @@ pub struct WindowsStorage {
 impl WindowsStorage {
     pub fn open(number: u32, reporter: &CacheReporter) -> io::Result<Self> {
         Ok(Self {
-            #[cfg(feature = "hyperv-runner")]
             expected_identity: DiskIdentity::default(),
             disk: Handle::open(
                 &format!("\\\\.\\PhysicalDrive{number}"),
@@ -387,30 +374,16 @@ impl WindowsStorage {
     /// `make_writable` and `initialize_raw` compare against it through the
     /// same held handle before writing, so a disk swapped for another one
     /// under the running guest is refused rather than written.
-    #[cfg(feature = "hyperv-runner")]
     pub fn capture_identity(&mut self) -> io::Result<DiskIdentity> {
         let identity = disk_identity(&self.disk, &self.reporter)?;
         self.expected_identity = identity.clone();
         Ok(identity)
     }
-    /// Whether the disk behind the held handle is still the one to write.
-    /// Hyper-V disks report no serial, so the whole identity pinned at
-    /// selection must match. On the QEMU runner the cache disk is the one
-    /// carrying the fixed `motor-cache` serial, and only that is compared:
-    /// its other fields were never pinned.
+    /// Whether the disk behind the held handle is still the one to write. A
+    /// synthetic disk reports no serial, so the whole identity pinned at
+    /// selection must match.
     fn identity_unchanged(&self, actual: &DiskIdentity) -> bool {
-        #[cfg(feature = "hyperv-runner")]
-        {
-            motor_winagent::cache::CacheIdentity::Hyperv(&self.expected_identity)
-                .difference(actual)
-                .is_none()
-        }
-        #[cfg(not(feature = "hyperv-runner"))]
-        {
-            motor_winagent::cache::CacheIdentity::Serial(motor_winagent::cache::CACHE_DISK_SERIAL)
-                .difference(actual)
-                .is_none()
-        }
+        motor_winagent::cache::difference(&self.expected_identity, actual).is_none()
     }
     fn attributes(&self) -> io::Result<u64> {
         let bytes = query(
@@ -514,10 +487,6 @@ impl WindowsStorage {
 }
 
 impl CacheStorage for WindowsStorage {
-    fn serial(&mut self) -> io::Result<String> {
-        disk_serial(&self.disk, &self.reporter)
-    }
-
     fn identity(&mut self) -> io::Result<DiskIdentity> {
         disk_identity(&self.disk, &self.reporter)
     }

@@ -182,7 +182,7 @@ if os.environ.get('EXECUTE_REMOTE'):
         self.assertFalse((checkout / "new source").exists())
         self.assertEqual((checkout / "target/warm-cache").read_text(), "keep")
 
-    def test_windows_clippy_checks_runner_client_and_both_agent_targets(self):
+    def test_windows_clippy_checks_runner_client_and_every_agent_build(self):
         result = self.run_gate("--lane", "windows-clippy", EXECUTE_REMOTE="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         clippy = [command for command in self.commands("cargo") if command[1] == "clippy"]
@@ -196,6 +196,10 @@ if os.environ.get('EXECUTE_REMOTE'):
             ["cargo", "clippy", "--manifest-path", "crates/motor-winagent/Cargo.toml",
              "--locked", "--target", "x86_64-pc-windows-gnu", "--all-targets",
              "--", "-D", "warnings"],
+            *(["cargo", "clippy", "--manifest-path", "crates/motor-winagent/Cargo.toml",
+               "--locked", "--target", "x86_64-pc-windows-gnu", "--features", probe,
+               "--lib", "--bins", "--", "-D", "warnings"]
+              for probe in ("hyperv-spike", "hyperv-hvsock")),
         ])
 
     def test_serial_job_continues_after_a_failed_lane(self):
