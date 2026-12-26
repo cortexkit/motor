@@ -908,8 +908,15 @@ Then verify and start:
 
 ```sh
 sudo script/hosted-host/install.sh --checkout "$PWD" --check
+sudo systemctl reset-failed motor-vm-helper.service motor-host.service
 sudo script/hosted-host/install.sh --checkout "$PWD" --start
 ```
+
+`reset-failed` clears a unit that systemd gave up on after five quick failures;
+otherwise it refuses every further start. An answer that a unit is not loaded is
+fine: there was nothing to clear. The units of this version never give up:
+a program that can't start is tried again every five seconds, so look at its
+`journalctl` when a service doesn't come up. Older units still give up.
 
 ## Roll back
 
@@ -923,7 +930,9 @@ sudo script/hosted-host/install.sh --checkout /srv/build/src/motor --stop
 agent's firewall rule. It keeps keys, journal, configs and checkout disks.
 It doesn't end jobs: job VMs keep running and the next start takes them over. To
 stop an empty host, first wait until `host-status` shows `active_job_vms: 0`.
-To return to service, first run --check, then --start.
+To return to service, first run --check, then
+`sudo systemctl reset-failed motor-vm-helper.service motor-host.service`, then
+--start.
 
 ### Binary rollback
 
@@ -955,6 +964,7 @@ Then compare both versions and start:
 ```sh
 /usr/local/bin/motor-host --version
 /usr/local/libexec/motor-vm-helper --version
+sudo systemctl reset-failed motor-vm-helper.service motor-host.service
 sudo systemctl start motor-vm-helper.service motor-host.service
 systemctl is-active motor-vm-helper.service motor-host.service
 ```

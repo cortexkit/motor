@@ -22,6 +22,7 @@ mod local_runner;
 mod replacement;
 mod store;
 mod transport;
+mod units;
 
 use motor_host::config::HostSettings;
 use motor_host::journal::{FileJournal, Journal};

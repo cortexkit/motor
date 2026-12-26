@@ -5,6 +5,9 @@ Description=Motor hosted-runners host agent (TLS admission for job VMs)
 After=network-online.target motor-vm-helper.service
 Wants=network-online.target
 Requires=motor-vm-helper.service
+# Never give up. By default systemd stops after five quick failures and then also
+# refuses a plain start, even of an older program that was just put back.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
