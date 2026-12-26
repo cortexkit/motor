@@ -14,6 +14,12 @@ fn proxy_of(url: &reqwest::Url) -> Option<proxy::Proxy> {
     proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)
 }
 
+/// The address of the proxy for requests to `url`, if there is one. Reading the
+/// computer's settings can take seconds.
+pub(super) fn for_url(url: &str) -> Option<String> {
+    proxy_of(&reqwest::Url::parse(url).ok()?).map(|proxy| proxy.url())
+}
+
 /// The address of the proxy for a Git repository, if there is one for it.
 pub(crate) fn for_repository(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;

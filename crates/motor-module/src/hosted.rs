@@ -7,6 +7,7 @@ mod finish;
 pub(crate) mod first;
 pub(crate) mod placement;
 pub(crate) mod proxy;
+mod shared_http;
 mod ssh;
 #[cfg(test)]
 pub(crate) mod test_http;
@@ -39,13 +40,17 @@ pub(crate) use wait_hint::{split_first_offer, WaitHint, PROJECT_FIRST_LABEL};
 use wait_hint::{AccountLimit, BrokerQueue, OverflowLimits, ProjectOrder};
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    http_client_builder_via(proxy::for_reqwest())
+}
+
+fn http_client_builder_via(proxy: reqwest::Proxy) -> reqwest::ClientBuilder {
     // Reqwest has no built-in TLS provider with these Cargo features and
     // panics without a process default. Library callers and tests can build
     // clients without running main.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     reqwest::Client::builder()
         .use_preconfigured_tls(broker_tls_config().clone())
-        .proxy(proxy::for_reqwest())
+        .proxy(proxy)
 }
 
 /// Whether this computer can reach overflow machines at all.
@@ -1475,7 +1480,9 @@ impl LeaseDeadline<'_> {
 }
 
 pub(crate) struct Client {
-    http: reqwest::Client,
+    /// Takes the place of the shared HTTP client.
+    #[cfg(test)]
+    http: Option<reqwest::Client>,
     route: HostedJobState,
     account_tokens: Option<Arc<account::AccountTokens>>,
     /// The `error` code of the broker's last refusal, when it was a valid
@@ -1500,11 +1507,8 @@ pub(crate) struct Client {
 impl Client {
     pub(crate) fn new(route: HostedJobState) -> Self {
         Self {
-            http: http_client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(account::BROKER_TIMEOUT)
-                .build()
-                .expect("HTTP client configuration"),
+            #[cfg(test)]
+            http: None,
             route,
             account_tokens: None,
             broker_code: std::sync::Mutex::new(None),
@@ -1733,6 +1737,13 @@ impl Client {
             }
         }
     }
+    async fn http(&self) -> reqwest::Client {
+        #[cfg(test)]
+        if let Some(http) = &self.http {
+            return http.clone();
+        }
+        shared_http::client(&self.route.broker_url).await
+    }
     async fn post_once<T: Serialize>(
         &self,
         path: &str,
@@ -1744,7 +1755,8 @@ impl Client {
         let url = format!("{}{path}", self.route.broker_url.trim_end_matches('/'));
         *self.proxy_fault.lock().unwrap() = None;
         let reply = self
-            .http
+            .http()
+            .await
             .post(&url)
             .bearer_auth(bearer)
             .json(body)
