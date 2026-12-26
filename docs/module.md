@@ -541,9 +541,10 @@ runtime directories.
 At startup, ck-motor writes `engram-catalog.json` in its data directory. The
 `motor/storage` entry marks the store as device-local, so it isn't backed up: a
 restored copy would hold stale jobs, runner bindings and pending cancels, and
-could replay a cancel. The portable `motor/config` entry appears only when the
-config file used at launch is inside the data directory. Engram backs up settings
-in the CortexKit settings folder separately.
+could replay a cancel. The catalog contains no settings. Engram backs up the
+CortexKit settings folder separately. The release manifest tells the restore
+service to keep the destination computer's `worktree_roots` because those
+paths name folders on that computer.
 
 The key used to hash hosted workspace and repository identities lives in ck-motor’s
 private space in the credential vault. Losing the key only makes each checkout’s
