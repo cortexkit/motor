@@ -367,8 +367,10 @@ function Invoke-RunnerHostUpdate {
         $null = Invoke-RunnerNative -FilePath "$env:SystemRoot\System32\icacls.exe" -ArgumentList @("$next\bin", '/setowner', '*S-1-5-32-544', '/T', '/Q') -Operation 'set staged payload owners' -LogPath $log
         Assert-RunnerUpdateIdle $Root
         if ($installedHost -and $installedHost.WasRunning) {
-            Stop-OwnedMotorHost
+            # Set before stopping: a stop that takes too long fails the update,
+            # and the service still stops a moment later.
             $hostStopped = $true
+            Stop-OwnedMotorHost
         }
         $serviceStopped = $true
         Stop-RunnerUpdateService
@@ -437,15 +439,15 @@ function Invoke-RunnerHostUpdate {
                 Set-RunnerServiceRecovery $log
                 Start-Service -Name MotorRunner -ErrorAction Stop
                 Wait-RunnerUpdateReady $Root $ReadyTimeoutSeconds
-                if ($hostStopped) { Start-Service -Name MotorHost }
             }
+            if ($hostStopped) { Start-StoppedMotorHost }
             if (Test-Path -LiteralPath $oldContainer) { Remove-Item -LiteralPath $oldContainer -Recurse -Force }
             if ($previousRetired) { Move-Item -LiteralPath $retired -Destination $previous }
         } catch {
             $preserveRecovery = $true
             throw "Host update failed: $reason; automatic rollback also failed: $_; preserve $next, $oldContainer and $retired for manual recovery"
         }
-        throw "Host update failed: $reason; previous payload restored (if swapped) and MotorRunner restarted (if stopped)"
+        throw "Host update failed: $reason; previous payload restored (if swapped) and MotorRunner and MotorHost restarted (if stopped)"
     } finally {
         # Keep failed recovery material rather than removing the only copy of
         # a payload when rollback itself could not finish.

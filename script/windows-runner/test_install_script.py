@@ -91,6 +91,16 @@ class InstallScriptTests(unittest.TestCase):
         self.assertNotIn('Resolve-RunnerHoldWriter', update)
         self.assertIn('Write-MotorHostRegistration $enrollment $ceiling', update)
 
+    def test_failed_update_restarts_a_motor_host_that_was_slow_to_stop(self):
+        update = (HERE / 'update-functions.ps1').read_text()
+        update = update.split('$installedHost.WasRunning) {', 1)[1]
+        attempt, recovery = update.split('$reason = [string]$_', 1)
+        self.assertLess(attempt.index('$hostStopped = $true'), attempt.index('Stop-OwnedMotorHost'))
+        recovery = recovery.split('automatic rollback also failed', 1)[0]
+        # The runner was not stopped yet when stopping MotorHost failed, so the
+        # restart must not depend on it.
+        self.assertRegex(recovery, r'\n            if \(\$hostStopped\) \{ Start-StoppedMotorHost \}\n')
+
     def test_vm_processors_key_is_written_only_when_the_operator_chooses(self):
         install = (HERE / 'install.ps1').read_text()
         self.assertIn("if ($PSBoundParameters.ContainsKey('VmProcessors')) { Add-Content \"$Root\\vm.toml\" \"vm_processors = $VmProcessors\" -Encoding ascii }", install)

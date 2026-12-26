@@ -324,6 +324,16 @@ function Stop-OwnedMotorHost {
     $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(40))
 }
 
+# Starts MotorHost again after Stop-OwnedMotorHost, also when that gave up
+# waiting: a service that is still stopping can't be started yet.
+function Start-StoppedMotorHost {
+    $service = Get-Service -Name MotorHost
+    if ($service.Status -eq 'StopPending') {
+        try { $service.WaitForStatus('Stopped', [TimeSpan]::FromMinutes(5)) } catch { throw "MotorHost is still stopping; once it has stopped, run Start-Service -Name MotorHost: $_" }
+    }
+    if ((Get-Service -Name MotorHost).Status -eq 'Stopped') { Start-Service -Name MotorHost -ErrorAction Stop }
+}
+
 function Uninstall-MotorHostService([string]$Root, [string]$LogPath) {
     $definition = Get-OwnedMotorHostServiceDefinition $Root
     Stop-OwnedMotorHost

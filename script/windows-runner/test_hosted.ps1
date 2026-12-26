@@ -219,3 +219,20 @@ Write-Host 'PASS MotorHost update configures recovery, reuses the keys and print
     }
     Write-Host 'PASS uninstall retains the complete service, deletes owned partial registrations and refuses foreign registrations'
 }
+
+& {
+    $script:hostStatus = 'StopPending'; $script:hostCalls = [Collections.Generic.List[string]]::new()
+    function Get-Service {
+        param($Name)
+        $service = [pscustomobject]@{Status=$script:hostStatus}
+        $service | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value { param($Status, $Timeout) $script:hostCalls.Add("wait|$Status"); $script:hostStatus = $Status }
+        return $service
+    }
+    function Start-Service { param($Name, $ErrorAction) $script:hostCalls.Add("start|$Name") }
+    Start-StoppedMotorHost
+    if (($script:hostCalls -join ',') -cne 'wait|Stopped,start|MotorHost') { throw "FAIL slow MotorHost stop: $($script:hostCalls -join ',')" }
+    $script:hostCalls.Clear(); $script:hostStatus = 'Running'
+    Start-StoppedMotorHost
+    if ($script:hostCalls.Count) { throw 'FAIL a running MotorHost was started again' }
+    Write-Host 'PASS a MotorHost that was slow to stop is started again'
+}
