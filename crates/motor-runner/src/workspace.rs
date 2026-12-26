@@ -655,7 +655,7 @@ fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match fs::symlink_metadata(path) {
                 // Created after canonicalize looked, by a setup running
-                // alongside (a first workspace and a cache fill both create
+                // alongside (two first workspaces both create
                 // the shared parent folder): look once more.
                 Ok(metadata) if !metadata.file_type().is_symlink() => {
                     return fs::canonicalize(path);

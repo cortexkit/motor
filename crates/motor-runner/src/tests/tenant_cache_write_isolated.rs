@@ -92,7 +92,6 @@ impl TenantCache {
         config.manual_tick = true;
         config.isolate_jobs = true;
         config.tenant_vm = true;
-        config.disable_warm_builds = true;
         let dns = f.scratch.join("tenant-attachment");
         fs::create_dir(&dns).unwrap();
         let marker = dns.join("generation");

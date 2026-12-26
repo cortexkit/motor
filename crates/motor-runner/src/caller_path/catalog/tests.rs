@@ -43,26 +43,6 @@ fn every_mapped_collection_uses_record_and_mappings_and_round_trips() {
     catalog
         .workspaces
         .insert("/Users/u/plain".into(), workspace(false));
-    catalog.repositories.insert(
-        "/Users/u/repo".into(),
-        Repository {
-            desired: Some(BaseRequest {
-                tip: "tip".into(),
-                workspace: "/Users/u/mixed".into(),
-                siblings: vec![sibling("/home/u/lib")],
-                git_dependencies: vec![],
-                command: None,
-            }),
-            ..Repository::default()
-        },
-    );
-    catalog.legacy_checkouts.insert(
-        "/home/u/old".into(),
-        LegacyCheckout {
-            repository: "/Users/u/repo".into(),
-            tip: None,
-        },
-    );
     catalog
         .sibling_commits
         .insert("/home/u/lib".into(), "commit".into());
@@ -80,7 +60,7 @@ fn every_mapped_collection_uses_record_and_mappings_and_round_trips() {
     catalog.mirror_used_ms.insert("mirror".into(), 7);
     save(&scratch, &catalog);
     let raw: serde_json::Value = storage::read_json(&scratch.join("caller-catalog.json")).unwrap();
-    assert_eq!(raw.as_object().unwrap().len(), 5);
+    assert_eq!(raw.as_object().unwrap().len(), 3);
     for collection in raw.as_object().unwrap().values() {
         assert!(!collection.as_object().unwrap().is_empty());
         for entry in collection.as_object().unwrap().values() {
@@ -102,7 +82,7 @@ fn every_mapped_collection_uses_record_and_mappings_and_round_trips() {
         serde_json::to_vec(&disk.loaded()).unwrap(),
         serde_json::to_vec(&catalog).unwrap()
     );
-    assert_eq!(disk.caller.pins().len(), 6);
+    assert_eq!(disk.caller.pins().len(), 4);
     fixed(&[root()], &disk.caller.pins()).unwrap();
 }
 

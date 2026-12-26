@@ -470,12 +470,9 @@ fn scan(root: &Path, allowlist: &[&str]) -> Result<(), String> {
         for (index, token) in tokens.iter().enumerate() {
             if token.text != "catalog"
                 || tokens.get(index + 1).is_none_or(|t| t.text != ".")
-                || tokens.get(index + 2).is_none_or(|t| {
-                    !matches!(
-                        t.text.as_str(),
-                        "workspaces" | "repositories" | "legacy_checkouts" | "sibling_commits"
-                    )
-                })
+                || tokens
+                    .get(index + 2)
+                    .is_none_or(|t| !matches!(t.text.as_str(), "workspaces" | "sibling_commits"))
             {
                 continue;
             }
@@ -592,16 +589,15 @@ fn backstop_rejects_planted_reads_and_allowlist_drift_but_accepts_test_reads() {
     for source in [
         "fn real() { job.key(); }",
         "fn real() { inner.catalog.workspaces.keys(); }",
-        "fn real() { catalog.repositories.iter(); }",
-        "fn real() { for (key, record) in &catalog.legacy_checkouts {} }",
+        "fn real() { for (key, commit) in &catalog.sibling_commits {} }",
         "#[cfg(all(any(test, unix)))] mod production { fn real() { r.cwd; } }",
     ] {
         fs::write(scratch.join("production.rs"), source).unwrap();
         assert!(scan(&scratch, ALLOWLIST).is_err(), "{source}");
     }
     fs::write(scratch.join("production.rs"), "").unwrap();
-    // Terminal evidence once had its own exception for a fill's key; it now
-    // reads the probed path through caller_path like every other consumer.
+    // Terminal evidence reads the probed path through caller_path like every
+    // other consumer.
     for source in [
         "fn execution_evidence() { job.key(); }",
         "fn execution_evidence() { request.cwd; }",

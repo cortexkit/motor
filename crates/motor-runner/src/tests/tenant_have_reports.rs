@@ -99,7 +99,6 @@ async fn verified_import_reports_each_repository_dependency_pin_and_pruned_ref_d
         inner.jobs.clear();
         inner.catalog.workspaces.clear();
         inner.catalog.transferred.clear();
-        inner.catalog.repositories.clear();
     }
     runner.prune_refs().unwrap();
     let log = crate::tenant::EventLog::open_for_mode(&runner.config().state_dir(), true).unwrap();
@@ -175,7 +174,6 @@ async fn an_expired_have_reply_retires_no_commit_that_a_snapshot_or_tip_still_pi
         inner.jobs.clear();
         inner.catalog.workspaces.clear();
         inner.catalog.transferred.clear();
-        inner.catalog.repositories.clear();
     }
     runner.prune_refs().unwrap();
     assert!(refs("refs/snapshots").is_empty());

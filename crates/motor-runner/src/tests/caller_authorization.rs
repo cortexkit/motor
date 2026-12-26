@@ -10,7 +10,6 @@ fn mapped_config(f: &Fixture) -> Config {
     }];
     config.test_allow_unisolated_caller_roots = true;
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     config
 }
 
@@ -138,113 +137,6 @@ fn mapped_nested_workspaces_fence_catalog_running_starting_admission_and_prepare
     }
 }
 
-#[test]
-fn mapped_fill_checkouts_join_the_nested_known_set() {
-    let fill = format!(
-        "/home/u/.motor-base-test-{}",
-        workspace::name("/home/u/repo")
-    );
-    for holder in ["desired", "running-fill", "starting-fill"] {
-        for candidate in [format!("{fill}/sub"), "/home/u".into()] {
-            let f = Fixture::new();
-            let mut config = mapped_config(&f);
-            config.instance = "test".into();
-            let runner = Runner::open(config).unwrap();
-            {
-                let mut inner = runner.core.inner.lock().unwrap();
-                if holder == "desired" {
-                    inner
-                        .catalog
-                        .repositories
-                        .entry("/home/u/repo".into())
-                        .or_default()
-                        .desired = Some(BaseRequest {
-                        workspace: "/home/u/repo".into(),
-                        tip: "tip".into(),
-                        siblings: vec![],
-                        git_dependencies: vec![],
-                        command: None,
-                    });
-                } else {
-                    let mut request = run(&f, "/home/u/repo");
-                    request.workspace_key = "base:/home/u/repo".into();
-                    request.cwd = fill.clone();
-                    let mut job = Job::new(request.job_id, Some(request), 0, 0, 2);
-                    job.base = true;
-                    if holder == "starting-fill" {
-                        job.terminal(Outcome::Cancelled, 1);
-                        inner.starting.insert(job.id);
-                    }
-                    inner.jobs.insert(job.id, job);
-                }
-            }
-            let request = run(&f, &candidate);
-            let (reason, detail) = admission(&runner, &request).unwrap();
-            assert_eq!(reason, RefusalReason::WorkspaceSetupFailed);
-            assert!(
-                detail.contains(&fill) && detail.contains(&candidate),
-                "{detail}"
-            );
-            assert_eq!(
-                runner
-                    .admit_prepare(&prepare(&request))
-                    .unwrap()
-                    .err()
-                    .unwrap()
-                    .reason,
-                reason
-            );
-        }
-    }
-}
-
-#[test]
-fn queue_base_skips_a_mapped_fill_that_nests_a_workspace_and_retries() {
-    let f = Fixture::new();
-    let mut config = mapped_config(&f);
-    config.instance = "test".into();
-    let runner = Runner::open(config).unwrap();
-    let mut inner = runner.core.inner.lock().unwrap();
-    let fill = format!(
-        "/home/u/.motor-base-test-{}",
-        workspace::name("/home/u/repo")
-    );
-    let blocker = format!("{fill}/sub");
-    workspace::record_workspace_entry(&mut inner.catalog, &blocker, &blocker, "tip", &[], 0);
-    let plan = || BasePlan {
-        base: None,
-        tip: "tip".into(),
-        command: "true".into(),
-        explicit_command: true,
-        descriptor: Ok("descriptor".into()),
-        dependency_free: false,
-        fill: Some(FillInputs {
-            git_dependencies: Ok(vec![]),
-            tree: Some(Ok("tree".into())),
-        }),
-    };
-    assert!(runner
-        .queue_base_planned(&mut inner, "/home/u/repo", "/home/u/repo", plan())
-        .unwrap());
-    assert!(inner.jobs.is_empty());
-    assert!(inner.catalog.repositories["/home/u/repo"].desired.is_some());
-    inner.catalog.workspaces.remove(&blocker);
-    assert!(runner
-        .queue_base_planned(&mut inner, "/home/u/repo", "/home/u/repo", plan())
-        .unwrap());
-    let request = inner
-        .jobs
-        .values()
-        .next()
-        .unwrap()
-        .request
-        .as_ref()
-        .unwrap();
-    assert_eq!(request.workspace_key, "base:/home/u/repo");
-    assert_eq!(request.cwd, fill);
-    assert!(!runner.config().caller_roots[0].host_root.join("u").exists());
-}
-
 #[tokio::test]
 async fn reserved_bind_and_runner_name_refusals_precede_mutation_for_each_operation() {
     let f = Fixture::new();
@@ -289,21 +181,6 @@ async fn reserved_bind_and_runner_name_refusals_precede_mutation_for_each_operat
             reason
         );
         assert!(runner.drop_workspace(path).await.is_err());
-        let mut inner = runner.core.inner.lock().unwrap();
-        let plan = BasePlan {
-            base: None,
-            tip: "tip".into(),
-            command: "true".into(),
-            explicit_command: true,
-            descriptor: Ok("descriptor".into()),
-            dependency_free: false,
-            fill: None,
-        };
-        assert!(!runner
-            .queue_base_planned(&mut inner, path, path, plan)
-            .unwrap());
-        assert!(inner.catalog.repositories.is_empty());
-        drop(inner);
         let mut returned = request;
         returned.return_paths = vec![format!("{path}/secret")];
         let result = crate::return_paths::collect_authorized(runner.config(), &returned, 1);
@@ -443,24 +320,6 @@ fn collision_table_accepts_admission_and_fill_beside_runner_tools() {
         assert!(admission(&runner, &request).is_none(), "{path}");
         let guard = runner.admit_prepare(&prepare(&request)).unwrap().unwrap();
         drop(guard);
-        let mut inner = runner.core.inner.lock().unwrap();
-        let before = inner.jobs.len();
-        let plan = BasePlan {
-            base: None,
-            tip: "tip".into(),
-            command: "true".into(),
-            explicit_command: true,
-            descriptor: Ok(format!("descriptor:{path}")),
-            dependency_free: false,
-            fill: Some(FillInputs {
-                git_dependencies: Ok(vec![]),
-                tree: Some(Ok("tree".into())),
-            }),
-        };
-        assert!(runner
-            .queue_base_planned(&mut inner, path, path, plan)
-            .unwrap());
-        assert_eq!(inner.jobs.len(), before + 1, "{path}");
     }
     crate::isolation::EXTRA_RUNNER_BINDS.with(|binds| binds.borrow_mut().clear());
 }
@@ -530,7 +389,7 @@ async fn mapped_workspace_drop_cancels_then_waits_for_setup_ownership() {
 }
 
 #[test]
-fn mapped_writer_and_catalog_checks_accept_only_authorized_host_paths() {
+fn mapped_storage_and_catalog_checks_accept_only_authorized_host_paths() {
     let f = Fixture::new();
     let runner = Runner::open(mapped_config(&f)).unwrap();
     let request = run(&f, "/home/u/proj");
@@ -544,7 +403,7 @@ fn mapped_writer_and_catalog_checks_accept_only_authorized_host_paths() {
     fs::create_dir_all(&plan.host_workspace).unwrap();
     let host = crate::caller_path::host(&plan.host_workspace);
     runner
-        .validate_writer_paths_with_catalog(
+        .validate_storage_paths_with_catalog(
             &runner.core.inner.lock().unwrap(),
             host,
             Some(host),
@@ -572,7 +431,7 @@ fn mapped_prepare_materializes_and_records_the_host_checkout() {
     f.submit(&runner, &request, &bytes);
     let prepare = prepare(&request);
     let _guard = runner.admit_prepare(&prepare).unwrap().unwrap();
-    runner.prepare(&prepare, false).unwrap();
+    runner.prepare(&prepare).unwrap();
     let host = runner.config().caller_roots[0].host_root.join("u/proj");
     assert_eq!(fs::read_to_string(host.join("source")).unwrap(), "first\n");
     assert!(runner
@@ -823,11 +682,12 @@ fn scratch_caller_prefix_symlink_never_steers_mapped_checks_into_an_unrelated_tr
         let inner = runner.core.inner.lock().unwrap();
         assert!(!runner.deleting(&inner, crate::caller_path::host_str(&caller), &[]));
         runner
-            .validate_writer_paths_with_catalog(&inner, host_plan, Some(host_plan), &[])
+            .validate_storage_paths_with_catalog(&inner, host_plan, Some(host_plan), &[])
             .unwrap();
     }
-    crate::writer::validate_paths(&config, host_plan, Some(host_plan), &[], &[]).unwrap();
-    crate::writer::validate_alias_paths(&config, &[], &[]).unwrap();
+    crate::caller_path::protected::validate_paths(&config, host_plan, Some(host_plan), &[], &[])
+        .unwrap();
+    crate::caller_path::protected::validate_alias_paths(&config, &[], &[]).unwrap();
     // Returned files are read from H.
     let result = crate::return_paths::collect_authorized(&config, &request, 1);
     assert_eq!(result.returned_files.unwrap()[0].data, "aG9zdCB0cmVl");

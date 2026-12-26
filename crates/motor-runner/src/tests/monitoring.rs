@@ -5,7 +5,6 @@ fn restart_discards_unpublished_records_but_quarantines_missing_published_record
     let f = Fixture::new();
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     let (request, _) = f.run("true");
     let state = config.state_dir();
     let staging = state.join("job-staging").join(request.job_id.to_string());
@@ -118,38 +117,6 @@ fn execution_ended_wire_restart_lost() {
             .unwrap(),
         false,
     );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn execution_ended_wire_cache_fill_setup() {
-    let f = Fixture::new();
-    let runner = Runner::open(f.config()).unwrap();
-    let (request, _) = f.run("true");
-    let mut job = Job::new(request.job_id, Some(request), runner.now(), 1, 0);
-    job.base = true;
-    let error = crate::writer::CacheFill::begin(runner.config())
-        .err()
-        .unwrap();
-    let mut inner = runner.core.inner.lock().unwrap();
-    inner
-        .catalog
-        .repositories
-        .entry(f.root.clone())
-        .or_default();
-    inner.writer = Some(job.id);
-    inner.jobs.insert(job.id, job.clone());
-    runner.fail_cache_fill(&mut inner, &job, error).unwrap();
-    drop(inner);
-    assert!(poll(Duration::from_secs(5), || {
-        let inner = runner.core.inner.lock().unwrap();
-        inner.writer.is_none() && !inner.base_finishes.contains_key(&job.id)
-    }));
-    let disk: Job = read_json(&runner.record_path(job.id)).unwrap();
-    let terminal = disk.terminal.unwrap();
-    assert_eq!(terminal.outcome, Outcome::OutcomeUnknown);
-    assert_eq!(terminal.ran, Some(Ran::None));
-    assert_execution_ended_wire(&terminal, true);
 }
 
 #[tokio::test]
@@ -793,7 +760,6 @@ async fn cancel_recorded_after_unit_exit_finalizes_without_signalling() {
 async fn pipe_output_failure_drains_verbose_child_and_releases_workspace() {
     let f = Fixture::new();
     let mut config = f.config();
-    config.disable_warm_builds = true;
     config.before_job_write = Some(Arc::new(|path| {
         if path
             .file_name()
@@ -953,9 +919,9 @@ fn unreadable_job_ownership_fences_cleanup_and_admission() {
     use std::os::unix::fs::PermissionsExt;
     // A durable fence must not require writes into the damaged job directory.
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
-    let scratch = config.writer_scratch_dir();
+    let scratch = config.state_dir().join("writer-scratch");
     fs::create_dir_all(&scratch).unwrap();
-    fs::write(scratch.join("owned"), b"possibly live writer").unwrap();
+    fs::write(scratch.join("owned"), b"possibly live build").unwrap();
     let spools = config.state_dir().join("spools");
     fs::create_dir_all(&spools).unwrap();
     fs::write(spools.join("owned"), b"retained upload").unwrap();
@@ -1258,7 +1224,6 @@ fn quarantine_disk_fixture(
     let trash = f.config().state_dir().join("trash/evict-me");
     let reclaim = trash.clone();
     let (runner, id, state) = enumerated_quarantine_with(f, "", false, |config, id| {
-        config.disable_warm_builds = true;
         config.free_space_floor_bytes = 100;
         config.free_space_probe = Arc::new(move |_| Ok(if reclaim.exists() { 10 } else { 200 }));
         let (mut request, _) = f.run("true");

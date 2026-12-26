@@ -473,7 +473,7 @@ pub(crate) fn slice_admission_refusal(
     Some((
         RefusalReason::WorkspaceSetupFailed,
         format!(
-            "{source} is below the {} GiB memory floor every job unit requests; raise jobs_min_bytes in /etc/motor-host/capacity.json and re-run provision.py apply-jobs-slice",
+            "{source} is below the {} GiB memory floor every job unit requests; raise jobs_min_bytes in /etc/motor-host/capacity.json and re-run hosted_host.py apply-jobs-slice",
             format_memory_limit_gib(floor)
         ),
     ))
@@ -487,7 +487,7 @@ fn a_declared_budget_below_the_job_floor_is_refused_and_an_undeclared_clamp_is_n
     assert_eq!(reason, RefusalReason::WorkspaceSetupFailed);
     assert_eq!(
         detail,
-        "the declared jobs_min_bytes=17179869183 is below the 16 GiB memory floor every job unit requests; raise jobs_min_bytes in /etc/motor-host/capacity.json and re-run provision.py apply-jobs-slice"
+        "the declared jobs_min_bytes=17179869183 is below the 16 GiB memory floor every job unit requests; raise jobs_min_bytes in /etc/motor-host/capacity.json and re-run hosted_host.py apply-jobs-slice"
     );
     // At exactly the floor, and above it, jobs run: a clamped job is an
     // ordinary in-slice OOM, not a refusal.

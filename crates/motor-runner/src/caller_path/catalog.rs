@@ -30,9 +30,7 @@ impl CallerCatalog {
             .collect()
     }
     fn is_empty(&self) -> bool {
-        self.workspaces.is_empty()
-            && self.sibling_commits.is_empty()
-            && self.transferred.is_empty()
+        self.workspaces.is_empty() && self.sibling_commits.is_empty() && self.transferred.is_empty()
     }
 }
 

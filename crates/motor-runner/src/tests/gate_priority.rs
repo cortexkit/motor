@@ -18,7 +18,6 @@ fn runner(f: &Fixture) -> Runner {
     let mut config = f.config();
     config.max_weight = 64;
     config.cpu_topology = Some(CpuTopology::new((0..65).map(|cpu| vec![cpu]).collect()).unwrap());
-    config.disable_warm_builds = true;
     // The sibling fences below exist only while siblings are checked out in
     // place at their host paths.
     config.sibling_snapshot_mode_override = Some(false);
@@ -331,7 +330,6 @@ fn capacity_blocked_gate_still_fences_smaller_workers() {
 fn returned_budget_config(f: &Fixture) -> Config {
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     config.max_weight = 64;
     config.cpu_topology = Some(CpuTopology::new((0..65).map(|cpu| vec![cpu]).collect()).unwrap());
     config.return_chunked_max_bytes = Some(RETURN_LARGE_MAX_BYTES_CAP);
@@ -562,7 +560,6 @@ fn queue_wait_clock_updates_scan_a_large_retained_table_once() {
     let f = Fixture::new();
     let mut config = f.config();
     config.max_weight = 64;
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     let runner = Runner::open(config).unwrap();
     let (request, _) = f.run("true");
@@ -615,15 +612,8 @@ fn dispatch_indexes_preserve_running_and_reserved_sibling_conflicts() {
         tree_hash: String::new(),
         base_commit: None,
     }];
-    let mut base = job(&request, "base:/repository", 4, 2, false, now);
-    base.base = true;
-    base.state = JobState::Running;
-    base.started_ms = Some(now);
-    base.request.as_mut().unwrap().cwd = "/derived/fill".into();
-    base.request.as_mut().unwrap().siblings.clear();
-    let ids = [active.id, base.id];
-    inner.jobs.insert(active.id, active);
-    inner.jobs.insert(base.id, base);
+    let active_id = active.id;
+    inner.jobs.insert(active_id, active);
     let reserved = SiblingSnapshot {
         canonical_path: "/shared/reserved".into(),
         commit: "new".into(),
@@ -653,7 +643,6 @@ fn dispatch_indexes_preserve_running_and_reserved_sibling_conflicts() {
     for (path, commit) in [
         ("/shared/running", "old"),
         ("/shared/running", "different"),
-        ("/derived/fill/child", "old"),
         ("/shared/reserved", "new"),
         ("/free", "new"),
     ] {
@@ -678,9 +667,7 @@ fn dispatch_indexes_preserve_running_and_reserved_sibling_conflicts() {
         .insert(reserved.canonical_path.clone(), reserved.commit.clone());
     let reserved_after_materialization =
         index.siblings_blocked(&[reserved], &inner.catalog.sibling_commits);
-    for id in ids {
-        inner.jobs.remove(&id);
-    }
+    inner.jobs.remove(&active_id);
     inner.reserved.clear();
     drop(inner);
     assert!(
@@ -698,7 +685,6 @@ fn dispatch_indexes_add_each_starting_weight_and_cpu_claim_before_selecting_next
     let f = Fixture::new();
     let mut config = f.config();
     config.max_weight = 4;
-    config.disable_warm_builds = true;
     config.cpu_topology = Some(CpuTopology::new((0..65).map(|cpu| vec![cpu]).collect()).unwrap());
     let runner = Runner::open(config).unwrap();
     let (request, _) = f.run("true");
@@ -742,7 +728,6 @@ fn manual_runner(f: &Fixture) -> Runner {
     let mut config = f.config();
     config.max_weight = 64;
     config.cpu_topology = Some(CpuTopology::new((0..65).map(|cpu| vec![cpu]).collect()).unwrap());
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     // The sibling fences below exist only while siblings are checked out in
     // place at their host paths.
@@ -1010,7 +995,6 @@ fn retry_delayed_gate(f: &Fixture, gate_weight: u32) -> (Runner, Uuid, Uuid, Uui
     let mut config = f.config();
     config.max_weight = 8;
     config.cpu_topology = Some(CpuTopology::new((0..9).map(|cpu| vec![cpu]).collect()).unwrap());
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     let runner = Runner::open(config).unwrap();
     let (mut request, _) = f.run("true");
@@ -1255,7 +1239,7 @@ fn verified_bundles_report_queued_with_workspace_blocker() {
         "uploading"
     );
     let spool = f.spool(&runner, &request, &bytes);
-    runner.fetch_run(&request, &spool.directory, true).unwrap();
+    runner.fetch_run(&request, &spool.directory).unwrap();
     let status = runner.job_status(request.job_id).unwrap();
     assert_eq!(status.state, "queued");
     assert_eq!(status.waiting_on.as_deref(), Some("workspace owner"));
@@ -1306,7 +1290,6 @@ fn only_capacity_waits_are_classified_as_capacity_waits() {
     for (label, capacity) in [
         ("permits", true),
         ("gate job ahead", true),
-        ("cache fill ahead needs more free permits", true),
         ("older job ahead needs more free permits", true),
         ("workspace owner", false),
         ("sibling user of this checkout", false),
@@ -1389,7 +1372,7 @@ async fn a_job_refused_behind_a_gate_job_reports_a_capacity_wait() {
 }
 
 /// A queued job held back for capacity by a queue head ahead of it, a gate
-/// job, a cache fill or an older job past its backfill grace, is in the same
+/// job or an older job past its backfill grace, is in the same
 /// capacity wait as one waiting for free permits: its queue-wait clock runs,
 /// so the heartbeat's queue wait grows, and once that wait reaches the job's
 /// limit a spill withdrawal succeeds and names the head's label. A job held
@@ -1402,18 +1385,12 @@ fn only_capacity_waits_run_the_queue_clock_a_spill_watches() {
     #[derive(Debug, Clone, Copy)]
     enum Ahead {
         Gate,
-        CacheFill,
         OlderJob,
         WorkspaceOwner,
         SiblingUser,
     }
     for (ahead, label, spills) in [
         (Ahead::Gate, "gate job ahead", true),
-        (
-            Ahead::CacheFill,
-            "cache fill ahead needs more free permits",
-            true,
-        ),
         (
             Ahead::OlderJob,
             "older job ahead needs more free permits",
@@ -1435,17 +1412,10 @@ fn only_capacity_waits_run_the_queue_clock_a_spill_watches() {
             inner.jobs.remove(&held[2]);
             let mut worker = job(&request, text(&worker_key), 2, 2, false, now);
             match ahead {
-                Ahead::Gate | Ahead::CacheFill | Ahead::OlderJob => {
+                Ahead::Gate | Ahead::OlderJob => {
                     let mut head = match ahead {
                         Ahead::Gate => job(&request, &f.key, 8, 1, true, now),
-                        Ahead::OlderJob => {
-                            job(&request, &f.key, 8, 1, false, now - BACKFILL_GRACE_MS)
-                        }
-                        _ => {
-                            let mut fill = job(&request, &f.key, 8, 1, false, now);
-                            fill.base = true;
-                            fill
-                        }
+                        _ => job(&request, &f.key, 8, 1, false, now - BACKFILL_GRACE_MS),
                     };
                     head.request.as_mut().unwrap().siblings.clear();
                     inner.jobs.insert(head.id, head);

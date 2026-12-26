@@ -32,7 +32,6 @@ async fn network_admission_refuses_before_upload_with_missing_prerequisite() {
         } else {
             f.config()
         };
-        config.disable_warm_builds = true;
         if case != "unset" {
             config.job_network = Some(JobNetwork::Veth);
         }
@@ -119,7 +118,6 @@ async fn network_admission_refuses_before_upload_with_missing_prerequisite() {
 async fn network_admission_recovers_after_missing_generation_without_runner_restart() {
     let f = Fixture::new();
     let mut config = f.config();
-    config.disable_warm_builds = true;
     config.job_network = Some(JobNetwork::Veth);
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = ready.clone();
@@ -171,7 +169,6 @@ async fn network_admission_recovers_after_missing_generation_without_runner_rest
 async fn network_hook_grants_only_opted_in_runs_and_reaches_terminal() {
     let f = Fixture::new();
     let mut config = f.config();
-    config.disable_warm_builds = true;
     config.job_network = Some(JobNetwork::Veth);
     let attached = Arc::new(Mutex::new(Vec::new()));
     let seen = attached.clone();
@@ -217,7 +214,6 @@ async fn network_hook_grants_only_opted_in_runs_and_reaches_terminal() {
 async fn network_attach_failure_refuses_before_gate_with_network_cause() {
     let f = Fixture::new();
     let mut config = f.config();
-    config.disable_warm_builds = true;
     config.job_network = Some(JobNetwork::Veth);
     config.job_network_hook = Some(Arc::new(|phase| match phase {
         Phase::Probe => Ok(()),

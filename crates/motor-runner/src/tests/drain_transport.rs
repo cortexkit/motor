@@ -27,7 +27,7 @@ async fn open(
     ));
     write_frame_async(
         &mut socket,
-        &crate::runner_hello(runner.config(), true, false, false),
+        &crate::runner_hello(runner.config(), true, false),
     )
     .await
     .unwrap();
@@ -49,7 +49,6 @@ async fn silent_drains_survive_wire_inactivity_and_detach_on_eof() {
     let f = Fixture::new();
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     let (request, bytes) = f.run("exec sleep 300");
     f.submit(&runner, &request, &bytes);

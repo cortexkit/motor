@@ -173,7 +173,7 @@ async fn setup_repairs_a_workspace_locked_after_admission() {
     assert_run_accepted(&runner, &second);
     let _unlock = lock_out(&f.key);
     let spool = f.spool(&runner, &second, &bytes);
-    runner.fetch_run(&second, &spool.directory, true).unwrap();
+    runner.fetch_run(&second, &spool.directory).unwrap();
     let ended = terminal(&runner, second.job_id).await;
     assert_eq!(
         ended.outcome,

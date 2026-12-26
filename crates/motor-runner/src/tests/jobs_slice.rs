@@ -124,7 +124,7 @@ fn admission_refuses_before_start_when_the_declared_minimum_is_below_the_floor()
     assert!(
         detail.contains("jobs_min_bytes=17179869183")
             && detail.contains("/etc/motor-host/capacity.json")
-            && detail.contains("provision.py apply-jobs-slice"),
+            && detail.contains("hosted_host.py apply-jobs-slice"),
         "{detail}"
     );
 }

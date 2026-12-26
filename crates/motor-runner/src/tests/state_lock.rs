@@ -348,7 +348,6 @@ fn deadline_kill_proceeds_while_scheduled_maintenance_is_blocked() {
         // This test deliberately starts both production workers after setting
         // up the fake clock, unlike fixtures that drive maintenance by hand.
         config.manual_maintenance = false;
-        config.disable_warm_builds = true;
     });
     let expired = f.finished(false);
     let running = f.running();
@@ -640,7 +639,6 @@ impl SaveFixture {
         let faults = Arc::new(Mutex::new(SaveFaults::default()));
         let mut config = fixture.config();
         config.manual_tick = true;
-        config.disable_warm_builds = true;
         config.long_work = Some({
             let hold = hold.hook();
             let faults = faults.clone();
@@ -791,7 +789,7 @@ impl SaveFixture {
         let fetched = request.clone();
         let directory = upload.directory.clone();
         completes("a bundle fetch", move || {
-            runner.fetch_run(&fetched, &directory, true).unwrap()
+            runner.fetch_run(&fetched, &directory).unwrap()
         });
         request
     }
@@ -908,7 +906,7 @@ fn queued_save_holds_no_lock_and_publishes_only_once_durable() {
     let upload = f.fixture.spool(&f.runner, &request, &bytes);
     let directory = upload.directory.clone();
     f.hold_save(id, Saved::Admitted);
-    let held = f.hold_in(move |runner| runner.fetch_run(&request, &directory, true).unwrap());
+    let held = f.hold_in(move |runner| runner.fetch_run(&request, &directory).unwrap());
     f.assert_unrelated_requests_complete();
     let runner = f.runner.clone();
     completes("a dispatch pass", move || runner.tick().unwrap());
@@ -1128,100 +1126,6 @@ fn finish_catalog_save_holds_no_lock_and_precedes_the_terminal() {
     );
 }
 
-/// Let a warm build run until the file `warm_build_release` names exists,
-/// and finish it while the long step `label` of its finish is held. The
-/// status reply and another job's admission complete meanwhile. Returns
-/// the warm build's terminal and the warm-build writer slot as seen during
-/// the hold, then checks that the build settles once the hold is released.
-fn hold_warm_build_finish(label: &'static str) -> (Option<TerminalRecord>, Option<Uuid>) {
-    let f = SaveFixture::with(label, |config| {
-        config.disable_warm_builds = false;
-        config.base_commands = vec![format!(
-            "while [ ! -e '{}' ]; do sleep 0.01; done",
-            warm_build_release(config).display()
-        )];
-    });
-    // The default-branch fetch queues a warm build, which starts once the
-    // job itself has finished.
-    let id = f.queued("foreground", "true").job_id;
-    let warm = |f: &SaveFixture| {
-        let inner = f.runner.core.inner.lock().unwrap();
-        inner.jobs.values().find(|job| job.base).cloned()
-    };
-    f.tick_until("the warm build runs", |f| {
-        f.terminal(id).is_some() && warm(f).is_some_and(|job| job.state == JobState::Running)
-    });
-    let warm_id = warm(&f).unwrap().id;
-    let root = warm(&f).unwrap().request.unwrap().repository_root;
-    f.hold.arm();
-    let release = warm_build_release(f.runner.config());
-    let held = f.hold_in(move |_| fs::write(release, b"").unwrap());
-    f.assert_unrelated_requests_complete();
-    let during = {
-        let inner = f.runner.core.inner.lock().unwrap();
-        (inner.jobs[&warm_id].terminal.clone(), inner.writer)
-    };
-    drop(held);
-    let catalog = f.runner.core.trees.state.join("catalog.json");
-    assert!(
-        poll(Duration::from_secs(30), || {
-            read_json::<Catalog>(&catalog).is_ok_and(|saved| {
-                saved
-                    .repositories
-                    .get(&root)
-                    .and_then(|repository| repository.result.clone())
-                    == Some(RebuildResult::Ok)
-            })
-        }),
-        "the warm build's result never reached the saved catalog"
-    );
-    let (terminal, writer) = {
-        let inner = f.runner.core.inner.lock().unwrap();
-        (inner.jobs[&warm_id].terminal.clone(), inner.writer)
-    };
-    assert_eq!(terminal.unwrap().outcome, Outcome::Exit { code: 0 });
-    assert_eq!(writer, None, "the settled warm build kept the writer slot");
-    during
-}
-
-fn warm_build_release(config: &Config) -> PathBuf {
-    config.state_dir().join("release-warm-build")
-}
-
-/// Finishing a warm build's cache fill and releasing its scratch directory
-/// run without the state lock, before its terminal is published. The build
-/// keeps the writer slot meanwhile, so no other warm build can start.
-#[test]
-fn warm_build_cleanup_holds_no_lock_and_keeps_the_writer_slot() {
-    let (terminal, writer) = hold_warm_build_finish("base_cleanup");
-    assert!(
-        terminal.is_none(),
-        "the terminal was published before cleanup"
-    );
-    assert!(
-        writer.is_some(),
-        "the writer slot was given back before cleanup"
-    );
-}
-
-/// The catalog recording a finished warm build's result is written without
-/// the state lock.
-#[test]
-fn warm_build_catalog_save_holds_no_lock() {
-    let (terminal, writer) = hold_warm_build_finish("catalog_save");
-    assert!(terminal.is_some());
-    assert_eq!(writer, None);
-}
-
-/// Planning the next warm build from the repository's mirror runs without
-/// the state lock.
-#[test]
-fn next_warm_build_plan_holds_no_lock() {
-    let (terminal, writer) = hold_warm_build_finish("base_plan");
-    assert!(terminal.is_some());
-    assert_eq!(writer, None);
-}
-
 /// Maintenance writes the catalog without the state lock.
 #[test]
 fn maintenance_catalog_save_holds_no_lock() {
@@ -1244,7 +1148,7 @@ fn prepare_catalog_save_holds_no_lock_and_keeps_the_reservation() {
     let prepare = prepare_for(&request);
     let key = prepare.workspace_key.clone();
     f.hold.arm();
-    let held = f.hold_in(move |runner| runner.prepare(&prepare, true).unwrap());
+    let held = f.hold_in(move |runner| runner.prepare(&prepare).unwrap());
     f.assert_unrelated_requests_complete();
     assert!(Runner::occupied(&f.runner.core.inner.lock().unwrap(), &key));
     drop(held);
@@ -1388,7 +1292,6 @@ fn restart_counts_a_finished_job_as_its_workspace_last_use() {
     let f = Fixture::new();
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     let now = (config.clock)();
     let (request, _) = f.run("true");
     let id = request.job_id;
@@ -1449,9 +1352,9 @@ fn dispatch_state(f: &SaveFixture, id: Uuid) -> DispatchState {
     )
 }
 
-/// Fail the catalog write of `id`'s next launch, then return its state, the
-/// warm-build writer slot and whether its workspace is still reserved.
-fn fail_launch_catalog_write(f: &SaveFixture, id: Uuid) -> (JobState, Option<Uuid>, bool) {
+/// Fail the catalog write of `id`'s next launch, then return its state and
+/// whether its workspace is still reserved.
+fn fail_launch_catalog_write(f: &SaveFixture, id: Uuid) -> (JobState, bool) {
     let failures = f.catalog_failures();
     f.fail_catalog(Some(CatalogWrite::Starting));
     f.runner.tick().unwrap();
@@ -1466,7 +1369,6 @@ fn fail_launch_catalog_write(f: &SaveFixture, id: Uuid) -> (JobState, Option<Uui
     let inner = f.runner.core.inner.lock().unwrap();
     (
         inner.jobs[&id].state,
-        inner.writer,
         inner.reserved.contains_key(inner.jobs[&id].key()),
     )
 }
@@ -1481,7 +1383,7 @@ fn failed_launch_catalog_write_requeues_the_job_as_dispatch_found_it() {
     // The fetch started the job's queue clock; a dispatch pass leaves it
     // alone until it starts the job.
     let expected = dispatch_state(&f, id);
-    let (state, _, reserved) = fail_launch_catalog_write(&f, id);
+    let (state, reserved) = fail_launch_catalog_write(&f, id);
     assert_eq!(state, JobState::Queued);
     assert!(!reserved, "the job kept its workspace reservation");
     assert_eq!(dispatch_state(&f, id), expected, "the job was not restored");
@@ -1490,38 +1392,6 @@ fn failed_launch_catalog_write_requeues_the_job_as_dispatch_found_it() {
         f.terminal(id).is_some()
     });
     assert_eq!(f.terminal(id).unwrap().outcome, Outcome::Exit { code: 0 });
-}
-
-/// The same for a warm build, which must also give back the writer slot:
-/// while it is held, no warm build is dispatched at all.
-#[test]
-fn failed_launch_catalog_write_gives_back_the_warm_build_writer() {
-    let f = SaveFixture::with("catalog_save", |config| {
-        config.disable_warm_builds = false;
-    });
-    // The default-branch fetch queues a warm build. Cancelling the job
-    // itself leaves the warm build as the only queued job.
-    let id = f.queued("launched", "true").job_id;
-    f.runner.cancel(id).unwrap();
-    let warm = {
-        let inner = f.runner.core.inner.lock().unwrap();
-        inner.jobs.values().find(|job| job.base).map(|job| job.id)
-    }
-    .expect("the default-branch fetch queued a warm build");
-    let (cpus, setup_ms, rotation, _) = dispatch_state(&f, warm);
-    let (state, writer, reserved) = fail_launch_catalog_write(&f, warm);
-    assert_eq!(state, JobState::Queued);
-    assert_eq!(writer, None, "the warm build kept the writer slot");
-    assert!(!reserved, "the warm build kept its reservation");
-    let (cpus_after, setup_after, rotation_after, _) = dispatch_state(&f, warm);
-    assert_eq!(
-        (cpus_after, setup_after, rotation_after),
-        (cpus, setup_ms, rotation)
-    );
-    f.pass_start_retry_delay(START_RETRY_MS);
-    f.tick_until("the warm build runs after the failed launch", |f| {
-        f.terminal(warm).is_some()
-    });
 }
 
 /// A prepare that fails after reserving its workspace (here, at a base
@@ -1536,13 +1406,13 @@ fn failed_prepare_releases_its_workspace_reservation() {
     let key = prepare.workspace_key.clone();
     let valid = prepare.base_commit.clone();
     prepare.base_commit = "1".repeat(40);
-    assert!(f.runner.prepare(&prepare, false).is_err());
+    assert!(f.runner.prepare(&prepare).is_err());
     assert!(
         !Runner::occupied(&f.runner.core.inner.lock().unwrap(), &key),
         "the failed prepare kept its workspace reserved"
     );
     prepare.base_commit = valid;
-    f.runner.prepare(&prepare, false).unwrap();
+    f.runner.prepare(&prepare).unwrap();
 }
 
 /// A withdrawal whose save fails leaves the job exactly as it was: its
@@ -1833,7 +1703,7 @@ fn queue_clocks_resume_at_the_time_after_a_fetch_save() {
     let upload = f.fixture.spool(&f.runner, &other, &bytes);
     let directory = upload.directory.clone();
     f.hold_save(other.job_id, Saved::Admitted);
-    let held = f.hold_in(move |runner| runner.fetch_run(&other, &directory, false).unwrap());
+    let held = f.hold_in(move |runner| runner.fetch_run(&other, &directory).unwrap());
     f.fixture.clock.fetch_add(10_000, Ordering::SeqCst);
     {
         let mut inner = f.runner.core.inner.lock().unwrap();
@@ -1846,72 +1716,6 @@ fn queue_clocks_resume_at_the_time_after_a_fetch_save() {
         f.job(paused).unwrap().queue_wait_ms(f.runner.now()),
         0,
         "the job was credited with wait from before the save"
-    );
-}
-
-/// The same for a scheduler pass that reads warm-build inputs from a mirror
-/// without the state lock before dispatching.
-#[test]
-fn queue_clocks_change_at_the_time_after_a_pass_s_mirror_reads() {
-    let f = SaveFixture::with("base_plan", |config| {
-        config.disable_warm_builds = false;
-    });
-    let (owner_request, _) = job_at(&f.fixture, "owned", "true");
-    let owner = owner_request.job_id;
-    {
-        let now = f.runner.now();
-        let mut job = Job::new(owner, Some(owner_request), now, 1, 2);
-        job.state = JobState::Running;
-        job.started_ms = Some(now);
-        f.runner.core.inner.lock().unwrap().jobs.insert(owner, job);
-    }
-    // Fetched as a non-default tip, so it queues no warm build itself.
-    let (request, bytes) = job_at(&f.fixture, "owned", "true");
-    let paused = request.job_id;
-    assert_run_accepted(&f.runner, &request);
-    let upload = f.fixture.spool(&f.runner, &request, &bytes);
-    f.runner
-        .fetch_run(&request, &upload.directory, false)
-        .unwrap();
-    assert_eq!(
-        f.job(paused).unwrap().queue_entry.load(Ordering::Acquire),
-        PAUSED_QUEUE
-    );
-    {
-        // A repository that wants a warm build makes the pass read the mirror.
-        let mut inner = f.runner.core.inner.lock().unwrap();
-        let repository = inner
-            .catalog
-            .repositories
-            .entry(request.repository_root.clone())
-            .or_default();
-        repository.desired = Some(BaseRequest {
-            tip: request.integration_tip.clone(),
-            workspace: request.workspace_key.clone(),
-            siblings: vec![],
-            git_dependencies: vec![],
-            command: None,
-        });
-        repository.requested_descriptor = Some("wanted".into());
-    }
-    f.hold.arm();
-    let held = f.hold_in(|runner| runner.tick().unwrap());
-    f.fixture.clock.fetch_add(10_000, Ordering::SeqCst);
-    {
-        let mut inner = f.runner.core.inner.lock().unwrap();
-        let job = inner.jobs.get_mut(&owner).unwrap();
-        job.terminal(Outcome::Exit { code: 0 }, f.runner.now());
-    }
-    drop(held);
-    drop(upload);
-    // The pass resumed the job's clock and then started it, stopping the
-    // clock again at the current time.
-    let job = f.job(paused).unwrap();
-    assert!(job.setup_ms.is_some(), "the job was not started");
-    assert_eq!(
-        job.queue_wait_ms(f.runner.now()),
-        0,
-        "the job was credited with wait from before the mirror reads"
     );
 }
 
@@ -1971,7 +1775,7 @@ fn a_fetched_job_behind_its_workspace_owner_starts_paused() {
     let upload = f.fixture.spool(&f.runner, &request, &bytes);
     let directory = upload.directory.clone();
     f.hold_save(id, Saved::Admitted);
-    let held = f.hold_in(move |runner| runner.fetch_run(&request, &directory, false).unwrap());
+    let held = f.hold_in(move |runner| runner.fetch_run(&request, &directory).unwrap());
     f.fixture.clock.fetch_add(10_000, Ordering::SeqCst);
     drop(held);
     drop(upload);

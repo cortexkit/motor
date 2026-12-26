@@ -261,8 +261,7 @@ async fn staged_renames_preserve_destination_paths_and_finish_ownership() {
             "rename sources",
         ],
     );
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open(config).unwrap();
     let (request, bytes) = f.run("git mv ascii-file.rs ascii-dest.rs; git mv abé-file.rs unicode-dest.rs; git mv é short-unicode.rs; git mv a short-ascii.rs");
     f.submit(&runner, &request, &bytes);
@@ -294,8 +293,7 @@ async fn job_created_git_metadata_is_reset(directory: &str, create_git: &str) {
     commit(&f.main, "first\n");
     fs::create_dir_all(f.main.join(directory)).unwrap();
     fs::write(f.main.join(directory).join("source"), "snapshot input\n").unwrap();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open(config).unwrap();
     let (first, bytes) = f.run_worktree(&format!(
         "mkdir -p target .cache red-scratch/cache && \

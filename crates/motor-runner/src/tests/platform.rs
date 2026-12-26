@@ -554,8 +554,6 @@ fn macos_capacity_roots_and_feature_refusals_are_backend_specific() {
     assert_eq!(runner.config().free_space_floor_bytes, 20 << 30);
     // Two job VMs by default: 128 GiB per free slot plus the 20 GiB floor.
     assert_eq!(runner.config().free_space_eviction_bytes, Some(276 << 30));
-    assert!(!runner.warm_builds_enabled("arbitrary untrusted integration tip"));
-    assert!(!runner.config().writer_enabled());
     for hint in 1..=4 {
         let mut request = macos_request(&f);
         request.weight_hint = Some(hint);

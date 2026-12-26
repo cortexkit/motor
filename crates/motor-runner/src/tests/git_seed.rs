@@ -159,9 +159,8 @@ async fn seeded_repository_survives_the_first_start_and_an_upload_carries_only_n
     seed(&f, &config, &entries, true).unwrap();
     {
         let inner = runner.core.inner.lock().unwrap();
-        assert!(inner.catalog.repositories.is_empty());
         assert!(inner.catalog.workspaces.is_empty());
-        assert!(inner.jobs.is_empty(), "a seed must not start a warm build");
+        assert!(inner.jobs.is_empty(), "a seed must not start a job");
     }
 
     let (next, _) = commit(&f.main, "new work\n");

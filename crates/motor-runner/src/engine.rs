@@ -2179,10 +2179,7 @@ impl Runner {
         // that use (possible with older runners, which saved the catalog
         // second) would otherwise let the maintenance below expire the
         // workspace of a job that has only just finished.
-        for job in jobs
-            .values()
-            .filter(|job| job.started_ms.is_some())
-        {
+        for job in jobs.values().filter(|job| job.started_ms.is_some()) {
             if let (Some(finished_ms), Some(workspace)) = (
                 job.finished_ms,
                 catalog.workspaces.get_mut(crate::caller_path::job_key(job)),
@@ -3494,21 +3491,16 @@ impl Runner {
         let source = self.adoption_path(roots, &donor)?;
         let previous = inner.catalog.clone();
         let mut rekeyed = false;
-        let result = crate::fork_adoption::move_checkout(
-            roots,
-            &source,
-            &destination,
-            || {
-                rekeyed = true;
-                let mut workspace = inner.catalog.workspaces.remove(&donor).unwrap();
-                workspace.last_job_id = None;
-                inner.catalog.workspaces.insert(caller.clone(), workspace);
-                // This describes the old filesystem location, not objects
-                // borrowed by the checkout.
-                inner.catalog.sibling_commits.remove(&donor);
-                self.catalog(inner)
-            },
-        );
+        let result = crate::fork_adoption::move_checkout(roots, &source, &destination, || {
+            rekeyed = true;
+            let mut workspace = inner.catalog.workspaces.remove(&donor).unwrap();
+            workspace.last_job_id = None;
+            inner.catalog.workspaces.insert(caller.clone(), workspace);
+            // This describes the old filesystem location, not objects
+            // borrowed by the checkout.
+            inner.catalog.sibling_commits.remove(&donor);
+            self.catalog(inner)
+        });
         if let Err(error) = result {
             inner.catalog = previous;
             // A catalog rename can succeed before its directory sync fails.
@@ -3632,7 +3624,7 @@ impl Runner {
         }
         // Adoption must not mutate a path ordinary admission would refuse,
         // notably a bind root itself rather than a checkout below that root.
-        if let Err(error) = paths::authorize_run(&self.core.config, request, false) {
+        if let Err(error) = paths::authorize_run(&self.core.config, request) {
             tracing::info!(reason = %error, "forked checkout adoption refused; using cold checkout");
             return Ok(());
         }
@@ -6342,7 +6334,7 @@ impl Runner {
                     let hard = now.saturating_sub(killed_at) >= 2000;
                     if (hard && attempts < 3) || (!hard && attempts == 0) {
                         let lateness_ms = self.now().saturating_sub(killed_at);
-                                    let stopped = self.core.backend.cancel(&self.core.config, &job, hard);
+                        let stopped = self.core.backend.cancel(&self.core.config, &job, hard);
                         if stopped.is_ok()
                             && matches!(job.kill, Some((Killed::Deadline, _)))
                             && !log
@@ -7740,9 +7732,7 @@ impl Runner {
             let log = self.job_log(id);
             let _signalling = log.lock_signalling();
             let mut inner = self.core.inner.lock().unwrap();
-            if inner.jobs[&id].terminal.is_some()
-                || !inner.finalizing.insert(id)
-            {
+            if inner.jobs[&id].terminal.is_some() || !inner.finalizing.insert(id) {
                 return Ok(());
             }
             inner.jobs[&id].clone()
@@ -8892,7 +8882,6 @@ impl Runner {
             None => tracing::debug!(job_id = %id, step, elapsed_ms, "job finishing step"),
         }
     }
-
 }
 
 /// The `waiting_on` value for a job whose own workspace has no job of its own

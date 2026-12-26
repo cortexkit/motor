@@ -110,7 +110,6 @@ async fn isolated_pipeline_exit_codes_reach_the_terminal_record() {
     let f = Fixture::new();
     let mut config = f.config();
     config.isolate_jobs = true;
-    config.base_commands.clear();
     let runner = Runner::open(config).unwrap();
     for (command, code, pipestatus) in [
         ("false | cat", 0, Some(vec![1, 0])),
@@ -149,5 +148,4 @@ async fn isolated_pipeline_exit_codes_reach_the_terminal_record() {
         );
         assert_eq!(terminal.pipestatus, pipestatus, "{command}: {output}");
     }
-    base_done(&runner).await;
 }

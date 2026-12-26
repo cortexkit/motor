@@ -116,9 +116,7 @@ impl DispatchIndex {
                 .iter()
                 .any(|sibling| Self::overlap(key, paths::sibling(sibling).caller.text()))
                 && workspace_head(inner, queue, now).is_some_and(|head| {
-                    head.id != job.id
-                        && head.weight <= max_weight
-                        && head.order < job.order
+                    head.id != job.id && head.weight <= max_weight && head.order < job.order
                 })
         })
     }

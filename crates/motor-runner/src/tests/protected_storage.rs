@@ -16,12 +16,11 @@ fn prepare_request(run: &Run) -> Prepare {
 }
 
 #[test]
-fn writer_path_exclusion_blocks_run_and_prepare_before_mutation() {
+fn runner_storage_paths_are_refused_for_run_and_prepare_before_mutation() {
     let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let cache = config.sccache_dir();
-    let scratch = config.writer_scratch_dir();
+    let scratch = config.state_dir().join("writer-scratch");
     let runner = Runner::open(config).unwrap();
     let legacy = f.scratch.join("remote/worktrees/.motor-base-e2e-example");
     let container = f.scratch.join("remote/worktrees/container");
@@ -45,7 +44,7 @@ fn writer_path_exclusion_blocks_run_and_prepare_before_mutation() {
     let (ordinary, _) = f.run("true");
     let mut requests = Vec::new();
     // These workspace paths exercise the same admission check for overlap with
-    // writer storage. Symlinks must not conceal the overlap, even when a suffix
+    // runner storage. Symlinks must not conceal the overlap, even when a suffix
     // of the supplied path does not exist yet.
     for path in [
         cache.clone(),
@@ -82,7 +81,7 @@ fn writer_path_exclusion_blocks_run_and_prepare_before_mutation() {
     for request in requests {
         // workspace::validate accepts these absolute workspace/sibling paths,
         // and cwd is within the workspace. Refusal must therefore come from
-        // writer-storage exclusion, not the existing lexical path checks.
+        // the storage check, not the existing lexical path checks.
         workspace::validate(
             &request.workspace_key,
             &request.repository_root,
@@ -102,14 +101,14 @@ fn writer_path_exclusion_blocks_run_and_prepare_before_mutation() {
         }
         let refusal = match runner.admit_prepare(&prepare).unwrap() {
             Err(refusal) => refusal,
-            Ok(_) => panic!("writer path admitted for Prepare"),
+            Ok(_) => panic!("runner storage admitted for Prepare"),
         };
         assert_eq!(refusal.reason, RefusalReason::WorkspaceKeyRejected);
         for error in [
             runner
                 .fetch_prepare(&prepare, f.scratch.path())
                 .unwrap_err(),
-            runner.prepare(&prepare, true).unwrap_err(),
+            runner.prepare(&prepare).unwrap_err(),
         ] {
             assert!(
                 error.to_string().contains("writer-owned storage"),
@@ -130,10 +129,9 @@ fn writer_path_exclusion_blocks_run_and_prepare_before_mutation() {
 }
 
 #[tokio::test]
-async fn writer_path_exclusion_leaves_foreground_workspaces_and_other_instance_names_usable() {
+async fn names_of_other_instances_stay_usable_as_workspaces() {
     let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open(config).unwrap();
     let (mut run, bytes) = f.run("printf foreground");
     run.workspace_key = text(&f.scratch.join("remote/worktrees/.motor-base-main-other")).into();
@@ -143,63 +141,4 @@ async fn writer_path_exclusion_leaves_foreground_workspaces_and_other_instance_n
         terminal(&runner, run.job_id).await.outcome,
         Outcome::Exit { code: 0 }
     );
-    assert!(runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .jobs
-        .values()
-        .all(|job| !job.base));
-}
-
-#[test]
-fn terminal_writer_without_checkout_does_not_fence_its_parent_workspace() {
-    let f = Fixture::new();
-    let runner = Runner::open(f.config()).unwrap();
-    let (mut request, _) = f.run("true");
-    request.cwd = text(&Path::new(&f.key).join("nested/.motor-base-e2e-failed")).into();
-    let mut job = Job::new(request.job_id, Some(request.clone()), runner.now(), 1, 4);
-    job.base = true;
-    job.terminal(Outcome::OutcomeUnknown, runner.now());
-    runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .jobs
-        .insert(job.id, job.clone());
-    assert!(!Path::new(&request.cwd).exists());
-    runner
-        .validate_writer_paths(
-            crate::caller_path::host_str(&f.key),
-            Some(&f.key).map(|p| crate::caller_path::host_str(p)),
-            &[],
-        )
-        .unwrap();
-    job.terminal = None;
-    runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .jobs
-        .insert(job.id, job.clone());
-    assert!(runner
-        .validate_writer_paths(
-            crate::caller_path::host_str(&f.key),
-            Some(crate::caller_path::host_str(&f.key)),
-            &[]
-        )
-        .is_err());
-    job.terminal(Outcome::OutcomeUnknown, runner.now());
-    runner.core.inner.lock().unwrap().jobs.insert(job.id, job);
-    fs::create_dir_all(&request.cwd).unwrap();
-    assert!(runner
-        .validate_writer_paths(
-            crate::caller_path::host_str(&f.key),
-            Some(crate::caller_path::host_str(&f.key)),
-            &[]
-        )
-        .is_err());
 }

@@ -47,9 +47,8 @@ pub(crate) fn stopped_disk(state: &Path, roots: &[(&Path, &Path)]) -> io::Result
 }
 
 /// Repair flags orphaned by older per-job images that erased seal records.
-/// Jobs lack CAP_LINUX_IMMUTABLE, so they cannot set this flag; fills never
-/// seal, and the host only handles an opaque disk image. Only in this mode
-/// can an unrecorded flag be attributed to the runner rather than to another
+/// Jobs lack CAP_LINUX_IMMUTABLE, so they cannot set this flag, and the host
+/// only handles an opaque disk image. Only in this mode can an unrecorded flag be attributed to the runner rather than to another
 /// writer of the checkout filesystem.
 fn orphan_recovery_enabled(config: &Config) -> bool {
     config.per_job && config.tenant_vm && config.isolate_jobs

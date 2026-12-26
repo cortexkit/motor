@@ -84,7 +84,6 @@ async fn return_paths_result_is_sequenced_before_real_terminal_and_durable_on_at
     let t = terminal(&runner, request.job_id).await;
     assert_eq!(t.outcome, Outcome::Exit { code: 23 });
     assert_eq!(t.ran, Some(Ran::Remote));
-    base_done(&runner).await;
     let frames = runner.replay(request.job_id, 0).unwrap();
     let Frame::ReturnResult(result) = &frames[frames.len() - 2] else {
         panic!("missing result: {frames:?}")
@@ -296,7 +295,6 @@ async fn returned_files_report_any_execute_bit_for_plain_and_chunked_jobs() {
             terminal(&runner, request.job_id).await.outcome,
             Outcome::Exit { code: 0 }
         );
-        base_done(&runner).await;
         let frames = runner.replay(request.job_id, 0).unwrap();
         let returned = &frames[frames.len() - 2];
         if chunked {
@@ -336,7 +334,6 @@ async fn return_chunked_430_kb_file_round_trips_through_replay_and_restart() {
     f.submit(&runner, &request, &bytes);
     let t = terminal(&runner, request.job_id).await;
     assert_eq!(t.outcome, Outcome::Exit { code: 3 });
-    base_done(&runner).await;
     let on_disk = fs::read(Path::new(&f.key).join("generated.bin")).unwrap();
     assert_eq!(on_disk.len(), 440_320);
     let frames = runner.replay(request.job_id, 0).unwrap();
@@ -382,7 +379,6 @@ async fn return_chunked_replay_after_one_hour_skips_chunks_and_leaves_a_seq_gap(
     );
     f.submit(&runner, &request, &bytes);
     terminal(&runner, request.job_id).await;
-    base_done(&runner).await;
     let finished = runner.core.inner.lock().unwrap().jobs[&request.job_id]
         .finished_ms
         .unwrap();
@@ -525,7 +521,6 @@ fn return_chunked_cap_above_ten_mib_and_unchunked_above_256_kib_are_refused() {
 fn large_config(f: &Fixture) -> Config {
     let mut config = f.config();
     config.manual_tick = true;
-    config.base_commands.clear();
     config.return_chunked_max_bytes = Some(RETURN_LARGE_MAX_BYTES_CAP);
     config.return_budget_bytes = Some(Config::return_charge(RETURN_LARGE_MAX_BYTES_CAP));
     config.free_space_probe = Arc::new(|_| Ok(u64::MAX));

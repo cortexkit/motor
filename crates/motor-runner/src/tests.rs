@@ -9,7 +9,6 @@ mod tenant_local_vm;
 mod terminal_record;
 use crate::spool::Upload;
 use crate::test_helpers::CanonicalScratchDir as ScratchDir;
-use crate::writer::declaration::Compilers;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use sha2::{Digest, Sha256};
 use std::process::Command;
@@ -33,7 +32,6 @@ impl Runner {
                 .caller_workspace_key
                 .text()
                 .clone(),
-            base: s.base,
             undo: None,
         };
         self.launch(s, prepared, &mut pending)
@@ -62,9 +60,6 @@ fn capture_runner_logs(work: impl FnOnce()) -> String {
 }
 
 #[cfg(target_os = "linux")]
-#[path = "tests/base_publication.rs"]
-mod base_publication;
-#[cfg(target_os = "linux")]
 #[path = "tests/boat_checkout.rs"]
 mod boat_checkout;
 #[path = "tests/boat_disk.rs"]
@@ -84,14 +79,11 @@ mod caller_persistence;
 mod caller_trash;
 #[path = "tests/cancellation.rs"]
 mod cancellation;
-#[path = "tests/cargo_warm.rs"]
-mod cargo_warm;
+#[cfg(target_os = "linux")]
+#[path = "tests/ccache_qualification.rs"]
+mod ccache_qualification;
 #[path = "tests/compatibility.rs"]
 mod compatibility;
-#[path = "tests/declared_fills.rs"]
-mod declared_fills;
-#[path = "tests/dependency_writer.rs"]
-mod dependency_writer;
 #[path = "tests/disk_pressure.rs"]
 mod disk_pressure;
 #[path = "tests/drain_transport.rs"]
@@ -116,8 +108,6 @@ mod held_prerequisites;
 mod isolated_fork_adoption;
 #[path = "tests/jobs_slice.rs"]
 mod jobs_slice;
-#[path = "tests/migration.rs"]
-mod migration;
 #[path = "tests/monitoring.rs"]
 mod monitoring;
 #[path = "tests/nested_workspaces.rs"]
@@ -126,8 +116,8 @@ mod nested_workspaces;
 mod pipestatus;
 #[path = "tests/platform.rs"]
 mod platform_refusal;
-#[path = "tests/publication.rs"]
-mod publication;
+#[path = "tests/protected_storage.rs"]
+mod protected_storage;
 #[path = "tests/qualification_gate.rs"]
 mod qualification_gate;
 #[path = "tests/queue_wait.rs"]
@@ -156,8 +146,6 @@ mod source_seal;
 mod started;
 #[path = "tests/state_lock.rs"]
 mod state_lock;
-#[path = "tests/status_transitions.rs"]
-mod status_transitions;
 #[path = "tests/tip_capability.rs"]
 mod tip_capability;
 #[path = "tests/vcpu.rs"]
@@ -177,10 +165,6 @@ mod workspace_access;
 mod workspace_lifetime;
 #[path = "tests/workspace_snapshots.rs"]
 mod workspace_snapshots;
-#[path = "tests/writer_command_selection.rs"]
-mod writer_command_selection;
-#[path = "tests/writer_storage.rs"]
-mod writer_storage;
 
 fn assert_execution_ended_wire(terminal: &TerminalRecord, ended: bool) {
     let wire = serde_json::to_value(terminal).unwrap();
@@ -220,19 +204,12 @@ pub(super) fn register_runner(runner: &Runner) {
                     .filter(|j| matches!(j.state, JobState::Queued | JobState::Running))
                     .collect();
                 let quiet = live.is_empty()
-                    && inner.writer.is_none()
                     && inner.starting.is_empty()
                     && inner.reserved.is_empty()
                     && inner.preparing.is_empty()
                     && inner.admitting.is_empty()
                     && inner.finalizing.is_empty();
-                #[cfg(target_os = "linux")]
-                let quiet = quiet && inner.cache_fills.is_empty();
-                let cancel = live
-                    .into_iter()
-                    .filter(|j| !j.base || started.elapsed() >= Duration::from_secs(30))
-                    .map(|j| j.id)
-                    .collect::<Vec<_>>();
+                let cancel = live.into_iter().map(|j| j.id).collect::<Vec<_>>();
                 (quiet, cancel)
             };
             if quiet && runner.core.background_deletes.load(Ordering::SeqCst) == 0 {
@@ -248,23 +225,6 @@ pub(super) fn register_runner(runner: &Runner) {
             std::thread::park_timeout(Duration::from_millis(10));
         }
     });
-}
-
-#[cfg(target_os = "linux")]
-fn seed_intent(runner: &Runner, workspace: &Path) -> PathBuf {
-    let path = runner
-        .core
-        .trees
-        .state
-        .join("seed-intents")
-        .join(workspace::name(workspace.to_str().unwrap()));
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(
-        &path,
-        br#"{"staging":".motor-seed-test","directories":null}"#,
-    )
-    .unwrap();
-    path
 }
 
 struct Fixture {
@@ -398,7 +358,6 @@ impl Fixture {
             Some(CpuTopology::new((0..16).map(|cpu| vec![cpu, cpu + 16]).collect()).unwrap());
         c.workspace_roots = vec![self.scratch.join("remote/worktrees")];
         c.owned_workspace_roots = vec![self.scratch.join("remote")];
-        c.base_commands = vec!["printf warm > \"$CARGO_TARGET_DIR/artifact\"".into()];
         let clock = self.clock.clone();
         c.clock = Arc::new(move || clock.load(Ordering::SeqCst));
         // Drive maintenance explicitly at fake-time boundaries; the real-time
@@ -488,7 +447,7 @@ impl Fixture {
     fn submit(&self, runner: &Runner, request: &Run, bytes: &[Vec<u8>]) {
         assert_run_accepted(runner, request);
         let spool = self.spool(runner, request, bytes);
-        runner.fetch_run(request, &spool.directory, true).unwrap();
+        runner.fetch_run(request, &spool.directory).unwrap();
     }
     fn run_worktree(&self, command: &str) -> (Run, Vec<Vec<u8>>) {
         let head = git(&self.main, &["rev-parse", "HEAD"]);
@@ -605,8 +564,8 @@ impl Drop for Fixture {
         }
         let quiet = self.cleanup.finish();
         if quiet {
-            // A stuck fill must keep its input paths; deleting them would turn
-            // a teardown failure into another failing, orphaned writer unit.
+            // A stuck job must keep its input paths; deleting them would turn
+            // a teardown failure into another failing, orphaned unit.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.scratch) };
         } else if !std::thread::panicking() {
             panic!("fixture runner did not quiesce before scratch cleanup");
@@ -840,8 +799,8 @@ fn runner_diagnostics(runner: &Runner) -> String {
         return format!("{config}; runner state lock unavailable");
     };
     let jobs: Vec<_> = inner.jobs.values().map(|job| {
-        format!("id={} base={} state={:?} key={} cwd={:?} process={:?} started_ms={:?} monitoring_error={:?} terminal={:?}",
-            job.id, job.base, job.state, job.key(), job.request.as_ref().map(|r| &r.cwd), job.process, job.started_ms, job.monitoring_error, job.terminal)
+        format!("id={} state={:?} key={} cwd={:?} process={:?} started_ms={:?} monitoring_error={:?} terminal={:?}",
+            job.id, job.state, job.key(), job.request.as_ref().map(|r| &r.cwd), job.process, job.started_ms, job.monitoring_error, job.terminal)
     }).collect();
     format!(
         "{config}; jobs={jobs:#?}; starting={:?}; finalizing={:?}; reserved={:?}; dropping={:?}",
@@ -915,28 +874,6 @@ async fn terminal(runner: &Runner, id: Uuid) -> TerminalRecord {
         .clone()
         .unwrap()
 }
-async fn base_done(runner: &Runner) {
-    until_with_diagnostics(
-        || {
-            !runner
-                .core
-                .inner
-                .lock()
-                .unwrap()
-                .jobs
-                .values()
-                .any(|j| j.base && j.terminal.is_none())
-        },
-        || {
-            format!(
-                "waiting for background fills; {}",
-                runner_diagnostics(runner)
-            )
-        },
-    )
-    .await;
-}
-
 #[test]
 fn runner_full_counts_64_awaiting_uploads_and_tombstone_is_durable() {
     let f = Fixture::new();
@@ -1202,9 +1139,6 @@ async fn drain_waits_for_a_job_still_preparing() {
     let f = Fixture::new();
     let hold = Hold::new("materialize");
     let mut config = f.config();
-    // A cache fill can start before the foreground job and consume this
-    // one-shot hold. Only the job whose drain behavior we assert may reach it.
-    config.disable_warm_builds = true;
     config.long_work = Some(hold.hook());
     let runner = Runner::open(config).unwrap();
     let _release = Release(hold.clone());
@@ -1517,12 +1451,9 @@ fn surviving_unit_child() {
     config.owned_workspace_roots = vec![root.clone()];
     config.free_space_floor_bytes = 0;
     config.isolate_jobs = true;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     runner.accept(request.clone()).unwrap();
-    runner
-        .fetch_run(&request, &root.join("bundles"), true)
-        .unwrap();
+    runner.fetch_run(&request, &root.join("bundles")).unwrap();
     let started = Instant::now();
     while !Path::new(&request.workspace_key).join("marker").exists() {
         let inner = runner.core.inner.lock().unwrap();
@@ -1580,7 +1511,6 @@ async fn isolated_restart_reattaches_surviving_unit_and_replays_output() {
     assert_eq!(platform::unit_alive(old.process).unwrap(), Some(true));
     let mut config = f.config();
     config.isolate_jobs = true;
-    config.disable_warm_builds = true;
     let runner = reopen(config);
     let recovered = runner.job_status(request.job_id).unwrap();
     assert_eq!(recovered.state, "running");
@@ -1642,7 +1572,6 @@ async fn retention_uses_terminal_and_mint_time_and_expiry_never_reruns() {
         terminal(&runner, r.job_id).await.outcome,
         Outcome::Exit { code: 0 }
     );
-    base_done(&runner).await;
     let finish = runner.core.inner.lock().unwrap().jobs[&r.job_id]
         .finished_ms
         .unwrap()
@@ -1761,7 +1690,6 @@ async fn inline_run_preserves_paths_targets_siblings_env_and_changes() {
         fs::canonicalize(Path::new(&f.key).parent().unwrap().join("commons")).unwrap(),
         fs::canonicalize(&f.canonical).unwrap()
     );
-    base_done(&runner).await;
     let (mut second, bytes) = f.run("test ! -e extra && test -e target/own && cat source");
     second.workspace_key = f
         .scratch
@@ -1967,7 +1895,6 @@ async fn hash_mismatch_and_materialization_failure_never_start() {
     assert!(detail.contains(&computed), "{detail}");
     assert!(detail.contains("unavailable"), "{detail}");
     assert!(!Path::new(&f.key).join("marker").exists());
-    base_done(&runner).await;
     drop(runner);
     let mut c = f.config();
     c.fail_materialize = true;
@@ -2196,7 +2123,6 @@ async fn two_bundle_wire_spools_before_any_fetch_and_verified_detach_runs() {
         fs::read_to_string(Path::new(&f.key).join("marker")).unwrap(),
         "once\n"
     );
-    base_done(&runner).await;
     server.abort();
 }
 
@@ -2466,7 +2392,6 @@ async fn randomized_prepare_transcript_and_have_only_advertise_held_commits() {
         commits: vec![r.snapshot_commit.clone(), "0".repeat(40)],
     }]);
     assert_eq!(held[0].commits, vec![r.snapshot_commit]);
-    base_done(&runner).await;
     assert_eq!(fs::read_dir(&runner.core.trees.mirrors).unwrap().count(), 2);
     server.abort();
 }
@@ -2503,7 +2428,6 @@ async fn warm(f: &Fixture, runner: &Runner) {
         "warmup job failed: {result:?}; {}",
         runner_diagnostics(runner)
     );
-    base_done(runner).await;
 }
 
 #[tokio::test]
@@ -3289,51 +3213,6 @@ async fn conflicting_sibling_snapshots_serialize_and_stay_immutable() {
 }
 
 #[tokio::test]
-async fn writer_failure_keeps_success_status_without_publishing_target_generations() {
-    let f = Fixture::new();
-    let release = f.scratch.join("release");
-    let mut config = f.config();
-    config.base_commands = vec![format!("if grep -q fail source; then while test ! -e '{}'; do sleep .02; done; exit 1; fi; printf warm > \"$CARGO_TARGET_DIR/artifact\"", release.display())];
-    let runner = Runner::open(config).unwrap();
-    warm(&f, &runner).await;
-    let first = runner.status().repositories[0].clone();
-    fs::write(f.main.join("Cargo.toml"), "[workspace]\nmembers=[]\n").unwrap();
-    commit(&f.main, "fail\n");
-    let (r, bytes) = f.run("true");
-    f.submit(&runner, &r, &bytes);
-    terminal(&runner, r.job_id).await;
-    until(|| {
-        runner
-            .status()
-            .running_jobs
-            .iter()
-            .any(|j| j.workspace_key.starts_with("base:"))
-    })
-    .await;
-    let building = runner.status().repositories[0].clone();
-    assert_eq!(building.published_commit, first.published_commit);
-    assert_eq!(building.last_rebuild_result, Some(RebuildResult::Building));
-    let mut during = prepare_for(&r);
-    during.workspace_key = text(&f.scratch.join("remote/worktrees/during")).into();
-    runner.prepare(&during, true).unwrap();
-    assert!(!Path::new(&during.workspace_key)
-        .join("target/artifact")
-        .exists());
-    fs::write(release, "").unwrap();
-    base_done(&runner).await;
-    let failed = runner.status().repositories[0].clone();
-    assert_eq!(failed.published_commit, first.published_commit);
-    assert_eq!(failed.last_rebuild_result, Some(RebuildResult::Failed));
-    assert!(!runner.config().state_dir().join("generations").exists());
-    assert_eq!(
-        fs::read_dir(runner.config().writer_scratch_dir())
-            .unwrap()
-            .count(),
-        0
-    );
-}
-
-#[tokio::test]
 async fn queued_withdraw_is_atomic_and_running_withdraw_reports_started() {
     let f = Fixture::new();
     let mut config = f.config();
@@ -3400,14 +3279,10 @@ fn launch_gate_child() {
     let mut c = Config::new(path.join("state"), "e2e");
     c.owned_workspace_roots = vec![path.clone()];
     c.free_space_floor_bytes = 0;
-    c.base_commands = vec!["true".into()];
-    // The crash must come at this job's gate. A cache fill queued with it
-    // would start first and reach the gate hook instead.
-    c.disable_warm_builds = true;
     c.before_gate = Some(Arc::new(|| unsafe { libc::_exit(86) }));
     let runner = Runner::open(c).unwrap();
     runner.accept(r.clone()).unwrap();
-    runner.fetch_run(&r, &path.join("bundles"), true).unwrap();
+    runner.fetch_run(&r, &path.join("bundles")).unwrap();
     std::thread::park_timeout(Duration::from_secs(10));
     panic!("launch hook not reached");
 }
@@ -3439,17 +3314,12 @@ async fn crash_before_gate_byte_runs_nothing_and_startup_loses_the_record() {
     // The gated child briefly inherits the daemon lock until EOF makes it exit.
     // Reopen only after that descriptor is closed, rather than racing its exit.
     let runner = reopen(f.config());
-    base_done(&runner).await;
     assert_eq!(
         terminal(&runner, r.job_id).await.outcome,
         Outcome::OutcomeUnknown
     );
-    // Restart may request a new trusted fill, but cannot replay foreground work.
-    assert!(runner
-        .status()
-        .running_jobs
-        .iter()
-        .all(|j| j.workspace_key.starts_with("base:")));
+    // A restart never replays a job.
+    assert!(runner.status().running_jobs.is_empty());
     assert!(runner
         .core
         .inner
@@ -3457,7 +3327,7 @@ async fn crash_before_gate_byte_runs_nothing_and_startup_loses_the_record() {
         .unwrap()
         .jobs
         .values()
-        .all(|j| j.base || !j.pending()));
+        .all(|j| !j.pending()));
     let (r, bytes) = f.run("echo once >> marker");
     f.submit(&runner, &r, &bytes);
     assert_eq!(
@@ -3468,7 +3338,6 @@ async fn crash_before_gate_byte_runs_nothing_and_startup_loses_the_record() {
         fs::read_to_string(Path::new(&f.key).join("marker")).unwrap(),
         "once\n"
     );
-    base_done(&runner).await;
 }
 
 #[tokio::test]
@@ -3565,15 +3434,7 @@ cat "$TMPDIR/serve-write-probe"
         output,
         "shell:/motor-home/tmp:/motor-home:y\nTMPDIR=/motor-home/tmp\ndefaults:/motor-home/tmp:/motor-home\nassigned:job-shell:job-shell\n/motor-home/tmp\n/motor-home/tmp\n/motor-home/tmp\nscratch write\n"
     );
-    base_done(&runner).await;
     server.abort();
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires motor-cache, motor-job, sccache 0.20.0, sudo, ACLs and systemd"]
-async fn isolated_dependency_writer_fills_normal_dev_and_host_graphs_from_tip_only() {
-    dependency_writer::isolated_graph_fixture().await;
 }
 
 #[cfg(target_os = "linux")]
@@ -3626,7 +3487,6 @@ async fn isolated_wrapper_never_compiles_uploaded_supervisor_as_daemon() {
         String::from_utf8_lossy(&output)
     );
     assert!(!String::from_utf8_lossy(&output).contains("runner-secret-must-not-be-embedded"));
-    base_done(&runner).await;
 }
 
 // Process-group signalling is deliberately a Linux-only production primitive.
@@ -3838,7 +3698,7 @@ fn upload_and_fetch(runner: &Runner, request: &Run, bytes: &[Vec<u8>]) {
             })
             .unwrap();
     }
-    runner.fetch_run(request, &upload.directory, true).unwrap();
+    runner.fetch_run(request, &upload.directory).unwrap();
 }
 
 /// A job accepted by an idle runner must start promptly while workspace removal,
@@ -3885,7 +3745,7 @@ async fn idle_runner_starts_an_accepted_job_while_long_work_is_in_flight() {
                 };
                 let r = runner.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _ = r.prepare(&prepare, true);
+                    let _ = r.prepare(&prepare);
                 })
             }
             // "start" holds the other job's workspace setup, "fetch" its
@@ -3941,131 +3801,10 @@ async fn idle_runner_starts_an_accepted_job_while_long_work_is_in_flight() {
             terminal(&runner, id).await.outcome,
             Outcome::Exit { code: 0 }
         );
-        base_done(&runner).await;
     }
     assert!(
         stalled.is_empty(),
         "an idle runner's accepted job waited behind: {stalled:?}"
-    );
-}
-
-/// Write `Cargo.toml` with `body` into the fixture's main repository and
-/// commit it, returning the new commit.
-fn declare(f: &Fixture, body: &str) -> String {
-    fs::write(f.main.join("Cargo.toml"), body).unwrap();
-    commit(&f.main, body).0
-}
-
-#[tokio::test]
-async fn disabled_warm_builds_still_dispatch_accepted_jobs() {
-    let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
-    let runner = Runner::open(config).unwrap();
-    let (request, bytes) = f.run("true");
-    f.submit(&runner, &request, &bytes);
-    assert_eq!(
-        terminal(&runner, request.job_id).await.outcome,
-        Outcome::Exit { code: 0 }
-    );
-    let inner = runner.core.inner.lock().unwrap();
-    assert!(inner.jobs[&request.job_id].started.is_some());
-    assert!(
-        inner.jobs.values().all(|job| !job.base),
-        "foreground-only fixtures must not queue warm jobs"
-    );
-    assert!(!runner.is_draining());
-}
-
-fn base_commands(runner: &Runner) -> Vec<String> {
-    runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .jobs
-        .values()
-        .filter(|j| j.base)
-        .map(|j| j.request.as_ref().unwrap().command.clone())
-        .collect()
-}
-
-/// With no runner-wide override the warm build runs the command the warmed
-/// repository declares, never one repository's hardcoded package selection.
-#[tokio::test]
-async fn warm_build_runs_the_repositorys_own_command() {
-    let f = Fixture::new();
-    declare(
-        &f,
-        "[workspace]\n[workspace.metadata.motor]\nwarm-commands = [\"printf declared > \\\"$CARGO_TARGET_DIR/artifact\\\"\"]\n",
-    );
-    let mut config = f.config();
-    config.base_commands.clear();
-    let runner = Runner::open(config).unwrap();
-    warm(&f, &runner).await;
-    assert_eq!(
-        base_commands(&runner),
-        vec![cargo_warm::with_clippy(
-            "printf declared > \"$CARGO_TARGET_DIR/artifact\""
-        )]
-    );
-    let status = runner.status();
-    assert_eq!(
-        status.repositories[0].last_rebuild_result,
-        Some(RebuildResult::Ok)
-    );
-    assert!(
-        runner.core.inner.lock().unwrap().catalog.repositories[&f.root]
-            .filled_descriptor
-            .is_some()
-    );
-    assert!(!runner.config().state_dir().join("generations").exists());
-}
-
-/// A failed warm build is the warm build's own result: a real job on the same
-/// commit still runs, and the failure only suppresses retrying the same
-/// command. Once the warm command changes (a runner deployed with a better
-/// derivation, or an operator override) the commit is warmed again.
-#[tokio::test]
-async fn failed_warm_build_does_not_fail_the_commit_for_jobs_or_other_commands() {
-    let f = Fixture::new();
-    let mut config = f.config();
-    config.base_commands = vec!["exit 101".into()];
-    let runner = Runner::open(config.clone()).unwrap();
-    warm(&f, &runner).await;
-    let tip = git(&f.main, &["rev-parse", "HEAD"]);
-    let status = runner.status();
-    assert_eq!(
-        status.repositories[0].last_rebuild_result,
-        Some(RebuildResult::Failed)
-    );
-    assert_eq!(status.repositories[0].published_commit, None);
-    let (job, bytes) = f.run("echo real");
-    f.submit(&runner, &job, &bytes);
-    let record = terminal(&runner, job.job_id).await;
-    assert_eq!(record.outcome, Outcome::Exit { code: 0 });
-    assert_eq!(record.ran, Some(Ran::Remote));
-    base_done(&runner).await;
-    assert_eq!(
-        base_commands(&runner).len(),
-        1,
-        "the same command is not retried for the same commit"
-    );
-    drop(runner);
-    config.base_commands = vec!["printf warm > \"$CARGO_TARGET_DIR/artifact\"".into()];
-    let runner = reopen(config);
-    let (job, bytes) = f.run("true");
-    f.submit(&runner, &job, &bytes);
-    assert_eq!(
-        terminal(&runner, job.job_id).await.outcome,
-        Outcome::Exit { code: 0 }
-    );
-    base_done(&runner).await;
-    let status = runner.status();
-    assert_eq!(status.repositories[0].published_commit, Some(tip));
-    assert_eq!(
-        status.repositories[0].last_rebuild_result,
-        Some(RebuildResult::Ok)
     );
 }
 
@@ -4127,7 +3866,6 @@ async fn repeated_transfers_keep_one_object_store_per_mirror() {
             Outcome::Exit { code: 0 }
         );
     }
-    base_done(&runner).await;
     let settled = tokio::task::spawn_blocking({
         let mirror = mirror.clone();
         move || poll(Duration::from_secs(15), || workspace::packs(&mirror) <= 3)
@@ -4151,9 +3889,8 @@ async fn repeated_transfers_keep_one_object_store_per_mirror() {
 
 // Reservations: a prepare or a job setup works on a workspace without the
 // state lock held. Every reader of that reservation (retention, drop,
-// prepare, the scheduler, sibling and weight checks, ref pruning and warm
-// workspace reservations) must treat the setup as in progress. Each test below holds
-// one setup open, exercises one reader, then lets the setup finish.
+// prepare, the scheduler, sibling and weight checks and ref pruning) must
+// treat the setup as in progress. Each test below holds one setup open, exercises one reader, then lets the setup finish.
 
 fn held_runner(f: &Fixture) -> (Runner, Arc<Hold>, Release) {
     let hold = Hold::new("materialize");
@@ -4187,7 +3924,7 @@ fn prepare_for(run: &Run) -> Prepare {
 fn spawn_prepare(runner: &Runner, prepare: &Prepare) -> tokio::task::JoinHandle<io::Result<()>> {
     let runner = runner.clone();
     let prepare = prepare.clone();
-    tokio::task::spawn_blocking(move || runner.prepare(&prepare, true))
+    tokio::task::spawn_blocking(move || runner.prepare(&prepare))
 }
 async fn reached(hold: &Hold) {
     until(|| hold.reached.load(Ordering::SeqCst)).await;
@@ -4258,7 +3995,6 @@ async fn retention_sweep_spares_a_workspace_being_set_up() {
         let record = terminal(&runner, job.job_id).await;
         assert_eq!(record.outcome, Outcome::Exit { code: 0 }, "{setup}");
         assert_eq!(record.ran, Some(Ran::Remote), "{setup}");
-        base_done(&runner).await;
     }
 }
 
@@ -4445,88 +4181,6 @@ async fn ref_pruning_keeps_the_snapshot_of_a_prepare_in_flight() {
     );
     hold.release();
     preparing.await.unwrap().unwrap();
-    base_done(&runner).await;
-}
-
-/// Cache eviction and writer setup reserve the same fence under the state lock.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cache_fence_protects_writer_setup_and_queues_writers_during_eviction() {
-    let f = Fixture::new();
-    let hold = Hold::new("materialize");
-    let _release = Release(hold.clone());
-    let pressure = Arc::new(AtomicBool::new(false));
-    let mut config = f.config();
-    config.long_work = Some(hold.hook());
-    config.free_space_floor_bytes = 100;
-    let pressured = pressure.clone();
-    let fleet = config.sccache_dir();
-    let entry = fleet.join("entry");
-    let probe_entry = entry.clone();
-    config.free_space_probe = Arc::new(move |_| {
-        Ok(
-            if pressured.load(Ordering::SeqCst) && probe_entry.exists() {
-                10
-            } else {
-                300
-            },
-        )
-    });
-    let runner = Runner::open(config).unwrap();
-    warm(&f, &runner).await;
-    fs::create_dir_all(&fleet).unwrap();
-    fs::write(&entry, "cached").unwrap();
-    fs::write(f.main.join("Cargo.toml"), "[workspace]\nmembers=[]\n").unwrap();
-    commit(&f.main, "new descriptor\n");
-    let (r, bytes) = f.run("true");
-    let upload = f.spool(&runner, &r, &bytes);
-    let mut prepare = prepare_for(&r);
-    prepare.bundles = r.bundles.clone();
-    runner.fetch_prepare(&prepare, &upload.directory).unwrap();
-    {
-        let mut inner = runner.core.inner.lock().unwrap();
-        inner.evicting_caches.insert(fleet.clone());
-        runner
-            .queue_base(&mut inner, &f.root, &r.integration_tip, &f.key, &[], &[])
-            .unwrap();
-    }
-    settle().await;
-    assert!(runner.core.inner.lock().unwrap().writer.is_none());
-    {
-        let inner = runner.core.inner.lock().unwrap();
-        let queued = inner
-            .jobs
-            .values()
-            .find(|j| {
-                j.base
-                    && j.request
-                        .as_ref()
-                        .is_some_and(|r| r.integration_tip == prepare.integration_tip)
-            })
-            .unwrap();
-        assert!(
-            queued.setup_ms.is_none(),
-            "writer started while eviction owned the fence"
-        );
-    }
-    hold.arm();
-    runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .evicting_caches
-        .remove(&fleet);
-    reached(&hold).await;
-    assert!(runner.core.inner.lock().unwrap().writer.is_some());
-    pressure.store(true, Ordering::SeqCst);
-    assert!(runner.ensure_disk_space().unwrap().is_some());
-    assert_eq!(fs::read_to_string(&entry).unwrap(), "cached");
-    hold.release();
-    base_done(&runner).await;
-    assert!(runner.core.inner.lock().unwrap().writer.is_none());
-    assert!(runner.ensure_disk_space().unwrap().is_none());
-    assert!(fleet.is_dir());
-    assert!(!entry.exists());
 }
 
 /// Exercises the real daemon over its wire protocol, with no change to the
@@ -4587,9 +4241,6 @@ async fn live_isolated_runner_wire_smoke() {
 #[cfg(target_os = "linux")]
 #[path = "tests/isolated_caller_roots.rs"]
 mod isolated_caller_roots;
-#[cfg(target_os = "linux")]
-#[path = "tests/isolated_seed.rs"]
-mod isolated_seed;
 #[cfg(target_os = "linux")]
 #[path = "tests/isolated_shm.rs"]
 mod isolated_shm;
@@ -4815,7 +4466,7 @@ async fn upload_fetch_and_setup_do_not_spend_queue_wait_budget() {
         .unwrap()
         .dropping
         .insert(request.workspace_key.clone());
-    runner.fetch_run(&request, &upload.directory, true).unwrap();
+    runner.fetch_run(&request, &upload.directory).unwrap();
     assert_eq!(progress.elapsed_ms(), Some(0));
     assert_eq!(
         runner.job_status(request.job_id).unwrap().queue_wait_ms,
@@ -5544,7 +5195,7 @@ impl Backend for RecordingBackend {
         job: &Job,
     ) -> io::Result<Option<Vec<String>>> {
         self.0.lock().unwrap().push((job.id, "collect_changes"));
-        Ok((!job.base).then(|| vec!["backend-collected".into()]))
+        Ok(Some(vec!["backend-collected".into()]))
     }
     fn reconcile(&self, config: &Config, interrupted: &[Job]) -> io::Result<Vec<Uuid>> {
         for job in interrupted {
@@ -5615,7 +5266,6 @@ async fn engine_routes_all_five_operations_through_the_backend() {
         operations,
         ["materialize", "launch", "cancel", "collect_changes"]
     );
-    base_done(&runner).await;
 }
 
 #[test]
@@ -5726,7 +5376,6 @@ fn setup_refusal_detail_is_bounded_redacted_and_not_part_of_the_reason() {
                 memory_mib: None,
                 cpus: vec![1, 17],
                 request: request.clone(),
-                base: false,
                 recorded: BTreeMap::new(),
                 snapshots: None,
                 #[cfg(target_os = "linux")]
@@ -5752,1165 +5401,4 @@ fn setup_refusal_detail_is_bounded_redacted_and_not_part_of_the_reason() {
     assert!(!serde_json::to_string(&terminal).unwrap().contains(secret));
     assert_eq!(terminal.ran, Some(Ran::None));
     assert_eq!(terminal.retry_after_ms(), None);
-}
-
-#[cfg(target_os = "linux")]
-mod seeding {
-    use super::*;
-    use crate::backend::{Backend, HostBackend};
-    use std::os::unix::fs::MetadataExt;
-
-    #[test]
-    fn disabled_fallback_sibling_and_fill_plans_never_start_a_seed() {
-        let f = Fixture::new();
-        let mut config = f.config();
-        config.manual_tick = true;
-        let runner = Runner::open(config.clone()).unwrap();
-        let (request, _) = f.run("true");
-        let siblings = request.siblings.clone();
-        let mut setup = Setup {
-            cache_write_account: None,
-            id: request.job_id,
-            request,
-            cpus: vec![0],
-            memory_mib: None,
-            base: false,
-            recorded: BTreeMap::new(),
-            snapshots: None,
-            #[cfg(target_os = "linux")]
-            previous_snapshot: None,
-        };
-        config.isolate_jobs = true;
-        config.account_subject = Some("acct:00000000000000000000000000".into());
-        for case in ["disabled", "fallback", "siblings", "fill"] {
-            let mut config = config.clone();
-            setup.request.siblings = if matches!(case, "fallback" | "siblings") {
-                siblings.clone()
-            } else {
-                vec![]
-            };
-            if case != "disabled" {
-                config.fixed_path_repositories = vec![f.root.clone()];
-            }
-            if case == "fallback" {
-                setup.request.siblings[0].canonical_path = Path::new("/different")
-                    .join(Path::new(&f.root).file_name().unwrap())
-                    .to_string_lossy()
-                    .into_owned();
-            }
-            setup.base = case == "fill";
-            let fixed = paths::fixed_paths(&config, &setup.request).ok().flatten();
-            if matches!(case, "disabled" | "fallback") {
-                assert!(fixed.is_none());
-            }
-            assert!(
-                !crate::seed::seed(
-                    &config,
-                    &runner.core.trees,
-                    &setup,
-                    fixed.as_ref(),
-                    &BTreeMap::new()
-                )
-                .unwrap(),
-                "{case}"
-            );
-        }
-        assert!(!config.state_dir().join("seed-intents").exists());
-    }
-
-    #[test]
-    fn setup_settles_swapped_seed_before_populate_and_tree_verification() {
-        let f = Fixture::new();
-        let mut config = f.config();
-        config.manual_tick = true;
-        let runner = Runner::open(config.clone()).unwrap();
-        let (request, bytes) = f.run("true");
-        f.submit(&runner, &request, &bytes);
-        let setup = Setup {
-            cache_write_account: None,
-            id: request.job_id,
-            request,
-            cpus: vec![0],
-            memory_mib: None,
-            base: false,
-            recorded: BTreeMap::new(),
-            snapshots: None,
-            #[cfg(target_os = "linux")]
-            previous_snapshot: None,
-        };
-        HostBackend
-            .materialize(&config, &runner.core.trees, &setup)
-            .unwrap();
-        let request = &setup.request;
-        let workspace = Path::new(&request.workspace_key);
-        fs::create_dir_all(workspace.join("target")).unwrap();
-        fs::write(workspace.join("target/partial-artifact"), "partial clone").unwrap();
-        fs::create_dir(workspace.join(".motor-seed-recovery")).unwrap();
-        let identity = |path: &Path| {
-            let stat = fs::metadata(path).unwrap();
-            serde_json::json!({ "device": stat.dev(), "inode": stat.ino() })
-        };
-        let intents = config.state_dir().join("seed-intents");
-        fs::create_dir_all(&intents).unwrap();
-        let intent = intents.join(workspace::name(&request.workspace_key));
-        fs::write(&intent, serde_json::to_vec(&serde_json::json!({
-            "staging": ".motor-seed-recovery",
-            "directories": [identity(&workspace.join("target")), identity(&workspace.join(".motor-seed-recovery"))],
-        })).unwrap()).unwrap();
-        let prepared = HostBackend
-            .materialize(&config, &runner.core.trees, &setup)
-            .unwrap();
-        assert!(fs::read_dir(&prepared.target).unwrap().next().is_none());
-        assert!(!intent.exists());
-        assert!(!prepared
-            .target
-            .parent()
-            .unwrap()
-            .join(".motor-seed-recovery")
-            .exists());
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod base_disk {
-    use super::*;
-    use crate::build_base::{self, CompatibleInputs, Record, Timestamp, ToolchainIdentity};
-    use crate::storage;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::thread;
-
-    fn config(f: &Fixture) -> Config {
-        let mut c = f.config();
-        c.manual_tick = true;
-        c.free_space_floor_bytes = 100;
-        c.free_space_eviction_bytes = Some(200);
-        c
-    }
-
-    fn record(fill_seconds: i64) -> Record {
-        Record {
-            format: 1,
-            commit: "commit".into(),
-            tree: "tree".into(),
-            inputs: CompatibleInputs {
-                toolchain: ToolchainIdentity {
-                    rustc_verbose: "rustc fixture".into(),
-                    rust_toolchain: None,
-                    rust_toolchain_toml: None,
-                    wrapper: None,
-                },
-                environment: "environment".into(),
-            },
-            fixed_path: "/w/account/repo/main".into(),
-            fill_start: Timestamp {
-                seconds: fill_seconds,
-                nanos: 0,
-            },
-            newest_mtime: Timestamp {
-                seconds: fill_seconds,
-                nanos: 0,
-            },
-        }
-    }
-
-    fn publish(state: &Path, repository: &str, fill_seconds: i64) -> PathBuf {
-        let staging = build_base::staging(state, repository, Uuid::now_v7());
-        fs::create_dir_all(staging.join("target/debug/incremental/unit")).unwrap();
-        fs::write(
-            staging.join("target/debug/incremental/unit/state.bin"),
-            [7; 8192],
-        )
-        .unwrap();
-        fs::create_dir_all(staging.join("target/debug/deps")).unwrap();
-        fs::write(
-            staging.join("target/debug/deps/libfoo-0123456789abcdef.rlib"),
-            [8; 8192],
-        )
-        .unwrap();
-        build_base::publish_record(&staging, &record(fill_seconds)).unwrap();
-        staging.parent().unwrap().to_path_buf()
-    }
-
-    fn usage(store: &Path, last_used_ms: u64) {
-        let stat = fs::metadata(store.join("current")).unwrap();
-        fs::write(
-            store.join("usage.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "generation": [stat.dev(), stat.ino()], "last_used_ms": last_used_ms
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
-
-    fn workspace(runner: &Runner, path: &Path) {
-        fs::create_dir_all(path.join("target")).unwrap();
-        fs::write(path.join("target/artifact"), [1; 8192]).unwrap();
-        runner.core.inner.lock().unwrap().catalog.workspaces.insert(
-            text(path).into(),
-            storage::Workspace {
-                used_ms: 1,
-                ..Default::default()
-            },
-        );
-    }
-
-    #[test]
-    fn fourth_pass_evicts_oldest_base_after_workspaces_and_staging_before_refusal() {
-        let f = Fixture::new();
-        let mut c = config(&f);
-        let state = c.state_dir();
-        let oldest = publish(&state, "oldest", 1);
-        let newer = publish(&state, "newer", 2);
-        let leased = publish(&state, "leased", 0);
-        usage(&oldest, 1000);
-        usage(&newer, 2000);
-        let pin = build_base::pin_current(&leased).unwrap();
-        let idle = f.scratch.join("remote/worktrees/idle");
-        let spool = state.join("spools").join(Uuid::now_v7().to_string());
-        fs::create_dir_all(&spool).unwrap();
-        fs::write(spool.join("upload"), [2; 8192]).unwrap();
-        let pressure = Arc::new(AtomicBool::new(false));
-        let active = pressure.clone();
-        let (base_probe, workspace_probe, spool_probe) =
-            (oldest.clone(), idle.clone(), spool.clone());
-        c.free_space_probe = Arc::new(move |_| {
-            if !active.load(Ordering::SeqCst) {
-                return Ok(200);
-            }
-            if !base_probe.join("current").exists() {
-                assert!(
-                    !workspace_probe.exists() && !spool_probe.exists(),
-                    "base evicted before the whole-workspace/staging pass"
-                );
-                Ok(200)
-            } else {
-                Ok(0)
-            }
-        });
-        let runner = Runner::open(c).unwrap();
-        workspace(&runner, &idle);
-        pressure.store(true, Ordering::SeqCst);
-        assert!(
-            runner.ensure_disk_space().unwrap().is_none(),
-            "base eviction must prevent runner_disk_full"
-        );
-        assert!(!oldest.join("current").exists());
-        assert!(newer.join("current").exists() && leased.join("current").exists());
-        assert_eq!(
-            fs::read(format!(
-                "/proc/self/fd/{}/target/debug/incremental/unit/state.bin",
-                std::os::fd::AsRawFd::as_raw_fd(&pin.directory)
-            ))
-            .unwrap(),
-            [7; 8192]
-        );
-        assert!(runner
-            .runner_status()
-            .disk
-            .unwrap()
-            .last_eviction
-            .unwrap()
-            .path
-            .ends_with("current"));
-    }
-
-    #[test]
-    fn seed_pin_racing_eviction_keeps_current_and_allows_cold_fallback_after_release() {
-        let f = Fixture::new();
-        let mut c = config(&f);
-        let state = c.state_dir();
-        let store = publish(&state, "race", 1);
-        let selected = build_base::eviction_candidates(&state).unwrap().remove(0);
-        let pressure = Arc::new(AtomicBool::new(false));
-        let active = pressure.clone();
-        let probe = store.join("current");
-        c.free_space_probe = Arc::new(move |_| {
-            Ok(if active.load(Ordering::SeqCst) && probe.exists() {
-                0
-            } else {
-                200
-            })
-        });
-        let runner = Runner::open(c).unwrap();
-        let pinned = Arc::new(std::sync::Barrier::new(2));
-        let release = Arc::new(std::sync::Barrier::new(2));
-        let (thread_store, ready, done) = (store.clone(), pinned.clone(), release.clone());
-        let seed = thread::spawn(move || {
-            let pin = build_base::pin_current(&thread_store).unwrap();
-            ready.wait();
-            done.wait();
-            assert!(pin.directory.metadata().unwrap().is_dir());
-            assert_eq!(
-                fs::read(thread_store.join("current/target/debug/incremental/unit/state.bin"))
-                    .unwrap(),
-                [7; 8192]
-            );
-        });
-        pinned.wait();
-        pressure.store(true, Ordering::SeqCst);
-        assert!(build_base::claim_eviction(&selected).unwrap().is_none());
-        assert!(runner.ensure_disk_space().unwrap().is_some());
-        assert!(store.join("current").exists());
-        release.wait();
-        seed.join().unwrap();
-        assert!(runner.ensure_disk_space().unwrap().is_none());
-        assert!(!store.join("current").exists());
-        // The seed path treats a missing current as a cache miss, not an error.
-        assert_eq!(
-            build_base::pin_current(&store).err().unwrap().kind(),
-            io::ErrorKind::NotFound
-        );
-    }
-
-    #[test]
-    fn usage_missing_or_damaged_falls_back_to_fill_start_and_pin_repairs_it() {
-        let f = Fixture::new();
-        let state = f.config().state_dir();
-        let missing = publish(&state, "missing", 1);
-        let damaged = publish(&state, "damaged", 2);
-        let known = publish(&state, "known", 0);
-        fs::remove_file(missing.join("usage.json")).unwrap();
-        fs::write(damaged.join("usage.json"), "not json").unwrap();
-        usage(&known, 3000);
-        let expected = vec![missing.clone(), damaged.clone(), known.clone()];
-        let candidates = build_base::eviction_candidates(&state).unwrap();
-        assert_eq!(
-            candidates
-                .iter()
-                .map(|c| c.store.clone())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            candidates
-                .iter()
-                .map(|c| c.last_used_ms)
-                .collect::<Vec<_>>(),
-            [1000, 2000, 3000]
-        );
-        for store in [&missing, &damaged] {
-            let before = fs::read(store.join("current/base.json")).unwrap();
-            drop(build_base::pin_current(store).unwrap());
-            let repaired: serde_json::Value =
-                serde_json::from_slice(&fs::read(store.join("usage.json")).unwrap()).unwrap();
-            assert!(repaired["last_used_ms"].as_u64().unwrap() > 3000);
-            assert_eq!(
-                fs::metadata(store.join("usage.json")).unwrap().mode() & 0o777,
-                0o600
-            );
-            assert_eq!(fs::read(store.join("current/base.json")).unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn usage_unsafe_mode_or_symlink_is_not_trusted_and_never_breaks_pin() {
-        let f = Fixture::new();
-        let state = f.config().state_dir();
-        let store = publish(&state, "unsafe-usage", 7);
-        let path = store.join("usage.json");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
-        assert_eq!(
-            build_base::eviction_candidates(&state).unwrap()[0].last_used_ms,
-            7000
-        );
-        drop(build_base::pin_current(&store).unwrap());
-        let outside = f.scratch.join("outside-usage");
-        fs::write(&outside, "unchanged").unwrap();
-        fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&outside, &path).unwrap();
-        assert_eq!(
-            build_base::eviction_candidates(&state).unwrap()[0].last_used_ms,
-            7000
-        );
-        drop(build_base::pin_current(&store).unwrap());
-        assert_eq!(fs::read_to_string(outside).unwrap(), "unchanged");
-        assert!(!fs::symlink_metadata(path).unwrap().file_type().is_symlink());
-    }
-
-    #[test]
-    fn cap_stale_sweep_and_whole_workspace_pass_leave_base_untouched() {
-        let f = Fixture::new();
-        let mut c = config(&f);
-        c.build_folder_cap_bytes = 1;
-        let state = c.state_dir();
-        let store = publish(&state, "kept-base", 1);
-        let base = store.join("current");
-        let record = fs::read(base.join("base.json")).unwrap();
-        let idle = f.scratch.join("remote/worktrees/seeded");
-        let pressure = Arc::new(AtomicBool::new(false));
-        let active = pressure.clone();
-        let probe = idle.clone();
-        c.free_space_probe = Arc::new(move |_| {
-            Ok(if active.load(Ordering::SeqCst) && probe.exists() {
-                0
-            } else {
-                200
-            })
-        });
-        let runner = Runner::open(c).unwrap();
-        workspace(&runner, &idle);
-        fs::remove_dir_all(idle.join("target")).unwrap();
-        crate::platform::clone_target(&base.join("target"), &idle.join("target")).unwrap();
-        let dep = idle.join("target/debug/deps/libfoo-0123456789abcdef.rlib");
-        File::open(&dep)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_accessed(
-                UNIX_EPOCH + Duration::from_millis(runner.now() - 49 * 60 * 60 * 1000),
-            ))
-            .unwrap();
-        runner.guard_build_folder(text(&idle));
-        assert!(!idle.join("target/debug/incremental").exists());
-        assert!(dep.exists());
-        assert!(
-            runner.core.inner.lock().unwrap().build_folder_sizes[text(&idle)].target_bytes >= 8192,
-            "seeded outputs must count allocated bytes including shared extents"
-        );
-        runner.maintain_build_folders();
-        assert!(!dep.exists());
-        pressure.store(true, Ordering::SeqCst);
-        assert!(runner.ensure_disk_space().unwrap().is_none());
-        assert!(!idle.exists());
-        assert_eq!(fs::read(base.join("base.json")).unwrap(), record);
-        assert_eq!(
-            fs::read(base.join("target/debug/incremental/unit/state.bin")).unwrap(),
-            [7; 8192]
-        );
-        assert_eq!(
-            fs::read(base.join("target/debug/deps/libfoo-0123456789abcdef.rlib")).unwrap(),
-            [8; 8192]
-        );
-    }
-
-    #[test]
-    fn published_replacement_and_completed_pin_invalidate_eviction_selection() {
-        let f = Fixture::new();
-        let state = f.config().state_dir();
-        let store = publish(&state, "replacement", 1);
-        usage(&store, 1000);
-        let selected = build_base::eviction_candidates(&state).unwrap().remove(0);
-        drop(build_base::pin_current(&store).unwrap());
-        assert!(build_base::claim_eviction(&selected).unwrap().is_none());
-        let selected = build_base::eviction_candidates(&state).unwrap().remove(0);
-        let pin = build_base::pin_current(&store).unwrap();
-        publish(&state, "replacement", 2);
-        assert!(build_base::claim_eviction(&selected).unwrap().is_none());
-        let record: Record =
-            serde_json::from_slice(&fs::read(store.join("current/base.json")).unwrap()).unwrap();
-        assert_eq!(record.fill_start.seconds, 2);
-        assert!(pin.directory.metadata().unwrap().is_dir());
-        drop(pin);
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod base_scheduling {
-    use super::*;
-    use crate::build_base::{self, Compatibility, Record, Timestamp, WrapperIdentity};
-    use crate::remote_cache::publication as policy;
-
-    fn config(f: &Fixture) -> Config {
-        let mut config = f.config();
-        config.manual_tick = true;
-        config.isolate_jobs = true;
-        config.fixed_path_repositories = vec![f.root.clone()];
-        config.account_subject = Some("acct:00000000000000000000000000".into());
-        config
-    }
-
-    fn fixture() -> Fixture {
-        let f = Fixture::new();
-        let supervisor = f.main.join("crates/prefrontal-build-slot/src");
-        fs::create_dir_all(&supervisor).unwrap();
-        fs::write(supervisor.join("main.rs"), "fn main() {}\n").unwrap();
-        commit(&f.main, "supervisor input\n");
-        f
-    }
-
-    fn open(mut config: Config) -> Runner {
-        // Plans keep fixed-path repositories enabled. Opening the runner clears
-        // that setting and disables isolation, without bypassing account or
-        // permission checks.
-        config.fixed_path_repositories.clear();
-        config.isolate_jobs = false;
-        let runner = Runner::open(config).unwrap();
-        runner.core.inner.lock().unwrap().writer = Some(Uuid::nil());
-        runner
-    }
-
-    fn pass(runner: &Runner, config: &Config) {
-        let candidates = runner.build_base_candidates(&runner.core.inner.lock().unwrap(), config);
-        for (root, desired) in candidates {
-            let mut plan = runner.base_plan(&root, &desired.tip, true);
-            plan.base = runner.planned_build_base(config, &root, &desired.tip, &plan.command);
-            let mut inner = runner.core.inner.lock().unwrap();
-            runner
-                .queue_base_planned(&mut inner, &root, &desired.workspace, plan)
-                .unwrap();
-            runner.catalog(&inner).unwrap();
-        }
-    }
-
-    fn desired(f: &Fixture, runner: &Runner) -> String {
-        let (request, bytes) = f.run("true");
-        let upload = f.spool(runner, &request, &bytes);
-        let mut prepare = prepare_for(&request);
-        prepare.bundles = request.bundles.clone();
-        runner.fetch_prepare(&prepare, &upload.directory).unwrap();
-        let plan = runner.base_plan(&f.root, &request.integration_tip, true);
-        let descriptor = plan.descriptor.unwrap();
-        let mut inner = runner.core.inner.lock().unwrap();
-        let record = inner
-            .catalog
-            .repositories
-            .entry(f.root.clone())
-            .or_default();
-        record.desired = Some(BaseRequest {
-            tip: request.integration_tip.clone(),
-            workspace: f.key.clone(),
-            siblings: vec![],
-            git_dependencies: vec![],
-            command: None,
-        });
-        record
-            .filled_descriptors
-            .insert(descriptor.clone(), runner.now());
-        record.filled_descriptor = Some(descriptor.clone());
-        record.requested_descriptor = Some(descriptor);
-        runner.catalog(&inner).unwrap();
-        request.integration_tip
-    }
-
-    fn count(runner: &Runner) -> usize {
-        runner
-            .core
-            .inner
-            .lock()
-            .unwrap()
-            .jobs
-            .values()
-            .filter(|job| job.base)
-            .count()
-    }
-
-    fn published(f: &Fixture, runner: &Runner, tip: &str) -> Record {
-        let (fixed_path, identity) = runner
-            .planned_build_base(&config(f), &f.root, tip, "true")
-            .unwrap();
-        Record {
-            format: 1,
-            commit: tip.into(),
-            tree: git(&f.main, &["rev-parse", &format!("{tip}^{{tree}}")]),
-            inputs: identity.for_publication().unwrap().clone(),
-            fixed_path,
-            fill_start: Timestamp::now(),
-            newest_mtime: Timestamp::now(),
-        }
-    }
-
-    fn store(f: &Fixture, runner: &Runner, record: &Record) {
-        let current =
-            build_base::repository_store(&runner.core.trees.state, &f.root).join("current");
-        fs::create_dir_all(&current).unwrap();
-        fs::write(
-            current.join("base.json"),
-            serde_json::to_vec(record).unwrap(),
-        )
-        .unwrap();
-    }
-
-    fn last_start(f: &Fixture, runner: &Runner) -> Option<u64> {
-        runner.core.inner.lock().unwrap().catalog.repositories[&f.root].last_base_fill_started_ms
-    }
-
-    fn settle_attempt(f: &Fixture, runner: &Runner) {
-        let mut inner = runner.core.inner.lock().unwrap();
-        let jobs: Vec<_> = inner
-            .jobs
-            .values()
-            .filter(|job| job.base && job.terminal.is_none())
-            .cloned()
-            .collect();
-        assert_eq!(jobs.len(), 1);
-        for mut job in jobs {
-            let request = job.request.clone().unwrap();
-            runner
-                .record_build_base_start(&mut inner, &config(f), &request, runner.now())
-                .unwrap();
-            refuse_before_start(
-                &runner.core.health,
-                &mut job,
-                RefusalReason::WorkspaceSetupFailed,
-                "scheduling-only fixture",
-                None,
-                None,
-                runner.now(),
-            );
-            runner.save(&job).unwrap();
-            inner.jobs.insert(job.id, job);
-        }
-    }
-
-    #[test]
-    fn old_catalog_bytes_are_unchanged_without_base_fill_start() {
-        let bytes = br#"{"workspaces":{},"repositories":{"/repo":{"failure_detail":null,"filled_descriptor":"old","filled_descriptors":{"old":123},"recorded_without_writer":[],"miss_refills":[],"failed_descriptor":null,"requested_descriptor":"old","commit":"tip","finished_ms":123,"result":"ok","desired":null,"publications":{},"publish_failures":{}}},"legacy_generations_pending":true,"generation_migration_complete":false,"sibling_commits":{},"transferred":{}}"#;
-        let catalog: Catalog = serde_json::from_slice(bytes).unwrap();
-        assert_eq!(
-            catalog.repositories["/repo"].last_base_fill_started_ms,
-            None
-        );
-        assert_eq!(serde_json::to_vec(&catalog).unwrap(), bytes);
-    }
-
-    #[test]
-    fn enabling_a_reusable_repository_and_dependency_free_graph_queues_one_fill() {
-        for dependency_free in [false, true] {
-            let f = fixture();
-            let mut disabled = config(&f);
-            disabled.fixed_path_repositories.clear();
-            if dependency_free {
-                disabled.base_commands.clear();
-            }
-            let runner = open(disabled.clone());
-            desired(&f, &runner);
-            pass(&runner, &disabled);
-            assert_eq!(count(&runner), 0);
-            drop(runner);
-            disabled.fixed_path_repositories = vec![f.root.clone()];
-            let runner = open(disabled.clone());
-            pass(&runner, &disabled);
-            pass(&runner, &disabled);
-            assert_eq!(count(&runner), 1, "dependency_free={dependency_free}");
-        }
-    }
-
-    #[test]
-    fn source_only_tip_and_eviction_wait_six_hours_across_restart() {
-        let f = fixture();
-        let config = config(&f);
-        let runner = open(config.clone());
-        let tip = desired(&f, &runner);
-        let record = published(&f, &runner, &tip);
-        store(&f, &runner, &record);
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 0);
-        let started = runner.now();
-        let request = fill_request(
-            Uuid::nil(),
-            &f.root,
-            Path::new(&f.key),
-            &tip,
-            record.tree.clone(),
-            "true".into(),
-            vec![],
-        );
-        runner
-            .record_build_base_start(
-                &mut runner.core.inner.lock().unwrap(),
-                &config,
-                &request,
-                started,
-            )
-            .unwrap();
-        commit(&f.main, "source-only change\n");
-        let next = desired(&f, &runner);
-        assert_ne!(tip, next);
-        f.clock.store(
-            started + build_base::REFILL_INTERVAL_MS - 1,
-            Ordering::SeqCst,
-        );
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 0);
-        drop(runner);
-        let runner = open(config.clone());
-        assert_eq!(last_start(&f, &runner), Some(started));
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 0);
-        f.clock.fetch_add(1, Ordering::SeqCst);
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 1);
-        settle_attempt(&f, &runner);
-        let started = last_start(&f, &runner).unwrap();
-        store(&f, &runner, &published(&f, &runner, &next));
-        fs::remove_dir_all(
-            build_base::repository_store(&runner.core.trees.state, &f.root).join("current"),
-        )
-        .unwrap();
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 1);
-        drop(runner);
-        let runner = open(config.clone());
-        f.clock.store(
-            started + build_base::REFILL_INTERVAL_MS - 1,
-            Ordering::SeqCst,
-        );
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 1);
-        f.clock.fetch_add(1, Ordering::SeqCst);
-        pass(&runner, &config);
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 2);
-    }
-
-    #[test]
-    fn incompatible_or_unreadable_same_tip_records_refill_once_after_the_interval() {
-        for difference in [
-            "format",
-            "rustc",
-            "wrapper",
-            "account",
-            "environment",
-            "unreadable",
-        ] {
-            let f = fixture();
-            let config = config(&f);
-            let runner = open(config.clone());
-            let tip = desired(&f, &runner);
-            let mut record = published(&f, &runner, &tip);
-            match difference {
-                "format" => record.format = 2,
-                "rustc" => record.inputs.toolchain.rustc_verbose.push_str(" changed"),
-                "wrapper" => {
-                    record.inputs.toolchain.wrapper = Some(WrapperIdentity::Supervisor {
-                        source_sha256: "old digest".into(),
-                    })
-                }
-                "account" => record.fixed_path = "/w/acct-other/repo/main".into(),
-                "environment" => record.inputs.environment = "old fingerprint".into(),
-                "unreadable" => {}
-                _ => unreachable!(),
-            }
-            store(&f, &runner, &record);
-            if difference == "unreadable" {
-                fs::write(
-                    build_base::repository_store(&runner.core.trees.state, &f.root)
-                        .join("current/base.json"),
-                    b"{",
-                )
-                .unwrap();
-            }
-            let start = runner.now();
-            {
-                let mut inner = runner.core.inner.lock().unwrap();
-                inner
-                    .catalog
-                    .repositories
-                    .get_mut(&f.root)
-                    .unwrap()
-                    .last_base_fill_started_ms = Some(start);
-            }
-            f.clock
-                .store(start + build_base::REFILL_INTERVAL_MS - 1, Ordering::SeqCst);
-            pass(&runner, &config);
-            assert_eq!(count(&runner), 0, "{difference}");
-            f.clock.fetch_add(1, Ordering::SeqCst);
-            pass(&runner, &config);
-            assert_eq!(count(&runner), 1, "{difference}");
-            settle_attempt(&f, &runner);
-            pass(&runner, &config);
-            assert_eq!(count(&runner), 1, "{difference}");
-        }
-    }
-
-    #[test]
-    fn future_start_is_clamped_and_the_corrected_interval_survives_restart() {
-        let f = fixture();
-        let config = config(&f);
-        let runner = open(config.clone());
-        desired(&f, &runner);
-        let now = runner.now();
-        runner
-            .core
-            .inner
-            .lock()
-            .unwrap()
-            .catalog
-            .repositories
-            .get_mut(&f.root)
-            .unwrap()
-            .last_base_fill_started_ms = Some(now + 100 * build_base::REFILL_INTERVAL_MS);
-        pass(&runner, &config);
-        assert_eq!(last_start(&f, &runner), Some(now));
-        assert_eq!(count(&runner), 0);
-        drop(runner);
-        let runner = open(config.clone());
-        assert_eq!(last_start(&f, &runner), Some(now));
-        f.clock
-            .store(now + build_base::REFILL_INTERVAL_MS, Ordering::SeqCst);
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 1);
-    }
-
-    #[test]
-    fn selector_is_ordered_and_keyless_tenant_has_no_candidates() {
-        let f = fixture();
-        let mut config = config(&f);
-        config.tenant_vm = true;
-        config.tenant_write_key = Some(false);
-        let runner = open(config.clone());
-        desired(&f, &runner);
-        pass(&runner, &config);
-        assert!(runner
-            .build_base_candidates(&runner.core.inner.lock().unwrap(), &config)
-            .is_empty());
-        assert_eq!(count(&runner), 0);
-        drop(runner);
-        config.tenant_vm = false;
-        config.fixed_path_repositories = vec!["*".into()];
-        let runner = open(config.clone());
-        {
-            let mut inner = runner.core.inner.lock().unwrap();
-            let record = inner.catalog.repositories[&f.root].clone();
-            inner
-                .catalog
-                .repositories
-                .insert("/a-repo".into(), record.clone());
-            inner.catalog.repositories.insert("/z-repo".into(), record);
-        }
-        let roots: Vec<_> = runner
-            .build_base_candidates(&runner.core.inner.lock().unwrap(), &config)
-            .into_iter()
-            .map(|(root, _)| root)
-            .collect();
-        let mut ordered = roots.clone();
-        ordered.sort();
-        assert_eq!(roots, ordered);
-        assert_eq!(roots.len(), 3);
-    }
-
-    #[test]
-    fn unavailable_identity_does_not_invent_a_same_tip_difference() {
-        let f = fixture();
-        let runner = open(config(&f));
-        let tip = desired(&f, &runner);
-        let record = published(&f, &runner, &tip);
-        store(&f, &runner, &record);
-        let mut plan = runner.base_plan(&f.root, &tip, true);
-        plan.base = Some((
-            record.fixed_path,
-            Compatibility::Unavailable("missing compiler input".into()),
-        ));
-        runner
-            .queue_base_planned(
-                &mut runner.core.inner.lock().unwrap(),
-                &f.root,
-                &f.key,
-                plan,
-            )
-            .unwrap();
-        assert_eq!(count(&runner), 0);
-    }
-
-    #[test]
-    fn due_base_bypasses_held_descriptor_and_wait_or_held_publication_gate() {
-        use crate::remote_cache::publishing::State;
-        use crate::storage::PublishFailure;
-        for attempts in [0, 1, policy::PUBLISH_RETRY_ATTEMPTS] {
-            let f = fixture();
-            let config = config(&f);
-            let runner = open(config.clone());
-            desired(&f, &runner);
-            let identity = crate::remote_cache::gateway::tests::generation("1", "tenant")
-                .identity()
-                .recorded();
-            *runner.core.publishing.lock().unwrap() = State::publishing_in(identity);
-            {
-                let mut inner = runner.core.inner.lock().unwrap();
-                let record = inner.catalog.repositories.get_mut(&f.root).unwrap();
-                let descriptor = record.requested_descriptor.clone().unwrap();
-                // Do not let reusable success mask the gate under test.
-                record.filled_descriptors.clear();
-                if attempts == 0 {
-                    record.failed_descriptor = Some(descriptor);
-                } else {
-                    record.publish_failures.insert(
-                        descriptor.clone(),
-                        PublishFailure {
-                            started_ms: runner.now(),
-                            attempts,
-                        },
-                    );
-                    assert!(matches!(
-                        policy::gate(
-                            &runner.publishing_policy(),
-                            record,
-                            &descriptor,
-                            runner.now()
-                        ),
-                        policy::Gate::Wait | policy::Gate::Held
-                    ));
-                }
-            }
-            pass(&runner, &config);
-            pass(&runner, &config);
-            assert_eq!(count(&runner), 1, "attempts={attempts}");
-        }
-    }
-
-    struct CaptureEnvironment {
-        values: Arc<Mutex<BTreeMap<String, String>>>,
-        generation: Option<Arc<crate::remote_cache::provisioning::ActiveGeneration>>,
-        forwarders: Vec<crate::remote_cache::transport::Forwarder>,
-    }
-
-    impl backend::IsolationLauncher for CaptureEnvironment {
-        fn cache_generation(
-            &self,
-        ) -> Option<(
-            &crate::remote_cache::provisioning::ActiveGeneration,
-            &[crate::remote_cache::transport::Forwarder],
-        )> {
-            self.generation
-                .as_ref()
-                .map(|generation| (generation.as_ref(), self.forwarders.as_slice()))
-        }
-        fn launch(
-            &self,
-            _command: &str,
-            _cwd: &Path,
-            env: &[(String, String)],
-            _cpus: &[u32],
-            _resources: backend::JobResources,
-            _sources: crate::source_seal::Sources<'_>,
-        ) -> io::Result<platform::Launch> {
-            *self.values.lock().unwrap() = env.iter().cloned().collect();
-            Err(io::Error::other("launch environment captured"))
-        }
-    }
-
-    fn configure_remote(f: &Fixture, config: &mut Config) {
-        use crate::remote_cache::{
-            gateway::{
-                tests::{generation, FakeConnector, FakeStore},
-                Gateway, Limits, Tool,
-            },
-            provisioning::{HostRole, Layout, Watch},
-            runtime::Runtime,
-        };
-        use std::os::unix::fs::PermissionsExt;
-        let layout = Layout::new(f.scratch.join("cache-provisioning"), HostRole::BuildServer);
-        layout.prepare().unwrap();
-        let generation = generation("1", "tenant");
-        for (name, key) in [
-            ("read-key", &generation.read_key),
-            ("write-key", generation.write_key.as_ref().unwrap()),
-        ] {
-            let path = layout.directory().join(name);
-            fs::write(&path, serde_json::json!({"generation":"1", "access_key_id":key.access_key_id, "secret_access_key":key.secret_access_key}).to_string()).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
-        }
-        fs::write(layout.config_path(), serde_json::json!({"generation":"1", "tenant":generation.tenant, "endpoint":generation.endpoint, "region":generation.region, "bucket":generation.bucket, "prefix":generation.prefix, "storage_class":generation.storage_class, "enabled":true}).to_string()).unwrap();
-        fs::set_permissions(layout.config_path(), fs::Permissions::from_mode(0o444)).unwrap();
-        let watch = Watch::new(layout);
-        let gateway = Gateway::with_connector(
-            Limits::default(),
-            Arc::new(watch.clone()),
-            Arc::new(FakeConnector(Arc::new(FakeStore::default()))),
-        );
-        let runtime = Runtime::with_gateway(watch, gateway, vec![(Tool::Sccache, 3893)]).unwrap();
-        runtime.watch.reread();
-        config.remote_cache = true;
-        config.tenant_write_key = Some(true);
-        config.remote_cache_runtime = Some(runtime);
-    }
-
-    #[test]
-    fn mirror_due_environment_matches_checkout_launch_and_pins_existing_cargo_values() {
-        for tenant in [false, true] {
-            let f = fixture();
-            declare(&f, "[workspace]\n[profile.dev]\ndebug = 2\n");
-            let runner = open(config(&f));
-            let tip = desired(&f, &runner);
-            let mut config = config(&f);
-            config.tenant_vm = tenant;
-            if tenant {
-                configure_remote(&f, &mut config);
-            }
-            let setup = Setup {
-                cache_write_account: None,
-                id: Uuid::now_v7(),
-                cpus: vec![],
-                memory_mib: None,
-                base: true,
-                request: fill_request(
-                    Uuid::nil(),
-                    &f.root,
-                    &f.main,
-                    &tip,
-                    tip.clone(),
-                    "true".into(),
-                    vec![],
-                ),
-                recorded: BTreeMap::new(),
-                snapshots: None,
-                #[cfg(target_os = "linux")]
-                previous_snapshot: None,
-            };
-            let planned = runner
-                .planned_fill_environment(&config, &setup, &runner.core.trees.mirror(&f.root))
-                .unwrap();
-            let values = Arc::new(Mutex::new(BTreeMap::new()));
-            let remote = config.unit_remote_cache(true);
-            assert_eq!(remote.is_some(), tenant);
-            let prepared = Prepared {
-                host_cwd: f.main.clone(),
-                target: PathBuf::from(crate::compile_cache::TARGET),
-                wrapper: (!tenant).then(|| PathBuf::from("/motor-tools/prefrontal-build-slot")),
-                sandbox: Some(Box::new(CaptureEnvironment {
-                    values: values.clone(),
-                    generation: remote.as_ref().map(|(g, _)| g.clone()),
-                    forwarders: remote.map(|(_, f)| f).unwrap_or_default(),
-                })),
-                vm: None,
-            };
-            let result =
-                backend::HostBackend.launch(&config, &runner.core.trees, &setup, &prepared, 4);
-            assert_eq!(
-                result.err().unwrap().to_string(),
-                "launch environment captured"
-            );
-            let launched = values.lock().unwrap();
-            assert_eq!(*launched, planned);
-            assert_eq!(
-                crate::compile_cache::environment_fingerprint(&launched),
-                crate::compile_cache::environment_fingerprint(&planned)
-            );
-            let mut expected = BTreeMap::from([
-                ("CARGO_BUILD_JOBS".into(), "4".into()),
-                (
-                    "CARGO_BUILD_BUILD_DIR".into(),
-                    "/run/motor/target/bd/{workspace-path-hash}".into(),
-                ),
-                ("CARGO_HOME".into(), "/motor-home/cargo".into()),
-                ("CARGO_NET_OFFLINE".into(), "true".into()),
-                ("CARGO_TARGET_DIR".into(), "/run/motor/target".into()),
-            ]);
-            if !tenant {
-                expected.insert("CARGO_INCREMENTAL".into(), "1".into());
-            }
-            let cargo: BTreeMap<_, _> = launched
-                .iter()
-                .filter(|(key, _)| key.starts_with("CARGO_"))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            assert_eq!(cargo, expected);
-        }
-    }
-
-    #[test]
-    fn cargo_manifest_tree_matches_launch_presence_and_queues_no_refill() {
-        let f = fixture();
-        fs::create_dir_all(f.main.join("Cargo.toml")).unwrap();
-        fs::write(f.main.join("Cargo.toml/not-a-manifest"), "directory\n").unwrap();
-        commit(&f.main, "manifest is a directory\n");
-        let mut config = config(&f);
-        config.tenant_vm = true;
-        configure_remote(&f, &mut config);
-        let runner = open(config.clone());
-        let tip = desired(&f, &runner);
-        let setup = Setup {
-            cache_write_account: None,
-            id: Uuid::nil(),
-            cpus: vec![],
-            memory_mib: None,
-            base: true,
-            request: fill_request(
-                Uuid::nil(),
-                &f.root,
-                &f.main,
-                &tip,
-                tip.clone(),
-                "true".into(),
-                vec![],
-            ),
-            recorded: BTreeMap::new(),
-            snapshots: None,
-            #[cfg(target_os = "linux")]
-            previous_snapshot: None,
-        };
-        assert!(!f.main.join("Cargo.toml").is_file());
-        let launched = backend::job_environment(
-            &config,
-            &runner.core.trees,
-            &setup,
-            &backend::EnvironmentInputs {
-                host_cwd: &f.main,
-                target: Path::new(crate::compile_cache::TARGET),
-                wrapper: None,
-                remote: None,
-            },
-            4,
-        )
-        .unwrap();
-        let mirror = runner.core.trees.mirror(&f.root);
-        let planned = runner
-            .planned_fill_environment(&config, &setup, &mirror)
-            .unwrap();
-        assert_eq!(
-            planned, launched,
-            "a Cargo.toml directory must not select a cache transport"
-        );
-        let (fixed_path, identity) = runner
-            .planned_build_base(&config, &f.root, &tip, "true")
-            .unwrap();
-        let record = Record {
-            format: 1,
-            commit: tip.clone(),
-            tree: tip.clone(),
-            inputs: identity.for_publication().unwrap().clone(),
-            fixed_path,
-            fill_start: Timestamp::now(),
-            newest_mtime: Timestamp::now(),
-        };
-        store(&f, &runner, &record);
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 0);
-    }
-
-    #[test]
-    fn symlinked_supervisor_presence_is_unavailable_and_queues_no_refill() {
-        let f = fixture();
-        let config = config(&f);
-        let runner = open(config.clone());
-        let tip = desired(&f, &runner);
-        let mut record = published(&f, &runner, &tip);
-        let source = f.main.join("crates/prefrontal-build-slot/src/main.rs");
-        fs::remove_file(&source).unwrap();
-        std::os::unix::fs::symlink("missing.rs", &source).unwrap();
-        commit(&f.main, "supervisor is a broken link\n");
-        let tip = desired(&f, &runner);
-        record.commit = tip.clone();
-        record
-            .inputs
-            .toolchain
-            .rustc_verbose
-            .push_str(" old compiler");
-        store(&f, &runner, &record);
-        let (_, planned) = runner
-            .planned_build_base(&config, &f.root, &tip, "true")
-            .unwrap();
-        assert!(matches!(planned, Compatibility::Unavailable(_)));
-        let launched = build_base::compatibility(
-            &runner.core.base_toolchain,
-            &runner.core.trees.mirror(&f.root),
-            &tip,
-            &BTreeMap::new(),
-            Path::new("unused-sccache-backend"),
-        );
-        assert!(launched.for_publication().unwrap_err().contains("symlink"));
-        pass(&runner, &config);
-        assert_eq!(count(&runner), 0);
-    }
-
-    #[test]
-    #[ignore = "requires motor-job account, ACL tools and systemd"]
-    fn isolated_tick_queues_due_base_for_an_enabled_reusable_repository() {
-        let f = fixture();
-        let runner = Runner::open(config(&f)).unwrap();
-        runner.core.inner.lock().unwrap().writer = Some(Uuid::nil());
-        desired(&f, &runner);
-        runner.tick().unwrap();
-        runner.tick().unwrap();
-        assert_eq!(count(&runner), 1);
-    }
 }

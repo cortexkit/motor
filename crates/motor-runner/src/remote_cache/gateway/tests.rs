@@ -519,11 +519,6 @@ pub(crate) struct Harness {
 }
 
 impl Harness {
-    pub(crate) fn writer_for(&self, tool: Tool, adapter: Adapter) -> Arc<Binding> {
-        let generation = self.generations.admit().unwrap();
-        self.gateway
-            .write_binding(&generation.tenant, tool, adapter)
-    }
     pub(crate) fn new() -> Self {
         Self::with_limits(Limits::default())
     }
@@ -784,7 +779,6 @@ async fn write_endpoint_puts_with_the_storage_class_and_the_write_key() {
     let got = h.get(&writer, &s3("ab/put-1")).await;
     assert_eq!((got.status, got.body.len()), (200, body.len()));
     assert_eq!(h.store.seen()[1].access_key_id(), "WRITE-1");
-
 }
 
 #[tokio::test(start_paused = true)]

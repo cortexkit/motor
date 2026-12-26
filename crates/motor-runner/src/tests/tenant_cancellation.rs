@@ -274,7 +274,6 @@ async fn tenant_reattached_cancel_stops_the_original_execution_and_streams_termi
     let mut config = f.config();
     config.manual_tick = true;
     config.tenant_vm = true;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     let (id, mut original, original_task) =
         queued_run(&f, &runner, "while :; do sleep 1; done").await;
@@ -319,7 +318,6 @@ async fn tenant_cancel_on_another_connection_wins_queued_and_starting_races() {
         let mut config = f.config();
         config.manual_tick = true;
         config.tenant_vm = true;
-        config.disable_warm_builds = true;
         config.long_work = Some(hold.hook());
         let runner = Runner::open(config).unwrap();
         let (id, mut original, original_task) =

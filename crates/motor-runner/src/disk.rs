@@ -2028,7 +2028,7 @@ impl Runner {
             .as_ref()
             .map(|_| ())
             .map_err(|error| io::Error::new(error.kind(), error.to_string()));
-        self.record_disk_removal(&candidate, deleted, false, &mut PressurePass::default());
+        self.record_disk_removal(&candidate, deleted, &mut PressurePass::default());
         result?;
         (self.core.config.boat_storage_trim)()
     }

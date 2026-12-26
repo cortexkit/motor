@@ -17,24 +17,6 @@ fn destination(entry: &str) -> &str {
         .map_or(entry, |(_, destination)| destination)
 }
 
-fn cargo_workspace(path: &Path, name: &str) -> String {
-    fs::create_dir_all(path.join("src")).unwrap();
-    fs::write(path.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
-    fs::write(
-        path.join("Cargo.toml"),
-        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
-    )
-    .unwrap();
-    fs::write(
-        path.join("Cargo.lock"),
-        format!("version = 3\n\n[[package]]\nname = '{name}'\nversion = '0.1.0'\n"),
-    )
-    .unwrap();
-    workspace::git(path, &["init", "-q"]).unwrap();
-    workspace::git(path, &["add", "."]).unwrap();
-    workspace::git(path, &["write-tree"]).unwrap()
-}
-
 fn assert_no_host_destination(sandbox: &Sandbox, host_root: &Path) {
     let host = word(host_root).unwrap();
     for entry in sandbox.read_only.iter().chain(&sandbox.read_write) {
@@ -106,7 +88,7 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
     };
     let caller = Path::new(CALLER_WORKSPACE);
     super::compatibility::with_capture_host(|| {
-        let sandbox = Sandbox::prepare_role(
+        let sandbox = Sandbox::prepare(
             Uuid::now_v7(),
             &f.state,
             crate::caller_path::JobTree::new(&host_workspace, caller),
@@ -119,7 +101,6 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
             &BTreeMap::new(),
             &tree,
             CALLER_WORKSPACE,
-            false,
             false,
             false,
             Some(&snapshots),
@@ -189,115 +170,6 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
 }
 
 #[test]
-fn mapped_writer_fill_binds_its_target_inside_the_caller_checkout() {
-    let f = Fixture::new();
-    let host_root = f.scratch.join("callers/home");
-    let host_checkout = host_root.join("u/.motor-base-main-repo");
-    let caller = Path::new("/home/u/.motor-base-main-repo");
-    let tree = cargo_workspace(&host_checkout, "mapped-writer-fixture");
-    // A fill builds in its writer scratch, which lives in the runner state.
-    let target = f.state.join("writer-scratch/fill");
-    fs::create_dir_all(&target).unwrap();
-    super::compatibility::with_capture_host(|| {
-        let sandbox = Sandbox::prepare_writer(
-            Uuid::now_v7(),
-            &f.state,
-            crate::caller_path::JobTree::new(&host_checkout, caller),
-            &target,
-            None,
-            &f.state.join("slots"),
-            1,
-            &BTreeMap::new(),
-            &tree,
-            &JavascriptTools::for_role(ToolchainRole::BuildServer),
-            false,
-            false,
-            true,
-            None,
-            None,
-        )
-        .unwrap();
-        for expected in [
-            bind(&host_checkout, caller).unwrap(),
-            word(&target).unwrap(),
-            bind(&target, &caller.join("target")).unwrap(),
-        ] {
-            assert!(
-                sandbox.read_write.contains(&expected),
-                "{expected} missing from {:?}",
-                sandbox.read_write
-            );
-        }
-        assert!(sandbox
-            .read_write
-            .contains(&bind(&target, Path::new(crate::compile_cache::TARGET)).unwrap()));
-        assert_no_host_destination(&sandbox, &host_root);
-        let gitconfig = fs::read_to_string(sandbox.runtime.0.join("home/.gitconfig")).unwrap();
-        assert!(
-            !gitconfig.contains(host_root.to_str().unwrap()),
-            "{gitconfig}"
-        );
-        assert_argv_hides_h(&unit_argv(&sandbox, caller, &[]), &host_root);
-    });
-}
-
-#[test]
-fn mapped_source_only_writer_binds_existing_scratch_at_fixed_target() {
-    let f = Fixture::new();
-    let host_root = f.scratch.join("callers/home");
-    let host_checkout = host_root.join("u/.motor-base-main-repo");
-    let caller = Path::new("/home/u/.motor-base-main-repo");
-    fs::create_dir_all(&host_checkout).unwrap();
-    fs::write(host_checkout.join("source"), "source-only warm checkout\n").unwrap();
-    workspace::git(&host_checkout, &["init", "-q"]).unwrap();
-    workspace::git(&host_checkout, &["add", "."]).unwrap();
-    let tree = workspace::git(&host_checkout, &["write-tree"]).unwrap();
-    assert!(!host_checkout.join("Cargo.toml").exists());
-    let target = f.state.join("writer-scratch/fill");
-    fs::create_dir_all(&target).unwrap();
-    fs::write(target.join("existing-artifact"), "warm output").unwrap();
-    super::compatibility::with_capture_host(|| {
-        let sandbox = Sandbox::prepare_writer(
-            Uuid::now_v7(),
-            &f.state,
-            crate::caller_path::JobTree::new(&host_checkout, caller),
-            &target,
-            None,
-            &f.state.join("slots"),
-            1,
-            &BTreeMap::new(),
-            &tree,
-            &JavascriptTools::for_role(ToolchainRole::BuildServer),
-            false,
-            false,
-            true,
-            None,
-            None,
-        )
-        .unwrap();
-        let fixed: Vec<_> = sandbox
-            .read_write
-            .iter()
-            .filter(|entry| destination(entry) == "/run/motor/target")
-            .collect();
-        assert_eq!(
-            fixed.len(),
-            1,
-            "fixed target bind missing or duplicated: {:?}",
-            sandbox.read_write
-        );
-        let (source, _) = fixed[0].split_once(':').unwrap();
-        assert_eq!(Path::new(source), target);
-        assert!(Path::new(source).is_dir());
-        assert_eq!(
-            fs::read(Path::new(source).join("existing-artifact")).unwrap(),
-            b"warm output"
-        );
-        assert_no_host_destination(&sandbox, &host_root);
-    });
-}
-
-#[test]
 fn identity_job_tree_keeps_single_word_mounts() {
     let tree = crate::caller_path::JobTree::from(Path::new("/Users/u/repo"));
     assert_eq!(
@@ -317,7 +189,7 @@ fn identity_job_tree_keeps_single_word_mounts() {
         mapped.caller_form(Path::new("/srv/h/u/p")),
         Path::new("/home/u/p")
     );
-    // A path outside the tree, such as a writer's scratch, keeps its place.
+    // A path outside the tree, such as runner scratch, keeps its place.
     assert_eq!(
         mapped.caller_form(Path::new("/state/scratch")),
         Path::new("/state/scratch")

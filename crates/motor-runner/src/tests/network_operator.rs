@@ -4,7 +4,6 @@ fn config(f: &Fixture) -> Config {
     let mut config = f.config();
     config.isolate_jobs = true;
     config.job_network = Some(JobNetwork::Veth);
-    config.disable_warm_builds = true;
     config
 }
 
@@ -15,7 +14,6 @@ fn restart_config(root: &Path) -> Config {
     config.free_space_floor_bytes = 0;
     config.isolate_jobs = true;
     config.job_network = Some(JobNetwork::Veth);
-    config.disable_warm_builds = true;
     config
 }
 
@@ -380,9 +378,7 @@ fn restart_child() {
     let request: Run = read_json(&root.join("request.json")).unwrap();
     let runner = Runner::open(restart_config(&root)).unwrap();
     assert_run_accepted(&runner, &request);
-    runner
-        .fetch_run(&request, &root.join("bundles"), true)
-        .unwrap();
+    runner.fetch_run(&request, &root.join("bundles")).unwrap();
     let started = Instant::now();
     while !Path::new(&request.workspace_key).join("marker").exists() {
         let status = runner.job_status(request.job_id).unwrap();

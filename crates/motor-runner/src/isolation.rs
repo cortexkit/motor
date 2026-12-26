@@ -1924,11 +1924,6 @@ fn root_owned_mount_ancestors(root: &Path, destination: &Path) -> io::Result<Vec
     Ok(paths)
 }
 
-#[cfg(test)]
-fn secure_root_owned_mount_ancestors(root: &Path, destination: &Path) -> io::Result<()> {
-    set_sandbox_directory_owner_modes(&[(&root_owned_mount_ancestors(root, destination)?, "0755")])
-}
-
 fn prepare_job_home(path: &Path) -> io::Result<()> {
     checked(
         crate::privilege::command("/usr/bin/setfacl")

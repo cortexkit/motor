@@ -1002,7 +1002,6 @@ async fn windows_return_reservation_uses_shared_spool_and_releases_only_after_de
     source(&f);
     let (mut config, agent) = configure(&f, Fault::None, 0);
     config.manual_tick = true;
-    config.base_commands.clear();
     config.return_chunked_max_bytes = Some(RETURN_LARGE_MAX_BYTES_CAP);
     assert!(
         config.check_options().is_err(),
@@ -1458,7 +1457,6 @@ async fn windows_backend_launch_transfers_ownership_without_io_and_wait_keeps_al
             memory_mib: None,
             cpus: vec![12, 13, 14, 15],
             request: r,
-            base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
             #[cfg(target_os = "linux")]
@@ -2092,7 +2090,6 @@ fn detached_setup(runner: &Runner, f: &Fixture, r: Run) -> Setup {
         memory_mib: None,
         cpus: vec![12, 13, 14, 15],
         request: r,
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]
@@ -3438,7 +3435,6 @@ async fn windows_backend_unreleased_prepared_and_execution_drop_each_clean_once(
             memory_mib: None,
             request: r,
             cpus: vec![12, 13, 14, 15],
-            base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
             #[cfg(target_os = "linux")]
@@ -3658,7 +3654,7 @@ async fn private_git_routes(nested: bool, url: &str) {
                 })
                 .unwrap();
         }
-        runner.fetch_run(&r, &upload.directory, true).unwrap();
+        runner.fetch_run(&r, &upload.directory).unwrap();
         assert_eq!(
             terminal(&runner, r.job_id).await.outcome,
             Outcome::WindowsExit { code: 0 }

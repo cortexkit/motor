@@ -766,10 +766,6 @@ fn disk_soft_pressure_evicts_only_candidates_used_over_30_minutes_ago() {
     let now = runner.now();
     workspace(&runner, &old, now - 2 * 60 * 60 * 1000);
     workspace(&runner, &recent, now - 5 * 60 * 1000);
-    #[cfg(target_os = "linux")]
-    let old_intent = seed_intent(&runner, &old);
-    #[cfg(target_os = "linux")]
-    let recent_intent = seed_intent(&runner, &recent);
 
     let (request, _) = f.run("true");
     assert!(matches!(
@@ -784,11 +780,6 @@ fn disk_soft_pressure_evicts_only_candidates_used_over_30_minutes_ago() {
         recent.exists(),
         "the five-minute-old candidate should survive"
     );
-    #[cfg(target_os = "linux")]
-    {
-        assert!(!old_intent.exists());
-        assert!(recent_intent.exists());
-    }
 }
 
 #[test]
@@ -1462,7 +1453,7 @@ fn disk_soft_pressure_evicts_old_javascript_entries_but_keeps_recent_ones() {
 }
 
 /// Jobs mount the shared compiler cache read-only, so its directory time
-/// stays at the writer's last top-level change however many jobs read it.
+/// stays at the last top-level change however many jobs read it.
 /// Sets that time to two hours ago on the runner clock, with one entry inside.
 fn stale_compiler_cache(runner: &Runner) -> PathBuf {
     let fleet = runner.config().sccache_dir();
@@ -1483,8 +1474,7 @@ fn stale_compiler_cache(runner: &Runner) -> PathBuf {
 async fn disk_soft_pressure_keeps_the_compiler_cache_a_job_finished_with_recently() {
     let f = Fixture::new();
     // Between the hard floor (100) and the soft goal (200).
-    let mut c = config(&f, |_| Ok(150));
-    c.disable_warm_builds = true;
+    let c = config(&f, |_| Ok(150));
     let runner = Runner::open(c).unwrap();
     let (request, bytes) = f.run("true");
     f.submit(&runner, &request, &bytes);
@@ -1512,8 +1502,7 @@ async fn disk_soft_pressure_keeps_the_compiler_cache_a_job_finished_with_recentl
 #[tokio::test]
 async fn disk_soft_pressure_keeps_the_compiler_cache_while_a_job_runs() {
     let f = Fixture::new();
-    let mut c = config(&f, |_| Ok(150));
-    c.disable_warm_builds = true;
+    let c = config(&f, |_| Ok(150));
     let runner = Runner::open(c).unwrap();
     // No job has finished since the runner started, as after a restart.
     let (request, bytes) = f.run("while [ ! -f release ]; do sleep 0.01; done");

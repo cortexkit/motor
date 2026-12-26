@@ -288,7 +288,9 @@ mod tests {
         job["_SYSTEMD_UNIT"] = json!("motor-job-123.service");
         assert!(relay.entry(&job).is_empty());
         assert!(relay
-            .entry(&runner("[motor-runner] INFO motor_runner::compile_cache: SECRET"))
+            .entry(&runner(
+                "[motor-runner] INFO motor_runner::compile_cache: SECRET"
+            ))
             .is_empty());
         let mut output = Vec::new();
         for _ in 0..100 {

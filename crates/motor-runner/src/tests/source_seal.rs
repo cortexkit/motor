@@ -2,11 +2,10 @@ use super::*;
 use crate::backend::{Backend, HostBackend};
 
 #[test]
-fn writer_job_reports_source_protection_was_not_applied() {
+fn a_job_without_source_protection_reports_it_was_not_applied() {
     let f = Fixture::new();
     let (run, _) = f.run("true");
     let mut job = Job::new(run.job_id, Some(run), 0, 0, 1);
-    job.base = true;
     job.started_ms = Some(1);
     job.terminal(Outcome::Exit { code: 0 }, 2);
     assert_eq!(job.terminal.unwrap().source_read_only(), Some(false));
@@ -138,7 +137,6 @@ fn isolated_config(f: &Fixture) -> Config {
     );
     let mut config = f.config();
     config.isolate_jobs = true;
-    config.disable_warm_builds = true;
     config
 }
 
@@ -192,7 +190,6 @@ fn crashed_seal_prepare(per_job: bool) {
         request,
         cpus: vec![0],
         memory_mib: None,
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]

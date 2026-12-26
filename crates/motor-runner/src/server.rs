@@ -27,12 +27,7 @@ fn unix_s() -> u64 {
 /// The runner's Hello, also recorded by image builders before publishing an
 /// image. Keep capability negotiation here so manifests cannot drift from the
 /// response the same runner sends after boot.
-pub fn runner_hello(
-    config: &crate::Config,
-    started: bool,
-    default_branch_tip: bool,
-    gate_jobs: bool,
-) -> Frame {
+pub fn runner_hello(config: &crate::Config, started: bool, gate_jobs: bool) -> Frame {
     Frame::Hello {
         job_vm_memory_mib: config
             .windows
@@ -47,7 +42,9 @@ pub fn runner_hello(
         dependency_deltas: true,
         protocol_version: PROTOCOL_VERSION,
         started,
-        default_branch_tip: default_branch_tip && !config.per_job,
+        // No runner builds default branches in the background, so callers
+        // needn't upload one with their job.
+        default_branch_tip: false,
         gate_jobs,
         platforms: match config.served_platform() {
             Platform::Windows => vec!["windows".into()],
@@ -80,12 +77,12 @@ mod hello_tests {
             ))
             .unwrap();
             config.windows = Some(Arc::new(vm));
-            let hello = serde_json::to_value(runner_hello(&config, true, false, false)).unwrap();
+            let hello = serde_json::to_value(runner_hello(&config, true, false)).unwrap();
             assert_eq!(hello["job_vm_memory_mib"], memory);
         }
         for backend in [BackendKind::Host, BackendKind::Vm, BackendKind::MacosVm] {
             config.backend = backend;
-            let hello = serde_json::to_value(runner_hello(&config, true, false, false)).unwrap();
+            let hello = serde_json::to_value(runner_hello(&config, true, false)).unwrap();
             assert!(hello.get("job_vm_memory_mib").is_none(), "{hello}");
         }
     }
@@ -765,7 +762,6 @@ async fn session(
     let Some(Frame::Hello {
         protocol_version,
         started: supports_started,
-        default_branch_tip: supports_default_branch_tip,
         gate_jobs: supports_gate_jobs,
         ..
     }) = next(rx).await
@@ -776,17 +772,11 @@ async fn session(
         elapsed_ms = accepted.elapsed().as_millis() as u64,
         protocol_version,
         supports_started,
-        supports_default_branch_tip,
         "runner hello received"
     );
     send(
         tx,
-        runner_hello(
-            runner.config(),
-            supports_started,
-            supports_default_branch_tip,
-            supports_gate_jobs,
-        ),
+        runner_hello(runner.config(), supports_started, supports_gate_jobs),
     )
     .await?;
     if protocol_version != PROTOCOL_VERSION {
@@ -967,8 +957,7 @@ async fn session(
                         // The task is not tied to the socket writer. Once all
                         // digests pass, EOF cannot invalidate this job's proof.
                         tokio::task::spawn_blocking(move || {
-                            let result =
-                                r.fetch_run(&req, &upload.directory, supports_default_branch_tip);
+                            let result = r.fetch_run(&req, &upload.directory);
                             drop(upload);
                             result
                         })
@@ -1075,11 +1064,9 @@ async fn session(
                     loop {
                         let r = runner.clone();
                         let req = request.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            r.prepare(&req, supports_default_branch_tip)
-                        })
-                        .await
-                        .map_err(io::Error::other)?
+                        match tokio::task::spawn_blocking(move || r.prepare(&req))
+                            .await
+                            .map_err(io::Error::other)?
                         {
                             Ok(()) => break Ok(()),
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

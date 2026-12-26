@@ -14,7 +14,6 @@ const OTHER_ACCOUNT: &str = "acct:01ARZ3NDEKTSV4RRFFQ69G5FAW";
 fn config(f: &Fixture) -> Config {
     let mut config = boat_config(f, |_| Ok(63 << 30));
     config.manual_tick = false;
-    config.disable_warm_builds = true;
     config.fixed_path_repositories = vec!["*".into()];
     // The options demand job isolation, which needs root and systemd.
     config.test_allow_unisolated_caller_roots = true;
@@ -56,7 +55,7 @@ async fn run(f: &Fixture, runner: &Runner, request: &Run, bytes: &[Vec<u8>]) -> 
         Admission::Accepted(_)
     ));
     let spool = f.spool(runner, request, bytes);
-    runner.fetch_run(request, &spool.directory, true).unwrap();
+    runner.fetch_run(request, &spool.directory).unwrap();
     until_with_diagnostics(
         || {
             let inner = runner.core.inner.lock().unwrap();

@@ -1,9 +1,7 @@
 //! Pins serialized records and wire payloads that keep caller paths unchanged.
 use super::*;
 use crate::compatibility_config::{assert_identity, configure, modes};
-use crate::storage::{
-    BaseRequest, Catalog, LegacyCheckout, Repository, RetainedTransfer, Workspace,
-};
+use crate::storage::{Catalog, RetainedTransfer, Workspace};
 
 const ROOT: &str = "/Users/u/repo";
 const SIBLING: &str = "/Users/u/library";
@@ -74,26 +72,6 @@ fn users_catalog_case(enabled: bool) {
             ..Workspace::default()
         },
     );
-    catalog.repositories.insert(
-        ROOT.into(),
-        Repository {
-            desired: Some(BaseRequest {
-                tip: run.integration_tip.clone(),
-                workspace: ROOT.into(),
-                siblings: run.siblings.clone(),
-                git_dependencies: Vec::new(),
-                command: Some("cargo check".into()),
-            }),
-            ..Repository::default()
-        },
-    );
-    catalog.legacy_checkouts.insert(
-        "/Users/u/old-repo".into(),
-        LegacyCheckout {
-            repository: ROOT.into(),
-            tip: Some(run.integration_tip.clone()),
-        },
-    );
     catalog
         .sibling_commits
         .insert(SIBLING.into(), run.siblings[0].commit.clone());
@@ -110,8 +88,6 @@ fn users_catalog_case(enabled: bool) {
     catalog.mirror_used_ms.insert("mirror".into(), 150);
     catalog.compile_cache_used_ms = Some(200);
     for plan in crate::caller_path::keys(&catalog.workspaces)
-        .chain(crate::caller_path::keys(&catalog.repositories))
-        .chain(crate::caller_path::keys(&catalog.legacy_checkouts))
         .chain(crate::caller_path::keys(&catalog.sibling_commits))
     {
         assert_identity(&config, plan);
@@ -125,6 +101,28 @@ fn users_catalog_case(enabled: bool) {
     );
     let restored: Catalog = read_json(&path).unwrap();
     assert_bytes(&serde_json::to_vec(&restored).unwrap(), &bytes);
+}
+
+/// Runners that still built default branches in the background kept records of
+/// those builds in both files. This runner reads such files and drops the records.
+#[test]
+fn records_with_background_builds_load_and_lose_them() {
+    let old: Catalog = serde_json::from_slice(include_bytes!(
+        "../../test-fixtures/compatibility/catalog-with-fill-records.json"
+    ))
+    .unwrap();
+    assert_bytes(
+        &serde_json::to_vec(&old).unwrap(),
+        include_bytes!("../../test-fixtures/compatibility/catalog.json"),
+    );
+    let old: Job = serde_json::from_slice(include_bytes!(
+        "../../test-fixtures/compatibility/job-record-with-fill-fields.json"
+    ))
+    .unwrap();
+    assert_bytes(
+        &serde_json::to_vec(&old).unwrap(),
+        include_bytes!("../../test-fixtures/compatibility/job-record.json"),
+    );
 }
 
 #[test]
@@ -203,7 +201,6 @@ async fn users_runner_hello_matches_pre_mapping_bytes() {
             f.config()
         };
         config.manual_tick = true;
-        config.disable_warm_builds = true;
         configure(&mut config, &f.scratch, caller_roots);
         // Hello does not expose compiler versions. Supply a fixed version via
         // the existing toolchain-config seam to skip the startup rustc probe;
@@ -279,4 +276,34 @@ fn identity_non_chunked_return_case(enabled: bool) {
         rendered.as_bytes(),
         include_bytes!("../../test-fixtures/compatibility/return-result.json"),
     );
+}
+
+/// An older runner may have died with a build of its own unfinished. No caller
+/// waits for it: the next start drops it and keeps every caller's job.
+#[test]
+fn startup_drops_builds_an_older_runner_queued_for_itself() {
+    let f = Fixture::new();
+    let config = f.config();
+    let state = config.state_dir();
+    let record = |id: Uuid| state.join("jobs").join(id.to_string()).join("record.json");
+    let (request, _) = f.run("true");
+    let mut finished = Job::new(request.job_id, Some(request.clone()), 1, 1, 2);
+    finished.terminal(Outcome::Exit { code: 0 }, (config.clock)());
+    let mut own = request.clone();
+    own.job_id = Uuid::now_v7();
+    own.workspace_key = format!("base:{}", f.root);
+    let mut build = Job::new(own.job_id, Some(own), 1, 2, 4);
+    build.base = true;
+    build.state = JobState::Queued;
+    for job in [&finished, &build] {
+        fs::create_dir_all(state.join("jobs")).unwrap();
+        crate::storage::atomic_job_json(&record(job.id), job).unwrap();
+    }
+    let runner = Runner::open(config.clone()).unwrap();
+    let inner = runner.core.inner.lock().unwrap();
+    assert_eq!(inner.jobs.keys().collect::<Vec<_>>(), [&finished.id]);
+    drop(inner);
+    assert!(record(finished.id).exists());
+    assert!(!record(build.id).exists());
+    assert_eq!(runner.runner_status().status.queue_depth, 0);
 }

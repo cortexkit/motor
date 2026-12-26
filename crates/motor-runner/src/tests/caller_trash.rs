@@ -184,20 +184,12 @@ fn mapped_expiry_and_pressure_use_host_paths_and_private_trash() {
 }
 
 #[test]
-fn mapped_repository_retirement_detaches_head_and_derived_fill_checkout() {
+fn mapped_repository_retirement_detaches_head() {
     let f = Fixture::new();
-    let mut config = configured(&f);
-    config.disable_warm_builds = true;
+    let config = configured(&f);
     let runner = Runner::open(config.clone()).unwrap();
     let key = "/home/motor-trash-fixture/repo";
     let host = plant(&runner, key);
-    let fill = host.parent().unwrap().join(format!(
-        ".motor-base-{}-{}",
-        config.instance,
-        workspace::name(key)
-    ));
-    fs::create_dir(&fill).unwrap();
-    fs::write(fill.join("warm"), "artifact").unwrap();
     let mirror = runner.core.trees.ensure_mirror(key).unwrap();
     let old = runner.now() - 31 * 24 * 60 * 60 * 1000;
     {
@@ -205,21 +197,6 @@ fn mapped_repository_retirement_detaches_head_and_derived_fill_checkout() {
         let head = inner.catalog.workspaces.get_mut(key).unwrap();
         head.kind = WorkspaceKind::Head;
         head.used_ms = old;
-        inner.catalog.repositories.insert(
-            key.into(),
-            Repository {
-                finished_ms: Some(old),
-                result: Some(RebuildResult::Ok),
-                desired: Some(BaseRequest {
-                    tip: "tip".into(),
-                    workspace: key.into(),
-                    siblings: vec![],
-                    git_dependencies: vec![],
-                    command: None,
-                }),
-                ..Default::default()
-            },
-        );
         inner
             .catalog
             .mirror_used_ms
@@ -228,11 +205,9 @@ fn mapped_repository_retirement_detaches_head_and_derived_fill_checkout() {
     }
     runner.retire_unused_repositories().unwrap();
     assert!(!host.exists());
-    assert!(!fill.exists());
     assert!(!mirror.exists());
     let inner = runner.core.inner.lock().unwrap();
     assert!(!inner.catalog.workspaces.contains_key(key));
-    assert!(!inner.catalog.repositories.contains_key(key));
     drop(inner);
     runner.wait_for_background_deletes(Duration::from_secs(10));
     assert!(fs::read_dir(trash(&config)).unwrap().next().is_none());
@@ -273,10 +248,14 @@ fn mapped_pressure_protects_active_host_claims_and_collects_fresh_trash_garbage(
     assert!(!garbage.exists());
     assert!(fs::symlink_metadata(link).is_err());
     assert!(fs::read_dir(trash(&config)).unwrap().next().is_none());
-    assert!(
-        crate::writer::validate_paths(&config, paths::host(&trash(&config)), None, &[], &[],)
-            .is_err()
-    );
+    assert!(paths::protected::validate_paths(
+        &config,
+        paths::host(&trash(&config)),
+        None,
+        &[],
+        &[],
+    )
+    .is_err());
 }
 
 #[test]
@@ -446,25 +425,6 @@ async fn only_caller_root_lifecycle(isolated: bool) {
             terminal(&runner, request.job_id).await.outcome,
             Outcome::Exit { code: 0 }
         ));
-        until(|| {
-            runner
-                .core
-                .inner
-                .lock()
-                .unwrap()
-                .jobs
-                .values()
-                .any(|job| job.base && job.terminal.is_some())
-        })
-        .await;
-        base_done(&runner).await;
-        assert!(runner.core.inner.lock().unwrap().jobs.values().any(|job| {
-            job.base
-                && job
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|terminal| matches!(terminal.outcome, Outcome::Exit { code: 0 }))
-        }));
         assert!(host.join("source").is_file());
         assert!(runner
             .core
@@ -518,13 +478,13 @@ async fn only_caller_root_lifecycle(isolated: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn only_caller_root_flag_warms_drops_expires_and_pressure_evicts() {
+async fn only_caller_root_flag_drops_expires_and_pressure_evicts() {
     only_caller_root_lifecycle(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires host system manager, sudo and motor-job account"]
-async fn isolated_only_caller_root_flag_warms_drops_expires_and_pressure_evicts() {
+async fn isolated_only_caller_root_flag_drops_expires_and_pressure_evicts() {
     only_caller_root_lifecycle(true).await;
 }
 

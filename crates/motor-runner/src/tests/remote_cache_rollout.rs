@@ -1,9 +1,11 @@
 use super::*;
-use crate::remote_cache::gateway::tests::{generation, FakeConnector, FakeStore, BUCKET, TENANT};
+use crate::remote_cache::gateway::tests::{
+    generation, stored, FakeConnector, FakeStore, BUCKET, TENANT,
+};
 use crate::remote_cache::gateway::{Gateway, Limits, Tool};
 use crate::remote_cache::provisioning::{HostRole, Layout, Watch};
 use crate::remote_cache::runtime::Runtime;
-use crate::remote_cache::transport::{Role, Sockets};
+use crate::remote_cache::transport::Sockets;
 use motor_protocol::RemoteCacheState;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -109,16 +111,14 @@ fn all_four_remote_cache_switch_combinations_use_real_gateway_and_transport() {
             let layout = Layout::new(f.scratch.join("provisioning"), HostRole::BuildServer);
             layout.prepare().unwrap();
             provision(&layout, tenant_switch);
+            let (runtime, store) = runtime_with_store(&layout);
             if runner_switch {
-                let runtime = runtime(&layout);
                 runtime.watch.reread();
                 config.remote_cache_runtime = Some(runtime);
             }
             let on = runner_switch && tenant_switch;
-            assert_eq!(config.unit_remote_cache(false).is_some(), on);
-            assert_eq!(config.unit_remote_cache(true).is_some(), on);
-            let snapshot =
-                super::super::remote_cache_engine::snapshot(&config, &Catalog::default(), 0);
+            assert_eq!(config.unit_remote_cache().is_some(), on);
+            let snapshot = super::super::remote_cache_engine::snapshot(&config);
             assert_eq!(
                 snapshot.state,
                 if on {
@@ -134,28 +134,24 @@ fn all_four_remote_cache_switch_combinations_use_real_gateway_and_transport() {
             let transport = runtime
                 .transport(TENANT, &[Tool::Sccache, Tool::Ccache])
                 .unwrap();
-            let writer = transport
-                .open(&f.scratch.join("writer"), Role::Fill)
-                .unwrap();
-            let reader = transport
-                .open(&f.scratch.join("reader"), Role::Job("job-1"))
-                .unwrap();
+            for (tool, key) in [
+                (Tool::Sccache, "entry"),
+                (Tool::Ccache, "entry"),
+                (Tool::Sccache, ".sccache_check"),
+            ] {
+                store.put_object(&stored(tool, key), b"entry");
+            }
+            let reader = transport.open(&f.scratch.join("reader"), "job-1").unwrap();
             for tool in [Tool::Sccache, Tool::Ccache] {
-                assert_eq!(request(&writer, tool, "PUT", "entry"), 200);
                 assert_eq!(request(&reader, tool, "GET", "entry"), 200);
                 assert_eq!(request(&reader, tool, "GET", "missing"), 404);
                 assert_eq!(request(&reader, tool, "PUT", "forbidden"), 403);
             }
             assert_eq!(
-                request(&writer, Tool::Sccache, "PUT", ".sccache_check"),
-                200
-            );
-            assert_eq!(
                 request(&reader, Tool::Sccache, "GET", ".sccache_check"),
                 200
             );
-            let snapshot =
-                super::super::remote_cache_engine::snapshot(&config, &Catalog::default(), 0);
+            let snapshot = super::super::remote_cache_engine::snapshot(&config);
             assert_eq!(snapshot.sccache.hits, 1);
             assert_eq!(snapshot.sccache.probes, 1);
             assert_eq!(snapshot.sccache.misses, 1);
@@ -165,64 +161,21 @@ fn all_four_remote_cache_switch_combinations_use_real_gateway_and_transport() {
             assert!(snapshot.sccache.p95_ms.is_some());
             provision(&layout, false);
             runtime.watch.reread();
-            assert!(config.unit_remote_cache(false).is_none());
+            assert!(config.unit_remote_cache().is_none());
             assert_eq!(request(&reader, Tool::Sccache, "GET", "entry"), 404);
             provision(&layout, true);
             runtime.watch.reread();
             let new_reader = transport
-                .open(&f.scratch.join("new-reader"), Role::Job("job-2"))
+                .open(&f.scratch.join("new-reader"), "job-2")
                 .unwrap();
             assert_eq!(request(&new_reader, Tool::Sccache, "GET", "entry"), 200);
             for (boat, tenant) in [(true, false), (false, true)] {
                 let mut hosted = config.clone();
                 hosted.boat_profile = boat;
                 hosted.tenant_vm = tenant;
-                assert!(hosted.unit_remote_cache(false).is_some());
-                // A tenant VM may fill its own cache; Boat only ever reads.
-                assert_eq!(hosted.unit_remote_cache(true).is_some(), tenant);
+                assert!(hosted.unit_remote_cache().is_some());
             }
         }
-    }
-}
-
-#[test]
-fn only_a_tenant_whose_provisioning_holds_a_write_key_may_fill() {
-    for keyed in [false, true] {
-        let f = Fixture::new();
-        let mut config = f.config();
-        config.isolate_jobs = true;
-        config.remote_cache = true;
-        config.tenant_vm = true;
-        let layout = Layout::new(f.scratch.join("provisioning"), HostRole::TenantVm);
-        layout.prepare().unwrap();
-        provision(&layout, true);
-        if !keyed {
-            fs::remove_file(layout.key_path(crate::remote_cache::provisioning::KeyRole::Write))
-                .unwrap();
-        }
-        let runtime = runtime(&layout);
-        runtime.watch.reread();
-        config.remote_cache_runtime = Some(runtime);
-        // Jobs read the cache either way.
-        assert!(config.unit_remote_cache(false).is_some(), "{keyed}");
-        assert_eq!(config.tenant_write_key_held(), keyed);
-        // The account check is the last gate, so set it aside here: the
-        // portable fixture has no `motor-cache` account.
-        #[cfg(target_os = "linux")]
-        {
-            config.writer_account = Some(crate::isolation::WriterAccount { uid: 1 });
-        }
-        #[cfg(target_os = "linux")]
-        assert_eq!(config.writer_enabled(), keyed);
-        #[cfg(not(target_os = "linux"))]
-        assert!(!config.writer_enabled());
-
-        // Boat never fills, even with a write key in its files.
-        let mut boat = config.clone();
-        boat.tenant_vm = false;
-        boat.boat_profile = true;
-        assert!(!boat.writer_enabled());
-        assert!(boat.unit_remote_cache(true).is_none());
     }
 }
 
@@ -232,13 +185,11 @@ async fn runner_switch_off_and_ignored_switch_never_read_or_create_provisioning(
         let f = Fixture::new();
         let mut config = f.config();
         config.manual_tick = true;
-        config.disable_warm_builds = true;
         config.remote_cache = switch;
         let directory = config.state_dir().join("cache-provisioning");
         let runner = Runner::open(config).unwrap();
         assert!(!directory.exists());
         assert!(runner.config().remote_cache_runtime.is_none());
-        assert!(runner.publishing_identity().is_none());
         let health = runner.runner_status().health.unwrap().remote_cache.unwrap();
         assert_eq!(
             health.state,
@@ -275,53 +226,6 @@ async fn runner_switch_off_and_ignored_switch_never_read_or_create_provisioning(
 }
 
 #[test]
-fn publication_health_is_bounded_and_contains_no_store_identity() {
-    let f = Fixture::new();
-    let config = f.config();
-    let mut catalog = Catalog::default();
-    for index in 0..20 {
-        let record = catalog
-            .repositories
-            .entry(format!("secret-tenant/repository-{index}"))
-            .or_default();
-        record.filled_descriptor = Some("D".into());
-        record.requested_descriptor = Some("D".into());
-        record.recorded_without_writer.insert("D".into());
-        record.failed_descriptor = Some("f".repeat(64));
-        record.publications.insert(
-            "D".into(),
-            crate::storage::PublicationRecord {
-                identity: crate::storage::StoreIdentity {
-                    endpoint: "secret-endpoint".into(),
-                    bucket: "secret-bucket".into(),
-                    prefix: "secret-prefix".into(),
-                },
-                started_ms: 10,
-                keys: Vec::new(),
-            },
-        );
-    }
-    let health = super::super::remote_cache_engine::snapshot(&config, &catalog, 110);
-    assert_eq!(health.repositories.len(), 16);
-    assert_eq!(health.repositories_omitted, 4);
-    for repository in health.repositories.values() {
-        assert_eq!(repository.publication_age_ms, Some(100));
-        assert!(repository.shortcut);
-        assert_eq!(
-            repository.held_descriptor.as_deref(),
-            Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
-        );
-    }
-    let encoded = serde_json::to_string(&health).unwrap();
-    assert!(!encoded.contains("secret-"));
-    assert!(encoded.len() < 8192, "{} bytes", encoded.len());
-    println!(
-        "bounded remote_cache health: {} bytes (16 repository summaries)",
-        encoded.len()
-    );
-}
-
-#[test]
 fn cache_startup_errors_and_bind_failure_are_uncached_not_job_refusals() {
     let f = Fixture::new();
     let layout = Layout::new(f.scratch.join("provisioning"), HostRole::BuildServer);
@@ -332,9 +236,9 @@ fn cache_startup_errors_and_bind_failure_are_uncached_not_job_refusals() {
     config.isolate_jobs = true;
     config.remote_cache_runtime = Some(runtime.clone());
     runtime.watch.reread();
-    assert!(config.unit_remote_cache(false).is_none());
+    assert!(config.unit_remote_cache().is_none());
     assert_eq!(
-        super::super::remote_cache_engine::snapshot(&config, &Catalog::default(), 0).state,
+        super::super::remote_cache_engine::snapshot(&config).state,
         RemoteCacheState::CacheUnavailable
     );
     assert_uncached_job_starts(&f, &config, "missing provisioning");
@@ -343,11 +247,11 @@ fn cache_startup_errors_and_bind_failure_are_uncached_not_job_refusals() {
     let transport = runtime.transport(TENANT, &[Tool::Sccache]).unwrap();
     fs::create_dir(f.scratch.join("occupied")).unwrap();
     let error = transport
-        .open(&f.scratch.join("occupied"), Role::Job("job-1"))
+        .open(&f.scratch.join("occupied"), "job-1")
         .err()
         .unwrap();
     transport.failed("socket bind or grant", &error);
-    let health = super::super::remote_cache_engine::snapshot(&config, &Catalog::default(), 0);
+    let health = super::super::remote_cache_engine::snapshot(&config);
     assert_eq!(health.state, RemoteCacheState::CacheUnavailable);
     assert!(health.reason.unwrap().contains("AlreadyExists"));
     assert_uncached_job_starts(&f, &config, "socket bind failure");
@@ -431,7 +335,6 @@ fn boat_job_environment(f: &Fixture, config: &Config, phase: &str) -> BTreeMap<S
         memory_mib: None,
         request,
         cpus: vec![1],
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]
@@ -483,7 +386,6 @@ fn assert_uncached_job_starts(f: &Fixture, config: &Config, phase: &str) {
         memory_mib: None,
         request,
         cpus: vec![1],
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]
@@ -517,79 +419,21 @@ fn assert_uncached_job_starts(f: &Fixture, config: &Config, phase: &str) {
     assert_eq!(outcome, Outcome::Exit { code: 23 }, "{phase}");
 }
 
-#[test]
-fn publishing_without_write_sockets_is_not_publication() {
-    let f = Fixture::new();
-    let mut config = f.config();
-    config.manual_tick = true;
-    let runner = Runner::open(config).unwrap();
-    let outcome = runner.fill_publication(
-        &crate::storage::StoreIdentity {
-            endpoint: "e".into(),
-            bucket: "b".into(),
-            prefix: "p".into(),
-        },
-        Uuid::now_v7(),
-        &[],
-    );
-    assert!(
-        matches!(outcome, crate::remote_cache::publication::Outcome::Failed { reason } if reason == "no cache write sockets")
-    );
-}
-
-#[test]
-fn restart_remembers_switch_off_without_forgetting_local_records() {
-    let f = Fixture::new();
-    let mut config = f.config();
-    config.manual_tick = true;
-    let runner = Runner::open(config.clone()).unwrap();
-    {
-        let mut inner = runner.core.inner.lock().unwrap();
-        inner.catalog.publishing_seen = crate::remote_cache::publishing::Seen {
-            switch: true,
-            publishing: true,
-            identity: Some(generation("1", TENANT).identity().recorded()),
-        };
-        inner
-            .catalog
-            .repositories
-            .entry(f.root.clone())
-            .or_default()
-            .filled_descriptor = Some("D".into());
-        runner.catalog(&inner).unwrap();
-    }
-    drop(runner);
-    let runner = Runner::open(config).unwrap();
-    let inner = runner.core.inner.lock().unwrap();
-    let catalog = &inner.catalog;
-    assert!(catalog.publishing_seen.is_default());
-    assert_eq!(
-        catalog.repositories[&f.root].filled_descriptor.as_deref(),
-        Some("D")
-    );
-    assert!(!runner
-        .config()
-        .state_dir()
-        .join("cache-provisioning")
-        .exists());
-}
-
 #[tokio::test]
-async fn production_watcher_connects_health_and_publishing_to_late_provisioning() {
+async fn production_watcher_connects_health_to_late_provisioning() {
     let f = Fixture::new();
     let mut config = f.config();
     config.manual_tick = true;
     let runner = Runner::open(config).unwrap();
     // Reuse the portable backend's initialized core; privileged host-account
     // validation is outside this test. Everything after startup uses the real
-    // process runtime, watcher callback, catalog persistence and health path.
+    // process runtime, watcher callback and health path.
     let mut core = Arc::try_unwrap(runner.core).ok().unwrap();
     core.config.isolate_jobs = true;
     core.config.remote_cache = true;
     let layout = Layout::new(f.scratch.join("late-provisioning"), HostRole::BuildServer);
     layout.prepare().unwrap();
     core.config.remote_cache_runtime = Some(runtime(&layout));
-    core.publishing = Mutex::new(crate::remote_cache::publishing::State::new(true));
     let runner = Runner {
         core: Arc::new(core),
     };
@@ -605,7 +449,6 @@ async fn production_watcher_connects_health_and_publishing_to_late_provisioning(
             .state,
         RemoteCacheState::CacheUnavailable
     );
-    assert!(runner.publishing_identity().is_none());
     provision(&layout, true);
     until(|| {
         runner
@@ -618,17 +461,6 @@ async fn production_watcher_connects_health_and_publishing_to_late_provisioning(
             == RemoteCacheState::Available
     })
     .await;
-    until(|| runner.publishing_identity().is_some()).await;
-    assert!(
-        runner
-            .core
-            .inner
-            .lock()
-            .unwrap()
-            .catalog
-            .publishing_seen
-            .publishing
-    );
     provision(&layout, false);
     until(|| {
         runner
@@ -641,17 +473,6 @@ async fn production_watcher_connects_health_and_publishing_to_late_provisioning(
             == RemoteCacheState::Off
     })
     .await;
-    until(|| runner.publishing_identity().is_none()).await;
-    assert!(
-        !runner
-            .core
-            .inner
-            .lock()
-            .unwrap()
-            .catalog
-            .publishing_seen
-            .publishing
-    );
 }
 
 /// CLOUD's broker owns `/run/motor/cache` on Boat, so a test writes the same
@@ -684,21 +505,19 @@ fn provision_reader(layout: &Layout, enabled: bool) {
 }
 
 #[test]
-fn boat_runner_switch_reads_provisioning_and_never_fills() {
+fn boat_runner_switch_reads_provisioning() {
     let f = Fixture::new();
     let mut config = f.config();
     config.boat_profile = true;
     config.tenant_vm = true;
     config.isolate_jobs = true;
     config.remote_cache = true;
-    let snapshot = |config: &Config| {
-        super::super::remote_cache_engine::snapshot(config, &Catalog::default(), 0)
-    };
+    let snapshot = |config: &Config| super::super::remote_cache_engine::snapshot(config);
     // A job's environment with the cache on: the read-only store client the
     // gateway signs for, through the job's own keyless loopback forwarder.
     let enabled = |config: &Config| {
         assert_eq!(snapshot(config).state, RemoteCacheState::Available);
-        let (generation, forwarders) = config.unit_remote_cache(false).unwrap();
+        let (generation, forwarders) = config.unit_remote_cache().unwrap();
         // The active generation is CLOUD's own file, and each job reaches
         // the gateway only through its own sccache read socket.
         assert_eq!(generation.generation.0, "9");
@@ -708,7 +527,7 @@ fn boat_runner_switch_reads_provisioning_and_never_fills() {
             .any(|forwarder| forwarder.tool() == Tool::Sccache));
     };
     // Cached jobs need no cache variables at all: no store endpoint, no
-    // wrapper, and, above all, nothing that would make the job fill.
+    // wrapper, and nothing that would make the job write.
     let uncached = |config: &Config, phase: &str| {
         let env = boat_job_environment(&f, config, phase);
         for name in [
@@ -744,7 +563,7 @@ fn boat_runner_switch_reads_provisioning_and_never_fills() {
     // The flag alone is not enough: until CLOUD's files arrive the runner is
     // uncached, and a job must still start.
     runtime.watch.reread();
-    assert!(config.unit_remote_cache(false).is_none());
+    assert!(config.unit_remote_cache().is_none());
     assert_eq!(snapshot(&config).state, RemoteCacheState::CacheUnavailable);
     uncached(&config, "boat before provisioning");
 
@@ -753,10 +572,6 @@ fn boat_runner_switch_reads_provisioning_and_never_fills() {
     provision_reader(&layout, true);
     runtime.watch.reread();
     enabled(&config);
-    // Boat never fills, whatever the switch and the provisioning say: the fill
-    // path is refused before provisioning is read.
-    assert!(config.remote_cache_available(true).is_none());
-    assert!(config.unit_remote_cache(true).is_none());
 
     // The tenant's switch turns jobs uncached again, and back on.
     provision_reader(&layout, false);
@@ -802,11 +617,6 @@ fn boat_runner_switch_reads_provisioning_and_never_fills() {
     provision_reader(&layout, true);
     runtime.watch.reread();
     enabled(&config);
-
-    // Neither the cache nor any of its states gives Boat a way to write: the
-    // fill path is refused before provisioning is read.
-    assert!(config.remote_cache_available(true).is_none());
-    assert!(config.unit_remote_cache(true).is_none());
 }
 
 #[test]
@@ -818,13 +628,12 @@ fn boat_manifest_switch_turns_the_cache_on_without_a_runtime() {
     config.boat_profile = true;
     config.tenant_vm = true;
     config.isolate_jobs = true;
-    assert!(config.remote_cache_available(false).is_none());
+    assert!(config.remote_cache_available().is_none());
     config.remote_cache = true;
-    assert!(config.remote_cache_available(false).is_some());
-    assert!(config.remote_cache_available(true).is_none());
+    assert!(config.remote_cache_available().is_some());
     // Without job isolation the switch is ignored on every host type.
     config.isolate_jobs = false;
-    assert!(config.remote_cache_available(false).is_none());
+    assert!(config.remote_cache_available().is_none());
 }
 
 #[derive(Clone, Default)]
@@ -850,7 +659,7 @@ fn captured_logs(f: impl FnOnce()) -> String {
     String::from_utf8(captured).unwrap()
 }
 
-/// A finished non-base job logs the gateway's cumulative per-tool totals, and
+/// A finished job logs the gateway's cumulative per-tool totals, and
 /// a runner with the cache disabled logs nothing.
 #[test]
 fn remote_cache_totals_are_logged_at_job_end() {
@@ -860,19 +669,14 @@ fn remote_cache_totals_are_logged_at_job_end() {
     let layout = Layout::new(f.scratch.join("provisioning"), HostRole::BuildServer);
     layout.prepare().unwrap();
     provision(&layout, true);
-    let gateway_runtime = runtime(&layout);
+    let (gateway_runtime, store) = runtime_with_store(&layout);
     gateway_runtime.watch.reread();
 
     let transport = gateway_runtime
         .transport(TENANT, &[Tool::Sccache, Tool::Ccache])
         .unwrap();
-    let writer = transport
-        .open(&f.scratch.join("writer"), Role::Fill)
-        .unwrap();
-    let reader = transport
-        .open(&f.scratch.join("reader"), Role::Job("job-1"))
-        .unwrap();
-    assert_eq!(request(&writer, Tool::Sccache, "PUT", "entry"), 200);
+    store.put_object(&stored(Tool::Sccache, "entry"), b"entry");
+    let reader = transport.open(&f.scratch.join("reader"), "job-1").unwrap();
     assert_eq!(request(&reader, Tool::Sccache, "GET", "entry"), 200);
     assert_eq!(request(&reader, Tool::Sccache, "GET", "missing"), 404);
     assert_eq!(
@@ -902,7 +706,6 @@ fn remote_cache_totals_are_logged_at_job_end() {
     // gateway, like health does.
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     config.remote_cache = true;
     let runner = Runner::open(config).unwrap();
     let mut core = Arc::try_unwrap(runner.core).ok().unwrap();
@@ -952,7 +755,6 @@ fn remote_cache_totals_are_logged_at_job_end() {
     let f = Fixture::new();
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     assert!(runner.config().remote_cache_runtime.is_none());
     let (request, _) = f.run("true");
@@ -1051,7 +853,6 @@ fn tenant_remote_cache_totals_are_job_private_and_durable() {
         let f = Fixture::new();
         let mut config = f.config();
         config.manual_tick = true;
-        config.disable_warm_builds = true;
         config.tenant_vm = true;
         config.remote_cache = enabled;
         let runner = Runner::open(config).unwrap();
@@ -1066,12 +867,10 @@ fn tenant_remote_cache_totals_are_job_private_and_durable() {
         let sockets = write.then(|| {
             let transport = gateway_runtime
                 .transport(TENANT, &[Tool::Sccache, Tool::Ccache])
-                .unwrap();
+                .unwrap()
+                .job_write(true);
             let sockets = transport
-                .open(
-                    &f.scratch.join("job-cache"),
-                    Role::JobWrite(&id.to_string()),
-                )
+                .open(&f.scratch.join("job-cache"), &id.to_string())
                 .unwrap();
             let key = format!("{id}-entry");
             assert_eq!(self::request(&sockets, Tool::Sccache, "PUT", &key), 200);

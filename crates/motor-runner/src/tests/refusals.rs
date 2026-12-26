@@ -111,7 +111,7 @@ fn refusal_logs_preserve_errors_from_transfer_fetch_setup_restart_and_attach() {
     let (fetch, _) = f.run("true");
     runner.accept(fetch.clone()).unwrap();
     let missing = f.scratch.join("missing-upload");
-    let log = logs(|| runner.fetch_run(&fetch, &missing, true).unwrap());
+    let log = logs(|| runner.fetch_run(&fetch, &missing).unwrap());
     assert_refusal(&log, fetch.job_id, "BundleRejected", "error=");
     assert!(
         log.contains("could not open") && log.contains(text(&missing)),
@@ -138,7 +138,6 @@ fn refusal_logs_preserve_errors_from_transfer_fetch_setup_restart_and_attach() {
                     memory_mib: None,
                     cpus: vec![1, 17],
                     request: setup.clone(),
-                    base: false,
                     recorded: BTreeMap::new(),
                     snapshots: None,
                     #[cfg(target_os = "linux")]
@@ -247,7 +246,6 @@ fn repeated_terminal_persistence_failures_warn_once() {
     let failures_left = Arc::new(Mutex::new(0usize));
     let mut c = f.config();
     c.manual_tick = true;
-    c.disable_warm_builds = true;
     c.catalog_write = Some({
         let failures_left = failures_left.clone();
         Arc::new(move |step| {

@@ -20,7 +20,7 @@ async fn started_is_recorded_only_after_setup_with_capacity_wait() {
         .dropping
         .insert(f.key.clone());
     let spool = f.spool(&runner, &request, &bytes);
-    runner.fetch_run(&request, &spool.directory, true).unwrap();
+    runner.fetch_run(&request, &spool.directory).unwrap();
     f.clock.fetch_add(25, Ordering::SeqCst);
     runner.core.inner.lock().unwrap().dropping.remove(&f.key);
     runner.tick().unwrap();
@@ -41,7 +41,7 @@ async fn started_is_recorded_only_after_setup_with_capacity_wait() {
         .unwrap()
         .queue_wait_1h
         .unwrap();
-    // The warm build contributes a zero-wait sample alongside this job.
+    // The warmup job contributes a zero-wait sample alongside this job.
     assert_eq!(wait.p50_ms, 0);
     assert_eq!(wait.p90_ms, 25);
     assert_eq!(wait.refusals, 0);
@@ -74,7 +74,6 @@ async fn linux_command_has_no_windows_checkout_notice() {
     f.submit(&runner, &request, &bytes);
     let terminal = terminal(&runner, request.job_id).await;
     assert_eq!(terminal.last_seq(), Some(1));
-    base_done(&runner).await;
     let replay = runner.replay(request.job_id, 0).unwrap();
     let output = replay
         .iter()
@@ -98,7 +97,6 @@ async fn started_replay_is_inclusive_durable_and_not_repeated() {
     let terminal = terminal(&runner, request.job_id).await;
     assert_eq!(terminal.last_seq(), Some(1));
     let terminal_bytes = serde_json::to_vec(&Frame::Terminal(terminal)).unwrap();
-    base_done(&runner).await;
     let before = runner.replay(request.job_id, 0).unwrap();
     assert!(matches!(
         before.first(),
@@ -463,7 +461,6 @@ async fn launch_fault_inner(stage: &'static str, isolated: bool) {
     let mut config = f.config();
     // Dispatch explicitly so a scheduler tick cannot race the cleanup lock probe.
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     config.isolate_jobs = isolated;
     config.long_work = Some(hold.hook());
     if stage == "save" {
@@ -552,8 +549,7 @@ async fn partial_release_failure_stops_and_reaps_without_no_start_claim() {
 #[tokio::test]
 async fn change_collection_failure_still_persists_terminal_and_releases_owner() {
     let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open_with_backend(
         config,
         Box::new(FaultBackend {

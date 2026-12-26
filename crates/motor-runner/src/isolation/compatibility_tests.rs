@@ -242,7 +242,7 @@ fn identity_prepared_bind_list_case(enabled: bool) {
         base_commit: None,
     }];
     with_capture_host(|| {
-        let sandbox = Sandbox::prepare_role(
+        let sandbox = Sandbox::prepare(
             Uuid::now_v7(),
             &config.state_dir(),
             plan.host.as_path(),
@@ -255,7 +255,6 @@ fn identity_prepared_bind_list_case(enabled: bool) {
             &BTreeMap::new(),
             &tree,
             plan.caller.text(),
-            false,
             config.tenant_vm,
             false,
             None,

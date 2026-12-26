@@ -1,5 +1,4 @@
 use super::fork_adoption::next_boot;
-use super::isolated_targets::{base_store_config, base_store_runner, drive_base_store};
 use super::*;
 
 const BUILD: &str = "cargo build --workspace --locked --offline --message-format=json";
@@ -63,7 +62,16 @@ fn snapshot(f: &Fixture) {
 }
 
 fn job_config(f: &Fixture) -> Config {
-    let mut config = base_store_config(f, BUILD);
+    // Worker threads need a process-wide subscriber, just like the real daemon.
+    let _ = motor_protocol::logging::init("[fork-adoption-test]");
+    let mut config = f.config();
+    config.isolate_jobs = true;
+    config.manual_tick = true;
+    config.account_subject = Some("acct:00000000000000000000000000".into());
+    config.fixed_path_repositories = vec![f.root.clone()];
+    fs::create_dir_all(config.state_dir()).unwrap();
+    fs::create_dir_all(&config.workspace_roots[0]).unwrap();
+    require_reflink_scratch(&config.state_dir());
     config.tenant_vm = true;
     config.per_job = true;
     config.image_cargo = f.scratch.join("image-cargo");
@@ -192,6 +200,20 @@ fn fixture() -> (AdoptionFixture, Config) {
     (f, config)
 }
 
+async fn drive(runner: &Runner, condition: impl Fn() -> bool) {
+    for _ in 0..2000 {
+        runner.tick().unwrap();
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "adoption condition timed out: {}",
+        runner_diagnostics(runner)
+    );
+}
+
 async fn run(f: &Fixture, runner: &Runner, key: &str, command: &str) -> String {
     let (mut request, mut bytes) = f.run_worktree(command);
     request.workspace_key = key.into();
@@ -200,7 +222,7 @@ async fn run(f: &Fixture, runner: &Runner, key: &str, command: &str) -> String {
     request.bundles.truncate(1);
     bytes.truncate(1);
     f.submit(runner, &request, &bytes);
-    drive_base_store(runner, || {
+    drive(runner, || {
         let inner = runner.core.inner.lock().unwrap();
         inner.jobs[&request.job_id].terminal.is_some() && inner.finalizing.is_empty()
     })
@@ -230,17 +252,17 @@ fn compiled(output: &str) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires root, systemd, motor-cache/motor-job accounts and reflink scratch"]
+#[ignore = "requires root, systemd, the motor-job account and reflink scratch"]
 async fn isolated_fork_adoption_fixed_path_build_folder_hash_compiles_zero_crates() {
     let (f, config) = fixture();
-    let donor = base_store_runner(config.clone());
+    let donor = Runner::open(config.clone()).unwrap();
     assert_eq!(
         compiled(&run(&f, &donor, &f.key, BUILD).await),
         BTreeSet::from(["adopt_a".into(), "adopt_b".into()])
     );
     drop(donor);
     next_boot(&config, true);
-    let successor = base_store_runner(config);
+    let successor = Runner::open(config).unwrap();
     let key = format!("{}/.worktrees/y", f.key);
     let output = run(&f, &successor, &key, BUILD).await;
     assert!(
@@ -253,16 +275,16 @@ async fn isolated_fork_adoption_fixed_path_build_folder_hash_compiles_zero_crate
 }
 
 #[tokio::test]
-#[ignore = "requires root, systemd, motor-cache/motor-job accounts and reflink scratch"]
+#[ignore = "requires root, systemd, the motor-job account and reflink scratch"]
 async fn isolated_fork_adoption_rebuilds_crate_the_donor_skipped() {
     let (f, config) = fixture();
-    let donor = base_store_runner(config.clone());
+    let donor = Runner::open(config.clone()).unwrap();
     run(&f, &donor, &f.key, BUILD).await;
     drop(donor);
     next_boot(&config, false);
     save(&f.main, "b/src/input", "second\n");
     snapshot(&f);
-    let donor = base_store_runner(config.clone());
+    let donor = Runner::open(config.clone()).unwrap();
     let partial = run(
         &f,
         &donor,
@@ -273,7 +295,7 @@ async fn isolated_fork_adoption_rebuilds_crate_the_donor_skipped() {
     assert!(compiled(&partial).is_empty(), "{partial}");
     drop(donor);
     next_boot(&config, true);
-    let successor = base_store_runner(config);
+    let successor = Runner::open(config).unwrap();
     let key = f.scratch.join("remote/worktrees/y");
     let output = run(
         &f,
@@ -290,31 +312,31 @@ async fn isolated_fork_adoption_rebuilds_crate_the_donor_skipped() {
 }
 
 #[tokio::test]
-#[ignore = "requires root, systemd, motor-cache/motor-job accounts and reflink scratch"]
+#[ignore = "requires root, systemd, the motor-job account and reflink scratch"]
 async fn isolated_fork_adoption_changed_tree_removes_donor_untracked_files() {
     let (f, config) = fixture();
-    let donor = base_store_runner(config.clone());
+    let donor = Runner::open(config.clone()).unwrap();
     run(&f, &donor, &f.key, "printf leftover > donor-junk").await;
     assert!(Path::new(&f.key).join("donor-junk").exists());
     drop(donor);
     next_boot(&config, true);
     save(&f.main, "b/src/input", "changed\n");
     snapshot(&f);
-    let successor = base_store_runner(config);
+    let successor = Runner::open(config).unwrap();
     let key = f.scratch.join("remote/worktrees/y");
     run(&f, &successor, text(&key), "test ! -e donor-junk").await;
     assert!(!key.join("donor-junk").exists());
 }
 
 #[tokio::test]
-#[ignore = "requires root, systemd, motor-cache/motor-job accounts and reflink scratch"]
+#[ignore = "requires root, systemd, the motor-job account and reflink scratch"]
 async fn isolated_fork_adoption_without_marker_stays_cold() {
     let (f, config) = fixture();
-    let donor = base_store_runner(config.clone());
+    let donor = Runner::open(config.clone()).unwrap();
     run(&f, &donor, &f.key, BUILD).await;
     drop(donor);
     next_boot(&config, false);
-    let successor = base_store_runner(config);
+    let successor = Runner::open(config).unwrap();
     let key = f.scratch.join("remote/worktrees/y");
     let output = run(&f, &successor, text(&key), BUILD).await;
     assert_eq!(

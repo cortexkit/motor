@@ -1,4 +1,4 @@
-//! The remote cache transport in job and fill units: which sockets each unit
+//! The remote cache transport in job units: which sockets each unit
 //! gets, how its fixed shell starts the forwarders, and what a unit can do to
 //! its own forwarder.
 //!
@@ -15,7 +15,7 @@ use crate::remote_cache::gateway::{Endpoint, Tool};
 use crate::remote_cache::transport::tests::{
     free_port, s3_path, stored_sccache, FakeCache, ProcessGroup,
 };
-use crate::remote_cache::transport::{Forwarder, Role, Transport};
+use crate::remote_cache::transport::{Forwarder, Transport};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
@@ -64,9 +64,7 @@ fn start_unit_shell(
     assert_eq!(args.last().unwrap(), command);
     let shell = args[args.len() - 3]
         .replace("/motor-tools/cache-forwarder", forwarder.to_str().unwrap())
-        .replace("/motor-gateway/", "")
-        // The writer's Cargo preflight is not what these tests check.
-        .replace("/bin/bash /motor-tools/writer-cargo-check.sh", "true");
+        .replace("/motor-gateway/", "");
     let mut child = Command::new("/bin/bash")
         .args(["-c", &shell, USER, command])
         .current_dir(sockets)
@@ -135,9 +133,6 @@ fn rendered_argv(
 }
 
 /// SHA-256 of the rendered argv of every remote case below.
-///
-/// Each of the four rendered fill cases now uses the 24 GiB floor for
-/// `MemoryMax` and `/dev/shm`; every other argument is unchanged.
 const REMOTE_PINNED_SHA256: &str =
     "c6840981a37adc99507e51fd61001cbf12e78fd2945fef40bbf9845a312e7f95";
 
@@ -154,26 +149,16 @@ fn forwarders_start_right_after_the_gate_and_change_nothing_else() {
         sandbox
     };
     let job_tools = [Forwarder::new(Tool::Sccache, 4301)];
-    let fill_tools = [
-        Forwarder::new(Tool::Sccache, 4301),
-        Forwarder::new(Tool::Ccache, 4302),
-    ];
     let make = |kind: &str| {
-        let mut sandbox = bound(f.command_sandbox());
+        let sandbox = bound(f.command_sandbox());
         match kind {
-            "writer" => {
-                sandbox.writer = true;
-                sandbox.user = WRITER_USER;
-                sandbox
-            }
             "tenant" => sandbox.in_tenant_vm(true),
             "boat-private-pids" => sandbox.with_boat_profile(true, true, Some(14 << 30)),
             _ => sandbox,
         }
     };
-    let cases: [(&str, &[Forwarder]); 4] = [
+    let cases: [(&str, &[Forwarder]); 3] = [
         ("build-server", &job_tools),
-        ("writer", &fill_tools),
         ("tenant", &job_tools),
         ("boat-private-pids", &job_tools),
     ];
@@ -196,9 +181,7 @@ fn forwarders_start_right_after_the_gate_and_change_nothing_else() {
         let mut plain = make(name);
         plain.id = remote.id;
         // sccache statistics are captured once its integration is on, which
-        // also covers a job unit without a local cache directory. A fill's
-        // shell already captures them, so only a job's shell gains that part.
-        let fill = name == "writer";
+        // also covers a unit without a local cache directory.
         for durable in [true, false] {
             for env in [&[][..], &cached[..]] {
                 let with = rendered_argv(&remote, &f, durable, env);
@@ -208,25 +191,9 @@ fn forwarders_start_right_after_the_gate_and_change_nothing_else() {
                     "{name}: {with}"
                 );
                 assert_eq!(with.matches(&starts).count(), 1, "{name}: {with}");
-                let ccache_stats =
-                    "ccache --print-stats >/motor-output/ccache-stats 2>/dev/null || true; ";
-                // When the ccache forwarder is enabled, assert its added stats
-                // capture exactly once, then remove only that capture so the
-                // pinned digest and comparison with no-forwarder argv remain
-                // unchanged.
-                let normalized = if durable
-                    && tools
-                        .iter()
-                        .any(|forwarder| forwarder.tool() == Tool::Ccache)
-                {
-                    assert_eq!(with.matches(ccache_stats).count(), 1, "{name}: {with}");
-                    with.replacen(ccache_stats, "", 1)
-                } else {
-                    with.clone()
-                };
-                let stripped = normalized.replacen(&starts, "", 1);
+                let stripped = with.replacen(&starts, "", 1);
                 let stats_command = " sccache --show-stats --stats-format=json >/motor-output/cache-stats 2>/dev/null || true;";
-                let expected = if durable && env.is_empty() && !fill {
+                let expected = if durable && env.is_empty() {
                     assert_eq!(stripped.matches(stats_command).count(), 1, "{name}: {with}");
                     stripped.replacen(stats_command, "", 1)
                 } else {
@@ -237,7 +204,7 @@ fn forwarders_start_right_after_the_gate_and_change_nothing_else() {
                     "== {name} durable={durable} cached={}\n",
                     !env.is_empty()
                 ));
-                pinned.push_str(&normalized);
+                pinned.push_str(&with);
             }
         }
     }
@@ -279,12 +246,22 @@ fn prepare_job_with_shared_cache(
     shared_compile_cache: bool,
     remote: Option<&Transport>,
 ) -> Sandbox {
-    let target = f.scratch.join("job-target");
+    prepare_job_in(f, &f.workspace, tree, shared_compile_cache, remote)
+}
+
+fn prepare_job_in(
+    f: &Fixture,
+    workspace: &Path,
+    tree: &str,
+    shared_compile_cache: bool,
+    remote: Option<&Transport>,
+) -> Sandbox {
+    let target = workspace.with_extension("job-target");
     fs::create_dir_all(&target).unwrap();
-    Sandbox::prepare_role(
+    Sandbox::prepare(
         Uuid::now_v7(),
         &f.state,
-        &f.workspace,
+        workspace,
         &target,
         &[],
         None,
@@ -293,8 +270,7 @@ fn prepare_job_with_shared_cache(
         &BTreeMap::new(),
         &BTreeMap::new(),
         tree,
-        f.workspace.to_str().unwrap(),
-        false,
+        workspace.to_str().unwrap(),
         false,
         shared_compile_cache,
         None,
@@ -307,36 +283,12 @@ fn prepare_job_with_shared_cache(
     .unwrap_or_else(|error| panic!("prepare job sandbox: {error}"))
 }
 
-/// A fill unit in its own workspace, as production fills run in their own
-/// `.motor-base-…` checkout: preparing a fill hands its workspace to the
-/// writer account with private permissions, after which the runner can no
-/// longer read it to prepare any other unit. Returns the fill and its
-/// workspace.
-fn prepare_fill(f: &Fixture, remote: Option<&Transport>) -> (Sandbox, PathBuf) {
-    let workspace = f.scratch.join("fill-workspace");
+/// A job of another workspace, prepared next to the job under test.
+fn prepare_other_job(f: &Fixture, remote: &Transport) -> Sandbox {
+    let workspace = f.scratch.join("other-workspace");
     fs::create_dir_all(&workspace).unwrap();
     let tree = cargo_fixture(&workspace);
-    let target = f.scratch.join("fill-target");
-    fs::create_dir_all(&target).unwrap();
-    let fill = Sandbox::prepare_writer(
-        Uuid::now_v7(),
-        &f.state,
-        &workspace,
-        &target,
-        None,
-        &f.state.join("slots"),
-        1,
-        &BTreeMap::new(),
-        &tree,
-        &JavascriptTools::for_role(ToolchainRole::BuildServer),
-        false,
-        false,
-        true,
-        remote,
-        None,
-    )
-    .unwrap_or_else(|error| panic!("prepare fill sandbox: {error}"));
-    (fill, workspace)
+    prepare_job_in(f, &workspace, &tree, false, Some(remote))
 }
 
 /// A unit's mounts with its private runtime directory replaced by a
@@ -358,7 +310,7 @@ fn names(arguments: &[String], path: &Path) -> bool {
 }
 
 #[test]
-fn ccache_outputs_are_preallocated_bound_and_granted_for_jobs_and_no_cargo_fills() {
+fn ccache_outputs_are_preallocated_bound_and_granted() {
     let f = Fixture::new();
     fs::write(
         f.workspace.join("unit.c"),
@@ -382,76 +334,55 @@ fn ccache_outputs_are_preallocated_bound_and_granted_for_jobs_and_no_cargo_fills
             fake_privileged_output(command).unwrap_or_else(|| command.output())
         }),
         || {
-            for writer in [false, true] {
-                let target = f.scratch.join(if writer {
-                    "ccache-fill-target"
-                } else {
-                    "ccache-job-target"
-                });
-                fs::create_dir_all(&target).unwrap();
-                let sandbox = Sandbox::prepare_role(
-                    Uuid::now_v7(),
-                    &f.state,
-                    &f.workspace,
-                    &target,
-                    &[],
-                    None,
-                    &f.state.join("slots"),
-                    1,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &tree,
-                    f.workspace.to_str().unwrap(),
-                    writer,
-                    false,
-                    false,
-                    None,
-                    &JavascriptTools::for_role(ToolchainRole::BuildServer),
-                    Some(&remote),
-                    false,
-                    None,
-                    &[],
-                )
+            let target = f.scratch.join("ccache-job-target");
+            fs::create_dir_all(&target).unwrap();
+            let sandbox = Sandbox::prepare(
+                Uuid::now_v7(),
+                &f.state,
+                &f.workspace,
+                &target,
+                &[],
+                None,
+                &f.state.join("slots"),
+                1,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &tree,
+                f.workspace.to_str().unwrap(),
+                false,
+                false,
+                None,
+                &JavascriptTools::for_role(ToolchainRole::BuildServer),
+                Some(&remote),
+                false,
+                None,
+                &[],
+            )
+            .unwrap();
+            let stats = sandbox.runtime.0.join("output/ccache-stats");
+            assert!(fs::symlink_metadata(&stats).unwrap().is_file());
+            assert_eq!(fs::metadata(&stats).unwrap().len(), 0);
+            assert!(sandbox
+                .read_write
+                .contains(&bind(&stats, Path::new("/motor-output/ccache-stats")).unwrap()));
+            assert!(acls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|args| args.iter().any(|arg| arg == stats.to_str().unwrap())));
+            let command = sandbox
+                .command("exit 7", &f.workspace, &[], true, &[], 0)
                 .unwrap();
-                let stats = sandbox.runtime.0.join("output/ccache-stats");
-                assert!(fs::symlink_metadata(&stats).unwrap().is_file());
-                assert_eq!(fs::metadata(&stats).unwrap().len(), 0);
-                assert!(sandbox
-                    .read_write
-                    .contains(&bind(&stats, Path::new("/motor-output/ccache-stats")).unwrap()));
-                assert!(acls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|args| args.iter().any(|arg| arg == stats.to_str().unwrap())));
-                let command = sandbox
-                    .command("exit 7", &f.workspace, &[], true, &[], 0)
-                    .unwrap();
-                let args = command
-                    .get_args()
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>();
-                let shell = &args[args.len() - 3];
-                assert!(shell.contains("ccache --print-stats >/motor-output/ccache-stats"));
-                assert!(
-                    shell.find("code=$?").unwrap() < shell.find("ccache --print-stats").unwrap()
-                );
-                if writer {
-                    assert_eq!(
-                        fs::read_to_string(sandbox.runtime.0.join("tools/writer-cargo-check.sh"))
-                            .unwrap(),
-                        crate::writer::fill::CARGO_CHECK
-                    );
-                    assert!(sandbox
-                        .runtime
-                        .0
-                        .join("tools/writer-preflight.py")
-                        .is_file());
-                }
-            }
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let shell = &args[args.len() - 3];
+            assert!(shell.contains("ccache --print-stats >/motor-output/ccache-stats"));
+            assert!(shell.find("code=$?").unwrap() < shell.find("ccache --print-stats").unwrap());
         },
     );
-    assert!(!output_names(false, false).contains(&"ccache-stats"));
+    assert!(!output_names(false).contains(&"ccache-stats"));
 }
 
 #[test]
@@ -492,12 +423,7 @@ fn assert_hosted_remote_sccache(role: crate::remote_cache::provisioning::HostRol
     config.boat_profile = role == HostRole::Boat;
     config.tenant_vm = role == HostRole::TenantVm;
     assert!(!config.shared_compile_cache());
-    assert!(config.remote_cache_available(false).is_some());
-    // A tenant VM may fill its own cache; Boat only ever reads.
-    assert_eq!(
-        config.remote_cache_available(true).is_some(),
-        role == HostRole::TenantVm
-    );
+    assert!(config.remote_cache_available().is_some());
     let cache = FakeCache::new();
     let port = free_port();
     let remote = cache.transport(&[(Tool::Sccache, port)]);
@@ -627,9 +553,14 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
     let tree = cargo_fixture(&f.workspace);
     let cache = FakeCache::new();
     cache.store.put_object(&stored_sccache("k"), b"cached");
-    let (job_port, fill_port, fill_ccache_port) = (free_port(), free_port(), free_port());
+    let (job_port, writing_port, writing_ccache_port) = (free_port(), free_port(), free_port());
     let reads = cache.transport(&[(Tool::Sccache, job_port)]);
-    let writes = cache.transport(&[(Tool::Sccache, fill_port), (Tool::Ccache, fill_ccache_port)]);
+    let writes = cache
+        .transport(&[
+            (Tool::Sccache, writing_port),
+            (Tool::Ccache, writing_ccache_port),
+        ])
+        .job_write(true);
     let acls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
     let log = acls.clone();
     crate::systemd::with_process_hook(
@@ -652,9 +583,9 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
         || {
             let plain = prepare_job(&f, &tree, None);
             let job = prepare_job(&f, &tree, Some(&reads));
-            let (fill, fill_workspace) = prepare_fill(&f, Some(&writes));
+            let writing = prepare_other_job(&f, &writes);
             let job_sockets = job.runtime.0.join("gateway");
-            let fill_sockets = fill.runtime.0.join("gateway");
+            let writing_sockets = writing.runtime.0.join("gateway");
             let job_tools = job.runtime.0.join("tools");
 
             // The job sees its own socket directory and the tool directory,
@@ -685,14 +616,15 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
                 [Forwarder::new(Tool::Sccache, job_port)]
             );
             assert_eq!(
-                fill.cache_forwarders,
+                writing.cache_forwarders,
                 [
-                    Forwarder::new(Tool::Sccache, fill_port),
-                    Forwarder::new(Tool::Ccache, fill_ccache_port)
+                    Forwarder::new(Tool::Sccache, writing_port),
+                    Forwarder::new(Tool::Ccache, writing_ccache_port)
                 ]
             );
 
-            // A job's socket is a read socket; a fill's are write sockets.
+            // A job's sockets only read, except sccache's in a job that may
+            // write the cache.
             let endpoints = |sandbox: &Sandbox| {
                 sandbox
                     .runtime
@@ -706,10 +638,10 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
             };
             assert_eq!(endpoints(&job), [(Tool::Sccache, Endpoint::Read)]);
             assert_eq!(
-                endpoints(&fill),
+                endpoints(&writing),
                 [
-                    (Tool::Sccache, Endpoint::Write),
-                    (Tool::Ccache, Endpoint::Write)
+                    (Tool::Sccache, Endpoint::JobCreate),
+                    (Tool::Ccache, Endpoint::Read)
                 ]
             );
 
@@ -723,22 +655,26 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
                     .collect::<Vec<_>>()
             };
             let job_runtime = word(&job.runtime.0).unwrap();
-            let fill_runtime = word(&fill.runtime.0).unwrap();
-            assert!(all(&job).iter().all(|mount| !mount.contains(&fill_runtime)));
-            assert!(all(&fill).iter().all(|mount| !mount.contains(&job_runtime)));
-            assert!(all(&fill).contains(&bind(&fill_sockets, Path::new("/motor-gateway")).unwrap()));
+            let writing_runtime = word(&writing.runtime.0).unwrap();
+            assert!(all(&job)
+                .iter()
+                .all(|mount| !mount.contains(&writing_runtime)));
+            assert!(all(&writing)
+                .iter()
+                .all(|mount| !mount.contains(&job_runtime)));
+            assert!(all(&writing)
+                .contains(&bind(&writing_sockets, Path::new("/motor-gateway")).unwrap()));
 
-            // Only the unit's own account may connect: one grant per unit,
-            // naming exactly its sockets, and no grant to the job account
-            // ever reaches a fill's socket directory.
+            // The job account may connect to nothing but the sockets: one
+            // grant per unit, naming exactly its own.
             let acls = acls.lock().unwrap().clone();
             let job_grants: Vec<_> = acls.iter().filter(|acl| names(acl, &job_sockets)).collect();
-            let fill_grants: Vec<_> = acls
+            let writing_grants: Vec<_> = acls
                 .iter()
-                .filter(|acl| names(acl, &fill_sockets))
+                .filter(|acl| names(acl, &writing_sockets))
                 .collect();
             assert_eq!(job_grants.len(), 1, "{acls:?}");
-            assert_eq!(fill_grants.len(), 1, "{acls:?}");
+            assert_eq!(writing_grants.len(), 1, "{acls:?}");
             let tail = |acl: &Vec<String>| {
                 let start = acl.iter().position(|argument| argument == "-P").unwrap();
                 acl[start..].to_vec()
@@ -754,24 +690,22 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
                 ]
             );
             assert_eq!(
-                tail(fill_grants[0]),
+                tail(writing_grants[0]),
                 [
                     "-P".to_string(),
                     "-m".into(),
-                    "u:motor-cache:rw".into(),
+                    "u:motor-job:rw".into(),
                     "--".into(),
-                    fill_sockets.join("sccache.sock").to_str().unwrap().into(),
-                    fill_sockets.join("ccache.sock").to_str().unwrap().into(),
+                    writing_sockets
+                        .join("sccache.sock")
+                        .to_str()
+                        .unwrap()
+                        .into(),
+                    writing_sockets.join("ccache.sock").to_str().unwrap().into(),
                 ]
             );
-            for acl in &acls {
-                if acl.iter().any(|argument| argument.contains("motor-job")) {
-                    assert!(!names(acl, &fill_sockets), "{acl:?}");
-                }
-            }
-
             // The job reads through its forwarder; its read socket refuses a
-            // PUT, and its socket directory holds no write socket at all.
+            // PUT, and its socket directory holds no other socket.
             let mut entries: Vec<_> = fs::read_dir(&job_sockets)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -790,35 +724,7 @@ fn prepared_units_get_only_their_own_sockets_and_the_forwarder() {
             assert!(stdout.contains("\r\n\r\ncached"), "{stdout}");
             assert!(stdout.contains("HTTP/1.1 403 "), "{stdout}");
 
-            // The fill PUTs through its forwarder and write socket.
-            let script = format!(
-                "{}exit 0",
-                request(fill_port, "PUT", &s3_path("fill"), "hello")
-            );
-            let (code, stdout) = start_unit_shell(
-                &fill,
-                &script,
-                &fill.runtime.0.join("tools/cache-forwarder"),
-                &fill_sockets,
-                &fill_workspace,
-            )
-            .finish();
-            assert_eq!(code, Some(0), "{stdout}");
-            assert!(stdout.starts_with("HTTP/1.1 200 OK\r\n"), "{stdout}");
-            let puts: Vec<_> = cache
-                .store
-                .seen()
-                .into_iter()
-                .filter(|seen| seen.method == "PUT")
-                .map(|seen| (seen.path, seen.body))
-                .collect();
-            assert_eq!(puts, [(stored_sccache("fill"), b"hello".to_vec())]);
-            let ledger = fill.runtime.2.get().unwrap().listeners()[0]
-                .binding()
-                .ledger()
-                .unwrap()
-                .summary();
-            assert_eq!((ledger.puts_stored, ledger.puts_failed), (1, 0));
+            assert!(cache.store.seen().iter().all(|seen| seen.method != "PUT"));
 
             // Reclaiming a unit's runtime directory stops its sockets.
             let job_socket = job_sockets.join("sccache.sock");
@@ -837,11 +743,11 @@ fn a_job_that_kills_its_forwarder_affects_only_itself() {
     let (port_a, port_b) = (free_port(), free_port());
     let sockets_a = cache
         .transport(&[(Tool::Sccache, port_a)])
-        .open(&f.scratch.join("gateway-a"), Role::Job("job-a"))
+        .open(&f.scratch.join("gateway-a"), "job-a")
         .unwrap();
     let sockets_b = cache
         .transport(&[(Tool::Sccache, port_b)])
-        .open(&f.scratch.join("gateway-b"), Role::Job("job-b"))
+        .open(&f.scratch.join("gateway-b"), "job-b")
         .unwrap();
     let job_a = with_forwarders(f.command_sandbox(), sockets_a.forwarders());
     let job_b = with_forwarders(f.command_sandbox(), sockets_b.forwarders());
@@ -903,11 +809,11 @@ fn a_job_whose_forwarder_port_is_taken_runs_uncached_with_its_exit_code() {
     let port_b = free_port();
     let sockets_a = cache
         .transport(&[(Tool::Sccache, port_a)])
-        .open(&f.scratch.join("gateway-a"), Role::Job("job-a"))
+        .open(&f.scratch.join("gateway-a"), "job-a")
         .unwrap();
     let sockets_b = cache
         .transport(&[(Tool::Sccache, port_b)])
-        .open(&f.scratch.join("gateway-b"), Role::Job("job-b"))
+        .open(&f.scratch.join("gateway-b"), "job-b")
         .unwrap();
     let job_a = with_forwarders(f.command_sandbox(), sockets_a.forwarders());
     let job_b = with_forwarders(f.command_sandbox(), sockets_b.forwarders());
@@ -934,7 +840,7 @@ fn a_job_whose_forwarder_port_is_taken_runs_uncached_with_its_exit_code() {
     drop(occupier);
 }
 
-/// A job's or fill's command that tries to connect to each Unix socket in
+/// A job's command that tries to connect to each Unix socket in
 /// `paths` and prints `connected` or the errno for each. The process changes
 /// into the socket's directory first, so a long host path cannot fail the
 /// connect for its length alone.
@@ -947,31 +853,6 @@ fn connect_script(paths: &[&Path]) -> String {
         "python3 - {} <<'EOF'\nimport os, socket, sys\nfor path in sys.argv[1:]:\n    try:\n        os.chdir(os.path.dirname(path))\n        s = socket.socket(socket.AF_UNIX)\n        s.connect(os.path.basename(path))\n        print('connected')\n    except OSError as error:\n        print('errno', error.errno)\nEOF\n",
         paths.join(" ")
     )
-}
-
-/// Gives the scratch tree back to the runner when a test ends, after fills
-/// handed parts of it to the writer account, so the fixture can remove it.
-struct ReclaimScratch(PathBuf);
-
-impl Drop for ReclaimScratch {
-    fn drop(&mut self) {
-        reclaim_runtime(&self.0).expect("reclaim scratch handed to the writer account");
-    }
-}
-
-/// What the runner sets up once before any real fill unit can start, as at
-/// runner startup: the writer's shared compile cache (a fill binds it
-/// read-write, and that mount is not optional) and the writer account's read
-/// access to the shared toolchain.
-fn prepare_fill_host(f: &Fixture) -> ReclaimScratch {
-    let reclaim = ReclaimScratch(f.scratch.clone());
-    let account =
-        validate_writer_account().unwrap_or_else(|error| panic!("writer account: {error}"));
-    prepare_writer_shared_read_access(&JavascriptTools::for_role(ToolchainRole::BuildServer), None)
-        .unwrap_or_else(|error| panic!("writer read access to the toolchain: {error}"));
-    prepare_writer_cache(&f.state.join("sccache/fleet"), account)
-        .unwrap_or_else(|error| panic!("writer compile cache: {error}"));
-    reclaim
 }
 
 /// Runs `script` in a real unit; every step names itself when it fails.
@@ -1005,16 +886,18 @@ fn run_unit(
 
 #[test]
 #[ignore = "requires the trusted build-server isolation gate; see motor-runner README"]
-fn isolated_job_cannot_connect_to_a_fills_write_endpoint() {
+fn isolated_job_cannot_connect_to_another_jobs_write_socket() {
     let f = Fixture::new();
-    let _reclaim = prepare_fill_host(&f);
     let tree = cargo_fixture(&f.workspace);
     let cache = FakeCache::new();
     cache.store.put_object(&stored_sccache("k"), b"cached");
     let port = free_port();
     let job = prepare_job(&f, &tree, Some(&cache.transport(&[(Tool::Sccache, port)])));
-    let (fill, _) = prepare_fill(&f, Some(&cache.transport(&[(Tool::Sccache, port)])));
-    let write_socket = fill.runtime.0.join("gateway/sccache.sock");
+    let writing = prepare_other_job(
+        &f,
+        &cache.transport(&[(Tool::Sccache, port)]).job_write(true),
+    );
+    let write_socket = writing.runtime.0.join("gateway/sccache.sock");
     assert!(write_socket.exists());
     let script = format!(
         "{}{}exit 0",
@@ -1024,7 +907,7 @@ fn isolated_job_cannot_connect_to_a_fills_write_endpoint() {
     let (status, stdout, stderr) = run_unit(&job, &script, &f.workspace);
     assert!(status.success(), "{stdout}\n{stderr}");
     let mut lines = stdout.lines();
-    // The fill's write socket does not exist inside the job's root at all:
+    // The other job's socket does not exist inside the job's root at all:
     // connecting fails before any request could be refused.
     assert_eq!(lines.next(), Some("errno 2"), "{stdout}\n{stderr}");
     // The job's own read socket and forwarder work.
@@ -1032,35 +915,5 @@ fn isolated_job_cannot_connect_to_a_fills_write_endpoint() {
     assert!(stdout.contains("HTTP/1.1 200 OK\r\n"), "{stdout}\n{stderr}");
     assert!(stdout.contains("\r\n\r\ncached"), "{stdout}\n{stderr}");
     assert!(cache.store.seen().iter().all(|seen| seen.method != "PUT"));
-}
-
-#[test]
-#[ignore = "requires the trusted build-server isolation gate; see motor-runner README"]
-fn isolated_fill_puts_through_its_write_socket() {
-    let f = Fixture::new();
-    let _reclaim = prepare_fill_host(&f);
-    let cache = FakeCache::new();
-    let port = free_port();
-    let (fill, workspace) = prepare_fill(&f, Some(&cache.transport(&[(Tool::Sccache, port)])));
-    let script = format!("{}exit 0", request(port, "PUT", &s3_path("fill"), "hello"));
-    let (status, stdout, stderr) = run_unit(&fill, &script, &workspace);
-    assert!(status.success(), "{stdout}\n{stderr}");
-    assert!(
-        stdout.starts_with("HTTP/1.1 200 OK\r\n"),
-        "{stdout}\n{stderr}"
-    );
-    let puts: Vec<_> = cache
-        .store
-        .seen()
-        .into_iter()
-        .filter(|seen| seen.method == "PUT")
-        .map(|seen| (seen.path, seen.body))
-        .collect();
-    assert_eq!(puts, [(stored_sccache("fill"), b"hello".to_vec())]);
-    let ledger = fill.runtime.2.get().unwrap().listeners()[0]
-        .binding()
-        .ledger()
-        .unwrap()
-        .summary();
-    assert_eq!((ledger.puts_stored, ledger.puts_failed), (1, 0));
+    restore_runner_access(&f.scratch).unwrap();
 }

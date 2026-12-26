@@ -894,7 +894,6 @@ fn snapshot_helper_startup_stops_only_this_instances_units() {
     config.free_space_floor_bytes = 0;
     config.cpu_topology =
         Some(crate::cpu::CpuTopology::new((0..4).map(|cpu| vec![cpu]).collect()).unwrap());
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     config.sibling_snapshot_mode_override = Some(true);
     let recorded = calls.clone();
@@ -940,7 +939,6 @@ fn snapshot_helper_startup_does_nothing_outside_snapshot_mode() {
     config.free_space_floor_bytes = 0;
     config.cpu_topology =
         Some(crate::cpu::CpuTopology::new((0..4).map(|cpu| vec![cpu]).collect()).unwrap());
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     config.sibling_snapshot_mode_override = Some(false);
     let recorded = calls.clone();
@@ -981,7 +979,6 @@ fn snapshot_helper_startup_leaves_helpers_of_another_state_directory_running() {
     config.free_space_floor_bytes = 0;
     config.cpu_topology =
         Some(crate::cpu::CpuTopology::new((0..4).map(|cpu| vec![cpu]).collect()).unwrap());
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     config.sibling_snapshot_mode_override = Some(true);
     let recorded = calls.clone();

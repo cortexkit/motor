@@ -77,24 +77,16 @@ fn mapped_authorization_spelling_and_component_table() {
         identity
             .owned_workspace_roots
             .push(PathBuf::from(path).parent().unwrap().into());
-        assert_eq!(
-            authorize(&identity, path).unwrap(),
-            PathBuf::from(path)
-        );
+        assert_eq!(authorize(&identity, path).unwrap(), PathBuf::from(path));
     }
     for path in ["relative/path", "/home2/../home/u/repo"] {
         assert!(authorize(&f.config, path).is_err(), "{path}");
     }
-    assert!(authorize(
-        &f.config,
-        f.scratch.join("mapped/u/repo").to_str().unwrap(),
-        false
-    )
-    .is_err());
+    assert!(authorize(&f.config, f.scratch.join("mapped/u/repo").to_str().unwrap(),).is_err());
 }
 
 #[test]
-fn mapped_authorization_reserved_names_and_fill_exemption() {
+fn mapped_authorization_refuses_reserved_names() {
     let f = Fixture::new();
     for name in [
         ".motor-trash-main",
@@ -107,25 +99,23 @@ fn mapped_authorization_reserved_names_and_fill_exemption() {
             assert!(authorize(&f.config, &path).is_err(), "{path}");
         }
     }
-    let checkout = fill_checkout(&f.config, "/home/repo", "/home/repo").unwrap();
-    assert!(authorize(&f.config, checkout.to_str().unwrap(), true).is_ok());
-    assert!(authorize(&f.config, checkout.to_str().unwrap()).is_err());
-    let nested = fill_checkout(&f.config, "/home/u/repo", "/home/u/repo").unwrap();
-    assert!(authorize(&f.config, nested.to_str().unwrap(), true).is_ok());
-    assert!(authorize(&f.config, nested.to_str().unwrap()).is_err());
+    for path in [
+        "/home/.motor-base-test-repo",
+        "/home/u/.motor-base-test-repo",
+    ] {
+        let mut config = f.config.clone();
+        config.instance = "test".into();
+        assert!(authorize(&config, path).is_err(), "{path}");
+    }
 }
 
 #[test]
 fn mapped_authorization_rejects_namespace_crossings_and_symlinks() {
     let f = Fixture::outside_checkout();
     symlink(&f.config.caller_roots[0].host_root, f.identity.join("link")).unwrap();
-    let error = authorize(
-        &f.config,
-        f.identity.join("link/repo").to_str().unwrap(),
-        false,
-    )
-    .unwrap_err()
-    .to_string();
+    let error = authorize(&f.config, f.identity.join("link/repo").to_str().unwrap())
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("identity path resolves into a mapped namespace"),
         "{error}"

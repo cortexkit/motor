@@ -210,33 +210,6 @@ fn tenant_mode_never_reserves_a_daemon_core() {
 }
 
 #[tokio::test]
-async fn internal_warm_build_shrinks_to_a_small_host() {
-    let f = Fixture::new();
-    let mut config = f.config();
-    // One core, two threads (a 2-vCPU CI runner): a fixed 4-vCPU warm build
-    // would be refused forever, so it claims the whole allocatable set instead.
-    config.cpu_topology = Some(CpuTopology::new(vec![vec![0, 1]]).unwrap());
-    let runner = Runner::open(config).unwrap();
-    let (request, bytes) = f.run("true");
-    f.submit(&runner, &request, &bytes);
-    assert_eq!(
-        terminal(&runner, request.job_id).await.outcome,
-        Outcome::Exit { code: 0 }
-    );
-    base_done(&runner).await;
-    let inner = runner.core.inner.lock().unwrap();
-    let warm = inner.jobs.values().find(|job| job.base).unwrap();
-    assert_eq!(warm.weight, 2);
-    assert!(
-        !matches!(
-            warm.terminal.as_ref().unwrap().outcome,
-            Outcome::RefusedBeforeStart { .. }
-        ),
-        "the warm build must run on a small host"
-    );
-}
-
-#[tokio::test]
 async fn pinned_job_waits_until_its_exact_claim_fits_max_weight() {
     let f = Fixture::new();
     let mut config = f.config();
@@ -446,7 +419,6 @@ async fn linux_cpu_list_runs_a_long_twelve_vcpu_job_on_the_eight_listed_cpus() {
         terminal(&runner, request.job_id).await.outcome,
         Outcome::Exit { code: 0 }
     );
-    base_done(&runner).await;
     let inner = runner.core.inner.lock().unwrap();
     let job = &inner.jobs[&request.job_id];
     assert_eq!(job.weight, 12);
@@ -605,14 +577,6 @@ async fn windows_start_does_not_move_existing_job_or_exempt_cache_fills() {
         terminal(&runner, first.job_id).await.outcome,
         Outcome::Exit { code: 0 }
     );
-    base_done(&runner).await;
-    let inner = runner.core.inner.lock().unwrap();
-    let fills: Vec<_> = inner.jobs.values().filter(|job| job.base).collect();
-    assert!(!fills.is_empty());
-    for fill in fills {
-        assert_eq!(fill.cpus.len(), 4);
-        assert!(fill.cpus.iter().all(|cpu| ![0, 1, 16, 17].contains(cpu)));
-    }
     let recorded: Job = read_json(&runner.record_path(first.job_id)).unwrap();
     assert_eq!(recorded.cpus, original);
 }
@@ -735,8 +699,6 @@ async fn isolated_oom_group_kill_preserves_signal_and_memory_detail() {
     config.isolate_jobs = true;
     config.cpu_topology = None;
     config.memory_floor_gib = Some(1);
-    // The gate hook must arm this job's cgroup, not an unrelated cache fill.
-    config.disable_warm_builds = true;
     let record = config
         .state_dir()
         .join("jobs")

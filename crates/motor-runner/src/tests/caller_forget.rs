@@ -89,29 +89,6 @@ fn forget_sweeps_home_keeps_dual_keys_and_leaves_data_byte_identical() {
     fs::create_dir_all(&plain_key).unwrap();
     fs::write(Path::new(&plain_key).join("secret"), "plain").unwrap();
 
-    // Repository whose desired base carries a /home sibling: its warm-build
-    // checkout is an identity tree owned by a /home-pinning record.
-    let repo_key = f.root.clone();
-    let warm = Path::new(&mixed_key).parent().unwrap().join(format!(
-        ".motor-base-{}-{}",
-        c.instance,
-        workspace::name(&repo_key)
-    ));
-    fs::create_dir_all(&warm).unwrap();
-    fs::write(warm.join("artifact"), "warm").unwrap();
-
-    // Legacy checkout under /home and one under identity pinning /home.
-    let legacy_mapped = "/home/u/old";
-    fs::create_dir_all(home.join("u/old")).unwrap();
-    fs::write(home.join("u/old/tip"), "old").unwrap();
-    let legacy_mixed = f
-        .scratch
-        .join("remote/worktrees/legacy")
-        .to_string_lossy()
-        .into_owned();
-    fs::create_dir_all(&legacy_mixed).unwrap();
-    fs::write(Path::new(&legacy_mixed).join("tip"), "legacy").unwrap();
-
     // /data workspace pinning only /data, with tree and job.
     let data_key = "/data/x/proj";
     let data_tree = data.join("x/proj");
@@ -170,38 +147,6 @@ fn forget_sweeps_home_keeps_dual_keys_and_leaves_data_byte_identical() {
                 repository: "/data/x/repo".into(),
                 used_ms: now,
                 ..Default::default()
-            },
-        );
-        inner.catalog.repositories.insert(
-            repo_key.clone(),
-            crate::storage::Repository {
-                desired: Some(crate::storage::BaseRequest {
-                    tip: "tip".into(),
-                    workspace: mixed_key.clone(),
-                    siblings: vec![SiblingSnapshot {
-                        canonical_path: "/home/u/lib".into(),
-                        commit: "a".repeat(40),
-                        tree_hash: "b".repeat(64),
-                        base_commit: None,
-                    }],
-                    git_dependencies: vec![],
-                    command: None,
-                }),
-                ..Default::default()
-            },
-        );
-        inner.catalog.legacy_checkouts.insert(
-            legacy_mapped.into(),
-            crate::storage::LegacyCheckout {
-                repository: "/home/u/repo".into(),
-                tip: None,
-            },
-        );
-        inner.catalog.legacy_checkouts.insert(
-            legacy_mixed.clone(),
-            crate::storage::LegacyCheckout {
-                repository: "/home/u/repo".into(),
-                tip: None,
             },
         );
         inner.catalog.transferred.insert(
@@ -299,12 +244,9 @@ fn forget_sweeps_home_keeps_dual_keys_and_leaves_data_byte_identical() {
     );
     assert!(home.join(".motor-owner").is_file());
 
-    // Mapped and mixed trees are gone; the warm checkout and mixed legacy
-    // checkout are gone; /data and plain trees survive.
+    // Mapped and mixed trees are gone; /data and plain trees survive.
     assert!(!mapped_host.exists());
     assert!(!Path::new(&mixed_key).exists());
-    assert!(!warm.exists());
-    assert!(!Path::new(&legacy_mixed).exists());
     assert!(!home.join("leftover").exists());
     assert!(!home.join(".motor-trash-e2e").exists());
     assert_eq!(
@@ -325,16 +267,6 @@ fn forget_sweeps_home_keeps_dual_keys_and_leaves_data_byte_identical() {
     assert!(!disk
         .caller
         .workspaces
-        .values()
-        .any(|e| e.mappings.iter().any(|m| m.caller_prefix == "/home")));
-    assert!(!disk
-        .caller
-        .repositories
-        .values()
-        .any(|e| e.mappings.iter().any(|m| m.caller_prefix == "/home")));
-    assert!(!disk
-        .caller
-        .legacy_checkouts
         .values()
         .any(|e| e.mappings.iter().any(|m| m.caller_prefix == "/home")));
     assert!(disk.caller.sibling_commits.is_empty() || true);
@@ -832,13 +764,13 @@ fn forget_proceeds_with_only_unrelated_live_units() {
 
 const ISOLATED_USER: &str = "motor-forget-fixture";
 
-/// Root-only end state for the forget path: a real isolated mapped job plus
-/// its warm build leave job-owned trees, and forget must move and purge them
+/// Root-only end state for the forget path: a real isolated mapped job
+/// leaves job-owned trees, and forget must move and purge them
 /// with the same descriptor-relative, reclaim-before-rename deletion the
 /// mapped lifecycle uses.
 #[tokio::test]
 #[ignore = "requires host system manager, sudo and motor-job account"]
-async fn isolated_forget_mapped_job_and_warm_build_converges() {
+async fn isolated_forget_mapped_job_converges() {
     let f = Fixture::new();
     let mut config = f.config();
     config.isolate_jobs = true;
@@ -866,16 +798,8 @@ async fn isolated_forget_mapped_job_and_warm_build_converges() {
         terminal(&runner, request.job_id).await.outcome,
         Outcome::Exit { code: 0 }
     );
-    base_done(&runner).await;
     let checkout = host.join(ISOLATED_USER);
     assert_eq!(fs::read_to_string(checkout.join("marker")).unwrap(), "hi\n");
-    // The warm fill leaves its own job-owned checkout beside the workspace.
-    let fills: Vec<_> = fs::read_dir(&host)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .filter(|name| name.to_string_lossy().starts_with(".motor-base-"))
-        .collect();
-    assert_eq!(fills.len(), 1);
     drop(runner);
     // The daemon is stopped; forget retires the prefix. Background helpers of
     // the dropped runner may hold the daemon lock briefly, as `reopen` allows.

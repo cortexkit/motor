@@ -815,7 +815,6 @@ async fn isolated_forged_job_summary_never_enters_launcher_accounting() {
     let mut config = f.config();
     config.isolate_jobs = true;
     config.cpu_topology = None;
-    config.disable_warm_builds = true;
     config.clock = Arc::new(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -879,7 +878,6 @@ async fn isolated_short_successful_unit_records_cpu_accounting() {
     let mut config = f.config();
     config.isolate_jobs = true;
     config.cpu_topology = None;
-    config.disable_warm_builds = true;
     config.accounting_report = Some({
         let reports = reports.clone();
         Arc::new(move |id, report| reports.lock().unwrap().push((id, report.to_vec())))
@@ -984,7 +982,6 @@ async fn isolated_working_memory_peak_excludes_large_file_cache() {
     config.manual_tick = true;
     config.isolate_jobs = true;
     config.cpu_topology = None;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     let (request, bytes) = f.run(
         r#"python3 - <<'PY'

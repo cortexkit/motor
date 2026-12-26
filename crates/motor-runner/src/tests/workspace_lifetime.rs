@@ -14,7 +14,6 @@ async fn head_workspace_survives_idle_expiry_and_task_defaults_expire() {
             terminal(&runner, r.job_id).await.outcome,
             Outcome::Exit { code: 0 }
         );
-        base_done(&runner).await;
         let used = runner.core.inner.lock().unwrap().catalog.workspaces[&r.workspace_key].used_ms;
         f.clock.store(used + RETENTION_MS + 1, Ordering::SeqCst);
         runner.maintenance().unwrap();
@@ -23,11 +22,6 @@ async fn head_workspace_survives_idle_expiry_and_task_defaults_expire() {
             kind == Some(WorkspaceKind::Head)
         );
         assert!(runner.core.trees.mirror(&f.root).exists());
-        assert!(
-            runner.core.inner.lock().unwrap().catalog.repositories[&f.root]
-                .filled_descriptor
-                .is_some()
-        );
         if kind == Some(WorkspaceKind::Head) {
             assert_eq!(
                 fs::read_to_string(Path::new(&r.workspace_key).join("marker")).unwrap(),
@@ -75,10 +69,6 @@ fn head_workspace_is_lru_evictable_outside_task_roots() {
     }
     {
         let mut inner = runner.core.inner.lock().unwrap();
-        inner
-            .catalog
-            .repositories
-            .insert(f.root.clone(), Repository::default());
         inner
             .catalog
             .sibling_commits
@@ -168,10 +158,7 @@ async fn workspace_sibling_fences_queue_both_directions_for_jobs_and_reservation
                     .contains(&active.job_id.to_string()));
             }
             assert_eq!(
-                runner
-                    .prepare(&prepare_for(&later), true)
-                    .unwrap_err()
-                    .kind(),
+                runner.prepare(&prepare_for(&later)).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
             {
@@ -244,8 +231,7 @@ async fn head_drop_waits_for_a_sibling_owner_before_deleting() {
 #[tokio::test]
 async fn drop_failures_release_only_the_drop_fence() {
     let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open(config).unwrap();
     fs::create_dir_all(&f.key).unwrap();
     {
@@ -260,20 +246,11 @@ async fn drop_failures_release_only_the_drop_fence() {
         );
     }
     fs::write(runner.trash(), "not a directory").unwrap();
-    #[cfg(target_os = "linux")]
-    let intent = seed_intent(&runner, Path::new(&f.key));
     assert!(runner.drop_workspace(&f.key).await.is_err());
-    #[cfg(target_os = "linux")]
-    assert!(
-        intent.exists(),
-        "failed drop must retain recovery authority"
-    );
     assert!(!runner.core.inner.lock().unwrap().dropping.contains(&f.key));
     assert!(Path::new(&f.key).exists());
     fs::remove_file(runner.trash()).unwrap();
     assert!(runner.drop_workspace(&f.key).await.unwrap().dropped);
-    #[cfg(target_os = "linux")]
-    assert!(!intent.exists());
 }
 
 #[tokio::test]
@@ -353,8 +330,7 @@ async fn cancellation_record_failure_releases_drop_marker() {
 async fn destination_roots_refuse_run_prepare_and_drop_before_mutation() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open(config.clone()).unwrap();
     let victim = f.scratch.join("unowned/victim");
     fs::create_dir_all(&victim).unwrap();
@@ -396,7 +372,7 @@ async fn destination_roots_refuse_run_prepare_and_drop_before_mutation() {
         let prepare = prepare_for(&request);
         assert!(runner.admit_prepare(&prepare).unwrap().is_err());
         assert!(runner.fetch_prepare(&prepare, f.scratch.path()).is_err());
-        assert!(runner.prepare(&prepare, true).is_err());
+        assert!(runner.prepare(&prepare).is_err());
     }
     {
         let mut inner = runner.core.inner.lock().unwrap();
@@ -505,7 +481,6 @@ async fn destination_alias_is_rechecked_before_population() {
     let hold = Hold::new("materialize");
     let _release = Release(hold.clone());
     let mut config = f.config();
-    config.disable_warm_builds = true;
     config.long_work = Some(hold.hook());
     let runner = Runner::open(config).unwrap();
     let victim = f.scratch.join("unowned/victim");
@@ -535,7 +510,6 @@ fn partial_setup_records_the_caller_key_only_when_the_host_checkout_exists() {
     let f = Fixture::new();
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     for (name, caller_exists, host_exists) in
         [("host-only", false, true), ("caller-only", true, false)]

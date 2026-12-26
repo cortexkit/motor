@@ -1,49 +1,59 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+struct PurgeHold(Arc<(Mutex<bool>, std::sync::Condvar)>);
+#[cfg(target_os = "linux")]
+impl PurgeHold {
+    fn new() -> Self {
+        Self(Arc::new((Mutex::new(false), std::sync::Condvar::new())))
+    }
+    fn hook(&self) -> Arc<dyn Fn(&'static str) + Send + Sync> {
+        let gate = self.0.clone();
+        Arc::new(move |operation| {
+            if operation == "remove" {
+                let (lock, wake) = &*gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = wake.wait(released).unwrap();
+                }
+            }
+        })
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for PurgeHold {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.0;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn fixture_waits_for_a_background_fill_before_removing_its_scratch() {
-    let signals = ScratchDir::new("fill-teardown-signals");
-    let started = signals.join("started");
-    let release = signals.join("release");
-    let completed = signals.join("completed");
+async fn background_delete_waiter_blocks_until_purge_finishes_and_reports_pending_count() {
     let f = Fixture::new();
-    let scratch = f.scratch.to_path_buf();
-    let mut config = f.config();
-    // Direct Sandbox fixtures can open a runner without the Config recorder;
-    // matching the registered scratch root must still enroll that runner.
-    config.test_processes = None;
-    config.base_commands = vec![format!(
-        "printf started > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; test -d \"$CARGO_TARGET_DIR\" && printf complete > '{}'",
-        started.display(), release.display(), completed.display()
-    )];
-    let runner = Runner::open(config).unwrap();
-    let (request, bytes) = f.run("true");
-    f.submit(&runner, &request, &bytes);
-    assert_eq!(
-        terminal(&runner, request.job_id).await.outcome,
-        Outcome::Exit { code: 0 }
-    );
-    until(|| started.exists()).await;
-    let (done, received) = std::sync::mpsc::channel();
-    let teardown = std::thread::spawn(move || {
-        drop(runner);
-        drop(f);
-        done.send(()).unwrap();
-    });
-    let early = received.recv_timeout(Duration::from_millis(200));
-    let retained = scratch.exists();
-    // Release the real fill before asserting, so a failing control cannot leave
-    // its teardown thread held waiting for a signal the test never sends.
-    fs::write(&release, b"release").unwrap();
-    teardown.join().unwrap();
-    assert!(matches!(
-        early,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-    ));
-    assert!(
-        retained,
-        "scratch disappeared while the warm fill was still running"
-    );
-    assert_eq!(fs::read(completed).unwrap(), b"complete");
-    assert!(!scratch.exists());
+    let runner = Runner::open(f.config()).unwrap();
+    let path = f.scratch.join("retired-tree");
+    fs::create_dir_all(&path).unwrap();
+    let hold = PurgeHold::new();
+    // Use a fresh instance so every purge runs through the held deletion hook.
+    let mut config = runner.config().clone();
+    drop(runner);
+    config.long_work = Some(hold.hook());
+    let runner = reopen(config);
+    runner.discard(&path).unwrap();
+    assert_eq!(runner.core.background_deletes.load(Ordering::SeqCst), 1);
+    let timeout = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runner.wait_for_background_deletes(Duration::from_millis(20));
+    }))
+    .unwrap_err();
+    let message = timeout.downcast_ref::<String>().unwrap();
+    assert!(message.contains("1 background deletions still in flight"));
+    drop(hold);
+    runner.wait_for_background_deletes(Duration::from_secs(10));
+    assert!(fs::read_dir(runner.trash()).unwrap().next().is_none());
+    let core = Arc::downgrade(&runner.core);
+    drop(runner);
+    until(|| core.strong_count() == 0).await;
 }

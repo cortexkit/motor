@@ -32,8 +32,6 @@ fn render(name: &str, sandbox: &Sandbox, f: &Fixture, durable: bool) -> String {
 }
 
 /// SHA-256 of the rendered argv of every case below.
-// The writer case uses the 24 GiB floor for MemoryMax and /dev/shm; foreground
-// jobs retain their existing resource properties and request-based deadlines.
 const PINNED_SHA256: &str = "358e9430108800331896f1132d292bb3276e158d5057b441fe1f0ccee2f5a131";
 
 #[test]
@@ -44,9 +42,6 @@ fn job_unit_commands_match_the_pinned_argv() {
         sandbox.read_write = vec![f.workspace.to_str().unwrap().into()];
         sandbox
     };
-    let mut writer = bound(f.command_sandbox());
-    writer.writer = true;
-    writer.user = WRITER_USER;
     let cases = [
         ("build-server", bound(f.command_sandbox()), true),
         ("build-server-pipe", bound(f.command_sandbox()), false),
@@ -55,7 +50,6 @@ fn job_unit_commands_match_the_pinned_argv() {
             bound(f.command_sandbox()).retaining_failed_units(),
             true,
         ),
-        ("writer", writer, true),
         (
             "tenant",
             bound(f.command_sandbox()).in_tenant_vm(true),

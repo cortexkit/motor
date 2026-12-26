@@ -236,7 +236,6 @@ async fn startup_enforces_the_cap_and_a_recovered_job_keeps_its_snapshot() {
     let (mut config, environment) = snapshot_config(&f);
     config.sibling_snapshot_cap = 1;
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     let recovered = snapshot(&f, &config, &environment, 0, HOUR * 3);
     let older = snapshot(&f, &config, &environment, 1, HOUR * 2);
     let newer = snapshot(&f, &config, &environment, 2, HOUR);
@@ -649,7 +648,6 @@ async fn paused_first_main_workspace_setup_keeps_the_legacy_checkout() {
     let hold = Hold::new("materialize");
     let _release = Release(hold.clone());
     let (mut config, _) = snapshot_config(&f);
-    config.disable_warm_builds = true;
     config.long_work = Some(hold.hook());
     let runner = Runner::open(config).unwrap();
     runner
@@ -742,7 +740,6 @@ async fn job_setup_enforces_the_cap_after_resolving_its_snapshots() {
     let f = Fixture::new();
     let (mut config, environment) = snapshot_config(&f);
     config.sibling_snapshot_cap = 0;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     let unreferenced = snapshot_of_current_sibling(&f, &runner, &environment);
     let (run, bytes) = f.run("true");
@@ -815,7 +812,6 @@ async fn in_place_sibling_checkout_is_retired_when_the_runner_reopens_in_snapsho
     for catalogued in [false, true] {
         let f = Fixture::new();
         let mut config = f.config();
-        config.disable_warm_builds = true;
         let runner = Runner::open(config).unwrap();
         assert!(runner.core.config.in_place_siblings());
         let (run, bytes) = f.run("cat ../commons/source");
@@ -845,7 +841,6 @@ async fn in_place_sibling_checkout_is_retired_when_the_runner_reopens_in_snapsho
         drop(runner);
 
         let (mut config, _) = snapshot_config(&f);
-        config.disable_warm_builds = true;
         let runner = reopen(config);
         assert!(!recorded(&runner, &f.canonical), "{catalogued}");
         assert_eq!(

@@ -19,7 +19,6 @@ async fn sibling_paths_capability_tracks_snapshot_mode() {
             _ => f.config(),
         };
         config.manual_tick = true;
-        config.disable_warm_builds = true;
         assert_eq!(config.windows_instance(), mode == "windows");
         let runner = Runner::open_with_backend(config, Box::new(NoWindowsSetup)).unwrap();
         let (socket, server) = listener(&f, &runner);
@@ -51,7 +50,6 @@ async fn snapshot_sibling_in_another_allowed_root_is_prepared() {
     f.canonical = text(&side_root.join("commons")).into();
     let (mut config, _) = snapshot_config(&f);
     config.owned_workspace_roots.push(side_root);
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     let (run, bytes) = f.run("true");
     f.submit(&runner, &run, &bytes);
@@ -71,33 +69,6 @@ async fn snapshot_sibling_in_another_allowed_root_is_prepared() {
     );
 }
 
-#[test]
-fn snapshot_worktree_with_siblings_is_admitted_after_a_cache_fill() {
-    let f = Fixture::new();
-    let (config, _) = snapshot_config(&f);
-    let runner = manual_runner(config);
-    let (mut fill, _) = f.run("true");
-    fill.workspace_key = format!("base:{}", f.root);
-    fill.cwd = text(&f.scratch.join("remote/source/.motor-base-checkout")).into();
-    fill.siblings.clear();
-    let mut job = Job::new(fill.job_id, Some(fill), runner.now(), 1, 2);
-    job.base = true;
-    job.terminal(Outcome::Exit { code: 0 }, runner.now());
-    runner.core.inner.lock().unwrap().jobs.insert(job.id, job);
-
-    let (mut reader, _) = f.run("true");
-    reader.workspace_key = text(&f.scratch.join("remote/worktrees/first-reader")).into();
-    reader.cwd = reader.workspace_key.clone();
-    reader.workspace_kind = Some(WorkspaceKind::Task);
-    assert_ne!(reader.workspace_key, reader.repository_root);
-    assert!(!reader.siblings.is_empty());
-    assert_run_accepted(&runner, &reader);
-    runner
-        .admit_prepare(&prepare_for(&reader))
-        .unwrap()
-        .unwrap();
-}
-
 #[cfg(unix)]
 #[test]
 fn snapshot_worktree_with_a_dangling_legacy_sibling_alias_is_admitted() {
@@ -110,7 +81,7 @@ fn snapshot_worktree_with_a_dangling_legacy_sibling_alias_is_admitted() {
     assert!(!Path::new(&f.canonical).exists());
     assert!(fs::symlink_metadata(&alias).unwrap().is_symlink());
     assert!(workspace::destination(&alias).is_err());
-    assert!(crate::writer::canonical_future(&alias).is_err());
+    assert!(crate::caller_path::protected::canonical_future(&alias).is_err());
     let (reader, _) = f.run("true");
     assert_run_accepted(&runner, &reader);
     runner
@@ -340,7 +311,6 @@ fn in_place_and_windows_siblings_still_require_neighbours() {
             f.config()
         };
         config.manual_tick = true;
-        config.disable_warm_builds = true;
         assert_eq!(config.windows_instance(), windows);
         assert!(!config.sibling_snapshot_mode());
         run.platform = windows.then_some(Platform::Windows);
@@ -405,7 +375,6 @@ async fn isolated_snapshot_sibling_in_another_allowed_root_is_read_only_at_its_p
     f.canonical = text(&side_root.join("commons")).into();
     let mut config = f.config();
     config.isolate_jobs = true;
-    config.disable_warm_builds = true;
     config.owned_workspace_roots.push(side_root);
     let runner = Runner::open(config).unwrap();
     let (run, bytes) = f.run(&format!(
@@ -495,7 +464,6 @@ async fn sibling_user_creates_no_snapshot_store(f: &Fixture, config: Config) {
         t.refusal_detail
     );
     assert_eq!(job_output(&runner, run.job_id), "first\n");
-    base_done(&runner).await;
     assert_eq!(
         git(Path::new(&f.canonical), &["rev-parse", "HEAD"]),
         sibling_commit,
@@ -609,7 +577,6 @@ async fn job_in_snapshot_mode_records_its_snapshots_and_leaves_the_host_path_alo
     let host_commit = host_checkout(&f);
     let (sibling_commit, sibling_tree) = commit(&f.sibling, "second\n");
     let (mut config, environment) = snapshot_config(&f);
-    config.disable_warm_builds = true;
     let snapshot = crate::sibling_snapshots::SnapshotKey::new(
         &f.canonical,
         &sibling_commit,
@@ -669,7 +636,6 @@ async fn job_in_snapshot_mode_records_its_snapshots_and_leaves_the_host_path_alo
 pub(super) fn manual_runner(mut config: Config) -> Runner {
     config.max_weight = 8;
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     Runner::open(config).unwrap()
 }
 
@@ -1134,7 +1100,6 @@ async fn isolated_main_workspace_and_sibling_user_run_concurrently() {
         let f = Fixture::new();
         let mut config = f.config();
         config.isolate_jobs = true;
-        config.disable_warm_builds = true;
         assert!(config.sibling_snapshot_mode());
         let snapshots = config
             .sibling_snapshots_dir()
@@ -1221,7 +1186,6 @@ async fn isolated_sibling_users_at_two_commits_run_concurrently() {
     let f = Fixture::new();
     let mut config = f.config();
     config.isolate_jobs = true;
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     let read = format!("{}; cat ../commons/source", sibling_git(&f));
     let b1 = git(&f.sibling, &["rev-parse", "HEAD"]);

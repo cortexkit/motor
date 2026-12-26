@@ -256,8 +256,8 @@ impl Plan {
 }
 
 fn lower_mapping(source_uid: u32, source_gid: u32, job_uid: u32, job_gid: u32) -> String {
-    // Keep every other ID representable: shared default ACLs also name the job
-    // and writer accounts. An owner-only map can fail while copying those ACLs.
+    // Keep every other ID representable: shared default ACLs also name
+    // the job account. An owner-only map can fail while copying those ACLs.
     let mut mappings = id_swap('u', source_uid, job_uid);
     mappings.extend(id_swap('g', source_gid, job_gid));
     format!("X-mount.idmap={}", mappings.join(" "))

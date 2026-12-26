@@ -34,12 +34,11 @@ fn loose_object(mirror: &Path, oid: &str) -> PathBuf {
     mirror.join("objects").join(&oid[..2]).join(&oid[2..])
 }
 
-/// Submit the way a hosted client does: no integration tip, and the hello did
-/// not opt in to default-branch tips, so no background cache fill is queued.
+/// Submit the way a hosted client does, without an integration tip.
 fn submit_hosted(f: &Fixture, runner: &Runner, request: &Run, bytes: &[Vec<u8>]) {
     assert_run_accepted(runner, request);
     let spool = f.spool(runner, request, bytes);
-    runner.fetch_run(request, &spool.directory, false).unwrap();
+    runner.fetch_run(request, &spool.directory).unwrap();
 }
 
 /// A thin bundle of the main repository's HEAD with `held` as prerequisite.

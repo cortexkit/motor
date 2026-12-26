@@ -5,6 +5,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// A unit with neither a compiler wrapper nor a remote cache.
+#[cfg(target_os = "linux")]
+fn local_inputs<'a>(host_cwd: &'a Path, target: &'a Path) -> EnvironmentInputs<'a> {
+    EnvironmentInputs {
+        host_cwd,
+        target,
+        wrapper: None,
+        remote: None,
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn job_environment_forwards_only_rustup_toolchain_and_refuses_secret_names() {
@@ -36,7 +47,7 @@ fn job_environment_forwards_only_rustup_toolchain_and_refuses_secret_names() {
         .chain([("RUSTUP_TOOLCHAIN".into(), "1.100.0".into())])
         .collect();
     let target = scratch.join("target");
-    let inputs = EnvironmentInputs::before_setup(&config, &setup, &scratch, &target, None).unwrap();
+    let inputs = local_inputs(&scratch, &target);
     let env = job_environment(&config, &trees(&config), &setup, &inputs, 2).unwrap();
     assert_eq!(env["RUSTUP_TOOLCHAIN"], "1.100.0");
     // RUSTUP_HOME belongs to the runner's base environment, not the request.
@@ -63,7 +74,7 @@ fn job_environment_sets_cargo_defaults_for_network_access() {
     setup.request.env = BTreeMap::from([("CARGO_NET_OFFLINE".into(), "false".into())]);
     let trees = trees(&config);
     let target = scratch.join("target");
-    let inputs = EnvironmentInputs::before_setup(&config, &setup, &scratch, &target, None).unwrap();
+    let inputs = local_inputs(&scratch, &target);
     let offline = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
     assert_eq!(offline["CARGO_NET_OFFLINE"], "true");
 
@@ -91,8 +102,7 @@ fn a_boat_job_defaults_to_every_core_of_its_machine() {
     let target = scratch.join("target");
     for (boat, threads) in [(false, "2"), (true, "8")] {
         config.boat_profile = boat;
-        let inputs =
-            EnvironmentInputs::before_setup(&config, &setup, &scratch, &target, None).unwrap();
+        let inputs = local_inputs(&scratch, &target);
         let env = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
         assert_eq!(env["RUST_TEST_THREADS"], threads);
         assert_eq!(env["NEXTEST_TEST_THREADS"], threads);
@@ -241,107 +251,82 @@ impl IsolationLauncher for ArgumentIsolationLauncher {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn pre_setup_fingerprint_matches_launched_setenv_in_build_server_and_tenant_vm() {
-    use crate::compile_cache::environment_fingerprint;
+fn launched_units_carry_cargo_settings_and_cross_toolchains_on_every_role() {
     use crate::remote_cache::{gateway::Tool, transport::Forwarder};
     for tenant in [false, true] {
         for remote in [false, true] {
-            for fill in [false, true] {
-                for supervisor in [false, true] {
-                    let scratch = ScratchDir::new("pre-setup-environment");
-                    fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
-                    // Half the cases install an llvm-mingw root: its ARM64 Windows
-                    // variables must then be in both the planned and launched environment.
-                    let mingw = remote == supervisor;
-                    let mingw_root = scratch.join("llvm-mingw");
-                    if mingw {
-                        fs::create_dir_all(mingw_root.join("bin")).unwrap();
+            for supervisor in [false, true] {
+                let scratch = ScratchDir::new("pre-setup-environment");
+                fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
+                // Half the cases install an llvm-mingw root: its ARM64 Windows
+                // variables must then be in the launched environment.
+                let mingw = remote == supervisor;
+                let mingw_root = scratch.join("llvm-mingw");
+                if mingw {
+                    fs::create_dir_all(mingw_root.join("bin")).unwrap();
+                }
+                crate::isolation::cross_compilers::TEST_ROOT
+                    .with(|root| *root.borrow_mut() = mingw.then(|| mingw_root.clone()));
+                // The same cases have an Android SDK root and its variables.
+                let android_root = scratch.join("android-sdk");
+                if mingw {
+                    fs::create_dir_all(&android_root).unwrap();
+                }
+                crate::isolation::cross_compilers::TEST_ANDROID_ROOT
+                    .with(|root| *root.borrow_mut() = mingw.then(|| android_root.clone()));
+                let mut config = Config::new(scratch.join("state"), "main");
+                config.isolate_jobs = true;
+                config.tenant_vm = tenant;
+                let mut setup = setup(&scratch);
+                setup.request.base_commit = Some("source".into());
+                setup.request.env = BTreeMap::from([
+                    ("CARGO_CUSTOM".into(), "é=value".into()),
+                    ("CARGO_NET_OFFLINE".into(), "false".into()),
+                    ("CARGO_INCREMENTAL".into(), "0".into()),
+                    ("RUSTFLAGS".into(), "-C debuginfo=1".into()),
+                    ("RUSTDOCFLAGS".into(), "".into()),
+                ]);
+                let generation = remote
+                    .then(|| crate::remote_cache::gateway::tests::generation("test", "tenant"));
+                let forwarders = vec![Forwarder::new(Tool::Sccache, 4181)];
+                let target = scratch.join("target");
+                let trees = trees(&config);
+                let arguments = Arc::new(Mutex::new(Vec::new()));
+                let prepared = Prepared {
+                    host_cwd: scratch.path().to_owned(),
+                    target,
+                    wrapper: supervisor.then(|| "/motor-tools/prefrontal-build-slot".into()),
+                    sandbox: Some(Box::new(ArgumentIsolationLauncher {
+                        scratch: scratch.path().to_owned(),
+                        tenant_vm: tenant,
+                        generation,
+                        forwarders,
+                        arguments: arguments.clone(),
+                    })),
+                    vm: None,
+                };
+                let error = launch_error(HostBackend.launch(&config, &trees, &setup, &prepared, 7));
+                assert_eq!(error.to_string(), "unit arguments captured");
+                let mut launched = BTreeMap::new();
+                for arg in arguments.lock().unwrap().iter() {
+                    if let Some(entry) = arg.to_str().unwrap().strip_prefix("--setenv=") {
+                        let (key, value) = entry.split_once('=').unwrap();
+                        assert!(launched.insert(key.to_owned(), value.to_owned()).is_none());
                     }
-                    crate::isolation::cross_compilers::TEST_ROOT
-                        .with(|root| *root.borrow_mut() = mingw.then(|| mingw_root.clone()));
-                    // The same cases have an Android SDK root and its variables.
-                    let android_root = scratch.join("android-sdk");
-                    if mingw {
-                        fs::create_dir_all(&android_root).unwrap();
-                    }
-                    crate::isolation::cross_compilers::TEST_ANDROID_ROOT
-                        .with(|root| *root.borrow_mut() = mingw.then(|| android_root.clone()));
-                    if supervisor {
-                        let source = scratch.join("crates/prefrontal-build-slot/src");
-                        fs::create_dir_all(&source).unwrap();
-                        fs::write(source.join("main.rs"), "unbuilt source marker").unwrap();
-                    }
-                    let mut config = Config::new(scratch.join("state"), "main");
-                    config.isolate_jobs = true;
-                    config.tenant_vm = tenant;
-                    let mut setup = setup(&scratch);
-                    setup.base = fill;
-                    setup.request.base_commit = Some("source".into());
-                    setup.request.env = BTreeMap::from([
-                        ("CARGO_CUSTOM".into(), "é=value".into()),
-                        ("CARGO_NET_OFFLINE".into(), "false".into()),
-                        ("CARGO_INCREMENTAL".into(), "0".into()),
-                        ("RUSTFLAGS".into(), "-C debuginfo=1".into()),
-                        ("RUSTDOCFLAGS".into(), "".into()),
-                    ]);
-                    let generation = remote
-                        .then(|| crate::remote_cache::gateway::tests::generation("test", "tenant"));
-                    let forwarders = vec![Forwarder::new(Tool::Sccache, 4181)];
-                    let target = scratch.join("target");
-                    let inputs = EnvironmentInputs::before_setup(
-                        &config,
-                        &setup,
-                        &scratch,
-                        &target,
-                        generation.as_ref().map(|g| (g, forwarders.as_slice())),
-                    )
-                    .unwrap();
-                    let trees = trees(&config);
-                    let before = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
-                    assert_eq!(before["CARGO_HOME"], "/motor-home/cargo");
-                    assert_eq!(before["CARGO_NET_OFFLINE"], "true");
-                    assert_eq!(before["CARGO_CUSTOM"], "é=value");
-                    assert_eq!(before["RUSTDOCFLAGS"], "");
-                    assert_eq!(before.contains_key("CC_aarch64_pc_windows_gnullvm"), mingw);
-                    for name in ["ANDROID_HOME", "ANDROID_NDK_HOME", "JAVA_HOME"] {
-                        assert_eq!(before.contains_key(name), mingw, "{name}");
-                    }
-                    let wrapper = inputs.wrapper.map(Path::to_path_buf);
-                    let arguments = Arc::new(Mutex::new(Vec::new()));
-                    let prepared = Prepared {
-                        host_cwd: scratch.path().to_owned(),
-                        target,
-                        wrapper,
-                        sandbox: Some(Box::new(ArgumentIsolationLauncher {
-                            scratch: scratch.path().to_owned(),
-                            tenant_vm: tenant,
-                            generation,
-                            forwarders,
-                            arguments: arguments.clone(),
-                        })),
-                        vm: None,
-                    };
-                    let error =
-                        launch_error(HostBackend.launch(&config, &trees, &setup, &prepared, 7));
-                    assert_eq!(error.to_string(), "unit arguments captured");
-                    let mut launched = BTreeMap::new();
-                    for arg in arguments.lock().unwrap().iter() {
-                        if let Some(entry) = arg.to_str().unwrap().strip_prefix("--setenv=") {
-                            let (key, value) = entry.split_once('=').unwrap();
-                            assert!(launched.insert(key.to_owned(), value.to_owned()).is_none());
-                        }
-                    }
-                    assert!(!launched.is_empty());
-                    assert_eq!(launched["CARGO_BUILD_JOBS"], "7");
-                    assert_eq!(
-                        launched.contains_key("CC_aarch64_pc_windows_gnullvm"),
-                        mingw
-                    );
-                    assert_eq!(
-                        environment_fingerprint(&before),
-                        environment_fingerprint(&launched),
-                        "tenant={tenant}, remote={remote}, fill={fill}, supervisor={supervisor}"
-                    );
+                }
+                assert!(!launched.is_empty());
+                assert_eq!(launched["CARGO_BUILD_JOBS"], "7");
+                assert_eq!(
+                    launched.contains_key("CC_aarch64_pc_windows_gnullvm"),
+                    mingw
+                );
+                let case = format!("tenant={tenant}, remote={remote}, supervisor={supervisor}");
+                assert_eq!(launched["CARGO_HOME"], "/motor-home/cargo", "{case}");
+                assert_eq!(launched["CARGO_NET_OFFLINE"], "true", "{case}");
+                assert_eq!(launched["CARGO_CUSTOM"], "é=value", "{case}");
+                assert_eq!(launched["RUSTDOCFLAGS"], "", "{case}");
+                for name in ["ANDROID_HOME", "ANDROID_NDK_HOME", "JAVA_HOME"] {
+                    assert_eq!(launched.contains_key(name), mingw, "{case}: {name}");
                 }
             }
         }
@@ -404,21 +389,6 @@ fn job_profile_environment_uses_mirror_when_checkout_git_is_unavailable() {
     let generation = crate::remote_cache::gateway::tests::generation("profiles", "tenant");
     let forwarders = vec![Forwarder::new(Tool::Sccache, 4181)];
     let target = checkout.join("target");
-    let inputs = EnvironmentInputs::before_setup(
-        &config,
-        &setup,
-        &checkout,
-        &target,
-        Some((&generation, &forwarders)),
-    )
-    .unwrap();
-    let before = job_environment(&config, &trees, &setup, &inputs, 2).unwrap();
-    for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
-        assert!(
-            !before.contains_key(key),
-            "pre-seed environment ignored snapshot profiles: {before:?}"
-        );
-    }
     let arguments = Arc::new(Mutex::new(Vec::new()));
     let prepared = Prepared {
         host_cwd: checkout,
@@ -452,55 +422,6 @@ fn job_profile_environment_uses_mirror_when_checkout_git_is_unavailable() {
             "launch environment ignored snapshot profiles: {launched:?}"
         );
     }
-    assert_eq!(
-        crate::compile_cache::environment_fingerprint(&before),
-        crate::compile_cache::environment_fingerprint(&launched)
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn pre_setup_fingerprint_respects_configured_wrapper_and_fill_differences() {
-    use crate::compile_cache::environment_fingerprint;
-    let scratch = ScratchDir::new("pre-setup-wrapper");
-    fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
-    fs::create_dir(scratch.join(".cargo")).unwrap();
-    fs::write(
-        scratch.join(".cargo/config.toml"),
-        "[build]\nrustc-wrapper='custom'\n",
-    )
-    .unwrap();
-    let mut config = Config::new(scratch.join("state"), "main");
-    config.isolate_jobs = true;
-    let mut setup = setup(&scratch);
-    setup.request.base_commit = Some("source".into());
-    let trees = trees(&config);
-    let target = scratch.join("target");
-    let env = |setup: &Setup| {
-        let inputs =
-            EnvironmentInputs::before_setup(&config, setup, &scratch, &target, None).unwrap();
-        job_environment(&config, &trees, setup, &inputs, 2).unwrap()
-    };
-    let job = env(&setup);
-    setup.base = true;
-    let fill = env(&setup);
-    assert!(!job.contains_key("RUSTC_WRAPPER"));
-    assert_eq!(fill["RUSTC_WRAPPER"], "sccache");
-    assert_ne!(
-        environment_fingerprint(&job),
-        environment_fingerprint(&fill)
-    );
-    fs::remove_file(scratch.join(".cargo/config.toml")).unwrap();
-    setup.base = false;
-    assert_eq!(
-        environment_fingerprint(&env(&setup)),
-        environment_fingerprint(&fill)
-    );
-    setup.request.env.insert("CARGO_CUSTOM".into(), "".into());
-    assert_ne!(
-        environment_fingerprint(&env(&setup)),
-        environment_fingerprint(&fill)
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -653,63 +574,6 @@ mod version_sweep;
 
 #[cfg(target_os = "linux")]
 #[test]
-fn mapped_base_materialize_leaves_unrelated_caller_sibling_untouched() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let scratch = ScratchDir::new("mapped-base-sibling-repair");
-    let caller_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/scratch")
-        .join(format!("caller-sibling-{}", Uuid::now_v7()));
-    let sibling = caller_root.join("user/source/commons");
-    fs::create_dir_all(&sibling).unwrap();
-    fs::write(sibling.join("unrelated"), "host data, not a job checkout").unwrap();
-    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o700)).unwrap();
-    let before = fs::metadata(&sibling).unwrap();
-    let host_root = scratch.join("mapped");
-    fs::create_dir_all(host_root.join("user/source/commons")).unwrap();
-    let mut config = Config::new(scratch.join("state"), "main");
-    config.isolate_jobs = true;
-    config.writer_account = Some(crate::isolation::WriterAccount {
-        uid: unsafe { libc::geteuid() },
-    });
-    config.caller_roots = vec![crate::CallerRoot {
-        caller_prefix: caller_root.to_string_lossy().into_owned(),
-        host_root,
-    }];
-    let mut setup = setup(&caller_root.join("user/worktrees/main"));
-    setup.base = true;
-    setup.request.siblings = vec![motor_protocol::SiblingSnapshot {
-        canonical_path: sibling.to_string_lossy().into_owned(),
-        commit: "a".repeat(40),
-        tree_hash: "b".repeat(40),
-        base_commit: None,
-    }];
-    // Intercept every privileged subprocess so this regression is safe without
-    // root and cannot repair the unrelated tree even on a broken runner.
-    crate::systemd::with_process_hook(
-        Box::new(|command| panic!("unexpected privileged sibling repair: {command:?}")),
-        || {
-            let error = HostBackend
-                .materialize(&config, &trees(&config), &setup)
-                .err()
-                .unwrap();
-            assert!(error.to_string().contains("checkout workspace"), "{error}");
-        },
-    );
-    let after = fs::metadata(&sibling).unwrap();
-    assert_eq!(
-        (after.uid(), after.gid(), after.mode()),
-        (before.uid(), before.gid(), before.mode())
-    );
-    assert_eq!(
-        fs::read_to_string(sibling.join("unrelated")).unwrap(),
-        "host data, not a job checkout"
-    );
-    fs::remove_dir_all(caller_root).unwrap();
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 fn mapped_materialize_refuses_siblings_without_snapshots_before_repair() {
     let scratch = ScratchDir::new("mapped-siblings-without-snapshots");
     let caller_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -779,7 +643,6 @@ fn setup(cwd: &Path) -> Setup {
             siblings: Vec::new(),
             bundles: Vec::new(),
         },
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]
@@ -993,9 +856,7 @@ fn hosted_jobs_bypass_shared_compile_cache_but_keep_the_fixed_target_folder() {
         }
         for (boat, tenant) in [(false, false), (true, false), (false, true), (true, true)] {
             for supervisor in [false, true] {
-                for writer in [false, true] {
-                    hosted_cache_case(&scratch, rust, boat, tenant, supervisor, writer);
-                }
+                hosted_cache_case(&scratch, rust, boat, tenant, supervisor);
             }
         }
     }
@@ -1042,14 +903,14 @@ fn tenant_rust_launch_builds_in_fixed_target_without_compile_cache() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn isolated_fill_and_job_share_cargo_environment() {
+fn isolated_jobs_default_profile_debug_unless_the_repository_sets_it() {
     for file in [
         None,
         Some("Cargo.toml"),
         Some(".cargo/config.toml"),
         Some(".cargo/config"),
     ] {
-        let scratch = ScratchDir::new("motor-fill-job-profile-parity");
+        let scratch = ScratchDir::new("motor-job-profile-default");
         fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
         if let Some(file) = file {
             let path = scratch.join(file);
@@ -1072,18 +933,6 @@ fn isolated_fill_and_job_share_cargo_environment() {
         let mut job = BTreeMap::new();
         compile_cache_environment(&config, &setup, &prepared.environment_inputs(), &mut job)
             .unwrap();
-        setup.base = true;
-        let mut fill = BTreeMap::new();
-        compile_cache_environment(&config, &setup, &prepared.environment_inputs(), &mut fill)
-            .unwrap();
-        // The writer opts into Cargo incremental builds; its compiler shim
-        // strips the environment override before calling sccache.
-        let shared_cargo = |env: &mut BTreeMap<String, String>| {
-            env.retain(|key, _| key.starts_with("CARGO_") && key != "CARGO_INCREMENTAL");
-        };
-        shared_cargo(&mut job);
-        shared_cargo(&mut fill);
-        assert_eq!(job, fill, "{file:?}");
         for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
             assert_eq!(
                 job.get(key).map(String::as_str),
@@ -1136,22 +985,13 @@ fn isolated_jobs_preserve_submitted_profile_debug() {
 }
 
 #[cfg(target_os = "linux")]
-fn hosted_cache_case(
-    scratch: &ScratchDir,
-    rust: bool,
-    boat: bool,
-    tenant: bool,
-    supervisor: bool,
-    writer: bool,
-) {
-    let case =
-        format!("rust={rust} boat={boat} tenant={tenant} supervisor={supervisor} writer={writer}");
+fn hosted_cache_case(scratch: &ScratchDir, rust: bool, boat: bool, tenant: bool, supervisor: bool) {
+    let case = format!("rust={rust} boat={boat} tenant={tenant} supervisor={supervisor}");
     let mut config = Config::new(scratch.join("state"), "main");
     config.isolate_jobs = true;
     config.boat_profile = boat;
     config.tenant_vm = tenant;
-    let mut setup = setup(scratch.path());
-    setup.base = writer;
+    let setup = setup(scratch.path());
     let prepared = Prepared {
         host_cwd: scratch.path().into(),
         target: scratch.join("target"),
@@ -1171,30 +1011,18 @@ fn hosted_cache_case(
         &config.state_dir(),
         scratch.path(),
         &prepared.target,
-        writer,
         config.shared_compile_cache(),
         &mut read_only,
         &mut read_write,
         &mut destinations,
     )
     .unwrap();
-    // Isolated Rust jobs and warm-build commands use /run/motor/target on
-    // every Linux runner, even when the warm checkout has no Cargo manifest.
+    // Isolated Rust jobs use /run/motor/target on every Linux runner.
     let fixed_target = format!("{}:/run/motor/target", prepared.target.display());
-    if rust || writer {
+    if rust {
         assert_eq!(env["CARGO_TARGET_DIR"], "/run/motor/target", "{case}");
-        let mut fill_environment = BTreeMap::new();
-        crate::compile_cache::cargo_environment(
-            &mut fill_environment,
-            scratch.path(),
-            &setup.request.tree_hash,
-        );
         assert_eq!(
             env["CARGO_BUILD_BUILD_DIR"], "/run/motor/target/bd/{workspace-path-hash}",
-            "{case}"
-        );
-        assert_eq!(
-            env["CARGO_BUILD_BUILD_DIR"], fill_environment["CARGO_BUILD_BUILD_DIR"],
             "{case}"
         );
         assert!(read_write.contains(&fixed_target), "{case}: {read_write:?}");
@@ -1232,7 +1060,7 @@ fn hosted_cache_case(
             !destinations.contains(&PathBuf::from("/motor-cache")),
             "{case}"
         );
-    } else if rust || writer {
+    } else if rust {
         assert_eq!(
             env["RUSTC_WRAPPER"],
             if supervisor {
@@ -1243,15 +1071,12 @@ fn hosted_cache_case(
             "{case}"
         );
         assert_eq!(env["SCCACHE_DIR"], "/motor-cache", "{case}");
-        assert_eq!(
-            env["SCCACHE_LOCAL_RW_MODE"],
-            if writer { "READ_WRITE" } else { "READ_ONLY" },
-            "{case}"
-        );
-        let mounts = if writer { &read_write } else { &read_only };
+        assert_eq!(env["SCCACHE_LOCAL_RW_MODE"], "READ_ONLY", "{case}");
         assert!(
-            mounts.iter().any(|mount| mount.ends_with(":/motor-cache")),
-            "{case}: {mounts:?}"
+            read_only
+                .iter()
+                .any(|mount| mount.ends_with(":/motor-cache")),
+            "{case}: {read_only:?}"
         );
         assert!(
             destinations.contains(&PathBuf::from("/motor-cache")),
@@ -1339,7 +1164,7 @@ fn isolated_launch_cache_environment_preserves_wrapper_precedence() {
 }
 
 /// With the remote cache disabled, these expected environments follow the
-/// local-cache rules for each role and unit kind, with the per-workspace
+/// local-cache rules for each role, with the per-workspace
 /// intermediate-folder setting added. These values are written independently
 /// of the code under test, so a change to either side shows up as a difference.
 ///
@@ -1348,7 +1173,7 @@ fn isolated_launch_cache_environment_preserves_wrapper_precedence() {
 /// `SCCACHE_BUCKET` exported by the runner's own environment.
 #[cfg(target_os = "linux")]
 #[test]
-fn switched_off_environments_match_the_base_runner_for_every_role_and_kind() {
+fn switched_off_environments_match_the_base_runner_for_every_role() {
     // Base clears RUSTC_WRAPPER and every SCCACHE_* name whenever it has no
     // shared compile cache, and replaces them on the build server with its own
     // read-only local level 1.
@@ -1369,29 +1194,6 @@ fn switched_off_environments_match_the_base_runner_for_every_role_and_kind() {
         ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1"),
         ("SCCACHE_LOCAL_RW_MODE", "READ_ONLY"),
     ];
-    // A build-server fill also makes the local level 1 writable, compiles
-    // dependencies with Cargo's incremental flag, and gets its own sccache
-    // server on an abstract socket named from the instance and the fill id.
-    // The runner strips every SCCACHE_* value it inherited before adding its
-    // own, so base's fill keeps only the runner's names.
-    const BUILD_SERVER_FILL: &[(&str, &str)] = &[
-        (
-            "CARGO_BUILD_BUILD_DIR",
-            "/run/motor/target/bd/{workspace-path-hash}",
-        ),
-        ("CARGO_INCREMENTAL", "1"),
-        ("CARGO_HOME", "/motor-home/cargo"),
-        ("CARGO_NET_OFFLINE", "true"),
-        ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
-        ("CARGO_PROFILE_TEST_DEBUG", "line-tables-only"),
-        ("CARGO_TARGET_DIR", "/run/motor/target"),
-        ("RUSTC_WRAPPER", "sccache"),
-        ("RUSTFLAGS", "-C debuginfo=1"),
-        ("SCCACHE_CACHE_SIZE", "200G"),
-        ("SCCACHE_DIR", "/motor-cache"),
-        ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1"),
-        ("SCCACHE_LOCAL_RW_MODE", "READ_WRITE"),
-    ];
     // Boat and tenant VMs have no shared compile cache, so base strips both
     // the wrapper and every cache setting, and the Cargo environment that goes
     // with them; a Rust job there keeps the fixed output layout and debug defaults.
@@ -1405,34 +1207,27 @@ fn switched_off_environments_match_the_base_runner_for_every_role_and_kind() {
         ("CARGO_TARGET_DIR", "/run/motor/target"),
         ("RUSTFLAGS", "-C debuginfo=1"),
     ];
-    // Those roles have no writer, so with the switch off a hosted job and a
-    // hosted fill share one set.
-    const HOSTED_FILL: &[(&str, &str)] = HOSTED_JOB;
 
     let exported = [
         ("SCCACHE_LOCAL_RW_MODE", "operator-mode"),
         ("SCCACHE_DIR", "/operator/cache"),
         ("SCCACHE_BUCKET", "operator-bucket"),
     ];
-    // (case, boat, tenant, fill, pinned environment)
-    type Case<'a> = (&'a str, bool, bool, bool, &'a [(&'a str, &'a str)]);
-    let cases: [Case; 6] = [
-        ("build-server job", false, false, false, BUILD_SERVER_JOB),
-        ("build-server fill", false, false, true, BUILD_SERVER_FILL),
-        ("boat job", true, false, false, HOSTED_JOB),
-        ("boat fill", true, false, true, HOSTED_FILL),
-        ("tenant job", false, true, false, HOSTED_JOB),
-        ("tenant fill", false, true, true, HOSTED_FILL),
+    // (case, boat, tenant, pinned environment)
+    type Case<'a> = (&'a str, bool, bool, &'a [(&'a str, &'a str)]);
+    let cases: [Case; 3] = [
+        ("build-server job", false, false, BUILD_SERVER_JOB),
+        ("boat job", true, false, HOSTED_JOB),
+        ("tenant job", false, true, HOSTED_JOB),
     ];
-    for (case, boat, tenant, fill, pinned) in cases {
+    for (case, boat, tenant, pinned) in cases {
         let scratch = ScratchDir::new("motor-switch-off-golden");
         fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
         let mut config = Config::new(scratch.join("state"), "main");
         config.isolate_jobs = true;
         config.boat_profile = boat;
         config.tenant_vm = tenant;
-        let mut setup = setup(scratch.path());
-        setup.base = fill;
+        let setup = setup(scratch.path());
         let prepared = Prepared {
             host_cwd: scratch.path().into(),
             target: scratch.join("target"),
@@ -1442,7 +1237,7 @@ fn switched_off_environments_match_the_base_runner_for_every_role_and_kind() {
         };
         // The switch is off: nothing starts the gateway, so no generation is
         // served and the unit must look exactly as it did before the cache.
-        assert!(config.unit_remote_cache(fill).is_none(), "{case}");
+        assert!(config.unit_remote_cache().is_none(), "{case}");
         let mut env: BTreeMap<String, String> = exported
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1450,15 +1245,10 @@ fn switched_off_environments_match_the_base_runner_for_every_role_and_kind() {
         env.insert("RUSTFLAGS".into(), "-C debuginfo=1".into());
         compile_cache_environment(&config, &setup, &prepared.environment_inputs(), &mut env)
             .unwrap();
-        let mut expected: BTreeMap<String, String> = pinned
+        let expected: BTreeMap<String, String> = pinned
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
-        if fill && !boat && !tenant {
-            let uds = config.writer_sccache_server_uds(setup.id);
-            assert!(uds.starts_with("\\x00motor-sccache-"), "{case}");
-            expected.insert("SCCACHE_SERVER_UDS".into(), uds);
-        }
         assert_eq!(env, expected, "{case}");
     }
 }
@@ -1482,7 +1272,7 @@ fn inherited_sccache_and_aws_settings_follow_the_switch_state() {
             ("RUSTFLAGS".to_string(), "-C debuginfo=1".to_string()),
         ])
     };
-    let run = |boat: bool, tenant: bool, fill: bool, isolate: bool| {
+    let run = |boat: bool, tenant: bool, isolate: bool| {
         let scratch = ScratchDir::new("motor-cache-scrub");
         fs::write(scratch.join("Cargo.toml"), "[workspace]\n").unwrap();
         let mut config = Config::new(scratch.join("state"), "main");
@@ -1490,8 +1280,7 @@ fn inherited_sccache_and_aws_settings_follow_the_switch_state() {
         config.remote_cache = !boat && !tenant;
         config.boat_profile = boat;
         config.tenant_vm = tenant;
-        let mut setup = setup(scratch.path());
-        setup.base = fill;
+        let setup = setup(scratch.path());
         let prepared = Prepared {
             host_cwd: scratch.path().into(),
             target: scratch.join("target"),
@@ -1499,7 +1288,7 @@ fn inherited_sccache_and_aws_settings_follow_the_switch_state() {
             sandbox: None,
             vm: None,
         };
-        let available = config.remote_cache_available(fill).is_some();
+        let available = config.remote_cache_available().is_some();
         let mut env = inherited();
         compile_cache_environment(&config, &setup, &prepared.environment_inputs(), &mut env)
             .unwrap();
@@ -1509,25 +1298,21 @@ fn inherited_sccache_and_aws_settings_follow_the_switch_state() {
     // A build-server unit with the switch on: an inherited sccache or AWS
     // setting would override the local level-1 values or point the tool at a
     // store the unit may not use, so none of them survives.
-    for fill in [false, true] {
-        let (available, env) = run(false, false, fill, true);
-        assert!(available, "fill={fill}");
-        assert!(env.keys().all(|key| !key.starts_with("AWS_")), "{env:?}");
-        assert_eq!(env.get("SCCACHE_LOG"), None, "fill={fill}: {env:?}");
-        assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1", "fill={fill}");
-    }
+    let (available, env) = run(false, false, true);
+    assert!(available);
+    assert!(env.keys().all(|key| !key.starts_with("AWS_")), "{env:?}");
+    assert_eq!(env.get("SCCACHE_LOG"), None, "{env:?}");
+    assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1");
 
     // Without isolation the switch is ignored, so the unit keeps base's
     // environment, inherited values included.
-    for fill in [false, true] {
-        let (available, env) = run(false, false, fill, false);
-        assert!(!available, "fill={fill}");
-        assert_eq!(env["AWS_ACCESS_KEY_ID"], "real-key", "fill={fill}");
-        assert_eq!(env["AWS_SECRET_ACCESS_KEY"], "real-secret", "fill={fill}");
-        assert_eq!(env["AWS_EC2_METADATA_DISABLED"], "false", "fill={fill}");
-        assert_eq!(env["SCCACHE_LOG"], "trace", "fill={fill}");
-        assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1", "fill={fill}");
-    }
+    let (available, env) = run(false, false, false);
+    assert!(!available);
+    assert_eq!(env["AWS_ACCESS_KEY_ID"], "real-key");
+    assert_eq!(env["AWS_SECRET_ACCESS_KEY"], "real-secret");
+    assert_eq!(env["AWS_EC2_METADATA_DISABLED"], "false");
+    assert_eq!(env["SCCACHE_LOG"], "trace");
+    assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1");
 
     // Boat and tenant VMs leave the runner switch off in these baseline cases, so
     // the scrub never runs for them. What their units keep is base's own
@@ -1535,16 +1320,14 @@ fn inherited_sccache_and_aws_settings_follow_the_switch_state() {
     // shared compile cache, while an AWS setting, which base never touched,
     // stays.
     for (boat, tenant) in [(true, false), (false, true)] {
-        for fill in [false, true] {
-            let (available, env) = run(boat, tenant, fill, true);
-            let case = format!("boat={boat} tenant={tenant} fill={fill}");
-            assert!(!available, "{case}");
-            assert_eq!(env["AWS_ACCESS_KEY_ID"], "real-key", "{case}");
-            assert_eq!(env["AWS_SECRET_ACCESS_KEY"], "real-secret", "{case}");
-            assert_eq!(env["AWS_EC2_METADATA_DISABLED"], "false", "{case}");
-            assert_eq!(env.get("SCCACHE_LOG"), None, "{case}: {env:?}");
-            assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1", "{case}");
-        }
+        let (available, env) = run(boat, tenant, true);
+        let case = format!("boat={boat} tenant={tenant}");
+        assert!(!available, "{case}");
+        assert_eq!(env["AWS_ACCESS_KEY_ID"], "real-key", "{case}");
+        assert_eq!(env["AWS_SECRET_ACCESS_KEY"], "real-secret", "{case}");
+        assert_eq!(env["AWS_EC2_METADATA_DISABLED"], "false", "{case}");
+        assert_eq!(env.get("SCCACHE_LOG"), None, "{case}: {env:?}");
+        assert_eq!(env["RUSTFLAGS"], "-C debuginfo=1", "{case}");
     }
 }
 

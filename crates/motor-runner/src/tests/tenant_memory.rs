@@ -12,7 +12,6 @@ async fn isolated_per_job_terminal_reports_memory_and_measures_normal_accounting
         config.per_job = true;
         config.cpu_topology = None;
         config.manual_tick = true;
-        config.disable_warm_builds = true;
         config.slice_budget_probe = Some(Arc::new(|| Ok((64 << 30, None))));
         let runner = Runner::open(config).unwrap();
         let allocation = if burst { 300 } else { 64 };

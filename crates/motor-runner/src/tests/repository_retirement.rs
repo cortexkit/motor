@@ -47,15 +47,13 @@ fn javascript_entry(runner: &Runner, kind: &str, key: char, owner: &str) -> Path
 fn quiet_runner(f: &Fixture) -> Runner {
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     Runner::open(config).unwrap()
 }
 
 #[tokio::test]
 async fn unused_repository_retires_after_thirty_days_with_its_derived_state_across_a_restart() {
     let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open(config.clone()).unwrap();
     // The job runs in the repository's Head workspace, with one sibling.
     let (mut r, bytes) = f.run("true");
@@ -73,8 +71,6 @@ async fn unused_repository_retires_after_thirty_days_with_its_derived_state_acro
     let main_install = javascript_entry(&runner, "js-installs", 'a', &f.root);
     let other_install = javascript_entry(&runner, "js-installs", 'b', "/elsewhere/repository");
     let sibling_manager = javascript_entry(&runner, "js-manager-caches", 'c', &f.canonical);
-    #[cfg(target_os = "linux")]
-    let intent = seed_intent(&runner, Path::new(&f.root));
 
     // A restart twenty days later is neither use nor a reset of the clock.
     drop(runner);
@@ -102,17 +98,14 @@ async fn unused_repository_retires_after_thirty_days_with_its_derived_state_acro
     assert!(!main_install.exists());
     assert!(!sibling_manager.exists());
     assert!(other_install.exists());
-    #[cfg(target_os = "linux")]
-    assert!(!intent.exists());
     let inner = runner.core.inner.lock().unwrap();
     assert!(!inner.catalog.workspaces.contains_key(&f.root));
     assert!(inner.catalog.sibling_commits.is_empty());
-    assert!(!inner.catalog.repositories.contains_key(&f.root));
     assert!(inner.catalog.mirror_used_ms.is_empty());
 }
 
 #[test]
-fn a_retained_job_a_pending_fill_or_an_in_use_workspace_keeps_an_old_mirror() {
+fn a_retained_job_or_an_in_use_workspace_keeps_an_old_mirror() {
     let f = Fixture::new();
     let runner = quiet_runner(&f);
     let mirror = runner.core.trees.ensure_mirror(&f.root).unwrap();
@@ -121,7 +114,7 @@ fn a_retained_job_a_pending_fill_or_an_in_use_workspace_keeps_an_old_mirror() {
     // fact that it still depends on the mirror can keep it.
     let old = now - MIRROR_UNUSED_MS - DAY_MS;
     let (request, _) = f.run("true");
-    for dependent in ["retained job", "pending fill", "workspace"] {
+    for dependent in ["retained job", "workspace"] {
         set_stamp(&runner, &f.root, old);
         {
             let mut inner = runner.core.inner.lock().unwrap();
@@ -130,16 +123,6 @@ fn a_retained_job_a_pending_fill_or_an_in_use_workspace_keeps_an_old_mirror() {
                     let mut job = Job::new(request.job_id, Some(request.clone()), old, 1, 1);
                     job.state = JobState::AwaitingBundles;
                     inner.jobs.insert(job.id, job);
-                }
-                "pending fill" => {
-                    inner.catalog.repositories.insert(
-                        f.root.clone(),
-                        Repository {
-                            result: Some(RebuildResult::Building),
-                            finished_ms: Some(old),
-                            ..Repository::default()
-                        },
-                    );
                 }
                 _ => workspace::record_workspace(
                     &mut inner.catalog,
@@ -156,7 +139,6 @@ fn a_retained_job_a_pending_fill_or_an_in_use_workspace_keeps_an_old_mirror() {
         assert_eq!(stamp(&runner, &f.root), Some(old), "{dependent}");
         let mut inner = runner.core.inner.lock().unwrap();
         inner.jobs.clear();
-        inner.catalog.repositories.clear();
         inner.catalog.workspaces.clear();
     }
     runner.retire_unused_repositories().unwrap();
@@ -210,7 +192,6 @@ fn work_arriving_mid_retirement_waits_and_then_starts_fresh() {
     let _release = Release(hold.clone());
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     config.long_work = Some(hold.hook());
     let runner = Runner::open(config).unwrap();
     let mirror = runner.core.trees.ensure_mirror(&f.root).unwrap();
@@ -262,7 +243,7 @@ fn work_arriving_mid_retirement_waits_and_then_starts_fresh() {
     ));
     // The admitted job brings its full history and gets a fresh mirror.
     let spool = f.spool(&runner, &request, &bytes);
-    runner.fetch_run(&request, &spool.directory, true).unwrap();
+    runner.fetch_run(&request, &spool.directory).unwrap();
     assert_eq!(
         git(
             &mirror,

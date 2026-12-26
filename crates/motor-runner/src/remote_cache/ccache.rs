@@ -52,10 +52,7 @@ pub(crate) fn installed(role: HostRole) -> bool {
         })
 }
 
-pub(crate) fn environment(
-    forwarder: &Forwarder,
-    workspace: &str,
-) -> BTreeMap<String, String> {
+pub(crate) fn environment(forwarder: &Forwarder, workspace: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
         (
             "CCACHE_REMOTE_STORAGE".into(),

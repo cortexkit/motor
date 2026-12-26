@@ -205,10 +205,7 @@ async fn attach_without_a_job_never_grants_cache_access() {
 
 #[test]
 fn account_rotation_between_admission_and_setup_binds_only_read_sockets() {
-    use crate::remote_cache::{
-        gateway::{Endpoint, Tool},
-        transport::Role,
-    };
+    use crate::remote_cache::gateway::{Endpoint, Tool};
     let (f, runner, cache, layout) = provisioned(true);
     let config = eligibility_config(&runner, &cache);
     let run = request(&f);
@@ -224,7 +221,6 @@ fn account_rotation_between_admission_and_setup_binds_only_read_sockets() {
         cache_write_account: decision(&runner, id).1,
         cpus: vec![1],
         memory_mib: None,
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]
@@ -258,7 +254,7 @@ fn account_rotation_between_admission_and_setup_binds_only_read_sockets() {
         )
         .unwrap();
         let sockets = transport
-            .open(&f.scratch.join(stage), Role::Job(&id.to_string()))
+            .open(&f.scratch.join(stage), &id.to_string())
             .unwrap();
         assert_eq!(sockets.listeners()[0].binding().endpoint(), expected);
         assert_eq!(sockets.listeners()[1].binding().endpoint(), Endpoint::Read);
@@ -268,10 +264,7 @@ fn account_rotation_between_admission_and_setup_binds_only_read_sockets() {
 
 #[test]
 fn job_vm_socket_grant_requires_both_trusted_boot_flag_and_credential_write_key() {
-    use crate::remote_cache::{
-        gateway::{Endpoint, Tool},
-        transport::Role,
-    };
+    use crate::remote_cache::gateway::{Endpoint, Tool};
     for keyed in [true, false] {
         let (f, runner, cache, _) = provisioned(keyed);
         let mut config = eligibility_config(&runner, &cache);
@@ -284,7 +277,6 @@ fn job_vm_socket_grant_requires_both_trusted_boot_flag_and_credential_write_key(
             cache_write_account: None,
             cpus: vec![1],
             memory_mib: None,
-            base: false,
             recorded: BTreeMap::new(),
             snapshots: None,
             #[cfg(target_os = "linux")]
@@ -311,10 +303,7 @@ fn job_vm_socket_grant_requires_both_trusted_boot_flag_and_credential_write_key(
                 .unwrap()
                 .job_write(granted);
             let sockets = transport
-                .open(
-                    &f.scratch.join(format!("guest-{index}")),
-                    Role::Job(&id.to_string()),
-                )
+                .open(&f.scratch.join(format!("guest-{index}")), &id.to_string())
                 .unwrap();
             assert_eq!(
                 sockets.listeners()[0].binding().endpoint(),
@@ -325,40 +314,28 @@ fn job_vm_socket_grant_requires_both_trusted_boot_flag_and_credential_write_key(
                 }
             );
             assert_eq!(sockets.listeners()[1].binding().endpoint(), Endpoint::Read);
-            assert!(sockets
-                .listeners()
-                .iter()
-                .all(|listener| listener.binding().ledger().is_none()));
         }
     }
 }
 
 #[test]
-fn dedicated_job_gateway_refuses_fill_binding() {
+fn no_socket_serves_unconditional_cache_writes() {
     use crate::remote_cache::gateway::tests::{FakeConnector, FakeStore};
-    use crate::remote_cache::{
-        gateway::{Gateway, Limits, Tool},
-        runtime::Runtime,
-        transport::Role,
-    };
+    use crate::remote_cache::gateway::{Adapter, Gateway, Limits, Tool};
     let (f, runner, cache, _) = provisioned(true);
-    let mut config = runner.config().clone();
-    config.per_job = true;
     let gateway = Gateway::with_connector(
-        Limits::for_config(&config),
+        Limits::for_config(runner.config()),
         Arc::new(cache.watch.clone()),
         Arc::new(FakeConnector(Arc::new(FakeStore::default()))),
     );
-    let cache =
-        Runtime::with_gateway(cache.watch.clone(), gateway, vec![(Tool::Sccache, 3893)]).unwrap();
-    let directory = f.scratch.join("fill");
-    let result = cache
-        .transport(TENANT, &[Tool::Sccache])
-        .unwrap()
-        .open(&directory, Role::Fill);
+    let socket = f.scratch.join("write.sock");
+    let result = gateway.listen(
+        &socket,
+        gateway.write_binding(TENANT, Tool::Sccache, Adapter::S3),
+    );
     assert_eq!(
-        result.err().expect("Job VM bound a fill writer").kind(),
+        result.err().expect("an unconditional write socket").kind(),
         std::io::ErrorKind::PermissionDenied
     );
-    assert!(!directory.join("sccache.sock").exists());
+    assert!(!socket.exists());
 }

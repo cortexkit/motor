@@ -101,7 +101,6 @@ fn prepare_with_returns(
         memory_mib: None,
         request,
         cpus: vec![12, 13, 14, 15],
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]
@@ -1077,7 +1076,6 @@ fn windows_qualification_one_vm_slot_lock_refuses_without_boot() {
         memory_mib: None,
         request,
         cpus: vec![12, 13, 14, 15],
-        base: false,
         recorded: BTreeMap::new(),
         snapshots: None,
         #[cfg(target_os = "linux")]
@@ -2064,7 +2062,7 @@ fn submit_dependency(runner: &Runner, request: &Run, bytes: &[Vec<u8>], dependen
             })
             .unwrap();
     }
-    runner.fetch_run(request, &upload.directory, true).unwrap();
+    runner.fetch_run(request, &upload.directory).unwrap();
 }
 fn replay_stdout(runner: &Runner, id: Uuid) -> String {
     runner

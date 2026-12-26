@@ -450,8 +450,7 @@ impl PathClaims {
         live.extend(inner.dropping.iter().map(|path| host(path)));
         let live = live
             .into_iter()
-            // Warm-build keys (`base:<root>`) and requests without a
-            // workspace name no host path.
+            // Requests without a workspace name no host path.
             .filter(|path| workspace::absolute(&path.to_string_lossy()))
             .map(|path| Spelled::new(crate::caller_path::host(&path)))
             .collect();

@@ -250,7 +250,7 @@ pub(crate) fn matches(platform: Option<&str>, lease: &VerifiedLease, run: &Run) 
         && run.timeout.is_some_and(|s| s <= lease.max_s)
 }
 
-/// The command a job or fill VM runs to end itself once its work is settled.
+/// The command a job VM runs to end itself once its work is settled.
 /// It must be a reboot, not a power-off: Firecracker has no power-off exit, so
 /// after `poweroff` the guest halts and the VMM keeps running, holding the
 /// workspace disk and its memory, and the host never sees the VM end. With the

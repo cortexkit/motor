@@ -13,7 +13,6 @@ fn caller_workspace() -> String {
 fn isolated_mapped_config(f: &Fixture) -> Config {
     let mut config = f.config();
     config.isolate_jobs = true;
-    config.disable_warm_builds = true;
     let host = f.scratch.join("callers/home");
     fs::create_dir_all(&host).unwrap();
     config.caller_roots = vec![crate::CallerRoot {
@@ -330,57 +329,6 @@ async fn isolated_mapped_job_returns_files_and_output_naming_h_byte_for_byte() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires host system manager, sudo, motor-job and motor-cache accounts"]
-async fn isolated_mapped_cache_fills_run_at_caller_paths_at_depth_two_and_one() {
-    for repository in [
-        format!("/home/{USER}/repo"),
-        "/home/motor-mapped-repo".to_string(),
-    ] {
-        let f = Fixture::new();
-        let mut config = isolated_mapped_config(&f);
-        config.disable_warm_builds = false;
-        config.base_commands =
-            vec!["echo \"pwd=$(pwd)\"; echo \"toplevel=$(git rev-parse --show-toplevel)\"".into()];
-        let h_text = host_root(&config).to_str().unwrap().to_owned();
-        let runner = Runner::open(config.clone()).unwrap();
-        let (request, bytes) = mapped_run(&f, &repository, "true", &[]);
-        f.submit(&runner, &request, &bytes);
-        assert_eq!(
-            terminal(&runner, request.job_id).await.outcome,
-            Outcome::Exit { code: 0 }
-        );
-        base_done(&runner).await;
-        let checkout = format!(
-            "{}/.motor-base-{}-{}",
-            Path::new(&repository).parent().unwrap().display(),
-            config.instance,
-            workspace::name(&repository)
-        );
-        let fill = {
-            let inner = runner.core.inner.lock().unwrap();
-            inner
-                .jobs
-                .values()
-                .find(|job| job.base)
-                .cloned()
-                .expect("a fill ran")
-        };
-        let fill_request = fill.request.as_ref().unwrap();
-        assert_eq!(fill_request.workspace_key, format!("base:{repository}"));
-        assert_eq!(fill_request.cwd, checkout);
-        let output = stdout(&runner, fill.id);
-        assert_eq!(line(&output, "pwd"), checkout, "{output}");
-        assert_eq!(line(&output, "toplevel"), checkout, "{output}");
-        assert!(!output.contains(&h_text), "{output}");
-        // The fill's request keeps its opaque key, and only the checkout is
-        // ever a path: the fill job's record names no H.
-        let record = serde_json::to_string(&fill).unwrap();
-        assert!(!record.contains(&h_text), "{record}");
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
 #[ignore = "requires host system manager, sudo and motor-job account"]
 async fn isolated_mapped_siblings_and_aliases_show_caller_toplevels() {
     let f = Fixture::new();
@@ -431,9 +379,7 @@ fn mapped_surviving_unit_child() {
     let config: MappedChild = read_json(&root.join("config.json")).unwrap();
     let runner = Runner::open(config.config()).unwrap();
     runner.accept(request.clone()).unwrap();
-    runner
-        .fetch_run(&request, &root.join("bundles"), true)
-        .unwrap();
+    runner.fetch_run(&request, &root.join("bundles")).unwrap();
     let started = Instant::now();
     while !config.host_workspace.join("marker").exists() {
         let inner = runner.core.inner.lock().unwrap();
@@ -471,7 +417,6 @@ impl MappedChild {
         config.owned_workspace_roots = vec![self.owned.clone()];
         config.free_space_floor_bytes = 0;
         config.isolate_jobs = true;
-        config.disable_warm_builds = true;
         config.caller_roots = vec![crate::CallerRoot {
             caller_prefix: "/home".into(),
             host_root: self.host_root.clone(),

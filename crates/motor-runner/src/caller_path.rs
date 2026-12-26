@@ -500,7 +500,7 @@ pub(crate) fn authorize(config: &crate::Config, value: &str) -> io::Result<PathB
             return Err(conflict(
                 value,
                 &root.caller_prefix,
-                "runner-derived fill checkout",
+                "runner-reserved checkout name",
             ));
         }
         let host = root.host_root.join(relative);
@@ -568,7 +568,7 @@ pub(crate) fn aliases(
             .to_str()
             .ok_or_else(|| io::Error::other("non-UTF8 alias"))?;
         if mapped_root(config, workspace).is_some() {
-            let host = authorize(config, caller, false)?;
+            let host = authorize(config, caller)?;
             aliases.push(crate::workspace::SiblingAlias {
                 path: host.clone(),
                 canonical: host,
@@ -620,7 +620,7 @@ pub(crate) fn aliases(
                 std::slice::from_ref(sibling),
             )?;
             for alias in &one {
-                authorize(config, &alias.path.to_string_lossy(), false)?;
+                authorize(config, &alias.path.to_string_lossy())?;
             }
             aliases.extend(one);
         }

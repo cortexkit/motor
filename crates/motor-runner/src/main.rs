@@ -120,7 +120,7 @@ async fn run(args: Vec<String>) -> io::Result<()> {
     if operation == "print-hello" {
         serde_json::to_writer(
             std::io::stdout(),
-            &motor_runner::runner_hello(&config, true, true, true),
+            &motor_runner::runner_hello(&config, true, true),
         )?;
         println!();
         return Ok(());
@@ -489,7 +489,7 @@ fn print_job_hello(args: &[String], mut output: impl Write) -> io::Result<()> {
     )?;
     serde_json::to_writer(
         &mut output,
-        &motor_runner::runner_hello(&config, true, true, true),
+        &motor_runner::runner_hello(&config, true, true),
     )?;
     writeln!(output)
 }
@@ -1161,8 +1161,8 @@ mod tests {
                 );
             }
             super::configure_options(&mut config, options.into_iter()).unwrap();
-            let live = serde_json::to_value(motor_runner::runner_hello(&config, true, true, true))
-                .unwrap();
+            let live =
+                serde_json::to_value(motor_runner::runner_hello(&config, true, true)).unwrap();
             assert_eq!(pinned, live);
         }
     }

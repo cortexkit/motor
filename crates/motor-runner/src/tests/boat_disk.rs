@@ -367,47 +367,6 @@ fn boat_reserve_restore_claim_clears_after_failed_publication() {
     assert!(!runner.core.trees.state.join("disk-reserve.tmp").exists());
 }
 
-#[tokio::test]
-async fn boat_persisted_fill_is_refused_before_claiming_writer_or_setup() {
-    let f = Fixture::new();
-    let runner = Runner::open(boat_config(&f, |_| Ok(63 * GIB))).unwrap();
-    let (mut request, _) = f.run("touch writer-should-not-run");
-    request.siblings.clear();
-    let id = request.job_id;
-    let observed = {
-        let mut inner = runner.core.inner.lock().unwrap();
-        inner
-            .catalog
-            .repositories
-            .insert(request.repository_root.clone(), Repository::default());
-        let mut job = Job::new(id, Some(request), runner.now(), 1, 1);
-        job.base = true;
-        job.state = JobState::Queued;
-        inner.jobs.insert(id, job);
-        runner.start(&mut inner, id, &BTreeMap::new()).unwrap();
-        (
-            inner.jobs[&id].terminal.clone(),
-            inner.starting.contains(&id),
-            inner.writer,
-        )
-    };
-    if observed.0.is_none() {
-        let _ = terminal(&runner, id).await;
-    }
-    assert!(
-        matches!(
-            observed.0.map(|record| record.outcome),
-            Some(Outcome::RefusedBeforeStart {
-                reason: RefusalReason::WorkspaceSetupFailed
-            })
-        ),
-        "Boat fill entered setup instead of a synchronous no-start refusal"
-    );
-    assert!(!observed.1);
-    assert!(observed.2.is_none());
-    assert!(!Path::new(&f.key).join("writer-should-not-run").exists());
-}
-
 fn workspace(runner: &Runner, path: &Path, used_ms: u64) {
     fs::create_dir_all(path.join("target")).unwrap();
     fs::write(path.join("target/artifact"), vec![1; 8192]).unwrap();
@@ -564,7 +523,7 @@ fn boat_workspace_trash_uses_workspace_mount_not_state_mount() {
     assert_eq!(trash, f.scratch.join("remote/.motor-boat-trash-e2e"));
     assert_ne!(trash, runner.trash());
     assert!(runner.boat_workspace_trash(&f.scratch).is_err());
-    assert!(crate::writer::validate_paths(
+    assert!(crate::caller_path::protected::validate_paths(
         runner.config(),
         crate::caller_path::host(&trash.join("job")),
         None,

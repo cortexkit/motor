@@ -8,11 +8,9 @@ impl Config {
         let allowed = self.tenant_vm
             && !self.per_job
             && !self.boat_profile
-            && self
-                .unit_remote_cache()
-                .is_some_and(|(generation, _)| {
-                    generation.tenant == account && generation.write_key.is_some()
-                })
+            && self.unit_remote_cache().is_some_and(|(generation, _)| {
+                generation.tenant == account && generation.write_key.is_some()
+            })
             && self
                 .remote_cache_runtime
                 .as_ref()

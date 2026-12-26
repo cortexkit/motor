@@ -219,12 +219,7 @@ fn helper_output(success: bool, stdout: Vec<u8>) -> std::process::Output {
 #[test]
 fn install_contract_requires_matching_helper_and_both_seal_grants() {
     use std::{cell::RefCell, rc::Rc};
-    for missing in [
-        None,
-        Some("seal"),
-        Some("unseal"),
-        Some("digest"),
-    ] {
+    for missing in [None, Some("seal"), Some("unseal"), Some("digest")] {
         let actions = Rc::new(RefCell::new(Vec::new()));
         let observed = actions.clone();
         let result = crate::systemd::with_process_hook(

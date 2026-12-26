@@ -1,9 +1,6 @@
 use super::*;
 use std::io::Read;
 
-#[path = "writer.rs"]
-mod writer;
-
 #[path = "privilege.rs"]
 mod privilege;
 
@@ -88,132 +85,40 @@ fn unsettled_nested_fetch_is_fatal_instead_of_optional() {
 }
 
 #[test]
-fn writer_units_have_a_runtime_cap_without_limiting_foreground_jobs() {
-    let f = Fixture::new();
-    for writer in [false, true] {
-        for durable in [false, true] {
-            for tenant in [false, true] {
-                let mut sandbox = f
-                    .command_sandbox()
-                    .in_tenant_vm(tenant)
-                    .with_writer_runtime_limit(Duration::from_secs(17));
-                sandbox.writer = writer;
-                if writer {
-                    sandbox.user = WRITER_USER;
-                }
-                let command = sandbox
-                    .command("sleep 60", &f.workspace, &[], durable, &[0], 1)
-                    .unwrap();
-                let args: Vec<_> = command
-                    .get_args()
-                    .map(|arg| arg.to_str().unwrap())
-                    .collect();
-                assert_eq!(args.contains(&"--property=RuntimeMaxSec=17000ms"), writer);
-                assert!(args.contains(&"--property=KillMode=control-group"));
-                assert!(args.contains(&"--property=SendSIGKILL=yes"));
-                assert!(args.contains(&"--property=TimeoutStopSec=2s"));
-            }
-        }
+fn job_identity_refuses_missing_aliases_and_administrative_groups() {
+    let runner = unsafe { libc::geteuid() };
+    let job = if runner == 50001 { 50002 } else { 50001 };
+    assert!(validate_identity(USER, Some(job), Some("motor-job")).is_ok());
+    for uid in [None, Some(0), Some(runner)] {
+        assert!(
+            validate_identity(USER, uid, Some("motor-job")).is_err(),
+            "unsafe job uid {uid:?}"
+        );
     }
-    let mut writer = f.command_sandbox();
-    writer.writer = true;
-    let default = writer
-        .command("true", &f.workspace, &[], true, &[0], 1)
-        .unwrap();
-    assert!(default
-        .get_args()
-        .any(|arg| arg == "--property=RuntimeMaxSec=5400000ms"));
-    assert!(writer
-        .with_writer_runtime_limit(Duration::ZERO)
-        .command("true", &f.workspace, &[], true, &[0], 1)
-        .is_err());
+    for group in ["sudo", "admin", "adm", "lxd", "docker"] {
+        let groups = format!("motor-job {group}");
+        assert!(validate_identity(USER, Some(job), Some(&groups)).is_err());
+    }
+    for groups in [None, Some("")] {
+        assert!(validate_identity(USER, Some(job), groups).is_err());
+    }
 }
 
 #[test]
-#[ignore = "requires trusted operator, sudo and systemd; starts no VM"]
-fn isolated_writer_runtime_cap_kills_term_resistant_setsid_lock_holder() {
+fn job_units_raise_nofile_soft_limit_and_keep_the_hard_limit() {
     let f = Fixture::new();
-    let mut sandbox = f
-        .command_sandbox()
-        .with_writer_runtime_limit(Duration::from_secs(2));
-    sandbox.writer = true;
-    let rendered = sandbox
-        .command("true", &f.workspace, &[], true, &[0], 1)
-        .unwrap();
-    let properties: Vec<_> = rendered
-        .get_args()
-        .filter(|arg| {
-            arg.to_str().is_some_and(|arg| {
-                [
-                    "RuntimeMaxSec=",
-                    "KillMode=",
-                    "SendSIGKILL=",
-                    "TimeoutStopSec=",
-                ]
-                .iter()
-                .any(|name| arg.starts_with(&format!("--property={name}")))
-            })
-        })
-        .collect();
-    let name = format!(
-        "motor-writer-runtime-test-{}.service",
-        Uuid::now_v7().simple()
-    );
-    let result = crate::privilege::command("/usr/bin/systemd-run")
-        .args(["--wait", "--service-type=exec", "--unit", &name])
-        .args(properties)
-        .args(["/bin/bash", "-c", r#"trap '' TERM
-setsid /bin/bash -c 'trap "" TERM; exec 9>"$1/.package-cache"; flock -x 9; echo $$ >"$1/holder-pid"; while :; do sleep 30; done' child "$1" &
-wait"#, "writer-timeout"])
-        .arg(&*f.scratch).status().unwrap();
-    let state = crate::privilege::command("/usr/bin/systemctl")
-        .args(["show", "--property=Result", &name])
-        .output()
-        .unwrap();
-    for operation in ["stop", "reset-failed"] {
-        let _ = crate::privilege::command("/usr/bin/systemctl")
-            .args([operation, &name])
-            .status();
-    }
-    assert!(!result.success());
-    assert!(String::from_utf8_lossy(&state.stdout).contains("Result=timeout"));
-    let pid = fs::read_to_string(f.scratch.join("holder-pid")).unwrap();
-    let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
-    assert!(
-        stat.is_err()
-            || stat.is_ok_and(|stat| matches!(
-                stat.rsplit_once(')').unwrap().1.split_whitespace().next(),
-                Some("Z" | "X")
-            ))
-    );
-    use std::os::fd::AsRawFd;
-    let lock = File::open(f.scratch.join(".package-cache")).unwrap();
-    assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
-}
-
-#[test]
-fn job_and_fill_units_raise_nofile_soft_limit_and_keep_the_hard_limit() {
-    let f = Fixture::new();
-    for (tenant, boat, private_pids, writer) in [
-        (false, false, true, false),
-        (true, false, true, false),
-        (false, true, true, false),
-        (false, true, false, false),
-        (false, false, true, true),
+    for (tenant, boat, private_pids) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (false, true, false),
     ] {
         for durable in [false, true] {
-            let mut sandbox = f
+            let sandbox = f
                 .command_sandbox()
                 .in_tenant_vm(tenant)
                 .with_boat_profile(boat, private_pids, Some(14 << 30))
                 .with_pid_init(Some(test_identity()));
-            sandbox.writer = writer;
-            if writer {
-                sandbox.user = WRITER_USER;
-            }
             let command = sandbox
                 .command("ulimit -Sn", &f.workspace, &[], durable, &[0], 1)
                 .unwrap();
@@ -235,61 +140,6 @@ fn memory_max_scales_per_vcpu_with_a_sixteen_gib_floor() {
     assert_eq!(crate::backend::memory_max(5, None), 18_790_481_920);
     assert_eq!(crate::backend::memory_max(8, None), 30_064_771_072);
     assert_eq!(crate::backend::memory_max(30, None), 112_742_891_520);
-}
-
-#[test]
-fn writer_memory_has_a_twenty_four_gib_floor_and_still_obeys_the_slice() {
-    let f = Fixture::new();
-    for tenant in [false, true] {
-        for (writer, vcpus, stated, ceiling, expected) in [
-            (true, 4, Some(4096), None, 24_u64 << 30),
-            (true, 8, Some(4096), None, 28 << 30),
-            (true, 4, Some(4096), Some(20_u64 << 30), 20 << 30),
-            (true, 8, Some(4096), Some(26 << 30), 26 << 30),
-            (false, 4, None, None, 16 << 30),
-            (
-                false,
-                4,
-                Some(4096),
-                None,
-                if tenant { 4 << 30 } else { 16 << 30 },
-            ),
-        ] {
-            let mut sandbox = f.command_sandbox().in_tenant_vm(tenant);
-            sandbox.writer = writer;
-            if let Some(ceiling) = ceiling {
-                sandbox = sandbox
-                    .with_slice_budget(crate::systemd::JobMemoryBudget::from_max(ceiling).unwrap());
-            }
-            let command = sandbox
-                .command_for_resources(
-                    "true",
-                    &f.workspace,
-                    &[],
-                    true,
-                    &[0],
-                    crate::backend::JobResources {
-                        vcpus,
-                        memory_mib: stated,
-                    },
-                )
-                .unwrap();
-            let args: Vec<_> = command
-                .get_args()
-                .map(|arg| arg.to_str().unwrap())
-                .collect();
-            assert!(
-                args.contains(&format!("--property=MemoryMax={expected}").as_str()),
-                "tenant={tenant}, writer={writer}, vcpus={vcpus}: {args:?}"
-            );
-            assert!(args.contains(
-                &format!(
-                    "--property=TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size={expected}"
-                )
-                .as_str()
-            ));
-        }
-    }
 }
 
 #[test]
@@ -769,28 +619,6 @@ fn boat_var_tmp_bind_uses_the_same_quota_covered_runtime_as_tmp() {
     );
 }
 
-#[test]
-fn boat_writer_unit_is_structurally_refused_even_if_cache_is_requested() {
-    with_prepared_boat_sandbox(true, |f, sandbox| {
-        let env = [("SCCACHE_DIR".into(), "/motor-cache".into())];
-        let error = sandbox
-            .command(
-                "touch /motor-cache/unlimited",
-                &f.workspace,
-                &env,
-                true,
-                &[1],
-                1,
-            )
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(
-            error.to_string(),
-            "Boat jobs cannot use dependency writer units"
-        );
-    });
-}
-
 /// The answer to a command sandbox preparation runs that needs sudo or the
 /// job accounts, so the real mount construction can run without either:
 /// `id` reports made-up account ids, and sudo, setfacl, chown and chmod
@@ -801,10 +629,7 @@ fn fake_privileged_output(command: &Command) -> Option<io::Result<std::process::
     if program.ends_with("/id") {
         let args: Vec<_> = command.get_args().collect();
         let stdout = if args[0] == "-u" {
-            format!(
-                "{}\n",
-                unsafe { libc::geteuid() } + if args[1] == WRITER_USER { 10002 } else { 10001 }
-            )
+            format!("{}\n", unsafe { libc::geteuid() } + 10001)
         } else {
             format!("{}\n", args[1].to_string_lossy())
         };
@@ -828,7 +653,7 @@ fn fake_privileged_output(command: &Command) -> Option<io::Result<std::process::
     None
 }
 
-fn with_prepared_boat_sandbox(writer: bool, inspect: impl FnOnce(&Fixture, Sandbox)) {
+fn with_prepared_boat_sandbox(inspect: impl FnOnce(&Fixture, Sandbox)) {
     let f = Fixture::new();
     fs::create_dir_all(f.workspace.join("src")).unwrap();
     fs::write(f.workspace.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
@@ -854,50 +679,29 @@ fn with_prepared_boat_sandbox(writer: bool, inspect: impl FnOnce(&Fixture, Sandb
         Box::new(|command| fake_privileged_output(command).unwrap_or_else(|| command.output())),
         || {
             let javascript = JavascriptTools::for_role(ToolchainRole::Boat);
-            let sandbox = if writer {
-                Sandbox::prepare_writer(
-                    id,
-                    &f.state,
-                    &f.workspace,
-                    &target,
-                    None,
-                    &f.state.join("slots"),
-                    1,
-                    &BTreeMap::new(),
-                    &tree,
-                    &javascript,
-                    true,
-                    false,
-                    true,
-                    None,
-                    None,
-                )
-            } else {
-                Sandbox::prepare_role(
-                    id,
-                    &f.state,
-                    &f.workspace,
-                    &target,
-                    &[],
-                    None,
-                    &f.state.join("slots"),
-                    1,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                    &tree,
-                    f.workspace.to_str().unwrap(),
-                    false,
-                    false,
-                    false,
-                    None,
-                    &javascript,
-                    None,
-                    false,
-                    None,
-                    &[],
-                )
-                .map(|sandbox| sandbox.with_boat_profile(true, true, Some(14 << 30)))
-            }
+            let sandbox = Sandbox::prepare(
+                id,
+                &f.state,
+                &f.workspace,
+                &target,
+                &[],
+                None,
+                &f.state.join("slots"),
+                1,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &tree,
+                f.workspace.to_str().unwrap(),
+                false,
+                false,
+                None,
+                &javascript,
+                None,
+                false,
+                None,
+                &[],
+            )
+            .map(|sandbox| sandbox.with_boat_profile(true, true, Some(14 << 30)))
             .unwrap()
             .with_boat_temporary_paths()
             .unwrap()
@@ -910,69 +714,59 @@ fn with_prepared_boat_sandbox(writer: bool, inspect: impl FnOnce(&Fixture, Sandb
 #[test]
 fn boat_unit_every_writable_bind_is_backed_by_a_job_quota_root() {
     use std::os::unix::ffi::OsStringExt;
-    for writer in [false, true] {
-        with_prepared_boat_sandbox(writer, |f, mut sandbox| {
-            let target = f.scratch.join("target");
-            let roots = crate::boat_quota::job_roots(
-                &f.workspace,
-                &target,
-                &sandbox.runtime.0,
-                &f.state.join("spools").join("fixture"),
-            );
-            for private_pids in [true, false] {
-                sandbox.private_pids = private_pids;
-                let command = sandbox.command("true", &f.workspace, &[], true, &[1], 1);
-                if writer {
-                    assert_eq!(
-                        command.unwrap_err().to_string(),
-                        "Boat jobs cannot use dependency writer units"
-                    );
-                    continue;
-                }
-                let command = command.unwrap();
-                let args: Vec<_> = command
-                    .get_args()
-                    .map(|arg| arg.to_str().unwrap())
-                    .collect();
-                assert!(args.contains(&"--property=ProtectSystem=strict"));
-                assert!(args.contains(&"--property=ProtectHome=tmpfs"));
-                assert!(!args
-                    .iter()
-                    .any(|arg| arg.starts_with("--property=ReadWritePaths=")));
-                let binds = args
-                    .iter()
-                    .find_map(|arg| arg.strip_prefix("--property=BindPaths="))
-                    .unwrap();
-                assert!(!binds.is_empty(), "empty mount plan cannot prove coverage");
-                for bind in binds.split_whitespace() {
-                    let source = bind.split(':').next().unwrap();
-                    let mut bytes = Vec::new();
-                    let mut encoded = source.bytes();
-                    while let Some(byte) = encoded.next() {
-                        match byte {
-                            b'\\' => {
-                                assert_eq!(encoded.next(), Some(b'x'));
-                                let hex: String =
-                                    encoded.by_ref().take(2).map(char::from).collect();
-                                bytes.push(u8::from_str_radix(&hex, 16).unwrap());
-                            }
-                            b'%' => {
-                                assert_eq!(encoded.next(), Some(b'%'));
-                                bytes.push(b'%');
-                            }
-                            byte => bytes.push(byte),
+    with_prepared_boat_sandbox(|f, mut sandbox| {
+        let target = f.scratch.join("target");
+        let roots = crate::boat_quota::job_roots(
+            &f.workspace,
+            &target,
+            &sandbox.runtime.0,
+            &f.state.join("spools").join("fixture"),
+        );
+        for private_pids in [true, false] {
+            sandbox.private_pids = private_pids;
+            let command = sandbox.command("true", &f.workspace, &[], true, &[1], 1);
+            let command = command.unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            assert!(args.contains(&"--property=ProtectSystem=strict"));
+            assert!(args.contains(&"--property=ProtectHome=tmpfs"));
+            assert!(!args
+                .iter()
+                .any(|arg| arg.starts_with("--property=ReadWritePaths=")));
+            let binds = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--property=BindPaths="))
+                .unwrap();
+            assert!(!binds.is_empty(), "empty mount plan cannot prove coverage");
+            for bind in binds.split_whitespace() {
+                let source = bind.split(':').next().unwrap();
+                let mut bytes = Vec::new();
+                let mut encoded = source.bytes();
+                while let Some(byte) = encoded.next() {
+                    match byte {
+                        b'\\' => {
+                            assert_eq!(encoded.next(), Some(b'x'));
+                            let hex: String = encoded.by_ref().take(2).map(char::from).collect();
+                            bytes.push(u8::from_str_radix(&hex, 16).unwrap());
                         }
+                        b'%' => {
+                            assert_eq!(encoded.next(), Some(b'%'));
+                            bytes.push(b'%');
+                        }
+                        byte => bytes.push(byte),
                     }
-                    let source = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-                    assert!(
-                        roots.iter().any(|root| source.starts_with(root)),
-                        "unquota'd writable source in Boat unit: {}",
-                        source.display()
-                    );
                 }
+                let source = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+                assert!(
+                    roots.iter().any(|root| source.starts_with(root)),
+                    "unquota'd writable source in Boat unit: {}",
+                    source.display()
+                );
             }
-        });
-    }
+        }
+    });
 }
 
 #[test]
@@ -1201,9 +995,6 @@ impl Fixture {
             parent_umask: 0o022,
             memory_floor_gib: None,
             slice_budget: std::sync::Mutex::new(None),
-            user: USER,
-            writer: false,
-            writer_runtime_limit: crate::engine::DEFAULT_WRITER_RUNTIME_LIMIT,
         }
     }
 }
@@ -1388,9 +1179,6 @@ fn systemd_job_command_preserves_shell_source_and_forces_private_tmp() {
         parent_umask: 0o022,
         memory_floor_gib: None,
         slice_budget: std::sync::Mutex::new(None),
-        user: USER,
-        writer: false,
-        writer_runtime_limit: crate::engine::DEFAULT_WRITER_RUNTIME_LIMIT,
     };
     let source = r#"printf '%s\n' "$TMPDIR" "$HOME" "${X:-y}""#;
     let env =
@@ -1597,12 +1385,13 @@ fn isolated_target_directories_have_no_non_owner_write_after_preparation() {
     let build = target.join("bd/ab/0123456789abcd/debug/build/package/hash/out");
     fs::create_dir_all(&build).unwrap();
     let runner = unsafe { libc::geteuid() };
-    let writer = account_uid(WRITER_USER).unwrap().unwrap();
+    // Any account other than the runner's and the job's.
+    let reader = 65534;
     checked(
         crate::privilege::command("/usr/bin/setfacl")
             .args([
                 "-m",
-                &format!("u:{runner}:rwx,u:{writer}:r-x,g::r-x,m::rwx,d:u:{USER}:rwx"),
+                &format!("u:{runner}:rwx,u:{reader}:r-x,g::r-x,m::rwx,d:u:{USER}:rwx"),
                 "--",
             ])
             .args([&target, &build]),
@@ -1631,7 +1420,7 @@ fn isolated_target_directories_have_no_non_owner_write_after_preparation() {
         assert!(acl.status.success());
         let acl = String::from_utf8(acl.stdout).unwrap();
         assert!(acl.contains(&format!("user:{runner}:rwx")), "{acl}");
-        assert!(acl.contains(&format!("user:{writer}:r-x")), "{acl}");
+        assert!(acl.contains(&format!("user:{reader}:r-x")), "{acl}");
         assert!(acl.contains("group::r-x"), "{acl}");
         assert!(acl.contains("mask::r-x"), "{acl}");
         assert!(!acl.contains("default:"), "{acl}");
@@ -2033,9 +1822,6 @@ fn measure_isolated_launch_and_warm_cargo_check() {
                 parent_umask: 0o022,
                 memory_floor_gib: None,
                 slice_budget: std::sync::Mutex::new(None),
-                user: USER,
-                writer: false,
-                writer_runtime_limit: crate::engine::DEFAULT_WRITER_RUNTIME_LIMIT,
             };
             let started = Instant::now();
             let mut launch = if isolated {
@@ -2096,9 +1882,6 @@ fn measure_isolated_launch_and_warm_cargo_check() {
                 parent_umask: 0o022,
                 memory_floor_gib: None,
                 slice_budget: std::sync::Mutex::new(None),
-                user: USER,
-                writer: false,
-                writer_runtime_limit: crate::engine::DEFAULT_WRITER_RUNTIME_LIMIT,
             };
             let mut launch = if isolated {
                 sandbox.launch(command, &workspace, &env)
@@ -2515,23 +2298,12 @@ fn durable_cache_drivers_preserve_raw_shell_comments_heredocs_and_exit_codes() {
     let tools = f.scratch.join("driver-tools");
     fs::create_dir_all(&output).unwrap();
     fs::create_dir_all(&tools).unwrap();
-    for (name, script) in [
-        ("python3", "#!/bin/bash\nexit 0\n"),
-        (
-            "sccache",
-            "#!/bin/bash\nprintf '{\"stats\":{\"cache_misses\":{\"counts\":{\"Rust\":0}}}}\\n'\n",
-        ),
-    ] {
-        crate::test_helpers::write_test_executable(&tools.join(name), script.as_bytes()).unwrap();
-    }
-    // The writer shell runs this from the tool mount, as the sandbox installs
-    // it; its Cargo check itself is the stub `python3` above.
     crate::test_helpers::write_test_executable(
-        &tools.join("writer-cargo-check.sh"),
-        crate::writer::fill::CARGO_CHECK.as_bytes(),
+        &tools.join("sccache"),
+        b"#!/bin/bash\nprintf '{\"stats\":{\"cache_misses\":{\"counts\":{\"Rust\":0}}}}\\n'\n",
     )
     .unwrap();
-    let mut sandbox = Sandbox {
+    let sandbox = Sandbox {
         id: Uuid::now_v7(),
         root: f.scratch.join("root"),
         home: PathBuf::from("/motor-home"),
@@ -2565,56 +2337,47 @@ fn durable_cache_drivers_preserve_raw_shell_comments_heredocs_and_exit_codes() {
         parent_umask: 0o022,
         memory_floor_gib: None,
         slice_budget: std::sync::Mutex::new(None),
-        user: USER,
-        writer: false,
-        writer_runtime_limit: crate::engine::DEFAULT_WRITER_RUNTIME_LIMIT,
     };
-    for writer in [false, true] {
-        sandbox.writer = writer;
-        for (raw, code, text) in [
-            ("printf comment-ok; # trailing comment", 0, "comment-ok"),
-            ("cat <<'EOF'\nheredoc-ok\nEOF", 0, "heredoc-ok\n"),
-            ("exit 7 # trailing comment", 7, ""),
-        ] {
-            let command = sandbox
-                .command(
-                    raw,
-                    &f.workspace,
-                    &[("SCCACHE_DIR".into(), "/motor-cache".into())],
-                    true,
-                    &[],
-                    0,
-                )
-                .unwrap();
-            let args: Vec<_> = command.get_args().collect();
-            assert_eq!(args.last().unwrap().to_str().unwrap(), raw);
-            let shell = args[args.len() - 3]
-                .to_str()
-                .unwrap()
-                .replace("/motor-output", output.to_str().unwrap())
-                // The writer shell reaches the installed helpers through the
-                // tool mount; this fixture provides them in a directory.
-                .replace("/motor-tools", tools.to_str().unwrap());
-            let mut child = Command::new("/bin/bash")
-                .args(["-c", &shell, USER, raw])
-                .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(b"x").unwrap();
-            assert_eq!(child.wait().unwrap().code(), Some(code));
-            assert_eq!(fs::read_to_string(output.join("stdout")).unwrap(), text);
-            assert_eq!(
-                fs::read_to_string(output.join("exit")).unwrap().trim(),
-                code.to_string()
-            );
-            assert!(!fs::read(output.join("cache-stats")).unwrap().is_empty());
-        }
+    for (raw, code, text) in [
+        ("printf comment-ok; # trailing comment", 0, "comment-ok"),
+        ("cat <<'EOF'\nheredoc-ok\nEOF", 0, "heredoc-ok\n"),
+        ("exit 7 # trailing comment", 7, ""),
+    ] {
+        let command = sandbox
+            .command(
+                raw,
+                &f.workspace,
+                &[("SCCACHE_DIR".into(), "/motor-cache".into())],
+                true,
+                &[],
+                0,
+            )
+            .unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args.last().unwrap().to_str().unwrap(), raw);
+        let shell = args[args.len() - 3]
+            .to_str()
+            .unwrap()
+            .replace("/motor-output", output.to_str().unwrap());
+        let mut child = Command::new("/bin/bash")
+            .args(["-c", &shell, USER, raw])
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        assert_eq!(fs::read_to_string(output.join("stdout")).unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(output.join("exit")).unwrap().trim(),
+            code.to_string()
+        );
+        assert!(!fs::read(output.join("cache-stats")).unwrap().is_empty());
     }
 }
 
 #[test]
-fn branch_first_fetches_tip_only_git_sources_before_writer_offline_preflight() {
+fn root_lockfile_prefetch_populates_offline_git_sources() {
     cargo_prefetch_fixture(false);
 }
 
@@ -2715,7 +2478,6 @@ fn sibling_lockfile_prefetch_populates_offline_registry_sources() {
             "sibling-only crate must start cold"
         );
         prefetch_cargo_dependencies(
-            false,
             tenant_vm,
             &f.state,
             &f.workspace,
@@ -2779,7 +2541,6 @@ fn sibling_git_dependency_survives_private_cargo_seed_offline() {
         let shared = f.scratch.join(format!("shared-cargo-{tenant_vm}"));
         fs::create_dir(&shared).unwrap();
         prefetch_cargo_dependencies(
-            false,
             tenant_vm,
             &f.state,
             &f.workspace,
@@ -3047,7 +2808,6 @@ fn cargo_advisory_is_omitted_only_for_the_returned_workspace_lock() {
         let mut advisory = false;
         prefetch_cargo_dependencies_with_advisory(
             false,
-            false,
             &f.state,
             &f.workspace,
             "HEAD",
@@ -3086,7 +2846,6 @@ fn cargo_advisory_survives_later_sibling_failure_waived_for_network_job() {
     let lock = fs::read(f.workspace.join("Cargo.lock")).unwrap();
     let mut advisory = false;
     let result = prefetch_cargo_dependencies_with_advisory(
-        false,
         false,
         &f.state,
         &f.workspace,
@@ -3439,7 +3198,6 @@ fn cargo_prefetch_fixture(nested: bool) {
     };
     prefetch_cargo_dependencies(
         false,
-        false,
         &f.state,
         &branch,
         "HEAD",
@@ -3466,7 +3224,6 @@ fn cargo_prefetch_fixture(nested: bool) {
     );
     let routes = BTreeMap::from([(url, mirror)]);
     prefetch_cargo_dependencies(
-        true,
         false,
         &f.state,
         &tip,
@@ -3809,7 +3566,6 @@ fn isolated_sibling_lockfile_prefetch_uses_snapshot_registry_graph() {
     let rustup = PathBuf::from(std::env::var_os("RUSTUP_HOME").unwrap());
     prefetch_cargo_dependencies(
         false,
-        false,
         &state,
         &workspace,
         "HEAD",
@@ -3887,7 +3643,6 @@ fn isolated_prefetch_resolves_sibling_path_dependency_from_snapshot() {
     }));
     let fetch = |snapshots: Option<&SnapshotSiblings<'_>>| {
         prefetch_cargo_dependencies(
-            false,
             false,
             &state,
             &workspace,

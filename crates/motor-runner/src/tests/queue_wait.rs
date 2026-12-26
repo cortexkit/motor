@@ -3,7 +3,6 @@ use super::*;
 fn test_runner(f: &Fixture) -> Runner {
     let mut config = f.config();
     config.manual_tick = true;
-    config.disable_warm_builds = true;
     config.max_weight = 4;
     Runner::open(config).unwrap()
 }

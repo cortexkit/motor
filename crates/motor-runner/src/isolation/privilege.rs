@@ -178,4 +178,3 @@ fn target_and_checkout_refuse_symlinks_before_any_privileged_change() {
         },
     );
 }
-

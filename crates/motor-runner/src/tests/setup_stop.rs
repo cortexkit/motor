@@ -78,7 +78,6 @@ async fn stuck() -> Stuck {
     let f = Fixture::new();
     let step = StuckStep::new(&f);
     let mut config = f.config();
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     config.long_work = Some(step.hook());
     let max_weight = config.max_weight;
@@ -201,7 +200,6 @@ async fn a_preparation_that_does_not_end_closes_the_runner_until_it_returns() {
     let f = Fixture::new();
     let hold = Hold::new("materialize");
     let mut config = f.config();
-    config.disable_warm_builds = true;
     config.manual_tick = true;
     config.long_work = Some(hold.hook());
     let runner = Runner::open(config).unwrap();

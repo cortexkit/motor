@@ -6,7 +6,6 @@ async fn isolated_jobs_receive_private_shm_that_disappears_after_they_end() {
     let f = Fixture::new();
     let mut config = f.config();
     config.isolate_jobs = true;
-    config.base_commands.clear();
     let runner = Runner::open(config).unwrap();
 
     let (mut first, bytes) = f.run("true");
@@ -56,5 +55,4 @@ async fn isolated_jobs_receive_private_shm_that_disappears_after_they_end() {
     assert_eq!(second_terminal.ran, Some(Ran::Remote));
     assert!(job_output(&runner, second.job_id).contains("shm-after-isolated"));
     assert!(!host_marker.exists());
-    base_done(&runner).await;
 }

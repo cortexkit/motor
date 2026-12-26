@@ -3,8 +3,7 @@ use super::*;
 #[tokio::test]
 async fn oversized_workspace_report_keeps_real_exit_and_replays_bounded_terminal() {
     let f = Fixture::new();
-    let mut config = f.config();
-    config.disable_warm_builds = true;
+    let config = f.config();
     let runner = Runner::open(config).unwrap();
     // Five thousand distinct 240-byte names exceed a frame before the terminal
     // envelope is added. Use real untracked files, not a mocked change scan.

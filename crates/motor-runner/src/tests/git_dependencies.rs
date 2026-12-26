@@ -1066,7 +1066,6 @@ fn undeclared_locked_git_prefetch_failure_warns_only_for_network_jobs() {
     let rustup = PathBuf::from(std::env::var_os("RUSTUP_HOME").unwrap());
     let prefetch = |tenant_vm| {
         prefetch_cargo_dependencies(
-            false,
             tenant_vm,
             &runner.core.trees.state,
             &app,
@@ -1225,7 +1224,6 @@ fn stale_locked_mirror(offline: bool) {
     );
     assert!(stderr.contains(&b), "{stderr}");
     let result = crate::isolation::prefetch_cargo_dependencies(
-        false,
         true,
         &runner.core.trees.state,
         &workspace,

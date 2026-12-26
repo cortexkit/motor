@@ -146,7 +146,6 @@ async fn run_outer_checkout(f: &Fixture, runner: &Runner, outer: &Path) {
 async fn refused_nested_request_does_not_block_its_outer_workspace() {
     let f = Fixture::new();
     let (mut config, _) = super::sibling_snapshots::snapshot_config(&f);
-    config.disable_warm_builds = true;
     let runner = Runner::open(config).unwrap();
     let outer = f.scratch.join("remote/worktrees/outer");
     refuse_nested_checkout(&f, &runner, &outer).await;
@@ -158,7 +157,6 @@ async fn refused_nested_request_does_not_block_its_outer_workspace() {
 async fn reloaded_refused_nested_request_does_not_block_its_outer_workspace() {
     let f = Fixture::new();
     let (mut config, _) = super::sibling_snapshots::snapshot_config(&f);
-    config.disable_warm_builds = true;
     let runner = Runner::open(config.clone()).unwrap();
     let outer = f.scratch.join("remote/worktrees/outer");
     let nested = refuse_nested_checkout(&f, &runner, &outer).await;
@@ -174,7 +172,6 @@ async fn reloaded_refused_nested_request_does_not_block_its_outer_workspace() {
 async fn cancelled_setup_still_fences_overlapping_run_and_prepare() {
     let f = Fixture::new();
     let (mut config, _) = super::sibling_snapshots::snapshot_config(&f);
-    config.disable_warm_builds = true;
     let hold = Hold::new("materialize");
     config.long_work = Some(hold.hook());
     let runner = Runner::open(config).unwrap();
@@ -277,7 +274,7 @@ async fn sibling_inside_a_known_workspace_is_refused_before_setup() {
 }
 
 #[tokio::test]
-async fn nested_repository_is_refused_before_cache_catalog_registration() {
+async fn nested_repository_is_refused_before_setup() {
     let f = Fixture::new();
     let runner = Runner::open(f.config()).unwrap();
     let outer = f.scratch.join("remote/worktrees/outer");
@@ -287,16 +284,8 @@ async fn nested_repository_is_refused_before_cache_catalog_registration() {
     let admission = runner.accept(request.clone()).unwrap();
     if matches!(&admission, Admission::Accepted(_)) {
         let upload = f.spool(&runner, &request, &bytes);
-        runner.fetch_run(&request, &upload.directory, true).unwrap();
+        runner.fetch_run(&request, &upload.directory).unwrap();
     }
-    assert!(!runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .catalog
-        .repositories
-        .contains_key(&request.repository_root));
     assert!(matches!(
         admission,
         Admission::Refused(RefusalReason::WorkspaceSetupFailed)
@@ -305,7 +294,7 @@ async fn nested_repository_is_refused_before_cache_catalog_registration() {
 }
 
 #[tokio::test]
-async fn nested_prepare_is_refused_before_workspace_or_repository_registration() {
+async fn nested_prepare_is_refused_before_workspace_registration() {
     let f = Fixture::new();
     let runner = Runner::open(f.config()).unwrap();
     let outer = f.scratch.join("remote/worktrees/outer");
@@ -329,125 +318,4 @@ async fn nested_prepare_is_refused_before_workspace_or_repository_registration()
         "{detail}"
     );
     assert!(!Path::new(&request.workspace_key).exists());
-    assert!(!runner
-        .core
-        .inner
-        .lock()
-        .unwrap()
-        .catalog
-        .repositories
-        .contains_key(&request.repository_root));
-}
-
-#[tokio::test]
-async fn maintenance_removes_only_failed_repositories_nested_in_a_workspace() {
-    let f = Fixture::new();
-    let runner = Runner::open(f.config()).unwrap();
-    let outer = f.scratch.join("remote/worktrees/outer");
-    prepare_workspace(&f, &runner, &outer).await;
-    let stale = outer.join("gates/stale");
-    let busy = outer.join("gates/busy");
-    let building = outer.join("gates/building");
-    let waiting = outer.join("gates/waiting");
-    let existing = f.main.clone();
-    let filled = outer.join("gates/filled");
-    // A main checkout used only through linked worktrees never exists on the
-    // runner host; its failed-fill record must survive to stop retry loops.
-    let worktree_only = f.scratch.join("not-created/worktree-only");
-
-    let stale_record: Repository = serde_json::from_value(serde_json::json!({
-        "failure_detail": "checkout workspace: Permission denied (os error 13)",
-        "filled_descriptor": null,
-        "filled_descriptors": {},
-        "recorded_without_writer": [],
-        "miss_refills": [],
-        "failed_descriptor": "050bbf…",
-        "requested_descriptor": "050bbf…",
-        "commit": null,
-        "finished_ms": null,
-        "result": "failed",
-        "desired": {
-            "tip": "0cdc379…",
-            "workspace": text(&stale),
-            "siblings": [],
-            "git_dependencies": [],
-            "command": "cargo nextest run"
-        }
-    }))
-    .unwrap();
-    let filled_record = Repository {
-        filled_descriptor: Some("completed-fill".into()),
-        filled_descriptors: BTreeMap::from([("completed-fill".into(), 1)]),
-        ..Repository::default()
-    };
-    let building_record = Repository {
-        requested_descriptor: Some("in-progress".into()),
-        result: Some(RebuildResult::Building),
-        ..Repository::default()
-    };
-    let waiting_record = Repository {
-        failed_descriptor: Some("previous-fill".into()),
-        requested_descriptor: Some("next-fill".into()),
-        ..Repository::default()
-    };
-
-    let mut active_request = f.run("true").0;
-    active_request.repository_root = text(&busy).to_owned();
-    let mut active_job = Job::new(
-        active_request.job_id,
-        Some(active_request),
-        f.clock.load(Ordering::SeqCst),
-        1,
-        2,
-    );
-    active_job.base = true;
-
-    {
-        let mut inner = runner.core.inner.lock().unwrap();
-        inner
-            .catalog
-            .repositories
-            .insert(text(&stale).to_owned(), stale_record);
-        inner
-            .catalog
-            .repositories
-            .insert(text(&busy).to_owned(), Repository::default());
-        inner
-            .catalog
-            .repositories
-            .insert(text(&building).to_owned(), building_record);
-        inner
-            .catalog
-            .repositories
-            .insert(text(&waiting).to_owned(), waiting_record);
-        inner
-            .catalog
-            .repositories
-            .insert(text(&existing).to_owned(), Repository::default());
-        inner
-            .catalog
-            .repositories
-            .insert(text(&filled).to_owned(), filled_record);
-        let worktree_only_record = inner.catalog.repositories[text(&stale)].clone();
-        inner
-            .catalog
-            .repositories
-            .insert(text(&worktree_only).to_owned(), worktree_only_record);
-        inner.jobs.insert(active_job.id, active_job);
-    }
-
-    runner.maintenance().unwrap();
-
-    let inner = runner.core.inner.lock().unwrap();
-    assert!(!inner.catalog.repositories.contains_key(text(&stale)));
-    for repository in [
-        &busy,
-        &building,
-        &waiting,
-        &existing,
-        &filled,
-        &worktree_only,
-    ] {
-        assert!(inner.catalog.repositories.contains_key(text(repository)));
-    }
 }

@@ -26,9 +26,12 @@ async fn connect_tip(socket: &Path, capable: bool) -> UnixStream {
         return_paths,
         return_chunked,
         dependency_deltas,
+        default_branch_tip,
         ..
     } = &mut expected
     {
+        // Whatever the caller offers, no runner asks for the tip.
+        *default_branch_tip = false;
         *return_paths = true;
         *return_chunked = true;
         *dependency_deltas = true;
@@ -81,79 +84,36 @@ async fn request_over_wire(
     }
 }
 
-fn fill_state(runner: &Runner, root: &str) -> (usize, Option<String>) {
-    let inner = runner.core.inner.lock().unwrap();
-    (
-        inner.jobs.values().filter(|job| job.base).count(),
-        inner
-            .catalog
-            .repositories
-            .get(root)
-            .and_then(|record| record.desired.as_ref())
-            .map(|request| request.tip.clone()),
-    )
-}
-
-async fn legacy_does_not_feed_fills(prepare: bool) {
-    let f = Fixture::new();
-    let runner = Runner::open(f.config()).unwrap();
-    let (socket, server) = listener(&f, &runner);
-    let (run, bytes) = f.run("printf ran > marker");
-    request_over_wire(&socket, &run, &bytes, false, prepare).await;
-    assert_eq!(fill_state(&runner, &f.root), (0, None));
-    assert_eq!(
-        git(
-            &runner.core.trees.mirror(&f.root),
-            &["for-each-ref", "--format=%(objectname)", "refs/tips"]
-        ),
-        run.integration_tip,
-        "legacy tips still retain their existing snapshot history"
-    );
-
-    let (capable, bytes) = f.run("printf ran > marker");
-    request_over_wire(&socket, &capable, &bytes, true, prepare).await;
-    base_done(&runner).await;
-    let approved = fill_state(&runner, &f.root);
-    assert_eq!(approved, (1, Some(capable.integration_tip.clone())));
-
-    commit(&f.main, "unmerged\n");
-    let (legacy, bytes) = f.run("printf ran > marker");
-    assert_ne!(legacy.integration_tip, capable.integration_tip);
-    request_over_wire(&socket, &legacy, &bytes, false, prepare).await;
-    assert_eq!(
-        fill_state(&runner, &f.root),
-        approved,
-        "a legacy request must neither queue a fill nor replace the approved desired tip"
-    );
-    server.abort();
-}
-
+/// An older client still uploads its default branch with a job. The runner
+/// keeps the commit as mirror history and builds nothing from it.
 #[tokio::test]
-async fn legacy_hello_runs_jobs_without_queuing_or_updating_fills() {
-    legacy_does_not_feed_fills(false).await;
-}
-
-#[tokio::test]
-async fn legacy_hello_prepares_without_queuing_or_updating_fills() {
-    legacy_does_not_feed_fills(true).await;
-}
-
-#[tokio::test]
-async fn capable_hello_queues_fills_from_run_and_prepare_tips() {
-    for prepare in [false, true] {
-        let f = Fixture::new();
-        let runner = Runner::open(f.config()).unwrap();
-        let (socket, server) = listener(&f, &runner);
-        let (run, bytes) = f.run("printf ran > marker");
-        request_over_wire(&socket, &run, &bytes, true, prepare).await;
-        assert_eq!(fill_state(&runner, &f.root), (1, Some(run.integration_tip)));
-        base_done(&runner).await;
-        server.abort();
+async fn an_uploaded_tip_is_history_and_queues_no_build() {
+    for capable in [false, true] {
+        for prepare in [false, true] {
+            let f = Fixture::new();
+            let runner = Runner::open(f.config()).unwrap();
+            let (socket, server) = listener(&f, &runner);
+            let (run, bytes) = f.run("printf ran > marker");
+            request_over_wire(&socket, &run, &bytes, capable, prepare).await;
+            assert_eq!(
+                git(
+                    &runner.core.trees.mirror(&f.root),
+                    &["for-each-ref", "--format=%(objectname)", "refs/tips"]
+                ),
+                run.integration_tip
+            );
+            runner.tick().unwrap();
+            assert_eq!(
+                runner.core.inner.lock().unwrap().jobs.len(),
+                usize::from(!prepare)
+            );
+            server.abort();
+        }
     }
 }
 
 #[tokio::test]
-async fn capable_empty_tip_skips_verification_pinning_and_fills() {
+async fn an_empty_tip_skips_verification_and_pinning() {
     for prepare in [false, true] {
         let f = Fixture::new();
         let runner = Runner::open(f.config()).unwrap();
@@ -161,7 +121,6 @@ async fn capable_empty_tip_skips_verification_pinning_and_fills() {
         let (mut run, bytes) = f.run("printf ran > marker");
         run.integration_tip.clear();
         request_over_wire(&socket, &run, &bytes, true, prepare).await;
-        assert_eq!(fill_state(&runner, &f.root), (0, None));
         let mirror = runner.core.trees.mirror(&f.root);
         assert!(git(&mirror, &["for-each-ref", "refs/tips"]).is_empty());
         assert_eq!(
@@ -182,18 +141,18 @@ async fn capable_empty_tip_skips_verification_pinning_and_fills() {
 }
 
 #[test]
-fn per_job_hello_does_not_advertise_default_branch_tip() {
+fn hello_never_asks_for_the_default_branch() {
     let f = Fixture::new();
     let mut config = f.config();
     config.tenant_vm = true;
-    for (per_job, expected) in [(false, true), (true, false)] {
+    for per_job in [false, true] {
         config.per_job = per_job;
         let Frame::Hello {
             default_branch_tip, ..
-        } = crate::server::runner_hello(&config, true, true, false)
+        } = crate::server::runner_hello(&config, true, false)
         else {
             panic!("expected runner hello");
         };
-        assert_eq!(default_branch_tip, expected, "per_job={per_job}");
+        assert!(!default_branch_tip, "per_job={per_job}");
     }
 }

@@ -409,12 +409,9 @@ mod tests {
             if from == "donor" {
                 fs::create_dir_all(destination.join("empty/leaf")).unwrap();
             }
-            let error = move_checkout(
-                &roots,
-                &source,
-                &destination,
-                || Err(refusal("catalog persistence failed")),
-            )
+            let error = move_checkout(&roots, &source, &destination, || {
+                Err(refusal("catalog persistence failed"))
+            })
             .unwrap_err();
             assert!(matches!(error, MoveError::Refused(_)), "{error}");
             assert_eq!(fs::read(source.join("artifact")).unwrap(), b"built");
@@ -441,12 +438,9 @@ mod tests {
         fs::write(source.join("artifact"), b"built").unwrap();
         let source_inode = fs::metadata(&source).unwrap().ino();
         let parent_inode = fs::metadata(source.join(".worktrees")).unwrap().ino();
-        let error = move_checkout(
-            &roots,
-            &source,
-            &destination,
-            || Err(refusal("catalog full")),
-        )
+        let error = move_checkout(&roots, &source, &destination, || {
+            Err(refusal("catalog full"))
+        })
         .unwrap_err();
         assert!(matches!(error, MoveError::Refused(_)), "{error}");
         assert_eq!(fs::metadata(&source).unwrap().ino(), source_inode);

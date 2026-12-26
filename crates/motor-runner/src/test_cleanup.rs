@@ -103,7 +103,7 @@ impl Cleanup {
         self.1.push(root.to_path_buf());
     }
     pub(crate) fn finish(&mut self) -> bool {
-        // Launches can still register while their runner finishes its warm fill.
+        // Launches can still register while their runner settles.
         // Never hold the registry lock while waiting for those launch threads.
         let waits = std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).quiesce);
         let mut quiet = true;
@@ -301,7 +301,7 @@ fn panicking_helper_scope_kills_its_process_group() {
     assert!(gone, "helper process group survived a panicking inner test");
 }
 
-type CheckoutEvents = Mutex<Vec<(&'static str, std::thread::ThreadId)>>;
+type CheckoutEvents = Mutex<Vec<&'static str>>;
 static CHECKOUT_WORK: std::sync::OnceLock<
     Mutex<std::collections::BTreeMap<std::path::PathBuf, std::sync::Weak<CheckoutEvents>>>,
 > = std::sync::OnceLock::new();
@@ -310,7 +310,6 @@ static CHECKOUT_WORK: std::sync::OnceLock<
 /// fixtures use different roots, so parallel tests cannot contaminate the trace.
 pub(crate) struct CheckoutWorkCapture {
     root: std::path::PathBuf,
-    thread: std::thread::ThreadId,
     events: Arc<CheckoutEvents>,
 }
 impl CheckoutWorkCapture {
@@ -321,26 +320,11 @@ impl CheckoutWorkCapture {
         captures.insert(root.to_path_buf(), Arc::downgrade(&events));
         Self {
             root: root.to_path_buf(),
-            thread: std::thread::current().id(),
             events,
         }
     }
     pub(crate) fn events(&self) -> Vec<&'static str> {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(operation, _)| *operation)
-            .collect()
-    }
-    pub(crate) fn startup_thread_events(&self) -> Vec<&'static str> {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, thread)| *thread == self.thread)
-            .map(|(operation, _)| *operation)
-            .collect()
+        self.events.lock().unwrap().clone()
     }
 }
 impl Drop for CheckoutWorkCapture {
@@ -365,9 +349,6 @@ pub(crate) fn record_checkout_work(operation: &'static str, path: &std::path::Pa
         .filter_map(|(_, events)| events.upgrade())
         .collect();
     for events in events {
-        events
-            .lock()
-            .unwrap()
-            .push((operation, std::thread::current().id()));
+        events.lock().unwrap().push(operation);
     }
 }

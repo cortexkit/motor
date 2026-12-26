@@ -224,7 +224,7 @@ fn boat_and_tenant_vm_need_only_the_read_key() {
 }
 
 /// A tenant VM's write key is optional: with it the generation carries it for
-/// the tenant's own fills, without it the read key alone is a complete set.
+/// its jobs' writes, without it the read key alone is a complete set.
 /// A write key that is present must agree like any other key file, so a
 /// half-written rotation keeps the previous generation.
 #[test]
@@ -851,7 +851,7 @@ async fn watcher_rereads_at_the_full_interval_without_changes() {
     task.abort();
 }
 
-/// `motor-job` and `motor-cache` cannot open any key file: as each account,
+/// `motor-job` cannot open any key file: as that account,
 /// `open()` fails with EACCES (cat reports "Permission denied"), both through
 /// the runner's 0700 directory and, with the directory opened for traversal,
 /// on the 0400 file itself. A world-readable control file in the same
@@ -884,24 +884,20 @@ fn job_and_fill_accounts_cannot_open_key_files() {
         );
         assert!(output.stdout.is_empty());
     };
-    let accounts = ["motor-job", crate::isolation::WRITER_USER];
-    for user in accounts {
-        for key in [KeyRole::Read, KeyRole::Write] {
-            refused(user, &host.layout.key_path(key));
-        }
+    let user = "motor-job";
+    for key in [KeyRole::Read, KeyRole::Write] {
+        refused(user, &host.layout.key_path(key));
     }
     fs::set_permissions(host.dir(), fs::Permissions::from_mode(0o711)).unwrap();
     host.write_raw("control", 0o444, b"control");
-    for user in accounts {
-        let control = open_as(user, &host.dir().join("control"));
-        assert!(
-            control.status.success(),
-            "{user} cannot reach the directory at all: {}",
-            String::from_utf8_lossy(&control.stderr)
-        );
-        for key in [KeyRole::Read, KeyRole::Write] {
-            refused(user, &host.layout.key_path(key));
-        }
+    let control = open_as(user, &host.dir().join("control"));
+    assert!(
+        control.status.success(),
+        "{user} cannot reach the directory at all: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    for key in [KeyRole::Read, KeyRole::Write] {
+        refused(user, &host.layout.key_path(key));
     }
     fs::set_permissions(host.dir(), fs::Permissions::from_mode(0o700)).unwrap();
 }

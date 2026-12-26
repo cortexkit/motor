@@ -590,7 +590,7 @@ fn windows_maintenance_prunes_old_guest_evidence_but_keeps_queued_jobs() {
 }
 
 #[tokio::test]
-async fn windows_weights_are_fixed_and_warm_builds_and_caller_catalog_are_disabled() {
+async fn windows_weights_are_fixed_and_the_caller_catalog_is_unused() {
     let f = Fixture::new();
     fs::create_dir_all(&f.key).unwrap();
     let canary = Path::new(&f.key).join("untouched");
@@ -619,9 +619,7 @@ async fn windows_weights_are_fixed_and_warm_builds_and_caller_catalog_are_disabl
         assert_eq!(job.weight, 4);
         assert_eq!(job.request.as_ref().unwrap().weight_hint, Some(4));
         assert_eq!(job.cpus, [12, 13, 14, 15]);
-        assert!(inner.jobs.values().all(|j| !j.base));
         assert!(inner.catalog.workspaces.is_empty());
-        assert!(inner.catalog.repositories.is_empty());
     }
     f.clock.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
     runner.maintenance().unwrap();
@@ -680,7 +678,7 @@ fn windows_prepare_is_refused_before_validation_reservation_or_filesystem_work()
         assert_eq!(refusal.detail.as_deref(), Some("prepare_unsupported: Prepare is unsupported by the Windows instance; caller workspaces are never materialized on the host"));
         assert_eq!(refusal.retry_after_ms, None);
         assert!(runner
-            .prepare(&request, true)
+            .prepare(&request)
             .unwrap_err()
             .to_string()
             .contains("Prepare"));
