@@ -2,6 +2,11 @@
 //! job waits for room. It stands still while an earlier job holds the checkout,
 //! while files are sent, and as soon as a server is granted; from then on the
 //! server counts, with what is left here as its limit.
+//!
+//! While the computer sleeps nobody waits, so that time isn't meant to count. The
+//! clock of some systems stands still then, that of others goes on. So whoever
+//! waits calls [`QueueBudget::tick`] on every round, at most some minutes apart,
+//! and a longer gap counts only as [`LONGEST_ROUND`].
 
 use serde::{Deserialize, Serialize};
 use tokio::time::{Duration, Instant};
@@ -10,6 +15,13 @@ fn whole_ms(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
+/// How often the store gets what the job has spent.
+const SAVE_EVERY: Duration = Duration::from_secs(3 * 60);
+
+/// More than two calls of [`QueueBudget::tick`] are ever apart in a computer that
+/// is awake: a request, a pause, and the attempts to reach a granted server.
+const LONGEST_ROUND: Duration = Duration::from_secs(10 * 60);
+
 /// The budget of a job while it is being placed. One of these goes through all
 /// bookings of a submission, so none of them starts the wait anew.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +29,9 @@ pub(crate) struct QueueBudget {
     limit_ms: u64,
     spent_ms: u64,
     running_since: Option<Instant>,
+    /// The wall clock at the last save. A computer that wakes is seen by it at
+    /// once.
+    saved_at_ms: u64,
 }
 
 impl QueueBudget {
@@ -26,11 +41,34 @@ impl QueueBudget {
             limit_ms: limit_s.saturating_mul(1000),
             spent_ms,
             running_since: None,
+            saved_at_ms: 0,
         }
     }
 
     pub(crate) fn run(&mut self) {
-        self.running_since.get_or_insert_with(Instant::now);
+        if self.running_since.is_none() {
+            self.running_since = Some(Instant::now());
+            self.saved_at_ms = crate::storage::now_ms();
+        }
+    }
+
+    /// Takes a sleep of the computer out of the time spent. Returns what to store
+    /// if the last save is some minutes old.
+    pub(crate) fn tick(&mut self) -> Option<SavedBudget> {
+        let since = self.running_since?;
+        if since.elapsed() > LONGEST_ROUND {
+            self.spent_ms = self.spent_ms();
+            self.running_since = Some(Instant::now());
+        } else if since.elapsed() >= SAVE_EVERY {
+            // Whole milliseconds, so that the deadline doesn't move.
+            let step = whole_ms(since.elapsed());
+            self.spent_ms = self.spent_ms.saturating_add(step);
+            self.running_since = Some(since + Duration::from_millis(step));
+        } else if crate::storage::now_ms().saturating_sub(self.saved_at_ms) < whole_ms(SAVE_EVERY) {
+            return None;
+        }
+        self.saved_at_ms = crate::storage::now_ms();
+        Some(self.saved())
     }
 
     pub(crate) fn runs(&self) -> bool {
@@ -44,7 +82,8 @@ impl QueueBudget {
 
     fn spent_ms(&self) -> u64 {
         self.running_since.map_or(self.spent_ms, |since| {
-            self.spent_ms.saturating_add(whole_ms(since.elapsed()))
+            self.spent_ms
+                .saturating_add(whole_ms(since.elapsed().min(LONGEST_ROUND)))
         })
     }
 
@@ -73,13 +112,13 @@ impl QueueBudget {
 }
 
 /// The budget as the store keeps it. It is written when the clock starts or
-/// stops, together with what makes it do so, and never on a timer. A job of an
-/// older ck-motor has none, and an older one drops it.
+/// stops, together with what makes it do so, and every few minutes while it runs.
+/// A job of an older ck-motor has none, and an older one drops it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedBudget {
     spent_ms: u64,
-    /// Since when the clock runs, by the wall clock, which also counts while
-    /// ck-motor is stopped. None while it stands still.
+    /// The wall clock at this save if the clock ran, so that the time in which
+    /// ck-motor is stopped counts too. None while it stands still.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     running_since_ms: Option<u64>,
 }
@@ -109,6 +148,46 @@ impl SavedBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_night_of_sleep_is_not_waiting_time() {
+        const HOUR: u64 = 3600;
+        let mut budget = QueueBudget::new(12 * HOUR, 0);
+        assert_eq!(budget.tick(), None);
+        budget.run();
+        // Two hours awake, with a round every 30 seconds.
+        let mut saves = 0;
+        for _ in 0..240 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            saves += u32::from(budget.tick().is_some());
+        }
+        assert_eq!(saves, 40);
+        assert_eq!(budget.left_s(), 10 * HOUR);
+        let saved = budget.saved();
+        let since = saved.running_since_ms.unwrap();
+        assert_eq!(saved.spent_ms, 2 * HOUR * 1000);
+        // After a restart only the time since the last save is added.
+        assert_eq!(
+            saved.left_ms(12 * HOUR, since + 60_000),
+            10 * HOUR * 1000 - 60_000
+        );
+
+        // A clock that goes on in a sleeping computer.
+        tokio::time::advance(Duration::from_secs(13 * HOUR)).await;
+        assert!(budget.tick().is_some());
+        assert_eq!(budget.left_s(), 10 * HOUR - 600);
+        assert_eq!(
+            budget.deadline(),
+            Instant::now() + Duration::from_secs(10 * HOUR - 600)
+        );
+
+        // A clock that stood still. The wall clock shows the night, and the first
+        // round afterwards replaces what was stored before it.
+        budget.saved_at_ms -= 8 * HOUR * 1000;
+        let saved = budget.tick().unwrap();
+        assert_eq!(saved.spent_ms, 2 * HOUR * 1000 + 600_000);
+        assert_eq!(budget.tick(), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_running_time_is_spent_and_the_saved_form_says_the_same() {

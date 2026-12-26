@@ -193,8 +193,12 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   reports `refused_before_start` / `queue_wait_exceeded`, the same reason as
   for an expired wait in a machine's queue.
 - The limit covers all waits for capacity together. `ck-motor` stores what a job
-  has spent whenever its clock starts or stops, so another booking or a restart
-  of `ck-motor` continues it. The clock stands still while the broker reports a
+  has spent whenever its clock starts or stops, and every three minutes while it
+  runs, so another booking or a restart of `ck-motor` continues it. A computer's
+  sleep doesn't count as waiting: after a restart only what is stored and the time
+  since then count, and while `ck-motor` runs, a gap of more than ten minutes
+  between two requests counts as ten. The time in which `ck-motor` is stopped
+  counts, also if the computer sleeps in it. The clock stands still while the broker reports a
   busy checkout, and stops when a server is granted. That server gets only the
   seconds that are left, also when there are none: then the job starts only if it
   can start at once. `ck motor list` shows the same end, and none while the clock
@@ -203,6 +207,7 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   that was never sent still asks the broker once. Tests:
   `a_granted_server_gets_only_what_is_left_of_the_queue_limit`,
   `another_booking_continues_the_queue_limit_of_the_first`,
+  `a_night_of_sleep_is_not_waiting_time` (`crates/motor-module/src/hosted/queue_budget.rs`),
   `a_restart_continues_the_queue_limit_without_the_checkout_wait`
   (`crates/motor-module/src/motor/fleet_capacity_tests.rs`),
   `expired_hosted_restart_probes_and_waits_for_a_busy_checkout`

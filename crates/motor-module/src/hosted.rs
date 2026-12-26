@@ -1596,13 +1596,32 @@ impl LeaseDeadline<'_> {
             budget.pause();
         }
         if save {
-            let saved = budget.saved();
-            storage
-                .hosted_update(*job, |state| state.queue_budget = Some(saved))
-                .map_err(|_| Error::Broker)?;
+            save_budget(storage, *job, budget.saved())?;
         }
         Ok(())
     }
+
+    /// Called on every round of a wait. Some minutes after the last save it stores
+    /// what the job has spent of its queue-wait limit.
+    fn tick(&mut self) -> Result<(), Error> {
+        let Self::Queue {
+            budget,
+            storage,
+            job,
+        } = self
+        else {
+            return Ok(());
+        };
+        budget
+            .tick()
+            .map_or(Ok(()), |saved| save_budget(storage, *job, saved))
+    }
+}
+
+fn save_budget(storage: &Storage, job: Uuid, saved: SavedBudget) -> Result<(), Error> {
+    storage
+        .hosted_update(job, |state| state.queue_budget = Some(saved))
+        .map_err(|_| Error::Broker)
 }
 
 pub(crate) struct Client {
@@ -2469,6 +2488,9 @@ impl Client {
             }
             // A request that gave up while the checkout was busy left it paused.
             budget.run();
+            if let Some(saved) = budget.tick() {
+                save_budget(storage, id, saved)?;
+            }
             self.progress
                 .phase(motor_protocol::ProgressPhase::PlacementWait);
             // Changes nothing once this booking was asked for.
@@ -3218,6 +3240,7 @@ impl Client {
             if self.cancel_pending() {
                 return Err(Error::Cancelled);
             }
+            limit.tick()?;
             let request_started = tokio::time::Instant::now();
             let deadline = limit.at().filter(|_| !busy).or(boat_deadline);
             let request_bound = deadline.unwrap_or(request_started + BROKER_TRANSPORT_BUDGET);
@@ -3306,7 +3329,8 @@ impl Client {
                 tracing::info!(path, "hosted broker outage wait");
                 self.while_placing(tokio::time::sleep_until(retry_at))
                     .await?;
-                if tokio::time::Instant::now() >= deadline {
+                limit.tick()?;
+                if tokio::time::Instant::now() >= limit.at().unwrap_or(deadline) {
                     return Err(self.wait_expired(pending));
                 }
                 bearer = Box::pin(self.bearer_in_line(&mut limit, pending)).await?;

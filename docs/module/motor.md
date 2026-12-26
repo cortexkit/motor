@@ -225,7 +225,7 @@ Some refusals carry a hint such as `(retry after 1500 ms)`, telling you how long
 
 ### Waiting in the queue
 
-When no machine is free, a job waits at the broker or in a machine's queue. It waits up to 12 hours unless the request sets its own limit, however long the job's own timeout is. The timeout limits how long the command may run once it starts, not how long it waits to start. If the queue-wait budget runs out while waiting for capacity, the job is refused before start with `queue_wait_exceeded`, so it is safe to submit again later.
+When no machine is free, a job waits at the broker or in a machine's queue. It waits up to 12 hours unless the request sets its own limit, however long the job's own timeout is. The timeout limits how long the command may run once it starts, not how long it waits to start. The time in which your computer sleeps doesn't count as waiting. If the queue-wait budget runs out while waiting for capacity, the job is refused before start with `queue_wait_exceeded`, so it is safe to submit again later.
 
 While it waits, `ck motor run` shows why on stderr, for example:
 

@@ -498,18 +498,18 @@ impl Motor {
                 .hosted_client(state)
                 .with_progress(progress)
                 .with_cancellation(id, self.storage.clone(), wake.clone());
-            let (cleanup_deadline, saved) = if probe {
+            let (cleanup_deadline, clock) = if probe {
                 (
                     Instant::now() + crate::hosted::BROKER_TRANSPORT_BUDGET,
                     None,
                 )
             } else {
                 budget.run();
-                (budget.deadline(), Some(budget.saved()))
+                (budget.deadline(), Some(&mut budget))
             };
             match tokio::time::timeout_at(
                 cleanup_deadline,
-                client.rebook_when_answered(id, &self.storage, saved),
+                client.rebook_when_answered(id, &self.storage, clock),
             )
             .await
             {

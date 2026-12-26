@@ -419,6 +419,12 @@ async fn a_job_in_line_outlasts_five_minutes_without_the_broker() {
             "{waiting}"
         );
         if asked + 1 == pauses.len() {
+            // The wall clock hardly moved, as in a computer that sleeps. So this
+            // is what the store has as really waited, some minutes old at most.
+            let saved = motor.hosted_state(id).unwrap().queue_budget.unwrap();
+            let left_ms = saved.left_ms(3_600, crate::storage::now_ms());
+            let waited_ms = pauses[..asked].iter().sum::<u64>() * 1_000;
+            assert!(left_ms <= 3_600_000 - (waited_ms - 180_000), "{left_ms}");
             h.broker.lock().unwrap().knobs.refusal = None;
         }
         tokio::time::advance(Duration::from_millis(pause * 1_000 + 1)).await;

@@ -108,13 +108,14 @@ impl Client {
     /// computer that just started often has no network yet, so the old booking is
     /// released again and again until somebody answers. The caller sets the limit.
     /// `budget` is the running clock of the job's queue-wait limit, if any of it
-    /// is left. It is saved when the outage begins.
+    /// is left. It is saved when the outage begins, and then every few minutes.
     pub(crate) async fn rebook_when_answered(
         &self,
         id: Uuid,
         storage: &Storage,
-        mut budget: Option<SavedBudget>,
+        mut budget: Option<&mut QueueBudget>,
     ) -> Result<(), Error> {
+        let mut first = true;
         loop {
             let error = match self
                 .while_placing(self.rebook_never_started(id, storage))
@@ -124,10 +125,12 @@ impl Client {
                 result => return result,
             };
             self.wait_answers.lock().unwrap().observe(error);
-            if let Some(budget) = budget.take() {
-                storage
-                    .hosted_update(id, |state| state.queue_budget = Some(budget))
-                    .map_err(|_| Error::Broker)?;
+            if let Some(budget) = &mut budget {
+                let due = budget.tick();
+                if let Some(saved) = due.or_else(|| first.then(|| budget.saved())) {
+                    save_budget(storage, id, saved)?;
+                }
+                first = false;
             }
             let pause = self.unanswered(error);
             tracing::info!(job_id = %id, code = error.code(), pause_s = pause.as_secs(),
@@ -145,6 +148,7 @@ impl Client {
         pending: Error,
     ) -> Result<String, Error> {
         loop {
+            limit.tick()?;
             // While the clock stands still, no limit ends the wait for one answer.
             let deadline = limit
                 .at()
@@ -168,7 +172,8 @@ impl Client {
             let retry_at = (tokio::time::Instant::now() + pause).min(deadline);
             self.while_placing(tokio::time::sleep_until(retry_at))
                 .await?;
-            if tokio::time::Instant::now() >= deadline {
+            limit.tick()?;
+            if tokio::time::Instant::now() >= limit.at().unwrap_or(deadline) {
                 return Err(error);
             }
         }
