@@ -920,6 +920,8 @@ impl Backend for HostBackend {
                 }
                 Err(error) => return Err(error),
             };
+            let unused =
+                workspace::dependencies::unused_copies(&r.git_dependencies, &lockfiles, &routes);
             let locks: Vec<_> = routes
                 .values()
                 .map(|mirror| trees.dependency_lock(mirror))
@@ -1018,11 +1020,17 @@ impl Backend for HostBackend {
                             sandbox
                         }
                     })
+                    .and_then(|sandbox| {
+                        sandbox.warn_job(&unused)?;
+                        Ok(sandbox)
+                    })
                     .map_err(|e| {
-                        if missing.is_empty() {
+                        let reasons: Vec<_> =
+                            missing.iter().chain(&unused).map(String::as_str).collect();
+                        if reasons.is_empty() {
                             e
                         } else {
-                            invalid(format!("{e}; {}", missing.join("; ")))
+                            invalid(format!("{e}; {}", reasons.join("; ")))
                         }
                     })
                 }),

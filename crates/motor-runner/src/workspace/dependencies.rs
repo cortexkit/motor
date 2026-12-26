@@ -361,14 +361,17 @@ impl Trees {
         lockfiles: &[String],
     ) -> io::Result<(BTreeMap<String, PathBuf>, Vec<String>)> {
         let mut declarations = dependencies.to_vec();
+        let mut others = BTreeSet::new();
         for lockfile in lockfiles {
             for dependency in locked_dependencies(lockfile)? {
                 if dependencies.iter().any(|d| d.url == dependency.url) {
                     declarations.push(dependency);
+                } else {
+                    others.insert(dependency.url);
                 }
             }
         }
-        self.dependency_routes(&declarations)
+        self.dependency_routes_checked(&declarations, &others, None)
     }
 
     pub fn dependency_mirror(&self, url: &str) -> PathBuf {
@@ -571,16 +574,18 @@ impl Trees {
         &self,
         dependencies: &[GitDependency],
     ) -> io::Result<(BTreeMap<String, PathBuf>, Vec<String>)> {
-        self.dependency_routes_checked(dependencies, None)
+        self.dependency_routes_checked(dependencies, &BTreeSet::new(), None)
     }
+    /// `others` are addresses that the same Cargo run fetches without a copy.
     fn dependency_routes_checked(
         &self,
         dependencies: &[GitDependency],
+        others: &BTreeSet<String>,
         check: Option<&dyn Fn() -> io::Result<()>>,
     ) -> io::Result<(BTreeMap<String, PathBuf>, Vec<String>)> {
         validate_dependencies(dependencies)?;
         let grouped = dependency_commits(dependencies);
-        let mut routes = BTreeMap::new();
+        let mut copies = BTreeMap::new();
         let mut missing = Vec::new();
         for (url, commits) in &grouped {
             if let Some(check) = check {
@@ -620,16 +625,71 @@ impl Trees {
                     .iter()
                     .map(|c| format!("git dependency {url} missing commit {c}")),
             );
-            if absent.is_empty()
-                && !grouped
-                    .keys()
-                    .any(|other| other != url && other.starts_with(url))
-            {
-                routes.insert(url.clone(), mirror);
+            if absent.is_empty() {
+                copies.insert(url.clone(), mirror);
             }
         }
-        Ok((routes, missing))
+        let wanted: BTreeSet<_> = grouped.keys().chain(others).map(String::as_str).collect();
+        Ok((usable_routes(copies, &wanted), missing))
     }
+}
+
+/// Leaves out copies that would send Git to the wrong repository. Git rewrites
+/// every address that starts with a copy's address, and the longest one wins. So
+/// a copy is usable if each longer address in `wanted` has a usable copy too.
+fn usable_routes(
+    copies: BTreeMap<String, PathBuf>,
+    wanted: &BTreeSet<&str>,
+) -> BTreeMap<String, PathBuf> {
+    let mut longest_first: Vec<_> = copies.into_iter().collect();
+    longest_first.sort_by_key(|(url, _)| std::cmp::Reverse(url.len()));
+    let mut routes = BTreeMap::new();
+    for (url, mirror) in longest_first {
+        if hidden_by(&url, wanted.iter().copied(), &routes).is_none() {
+            routes.insert(url, mirror);
+        }
+    }
+    routes
+}
+
+/// An address that starts with `url` but isn't rewritten itself.
+fn hidden_by<'a>(
+    url: &str,
+    wanted: impl IntoIterator<Item = &'a str>,
+    routes: &BTreeMap<String, PathBuf>,
+) -> Option<&'a str> {
+    wanted
+        .into_iter()
+        .find(|other| *other != url && other.starts_with(url) && !routes.contains_key(*other))
+}
+
+/// A line for the caller about each dependency that was uploaded in vain.
+#[cfg(target_os = "linux")]
+pub(crate) fn unused_copies(
+    dependencies: &[GitDependency],
+    lockfiles: &[String],
+    routes: &BTreeMap<String, PathBuf>,
+) -> Vec<String> {
+    let locked: Vec<_> = lockfiles
+        .iter()
+        .filter_map(|lockfile| locked_dependencies(lockfile).ok())
+        .flatten()
+        .chain(dependencies.iter().cloned())
+        .map(|dependency| dependency.url)
+        .collect();
+    dependencies
+        .iter()
+        .map(|dependency| dependency.url.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|url| !routes.contains_key(*url))
+        .filter_map(|url| {
+            let other = hidden_by(url, locked.iter().map(String::as_str), routes)?;
+            Some(format!(
+                "the uploaded copy of Git dependency {url} is not used, because the address of {other} starts the same and has no usable copy; Cargo has to fetch {url} itself"
+            ))
+        })
+        .collect()
 }
 
 /// Construct Git's transport settings only for the trusted child. No account
@@ -813,7 +873,7 @@ impl Trees {
                 });
             }
         }
-        self.dependency_routes_checked(&declarations, check)
+        self.dependency_routes_checked(&declarations, &BTreeSet::new(), check)
     }
 
     /// The caller holds each mapped mirror's lock until Cargo fetch finishes.

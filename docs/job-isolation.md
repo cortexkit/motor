@@ -248,6 +248,15 @@ preparation cannot fetch that dependency, the job starts and its output carries
 a one-line warning naming the dependency. Jobs without network access are still
 refused before start with the missing dependency named.
 
+The uploaded copies of two Git dependencies are both used even if one address
+starts with the other, such as `.../foo` and `.../foo-utils`: Git picks the longer
+match. If the longer one has no copy, the shorter one's copy can't be used,
+because Git would look for both repositories in it. The job's output, or the
+refusal of a job without network access, then names the dependency. Tests:
+`copies_whose_addresses_start_the_same_are_both_used`,
+`a_copy_hidden_by_a_longer_address_without_one_is_named_to_the_caller`
+(`crates/motor-runner/src/tests/git_dependencies.rs`).
+
 Lock files of one checkout, such as a root project's and a nested one's, may
 lock the same branch of a Git dependency at different commits. Preparation
 serves both from the runner's copy of the dependency, also when the branch was

@@ -3393,6 +3393,21 @@ impl Sandbox {
             .map(|generation| (generation, self.cache_forwarders.as_slice()))
     }
 
+    /// Puts one line for each warning before the job's own error output.
+    pub(crate) fn warn_job(&self, warnings: &[String]) -> io::Result<()> {
+        use std::io::Write;
+        if warnings.is_empty() {
+            return Ok(());
+        }
+        let mut stderr = fs::OpenOptions::new()
+            .append(true)
+            .open(self.runtime.0.join("output/stderr"))?;
+        for warning in warnings {
+            writeln!(stderr, "warning: {warning}.")?;
+        }
+        Ok(())
+    }
+
     /// See [`Sandbox::retain_failed`].
     pub(crate) fn retaining_failed_units(mut self) -> Self {
         self.retain_failed = true;

@@ -769,8 +769,80 @@ fn routing_requires_every_commit_across_repeated_url_entries() {
         .commits
         .is_empty());
 }
+/// Git rewrites an address by its longest matching prefix, so two copies whose
+/// addresses start the same are both used, without asking the network.
 #[test]
-fn strict_prefix_url_is_never_routed() {
+fn copies_whose_addresses_start_the_same_are_both_used() {
+    let f = Fixture::new();
+    let runner = Runner::open(f.config()).unwrap();
+    let longer = format!("{URL}-utils");
+    let first = git(&f.main, &["rev-parse", "HEAD"]);
+    let (short, bytes) = dep_bundle(&f, &f.main, &first, 0, &[]);
+    import(
+        &runner,
+        &stage(&f, &short, &bytes),
+        std::slice::from_ref(&short),
+    );
+    let (second, _) = commit(&f.main, "the other repository\n");
+    let (mut long, bytes) = dep_bundle(&f, &f.main, &second, 1, &[]);
+    long.url = longer.clone();
+    long.bundle.as_mut().unwrap().repository = longer.clone();
+    import(
+        &runner,
+        &stage(&f, &long, &bytes),
+        std::slice::from_ref(&long),
+    );
+    let (routes, missing) = runner.core.trees.dependency_routes(&[short, long]).unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    for (url, held, other) in [(URL, &first, &second), (&longer, &second, &first)] {
+        let mut command = Command::new("git");
+        command.args(["ls-remote", url]);
+        configure_fetch_git(&mut command, &f.scratch.join("home"), &routes).unwrap();
+        let listed = command.output().unwrap();
+        assert!(listed.status.success(), "{listed:?}");
+        let listed = String::from_utf8(listed.stdout).unwrap();
+        assert!(listed.contains(held.as_str()), "{url}: {listed}");
+        assert!(!listed.contains(other.as_str()), "{url}: {listed}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copy_hidden_by_a_longer_address_without_one_is_named_to_the_caller() {
+    use crate::workspace::dependencies::unused_copies;
+    let f = Fixture::new();
+    let runner = Runner::open(f.config()).unwrap();
+    let oid = git(&f.main, &["rev-parse", "HEAD"]);
+    let (d, bytes) = dep_bundle(&f, &f.main, &oid, 0, &[]);
+    import(&runner, &stage(&f, &d, &bytes), std::slice::from_ref(&d));
+    // The lockfile names a second repository that nobody uploaded.
+    let locks = [lock_sources(&[
+        format!("git+{URL}?rev={oid}#{oid}"),
+        format!("git+{URL}-utils?rev={oid}#{oid}"),
+    ])];
+    let dependencies = [d];
+    let (routes, _) = runner
+        .core
+        .trees
+        .dependency_fetch_routes_for_lockfiles(&dependencies, &locks)
+        .unwrap();
+    assert!(routes.is_empty());
+    let warnings = unused_copies(&dependencies, &locks, &routes);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains(&format!("{URL} is not used")));
+    assert!(warnings[0].contains(&format!("{URL}-utils starts the same")));
+
+    let (routes, _) = runner
+        .core
+        .trees
+        .dependency_fetch_routes_for_lockfiles(&dependencies, &locks[..0])
+        .unwrap();
+    assert!(routes.contains_key(URL));
+    assert!(unused_copies(&dependencies, &locks[..0], &routes).is_empty());
+}
+
+#[test]
+fn a_url_is_not_routed_if_a_longer_one_without_a_copy_starts_with_it() {
     let f = Fixture::new();
     let runner = Runner::open(f.config()).unwrap();
     let oid = git(&f.main, &["rev-parse", "HEAD"]);
