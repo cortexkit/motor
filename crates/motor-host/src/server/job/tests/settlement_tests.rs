@@ -1440,3 +1440,62 @@ async fn host_stop_client_result_does_not_wait_for_usage_or_exit_delivery() {
     );
     assert!(!storage.held.lock().unwrap().contains(JOB));
 }
+
+#[test]
+fn a_vm_the_helper_is_slow_to_stop_holds_up_no_other_job() {
+    // The first job's VM is stopped once by the host, and once because the
+    // tick found that it had exited by itself.
+    for exited_by_itself in [false, true] {
+        let (runtime, fake, _) = fixture();
+        let now = unix_ms();
+        for (job, workspace) in [(JOB, 5), (JOB2, 6)] {
+            let mut claims = claims(job);
+            claims.workspace_key_hash = Some(motor_lease::base64url(&[workspace; 32]));
+            let id = claim(&runtime, &claims);
+            let mut host = runtime.host.lock().unwrap();
+            host.begin_job_boot_at(job, now).unwrap().unwrap();
+            host.job_runner_hello(job).unwrap();
+            host.delivered(id).unwrap();
+            host.job_started(job, now).unwrap();
+        }
+        if exited_by_itself {
+            fake.exits.lock().unwrap().push(exit(JOB, 0));
+        }
+        let (arrived, go_on) = fake.park_stop(JOB);
+        let r = runtime.clone();
+        let slow = std::thread::spawn(move || {
+            if exited_by_itself {
+                r.tick_jobs(now)
+            } else {
+                r.stop_job(JOB, true, true)
+            }
+        });
+        arrived.recv_timeout(STUCK).unwrap();
+        let (sent, stopped) = std::sync::mpsc::channel();
+        let r = runtime.clone();
+        std::thread::spawn(move || sent.send(r.stop_job(JOB2, true, true)).unwrap());
+        stopped
+            .recv_timeout(STUCK)
+            .expect("the second job waits for the first one's VM")
+            .unwrap();
+        {
+            let host = runtime.host.lock().unwrap();
+            let executions = &host.snapshot.per_job.executions;
+            assert!(executions[JOB2].ended);
+            assert!(!executions[JOB].ended);
+        }
+        go_on.send(()).unwrap();
+        slow.join().unwrap().unwrap();
+        let host = runtime.host.lock().unwrap();
+        assert!(host.snapshot.per_job.executions[JOB].ended);
+        let stop = format!("stop:{JOB}");
+        let stops = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| **c == stop)
+            .count();
+        assert_eq!(stops, 1);
+    }
+}

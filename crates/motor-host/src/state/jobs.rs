@@ -171,6 +171,19 @@ impl Execution {
         self.usage_accepted_at_ms
             .or(self.usage_refused.as_ref().map(|refused| refused.at_ms))
     }
+
+    /// Whether the record itself proves that the helper gave up the job's VM
+    /// and its hold on the checkout disk. After an acknowledged exit report the
+    /// host stores `ended` only once the helper has confirmed that. A job that
+    /// ended because no report came in time proves nothing.
+    #[cfg(unix)]
+    pub(crate) fn vm_release_proved(&self) -> bool {
+        self.ended
+            && self
+                .evidence
+                .as_ref()
+                .is_some_and(|e| e.acknowledged && !e.evidence_expired)
+    }
 }
 
 impl super::Record for Execution {

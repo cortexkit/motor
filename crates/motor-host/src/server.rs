@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 mod host_mutex;
+#[cfg(unix)]
+mod job_locks;
 pub use host_mutex::{HostGuard, HostMutex};
 
 #[derive(Default)]
@@ -236,8 +238,15 @@ pub struct Runtime {
     /// which costs one more (idempotent) helper stop.
     #[cfg(unix)]
     helper_stopped_jobs: Mutex<std::collections::BTreeSet<String>>,
+    /// Held while the helper stops one job's VM.
+    #[cfg(unix)]
+    vm_releases: job_locks::JobLocks,
+    /// Held while one job's exit report is recorded, acknowledged and settled.
+    #[cfg(unix)]
+    exit_work: job_locks::JobLocks,
     #[cfg(unix)]
     finished_jobs: Mutex<job::FinishedJobs>,
+    /// When the helper was last asked for exit reports.
     #[cfg(unix)]
     job_exits: Mutex<Option<u64>>,
     #[cfg(unix)]
@@ -248,6 +257,9 @@ pub struct Runtime {
     job_launches: Mutex<BTreeMap<String, Arc<job::Launch>>>,
     #[cfg(unix)]
     job_recoveries: Mutex<BTreeMap<String, job::recovery::Worker>>,
+    /// Checkout disks on whose recovery a thread is working right now.
+    #[cfg(unix)]
+    recovery_work: Mutex<BTreeSet<String>>,
     #[cfg(unix)]
     job_balloon: Mutex<job::balloon::Controller>,
     #[cfg(unix)]
@@ -515,6 +527,10 @@ impl Runtime {
             #[cfg(unix)]
             helper_stopped_jobs: Mutex::new(Default::default()),
             #[cfg(unix)]
+            vm_releases: Default::default(),
+            #[cfg(unix)]
+            exit_work: Default::default(),
+            #[cfg(unix)]
             finished_jobs: Mutex::new(Default::default()),
             #[cfg(unix)]
             job_exits: Mutex::new(None),
@@ -526,6 +542,8 @@ impl Runtime {
             job_launches: Mutex::new(BTreeMap::new()),
             #[cfg(unix)]
             job_recoveries: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
+            recovery_work: Mutex::new(BTreeSet::new()),
             #[cfg(unix)]
             job_balloon: Mutex::new(Default::default()),
             #[cfg(unix)]

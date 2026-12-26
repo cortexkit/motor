@@ -32,7 +32,22 @@ fn restart(runtime: Arc<Runtime>, fake: Arc<Fake>, storage: Arc<Storage>) -> Arc
     Runtime::with_job_resources("host".into(), host, fake, storage)
 }
 
-async fn finish(runtime: &Runtime, disk: &str) {
+/// Waits until no thread works on a recovery any more.
+fn settled(runtime: &Runtime) {
+    let began = std::time::Instant::now();
+    while !runtime.recovery_work.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < STUCK, "a recovery step is stuck");
+        std::thread::yield_now();
+    }
+}
+
+/// One tick, and the helper work it started.
+fn tick(runtime: &Arc<Runtime>, now_ms: u64) {
+    runtime.tick_recoveries(now_ms).unwrap();
+    settled(runtime);
+}
+
+async fn finish(runtime: &Arc<Runtime>, disk: &str) {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             runtime.tick_recoveries(unix_ms()).unwrap();
@@ -152,14 +167,14 @@ async fn recovery_timeout_counts_from_start_stops_deletes_and_next_job_has_fresh
         );
         assert_eq!(host.job_free_mem_mib(at), 830);
     }
-    runtime.tick_recoveries(at + 9999).unwrap();
+    tick(&runtime, at + 9999);
     assert!(!fake
         .calls
         .lock()
         .unwrap()
         .iter()
         .any(|c| c.starts_with("delete:")));
-    runtime.tick_recoveries(at + 10000).unwrap();
+    tick(&runtime, at + 10000);
     assert!(fake
         .calls
         .lock()
@@ -267,7 +282,7 @@ async fn evidence_gap_held_disk_refusal_does_not_pin_debit_or_loop_delete() {
     runtime.tick_recoveries(now).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let _ = runtime.tick_recoveries(now);
+            tick(&runtime, now);
             if runtime.host.lock().unwrap().snapshot.per_job.disks[&disk]
                 .recovery
                 .as_ref()
@@ -281,7 +296,7 @@ async fn evidence_gap_held_disk_refusal_does_not_pin_debit_or_loop_delete() {
     .await
     .unwrap();
     for _ in 0..10 {
-        let _ = runtime.tick_recoveries(now);
+        tick(&runtime, now);
     }
     let host = runtime.host.lock().unwrap();
     assert_eq!(
@@ -317,7 +332,7 @@ async fn foreign_holder_backs_off_deletion_without_vm_capacity_across_restart() 
     runtime.tick_recoveries(now).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            runtime.tick_recoveries(now).unwrap();
+            tick(&runtime, now);
             if runtime.host.lock().unwrap().snapshot.per_job.disks[&disk]
                 .recovery
                 .as_ref()
@@ -335,7 +350,7 @@ async fn foreign_holder_backs_off_deletion_without_vm_capacity_across_restart() 
     assert_eq!(fake.recovery_starts.lock().unwrap().len(), 1);
     let runtime = restart(runtime, fake.clone(), storage);
     for at in now..now + 5000 {
-        runtime.tick_recoveries(at).unwrap();
+        tick(&runtime, at);
     }
     let host = runtime.host.lock().unwrap();
     assert_eq!(host.job_free_mem_mib(now), 950);
@@ -358,7 +373,7 @@ async fn foreign_holder_backs_off_deletion_without_vm_capacity_across_restart() 
             .count(),
         1
     );
-    runtime.tick_recoveries(now + 5000).unwrap();
+    tick(&runtime, now + 5000);
     assert_eq!(
         fake.calls
             .lock()
@@ -374,7 +389,7 @@ async fn foreign_holder_backs_off_deletion_without_vm_capacity_across_restart() 
         .unwrap()
         .contains(&"stop:foreign-vm".into()));
     fake.disk_holders.lock().unwrap().clear();
-    runtime.tick_recoveries(now + 10000).unwrap();
+    tick(&runtime, now + 10000);
     assert!(runtime.host.lock().unwrap().snapshot.per_job.disks[&disk].deleted);
 }
 
@@ -383,7 +398,7 @@ fn recovery_waiting_for_images_does_not_debit_a_nonexistent_vm() {
     let (runtime, _, _) = fixture();
     let disk = unclean(&runtime);
     let now = unix_ms();
-    runtime.tick_recoveries(now).unwrap();
+    tick(&runtime, now);
     let host = runtime.host.lock().unwrap();
     let recovery = host.snapshot.per_job.disks[&disk]
         .recovery
@@ -400,4 +415,58 @@ fn recovery_waiting_for_images_does_not_debit_a_nonexistent_vm() {
         .unwrap()
         .get("retry_after_ms")
         .is_none());
+}
+
+#[tokio::test]
+async fn a_recovery_stops_only_unproved_holders_and_never_holds_up_the_tick() {
+    let (runtime, fake, storage) = fixture();
+    // JOB ended without an exit report, so its VM may still hold the disk.
+    let disk = unclean(&runtime);
+    storage.recovery_available.store(true, Ordering::Release);
+    let acknowledged: Vec<String> = (0x100..0x140)
+        .map(|index| format!("00000000-0000-7000-8000-{index:012x}"))
+        .collect();
+    {
+        let mut host = runtime.host.lock().unwrap();
+        for job in &acknowledged {
+            let mut earlier = host.snapshot.per_job.executions[JOB].clone();
+            earlier.claims.jti = job.clone();
+            earlier.boot_started_at_ms = Some(1);
+            let evidence = earlier.evidence.as_mut().unwrap();
+            evidence.exit = Some(crate::state::settlement::Receipt {
+                job_id: job.clone(),
+                oom_kill: 0,
+                egress_bytes: None,
+            });
+            evidence.acknowledged = true;
+            evidence.evidence_expired = false;
+            let executions = &mut host.snapshot.per_job.executions;
+            executions.insert(job.clone(), earlier);
+        }
+    }
+    let (arrived, go_on) = fake.park_stop(JOB);
+    let (ticked, tick_ended) = std::sync::mpsc::channel();
+    let r = runtime.clone();
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            r.tick_recoveries(unix_ms()).unwrap();
+        }
+        ticked.send(()).unwrap();
+    });
+    arrived.recv_timeout(STUCK).unwrap();
+    tick_ended
+        .recv_timeout(STUCK)
+        .expect("the tick must not wait for the helper's stop");
+    assert!(fake.recovery_starts.lock().unwrap().is_empty());
+    go_on.send(()).unwrap();
+    finish(&runtime, &disk).await;
+    settled(&runtime);
+    let recovery = fake.recovery_starts.lock().unwrap()[0].job_id.clone();
+    let calls = fake.calls.lock().unwrap();
+    let stops: Vec<_> = calls.iter().filter(|c| c.starts_with("stop:")).collect();
+    assert_eq!(
+        stops,
+        [&format!("stop:{JOB}"), &format!("stop:{recovery}")],
+        "the acknowledged VMs need no second stop"
+    );
 }

@@ -227,7 +227,7 @@ impl Runtime {
                     .expect("host lock")
                     .job_stop_intent(job, unclean)?;
                 self.release_job_vm(job)?;
-                self.collect_job_exits(unix_ms())?;
+                self.collect_exits(unix_ms(), true, Some(job))?;
                 // A successful stop call alone is not the durable exit receipt.
                 // Retain reservations until receipt/ack, or the evidence bound.
                 return Ok(());
@@ -259,15 +259,23 @@ impl Runtime {
     /// Lease settlement does not release the helper's durable disk ownership.
     /// Retry unfinished release after a restart, but not on every tick in one process.
     fn release_job_vm(&self, job: &str) -> Result<()> {
-        let mut stopped = self
-            .helper_stopped_jobs
-            .lock()
-            .expect("helper stopped jobs");
-        if !stopped.contains(job) {
-            self.control.stop_job(job)?;
-            stopped.insert(job.to_owned());
+        let stopped = || {
+            self.helper_stopped_jobs
+                .lock()
+                .expect("helper stopped jobs")
+        };
+        if stopped().contains(job) {
+            return Ok(());
         }
-        Ok(())
+        // The helper can take a minute to answer. Only this job waits for it.
+        self.vm_releases.with(job, || {
+            if stopped().contains(job) {
+                return Ok(());
+            }
+            self.control.stop_job(job)?;
+            stopped().insert(job.to_owned());
+            Ok(())
+        })
     }
 
     pub(super) fn recover_jobs(self: &Arc<Self>) -> Result<()> {
@@ -940,11 +948,10 @@ impl Runtime {
                 ] {
                     jobs.retain(|job| executions.contains_key(job));
                 }
-                // This lock is held across a helper stop. Never wait for it
-                // while holding the host lock; a later pass can do this.
-                if let Ok(mut stopped) = self.helper_stopped_jobs.try_lock() {
-                    stopped.retain(|job| executions.contains_key(job));
-                }
+                self.helper_stopped_jobs
+                    .lock()
+                    .expect("helper stopped jobs")
+                    .retain(|job| executions.contains_key(job));
                 for (job, execution) in executions.iter().filter(|(_, e)| e.ended) {
                     if !finished.released.contains(job) {
                         finished.unreleased.insert(job.clone());
@@ -1075,8 +1082,20 @@ impl Runtime {
     }
 
     fn collect_job_exits_at(&self, now_ms: u64, force: bool) -> Result<()> {
-        let mut last_poll = self.job_exits.lock().expect("job exit collection");
+        self.collect_exits(now_ms, force, None)
+    }
+
+    /// Settles jobs whose VM has exited. A caller that needs the outcome of one
+    /// job names it: this then waits for another thread that is already at that
+    /// job, and leaves the other jobs to the next tick. Without a name it skips
+    /// a job that another thread is settling. So one job whose VM the helper
+    /// is slow to stop holds up no caller of another.
+    fn collect_exits(&self, now_ms: u64, force: bool, only: Option<&str>) -> Result<()> {
         let mut failure = None;
+        let settle = |job: &str, work: &dyn Fn() -> Result<()>| match only {
+            Some(_) => self.exit_work.with(job, work),
+            None => self.exit_work.try_with(job, work).unwrap_or(Ok(())),
+        };
         // Idle ticks run more often than helper polling needs to. A stopping
         // or gone VM still needs prompt exit evidence for settlement. Explicit
         // stop/restart polls and acknowledgement of stored helper exit reports
@@ -1095,16 +1114,17 @@ impl Runtime {
                         e.exit.is_none() && (e.gone_at_ms.is_some() || e.stop.is_some())
                     })
             });
-        let poll = force
-            || awaiting_exit
-            || last_poll.is_none_or(|last| now_ms < last || now_ms - last >= 1000);
-        let reports = match poll
-            .then(|| {
+        let poll = {
+            let mut last_poll = self.job_exits.lock().expect("job exit collection");
+            let poll = force
+                || awaiting_exit
+                || last_poll.is_none_or(|last| now_ms < last || now_ms - last >= 1000);
+            if poll {
                 *last_poll = Some(now_ms);
-                self.control.job_exits()
-            })
-            .transpose()
-        {
+            }
+            poll
+        };
+        let reports = match poll.then(|| self.control.job_exits()).transpose() {
             Ok(None) => Vec::new(),
             Ok(Some(reports)) => reports,
             Err(error) => {
@@ -1112,19 +1132,20 @@ impl Runtime {
                 Vec::new()
             }
         };
-        for report in reports {
-            let result = (|| -> Result<()> {
+        let asked = |job: &str| only.is_none_or(|only| only == job);
+        for report in reports.iter().filter(|report| asked(&report.job_id)) {
+            let result = settle(&report.job_id, &|| {
                 let accepted = self
                     .host
                     .lock_for("record VM exit")
                     .expect("host lock")
-                    .job_exit_received(&report, now_ms)?;
+                    .job_exit_received(report, now_ms)?;
                 if accepted {
                     tracing::info!(jti = %report.job_id, oom_kill = report.oom_kill, "job_exit_received");
-                    self.finish_job_exit(&report)?;
+                    self.finish_job_exit(report)?;
                 }
                 Ok(())
-            })();
+            });
             tick_step(&mut failure, "exit_receipt", result);
         }
         // A crash after helper acknowledgement can remove the report from its
@@ -1143,13 +1164,7 @@ impl Runtime {
             // process-local stop cache is empty after restart. Older hosts could
             // end an execution while still awaiting its exit receipt, so preserve
             // release retries when that wait expired.
-            .filter(|e| {
-                !e.ended
-                    || !e
-                        .evidence
-                        .as_ref()
-                        .is_some_and(|e| e.acknowledged && !e.evidence_expired)
-            })
+            .filter(|e| asked(&e.claims.jti) && !e.vm_release_proved())
             .filter(|e| {
                 !e.ended
                     || !self
@@ -1161,11 +1176,13 @@ impl Runtime {
             .filter_map(|e| e.evidence.as_ref()?.exit.as_ref().map(|r| r.report()))
             .collect();
         for report in receipts {
-            tick_step(&mut failure, "finish_exit", self.finish_job_exit(&report));
+            let result = settle(&report.job_id, &|| self.finish_job_exit(&report));
+            tick_step(&mut failure, "finish_exit", result);
         }
         failure.map_or(Ok(()), Err)
     }
 
+    /// The caller holds the job's `exit_work` lock.
     fn finish_job_exit(&self, report: &motor_vm_helper::job::ExitReport) -> Result<()> {
         let already_ended = self
             .host

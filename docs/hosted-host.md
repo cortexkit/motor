@@ -226,9 +226,13 @@ not when the guest requests its normal reboot. A missing receipt at
 `exit_evidence_bound_ms` settles an otherwise unknown result as lost and
 quarantines the workspace. The host calls the helper's `stop_job` before
 detaching that disk: an exited VMM and an acknowledged exit receipt do not by
-themselves release the helper's disk ownership. Recovery also releases finished
-jobs recorded by this host before starting, including records left by an older
-host. It never stops an unrelated holder to force a disk available.
+themselves release the helper's disk ownership. Before starting, recovery also
+asks the helper to release each finished job of that disk whose own record
+doesn't prove the release, including records left by an older host. It never
+stops an unrelated holder to force a disk available. Recovery talks to the
+helper on a thread of its own, one per disk, so a slow answer delays neither the
+host's other periodic work nor another disk. A slow stop of one job's VM doesn't
+hold up another job either.
 Failed helper stops on the evidence-gap path retry and warn at most once every
 five seconds per job; this retry timer is process-local and resets on restart.
 The evidence-bound terminal is published to replay and an attached caller in

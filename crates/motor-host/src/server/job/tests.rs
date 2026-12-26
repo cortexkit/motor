@@ -129,6 +129,7 @@ struct Fake {
     disk_holders: Mutex<BTreeMap<String, String>>,
     refuse_recovery_start: AtomicBool,
     fail_stop: AtomicBool,
+    parked_stop: Mutex<Option<ParkedStop>>,
     defer_stop_exit: AtomicBool,
     /// A refusal the fake runner sends instead of `accepted` for a Run.
     refuse_run: Mutex<Option<Value>>,
@@ -139,7 +140,28 @@ struct Fake {
     lifecycle_relays: std::sync::atomic::AtomicU64,
     ending_events: std::sync::atomic::AtomicU64,
 }
+/// Holds the helper's next stop of `job` until the test sends on `release`.
+struct ParkedStop {
+    job: String,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+/// How long a test waits for another thread before it calls the thread stuck.
+const STUCK: Duration = Duration::from_secs(20);
+
 impl Fake {
+    /// Parks the next stop of `job`. Returns what tells that it arrived, and
+    /// what lets it go on.
+    fn park_stop(&self, job: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, arrived) = std::sync::mpsc::channel();
+        let (go_on, release) = std::sync::mpsc::channel();
+        *self.parked_stop.lock().unwrap() = Some(ParkedStop {
+            job: job.into(),
+            entered,
+            release,
+        });
+        (arrived, go_on)
+    }
     fn wait(&self, stage: &str) {
         if *self.hang.lock().unwrap() == stage {
             self.entered.notify_one();
@@ -436,6 +458,18 @@ impl Control for Fake {
     }
     fn stop_job(&self, job: &str) -> Result<()> {
         self.wait("stop");
+        let parked = {
+            let mut parked = self.parked_stop.lock().unwrap();
+            if parked.as_ref().is_some_and(|parked| parked.job == job) {
+                parked.take()
+            } else {
+                None
+            }
+        };
+        if let Some(parked) = parked {
+            let _ = parked.entered.send(());
+            let _ = parked.release.recv();
+        }
         self.calls.lock().unwrap().push(format!("stop:{job}"));
         ensure!(!self.fail_stop.load(Ordering::Acquire), "stop unavailable");
         self.disk_holders
