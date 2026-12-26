@@ -425,8 +425,8 @@ fn tracked_modules_are_handed_over_as_they_are_and_kept() {
         "tracked"
     );
     // An earlier job gave a tracked file a second name outside node_modules.
-    // Handing it over would let the install change that file, too. Nothing cleans
-    // such a folder, so refusing the job would refuse all later ones as well.
+    // Handing it over would let the install change that file, too. Nothing removes
+    // the second name, so refusing the job would refuse all later ones as well.
     fs::hard_link(
         c.f.workspace.join("node_modules/tracked/index.js"),
         c.f.workspace.join("other-name"),

@@ -807,7 +807,7 @@ pub(crate) fn is_package_cache(state: &Path, path: &Path) -> bool {
         || trashed && path.parent() == Some(state.join("trash").as_path())
 }
 
-/// Removes a package cache with its store and the runner's notes.
+/// Removes a package cache: the store and the file that names its repository.
 pub(crate) fn remove_store(cache: &Path) -> io::Result<()> {
     let (Some(parent), Some(name)) = (cache.parent(), cache.file_name()) else {
         return Err(io::Error::other("a package store needs a parent folder"));
