@@ -1235,7 +1235,9 @@ may use it. Exit status 0 means the build goes first, 200 that it can't, with
 the reason on stderr. Source: `crates/motor-module/src/motor/first.rs`.
 
 `attach` replays output from the start in order, then follows a still-running
-job to its terminal outcome. It has the same exit-code contract as `run`.
+job to its terminal outcome. If the job wrote more than is kept, a line on stderr
+says that older output is missing (test:
+`missing_older_output_is_announced_once_and_only_if_it_was_not_shown`). It has the same exit-code contract as `run`.
 `attach JOB_ID --status` prints the JSON state/outcome reply on stdout without
 streaming, and a `checkout: PATH` line on stderr (`checkout: unknown` for older
 jobs without saved checkout metadata). The JSON includes `checkout` when known.

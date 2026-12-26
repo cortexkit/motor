@@ -1422,7 +1422,7 @@ async fn consume<C: ExecClient + ?Sized>(
     let mut admitted = false;
     let mut hosted_placement_pending = false;
     let mut received = false;
-    let mut last_output_seq = None;
+    let mut last_output_seq: Option<u64> = None;
     let mut recovery = session.initial_recovery.take();
     let mut cancel_wanted = false;
     let mut cancel_sent = false;
@@ -1769,6 +1769,16 @@ async fn consume<C: ExecClient + ?Sized>(
                 // stdout and stderr, so one high-water mark covers both.
                 if last_output_seq.is_some_and(|seq| output.seq <= seq) {
                     continue;
+                }
+                // Output numbers start at 1. Older output is dropped once a job has
+                // written too much, which matters only if it wasn't shown yet.
+                let next = last_output_seq.map_or(1, |seq| seq + 1);
+                if let Some(kept) = output.truncated_before_seq.filter(|seq| *seq > next) {
+                    let _ = writeln!(
+                        err,
+                        "ck motor {name}: output is missing here: the job wrote more than is kept (parts {next} to {} are gone)",
+                        kept - 1
+                    );
                 }
                 last_output_seq = Some(output.seq);
                 // Only new output ends a recovery window: replayed acceptance

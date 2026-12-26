@@ -739,3 +739,67 @@ async fn cli_return_on_attach_replaces_only_its_own_earlier_file() {
     run(&client, paths, true).await;
     assert_eq!(fs::read(&path).unwrap(), b"new");
 }
+
+#[tokio::test]
+async fn missing_older_output_is_announced_once_and_only_if_it_was_not_shown() {
+    for (seen, missing) in [
+        (0, Some("parts 1 to 6 are gone")),
+        (3, Some("parts 4 to 6 are gone")),
+        // A replay repeats the mark after all of the older output was shown.
+        (6, None),
+    ] {
+        let id = Uuid::now_v7();
+        let output = |seq: u64| {
+            motor_protocol::Output::new(
+                seq,
+                OutputStream::Stdout,
+                motor_protocol::BytePayload(format!("{seq}\n").into_bytes()),
+            )
+        };
+        let mut records: Vec<_> = (1..=seen).map(output).collect();
+        // Every new connection may start at the oldest output that is left.
+        for _ in 0..2 {
+            records.push(output(7).with_truncated_before_seq(7));
+            records.push(output(8));
+        }
+        let mut records: Vec<_> = records
+            .into_iter()
+            .map(|output| json!(StreamRecord::Output(output)))
+            .collect();
+        records.push(terminal(id));
+        let scratch = cortexkit_test_support::ScratchDir::new("cli-missing-output");
+        let client = FakeRunner {
+            root: scratch.path().to_path_buf(),
+            records,
+            submissions: AtomicUsize::new(0),
+        };
+        let (_tx, mut interrupts) = mpsc::channel(1);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = drive_attach(
+            &client,
+            &AttachArgs {
+                job_id: id,
+                secret_file: None,
+                status: false,
+            },
+            "secret",
+            &mut out,
+            &mut err,
+            &mut interrupts,
+        )
+        .await;
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 23, "{err}");
+        let shown: String = (1..=seen)
+            .chain([7, 8])
+            .map(|seq| format!("{seq}\n"))
+            .collect();
+        assert_eq!(String::from_utf8(out).unwrap(), shown);
+        assert_eq!(
+            err.matches("output is missing here").count(),
+            usize::from(missing.is_some()),
+            "{err}"
+        );
+        assert!(missing.is_none_or(|missing| err.contains(missing)), "{err}");
+    }
+}
