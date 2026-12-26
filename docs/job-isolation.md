@@ -157,9 +157,13 @@ Tests: `isolated_job_uses_022_umask_and_creates_755_directories_under_loose_pare
 3.4. A job may change or delete its own workspace files, including in ways that
 make its own cleanup fail. It cannot gain mounts or privileges. Changes are not
 copied back to the caller. Not covered by a test beyond 2.4 and 3.1.
-3.4.1. The workspace's `.git` is read-only because its objects are shared with
-the runner's mirror of the repository. Git commands that only read work; any
-command that writes the index, refs or objects fails, including `git add`,
+3.4.1. The workspace's `.git` is read-only: the checkout is reused by later
+jobs. It holds the whole history of the commit the caller is on, because a job
+can't read the runner's mirror of the repository. The runner packs that history
+again only when the caller's commit has changed, not for uncommitted edits.
+Test: `a_checkout_that_owns_its_history_is_repacked_only_for_a_new_commit`
+(`crates/motor-runner/src/tests/workspace_snapshots.rs`).
+Git commands that only read work; any command that writes the index, refs or objects fails, including `git add`,
 `git checkout -- <path>`, `git stash` and `git commit`. A tool that needs a lock
 or a scratch file puts it under `$TMPDIR` or the build folder instead. A script
 that edits a tracked file and restores it afterwards can save the original

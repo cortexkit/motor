@@ -352,3 +352,66 @@ async fn job_created_deep_repository_does_not_poison_next_snapshot() {
     job_created_git_metadata_is_reset("red-scratch/two/deep", "git init -q red-scratch/two/deep")
         .await;
 }
+
+/// A job's Git history is packed once per commit it is based on, not once per
+/// job: `git repack` goes through the whole history of the checkout.
+#[test]
+fn a_checkout_that_owns_its_history_is_repacked_only_for_a_new_commit() {
+    let f = Fixture::new();
+    let (head, head_tree) = commit(&f.main, "first\n");
+    fs::write(f.main.join("edited"), "edited\n").unwrap();
+    git(&f.main, &["add", "edited"]);
+    let edited_tree = git(&f.main, &["write-tree"]);
+    let edited = git(
+        &f.main,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &edited_tree,
+            "-p",
+            &head,
+            "-m",
+            "edited",
+        ],
+    );
+    git(&f.main, &["reset", "--hard"]);
+    let (next, next_tree) = commit(&f.main, "second\n");
+    let runner = Runner::open(f.config()).unwrap();
+    let trees = &runner.core.trees;
+    let mirror = trees.ensure_mirror(&f.root).unwrap();
+    git(&mirror, &["fetch", text(&f.main), &edited, &next]);
+    let path = Path::new(&f.key);
+    let work = crate::test_cleanup::CheckoutWorkCapture::begin(path);
+    let prepare = |commit: &str, tree: &str, caller: &str| {
+        trees
+            .sync_workspace(
+                &f.root,
+                crate::caller_path::host(path),
+                commit,
+                tree,
+                caller,
+            )
+            .unwrap();
+        assert_eq!(trees.tree_hash(path).unwrap(), tree);
+        workspace::dissociate_checkout(path).unwrap();
+        // The job must find all of it without the mirror.
+        assert!(!path.join(".git/objects/info/alternates").exists());
+        assert_eq!(git(path, &["rev-parse", "HEAD"]), caller);
+        git(path, &["ls-tree", "-r", tree]);
+        git(path, &["fsck", "--no-progress", "--no-dangling"]);
+        work.events()
+            .iter()
+            .filter(|event| **event == "repack")
+            .count()
+    };
+    assert_eq!(prepare(&head, &head_tree, &head), 1);
+    // The same snapshot, then an uncommitted edit, then back again.
+    assert_eq!(prepare(&head, &head_tree, &head), 1);
+    assert_eq!(prepare(&edited, &edited_tree, &head), 1);
+    assert_eq!(fs::read_to_string(path.join("edited")).unwrap(), "edited\n");
+    assert_eq!(prepare(&head, &head_tree, &head), 1);
+    assert_eq!(prepare(&next, &next_tree, &next), 2);
+}

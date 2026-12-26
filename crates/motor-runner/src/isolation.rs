@@ -3042,12 +3042,7 @@ impl Sandbox {
                 .iter()
                 .map(|s| crate::caller_path::sibling(s).host.as_path().to_path_buf()),
         ) {
-            if path.join(".git/objects/info/alternates").is_file() {
-                crate::setup_log::phase("dissociate checkout", || {
-                    workspace::git(&path, &["repack", "-a", "-d"])
-                })?;
-                fs::remove_file(path.join(".git/objects/info/alternates"))?;
-            }
+            workspace::dissociate_checkout(&path)?;
         }
         // Each job gets a private root tree so its visible mount ancestors can
         // stay root-owned even when the host checkout lives under an operator's

@@ -185,6 +185,21 @@ pub(crate) fn blob(path: &Path, revision: &str) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// Copies the objects a checkout borrows from the mirror into the checkout, so
+/// that Git works in a job, which can't read the mirror. A checkout that borrows
+/// nothing is left alone: `git repack` goes through its whole history.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn dissociate_checkout(path: &Path) -> io::Result<()> {
+    let alternates = path.join(".git/objects/info/alternates");
+    if !alternates.is_file() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::test_cleanup::record_checkout_work("repack", path);
+    crate::setup_log::phase("dissociate checkout", || git(path, &["repack", "-a", "-d"]))?;
+    fs::remove_file(alternates)
+}
+
 /// Preserve force-added ignored inputs as staged additions when HEAD is restored
 /// to the caller's commit. Otherwise verification and jobs see them as untracked
 /// ignored files, even though they were included in the snapshot tree.
@@ -1580,13 +1595,27 @@ impl Trees {
             return Ok(());
         }
 
-        // Job isolation dissociates a checkout from its mirror before each job
-        // (the job can't read the mirror), so a reused workspace or shared
-        // sibling checkout no longer sees objects fetched into the mirror
-        // since. Re-attach it so the next commit's tree is readable; the
-        // next job's isolation dissociates it again.
+        // A checkout that a job has used owns every object of its HEAD: a job
+        // can't read the mirror, so `dissociate_checkout` copied them. Computing
+        // the tree writes the objects of every other file too. If both already
+        // are what this job needs, nothing is left to do.
         let alternates = path.join(".git/objects/info/alternates");
-        if !alternates.is_file() {
+        let self_contained = !alternates.is_file();
+        let own_tree = if self_contained {
+            let tree = self.tree_hash(path).ok();
+            if tree.as_deref() == Some(tree_hash)
+                && git(path, &["rev-parse", "HEAD"]).ok().as_deref() == Some(caller_commit)
+            {
+                return Ok(());
+            }
+            crate::setup_control::check()?;
+            tree
+        } else {
+            None
+        };
+        // Objects fetched into the mirror since then are missing from such a
+        // checkout, so it borrows the mirror's while files are checked out.
+        if self_contained {
             let objects = git(
                 &mirror,
                 &[
@@ -1599,7 +1628,7 @@ impl Trees {
             fs::write(&alternates, format!("{}\n", objects.trim()))?;
         }
 
-        let current_tree = self.tree_hash(path);
+        let current_tree = own_tree.map_or_else(|| self.tree_hash(path), Ok);
         let needs_repair = !current_tree.as_ref().is_ok_and(|tree| tree == tree_hash);
         let expected_available = needs_repair
             && git(
@@ -1671,6 +1700,12 @@ impl Trees {
         if head_moved || current_tree != tree_hash {
             git(path, &["read-tree", "HEAD"])?;
             stage_snapshot_ignored(path, tree_hash)?;
+        }
+        if self_contained && !head_moved {
+            // The checkout still owns everything HEAD names. The objects of the
+            // files checked out above are written by the tree computation that
+            // every caller verifies the result with. So it needs no repack.
+            fs::remove_file(&alternates)?;
         }
 
         Ok(())
