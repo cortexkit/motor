@@ -734,6 +734,7 @@ fn preflight_rejects_sources_before_fetch_and_never_publishes() {
         let mut f = Fixture::new(); let marker = f.scratch.join("fetch-ran");
         f.staging.tools.cargo = tool(f.scratch.join("tools/cargo"), &format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
         f.staging.tools.bun = tool(f.scratch.join("tools/bun"), &format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
+        if file == "bun.lock" { write(&f.source.join("package.json"), "{}"); }
         write(&f.source.join(file), text); let r = f.request();
         let error = f.staging.prepare(&r, Cancellation::default()).err().unwrap().to_string();
         assert!(error.contains(source), "{error}"); assert!(!marker.exists());
@@ -785,6 +786,25 @@ fn preflight_accepts_catalogs_and_ignores_manifests_the_build_does_not_read() {
         .prepare(&f.request(), Cancellation::default())
         .unwrap();
     assert_eq!(prepared.warnings, "");
+}
+
+#[test]
+fn bun_lockfiles_without_a_package_json_do_not_refuse_the_job() {
+    for (lockfile, text) in [("bun.lockb", "binary"), ("bun.lock", "not a lockfile")] {
+        let mut f = Fixture::new();
+        let marker = f.scratch.join("bun-ran");
+        f.staging.tools.bun = tool(
+            f.scratch.join("tools/bun"),
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        );
+        write(&f.source.join(lockfile), text);
+        let prepared = f
+            .staging
+            .prepare(&f.request(), Cancellation::default())
+            .unwrap();
+        assert_eq!(prepared.warnings, "", "{lockfile}");
+        assert!(!marker.exists(), "{lockfile}");
+    }
 }
 
 #[test]

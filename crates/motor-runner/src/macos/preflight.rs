@@ -639,7 +639,8 @@ fn check_cargo(
 }
 
 /// Checks the lockfile and every manifest Bun can read for an install in
-/// `root`, the only folder of a checkout where the host runs it.
+/// `root`, the only folder of a checkout where the host runs it. It runs Bun
+/// only beside a `package.json`; without one, no lockfile is read either.
 fn check_javascript(
     root: &Path,
     roots: &[PathBuf],
@@ -647,6 +648,9 @@ fn check_javascript(
     control: &Control,
 ) -> io::Result<()> {
     let folder = Dir::open(root, false)?;
+    if !folder.contains("package.json".as_ref())? {
+        return Ok(());
+    }
     if folder.contains("bun.lockb".as_ref())? {
         return Err(invalid(format!(
             "unsupported binary Bun lockfile: {}; convert it with `bun install --save-text-lockfile` and commit bun.lock",

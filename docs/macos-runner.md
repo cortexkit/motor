@@ -111,9 +111,10 @@ are checked like dependencies.
 ### Bun lockfiles
 
 Host preparation supports the text `bun.lock` format. A binary `bun.lockb` file
-at the root of a checkout is refused before dependency fetching or publication
-because host preflight does not decode the binary format. The refusal names the
-`bun.lockb` path.
+beside the `package.json` at the root of a checkout is refused before dependency
+fetching or publication because host preflight does not decode the binary format.
+The refusal names the `bun.lockb` path. Without a `package.json` there, Bun isn't
+run and no Bun lockfile is read.
 
 In the caller checkout, convert the lockfile with:
 
