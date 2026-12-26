@@ -66,6 +66,7 @@ async fn network_admission_refuses_before_upload_with_missing_prerequisite() {
                     queue_move: false,
                     sibling_paths: false,
                     dependency_deltas: false,
+                    payload_records: false,
                     protocol_version: PROTOCOL_VERSION,
                     started: true,
                     default_branch_tip: false,

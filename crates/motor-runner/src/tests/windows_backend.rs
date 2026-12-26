@@ -982,6 +982,7 @@ async fn windows_hello_only_advertises_explicit_budgeted_large_return_maximum() 
                 queue_move: false,
                 sibling_paths: false,
                 dependency_deltas: false,
+                payload_records: false,
                 protocol_version: PROTOCOL_VERSION,
                 started: true,
                 default_branch_tip: false,

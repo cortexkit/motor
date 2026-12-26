@@ -43,6 +43,7 @@ pub fn runner_hello(config: &crate::Config, started: bool, gate_jobs: bool) -> F
         queue_move: config.supports_queue_move(),
         sibling_paths: config.sibling_snapshot_mode(),
         dependency_deltas: true,
+        payload_records: false,
         protocol_version: PROTOCOL_VERSION,
         started,
         // No runner builds default branches in the background, so callers

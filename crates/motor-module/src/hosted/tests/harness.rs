@@ -574,6 +574,7 @@ impl Harness {
                                 queue_move: false,
                                 sibling_paths: false,
                                 dependency_deltas: false,
+                                payload_records: false,
                                 protocol_version: if matches!(behavior, Behavior::WrongHello) {
                                     PROTOCOL_VERSION + 1
                                 } else {

@@ -187,6 +187,7 @@ impl Connector for ClockPeer {
                         queue_move: false,
                         sibling_paths: false,
                         dependency_deltas: false,
+                        payload_records: false,
                         protocol_version: PROTOCOL_VERSION,
                         started: true,
                         default_branch_tip: false,
@@ -616,6 +617,7 @@ impl Connector for ResubmitPeer {
                     queue_move: false,
                     sibling_paths: false,
                     dependency_deltas: false,
+                    payload_records: false,
                 };
                 write_frame_async(&mut peer, &hello).await.unwrap();
                 while let Ok(Some(frame)) = read_frame_async(&mut peer).await {
@@ -1086,6 +1088,7 @@ impl Connector for QueuedPeer {
                     queue_move: false,
                     sibling_paths: false,
                     dependency_deltas: false,
+                    payload_records: false,
                     protocol_version: PROTOCOL_VERSION,
                     started: true,
                     default_branch_tip: false,

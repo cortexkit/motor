@@ -1,12 +1,17 @@
-use crate::{types::FrameTag, Frame, TerminalRecord};
+use crate::{types::FrameTag, BytePayload, Frame, ReturnChunk, TerminalRecord};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Maximum JSON body size, excluding the four-byte prefix. The largest routine
-/// payload is a 64 KiB bundle chunk (87,384 base64 bytes); 1 MiB leaves room for
-/// its envelope and large control metadata without allowing unbounded frames.
+/// Maximum body size of a frame, JSON or payload record, excluding the four-byte
+/// prefix. The largest routine upload is a 64 KiB bundle chunk (87,384 base64
+/// bytes); 1 MiB leaves room for its envelope and large control metadata without
+/// allowing unbounded frames.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// The first body byte of a payload record. JSON can't contain this byte, so it
+/// tells the two kinds of body apart.
+const PAYLOAD_RECORD: u8 = 0;
 
 /// Future records carry their cursor without being delivered as known frames.
 #[derive(Debug, PartialEq, Eq)]
@@ -18,7 +23,7 @@ pub enum DecodedFrame {
 
 fn check_length(length: usize) -> io::Result<()> {
     if length > MAX_FRAME_BYTES {
-        return Err(invalid_data("JSON frame exceeds the 1 MiB limit"));
+        return Err(invalid_data("frame exceeds the 1 MiB limit"));
     }
     Ok(())
 }
@@ -27,6 +32,9 @@ fn check_length(length: usize) -> io::Result<()> {
 /// distinguish a future tag from a malformed payload of a supported type.
 pub fn decode_frame(bytes: &[u8]) -> io::Result<DecodedFrame> {
     check_length(bytes.len())?;
+    if let Some(frame) = decode_payload_record(bytes)? {
+        return Ok(DecodedFrame::Frame(frame));
+    }
     match serde_json::from_slice(bytes) {
         Ok(frame) => Ok(DecodedFrame::Frame(frame)),
         Err(error) => {
@@ -56,6 +64,79 @@ fn json_bytes(frame: &impl Serialize) -> io::Result<(Vec<u8>, [u8; 4])> {
 
 fn invalid_data(error: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// A `bundle_chunk` or `return_chunk` as a payload record, with the four-byte
+/// length prefix. The body is
+///
+/// `0x00 | header length (u32, big endian) | header | file bytes`
+///
+/// where the header is the frame's JSON with an empty `data`. This saves the
+/// third that base64 adds to the file bytes. A reader that doesn't know the
+/// record ends the connection, so send one only on a connection whose peer
+/// said `payload_records` in its Hello.
+pub fn encode_payload_record(frame: &Frame) -> io::Result<Vec<u8>> {
+    let empty = BytePayload(Vec::new());
+    let (header, data) = match frame {
+        Frame::BundleChunk {
+            index,
+            offset,
+            data,
+        } => (
+            Frame::BundleChunk {
+                index: *index,
+                offset: *offset,
+                data: empty,
+            },
+            &data.0,
+        ),
+        Frame::ReturnChunk(chunk) => (
+            Frame::ReturnChunk(ReturnChunk::new(
+                chunk.job_id,
+                chunk.seq,
+                chunk.path_index,
+                chunk.offset,
+                empty,
+            )),
+            &chunk.data.0,
+        ),
+        _ => return Err(invalid_data("only file chunks travel as payload records")),
+    };
+    let header = serde_json::to_vec(&header).map_err(invalid_data)?;
+    let length = 1 + 4 + header.len() + data.len();
+    check_length(length)?;
+    let mut bytes = Vec::with_capacity(4 + length);
+    // Both lengths are at most MAX_FRAME_BYTES, so they fit in a u32.
+    bytes.extend_from_slice(&(length as u32).to_be_bytes());
+    bytes.push(PAYLOAD_RECORD);
+    bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(data);
+    Ok(bytes)
+}
+
+/// Read the body of a payload record as the ordinary frame it stands for.
+/// `None` if the body is not a payload record. See [`encode_payload_record`].
+pub fn decode_payload_record(body: &[u8]) -> io::Result<Option<Frame>> {
+    let Some((&PAYLOAD_RECORD, rest)) = body.split_first() else {
+        return Ok(None);
+    };
+    check_length(body.len())?;
+    let truncated = || invalid_data("payload record is shorter than its header");
+    let (length, rest) = rest.split_first_chunk::<4>().ok_or_else(truncated)?;
+    let length = u32::from_be_bytes(*length) as usize;
+    let (header, bytes) = rest.split_at_checked(length).ok_or_else(truncated)?;
+    let mut frame: Frame = serde_json::from_slice(header).map_err(invalid_data)?;
+    let data = match &mut frame {
+        Frame::BundleChunk { data, .. } => &mut data.0,
+        Frame::ReturnChunk(chunk) => &mut chunk.data.0,
+        _ => return Err(invalid_data("payload record is not a file chunk")),
+    };
+    if !data.is_empty() {
+        return Err(invalid_data("payload record has data in its header"));
+    }
+    data.extend_from_slice(bytes);
+    Ok(Some(frame))
 }
 
 /// Writes exactly one length-prefixed object. The caller owns flushing and

@@ -216,6 +216,7 @@ async fn platform_connect(socket: &Path, kind: BackendKind, started: bool) -> Un
             queue_move: false,
             sibling_paths: false,
             dependency_deltas: false,
+            payload_records: false,
             protocol_version: PROTOCOL_VERSION,
             started,
             default_branch_tip: false,

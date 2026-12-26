@@ -11,6 +11,7 @@ const FRAME_CASES: &[&str] = &[
     "hello-gate-jobs",
     "hello-queue-move",
     "hello-dependency-deltas",
+    "hello-payload-records",
     "run-gate-job",
     "have",
     "have_reply",
@@ -268,7 +269,7 @@ fn golden_vectors_are_complete_and_canonical() {
             count += 1;
         }
     }
-    assert_eq!(count, 146);
+    assert_eq!(count, 147);
 }
 
 #[test]
@@ -1293,6 +1294,7 @@ fn hello_without_started_capability_keeps_legacy_wire_bytes() {
             queue_move: false,
             sibling_paths: false,
             dependency_deltas: false,
+            payload_records: false,
             started: false,
             default_branch_tip: false,
             gate_jobs: false,
@@ -1312,6 +1314,7 @@ fn hello_without_started_capability_keeps_legacy_wire_bytes() {
             queue_move: false,
             sibling_paths: false,
             dependency_deltas: false,
+            payload_records: false,
             started: true,
             default_branch_tip: false,
             gate_jobs: false,
@@ -1335,6 +1338,7 @@ fn hello_default_branch_tip_capability_is_additive() {
             queue_move: false,
             sibling_paths: false,
             dependency_deltas: false,
+            payload_records: false,
             started: true,
             default_branch_tip: true,
             gate_jobs: false,

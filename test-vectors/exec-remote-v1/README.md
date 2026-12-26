@@ -12,6 +12,8 @@ never trigger resubmission.
 
 One frame is a four-byte **big-endian unsigned JSON byte length**, followed by
 exactly that many UTF-8 JSON bytes. There is no delimiter or trailing newline.
+A file chunk can also be a payload record, whose first body byte is 0 instead of
+`{`; see `records/` below.
 The discriminator is `type`; fields live inline beside it. Unknown object fields
 are ignored. Unknown runner frame discriminators and invalid base64 are errors.
 Caller reply and stream enums preserve unknown tags in catch-all variants;
@@ -69,6 +71,12 @@ unknown output labels still retain their bytes and sequence numbers.
   stream. Covers every outcome/reason, both kills, pipeline status, lost running
   and queued jobs, and pre-snapshot rejection. No `accepted` precedes the
   `runner_full` terminal. Exactly one terminal ends each stream.
+- `records/`: `bundle_chunk` and `return_chunk` as payload records. Each `.bin`
+  is one whole frame as it stands on the wire, with its length prefix. A `.json`
+  beside it is the ordinary frame that a reader makes of it, with `data` in
+  base64; writing that frame as a payload record gives the `.bin` again. The
+  `refuse-*` files have a correct length prefix and a malformed body. A reader
+  ends the connection when it gets one.
 - `replies/`: caller-facing prepare, drop, cancel, and status values without a
   wire frame discriminator. Includes all seven prepare refusal reasons, absent
   workspaces, cold generations and an unreachable server.

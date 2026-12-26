@@ -282,6 +282,7 @@ impl Channel {
                 queue_move: false,
                 sibling_paths: false,
                 dependency_deltas: false,
+                payload_records: false,
                 protocol_version: PROTOCOL_VERSION,
                 started: true,
                 default_branch_tip: false,
@@ -399,7 +400,7 @@ impl Channel {
                     advance(&mut attempt, UnreachableStep::HelloSend);
                     let mut channel = Self::new(pipe);
                     channel
-                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, dependency_deltas: false, protocol_version: PROTOCOL_VERSION,
+                        .send(Frame::Hello { return_paths: false, return_chunked_max_bytes: None, job_vm_memory_mib: None, return_chunked: false, queue_move: false, sibling_paths: false, dependency_deltas: false, payload_records: false, protocol_version: PROTOCOL_VERSION,
                         started: true,
                         default_branch_tip: false,
                         gate_jobs: true,
@@ -720,6 +721,7 @@ mod hello_tests {
                         queue_move: false,
                         sibling_paths: true,
                         dependency_deltas: capable,
+                        payload_records: false,
                         platforms: vec!["linux".into()],
                     },
                 )
@@ -756,6 +758,7 @@ mod hello_tests {
                     queue_move: false,
                     sibling_paths: false,
                     dependency_deltas: false,
+                    payload_records: false,
                     protocol_version: PROTOCOL_VERSION,
                     started: true,
                     default_branch_tip: false,
@@ -796,6 +799,7 @@ mod hello_tests {
                         queue_move: false,
                         sibling_paths: capable,
                         dependency_deltas: capable,
+                        payload_records: false,
                         protocol_version: PROTOCOL_VERSION,
                         started: true,
                         default_branch_tip: false,

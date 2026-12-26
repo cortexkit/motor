@@ -78,6 +78,7 @@ impl Connector for HelloConnector {
                             queue_move: false,
                             sibling_paths: false,
                             dependency_deltas: false,
+                            payload_records: false,
                             protocol_version,
                             started: true,
                             default_branch_tip: false,

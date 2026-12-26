@@ -485,6 +485,11 @@ define_frames! {
         /// every dependency bundle must carry its full history.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dependency_deltas: bool,
+        /// The sender of this Hello reads file chunks as payload records, so its
+        /// peer may send them on this connection. It says nothing about any
+        /// other connection of the same job.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        payload_records: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         platforms: Vec<String>,
     },

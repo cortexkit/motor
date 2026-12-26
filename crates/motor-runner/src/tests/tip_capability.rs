@@ -11,6 +11,7 @@ async fn connect_tip(socket: &Path) -> UnixStream {
         queue_move: false,
         sibling_paths: false,
         dependency_deltas: false,
+        payload_records: false,
         protocol_version: PROTOCOL_VERSION,
         started: true,
         default_branch_tip: true,

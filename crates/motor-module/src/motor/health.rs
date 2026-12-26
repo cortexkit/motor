@@ -532,6 +532,7 @@ mod tests {
                             queue_move: false,
                             sibling_paths: false,
                             dependency_deltas: false,
+                            payload_records: false,
                             started: false,
                             default_branch_tip: false,
                             gate_jobs: false,

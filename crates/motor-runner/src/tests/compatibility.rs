@@ -236,6 +236,7 @@ async fn users_runner_hello_matches_pre_mapping_bytes() {
             queue_move: false,
             sibling_paths: true,
             dependency_deltas: false,
+            payload_records: false,
             platforms: Vec::new(),
         };
         write_frame_async(&mut stream, &hello).await.unwrap();
