@@ -148,7 +148,8 @@ else:
         self.assertEqual({path.name for path in release.iterdir()},
                          {*names, *(f"{name}.sha256" for name in names), "release-manifest.json"})
         self.assertEqual((release / "release-manifest.json").read_text(),
-                         '{\n  "requires_core": "1.2.3",\n  "stores": {}\n}\n')
+                         '{\n  "requires_core": "1.2.3",\n  "stores": {},\n'
+                         '  "restore": {\n    "how": "nothing"\n  }\n}\n')
         page = release / "module-motor.md"
         self.assertEqual(page.read_bytes(), self.page.read_bytes())
         digest = hashlib.sha256(page.read_bytes()).hexdigest()
