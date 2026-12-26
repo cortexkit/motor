@@ -4,12 +4,11 @@ use motor_host::billing::{LOST_GUEST_CHECK_MS, LOST_GUEST_POLL_MS};
 const LOST: u64 = MS + 330_000;
 
 #[test]
-fn running_running_then_unit_gone_within_window_avoids_restart() {
+fn running_running_then_unit_gone_within_window_settles_at_once() {
     let mut h = checking();
     h.lost_check_reply(JOB, reply(JOB), LOST);
     h.billing_tick(LOST + 1).unwrap();
     assert!(!h.snapshot.billing[JOB].host_settled);
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
     assert!(h.lost_checks_due(LOST).is_empty());
     assert_eq!(LOST_GUEST_POLL_MS, 2_000);
     assert!(h.lost_checks_due(LOST + 1_999).is_empty());
@@ -17,7 +16,7 @@ fn running_running_then_unit_gone_within_window_avoids_restart() {
     h.billing_tick(LOST + 2_000).unwrap();
     assert_eq!(
         h.lost_checks_due(LOST + 2_000),
-        vec![("tenant".into(), JOB.into())]
+        vec![(RUNNER.into(), JOB.into())]
     );
     h.lost_check_reply(JOB, reply(JOB), LOST + 2_000);
     h.billing_tick(LOST + 2_001).unwrap();
@@ -26,19 +25,17 @@ fn running_running_then_unit_gone_within_window_avoids_restart() {
     h.billing_tick(LOST + 4_000).unwrap();
     assert_eq!(
         h.lost_checks_due(LOST + 4_000),
-        vec![("tenant".into(), JOB.into())]
+        vec![(RUNNER.into(), JOB.into())]
     );
     let mut gone = reply(JOB);
     gone["unit_alive"] = json!(false);
     h.lost_check_reply(JOB, gone, LOST + 4_000);
     h.billing_tick(LOST + 4_001).unwrap();
     assert!(h.snapshot.billing[JOB].host_settled);
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
-    assert_eq!(h.snapshot.billing[JOB].restart_pending, Some(false));
 }
 
 #[test]
-fn running_for_entire_thirty_second_window_requires_restart() {
+fn running_for_entire_thirty_second_window_settles_at_its_end() {
     let mut h = checking();
     h.lost_check_reply(JOB, reply(JOB), LOST);
     h.billing_tick(LOST + 1).unwrap();
@@ -47,19 +44,15 @@ fn running_for_entire_thirty_second_window_requires_restart() {
         h.billing_tick(LOST + elapsed).unwrap();
         assert_eq!(
             h.lost_checks_due(LOST + elapsed),
-            vec![("tenant".into(), JOB.into())]
+            vec![(RUNNER.into(), JOB.into())]
         );
         h.lost_check_reply(JOB, reply(JOB), LOST + elapsed);
         h.billing_tick(LOST + elapsed + 1).unwrap();
         assert!(!h.snapshot.billing[JOB].host_settled);
-        assert!(!h.snapshot.vms["tenant"].stop_pending);
     }
     h.billing_tick(LOST + 29_999).unwrap();
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
     h.billing_tick(LOST + 30_000).unwrap();
     assert!(h.snapshot.billing[JOB].host_settled);
-    assert!(h.snapshot.vms["tenant"].stop_pending);
-    assert_eq!(h.snapshot.billing[JOB].restart_pending, Some(true));
 }
 
 #[test]
@@ -70,30 +63,39 @@ fn cancel_delivered_twenty_seconds_into_window_can_still_be_confirmed() {
     assert!(h.lost_checks_due(LOST).is_empty());
     h.billing_tick(LOST + 20_000).unwrap();
     assert!(!h.snapshot.billing[JOB].host_settled);
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
     h.cancel_delivered(JOB).unwrap();
     assert_eq!(
         h.lost_checks_due(LOST + 20_000),
-        vec![("tenant".into(), JOB.into())]
+        vec![(RUNNER.into(), JOB.into())]
     );
     let mut gone = reply(JOB);
     gone["unit_alive"] = json!(false);
     h.lost_check_reply(JOB, gone, LOST + 20_000);
     h.billing_tick(LOST + 20_001).unwrap();
     assert!(h.snapshot.billing[JOB].host_settled);
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
 }
 
 #[test]
 fn reply_acceptance_and_settlement_share_the_same_window_clock() {
-    for elapsed in [29_999, 30_000] {
+    for (elapsed, message) in [
+        (29_999, "lease_settled_lost_guest_confirmed_ended"),
+        (30_000, "lease_settled_lost_guest_unconfirmed"),
+    ] {
         let mut h = checking();
         let mut gone = reply(JOB);
         gone["unit_alive"] = json!(false);
-        h.lost_check_reply(JOB, gone, LOST + elapsed);
-        h.billing_tick(LOST + 30_000).unwrap();
+        let logs = Logs::default();
+        let captured = logs.0.clone();
+        tracing::subscriber::with_default(logs, || {
+            h.lost_check_reply(JOB, gone, LOST + elapsed);
+            h.billing_tick(LOST + 30_000).unwrap();
+        });
         assert!(h.snapshot.billing[JOB].host_settled);
-        assert_eq!(h.snapshot.vms["tenant"].stop_pending, elapsed == 30_000);
+        let captured = captured.lock().unwrap();
+        assert!(
+            captured.iter().any(|line| line.contains(message)),
+            "{captured:?}"
+        );
     }
 }
 
@@ -107,9 +109,9 @@ fn delayed_first_observation_does_not_extend_window_from_lost_point() {
     assert_eq!(h.lost_checks_due(LOST + 20_000).len(), 1);
     h.lost_check_reply(JOB, reply(JOB), LOST + 20_000);
     h.billing_tick(LOST + 29_999).unwrap();
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
+    assert!(!h.snapshot.billing[JOB].host_settled);
     h.billing_tick(LOST + 30_000).unwrap();
-    assert!(h.snapshot.vms["tenant"].stop_pending);
+    assert!(h.snapshot.billing[JOB].host_settled);
 }
 
 fn reply(job: &str) -> Value {
@@ -122,17 +124,16 @@ fn checking() -> Host {
     started(&mut h, JOB, 1);
     h.billing_tick(LOST).unwrap();
     assert!(!h.snapshot.billing[JOB].host_settled);
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
     assert!(
         h.lost_checks_due(LOST).is_empty(),
         "hard cancel must precede inspection"
     );
     assert_eq!(
         h.snapshot.pending_cancels.get(JOB).map(String::as_str),
-        Some("tenant")
+        Some(RUNNER)
     );
     h.cancel_delivered(JOB).unwrap();
-    assert_eq!(h.lost_checks_due(LOST), vec![("tenant".into(), JOB.into())]);
+    assert_eq!(h.lost_checks_due(LOST), vec![(RUNNER.into(), JOB.into())]);
     assert!(
         h.lost_checks_due(LOST).is_empty(),
         "one inspection in flight per lost lease"
@@ -160,9 +161,6 @@ fn guest_confirmed_ended_keeps_admitting_with_identical_lost_billing() {
             h.billing_tick(LOST + 1).unwrap();
         });
         assert!(h.snapshot.billing[JOB].host_settled);
-        assert_eq!(h.snapshot.billing[JOB].restart_pending, Some(false));
-        assert!(!h.snapshot.vms["tenant"].stop_pending);
-        assert!(h.stops_due().is_empty());
         h.billing_tick(LOST + 60_000).unwrap();
         assert_eq!(
             h.snapshot.billing[JOB].usage,
@@ -197,19 +195,17 @@ fn guest_confirmed_ended_keeps_admitting_with_identical_lost_billing() {
 }
 
 #[test]
-fn guest_still_running_after_hard_cancel_requires_restart() {
+fn guest_still_running_after_hard_cancel_settles_at_the_bound() {
     let mut h = checking();
     h.lost_check_reply(JOB, reply(JOB), LOST);
     h.billing_tick(LOST + 1).unwrap();
     assert!(!h.snapshot.billing[JOB].host_settled);
     h.billing_tick(LOST + LOST_GUEST_CHECK_MS).unwrap();
     assert!(h.snapshot.billing[JOB].host_settled);
-    assert!(h.snapshot.vms["tenant"].stop_pending);
-    assert_eq!(h.snapshot.billing[JOB].restart_pending, Some(true));
 }
 
 #[test]
-fn guest_silent_old_absent_or_malformed_requires_restart_after_bound() {
+fn guest_silent_old_absent_or_malformed_settles_at_the_bound() {
     let mut absent = reply(JOB);
     absent["state"] = json!("not_found");
     absent["unit"] = Value::Null;
@@ -234,29 +230,23 @@ fn guest_silent_old_absent_or_malformed_requires_restart_after_bound() {
         }
         h.billing_tick(LOST + LOST_GUEST_CHECK_MS - 1).unwrap();
         assert!(!h.snapshot.billing[JOB].host_settled);
-        assert!(!h.snapshot.vms["tenant"].stop_pending);
         h.billing_tick(LOST + LOST_GUEST_CHECK_MS).unwrap();
         assert!(h.snapshot.billing[JOB].host_settled);
-        assert!(h.snapshot.vms["tenant"].stop_pending);
+        let settled = h.snapshot.billing[JOB].clone();
         let mut late = reply(JOB);
         late["unit_alive"] = json!(false);
         h.lost_check_reply(JOB, late, LOST + LOST_GUEST_CHECK_MS + 1);
         h.billing_tick(LOST + LOST_GUEST_CHECK_MS + 1).unwrap();
-        assert!(
-            h.snapshot.vms["tenant"].stop_pending,
+        assert_eq!(
+            h.snapshot.billing[JOB], settled,
             "late inspection cannot undo fallback"
         );
     }
 }
 
 #[test]
-fn guest_ended_claim_cannot_raise_tenant_capacity_ceiling() {
+fn guest_ended_claim_cannot_raise_the_capacity_ceiling() {
     let mut h = host();
-    h.tenants.get_mut("vm").unwrap().vcpu_ceiling = 2;
-    h.tenants.get_mut("vm").unwrap().max_weight = Some(2);
-    h.guest_ready("tenant", 1).unwrap();
-    let normal = h.heartbeat(MS, 0, true).free_vcpus;
-    assert_eq!(normal, 2);
     started(&mut h, JOB, 1);
     h.billing_tick(LOST).unwrap();
     assert!(!h.snapshot.billing[JOB].host_settled);
@@ -269,8 +259,6 @@ fn guest_ended_claim_cannot_raise_tenant_capacity_ceiling() {
     h.lost_check_reply(JOB, status.clone(), LOST);
     h.billing_tick(LOST + 1).unwrap();
     h.lost_check_reply(JOB, status, LOST);
-    assert!(!h.snapshot.vms["tenant"].stop_pending);
-    assert_eq!(h.heartbeat(LOST + 1, 0, true).free_vcpus, normal);
     let mut claim = claims(JOB2);
     claim.vcpus = 2;
     claim.iat += 300;
@@ -285,7 +273,6 @@ fn guest_ended_claim_cannot_raise_tenant_capacity_ceiling() {
             motor_host::state::Refusal::HostFull
         ))
     ));
-    assert_eq!(h.heartbeat(LOST + 1, 0, true).free_vcpus, 0);
 }
 
 #[test]
@@ -317,11 +304,8 @@ fn runtime_sends_cancel_before_inspection_and_does_not_block_on_silent_guest() {
     received
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
-    assert!(!runtime.host.lock().unwrap().snapshot.vms["tenant"].stop_pending);
     runtime.tick(LOST + LOST_GUEST_CHECK_MS - 1).unwrap();
-    assert!(!runtime.host.lock().unwrap().snapshot.vms["tenant"].stop_pending);
     runtime.tick(LOST + LOST_GUEST_CHECK_MS).unwrap();
-    assert!(runtime.host.lock().unwrap().snapshot.vms["tenant"].stop_pending);
     release.send(()).unwrap();
     assert_eq!(
         motor_host::helper::control_read_deadline(&json!({"op":"job_status"})),

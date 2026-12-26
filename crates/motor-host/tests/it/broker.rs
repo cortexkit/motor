@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use motor_host::{broker::Sender, helper::Control, server::Runtime};
 use motor_lease::{HostAuthenticator, HostHeaders};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,33 +16,18 @@ impl Control for NoVm {
     fn online_cpus(&self) -> anyhow::Result<u32> {
         Ok(4)
     }
-    fn adopt(&self, _: &str) -> Result<bool> {
-        Ok(true)
-    }
-    fn wake(&self, _: &str, _: Option<u64>) -> Result<u64> {
-        bail!("unexpected wake")
-    }
-    fn quota(&self, _: &str, _: u32) -> Result<()> {
-        Ok(())
-    }
     fn relay(&self, _: &str, _: u32) -> Result<std::os::unix::net::UnixStream> {
         bail!("unexpected relay")
     }
     fn admin(&self, _: &str, _: &Value) -> Result<Value> {
         bail!("unexpected admin")
     }
-    fn suspend(&self, _: &str) -> Result<()> {
-        bail!("unexpected suspend")
-    }
     fn available_bytes(&self) -> Result<u64> {
         Ok(u64::MAX)
     }
 }
 
-#[derive(Default)]
-struct PerJobHost {
-    adopts: std::sync::atomic::AtomicUsize,
-}
+struct PerJobHost;
 impl Control for PerJobHost {
     fn job_vm_headroom_mib(&self) -> Result<u64> {
         Ok(10_000)
@@ -62,25 +48,11 @@ impl Control for PerJobHost {
             tenant_memory_reserve_bytes: 0,
         })
     }
-    fn adopt(&self, _: &str) -> Result<bool> {
-        self.adopts
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(false)
-    }
-    fn wake(&self, t: &str, memory: Option<u64>) -> Result<u64> {
-        NoVm.wake(t, memory)
-    }
-    fn quota(&self, t: &str, vcpus: u32) -> Result<()> {
-        NoVm.quota(t, vcpus)
-    }
     fn relay(&self, t: &str, port: u32) -> Result<std::os::unix::net::UnixStream> {
         NoVm.relay(t, port)
     }
     fn admin(&self, t: &str, request: &Value) -> Result<Value> {
         NoVm.admin(t, request)
-    }
-    fn suspend(&self, t: &str) -> Result<()> {
-        NoVm.suspend(t)
     }
     fn available_bytes(&self) -> Result<u64> {
         NoVm.available_bytes()
@@ -92,8 +64,7 @@ fn per_job_heartbeats_use_the_step_sample_time_without_five_second_capacity_flap
     let mut h = host();
     h.settings = host_settings()[1].clone();
     h.enforce_storage();
-    let control = Arc::new(PerJobHost::default());
-    let runtime = Runtime::new("host".into(), h, control.clone());
+    let runtime = Runtime::new("host".into(), h, Arc::new(PerJobHost));
     let now = motor_host::server::unix_ms().saturating_sub(100);
     let mut heartbeats = motor_host::broker::Heartbeats::new(runtime.clone());
     heartbeats.step(now).unwrap();
@@ -130,7 +101,6 @@ fn per_job_heartbeats_use_the_step_sample_time_without_five_second_capacity_flap
             .created_ms,
         now + 15_000
     );
-    assert_eq!(control.adopts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -138,7 +108,7 @@ async fn heartbeat_step_publishes_terminal_disk_idle_and_expiry_while_attached()
     let mut h = host();
     h.settings = host_settings()[1].clone();
     h.enforce_storage();
-    let runtime = Runtime::new("host".into(), h, Arc::new(PerJobHost::default()));
+    let runtime = Runtime::new("host".into(), h, Arc::new(PerJobHost));
     let now = NOW * 1000;
     let mut heartbeats = motor_host::broker::Heartbeats::new(runtime.clone());
     heartbeats.step(now).unwrap();
@@ -194,20 +164,6 @@ async fn heartbeat_step_publishes_terminal_disk_idle_and_expiry_while_attached()
             .as_deref(),
         Some(JOB)
     );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn per_job_metrics_omit_retained_stopped_shared_tenants() {
-    let mut h = host();
-    assert!(!h.tenants.is_empty());
-    h.settings = host_settings()[1].clone();
-    let runtime = Runtime::new("host".into(), h, Arc::new(PerJobHost::default()));
-    let sample = motor_host::metrics::Sampler::default()
-        .sample(&runtime, std::path::Path::new("/"), NOW * 1000)
-        .unwrap();
-    assert!(sample.tenants.is_empty());
-    assert!(sample.runners.is_empty());
 }
 
 fn metrics_request(ms: u64) -> motor_host::billing::Request {
@@ -619,13 +575,10 @@ fn metrics_timeout_is_dropped_and_heartbeat_publication_does_not_wait() {
 }
 
 #[test]
-fn metrics_sample_reports_real_host_counters_and_safe_recovery_latch() {
-    use motor_lease::metrics::TenantState;
-    let ms = NOW * 1000;
-    let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
+fn metrics_sample_reports_real_host_counters() {
     let mut sampler = motor_host::metrics::Sampler::default();
     let first = sampler
-        .sample(&runtime, std::path::Path::new("/"), ms)
+        .sample(std::path::Path::new("/"), NOW * 1000)
         .unwrap();
     assert!(first.cpu.as_ref().unwrap().threads > 0);
     let mem = first.mem.as_ref().unwrap();
@@ -633,257 +586,8 @@ fn metrics_sample_reports_real_host_counters_and_safe_recovery_latch() {
     assert!(mem.avail_mib <= mem.total_mib);
     assert_eq!(first.disks[0].mount, "/");
     assert!(first.disks[0].total_gib > 0);
-    assert_eq!(first.tenants[0].state, TenantState::Stopped);
-    assert_eq!(first.tenants[0].slots_total, 2);
-    for (at, step) in [(ms, "xfs_check"), (ms + 1000, "secret /tenant/job-output")] {
-        runtime.host.lock().unwrap().recovery_timed_out(
-            "tenant",
-            motor_host::helper::RecoveryTimeout {
-                step: step.into(),
-                elapsed_ms: 500,
-            },
-            at,
-        );
-    }
-    let sample = sampler
-        .sample(&runtime, std::path::Path::new("/"), ms + 1000)
-        .unwrap();
-    let tenant = &sample.tenants[0];
-    assert_eq!(tenant.state, TenantState::Recovering);
-    assert_eq!(tenant.recovery.as_ref().unwrap().since_ms, ms - 500);
-    assert_eq!(tenant.recovery.as_ref().unwrap().attempts, 2);
-    assert_eq!(tenant.recovery.as_ref().unwrap().step, "unknown");
-    assert_eq!(tenant.detail.as_deref(), Some("tenant_recovery_stuck"));
-    let bytes = sample.encode(ms + 1000).unwrap();
-    assert!(!String::from_utf8(bytes).unwrap().contains("secret"));
-    runtime
-        .host
-        .lock()
-        .unwrap()
-        .clear_recovery_timeouts("tenant");
-    let sample = sampler
-        .sample(&runtime, std::path::Path::new("/"), ms + 1001)
-        .unwrap();
-    assert!(sample.tenants[0].recovery.is_none());
-    assert_eq!(
-        sample.tenants[0].detail.as_deref(),
-        Some("tenant_recovery_stuck")
-    );
-}
-
-struct DiskGuest(Mutex<Value>, std::sync::atomic::AtomicUsize);
-impl DiskGuest {
-    fn new(health: Value) -> Self {
-        Self(Mutex::new(health), std::sync::atomic::AtomicUsize::new(0))
-    }
-}
-impl Control for DiskGuest {
-    fn host_available_mib(&self) -> anyhow::Result<u64> {
-        Ok(100_000)
-    }
-    fn online_cpus(&self) -> anyhow::Result<u32> {
-        Ok(4)
-    }
-    fn adopt(&self, tenant: &str) -> Result<bool> {
-        NoVm.adopt(tenant)
-    }
-    fn wake(&self, tenant: &str, generation: Option<u64>) -> Result<u64> {
-        NoVm.wake(tenant, generation)
-    }
-    fn quota(&self, tenant: &str, vcpus: u32) -> Result<()> {
-        NoVm.quota(tenant, vcpus)
-    }
-    fn relay(&self, tenant: &str, port: u32) -> Result<std::os::unix::net::UnixStream> {
-        NoVm.relay(tenant, port)
-    }
-    fn admin(&self, _: &str, _: &Value) -> Result<Value> {
-        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn suspend(&self, tenant: &str) -> Result<()> {
-        NoVm.suspend(tenant)
-    }
-    fn available_bytes(&self) -> Result<u64> {
-        NoVm.available_bytes()
-    }
-    fn disk_quota_bytes(&self, _: &str) -> Result<u64> {
-        Ok(50 * (1 << 30) + 400)
-    }
-}
-
-#[test]
-fn hostile_guest_disk_is_clamped_in_push_and_cannot_change_admission() {
-    let ms = NOW * 1000;
-    let control = Arc::new(DiskGuest::new(json!({"ok":true,"health":{}})));
-    let mut h = host();
-    h.guest_ready("tenant", 1).unwrap();
-    let before = serde_json::to_value(&h.snapshot).unwrap();
-    let runtime = Runtime::new("host".into(), h, control.clone());
-    let mut sampler = motor_host::metrics::Sampler::default();
-    for (free, total, expected) in [
-        (u64::MAX, u64::MAX, (50, 50)),
-        (u64::MAX, 1 << 30, (1, 1)),
-        (10 * (1 << 30) + 17, 52 * (1 << 30), (10, 50)),
-        (0, 0, (0, 0)),
-    ] {
-        *control.0.lock().unwrap() = json!({"ok":true,"health":{"guest_disk":{
-            "free_bytes":free,"total_bytes":total,"age_ms":0}}});
-        let sample = sampler
-            .sample(&runtime, std::path::Path::new("/"), ms)
-            .unwrap();
-        let push: Value = serde_json::from_slice(&sample.encode(ms).unwrap()).unwrap();
-        assert_eq!(push["tenants"][0]["disk_free_gib"], expected.0);
-        assert_eq!(push["tenants"][0]["disk_total_gib"], expected.1);
-        let h = runtime.host.lock().unwrap();
-        assert_eq!(serde_json::to_value(&h.snapshot).unwrap(), before);
-        assert!(!h.storage_refusing());
-        assert_eq!(h.quota("tenant", ms), 1);
-    }
-    let mut h = runtime.host.lock().unwrap();
-    assert!(matches!(
-        h.claim(claims(JOB), ms).unwrap().1,
-        motor_host::state::Admission::Ready
-    ));
-    let mut oversized = claims(JOB2);
-    oversized.vcpus = 3;
-    assert!(h.claim(oversized, ms).is_err());
-    h.guest_unready("tenant");
-    drop(h);
-    let sample = sampler
-        .sample(&runtime, std::path::Path::new("/"), ms)
-        .unwrap();
-    assert!(sample.tenants[0].disk_free_gib.is_none());
-    assert!(sample.tenants[0].disk_total_gib.is_none());
-}
-
-#[test]
-fn tenant_disk_heartbeat_reuses_status_probe_and_clamps_guest_figures() {
-    let ms = NOW * 1000;
-    for (free, total, expected) in [
-        (u64::MAX, u64::MAX, Some((50, 50))),
-        (u64::MAX, 1 << 30, Some((1, 1))),
-        (10 * (1 << 30) + 17, 52 * (1 << 30) + 900, Some((10, 50))),
-        (0, 0, None),
-    ] {
-        let control = Arc::new(DiskGuest::new(json!({"ok":true,"health":{"guest_disk":{
-            "free_bytes":free,"total_bytes":total,"age_ms":0
-        }}})));
-        let mut h = host();
-        h.guest_ready("tenant", 1).unwrap();
-        let runtime = Runtime::new("host".into(), h, control.clone());
-        let mut heartbeats = motor_host::broker::Heartbeats::new(runtime.clone());
-        heartbeats.step(ms).unwrap();
-        assert_eq!(control.1.load(std::sync::atomic::Ordering::Relaxed), 1);
-        let heartbeat = runtime.host.lock().unwrap().heartbeat(ms, 0, true);
-        let expected = expected
-            .map(|(free, total)| motor_lease::TenantDisk {
-                tenant: claims(JOB).sub,
-                disk_free_gib: free,
-                disk_total_gib: total,
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
-        assert_eq!(heartbeat.tenant_disk, expected);
-        assert!(heartbeat.accept_until_ms.is_none());
-        heartbeats.step(ms + 1).unwrap();
-        assert_eq!(control.1.load(std::sync::atomic::Ordering::Relaxed), 1);
-        runtime.host.lock().unwrap().guest_unready("tenant");
-        assert!(runtime
-            .host
-            .lock()
-            .unwrap()
-            .heartbeat(ms, 0, true)
-            .tenant_disk
-            .is_empty());
-    }
-}
-
-#[test]
-fn tenant_disk_heartbeat_omits_samples_after_sixty_seconds() {
-    let ms = NOW * 1000;
-    for age_ms in [0, 45_000] {
-        let control = Arc::new(DiskGuest::new(json!({"ok":true,"health":{"guest_disk":{
-            "free_bytes": 10 * (1u64 << 30), "total_bytes": 50 * (1u64 << 30), "age_ms":age_ms
-        }}})));
-        let mut h = host();
-        h.guest_ready("tenant", 1).unwrap();
-        let runtime = Runtime::new("host".into(), h, control);
-        motor_host::broker::Heartbeats::new(runtime.clone())
-            .step(ms)
-            .unwrap();
-        let h = runtime.host.lock().unwrap();
-        assert_eq!(
-            h.heartbeat(ms + 60_000 - age_ms, 0, true).tenant_disk.len(),
-            1
-        );
-        let stale = serde_json::to_value(h.heartbeat(ms + 61_000 - age_ms, 0, true)).unwrap();
-        assert!(
-            stale.get("tenant_disk").is_none(),
-            "61-second-old sample: {stale}"
-        );
-    }
-}
-
-#[test]
-fn tenant_disk_heartbeat_covers_more_than_eight_vms_and_caps_at_sixty_four_subjects() {
-    let ms = NOW * 1000;
-    let mut bindings = BTreeMap::new();
-    for index in 0..65 {
-        let mut binding = tenants().remove("vm").unwrap();
-        binding.tenant = format!("tenant-{index}");
-        binding.sub = format!("acct:{index:026}");
-        bindings.insert(format!("vm-{index:02}"), binding);
-    }
-    let mut h = Host::new(
-        bindings,
-        Snapshot::default(),
-        Box::<MemoryJournal>::default(),
-    );
-    for index in 0..65 {
-        h.guest_ready(&format!("tenant-{index}"), 1).unwrap();
-    }
-    let control = Arc::new(DiskGuest::new(json!({"ok":true,"health":{"guest_disk":{
-        "free_bytes":10 * (1u64 << 30),"total_bytes":50 * (1u64 << 30),"age_ms":0
-    }}})));
-    let runtime = Runtime::new("host".into(), h, control.clone());
-    motor_host::broker::Heartbeats::new(runtime.clone())
-        .step(ms)
-        .unwrap();
-    let heartbeat = runtime.host.lock().unwrap().heartbeat(ms, 0, true);
-    assert_eq!(heartbeat.tenant_disk.len(), 64);
-    let subjects = heartbeat
-        .tenant_disk
-        .iter()
-        .map(|disk| disk.tenant.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(subjects.len(), 64);
-    assert_eq!(subjects.first().unwrap(), "acct:00000000000000000000000000");
-    assert_eq!(subjects.last().unwrap(), "acct:00000000000000000000000063");
-    assert_eq!(control.1.load(std::sync::atomic::Ordering::Relaxed), 65);
-}
-
-#[test]
-fn tenant_disk_absent_or_stale_guest_report_preserves_original_heartbeat_bytes() {
-    let ms = NOW * 1000;
-    for health in [
-        json!({}),
-        json!({"guest_disk":{
-            "free_bytes": 1u64 << 30, "total_bytes": 50 * (1u64 << 30), "age_ms":61_000
-        }}),
-    ] {
-        let control = Arc::new(DiskGuest::new(json!({"ok":true,"health":health})));
-        let mut h = host();
-        h.guest_ready("tenant", 1).unwrap();
-        let runtime = Runtime::new("host".into(), h, control);
-        motor_host::broker::Heartbeats::new(runtime.clone())
-            .step(ms)
-            .unwrap();
-        let h = runtime.host.lock().unwrap();
-        assert_eq!(
-            serde_json::to_string(&h.heartbeat(ms, 245760, true)).unwrap(),
-            r#"{"free_vcpus":2,"free_mem_mib":245760,"queued":0,"warm":[],"running":[],"healthy":true}"#
-        );
-    }
+    assert!(first.tenants.is_empty());
+    assert!(first.runners.is_empty());
 }
 
 #[test]
@@ -1286,9 +990,9 @@ fn an_outbox_entry_breaking_the_contract_grammar_is_set_aside_unsent() {
 
 /// The broker lists closed accounts in its heartbeat reply. Malformed replies
 /// change nothing and fail no heartbeat; a well-formed one closes only the
-/// tenant bound to a listed subject.
+/// listed subjects.
 #[test]
-fn heartbeat_replies_close_bound_accounts_and_malformed_replies_are_harmless() {
+fn heartbeat_replies_close_listed_accounts_and_malformed_replies_are_harmless() {
     let ms = NOW * 1000;
     let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
     runtime.host.lock().unwrap().start_billing(ms).unwrap();
@@ -1299,7 +1003,7 @@ fn heartbeat_replies_close_bound_accounts_and_malformed_replies_are_harmless() {
         "not json".to_owned(),
         json!({"closed_subjects": 5}).to_string(),
         json!({"closed_subjects": [{"tenant": "tenant"}, "tenant"]}).to_string(),
-        json!({"closed_subjects": ["acct:01BX5ZZKBKACTAV9WEVGEMMVRZ", sub]}).to_string(),
+        json!({"closed_subjects": ["acct:01BX5ZZKBKACTAV9WEVGEMMVRZ", &sub]}).to_string(),
     ];
     let broker = std::thread::spawn(move || {
         for reply in replies {
@@ -1320,14 +1024,13 @@ fn heartbeat_replies_close_bound_accounts_and_malformed_replies_are_harmless() {
         let h = runtime.host.lock().unwrap();
         assert!(h.snapshot.outbox.is_empty(), "heartbeat {n} not confirmed");
         assert!(h.snapshot.rejected_outbox.is_empty());
-        assert_eq!(h.is_closed("tenant"), n == 3, "after heartbeat {n}");
+        assert_eq!(h.is_closed(&sub), n == 3, "after heartbeat {n}");
     }
     broker.join().unwrap();
     let h = runtime.host.lock().unwrap();
-    assert_eq!(h.snapshot.closed["tenant"].sub, sub);
-    assert!(h.is_closed(&sub));
+    assert_eq!(h.snapshot.closed[&sub].sub, sub);
     assert!(h.is_closed("acct:01BX5ZZKBKACTAV9WEVGEMMVRZ"));
-    assert_eq!(h.snapshot.closed.len(), 3);
+    assert_eq!(h.snapshot.closed.len(), 2);
 }
 
 #[test]
@@ -1342,8 +1045,7 @@ fn persisted_heartbeat_reservation_respects_current_reporting_setting() {
         let dir = scratch();
         let open_host = |report_reservation| {
             let (journal, snapshot) = SqliteJournal::open(dir.path()).unwrap();
-            let mut host = Host::new(BTreeMap::new(), snapshot, Box::new(journal));
-            host.settings = HostSettings::LocalRunner(LocalRunnerSettings {
+            let settings = HostSettings::LocalRunner(LocalRunnerSettings {
                 platform: LocalPlatform::MacosArm64,
                 accounts: vec![claims(JOB).sub],
                 job_channel: dir.path().join("jobs"),
@@ -1351,6 +1053,7 @@ fn persisted_heartbeat_reservation_respects_current_reporting_setting() {
                 admin_channel: dir.path().join("admin"),
                 report_reservation,
             });
+            let mut host = Host::new(settings, snapshot, Box::new(journal));
             host.local_runner_status = Some(
                 Status::from_reply(json!({"ok":true,"status":{
                     "slots_total":2, "slots_free":2, "vm_vcpus":4, "vm_memory_mib":6144,
@@ -1460,9 +1163,8 @@ fn heartbeat_closed_gone_matches_cloud_and_repeats_until_unlisted_or_restarted()
     let scratch = scratch();
     let reopen = || {
         let mut h = disk_host(scratch.path());
-        h.tenants.clear();
         h.settings = host_settings()[1].clone();
-        Runtime::new(cloud_host.clone(), h, Arc::new(PerJobHost::default()))
+        Runtime::new(cloud_host.clone(), h, Arc::new(PerJobHost))
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1521,10 +1223,10 @@ fn heartbeat_closed_gone_matches_cloud_and_repeats_until_unlisted_or_restarted()
 
 /// The account-closure vector's heartbeat reply, served as the bytes the
 /// contract defines (`ignored` first, then `closed_subjects`), closes the
-/// tenant bound to the listed account. A pre-closure broker's reply, without
+/// listed account. A pre-closure broker's reply, without
 /// the member, still confirms its heartbeat and closes nothing.
 #[test]
-fn heartbeat_reply_with_cloud_closure_bytes_closes_the_bound_tenant() {
+fn heartbeat_reply_with_cloud_closure_bytes_closes_the_listed_account() {
     let v: Value = serde_json::from_str(super::closure::ACCOUNT_CLOSURE).unwrap();
     let closed = v["heartbeat"]["reply"]["body"]["closed_subjects"][0]
         .as_str()
@@ -1535,8 +1237,6 @@ fn heartbeat_reply_with_cloud_closure_bytes_closes_the_bound_tenant() {
         serde_json::from_str::<Value>(&cloud_reply).unwrap(),
         v["heartbeat"]["reply"]["body"]
     );
-    // The host's only tenant is bound to the vector's closed account.
-    assert_eq!(claims(JOB).sub, closed);
     let ms = NOW * 1000;
     let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
     runtime.host.lock().unwrap().start_billing(ms).unwrap();
@@ -1562,11 +1262,11 @@ fn heartbeat_reply_with_cloud_closure_bytes_closes_the_bound_tenant() {
         let h = runtime.host.lock().unwrap();
         assert!(h.snapshot.outbox.is_empty(), "heartbeat {n} not confirmed");
         assert!(h.snapshot.rejected_outbox.is_empty());
-        assert_eq!(h.is_closed("tenant"), n == 1, "after heartbeat {n}");
+        assert_eq!(h.is_closed(&closed), n == 1, "after heartbeat {n}");
     }
     broker.join().unwrap();
     assert_eq!(
-        runtime.host.lock().unwrap().snapshot.closed["tenant"].sub,
+        runtime.host.lock().unwrap().snapshot.closed[&closed].sub,
         closed
     );
 }

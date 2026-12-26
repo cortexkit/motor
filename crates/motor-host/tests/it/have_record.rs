@@ -11,6 +11,7 @@ use motor_protocol::{Frame, MirrorRef, TenantEvent};
 use motor_runner::{Config, Runner};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
