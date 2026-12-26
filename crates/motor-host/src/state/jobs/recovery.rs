@@ -17,8 +17,10 @@ pub struct Recovery {
 }
 
 /// How often a check that failed without the guest's verdict is repeated.
+#[cfg(unix)]
 const FAILED_CHECK_RETRIES: u32 = 3;
 /// The pause before the first repetition. Each further one is three times as long.
+#[cfg(unix)]
 const FAILED_CHECK_PAUSE_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -38,12 +40,13 @@ fn is_zero(value: &u32) -> bool {
 }
 
 /// Why a check of a disk ended without a usable disk.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Unchecked {
     /// The guest looked and can't repair the disk.
     Broken,
     TimedOut,
-    /// Nobody looked: the helper, the VM or the connection to it failed.
+    /// There is no verdict on the disk, for example after a lost connection.
     Failed,
 }
 
