@@ -1073,7 +1073,16 @@ fn fingerprint(
         let file = path.join(relative);
         let metadata = match fs::symlink_metadata(&file) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((None, false)),
+            // Where a file has taken the place of a folder, the names that HEAD
+            // still has below it are gone. The file itself is in this list too.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok((None, false))
+            }
             Err(error) => return Err(error),
         };
         let stamp = FileStamp {
@@ -2765,6 +2774,43 @@ mod tests {
         let (moved, cost) = commands(Some(&first));
         assert_eq!(cost, full);
         assert!(moved.gitlinks.contains(Path::new("module")));
+    }
+
+    #[test]
+    fn a_file_in_place_of_a_committed_folder_is_captured() {
+        for staged in [false, true] {
+            let (_scratch, checkout, spool, head) = repository();
+            let folder = checkout.join("folder");
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("item"), "old\n").unwrap();
+            let head = prepare_commit(&checkout, &head);
+            git(&checkout, &["reset", "--hard", &head]).unwrap();
+            fs::remove_dir_all(&folder).unwrap();
+            fs::write(&folder, "a file now\n").unwrap();
+            if staged {
+                git(&checkout, &["add", "-A"]).unwrap();
+            }
+            let mut attempts = 0;
+            let captured =
+                snapshot_with_hook(&checkout, "test".into(), &spool, 0, false, |attempt| {
+                    attempts += 1;
+                    if attempt == 0 {
+                        // The new file is watched like any other.
+                        fs::write(&folder, "a longer file now\n").unwrap();
+                    }
+                })
+                .unwrap_or_else(|failure| panic!("{}", failure.check));
+            assert_eq!(attempts, 2);
+            let show = |arguments: &[&str]| git(&checkout, arguments).unwrap();
+            assert_eq!(
+                show(&["ls-tree", "-r", "--name-only", &captured.tree_hash]),
+                "folder\nsource.txt"
+            );
+            assert_eq!(
+                show(&["show", &format!("{}:folder", captured.commit)]),
+                "a longer file now"
+            );
+        }
     }
 
     #[cfg(unix)]
