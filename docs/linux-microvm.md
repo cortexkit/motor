@@ -192,7 +192,7 @@ The host JSON's required `per_job` settings have no compiled-in defaults:
 | `permit_budget` | Overcommitted host vCPU permits, from the ceiling through four times online CPUs. |
 | `host_reserve_mib` | Available-memory reserve in MiB. |
 | `boot_reserve_mib` | MiB added to each pre-hello admission debit. |
-| `per_vm_overhead_mib` | MiB above stated memory before resident RAM counts as overage. |
+| `per_vm_overhead_mib` | MiB above the [memory share](hosted-host.md#the-memory-share-of-a-build) before resident RAM counts as overage. |
 | `reclaim_timeout_ms` | Balloon-reclaim wait before rechecking pressure. |
 | `hysteresis_mib` | MiB above the reserve required before balloon deflation. |
 | `workspace_disk_cap_bytes` | Sparse disk cap and growth reservation bound; a raised cap grows existing disks at their next claim, a lowered one never shrinks them ([hosted-host.md](hosted-host.md#per-job-mode-settings)). |

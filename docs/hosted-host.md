@@ -200,9 +200,9 @@ out of memory.
 | `vcpu_ceiling` | vCPUs | Maximum job size; 1 through the helper's online CPU count. |
 | `permit_budget` | vCPU permits | Host admission budget with CPU overcommit; at least `vcpu_ceiling`, at most four times online CPUs. |
 | `host_reserve_mib` | MiB | Available-memory floor at both the host and job-VM slice limits for admission and pressure reclamation. |
-| `critical_free_mib` | MiB | Free job-VM memory at or below which a pressure episode stops the running VM furthest above its stated memory plus `per_vm_overhead_mib` at once, instead of waiting `reclaim_timeout_ms` for its balloon to reclaim. When every VM is within its stated memory, it stops one of them, because admission overcommits memory and all of them would stand still: the latest started one that holds at least this much RAM, or else the one that holds the most. A VM that runs alone is not stopped. Above this level a VM within its stated memory is never stopped. It must be greater than 0 and less than `host_reserve_mib`. |
+| `critical_free_mib` | MiB | Free job-VM memory at or below which a pressure episode stops the running VM furthest above its [memory share](#the-memory-share-of-a-build) plus `per_vm_overhead_mib` at once, instead of waiting `reclaim_timeout_ms` for its balloon to reclaim. When every VM is within its share, it stops one of them, because admission overcommits memory and all of them would stand still: the latest started one that holds at least this much RAM, or else the one that holds the most. A VM that runs alone is not stopped. Above this level a VM within its share is never stopped. It must be greater than 0 and less than `host_reserve_mib`. |
 | `boot_reserve_mib` | MiB | Added to each job's stated memory debit until its runner answers hello, including queued jobs. |
-| `per_vm_overhead_mib` | MiB | Added to stated memory when computing a VM's positive resident-RAM overage. |
+| `per_vm_overhead_mib` | MiB | Added to the memory share when computing a VM's positive resident-RAM overage. |
 | `unused_memory_hold_percent` | percent (0–100) | Share of each running job's unused stated memory that admission keeps back. |
 | `reclaim_timeout_ms` | milliseconds | Wait after balloon inflation before rechecking pressure and possibly stopping that VM. |
 | `hysteresis_mib` | MiB | Available memory above the reserve at both limits needed to deflate balloons. |
@@ -218,6 +218,22 @@ First-account toolchain copies run before the boot clock under a [separate prepa
 Per-job startup verifies the published image hashes before binding the admin
 socket. The scan can take tens of seconds for large images; a missing admin
 socket during that interval does not by itself mean startup is hung.
+
+#### The memory share of a build
+
+When a server runs short of memory, it first stops the build that is furthest over
+its share. The share is the memory that the build named, but at least 2 GiB per
+vCPU, or the largest build the server takes if that is less. A build that names
+nothing reserves less than that, 12 GiB instead of 16 with 8 vCPUs, so that more
+builds fit. It isn't stopped any earlier for it.
+
+So a build that names a size between the two defaults also counts as over its share
+only from the larger one: with 4 vCPUs 6 and 7 GiB count as 8, with 8 vCPUs 12 to 15
+as 16, with 16 vCPUs 24 to 31 as 32. The server works the share out from the build's
+own memory limit, because the job token doesn't say what was named. Tests:
+`the_memory_share_is_the_one_from_before_the_smaller_default` and
+`a_build_that_named_no_memory_is_not_stopped_for_its_smaller_reservation`
+(`crates/motor-host/src/server/job/tests/balloon_tests.rs`).
 
 ### Per-job exit evidence and workspace recovery
 

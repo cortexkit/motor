@@ -169,7 +169,7 @@ impl Runtime {
             controller.after_stop_sample_ms = Some(sample.at_ms);
             return self.stop_job_pressure(&victim.job, now_ms);
         }
-        // Above the critical level a VM within its stated memory is left alone;
+        // Above the critical level a VM within its share is left alone;
         // admission already returns 0 while either memory floor is breached.
         if critical {
             return Ok(());
@@ -229,8 +229,8 @@ fn log_balloon_request(job: &str, amount_mib: u64, guest_ram_mib: u64) {
     );
 }
 
-/// The VM to stop when memory is critical and no VM is above its stated memory.
-/// Admission overcommits, so all of them can grow into what they stated at once.
+/// The VM to stop when memory is critical and no VM is above its share.
+/// Admission overcommits, so all of them can grow into their share at once.
 /// The guests then evict the file pages they are running from, and every build
 /// on the server stands still until its connection breaks. One lost build is
 /// better: the latest started one that frees enough to matter, or else the one
@@ -249,17 +249,44 @@ fn cheapest_within_limits<'a>(vms: &'a [Vm], settings: &PerJobSettings) -> Optio
         })
 }
 
+/// The most extra memory above its share that the broker gives a build. Below
+/// 16 GiB the extra is half of the share.
+const LARGEST_EXTRA_MIB: u64 = 8192;
+
+/// The memory from which a build counts as over its share when the server runs
+/// short, given its own `limit`.
+///
+/// A build that names no memory reserves less than it once did (12 GiB instead of
+/// 16 with 8 vCPUs), so that more builds fit on a server. It must not be stopped
+/// earlier for that, and the token doesn't say what was named. But the limit stayed
+/// where the larger default put it: share plus the usual extra. Taking the extra
+/// off again gives that larger default for a build that named nothing, and exactly
+/// the named size for one that named at least as much. A build that named a size
+/// between the two defaults (12 to 15 GiB with 8 vCPUs) also counts from the larger
+/// one, as it always did.
+pub(super) fn share_mib(claims: &Claims, limit: u64) -> u64 {
+    if claims.mem_burst_mib.is_none() {
+        return claims.mem_mib;
+    }
+    let share = if limit > 3 * LARGEST_EXTRA_MIB {
+        limit - LARGEST_EXTRA_MIB
+    } else {
+        (2 * limit).div_ceil(3)
+    };
+    share.max(claims.mem_mib)
+}
+
 fn vm(execution: &Execution, limit: u64, resident_bytes: u64, settings: &PerJobSettings) -> Vm {
-    let stated = execution.claims.mem_mib;
+    let share = share_mib(&execution.claims, limit);
     // Keep the same guest floor that sizing reserves above the job's limit:
     // ceil(limit / 0.75) - limit. It protects the kernel, runner and setup even
-    // while the job uses its entire stated allocation. This is not a guest stat.
+    // while the job uses its entire share. This is not a guest stat.
     let floor = execution.guest_ram_mib.saturating_sub(limit);
     Vm {
         job: execution.claims.jti.clone(),
         resident_bytes,
         overage_bytes: resident_bytes.saturating_sub(
-            stated
+            share
                 .saturating_add(settings.per_vm_overhead_mib)
                 .saturating_mul(MIB),
         ),
@@ -267,7 +294,7 @@ fn vm(execution: &Execution, limit: u64, resident_bytes: u64, settings: &PerJobS
         guest_ram_mib: execution.guest_ram_mib,
         maximum_target_mib: execution
             .guest_ram_mib
-            .saturating_sub(stated.saturating_add(floor)),
+            .saturating_sub(share.saturating_add(floor)),
     }
 }
 

@@ -101,6 +101,80 @@ fn job_slice_pressure_overrides_high_host_available_memory() {
     assert_eq!(runtime.host.lock().unwrap().job_free_mem_mib(1003), 11);
 }
 
+/// The token values are the ones the broker's memory rules give (`Memory rules
+/// for a registered host` in the runners contract).
+#[test]
+fn the_memory_share_is_the_one_from_before_the_smaller_default() {
+    const GIB: u64 = 1024;
+    // What was named, vCPUs, reserved and extra memory in the token, the share.
+    for (named, vcpus, reserved, extra, share) in [
+        ("nothing", 1, 2 * GIB, GIB, 2 * GIB),
+        ("nothing", 3, 5 * GIB, 4 * GIB, 6 * GIB),
+        ("nothing", 4, 6 * GIB, 6 * GIB, 8 * GIB),
+        ("nothing", 8, 12 * GIB, 12 * GIB, 16 * GIB),
+        ("nothing", 16, 24 * GIB, 16 * GIB, 32 * GIB),
+        // Before the smaller default.
+        ("nothing", 8, 16 * GIB, 8 * GIB, 16 * GIB),
+        // Between the two defaults.
+        ("5 GiB", 3, 5 * GIB, 4 * GIB, 6 * GIB),
+        ("7 GiB", 4, 7 * GIB, 5 * GIB, 8 * GIB),
+        ("14 GiB", 8, 14 * GIB, 10 * GIB, 16 * GIB),
+        ("31 GiB", 16, 31 * GIB, 9 * GIB, 32 * GIB),
+        // The larger default and more.
+        ("16 GiB", 8, 16 * GIB, 8 * GIB, 16 * GIB),
+        ("17 GiB", 8, 17 * GIB, 8 * GIB, 17 * GIB),
+        ("5 GiB", 1, 5 * GIB, 2560, 5 * GIB),
+        ("64 GiB", 16, 64 * GIB, 8 * GIB, 64 * GIB),
+        // Servers that take builds of at most 16, 24 and 32 GiB.
+        ("nothing", 12, 16 * GIB, 8 * GIB, 16 * GIB),
+        ("nothing", 16, 24 * GIB, 8 * GIB, 24 * GIB),
+        ("nothing", 20, 30 * GIB, 10 * GIB, 32 * GIB),
+        ("31 GiB", 20, 31 * GIB, 9 * GIB, 32 * GIB),
+        ("32 GiB", 20, 32 * GIB, 8 * GIB, 32 * GIB),
+    ] {
+        let mut c = claims(JOB);
+        c.vcpus = vcpus;
+        c.mem_mib = reserved;
+        c.mem_burst_mib = Some(extra);
+        let limit = motor_lease::memory_limit_mib(&c).expect("a token the host accepts");
+        assert_eq!(
+            balloon::share_mib(&c, limit),
+            share,
+            "{named} with {vcpus} vCPUs"
+        );
+        // Without the extra the reservation is the limit too.
+        c.mem_burst_mib = None;
+        assert_eq!(balloon::share_mib(&c, reserved), reserved);
+    }
+}
+
+#[test]
+fn a_build_that_named_no_memory_is_not_stopped_for_its_smaller_reservation() {
+    let (runtime, fake, _) = fixture();
+    // The first used 14 of its 16 GiB, the second is 100 MiB over what it named.
+    let builds = [
+        (JOB, 12 * 1024, 12 * 1024, 14 * 1024),
+        (JOB2, 20 * 1024, 8 * 1024, 20 * 1024 + 110),
+    ];
+    for (job, _, _, resident) in builds {
+        running(&runtime, &fake, job, 100, resident);
+    }
+    for (job, reserved, extra, _) in builds {
+        let mut host = runtime.host.lock().unwrap();
+        let executions = &mut host.snapshot.per_job.executions;
+        let execution = executions.get_mut(job).unwrap();
+        execution.claims.vcpus = 8;
+        execution.claims.mem_mib = reserved;
+        execution.claims.mem_burst_mib = Some(extra);
+        execution.guest_ram_mib = (reserved + extra) * 4 / 3;
+    }
+    tick(&runtime, 1000, 49);
+    assert_eq!(balloons(&fake), vec![(JOB2.into(), 100)]);
+    tick(&runtime, 1100, 10);
+    assert!(!stopped(&runtime, JOB));
+    assert!(stopped(&runtime, JOB2));
+}
+
 #[test]
 fn largest_positive_overage_then_later_start_then_job_id() {
     for (residents, starts, expected) in [
