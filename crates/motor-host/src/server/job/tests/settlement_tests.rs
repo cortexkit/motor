@@ -142,11 +142,7 @@ fn deadline_stop_records_detail_and_logs_once_across_retries() {
             claim(&runtime, &claims(JOB));
             boot_at(&mut runtime.host.lock().unwrap(), JOB, measured_from);
         }
-        let logs = Logs::default();
-        let dispatch = tracing::Dispatch::new(logs.clone());
-        let _spare = tracing::Dispatch::new(Logs::default());
-        tracing::dispatcher::with_default(&dispatch, || {
-            tracing::callsite::rebuild_interest_cache();
+        let lines = crate::test_logs::capture(|| {
             runtime.tick_jobs(deadline - 1).unwrap();
             assert!(!fake.calls.lock().unwrap().contains(&format!("stop:{JOB}")));
             fake.fail_stop.store(true, Ordering::Release);
@@ -163,7 +159,6 @@ fn deadline_stop_records_detail_and_logs_once_across_retries() {
             .unwrap();
         assert_eq!(terminal["outcome"]["type"], outcome);
         assert_eq!(terminal["refusal_detail"], detail);
-        let lines = logs.0.lock().unwrap();
         let stop_lines: Vec<_> = lines
             .iter()
             .filter(|line| line.contains("message=job_deadline_stop"))
@@ -1255,41 +1250,13 @@ fn relay_started_precedes_lifecycle_and_terminal_uses_the_recorded_body() {
     );
 }
 
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<String>>>);
-impl tracing::Subscriber for Logs {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Visitor(String);
-        impl tracing::field::Visit for Visitor {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{}={value:?} ", field.name()));
-            }
-        }
-        let mut visitor = Visitor(String::new());
-        event.record(&mut visitor);
-        self.0.lock().unwrap().push(visitor.0);
-    }
-}
-
 #[test]
 fn every_host_stop_and_missing_evidence_gap_is_logged_with_jti() {
     let (runtime, _, _) = fixture();
     running(&runtime, JOB, true, true);
-    let logs = Logs::default();
-    let dispatch = tracing::Dispatch::new(logs.clone());
-    let _spare = tracing::Dispatch::new(Logs::default());
-    tracing::dispatcher::with_default(&dispatch, || {
-        tracing::callsite::rebuild_interest_cache();
+    let (vanished, _, _) = fixture();
+    running(&vanished, JOB, true, true);
+    let lines = crate::test_logs::capture(|| {
         let mut host = runtime.host.lock().unwrap();
         host.receive_terminal(JOB, terminal(JOB), 300).unwrap();
         // Even a stop that loses to a guest terminal must be visible.
@@ -1297,8 +1264,10 @@ fn every_host_stop_and_missing_evidence_gap_is_logged_with_jti() {
             .unwrap();
         host.job_exit_received(&exit(JOB, 2), 500).unwrap();
         host.job_vmm_gone(JOB, 600).unwrap();
+        let mut host = vanished.host.lock().unwrap();
+        host.job_vmm_gone(JOB, 1000).unwrap();
+        host.job_vmm_gone(JOB, 2000).unwrap();
     });
-    let lines = logs.0.lock().unwrap();
     for cause in ["host_pressure", "host_oom"] {
         assert!(
             lines
@@ -1309,18 +1278,7 @@ fn every_host_stop_and_missing_evidence_gap_is_logged_with_jti() {
             "{lines:?}"
         );
     }
-    drop(lines);
-    let (runtime, _, _) = fixture();
-    running(&runtime, JOB, true, true);
-    tracing::dispatcher::with_default(&dispatch, || {
-        let mut host = runtime.host.lock().unwrap();
-        host.job_vmm_gone(JOB, 1000).unwrap();
-        host.job_vmm_gone(JOB, 2000).unwrap();
-    });
-    assert!(logs
-        .0
-        .lock()
-        .unwrap()
+    assert!(lines
         .iter()
         .any(|line| line.contains("message=job_exit_evidence_gap") && line.contains(JOB)));
 }

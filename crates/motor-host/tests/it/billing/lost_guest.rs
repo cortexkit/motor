@@ -84,14 +84,11 @@ fn reply_acceptance_and_settlement_share_the_same_window_clock() {
         let mut h = checking();
         let mut gone = reply(JOB);
         gone["unit_alive"] = json!(false);
-        let logs = Logs::default();
-        let captured = logs.0.clone();
-        tracing::subscriber::with_default(logs, || {
+        let captured = crate::test_logs::capture(|| {
             h.lost_check_reply(JOB, gone, LOST + elapsed);
             h.billing_tick(LOST + 30_000).unwrap();
         });
         assert!(h.snapshot.billing[JOB].host_settled);
-        let captured = captured.lock().unwrap();
         assert!(
             captured.iter().any(|line| line.contains(message)),
             "{captured:?}"
@@ -154,9 +151,7 @@ fn guest_confirmed_ended_keeps_admitting_with_identical_lost_billing() {
         } else {
             status["unit_alive"] = json!(false);
         }
-        let logs = Logs::default();
-        let captured = logs.0.clone();
-        tracing::subscriber::with_default(logs, || {
+        let captured = crate::test_logs::capture(|| {
             h.lost_check_reply(JOB, status, LOST);
             h.billing_tick(LOST + 1).unwrap();
         });
@@ -187,7 +182,7 @@ fn guest_confirmed_ended_keeps_admitting_with_identical_lost_billing() {
         claim.iat += 300;
         claim.exp += 300;
         assert!(h.claim(claim, LOST + 1).is_ok());
-        assert!(captured.lock().unwrap().iter().any(|line| line
+        assert!(captured.iter().any(|line| line
             .contains("lease_settled_lost_guest_confirmed_ended")
             && line.contains(JOB)
             && line.contains(proof)));

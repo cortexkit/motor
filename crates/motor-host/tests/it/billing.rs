@@ -578,32 +578,6 @@ fn usage_outbox_finals_advance_retry_bodies_are_unchanged_and_counter_is_durable
     );
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Logs(pub(super) Arc<Mutex<Vec<String>>>);
-impl tracing::Subscriber for Logs {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Visitor(String);
-        impl tracing::field::Visit for Visitor {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{}={value:?} ", field.name()));
-            }
-        }
-        let mut visitor = Visitor(format!("{} ", event.metadata().level()));
-        event.record(&mut visitor);
-        self.0.lock().unwrap().push(visitor.0);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 type JobStatusHook = Box<dyn Fn(&Value) -> Value + Send>;
 
 struct DiagnosticsControl {
@@ -676,9 +650,7 @@ impl motor_host::helper::Control for DiagnosticsControl {
 
 #[test]
 fn lost_settlement_fetches_each_job_once_caps_jobs_and_never_blocks_a_tick() {
-    let logs = Logs::default();
-    let captured = logs.0.clone();
-    tracing::subscriber::with_default(logs, || {
+    let captured = crate::test_logs::capture(|| {
         let mut h = host();
         h.settings = HostSettings::Sandbox { vcpu_ceiling: 8 };
         let lost: Vec<_> = (0..4)
@@ -732,7 +704,6 @@ fn lost_settlement_fetches_each_job_once_caps_jobs_and_never_blocks_a_tick() {
             .unwrap();
         tick.join().unwrap();
     });
-    let captured = captured.lock().unwrap();
     let lost: Vec<_> = captured
         .iter()
         .filter(|s| s.contains("lease_settled_lost_guest_unconfirmed"))
@@ -761,9 +732,7 @@ fn lost_diagnostics_bound_journal_entries_and_unicode_lines() {
         Some(json!({"ok":true,"journal":{"entries":entries}})),
         false,
     );
-    let logs = Logs::default();
-    let captured = logs.0.clone();
-    tracing::subscriber::with_default(logs, || {
+    let captured = crate::test_logs::capture(|| {
         crate::lost_diagnostics::collect(
             control,
             RUNNER,
@@ -771,7 +740,6 @@ fn lost_diagnostics_bound_journal_entries_and_unicode_lines() {
             std::time::Duration::from_secs(5),
         )
     });
-    let captured = captured.lock().unwrap();
     let lines: Vec<_> = captured
         .iter()
         .filter(|s| s.contains("lost_job_runner_log"))
@@ -802,9 +770,7 @@ fn lost_diagnostics_failures_and_shared_timeout_are_logged_without_late_entries(
             .as_ref()
             .is_some_and(|reply| reply["journal"]["error"]["type"] == "journal_command_failed");
         let (control, _) = DiagnosticsControl::new(reply, false);
-        let logs = Logs::default();
-        let captured = logs.0.clone();
-        tracing::subscriber::with_default(logs, || {
+        let captured = crate::test_logs::capture(|| {
             crate::lost_diagnostics::collect(
                 control,
                 RUNNER,
@@ -812,7 +778,6 @@ fn lost_diagnostics_failures_and_shared_timeout_are_logged_without_late_entries(
                 std::time::Duration::from_secs(5),
             )
         });
-        let captured = captured.lock().unwrap();
         assert_eq!(
             captured
                 .iter()
@@ -831,9 +796,7 @@ fn lost_diagnostics_failures_and_shared_timeout_are_logged_without_late_entries(
         Some(json!({"ok":true,"journal":{"entries":[{"message":"LATE_ENTRY"}]}})),
         true,
     );
-    let logs = Logs::default();
-    let captured = logs.0.clone();
-    tracing::subscriber::with_default(logs, || {
+    let captured = crate::test_logs::capture(|| {
         crate::lost_diagnostics::collect(
             control.clone(),
             RUNNER,
@@ -842,7 +805,6 @@ fn lost_diagnostics_failures_and_shared_timeout_are_logged_without_late_entries(
         )
     });
     control.release();
-    let captured = captured.lock().unwrap();
     assert_eq!(
         captured
             .iter()
@@ -855,9 +817,7 @@ fn lost_diagnostics_failures_and_shared_timeout_are_logged_without_late_entries(
 
 #[test]
 fn replaced_job_usage_conflict_is_final_and_logged_as_expected_once() {
-    let logs = Logs::default();
-    let captured = logs.0.clone();
-    tracing::subscriber::with_default(logs, || {
+    let captured = crate::test_logs::capture(|| {
         let mut h = host();
         started(&mut h, JOB, 1);
         end(&mut h, JOB, 3, MS + 3000, terminal(JOB, "exit"));
@@ -870,7 +830,6 @@ fn replaced_job_usage_conflict_is_final_and_logged_as_expected_once() {
         h.billing_tick(MS + 4000).unwrap();
         assert!(h.snapshot.outbox.is_empty());
     });
-    let captured = captured.lock().unwrap();
     assert_eq!(
         captured
             .iter()
@@ -885,9 +844,7 @@ fn replaced_job_usage_conflict_is_final_and_logged_as_expected_once() {
 
 #[test]
 fn differing_settlement_and_final_409_log_divergence_but_never_change_caller_figure() {
-    let logs = Logs::default();
-    let captured = logs.0.clone();
-    tracing::subscriber::with_default(logs, || {
+    let captured = crate::test_logs::capture(|| {
         for (status, reply) in [
             (
                 200,
@@ -907,8 +864,6 @@ fn differing_settlement_and_final_409_log_divergence_but_never_change_caller_fig
     });
     assert_eq!(
         captured
-            .lock()
-            .unwrap()
             .iter()
             .filter(|s| s.contains("usage_billing_diverged"))
             .count(),
@@ -916,8 +871,6 @@ fn differing_settlement_and_final_409_log_divergence_but_never_change_caller_fig
     );
     assert_eq!(
         captured
-            .lock()
-            .unwrap()
             .iter()
             .filter(|s| s.contains("usage_reconciliation_required"))
             .count(),

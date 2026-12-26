@@ -14,20 +14,9 @@ fn resources(h: &mut Host) {
 }
 
 fn capture(f: impl FnOnce()) -> Vec<String> {
-    let logs = super::billing::Logs::default();
-    let dispatch = tracing::Dispatch::new(logs.clone());
-    // A second live subscriber disables tracing's single-subscriber interest
-    // shortcut, which can otherwise suppress callsites first hit by other tests.
-    let _spare = tracing::Dispatch::new(super::billing::Logs::default());
-    tracing::dispatcher::with_default(&dispatch, || {
-        tracing::callsite::rebuild_interest_cache();
-        f();
-    });
-    let lines = logs.0.lock().unwrap();
-    lines
-        .iter()
+    crate::test_logs::capture(f)
+        .into_iter()
         .filter(|line| line.contains("message=run_claim "))
-        .cloned()
         .collect()
 }
 
