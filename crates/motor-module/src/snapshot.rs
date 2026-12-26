@@ -101,7 +101,7 @@ fn text(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::Error::other("non-UTF8 repository path"))
 }
 
-pub(crate) fn validate(_config: &Config, key: &str, root: &str, cwd: &str) -> io::Result<()> {
+pub(crate) fn validate(key: &str, root: &str, cwd: &str) -> io::Result<()> {
     if !Path::new(key).is_absolute()
         || !Path::new(root).is_absolute()
         || !Path::new(cwd).is_absolute()

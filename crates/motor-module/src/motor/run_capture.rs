@@ -14,10 +14,9 @@ impl Motor {
         // The folder is about to be read again, so an earlier copy no longer
         // says anything about it.
         self.storage.clear_inputs_captured(id)?;
-        let config = self.config.clone();
         let r = request.clone();
         let valid = tokio::task::spawn_blocking(move || {
-            snapshot::validate(&config, &r.workspace_key, &r.repository_root, &r.cwd)?;
+            snapshot::validate(&r.workspace_key, &r.repository_root, &r.cwd)?;
             // Compare resolved paths, as validation does: a caller may spell the
             // working folder through a link (macOS /var is /private/var).
             let key = canonicalize(&r.workspace_key)?;

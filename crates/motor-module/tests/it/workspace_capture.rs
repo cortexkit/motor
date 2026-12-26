@@ -3,9 +3,8 @@ use crate::snapshot;
 use motor_protocol::Uuid;
 use std::{fs, path::Path};
 
-fn validate(f: &Fixture, key: &Path, root: &Path, cwd: &Path) -> Result<(), String> {
+fn validate(key: &Path, root: &Path, cwd: &Path) -> Result<(), String> {
     snapshot::validate(
-        &f.config,
         key.to_str().unwrap(),
         root.to_str().unwrap(),
         cwd.to_str().unwrap(),
@@ -16,25 +15,25 @@ fn validate(f: &Fixture, key: &Path, root: &Path, cwd: &Path) -> Result<(), Stri
 #[tokio::test]
 async fn main_and_linked_workspaces_are_admitted_by_repository_identity() {
     let f = Fixture::new(Cut::None, 28).await;
-    assert_eq!(validate(&f, &f.main, &f.main, &f.main), Ok(()));
-    assert_eq!(validate(&f, &f.key, &f.main, &f.key), Ok(()));
+    assert_eq!(validate(&f.main, &f.main, &f.main), Ok(()));
+    assert_eq!(validate(&f.key, &f.main, &f.key), Ok(()));
     let outside = f.main.parent().unwrap().join("release-train");
     snapshot::git(
         &f.main,
         &["worktree", "add", "--detach", outside.to_str().unwrap()],
     )
     .unwrap();
-    assert_eq!(validate(&f, &outside, &f.main, &outside), Ok(()));
+    assert_eq!(validate(&outside, &f.main, &outside), Ok(()));
     assert_eq!(
-        validate(&f, &f.main, &f.sibling, &f.main).unwrap_err(),
+        validate(&f.main, &f.sibling, &f.main).unwrap_err(),
         "not a linked worktree of the stated repository"
     );
     assert_eq!(
-        validate(&f, &outside, &f.sibling, &outside).unwrap_err(),
+        validate(&outside, &f.sibling, &outside).unwrap_err(),
         "not a linked worktree of the stated repository"
     );
     assert_eq!(
-        validate(&f, &f.main, &f.main, &f.sibling).unwrap_err(),
+        validate(&f.main, &f.main, &f.sibling).unwrap_err(),
         "cwd is outside workspace key"
     );
 }
@@ -234,7 +233,7 @@ async fn cwd_in_nested_checkouts_is_refused_before_snapshot() {
     for key in [&f.main, &f.key] {
         let plain = key.join("plain");
         fs::create_dir(&plain).unwrap();
-        assert_eq!(validate(&f, key, &f.main, &plain), Ok(()));
+        assert_eq!(validate(key, &f.main, &plain), Ok(()));
         let linked = key.join("nested-linked");
         snapshot::git(
             &f.main,
@@ -246,7 +245,7 @@ async fn cwd_in_nested_checkouts_is_refused_before_snapshot() {
         snapshot::git(&unrelated, &["init", "-q"]).unwrap();
         for cwd in [&linked, &unrelated] {
             let check = "cwd belongs to a different checkout than the workspace key";
-            assert_eq!(validate(&f, key, &f.main, cwd).unwrap_err(), check);
+            assert_eq!(validate(key, &f.main, cwd).unwrap_err(), check);
             let mut request = f.request("true");
             request.workspace_key = key.to_str().unwrap().into();
             request.cwd = cwd.to_str().unwrap().into();
@@ -718,7 +717,7 @@ async fn subdirectories_cannot_pose_as_main_or_linked_roots() {
         let subdir = key.join("subdir");
         fs::create_dir(&subdir).unwrap();
         assert_eq!(
-            validate(&f, &subdir, &f.main, &subdir).unwrap_err(),
+            validate(&subdir, &f.main, &subdir).unwrap_err(),
             "key is not the worktree root"
         );
     }

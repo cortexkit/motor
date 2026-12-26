@@ -3834,7 +3834,6 @@ mod tests {
         assert_eq!(request.workspace_key, main.to_str().unwrap());
         assert_eq!(request.repository_root, main.to_str().unwrap());
         crate::snapshot::validate(
-            &crate::Config::default(),
             &request.workspace_key,
             &request.repository_root,
             &request.cwd,
