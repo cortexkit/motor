@@ -13,15 +13,6 @@ members = [
     "crates/prefrontal-build-slot",
 ]
 
-# The runner reads these commands from the latest synchronized commit and
-# precompiles test binaries in the background to speed up subsequent jobs.
-[workspace.metadata.motor]
-warm-commands = [
-    "cargo nextest run --workspace --no-run",
-    "cargo nextest run -p motor-module --lib --bins --no-run",
-    "cargo nextest run -p motor-runner --lib --bins --no-run",
-]
-
 [profile.dev]
 debug = "line-tables-only"
 
