@@ -33,13 +33,26 @@ pub(super) fn before(root: &Path, paths: &[String]) -> Before {
         let relative = relative_path(root, Path::new(path)).ok()?;
         digest(disk::open(root, relative).ok()??).ok()
     };
+    // A path can be named twice, also spelled differently.
+    let mut known = BTreeMap::<&Path, Option<String>>::new();
     paths
         .iter()
-        .filter_map(|path| Some((path.clone(), read(path)?)))
+        .filter_map(|path| {
+            let digest = known.entry(Path::new(path)).or_insert_with(|| read(path));
+            Some((path.clone(), digest.clone()?))
+        })
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many files this thread has read whole.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn digest(mut file: File) -> io::Result<String> {
+    #[cfg(test)]
+    READS.set(READS.get() + 1);
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     loop {
@@ -307,15 +320,22 @@ impl Delivery {
     /// Returns the lines for stderr.
     fn install(self) -> Vec<String> {
         let (root, job) = (self.root, self.job);
+        // Where the files that were delivered so far are, for a path that was
+        // named twice.
+        let mut delivered = BTreeMap::<PathBuf, Option<PathBuf>>::new();
         self.files
             .into_iter()
             .map(|(path, before, staged)| {
                 let result = staged.and_then(|mut staged| {
+                    if let Some(beside) = delivered.get(Path::new(&path)) {
+                        return Ok((staged.size, beside.clone()));
+                    }
                     let root = root
                         .as_deref()
                         .ok_or_else(|| "escape (local workspace unavailable)".to_string())?;
                     let beside =
                         deliver(root, Path::new(&path), &mut staged, before, job)?;
+                    delivered.insert(PathBuf::from(&path), beside.clone());
                     Ok((staged.size, beside))
                 });
                 match result {
@@ -534,6 +554,34 @@ mod tests {
             1,
             "staging files have no directory entries"
         );
+    }
+
+    #[test]
+    fn a_local_file_is_read_once_before_and_once_after_the_job() {
+        let scratch = cortexkit_test_support::ScratchDir::new("cli-return-reads");
+        let root = scratch.path().canonicalize().unwrap();
+        let destination = root.join("returned");
+        std::fs::write(&destination, b"old").unwrap();
+        let path = destination.to_str().unwrap().to_owned();
+        let spelled = format!("{}/./returned", root.to_str().unwrap());
+        let paths = vec![path.clone(), path.clone(), spelled.clone()];
+        READS.set(0);
+        let before = before(&root, &paths);
+        assert_eq!(READS.replace(0), 1);
+        assert_eq!(before[&path], before[&spelled]);
+        let mut returns = Returns::new(Some(root), Some(paths.clone()), 1024).with_before(before);
+        let staged = || {
+            let mut staged = Staged::new(returns.root.as_deref()).unwrap();
+            staged.write(b"new").unwrap();
+            staged.file.rewind().unwrap();
+            Ok(staged)
+        };
+        returns.result = Some(paths.iter().map(|_| staged()).collect());
+        let lines = returns.delivery(motor_protocol::Uuid::now_v7()).install();
+        assert_eq!(READS.get(), 1);
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line.contains(": returned ")));
+        assert_eq!(std::fs::read(destination).unwrap(), b"new");
     }
 
     #[test]
