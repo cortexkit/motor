@@ -819,6 +819,49 @@ async fn prestart_deadline_uses_validated_run_queue_budget() {
 }
 
 #[tokio::test]
+async fn a_queue_wait_limit_above_a_day_is_refused_before_anything_starts() {
+    for (limit_s, refused) in [(MAX_QUEUE_WAIT_S, false), (MAX_QUEUE_WAIT_S + 1, true)] {
+        let (runtime, fake, _) = fixture();
+        let c = claims(JOB);
+        // Until this job ends, the one under test waits for the checkout.
+        claim(&runtime, &claims(JOB2));
+        let id = claim(&runtime, &c);
+        let (mut client, task) = start(runtime.clone(), c, id).await;
+        next_type(&mut client, "lease_ok").await;
+        write_frame(&mut client, &hello()).await.unwrap();
+        next_type(&mut client, "hello").await;
+        let mut request = run(JOB);
+        request["queue_wait_limit_s"] = json!(limit_s);
+        write_frame(&mut client, &request).await.unwrap();
+        if !refused {
+            next_type(&mut client, "accepted").await;
+            continue;
+        }
+        let terminal = next_type(&mut client, "terminal").await;
+        assert_eq!(
+            terminal["outcome"],
+            json!({"type":"refused_before_start","reason":"request_rejected"})
+        );
+        assert_eq!(terminal["ran"], "none");
+        assert_eq!(
+            terminal["refusal_detail"],
+            "the queue-wait limit (queue_wait_limit_s) is longer than 24 hours"
+        );
+        task.await.unwrap().unwrap();
+        assert!(!fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("start")));
+        let host = runtime.host.lock().unwrap();
+        assert!(host.snapshot.per_job.executions[JOB].ended);
+        let usage = &host.snapshot.zero_usage[JOB];
+        assert_eq!(usage.started_at_ms, usage.ended_at_ms);
+    }
+}
+
+#[tokio::test]
 async fn an_upload_that_moves_does_not_spend_the_time_to_prepare() {
     let (runtime, fake, storage) = fixture();
     let boot = unix_ms();

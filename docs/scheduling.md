@@ -303,6 +303,7 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   with `ran: none` and zero usage. Once the VM boots, the job gets 20 more
   minutes for boot, upload and preparation, because a job that waited long has
   only seconds of its budget left. While an upload moves, this time doesn't run.
+  A Run with a queue-wait limit above 24 hours is refused as `request_rejected`.
   Tests: `prestart_deadline_uses_validated_run_queue_budget` and
   `an_upload_that_moves_does_not_spend_the_time_to_prepare`
   (`crates/motor-host/src/server/job/tests/deadline_tests.rs`).

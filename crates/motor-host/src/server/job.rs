@@ -20,6 +20,12 @@ const HAVE_COPY_WAIT: Duration = Duration::from_secs(3);
 /// 15 minutes and says why, so this comes later.
 const PREPARATION_ALLOWANCE_MS: u64 = 20 * 60 * 1000;
 
+/// The longest queue-wait limit a caller may ask for. Until its command starts, a
+/// job can hold memory and a checkout here without being billed, so the caller
+/// alone must not decide for how long. ck-motor asks for 12 hours unless a person
+/// names another limit.
+const MAX_QUEUE_WAIT_S: u64 = 24 * 60 * 60;
+
 #[derive(Default)]
 pub(super) struct Launch {
     started: AtomicBool,
@@ -1671,13 +1677,14 @@ impl Raw {
 #[derive(Debug)]
 enum SessionRefusal {
     CapabilitiesChanged,
+    QueueWaitTooLong,
     TransferInterrupted,
     SpoolExceeded,
 }
 impl SessionRefusal {
     fn reason(&self) -> &'static str {
         match self {
-            Self::CapabilitiesChanged => "request_rejected",
+            Self::CapabilitiesChanged | Self::QueueWaitTooLong => "request_rejected",
             Self::TransferInterrupted | Self::SpoolExceeded => "transfer_interrupted",
         }
     }
@@ -1686,6 +1693,9 @@ impl std::fmt::Display for SessionRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::CapabilitiesChanged => "assigned image capabilities changed",
+            Self::QueueWaitTooLong => {
+                "the queue-wait limit (queue_wait_limit_s) is longer than 24 hours"
+            }
             Self::TransferInterrupted => "queued upload interrupted",
             Self::SpoolExceeded => "queued upload exceeds reserved spool",
         })
@@ -2685,6 +2695,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(
                             && run.network.as_ref().is_some_and(|n| n == &motor_protocol::Network::Outbound) == claims.net
                             && run.platform.as_ref().is_none_or(|p| p == &motor_protocol::Platform::Linux)
                             && run.timeout.is_some_and(|s| s <= claims.max_s), "queued Run does not match lease");
+                        ensure!(run.queue_wait_limit_s <= MAX_QUEUE_WAIT_S, SessionRefusal::QueueWaitTooLong);
                         // A caller that no longer waits still gets its replies in order.
                         answer_have(runtime, &claims.jti, client, &mut questions).await?;
                         queue_clock = QueueClock::new();
