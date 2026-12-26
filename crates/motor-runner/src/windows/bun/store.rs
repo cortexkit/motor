@@ -9,15 +9,23 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+    },
     time::{Duration, Instant},
 };
 
 pub(super) const DEFAULT_QUOTA: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_OBJECTS: usize = 65_536;
-// Recount every 64 additions to pick up concurrent jobs' changes without scanning for every blob.
+// Reconcile with the files on disk periodically without scanning for every blob.
 const RECOUNT_AFTER: usize = 64;
 static ACTIVE_PINS: AtomicUsize = AtomicUsize::new(0);
+type SharedUsage = Mutex<Option<Usage>>;
+// The runner's daemon.lock gives one process ownership of its state directory.
+// Preparations in that process share a tally for each store instead of keeping
+// separate snapshots. Weak entries let the tally go when the last lease drops.
+static STORE_USAGE: Mutex<BTreeMap<PathBuf, Weak<SharedUsage>>> = Mutex::new(BTreeMap::new());
 #[cfg(test)]
 thread_local! {
     pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -49,7 +57,7 @@ pub(crate) struct Lease {
     // Workspaces can request the same blob repeatedly. Keep one shared lock
     // per store path, bounded by the store's object limit, not by lockfile rows.
     pins: BTreeMap<PathBuf, File>,
-    usage: Option<Usage>,
+    usage: Option<(PathBuf, Arc<SharedUsage>)>,
 }
 
 #[derive(Debug)]
@@ -75,15 +83,23 @@ impl Lease {
         }
     }
 
-    fn ensure_room(&mut self, root: &Path, quota: u64, bytes: u64, adding: bool) -> io::Result<()> {
-        let objects = usize::from(adding);
-        if self.usage.as_ref().is_none_or(|usage| {
-            !usage.fits(quota, bytes, objects) || (adding && usage.additions >= RECOUNT_AFTER)
-        }) {
-            self.usage = None;
-            self.usage = Some(make_room(root, quota, bytes, objects)?);
+    fn shared_usage(&mut self, root: &Path) -> Arc<SharedUsage> {
+        if let Some((_, usage)) = self
+            .usage
+            .as_ref()
+            .filter(|(path, _)| path.as_path() == root)
+        {
+            return Arc::clone(usage);
         }
-        Ok(())
+        let mut stores = STORE_USAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let usage = stores.get(root).and_then(Weak::upgrade).unwrap_or_else(|| {
+            stores.retain(|_, usage| usage.strong_count() != 0);
+            let usage = Arc::new(Mutex::new(None));
+            stores.insert(root.to_owned(), Arc::downgrade(&usage));
+            usage
+        });
+        self.usage = Some((root.to_owned(), Arc::clone(&usage)));
+        usage
     }
 }
 impl Drop for Lease {
@@ -285,6 +301,31 @@ fn prune(mut directory: &Path, root: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+fn lock_usage(shared: &SharedUsage) -> MutexGuard<'_, Option<Usage>> {
+    shared.lock().unwrap_or_else(|error| {
+        // A panic may have changed the files without updating the tally.
+        let mut usage = error.into_inner();
+        *usage = None;
+        shared.clear_poison();
+        usage
+    })
+}
+fn ensure_room(
+    usage: &mut Option<Usage>,
+    root: &Path,
+    quota: u64,
+    bytes: u64,
+    adding: bool,
+) -> io::Result<()> {
+    let objects = usize::from(adding);
+    if usage.as_ref().is_none_or(|usage| {
+        !usage.fits(quota, bytes, objects) || (adding && usage.additions >= RECOUNT_AFTER)
+    }) {
+        *usage = None;
+        *usage = Some(make_room(root, quota, bytes, objects)?);
+    }
+    Ok(())
+}
 fn make_room(root: &Path, quota: u64, bytes: u64, objects: usize) -> io::Result<Usage> {
     #[cfg(test)]
     SCANS.set(SCANS.get() + 1);
@@ -418,13 +459,17 @@ pub(super) fn get_checked(
         }
     };
     let _publication = lock(root).map_err(cache_error(Check::CacheLock))?;
+    let shared = lease.shared_usage(root);
+    // Keep the publication lock through the room check, link, and accounting
+    // update so no preparation can reserve space from an outdated tally.
+    let mut usage = lock_usage(&shared);
     if !integrity.verify(&bytes) {
         mismatch(root, source, integrity, &bytes).map_err(publish_error())?;
         if path.exists() {
             let reference = pin(&path).map_err(publish_error())?;
             if fs2::FileExt::try_lock_exclusive(&reference).is_ok() {
                 let _ = fs::remove_file(&path);
-                lease.usage = None;
+                *usage = None;
             }
         }
         return Err(GetError::Refused(
@@ -440,13 +485,10 @@ pub(super) fn get_checked(
             fs2::FileExt::lock_shared(&reference).map_err(publish_error())?;
             Some(reference)
         };
-        lease
-            .ensure_room(root, quota, 0, false)
-            .map_err(cache_error(Check::CacheQuota))?;
+        ensure_room(&mut usage, root, quota, 0, false).map_err(cache_error(Check::CacheQuota))?;
         reference
     } else {
-        lease
-            .ensure_room(root, quota, bytes.len() as u64, true)
+        ensure_room(&mut usage, root, quota, bytes.len() as u64, true)
             .map_err(cache_error(Check::CacheQuota))?;
         provenance(root, source, true).map_err(cache_error(Check::CacheProvenance))?;
         protected_directory(&directory).map_err(publish_error())?;
@@ -465,7 +507,7 @@ pub(super) fn get_checked(
             .and_then(|_| file.sync_all())
             .map_err(publish_error())?;
         fs::hard_link(&temporary, &path).map_err(publish_error())?;
-        if let Some(usage) = &mut lease.usage {
+        if let Some(usage) = &mut *usage {
             usage.bytes += bytes.len() as u64;
             usage.objects += 1;
             usage.additions += 1;
@@ -486,4 +528,33 @@ pub(super) fn get_checked(
         }
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_usage_is_recounted_before_reserving_space() {
+        let scratch = cortexkit_test_support::ScratchDir::new("bun-poisoned-usage");
+        let root = scratch.path();
+        let _publication = lock(root).unwrap();
+        let shared = Mutex::new(Some(Usage {
+            bytes: 0,
+            objects: 0,
+            additions: 0,
+        }));
+        assert!(std::panic::catch_unwind(|| {
+            let _usage = shared.lock().unwrap();
+            fs::write(root.join("a".repeat(64)), b"aa").unwrap();
+            panic!("interrupted before updating store usage");
+        })
+        .is_err());
+
+        let mut usage = lock_usage(&shared);
+        ensure_room(&mut usage, root, 4, 1, true).unwrap();
+        let usage = usage.as_ref().unwrap();
+        assert_eq!((usage.bytes, usage.objects), (2, 1));
+        assert!(!shared.is_poisoned());
+    }
 }

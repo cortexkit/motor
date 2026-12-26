@@ -220,6 +220,35 @@ fn quota_refuses_before_write_while_all_objects_are_leased() {
 }
 
 #[test]
+fn interleaved_preparations_cannot_overfill_store_or_evict_each_others_pins() {
+    let scratch = ScratchDir::new("bun-quota-interleaved");
+    let root = scratch.path();
+    let source = public_source();
+    let a = integrity(b"a");
+    let b = integrity(b"bbb");
+    let c = integrity(b"c");
+    let mut first = Lease::default();
+    let mut second = Lease::default();
+    store::SCANS.set(0);
+    store::get(root, &source, &a, 4, &mut first, || Ok(b"a".to_vec())).unwrap();
+    store::get(root, &source, &b, 4, &mut second, || Ok(b"bbb".to_vec())).unwrap();
+    assert_eq!(
+        store::get(root, &source, &c, 4, &mut first, || Ok(b"c".to_vec())).unwrap_err(),
+        RefusalKind::BunCacheMissing
+    );
+    assert_eq!(store::SCANS.get(), 2);
+    assert!(blob(root, &source, &a).exists());
+    assert!(blob(root, &source, &b).exists());
+    assert!(!blob(root, &source, &c).exists());
+
+    drop(second);
+    store::get(root, &source, &c, 4, &mut first, || Ok(b"c".to_vec())).unwrap();
+    assert!(blob(root, &source, &a).exists());
+    assert!(!blob(root, &source, &b).exists());
+    assert!(blob(root, &source, &c).exists());
+}
+
+#[test]
 fn repeated_workspace_packages_share_one_pin_per_blob() {
     let scratch = ScratchDir::new("bun-deduplicated-pins");
     let source = public_source();
