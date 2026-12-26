@@ -608,6 +608,75 @@ async fn cancel_reaches_the_job_while_its_output_waits_for_a_slow_caller() {
     stream.await.unwrap().unwrap();
 }
 
+/// A caller sends its bundles without waiting for an answer to each. When the
+/// first one is refused, the next is already on its way, and the caller must
+/// still learn why its job never ran.
+#[tokio::test]
+async fn a_refused_bundle_is_reported_to_a_caller_that_already_sent_the_next_one() {
+    let f = Fixture::new();
+    let runner = Runner::open(f.config()).unwrap();
+    let (socket, server) = listener(&f, &runner);
+    let (mut request, bundles) = f.run("true");
+    assert_eq!(bundles.len(), 2);
+    request.bundles[0].sha256 = "0".repeat(64);
+    let mut stream = connect(&socket).await;
+    write_frame_async(&mut stream, &Frame::Run(request.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(read_next(&mut stream).await, Frame::Accepted(_)));
+    let mut upload = Vec::new();
+    for (index, data) in bundles.into_iter().enumerate() {
+        let chunk = Frame::BundleChunk {
+            index: index as u32,
+            offset: 0,
+            data: BytePayload(data),
+        };
+        motor_protocol::write_frame(&mut upload, &chunk).unwrap();
+    }
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &upload)
+        .await
+        .unwrap();
+    assert_eq!(
+        wire_terminal(&mut stream).await.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::BundleRejected
+        }
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_upload_frames_are_ignored_and_only_after_the_final_result() {
+    let chunk = || Frame::BundleChunk {
+        index: 1,
+        offset: 0,
+        data: BytePayload(b"late".to_vec()),
+    };
+    let f = CancellationFixture::new();
+    let (tx, mut received) = tokio::sync::mpsc::channel(8);
+    let error = crate::server::stream_control(&f.runner, f.id, chunk(), &tx, true)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+    f.runner
+        .core
+        .inner
+        .lock()
+        .unwrap()
+        .jobs
+        .get_mut(&f.id)
+        .unwrap()
+        .terminal(Outcome::Cancelled, 1);
+    for late in [chunk(), Frame::Status] {
+        let ignored = matches!(late, Frame::BundleChunk { .. });
+        let result = crate::server::stream_control(&f.runner, f.id, late, &tx, true).await;
+        assert_eq!(result.is_ok(), ignored, "{result:?}");
+        assert_eq!(result.unwrap_or_default(), None);
+    }
+    assert!(received.try_recv().is_err(), "a late frame gets no answer");
+}
+
 /// A job printing faster than its output can be committed keeps its monitor
 /// taking the job log lock back to back, one commit after another. A cancel
 /// waiting for that lock must get it before the next output commit;

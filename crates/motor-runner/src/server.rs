@@ -1414,11 +1414,13 @@ pub(crate) async fn attach(
                 );
             }
             // A page can take long to send to a slow caller. A cancel must not
-            // wait for that, so control frames go before each frame sent.
+            // wait for that, so control frames go before each frame sent. Only
+            // the final result waits for none: nothing the caller sends now can
+            // change it, and a bad frame would keep the caller from getting it.
             let room = loop {
                 tokio::select! {
                     biased;
-                    control = next(rx), if caller_sends => match control {
+                    control = next(rx), if caller_sends && !terminal => match control {
                         // The rest of this page still belongs to the caller.
                         None => caller_sends = false,
                         Some(control) => {
@@ -1469,7 +1471,7 @@ pub(crate) async fn attach(
 
 /// Handle a frame the caller sent while its job's records are streamed.
 /// Returns the position to go on from when the caller asked for another one.
-async fn stream_control(
+pub(crate) async fn stream_control(
     runner: &Runner,
     id: Uuid,
     frame: Frame,
@@ -1489,6 +1491,13 @@ async fn stream_control(
             let outcome = locked(runner, move |r| r.withdraw_for(id, reason, spill)).await?;
             send(tx, Frame::WithdrawReply { outcome }).await?;
         }
+        // The rest of an upload that the runner has already refused. Its caller
+        // learns of the refusal from the final result, which it must still get.
+        Frame::BundleChunk { .. }
+            if locked(runner, move |r| r.job_status(id))
+                .await?
+                .terminal
+                .is_some() => {}
         other => {
             // Name the frame's type, never its contents, so the
             // tenant's journal says which frame ended the stream.
