@@ -42,9 +42,8 @@ chroot mounts back into the source alias. The helper requires that companion.
 
 - Linux with cgroup v2, `openat2`, pidfds and `cgroup.kill`,
   and XFS with reflink support backing `/srv/build/vm`.
-- systemd 254 or newer (for `DelegateSubgroup=`). The unit is a root system
-  service with the cpu, cpuset, memory and io controllers delegated. The helper
-  process sits in the unit's `helper` leaf, not the delegation root.
+- systemd 254 or newer. The helper is a root system service. It puts job VMs in
+  `motorvm.slice`, which needs the cpu, cpuset, memory and io controllers.
 - The official Firecracker 1.17.0 jailer and Firecracker executable. The
   executable's basename must stay `firecracker`.
 - All binaries, config and image files and their ancestors root-owned, not
@@ -233,7 +232,7 @@ it reconciles real host policy rather than using the portable fixture's example.
 | Command | Needs | Covers |
 | --- | --- | --- |
 | `sudo ... cargo test -p motor-vm-helper --features linux-root-tests --lib` | Root and `CAP_SYS_ADMIN`, scratch on a native Linux filesystem | Filesystem, credential, mount-resolution and descriptor handling |
-| `sudo ... cargo nextest run -p motor-vm-helper --features linux-service-tests --lib` with `MOTOR_VM_TEST_JAILER` and `MOTOR_VM_TEST_FIRECRACKER` | Root, systemd 254+ as PID 1 with delegation, cgroup v2, unused uid/gid 200000, the official jailer, and the static fixture built from `fixtures/firecracker.c` | Cgroup placement, restart cleanup, and the real jailer layout |
+| `sudo ... cargo nextest run -p motor-vm-helper --features linux-service-tests --lib` with `MOTOR_VM_TEST_JAILER` and `MOTOR_VM_TEST_FIRECRACKER` | Root, systemd 254+ as PID 1, cgroup v2, unused uid/gid 200000, the official jailer, and the static fixture built from `fixtures/firecracker.c` | Job VMs across helper restarts, their cleanup, and the real jailer layout |
 | `cargo nextest run -p motor-vm-helper --features linux-service-tests --lib -E 'test(=linux::job::tests::isolated_job_vmm_survives_helper_service_restart)'` | Root, systemd, cgroup v2, pinned jailer and static fixture, exclusive fixture uid | Job VMM slice, OOM score, restart adoption and exit evidence; not a real guest boot |
 | `cargo nextest run -p motor-host --lib -E 'test(=tests::job_contract::isolated_job_vm_preserves_full_sandbox_contract)' --run-ignored only --no-tests fail` | Dedicated root/KVM host and the test's explicit real-job-VM fixture | Full in-job sandbox contract in 4.4.2 |
 

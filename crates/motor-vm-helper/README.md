@@ -88,8 +88,9 @@ Job VMs follow these rules:
 
 The unit uses `KillMode=mixed`, so SIGTERM reaches only the helper. It takes
 SIGTERM and SIGINT on one thread, refuses new requests, waits for the ones that
-change a disk, a VM or an image, and exits. Job VMs live in a separate slice and
-survive. Tests:
+change a disk or a VM, and exits. A publication or an account's image copy is cut
+off; the next request deletes the partial copy and starts again. Job VMs live in a
+separate slice and survive. Tests:
 `shutdown_waits_for_paused_start_and_refuses_previously_authorized_lifecycle` and
 `shutdown_does_not_wait_for_a_paused_exit_collector` (`src/linux/server/tests.rs`).
 

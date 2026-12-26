@@ -72,8 +72,10 @@ impl Service {
         jobs(op, peer)
     }
 
-    /// Refuses new requests, then waits for the ones that change a disk, a VM
-    /// or an image. No such work can resume while the returned guard is held.
+    /// Refuses new requests, then waits for the ones that change a disk or a VM
+    /// or that remove an image. No such work can resume while the returned guard
+    /// is held. Image copies are not waited for: a cut-off copy is only a
+    /// partial folder, which the next attempt deletes.
     fn shutdown<'a, M: Machine>(
         &'a self,
         helper: &Mutex<Helper<M>>,

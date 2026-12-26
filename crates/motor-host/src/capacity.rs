@@ -1,10 +1,10 @@
 //! The host capacity file, `/etc/motor-host/capacity.json`.
 //!
-//! The operator writes it once per host; the VM helper and motor-host read the
-//! same six byte values. Beyond validating the file, motor-host uses one of
-//! them: `storage_margin_bytes`, the free space below which it takes no new
-//! work; twice that must be free before it takes work again. The other values
-//! are the helper's.
+//! The operator writes it once per host. motor-host and the installer's
+//! `script/hosted-host/hosted_host.py` read the same six byte values. Beyond
+//! validating the file, motor-host uses one of them: `storage_margin_bytes`,
+//! the free space below which it takes no new work; twice that must be free
+//! before it takes work again. The script uses the memory values.
 //!
 //! A file that is missing, unreadable, malformed, or not protected from other
 //! users is never used: a host that enforces the storage refusal treats it like
@@ -41,7 +41,7 @@ pub struct Capacity {
 impl Capacity {
     /// Parses the file body. Every key is required and no other key is
     /// allowed; each value must be a non-negative integer that fits in u64.
-    /// The bounds match the VM helper's reading of the same file, so the two
+    /// The bounds match `hosted_host.py`'s reading of the same file, so the two
     /// never disagree about whether a host is configured.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let capacity: Self = serde_json::from_slice(bytes).context("capacity.json is invalid")?;

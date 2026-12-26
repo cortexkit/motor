@@ -12,8 +12,9 @@ ExecStart=/usr/local/libexec/motor-vm-helper --config /etc/motor-vm-helper.json
 Restart=on-failure
 RestartSec=1
 # SIGTERM goes only to the helper, not to a tool it is running. The helper
-# refuses new requests, waits for the ones that change a disk, a VM or an image,
-# and exits. Job VMs live in motorvm.slice and survive this stop.
+# refuses new requests, waits for the ones that change a disk or a VM, and
+# exits. An image copy is cut off; the next request starts it again. Job VMs
+# live in motorvm.slice and survive this stop.
 KillMode=mixed
 # The host waits at most 60 s for such a request. Work cut off after this bound
 # is finished or undone when the helper starts again.

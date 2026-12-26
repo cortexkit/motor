@@ -166,7 +166,7 @@ fn api_socket(root: &Path, uid: u32, deadline: std::time::Instant) -> Result<Uni
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(root)?;
-    // As with connect_relay, pin and validate the socket, not a mutable name
+    // As with connect_job_relay, pin and validate the socket, not a mutable name
     // inside the VMM's jail. Connecting via the fd cannot follow a replacement.
     let socket = fs::beneath(directory.as_raw_fd(), "api.sock", libc::O_PATH, 0)?;
     let metadata = socket.metadata()?;

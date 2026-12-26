@@ -310,8 +310,8 @@ path by the host admin service.
 
 ### Capacity advertisement and storage refusal
 
-A registered host reads `/etc/motor-host/capacity.json`, the same root-owned
-file provisioning and the helper read. It must hold exactly the six byte values
+A registered host reads the root-owned `/etc/motor-host/capacity.json`, which
+`script/hosted-host/hosted_host.py` also reads. It must hold exactly the six byte values
 (`windows_vm_bytes`, `host_reserve_bytes`, `jobs_min_bytes`,
 `storage_margin_bytes`, `growth_allowance_bytes`,
 `tenant_memory_reserve_bytes`), each a non-negative integer, with
