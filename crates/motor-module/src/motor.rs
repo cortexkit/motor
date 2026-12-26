@@ -1587,10 +1587,10 @@ impl Motor {
             .and_then(|bundles| bundles);
             let (bundles, git_dependencies, upload) = match bundles {
                 Ok(b) => b,
-                Err(_)
-                    if self.pending(id)
-                        && self.hosted_state(id).is_some_and(|state| !state.run_sent()) =>
-                {
+                // The job stays as it is stored, and a restart goes on with it.
+                Err(error) if *self.hosted_cleanup.shutdown.borrow() => return Err(error),
+                // Run goes out only after this, so the job hasn't started.
+                Err(_) if self.pending(id) => {
                     drop(channel);
                     return self.cancel_hosted_before_run(id, tx).await.map(|_| false);
                 }

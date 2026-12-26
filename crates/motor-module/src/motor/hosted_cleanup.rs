@@ -29,6 +29,10 @@ impl Motor {
         self.storage
             .hosted_update(id, |state| state.terminal = Some(terminal.clone()))?;
         self.storage.local_terminal(terminal.clone())?;
+        if self.hosted_state(id).is_none() {
+            // The configured server never heard of the job, so it needs no cancel.
+            self.storage.cancel(id, false)?;
+        }
         Ok(terminal)
     }
 
