@@ -159,7 +159,7 @@ defaults:
 | `workspace_disk_cap_bytes` | Workspace disk size cap in bytes, enforced by the helper. |
 | `workspace_growth_reservation_bytes` | Maximum physical growth reserved per active checkout disk in bytes, capped at the disk's remaining growth. Growth beyond this reservation consumes the storage threshold margin; the disk size cap still applies. |
 | `boot_deadline_ms` | Boot-to-runner-hello deadline. |
-| `recovery_timeout_ms` | Recovery-start deadline, with disk deletion on timeout. |
+| `recovery_timeout_ms` | Time for a disk check from recovery VM start. A timeout gets one retry on its own with twice the time (guest limit: 590 seconds). A second timeout retires the disk. |
 | `exit_evidence_bound_ms` | Wait after the Firecracker virtual machine monitor (VMM) disappears; without exit evidence the job settles as lost. |
 | `teardown_timeout_ms` | Failed guest-channel teardown bound. |
 
