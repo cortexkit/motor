@@ -755,6 +755,21 @@ Tests (`crates/motor-vm-helper/src/cache_write_tests.rs`):
 `reconnect_and_attach_never_send_a_grant_even_with_a_later_true_claim`
 (`crates/motor-host/src/server/job/tests/cache_write_tests.rs`).
 
+## The broker's signing keys
+
+`motor-host` fetches the keys that sign job tokens at its start and every 10
+minutes. If the last good fetch is more than one hour old, it accepts no new jobs:
+one of its keys may have been withdrawn since. It first tries once more, at most
+once a minute, and then answers `lease_refused` / `capacity`, so that ck-motor asks
+for another server. In the log the check is named `signing_keys_stale`. Attaching to
+a job that is already here still works.
+
+A reply without a usable key counts as a failed fetch. An outage is logged once, as
+`signing_keys_fetch_failed` with the reason, and its end as
+`signing_keys_fetched_again`. `motor-vm-helper` uses the same hour when it
+checks whether a job may write to the remote cache.
+Tests: `crates/motor-host/tests/it/signing_keys.rs`.
+
 ## Firewall
 
 `script/runner/setup.sh` refuses every inbound allow except SSH. It has one

@@ -20,6 +20,7 @@ mod job_contract;
 ))]
 mod local_runner;
 mod replacement;
+mod signing_keys;
 mod store;
 mod transport;
 mod units;

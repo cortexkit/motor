@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     admin_reply: Mutex<Option<Value>>,
     fail_relay: AtomicBool,
     calls: Mutex<Vec<String>>,

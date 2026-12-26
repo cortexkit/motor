@@ -223,6 +223,20 @@ fn log_refusal(stage: &'static str, reason: Refusal, check: &str, jti: Option<&s
     );
 }
 
+/// How long after the last good fetch of the signing keys new jobs are accepted.
+/// `motor-vm-helper`, which checks the tokens of jobs that write to the shared
+/// compile cache by itself, uses the same time.
+const MAX_KEY_AGE_S: u64 = 60 * 60;
+/// The check named in the log when a job is refused because of old keys.
+const KEYS_STALE: &str = "signing_keys_stale";
+
+#[derive(Default)]
+struct KeyFetches {
+    good_at_s: Option<u64>,
+    /// The last fetch failed, and the log says so.
+    failing: bool,
+}
+
 #[cfg(all(test, unix))]
 type ReplayOpenHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -285,6 +299,7 @@ pub struct Runtime {
     pub control: Arc<dyn Control>,
     pub fetch_keys: AtomicBool,
     last_key_refresh: Mutex<u64>,
+    key_fetches: Mutex<KeyFetches>,
     event_workers: Mutex<BTreeSet<String>>,
     terminal_workers: Mutex<BTreeSet<String>>,
     /// Closed accounts whose removal is running on its own thread.
@@ -578,6 +593,7 @@ impl Runtime {
             #[cfg(unix)]
             removal_workers: Mutex::new(BTreeSet::new()),
             last_key_refresh: Mutex::new(0),
+            key_fetches: Mutex::default(),
             fetch_keys: AtomicBool::new(false),
             #[cfg(unix)]
             sandbox_identity,
@@ -622,11 +638,49 @@ impl Runtime {
                 .error_for_status()?
                 .json()?)
         })();
-        let _ = self
-            .keys
-            .write()
-            .expect("keys lock")
-            .refresh(fetched.map_err(|_| AuthError::Auth));
+        self.store_keys(fetched, unix_ms() / 1000);
+    }
+
+    /// Takes over fetched signing keys. A reply without a usable key counts as a
+    /// failed fetch, because the keys held before stay in place then.
+    pub(crate) fn store_keys(&self, fetched: Result<motor_lease::Jwks>, now_s: u64) {
+        let result = fetched.and_then(|jwks| {
+            let mut keys = self.keys.write().expect("keys lock");
+            keys.refresh(Ok(jwks))
+                .map_err(|_| anyhow::anyhow!("the reply holds no usable key"))
+        });
+        let mut fetches = self.key_fetches.lock().expect("key fetches lock");
+        match result {
+            Ok(()) => {
+                fetches.good_at_s = Some(now_s);
+                if std::mem::take(&mut fetches.failing) {
+                    tracing::info!("signing_keys_fetched_again");
+                }
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut fetches.failing, true) {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        last_good_s = fetches.good_at_s,
+                        "signing_keys_fetch_failed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the signing keys are too old to start new work with. A key that
+    /// was withdrawn since the last good fetch would still count here.
+    fn keys_stale(&self, now_s: u64) -> bool {
+        // Without fetching, somebody supplied the keys by hand.
+        self.fetch_keys.load(Ordering::Relaxed)
+            && self
+                .key_fetches
+                .lock()
+                .expect("key fetches lock")
+                .good_at_s
+                // A clock that was set back makes the age unknown.
+                .is_none_or(|good| now_s.abs_diff(good) > MAX_KEY_AGE_S)
     }
     #[cfg(any(windows, test))]
     pub fn begin_service_stop(&self, now_ms: u64) -> Result<()> {
@@ -694,6 +748,14 @@ impl Runtime {
             .unwrap_or_else(|| self.host_id.clone());
         #[cfg(windows)]
         let audience = self.host_id.clone();
+        // The client answers this refusal by asking for another server. "auth"
+        // would tell a person to sign in again, which doesn't help.
+        let stale = self.keys_stale(now_s);
+        let refuse_stale = |jti| AuthRefusal {
+            error: Error::Refused(Refusal::Capacity),
+            check: KEYS_STALE,
+            jti,
+        };
         let keys = self.keys.read().expect("keys lock");
         // A token is accepted for either purpose. Try `attach` only when the run
         // check failed on purpose alone; any other failure applies to both, and
@@ -712,15 +774,25 @@ impl Runtime {
                     Err(refusal)
                 }
             })
-            .map_err(|refusal| AuthRefusal {
-                error: Error::Refused(if refusal.error == AuthError::Expired {
-                    Refusal::Expired
-                } else {
-                    Refusal::Auth
-                }),
-                check: refusal.check,
-                jti: refusal.jti,
+            .map_err(|refusal| {
+                let expired = refusal.error == AuthError::Expired;
+                if stale && !expired {
+                    // It may be signed with a key this server hasn't fetched.
+                    return refuse_stale(refusal.jti);
+                }
+                AuthRefusal {
+                    error: Error::Refused(if expired {
+                        Refusal::Expired
+                    } else {
+                        Refusal::Auth
+                    }),
+                    check: refusal.check,
+                    jti: refusal.jti,
+                }
             })?;
+        if stale && claims.purpose == Purpose::Run {
+            return Err(refuse_stale(Some(claims.jti)));
+        }
         let refuse = |check| AuthRefusal {
             jti: Some(claims.jti.clone()),
             ..refuse(check)
@@ -1651,6 +1723,16 @@ where
     let authentication = tokio::task::spawn_blocking(move || {
         let result = auth_runtime.authenticate(&token, &auth_requester, unix_ms() / 1000);
         if matches!(
+            result,
+            Err(AuthRefusal {
+                check: KEYS_STALE,
+                ..
+            })
+        ) {
+            // A server that slept past the last fetch only has to catch up.
+            auth_runtime.refresh_keys(60);
+            auth_runtime.authenticate(&token, &auth_requester, unix_ms() / 1000)
+        } else if matches!(
             result,
             Err(AuthRefusal {
                 error: Error::Refused(Refusal::Auth),
