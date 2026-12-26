@@ -1036,7 +1036,7 @@ impl Runner {
             held_workspaces
                 .sort_by_key(|workspace| (std::cmp::Reverse(workspace.used_ms), workspace.job_id));
             (
-                self.status_with_jobs(&inner, queue_depth, running),
+                self.status_with_jobs(queue_depth, running),
                 permits,
                 held_workspaces,
                 oldest_wait_s,
@@ -2393,9 +2393,12 @@ impl Runner {
                     return self.remove_boat_candidate(&candidate);
                 }
                 let bytes = allocated_bytes(&candidate.path, device)?;
+                #[cfg(any(windows, test))]
                 if candidate.cache_disk {
                     caches.as_ref().unwrap().remove(&candidate.path)?;
-                } else if candidate.path == self.core.config.sccache_dir() {
+                    return Ok(bytes);
+                }
+                if candidate.path == self.core.config.sccache_dir() {
                     let trash = self.trash().join(format!("sccache-{}", Uuid::now_v7()));
                     fs::create_dir_all(self.trash())?;
                     fs::rename(&candidate.path, &trash)?;

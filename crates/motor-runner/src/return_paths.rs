@@ -1089,6 +1089,7 @@ impl Drop for StreamedCollection {
     }
 }
 
+#[cfg(any(windows, test))]
 fn legacy_from_chunks(request: &Run, job: &Path, collection: &ChunkedCollection) -> ReturnResult {
     let mut result = ReturnResult {
         job_id: request.job_id,

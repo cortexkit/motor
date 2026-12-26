@@ -82,18 +82,6 @@ pub(crate) fn http_client_builder() -> reqwest::blocking::ClientBuilder {
         reqwest::blocking::Client::builder().use_rustls_tls()
     }
 }
-
-/// systemd-run properties for every job unit. PID 1 starts these system
-/// services, independently of the user manager's protected runner processes.
-/// OOMPolicy also stops surviving job descendants. Kept outside `systemd` so
-/// the Unix-hosted Windows VM argument builders and portable tests can share
-/// the properties, although only a Linux host runs these units.
-#[cfg(any(unix, test))]
-pub(crate) const JOB_MEMORY_PROPERTIES: [&str; 3] = [
-    "--property=Slice=motor-jobs.slice",
-    "--property=OOMScoreAdjust=900",
-    "--property=OOMPolicy=kill",
-];
 mod source_mtimes;
 mod tenant;
 #[cfg(target_os = "linux")]

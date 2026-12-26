@@ -1,22 +1,23 @@
 //! Platform-independent discovery of tracked JavaScript install roots.
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
+#[cfg(any(target_os = "linux", windows, test))]
+use std::{collections::BTreeMap, io, path::PathBuf};
 
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) const JAVASCRIPT_LOCKFILES: [&str; 4] = [
     "bun.lock",
     "bun.lockb",
     "package-lock.json",
     "pnpm-lock.yaml",
 ];
+#[cfg(any(target_os = "linux", windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct JavascriptInstall {
     pub directory: PathBuf,
     pub lockfile: &'static str,
 }
 
+#[cfg(any(target_os = "linux", windows, test))]
 pub(crate) fn discover_javascript_installs(
     paths: &[PathBuf],
 ) -> io::Result<Vec<JavascriptInstall>> {

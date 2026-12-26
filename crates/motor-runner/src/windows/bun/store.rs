@@ -120,6 +120,7 @@ pub(crate) fn log_pin_usage() {
 }
 #[cfg(test)]
 impl Lease {
+    #[cfg(windows)]
     pub(crate) fn for_test(reference: File) -> Self {
         ACTIVE_PINS.fetch_add(1, Ordering::Relaxed);
         Self {

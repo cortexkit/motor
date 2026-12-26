@@ -5045,7 +5045,6 @@ impl Runner {
     pub fn status(&self) -> StatusReply {
         let inner = self.core.inner.lock().unwrap();
         self.status_with_jobs(
-            &inner,
             inner.jobs.values().filter(|j| j.pending()).count() as u32,
             inner
                 .jobs
@@ -5055,12 +5054,7 @@ impl Runner {
                 .collect(),
         )
     }
-    fn status_with_jobs(
-        &self,
-        inner: &Inner,
-        queue_depth: u32,
-        running: Vec<RunningJob>,
-    ) -> StatusReply {
+    fn status_with_jobs(&self, queue_depth: u32, running: Vec<RunningJob>) -> StatusReply {
         StatusReply::new(
             queue_depth,
             running,

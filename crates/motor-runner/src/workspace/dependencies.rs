@@ -566,6 +566,7 @@ impl Trees {
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn dependency_routes(
         &self,
         dependencies: &[GitDependency],
@@ -770,6 +771,7 @@ fn locked_sources(lockfile: &str) -> io::Result<Vec<(String, String, Option<Stri
     Ok(sources)
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn locked_dependencies(lockfile: &str) -> io::Result<Vec<GitDependency>> {
     // Cargo records a source on every package, but a bundle transports a
     // repository commit, shared by all packages locked to that source.

@@ -267,6 +267,7 @@ impl ExecutionEvidence {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn runtime_timed_out(&self) -> bool {
         self.result.as_deref() == Some("timeout")
     }

@@ -192,6 +192,7 @@ impl VmConfig {
     pub(crate) fn load(path: &Path) -> io::Result<Self> {
         host::load(path)
     }
+    #[cfg(windows)]
     pub(crate) fn baseline_path(&self) -> PathBuf {
         self.layout_root.join("baselines").join(&self.baseline)
     }

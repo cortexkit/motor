@@ -5,9 +5,16 @@ use std::{
     time::Duration,
 };
 
-pub(crate) use crate::JOB_MEMORY_PROPERTIES;
-
 pub(crate) use crate::job_memory_budget::{JobMemoryBudget, NO_JOB_MEMORY_BUDGET};
+
+/// systemd-run properties for every job unit. PID 1 starts these system
+/// services, independently of the user manager's protected runner processes.
+/// OOMPolicy also stops surviving job descendants.
+pub(crate) const JOB_MEMORY_PROPERTIES: [&str; 3] = [
+    "--property=Slice=motor-jobs.slice",
+    "--property=OOMScoreAdjust=900",
+    "--property=OOMPolicy=kill",
+];
 
 /// `path` as one entry of a list that `systemd-run` splits at spaces and colons,
 /// such as `BindPaths=`. A backslash there stands for the character after it;
