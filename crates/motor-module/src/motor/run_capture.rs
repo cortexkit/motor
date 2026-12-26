@@ -49,9 +49,10 @@ impl Motor {
         let cache = self.git_dependency_cache.clone();
         let cwd = relative_cwd.clone();
         let snapshots = tokio::task::spawn_blocking(move || {
-            // Read named files from the selected worktree, not the main checkout.
-            let named =
-                snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
+            // Refuse unsuitable names before anything is copied. The copy reads the
+            // files again, together with the source around them. Named files are in
+            // the selected worktree, not the main checkout.
+            snapshot::named_ignored::read(Path::new(&r.workspace_key), &r.ignored_files)?;
             Ok::<_, String>(
                 Snapshots::build_with_named(
                     &config,
@@ -62,7 +63,7 @@ impl Motor {
                     id,
                     None,
                     &storage,
-                    &named,
+                    &r.ignored_files,
                 )
                 .and_then(|snapshots| {
                     if !snapshot_contains_cwd(&snapshots.main, &cwd)? {

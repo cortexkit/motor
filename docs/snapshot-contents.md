@@ -117,9 +117,11 @@ Credential-looking names and the exclusions in rules 3.2–3.4 are refused. An
 invalid entry refuses the whole run before capture with
 `named_ignored_file_rejected`; with the setting off, a non-empty list is refused
 with `named_ignored_files_disabled`. An admitted file enters the snapshot with
-its bytes and Git file mode. In the job it is like any other snapshot file, so on
+its bytes and Git file mode. It is read together with the rest of the checkout,
+under the rules of section 5. In the job it is like any other snapshot file, so on
 Linux it is read-only unless `return_paths` names it. Tests:
 `named_ignored_file_enters_snapshot_with_bytes_and_mode`,
+`a_named_ignored_file_is_read_again_with_the_source_it_belongs_to` (`snapshot.rs`),
 `named_ignored_files_disabled_refuses_before_capture_or_upload`
 (`workspace_capture.rs`).
 

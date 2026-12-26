@@ -980,10 +980,12 @@ fn force_add_staged_ignored(
 }
 
 /// `earlier` is a fingerprint of the same checkout. Listing the whole tree of
-/// HEAD again is needless while HEAD is still the same commit.
+/// HEAD again is needless while HEAD is still the same commit. `named_files` are
+/// the ignored files that the capture takes along.
 fn fingerprint(
     path: &Path,
     index: &Index,
+    named_files: &[String],
     earlier: Option<&Fingerprint>,
 ) -> io::Result<Fingerprint> {
     let head = git(path, &["rev-parse", "HEAD"])?;
@@ -1016,6 +1018,9 @@ fn fingerprint(
         )));
     }
     let mut paths = BTreeSet::from([PathBuf::new()]);
+    // Not their folders: those are ignored, and what else changes there is not
+    // in the snapshot.
+    paths.extend(named_files.iter().map(PathBuf::from));
     let staged_ignored = staged_ignored_paths(path)?;
     // These files bypass the temporary index's ignore rules during capture.
     // Watch their membership and metadata as well as the rest of the inventory.
@@ -1191,7 +1196,7 @@ fn snapshot_with_hook_and_timeout(
     index_number: usize,
     inject: bool,
     lock_wait_timeout: Duration,
-    named_files: &[named_ignored::NamedFile<'_>],
+    named_files: &[String],
     mut after_capture: impl FnMut(usize),
 ) -> Result<Snapshot, Failure> {
     let mut tree_hash = None;
@@ -1203,7 +1208,6 @@ fn snapshot_with_hook_and_timeout(
         // Git keeps this lock in the per-worktree Git directory while it updates
         // the index and moves HEAD; rev-parse resolves the correct linked-worktree path.
         let lock = index_lock_path(path)?;
-        let named_entries = named_ignored::write_blobs(path, named_files)?;
         for attempt in 0..3 {
             // Only an immediately preceding completed comparison can corroborate
             // directory-entry churn in this attempt.
@@ -1211,8 +1215,18 @@ fn snapshot_with_hook_and_timeout(
             // A writer that started before capture must finish before we read HEAD.
             wait_for_index_lock_clear(path, &lock, deadline)?;
             let index = Index(spool.join(format!("index-{index_number}")));
-            let before = match fingerprint(path, &index, None) {
+            let before = match fingerprint(path, &index, named_files, None) {
                 Ok(f) => f,
+                Err(error) if attempt == 2 => return Err(error),
+                Err(_) => continue,
+            };
+            // Between the two fingerprints like everything else, so that these
+            // files fit the source they are captured with.
+            let named_entries = match named_ignored::read(path, named_files)
+                .map_err(io::Error::other)
+                .and_then(|files| named_ignored::write_blobs(path, &files))
+            {
+                Ok(entries) => entries,
                 Err(error) if attempt == 2 => return Err(error),
                 Err(_) => continue,
             };
@@ -1332,7 +1346,7 @@ fn snapshot_with_hook_and_timeout(
             // A moving checkout must never publish the temporary index's mixed tree.
             // Rebuild the index on each retry and compare HEAD and the complete path
             // inventory, including newly created untracked files and symlink metadata.
-            match fingerprint(path, &index, Some(&before)) {
+            match fingerprint(path, &index, named_files, Some(&before)) {
                 Ok(after) if before == after => {}
                 Ok(after)
                     if prior_tree.as_deref() == Some(tree.as_str())
@@ -1447,7 +1461,7 @@ impl Snapshots {
         id: Uuid,
         base: Option<&str>,
         storage: &Storage,
-        named_files: &[named_ignored::NamedFile<'_>],
+        named_files: &[String],
     ) -> Result<Self, Failure> {
         let spool = Spool::new(parent, id).map_err(|_| Failure {
             tree_hash: None,
@@ -2439,7 +2453,6 @@ mod tests {
             fs::write(checkout.join(".gitignore"), b"ignored\n").unwrap();
             fs::write(checkout.join("ignored"), b"named bytes").unwrap();
             let names = ["ignored".into()];
-            let named = named_ignored::read(&checkout, &names).unwrap();
             let captured = snapshot_with_hook_and_timeout(
                 &checkout,
                 "repo".into(),
@@ -2447,7 +2460,7 @@ mod tests {
                 0,
                 false,
                 INDEX_LOCK_WAIT,
-                &named,
+                &names,
                 |_| {},
             )
             .unwrap();
@@ -2723,7 +2736,7 @@ mod tests {
             git(&checkout, &["reset", "--hard", &head]).unwrap();
             fs::create_dir_all(checkout.join("target/build")).unwrap();
             let index = Index(spool.join("fingerprint-index"));
-            let before = fingerprint(&checkout, &index, None).unwrap();
+            let before = fingerprint(&checkout, &index, &[], None).unwrap();
             fs::write(checkout.join("target/build/artifact"), "build output").unwrap();
             let captured = snapshot(&checkout, "test".into(), &spool, 0, false).unwrap();
             assert_eq!(
@@ -2731,7 +2744,7 @@ mod tests {
                 git(&checkout, &["rev-parse", "HEAD^{tree}"]).unwrap()
             );
             assert_eq!(captured.commit, head);
-            assert_eq!(fingerprint(&checkout, &index, None).unwrap(), before);
+            assert_eq!(fingerprint(&checkout, &index, &[], None).unwrap(), before);
         }
     }
 
@@ -2741,7 +2754,7 @@ mod tests {
         let index = Index(spool.join("fingerprint-index"));
         let commands = |earlier: Option<&Fingerprint>| {
             let before = GIT_COMMANDS.get();
-            let taken = fingerprint(&checkout, &index, earlier).unwrap();
+            let taken = fingerprint(&checkout, &index, &[], earlier).unwrap();
             (taken, GIT_COMMANDS.get() - before)
         };
         let (first, full) = commands(None);
@@ -2822,7 +2835,7 @@ mod tests {
         fs::write(folder.join(".gitignore"), "a\n").unwrap();
         std::os::unix::fs::symlink(&folder, checkout.join("link")).unwrap();
         let index = Index(spool.join("fingerprint-index"));
-        let before = fingerprint(&checkout, &index, None).unwrap();
+        let before = fingerprint(&checkout, &index, &[], None).unwrap();
         for watched in ["", ".gitignore", "link", "link/.gitignore", "source.txt"] {
             assert!(before.files.contains_key(Path::new(watched)), "{watched}");
         }
@@ -2830,7 +2843,7 @@ mod tests {
             .files
             .contains_key(Path::new("source.txt/.gitignore")));
         fs::write(folder.join(".gitignore"), "a\nb\n").unwrap();
-        assert_ne!(fingerprint(&checkout, &index, None).unwrap(), before);
+        assert_ne!(fingerprint(&checkout, &index, &[], None).unwrap(), before);
     }
 
     #[test]
@@ -2903,6 +2916,59 @@ mod tests {
             ]
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_named_ignored_file_is_read_again_with_the_source_it_belongs_to() {
+        let (_scratch, checkout, spool, _) = repository();
+        fs::write(checkout.join(".gitignore"), "/data\n").unwrap();
+        fs::write(checkout.join("data"), "first\n").unwrap();
+        fs::write(checkout.join("source.txt"), "uses first\n").unwrap();
+        let names = ["data".to_owned()];
+        for (change_source, expected) in [(true, "second"), (false, "third")] {
+            let captured = snapshot_with_hook_and_timeout(
+                &checkout,
+                "repo".into(),
+                &spool,
+                0,
+                false,
+                INDEX_LOCK_WAIT,
+                &names,
+                |attempt| {
+                    if attempt == 0 {
+                        fs::write(checkout.join("data"), format!("{expected}\n")).unwrap();
+                        if change_source {
+                            fs::write(checkout.join("source.txt"), "uses second\n").unwrap();
+                        }
+                    }
+                },
+            )
+            .unwrap_or_else(|failure| panic!("{}", failure.check));
+            let show = |name: &str| {
+                let object = format!("{}:{name}", captured.commit);
+                git(&checkout, &["show", &object]).unwrap()
+            };
+            assert_eq!(show("data"), expected);
+            assert_eq!(show("source.txt"), "uses second");
+        }
+        // Without the file there is nothing to send.
+        let failure = snapshot_with_hook_and_timeout(
+            &checkout,
+            "repo".into(),
+            &spool,
+            0,
+            false,
+            INDEX_LOCK_WAIT,
+            &names,
+            |_| drop(fs::remove_file(checkout.join("data"))),
+        )
+        .err()
+        .expect("the named file is gone");
+        assert!(
+            failure.check.contains("cannot inspect the file"),
+            "{}",
+            failure.check
+        );
     }
 
     #[test]
