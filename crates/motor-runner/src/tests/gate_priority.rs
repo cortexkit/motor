@@ -500,6 +500,66 @@ fn return_budget_free_space_counts_only_writes_still_to_come() {
 }
 
 #[test]
+fn a_job_held_back_only_by_retained_returned_files_is_refused_after_its_wait_limit() {
+    let f = Fixture::new();
+    let charge = Config::return_charge(RETURN_LARGE_MAX_BYTES_CAP);
+    let mut config = returned_budget_config(&f);
+    config.return_budget_bytes = Some(charge);
+    let runner = Runner::open(config).unwrap();
+    let (request, _) = f.run("true");
+    let now = runner.now();
+    let mut retained = job(&request, "retained", 2, 0, false, now);
+    retained.terminal(Outcome::Exit { code: 0 }, now);
+    retained.return_reserved_bytes = 1;
+    let retained_id = retained.id;
+    let mut waiting = job(&request, &f.key, 2, 1, false, now);
+    let r = waiting.request.as_mut().unwrap();
+    r.siblings.clear();
+    r.queue_wait_limit_s = 1;
+    r.return_chunked = true;
+    r.return_max_bytes = RETURN_LARGE_MAX_BYTES_CAP;
+    r.return_paths = vec![format!("{}/returned", f.key)];
+    let waiting_id = waiting.id;
+    {
+        let mut inner = runner.core.inner.lock().unwrap();
+        inner.jobs.insert(retained_id, retained);
+        inner.jobs.insert(waiting_id, waiting);
+    }
+
+    // Nothing runs or is being set up; only the finished job's files are in
+    // the way.
+    runner.tick().unwrap();
+    {
+        let mut inner = runner.core.inner.lock().unwrap();
+        assert!(inner.starting.is_empty());
+        assert!(inner.jobs[&waiting_id].terminal.is_none());
+        inner
+            .jobs
+            .get_mut(&retained_id)
+            .unwrap()
+            .return_reserved_bytes = 0;
+    }
+    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    runner.tick().unwrap();
+
+    let inner = runner.core.inner.lock().unwrap();
+    let waited = &inner.jobs[&waiting_id];
+    assert!(waited.setup_ms.is_none(), "the expired job was set up");
+    let refused = waited.terminal.as_ref().unwrap();
+    assert_eq!(
+        refused.outcome,
+        Outcome::RefusedBeforeStart {
+            reason: RefusalReason::QueueWaitExceeded
+        }
+    );
+    let detail = refused.refusal_detail().unwrap();
+    assert!(
+        detail.starts_with("waiting_on=returned bytes budget "),
+        "{detail}"
+    );
+}
+
+#[test]
 fn large_retained_table_and_blocked_heads_use_a_bounded_number_of_scheduler_scans() {
     let f = Fixture::new();
     let runner = runner(&f);

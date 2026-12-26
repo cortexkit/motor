@@ -215,7 +215,9 @@ is permanently reserved. Tests: `capped_head_allows_backfill_only_until_its_grac
   `waiting_on`.
   Before reserving capacity, the runner refuses a queued job that waited behind
   other work until it reached its queue-wait limit and moves on to the next
-  job, so a job whose turn comes after its limit is never set up. A job that can
+  job, so a job whose turn comes after its limit is never set up. Waiting for
+  finished jobs' returned files to free their storage budget counts too, even
+  when nothing runs. A job that can
   start the first time it is considered starts, even with a zero limit and while
   unrelated jobs run.
   The client keeps a local deadline from `queue_wait_ms` and, when the budget

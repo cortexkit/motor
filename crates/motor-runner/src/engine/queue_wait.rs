@@ -11,7 +11,8 @@ pub(super) fn expired(job: &Job, now: u64, setup_wait: u64) -> bool {
 }
 
 /// Whether dispatch should refuse `id` instead of starting it: its queue wait
-/// has reached its limit while it waited behind other work. A job that can
+/// has reached its limit while it waited behind other work, or for finished
+/// jobs' returned files to free their storage budget. A job that can
 /// start the first time it is considered still starts, even with a zero
 /// budget and while unrelated jobs run: it never waited, so there is no late
 /// turn to refuse. The evidence that it was held back is that an earlier
@@ -156,19 +157,37 @@ impl Runner {
             history.vm_start.borrow_mut().remove(&id);
             return false;
         };
-        let heads = index.heads(inner, now);
         history.vm_start.borrow_mut().insert(id, reason.clone());
-        history.held_back.borrow_mut().insert(id);
-        history.last.borrow_mut().insert(
-            id,
-            QueueWaitDetail {
-                view: Arc::new(QueueWaitView::new(inner, index, &heads, now)),
-                heads_ahead: scheduling::heads_ahead(inner, &heads, &inner.jobs[&id], now),
-                phase: reason,
-                annotations: String::new(),
-            },
-        );
+        Self::remember_deferral(inner, index, id, now, reason);
         true
+    }
+
+    /// Remember that dispatch reached `id` and left it waiting for room in the
+    /// budget for returned files. Finished jobs hold that budget too, until
+    /// their files expire, so the job can wait with nothing running or being
+    /// set up, where `remember_queue_wait` records nothing for the first head.
+    pub(super) fn remember_return_budget_wait(
+        &self,
+        inner: &Inner,
+        index: &DispatchIndex,
+        id: Uuid,
+        now: u64,
+    ) {
+        let (phase, _) = self.queue_wait_label_with(inner, index, id, now, || None);
+        Self::remember_deferral(inner, index, id, now, phase);
+    }
+
+    fn remember_deferral(inner: &Inner, index: &DispatchIndex, id: Uuid, now: u64, phase: String) {
+        let heads = index.heads(inner, now);
+        let detail = QueueWaitDetail {
+            view: Arc::new(QueueWaitView::new(inner, index, &heads, now)),
+            heads_ahead: scheduling::heads_ahead(inner, &heads, &inner.jobs[&id], now),
+            phase,
+            annotations: String::new(),
+        };
+        let history = &inner.queue_wait_history;
+        history.held_back.borrow_mut().insert(id);
+        history.last.borrow_mut().insert(id, detail);
     }
 
     pub(super) fn queue_wait_label_with(

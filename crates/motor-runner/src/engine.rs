@@ -6503,6 +6503,7 @@ impl Runner {
                         // Preserve return-budget order without idling unrelated CPUs:
                         // later plain jobs can start, but smaller returns cannot starve this head.
                         return_budget_blocked = true;
+                        self.remember_return_budget_wait(inner, &index, id, now);
                         continue;
                     }
                 }
