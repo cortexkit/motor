@@ -42,6 +42,12 @@ never runs as the service account.
 set, so setuid binaries and file capabilities give it nothing. Test:
 `isolated_job_runs_with_no_new_privileges`.
 
+2.5. In job VMs and on Boat, the package managers that install a project's
+JavaScript dependencies run as `motor-setup`. This account has no login and
+shares no group with the runner or with `motor-job`. A runner that is root
+refuses to start on a machine without it, so a new runner needs an image that
+has the account. See 3.6.1.
+
 ## 3. Filesystem
 
 ### Read-only source
@@ -229,13 +235,48 @@ is created. Tests: `isolated_job_resolves_localhost_to_loopback`,
 
 3.6. Only the shared Cargo registry and Git sources, toolchains and system files
 above are visible from the host. Package lifecycle scripts never run as the
-runner: before the job starts, the runner installs JavaScript dependencies from
-a checked-in lockfile without running their scripts, and prepares Cargo
-sources without running build scripts. A project's pnpmfile isn't run either;
+runner: before the job starts, JavaScript dependencies are installed from
+a checked-in lockfile without running their scripts, and Cargo sources are
+prepared without running build scripts. A project's pnpmfile isn't run either;
 if pnpm refuses the lockfile because of that, the job runs without the
 dependencies and a warning says why. Tests: `isolated_nested_javascript_jobs_resolve_offline_and_reuse_trusted_cache`
 (`crates/motor-runner/tests/it/javascript.rs`), and the tests in
 `crates/motor-runner/src/isolation/javascript_tests.rs`.
+
+3.6.1. A package manager reads files of the repository, and those can make it do
+more than install packages. In job VMs and on Boat it therefore runs in a unit
+of its own, as `motor-setup`:
+
+- It sees the checkout read-only, at the caller's path. It can write only to the
+  `node_modules` folders of the project, of its workspace members and of an
+  enclosing workspace that lists the project, and to this repository's own
+  package cache.
+- It doesn't see the runner's state, other checkouts, other package caches, the
+  Cargo home, `/run` or home folders. A lockfile that names a folder outside the
+  checkout finds nothing there, so the install fails and the job runs with the
+  usual warning.
+- It has no capabilities, can't gain any, and can't open a vsock connection. It
+  can reach package registries.
+- It gets only the environment variables that select dependencies or tell it how
+  to reach a registry.
+
+Afterwards the runner makes the installed files its own and removes `node_modules`
+folders that stayed empty. An install that leaves a file with a second name (a
+hard link), a pipe, a socket or a device fails with the usual warning.
+
+npm and pnpm make the target of every `bin` entry executable. For a package that
+is part of the checkout, the target is a file of the read-only checkout, so it
+keeps the mode that is committed. With npm, a command of such a package runs only
+if its file is committed as executable. pnpm starts it through a script and needs
+no executable file.
+
+A Linux runner that isn't root installs as its own account, without this unit.
+
+Tests: `crates/motor-runner/src/isolation/javascript_confined_tests.rs`,
+`crates/motor-runner/src/isolation/javascript_install_tests.rs`, and
+`confined_helper_gets_its_account_its_walls_and_only_named_variables`
+(`crates/motor-runner/src/sibling_snapshots/helper_tests.rs`). Those named
+`hosted_` need a job VM; the runner's README says how to run them.
 
 Cargo preparation starts with `cargo fetch --locked`. On Linux (the build
 server and job VMs), only a Cargo error saying the lockfile

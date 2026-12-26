@@ -104,6 +104,7 @@ fn mapped_job_binds_host_trees_at_caller_paths_and_never_names_h() {
             false,
             Some(&snapshots),
             &JavascriptTools::for_role(ToolchainRole::BuildServer),
+            &JavascriptInstaller::Own,
             None,
             false,
             None,

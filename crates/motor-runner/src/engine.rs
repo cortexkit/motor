@@ -151,6 +151,9 @@ pub struct Config {
     /// The job account's ids for Boat's PID namespace init and quota filter.
     #[cfg(target_os = "linux")]
     pub(crate) pid_init: Option<crate::isolation::pid_init::JobIdentity>,
+    /// The account that installs JavaScript packages for a runner that is root.
+    #[cfg(target_os = "linux")]
+    pub(crate) javascript_account: Option<crate::isolation::JavascriptAccount>,
     /// Root-private tenant channels instead of vsock, only when explicitly set.
     pub tenant_socket_dir: Option<PathBuf>,
     /// Local channels for an external host agent on a VM backend.
@@ -555,6 +558,8 @@ impl Config {
             boat_unset_environment: Vec::new(),
             #[cfg(target_os = "linux")]
             pid_init: None,
+            #[cfg(target_os = "linux")]
+            javascript_account: None,
             tenant_socket_dir: None,
             vm_tenant_channels: None,
             vm_tenant_host: None,
@@ -1865,6 +1870,14 @@ impl Runner {
                 config.boat_unset_environment = crate::systemd::provider_environment_names()?;
             }
             crate::isolation::validate_account()?;
+            if unsafe { libc::geteuid() } == 0 {
+                let account = crate::isolation::setup_account()?;
+                crate::isolation::let_setup_read_tools(
+                    &crate::isolation::JavascriptTools::for_config(&config),
+                    account,
+                )?;
+                config.javascript_account = Some(account);
+            }
             if config.boat_profile && !config.private_pids {
                 // Job units exec the installed runner as their PID namespace
                 // init; tests run from the build tree and never reach a unit.

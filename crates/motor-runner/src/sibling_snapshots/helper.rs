@@ -3,13 +3,20 @@
 //! the sibling's canonical path P instead of whatever checkout is on the host
 //! at P. These are the Cargo prefetch of a job's workspace, which resolves
 //! `../<sibling>` path dependencies, and the JavaScript install of a new
-//! snapshot, whose local dependencies may name P absolutely.
+//! snapshot, whose local dependencies may name P absolutely. The JavaScript
+//! install of a job's own checkout runs here too, for the walls below.
 //!
-//! Each helper runs with the runner's own identity: the unit's user and group
-//! are the daemon's effective uid and gid (`--uid`/`--gid`), the identity
-//! with which the in-place Cargo prefetch and JavaScript install run today,
-//! as plain children of the daemon. systemd gives the unit that user's
-//! supplementary groups from the account database. The mount namespace is
+//! The Cargo prefetch runs with the runner's own identity: the unit's user and
+//! group are the daemon's effective uid and gid (`--uid`/`--gid`), as for a
+//! plain child of the daemon. systemd gives the unit that user's
+//! supplementary groups from the account database.
+//!
+//! A JavaScript package manager reads files of the repository that can make it
+//! run code or copy folders. Where the runner is root, it therefore gets an
+//! account of its own and a [`Confinement`]: it can't read the runner's state,
+//! write to the checkout, signal the runner or gain a privilege.
+//!
+//! The mount namespace is
 //! the helper's own: the parent directory of every mounted path is replaced
 //! by an empty read-only tmpfs, and only the declared paths are bound into it, so
 //! the helper sees the same tree at P that a job will see and cannot read
@@ -86,11 +93,15 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Captured diagnostics are cut to this many bytes.
 const DIAGNOSTIC_BYTES: usize = 16 * 1024;
 
+/// How long a package manager may take to print its version.
+const VERSION_LIMIT: Duration = Duration::from_secs(60);
+
 /// What a helper unit runs. Each kind has its own configured time limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Helper {
     CargoPrefetch,
     JavascriptInstall,
+    JavascriptVersion,
 }
 
 impl Helper {
@@ -98,6 +109,7 @@ impl Helper {
         match self {
             Self::CargoPrefetch => "Cargo prefetch",
             Self::JavascriptInstall => "JavaScript install",
+            Self::JavascriptVersion => "JavaScript tool version",
         }
     }
 
@@ -105,7 +117,7 @@ impl Helper {
     pub(crate) fn setting(self) -> &'static str {
         match self {
             Self::CargoPrefetch => "--snapshot-prefetch-timeout-s",
-            Self::JavascriptInstall => "--snapshot-javascript-timeout-s",
+            Self::JavascriptInstall | Self::JavascriptVersion => "--snapshot-javascript-timeout-s",
         }
     }
 
@@ -114,9 +126,51 @@ impl Helper {
         match self {
             Self::CargoPrefetch => config.snapshot_prefetch_timeout,
             Self::JavascriptInstall => config.snapshot_javascript_timeout,
+            Self::JavascriptVersion => config.snapshot_javascript_timeout.min(VERSION_LIMIT),
         }
     }
 }
+
+/// The walls around a helper that works on files nobody has checked, such as a
+/// repository's lockfile. The helper may do anything the package manager could
+/// be talked into, so nothing here depends on what it runs.
+#[derive(Clone, Debug)]
+pub(crate) struct Confinement {
+    /// The account the helper runs as. It must not be the runner's: the same
+    /// user id may signal the runner and is let in by systemd's sockets.
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    /// Existing folders that the helper sees as empty, apart from what the
+    /// view binds or keeps below them.
+    pub(crate) hidden: Vec<PathBuf>,
+    /// Which of the daemon's environment variables the helper gets, besides
+    /// those that its command sets. The rest can hold credentials.
+    pub(crate) environment: Vec<OsString>,
+    /// Variables of the system manager to leave out. systemd gives every unit
+    /// the manager's environment, and a provider can keep tokens there.
+    pub(crate) unset_environment: Vec<String>,
+}
+
+/// What a confined unit may not do, whichever command it runs. `AF_VSOCK` is
+/// missing from the address families, because the server listens there.
+const CONFINED_PROPERTIES: [&str; 13] = [
+    "--property=NoNewPrivileges=yes",
+    "--property=CapabilityBoundingSet=",
+    "--property=RestrictSUIDSGID=yes",
+    "--property=RestrictNamespaces=yes",
+    "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+    // The address family can't be checked for 32-bit system calls.
+    "--property=SystemCallArchitectures=native",
+    "--property=ProtectSystem=strict",
+    "--property=ProtectKernelTunables=yes",
+    "--property=ProtectControlGroups=yes",
+    "--property=ProtectProc=invisible",
+    "--property=PrivateTmp=yes",
+    "--property=PrivateDevices=yes",
+    // PrivateDevices keeps the machine's own /dev/shm, which jobs' units and
+    // the runner use too.
+    "--property=TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=64m",
+];
 
 /// The mount namespace of one helper. Every bind destination's parent
 /// directory is hidden behind an empty read-only tmpfs, so the helper sees
@@ -128,6 +182,7 @@ pub(crate) struct View {
     /// Paths that stay visible at their own location even when a hidden
     /// directory covers them, with whether they stay writable.
     kept: Vec<(PathBuf, bool)>,
+    confinement: Option<Confinement>,
 }
 
 impl View {
@@ -191,6 +246,13 @@ impl View {
         self.read_write(source, destination)
     }
 
+    /// Runs the helper behind the walls of `confinement`. Then only what the
+    /// view binds is writable, and the runner's state directory isn't kept.
+    pub(crate) fn confined(mut self, confinement: Confinement) -> Self {
+        self.confinement = Some(confinement);
+        self
+    }
+
     /// Keeps `path` visible at its own location if a hidden directory covers
     /// it.
     pub(crate) fn keep(mut self, path: &Path, writable: bool) -> Self {
@@ -225,6 +287,11 @@ impl View {
                     });
                 nearest.unwrap_or(parent)
             })
+            .chain(
+                self.confinement
+                    .iter()
+                    .flat_map(|confinement| confinement.hidden.iter().cloned()),
+            )
             .collect();
         parents
             .iter()
@@ -269,6 +336,21 @@ impl View {
             })?;
         }
         Ok(())
+    }
+
+    /// The variables the helper gets from the environment file.
+    fn environment(&self, command: &Command) -> BTreeMap<OsString, OsString> {
+        let mut environment = environment(command);
+        if let Some(confinement) = &self.confinement {
+            let set: BTreeSet<&OsStr> = command
+                .get_envs()
+                .filter(|(_, value)| value.is_some())
+                .map(|(name, _)| name)
+                .chain(confinement.environment.iter().map(OsString::as_os_str))
+                .collect();
+            environment.retain(|name, _| set.contains(name.as_os_str()));
+        }
+        environment
     }
 
     fn bound(&self, path: &Path) -> bool {
@@ -501,6 +583,21 @@ pub(crate) fn run(
     run_via(config, helper, limit, command, view, || {
         TenantResolver::new(config)
     })
+    .map(|_| ())
+}
+
+/// Like [`run`], and returns what the command printed to its standard output,
+/// at most the last [`DIAGNOSTIC_BYTES`]. Meant for short answers.
+pub(crate) fn output(
+    config: &Config,
+    helper: Helper,
+    limit: Duration,
+    command: &Command,
+    view: &View,
+) -> io::Result<Vec<u8>> {
+    run_via(config, helper, limit, command, view, || {
+        TenantResolver::new(config)
+    })
 }
 
 /// Supply a real scratch attachment while retaining normal unit, account and
@@ -514,7 +611,7 @@ pub(crate) fn run_with_test_resolver(
     view: &View,
     resolver: TenantResolver,
 ) -> io::Result<()> {
-    run_via(config, helper, limit, command, view, move || resolver)
+    run_via(config, helper, limit, command, view, move || resolver).map(|_| ())
 }
 
 /// Cleanup failure is not a fetch failure: retrying could overlap a live helper.
@@ -550,13 +647,20 @@ fn run_via(
     command: &Command,
     view: &View,
     resolver: impl FnOnce() -> TenantResolver,
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
     let id = Uuid::now_v7();
     let unit = unit_name(&config.instance, id);
     let files = Files::new(config, id);
+    let files = if helper == Helper::JavascriptVersion {
+        // Only what the tool prints as its answer becomes part of cache keys,
+        // not a warning beside it.
+        files.with_separate_errors()
+    } else {
+        files
+    };
     let started = Instant::now();
     let observed = files
-        .create(command)
+        .create(&view.environment(command))
         .and_then(|()| arguments(config, &unit, limit, command, view, &files, resolver()))
         .and_then(|arguments| {
             view.prepare_mount_points(config)?;
@@ -570,6 +674,7 @@ fn run_via(
     // preparation ends the wait above but not the helper, whose processes
     // belong to systemd, so this must run after a stop too.
     let settled = crate::setup_control::cleanup(|| settle(config, &unit));
+    let printed = files.printed();
     let output = files.output();
     files.remove();
     let settled = settled.map_err(|error| {
@@ -597,7 +702,12 @@ fn run_via(
                     "snapshot helper succeeded, but systemd had to kill processes it left behind"
                 );
             }
-            Ok(())
+            printed.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("read the output of {} unit {unit}: {error}", helper.label()),
+                )
+            })
         }
         Verdict::TimedOut => Err(javascript_failure(
             helper,
@@ -624,7 +734,10 @@ fn run_via(
 
 fn javascript_failure(helper: Helper, error: io::Error) -> io::Error {
     #[cfg(target_os = "linux")]
-    if matches!(helper, Helper::JavascriptInstall) {
+    if matches!(
+        helper,
+        Helper::JavascriptInstall | Helper::JavascriptVersion
+    ) {
         return crate::isolation::javascript_install_failure(error);
     }
     let _ = helper;
@@ -692,10 +805,13 @@ pub(crate) fn stop_stale(config: &Config) -> io::Result<()> {
 
 /// A helper's private files under `<state>/snapshot-helpers`: its
 /// environment, and the file systemd appends its output to. Both belong to
-/// the daemon and are readable only by it.
+/// the daemon and are readable only by it. systemd opens the output file for a
+/// helper with another account, which then can only append to it.
 struct Files {
     environment: PathBuf,
     output: PathBuf,
+    /// A second file for standard error, when the two must stay apart.
+    errors: Option<PathBuf>,
 }
 
 impl Files {
@@ -704,7 +820,13 @@ impl Files {
         Self {
             environment: directory.join(format!("{id}.env")),
             output: directory.join(format!("{id}.log")),
+            errors: None,
         }
+    }
+
+    fn with_separate_errors(mut self) -> Self {
+        self.errors = Some(self.output.with_extension("errors"));
+        self
     }
 
     /// Whether either file is present, as from the moment the helper's unit
@@ -714,31 +836,39 @@ impl Files {
             || fs::symlink_metadata(&self.output).is_ok()
     }
 
-    fn create(&self, command: &Command) -> io::Result<()> {
+    fn create(&self, environment: &BTreeMap<OsString, OsString>) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
-        write_environment(&self.environment, command)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&self.output)?;
+        write_environment(&self.environment, environment)?;
+        for path in std::iter::once(&self.output).chain(&self.errors) {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+        }
         Ok(())
+    }
+
+    /// The end of what the helper printed to standard output.
+    fn printed(&self) -> io::Result<Vec<u8>> {
+        Self::tail(&self.output)
+    }
+
+    fn tail(path: &Path) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = fs::File::open(path)?;
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(
+            length.saturating_sub(DIAGNOSTIC_BYTES as u64),
+        ))?;
+        let mut bytes = Vec::new();
+        file.take(DIAGNOSTIC_BYTES as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 
     /// The end of the helper's output, as a suffix for an error message.
     fn output(&self) -> String {
-        use std::io::{Read, Seek, SeekFrom};
-        let read = || -> io::Result<Vec<u8>> {
-            let mut file = fs::File::open(&self.output)?;
-            let length = file.metadata()?.len();
-            file.seek(SeekFrom::Start(
-                length.saturating_sub(DIAGNOSTIC_BYTES as u64),
-            ))?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        match read() {
+        match Self::tail(self.errors.as_ref().unwrap_or(&self.output)) {
             Ok(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
                 format!("; output: {}", String::from_utf8_lossy(&bytes).trim())
             }
@@ -747,7 +877,10 @@ impl Files {
     }
 
     fn remove(&self) {
-        for path in [&self.environment, &self.output] {
+        for path in [&self.environment, &self.output]
+            .into_iter()
+            .chain(&self.errors)
+        {
             if let Err(error) = fs::remove_file(path) {
                 if error.kind() != io::ErrorKind::NotFound {
                     tracing::warn!(path = %path.display(), %error, "cannot remove snapshot helper file");
@@ -769,18 +902,18 @@ fn environment(command: &Command) -> BTreeMap<OsString, OsString> {
     environment
 }
 
-/// Writes the command's environment as a systemd environment file, private
+/// Writes `environment` as a systemd environment file, private
 /// to the daemon. Each value is double-quoted, which is literal in such a
 /// file except for the four characters escaped here. Variables whose name
 /// or value systemd cannot carry are left out, as systemd would drop them.
-fn write_environment(path: &Path, command: &Command) -> io::Result<()> {
+fn write_environment(path: &Path, environment: &BTreeMap<OsString, OsString>) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::other("helper environment has no directory"))?;
     fs::create_dir_all(directory)?;
     let mut text = String::new();
-    for (name, value) in environment(command) {
+    for (name, value) in environment {
         let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
             continue;
         };
@@ -864,19 +997,38 @@ fn arguments(
         .unwrap_or_default();
     // The program, the directories on PATH, the runner state (which holds
     // the helpers' caches and the Cargo prefetch's working directory) and
-    // the working directory must stay reachable inside the view.
-    let mut view = view.clone().keep(&config.state_dir(), true);
+    // the working directory must stay reachable inside the view. A confined
+    // helper gets its cache by a bind of its own and works in a bound folder
+    // or in /tmp, so it never sees the runner state.
+    let mut view = view.clone();
+    let confinement = view.confinement.clone();
+    if confinement.is_none() {
+        view = view.keep(&config.state_dir(), true);
+    } else if let Ok(resolver) = fs::canonicalize("/etc/resolv.conf") {
+        // Often a link into /run, which is hidden.
+        view = view.keep(&resolver, false);
+    }
     if let Some(parent) = program.parent() {
         view = view.keep(parent, false);
     }
     for directory in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
         view = view.keep(&directory, false);
     }
-    view = view.keep(directory, true);
-    let output = files
-        .output
-        .to_str()
-        .ok_or_else(|| io::Error::other("non-UTF-8 helper output path"))?;
+    if confinement.is_none() {
+        view = view.keep(directory, true);
+    }
+    let file = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("non-UTF-8 helper output path"))
+    };
+    let output = file(&files.output)?;
+    let errors = file(files.errors.as_ref().unwrap_or(&files.output))?;
+    // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+    let (uid, gid) = confinement.as_ref().map_or_else(
+        || unsafe { (libc::geteuid(), libc::getegid()) },
+        |confinement| (confinement.uid, confinement.gid),
+    );
     let mut arguments = vec![
         "--quiet".to_string(),
         "--service-type=exec".into(),
@@ -887,10 +1039,8 @@ fn arguments(
         // Arguments are passed as they are; nothing in them is a variable.
         "--expand-environment=no".into(),
         format!("--unit={unit}"),
-        // The daemon's own account. SAFETY: geteuid and getegid have no
-        // preconditions and cannot fail.
-        format!("--uid={}", unsafe { libc::geteuid() }),
-        format!("--gid={}", unsafe { libc::getegid() }),
+        format!("--uid={uid}"),
+        format!("--gid={gid}"),
         format!(
             "--property=WorkingDirectory={}",
             plain_path(&view.inside(directory))?
@@ -900,7 +1050,7 @@ fn arguments(
             plain_path(&files.environment)?
         ),
         format!("--property=StandardOutput=append:{output}"),
-        format!("--property=StandardError=append:{output}"),
+        format!("--property=StandardError=append:{errors}"),
         format!("--property=RuntimeMaxSec={}ms", limit.as_millis().max(1)),
         "--property=KillMode=control-group".into(),
         "--property=SendSIGKILL=yes".into(),
@@ -908,6 +1058,15 @@ fn arguments(
         "--property=UMask=0022".into(),
     ];
     arguments.extend(crate::systemd::JOB_MEMORY_PROPERTIES.map(str::to_owned));
+    if let Some(confinement) = &confinement {
+        arguments.extend(CONFINED_PROPERTIES.map(str::to_owned));
+        if !confinement.unset_environment.is_empty() {
+            arguments.push(format!(
+                "--property=UnsetEnvironment={}",
+                confinement.unset_environment.join(" ")
+            ));
+        }
+    }
     arguments.extend(view.properties(&config.caller_roots, &tenant_resolver)?);
     arguments.push("--".into());
     arguments.push(

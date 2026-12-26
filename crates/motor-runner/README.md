@@ -96,3 +96,19 @@ env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
   cargo test -p motor-runner --lib \
   isolation::tests::hosted_job_cannot_open_vsock -- --ignored --exact
 ```
+
+The tests of package installs as `motor-setup` also need a job VM: a runner that
+is root, the accounts of the image, systemd, the pinned package managers and a
+scratch folder on a disk that can copy files by sharing their blocks (reflinks).
+They need no network:
+
+```sh
+env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
+  cargo test -p motor-runner --lib \
+  isolation::tests::javascript_confined::hosted_ -- --ignored --nocapture
+```
+
+`motor-runner check-javascript-setup --tenant-vm --scratch <new folder>`, or with
+`--boat-profile` added on Boat, installs one fixture for each kind of lockfile. On
+a booted machine it uses `motor-setup` as well and says so in each line. During an
+image build, where systemd doesn't run, it says `directly`.

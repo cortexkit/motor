@@ -695,6 +695,7 @@ fn with_prepared_boat_sandbox(inspect: impl FnOnce(&Fixture, Sandbox)) {
                 false,
                 None,
                 &javascript,
+                &JavascriptInstaller::Own,
                 None,
                 false,
                 None,
@@ -1963,6 +1964,9 @@ fn isolated_job_uses_022_umask_and_creates_755_directories_under_loose_parent() 
 #[path = "javascript_tests.rs"]
 mod javascript_tests;
 
+#[path = "javascript_confined_tests.rs"]
+mod javascript_confined;
+
 #[path = "target_retention_tests.rs"]
 mod target_retention_tests;
 
@@ -3100,6 +3104,7 @@ fn isolated_tenant_prepare_reads_snapshot_lockfile_before_dissociating_checkout(
         true,
         None,
         &JavascriptTools::for_role(ToolchainRole::BuildServer),
+        &JavascriptInstaller::Own,
         None,
         true,
         None,

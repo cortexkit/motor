@@ -978,6 +978,7 @@ impl Backend for HostBackend {
                         config.tenant_vm,
                         snapshots.as_ref(),
                         &crate::isolation::JavascriptTools::for_config(config),
+                        &crate::isolation::JavascriptInstaller::for_config(config)?,
                         remote.as_ref(),
                         network,
                         config.cargo_home.as_deref(),

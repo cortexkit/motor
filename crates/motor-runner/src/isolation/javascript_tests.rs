@@ -435,7 +435,7 @@ fn isolated_prepare_runs_an_unlocked_js_workspace_with_a_warning() {
     restore_runner_access(&f.scratch).unwrap();
 }
 
-fn tracked_tree(workspace: &Path) -> String {
+pub(super) fn tracked_tree(workspace: &Path) -> String {
     checked(Command::new("git").arg("init").arg("-q").arg(workspace)).unwrap();
     checked(
         Command::new("git")
@@ -2597,7 +2597,11 @@ fn tenant_bun_is_mounted_where_jobs_look_for_it() {
 fn javascript_setup_check_installs_every_lockfile_kind_with_the_configured_tools() {
     let f = Fixture::new();
     let tools = installed_tools();
-    let report = check_javascript_setup(&tools, &f.scratch.join("check")).unwrap();
+    let check = |tools: &JavascriptTools, scratch: &str| {
+        let config = crate::Config::new(&*f.state, "check");
+        check_javascript_setup_with(config, tools, &f.scratch.join(scratch))
+    };
+    let report = check(&tools, "check").unwrap();
     for lockfile in [
         "bun/bun.lock",
         "npm/package-lock.json",
@@ -2605,14 +2609,16 @@ fn javascript_setup_check_installs_every_lockfile_kind_with_the_configured_tools
     ] {
         assert!(report.contains(lockfile), "{report}");
     }
+    // An image build has no service manager for a confined unit.
+    assert_eq!(report.matches("(directly)").count(), 3, "{report}");
     // The report names the configured Bun, not one found on PATH.
     let bun = tools.executable("bun");
     assert!(report.contains(&*bun.to_string_lossy()), "{report}");
     let empty = f.scratch.join("no-tools");
     fs::create_dir(&empty).unwrap();
-    let error = check_javascript_setup(
+    let error = check(
         &JavascriptTools::at(ToolchainRole::Tenant, &empty, &empty),
-        &f.scratch.join("second-check"),
+        "second-check",
     )
     .unwrap_err()
     .to_string();

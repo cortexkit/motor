@@ -32,7 +32,11 @@ pub(crate) mod cargo_sources;
 pub(crate) mod cross_compilers;
 mod host_inputs;
 mod hosts;
+mod javascript_install;
 mod javascript_tools;
+pub(crate) use javascript_install::{
+    let_setup_read_tools, setup_account, Account as JavascriptAccount, JavascriptInstaller,
+};
 #[cfg(test)]
 pub(crate) use javascript_tools::ToolchainRole;
 pub(crate) use javascript_tools::{JavascriptTools, JOB_BUN_DIR};
@@ -456,6 +460,7 @@ fn javascript_tracked_paths(workspace: &Path, tree: &str) -> io::Result<Vec<Path
     Ok(javascript_tracked_tree(workspace, tree)?.paths)
 }
 
+#[cfg(test)]
 fn prepare_javascript_dependencies(
     state: &Path,
     repository: &str,
@@ -463,15 +468,41 @@ fn prepare_javascript_dependencies(
     tree: &str,
     tools: &JavascriptTools,
 ) -> io::Result<JavascriptPreparation> {
-    let tracked = javascript_tracked_tree(workspace, tree)?;
+    prepare_checkout_javascript(
+        &JavascriptInstaller::Own,
+        state,
+        repository,
+        workspace.into(),
+        tree,
+        tools,
+    )
+}
+
+/// Installs the JavaScript dependencies of the checkout or sibling snapshot
+/// `job_tree`, whose tracked files are those of `tree`. A confined package
+/// manager sees the checkout at the path the caller knows, so local
+/// dependencies are resolved against that path, inside the checkout.
+fn prepare_checkout_javascript(
+    installer: &JavascriptInstaller<'_>,
+    state: &Path,
+    repository: &str,
+    job_tree: JobTree<'_>,
+    tree: &str,
+    tools: &JavascriptTools,
+) -> io::Result<JavascriptPreparation> {
+    let workspace = job_tree.host.as_path();
+    let mut tracked = javascript_tracked_tree(workspace, tree)?;
+    if !matches!(installer, JavascriptInstaller::Own) && workspace != job_tree.caller {
+        tracked.logical_root = Some(job_tree.caller.to_path_buf());
+    }
     prepare_javascript_advisory(
         workspace,
         repository,
         &tracked,
         tools,
         |install, command| {
-            cache_javascript_install(
-                state, repository, workspace, &tracked, install, command, tools,
+            cache_javascript_install_via(
+                installer, state, repository, job_tree, &tracked, install, command, tools,
             )
         },
     )
@@ -524,8 +555,32 @@ const JAVASCRIPT_SETUP_FIXTURE: &[(&str, &str, bool)] = &[
 /// lookup, version probes, manager cache environment and locked install that
 /// prepare a job's checkout. Only the install cache, which needs a reflink
 /// filesystem, is left out. Returns one line per install naming the tool that
-/// ran; any missing tool or failed install is an error naming it.
+/// ran and how; any missing tool or failed install is an error naming it.
+///
+/// A root process installs in the confined unit, as a runner does. An image
+/// build has no service manager that could start one, so there the tools run
+/// directly. That is no way around the walls for a job: this function installs
+/// Motor's own fixture and nothing else.
 pub(crate) fn check_javascript_setup(
+    config: &crate::engine::Config,
+    scratch: &Path,
+) -> io::Result<String> {
+    let mut config = config.clone();
+    let tools = JavascriptTools::for_config(&config);
+    if unsafe { libc::geteuid() } == 0 && Path::new("/run/systemd/system").is_dir() {
+        crate::privilege::run_helpers_directly_as_root()?;
+        let account = setup_account()?;
+        let_setup_read_tools(&tools, account)?;
+        config.javascript_account = Some(account);
+        // The fixture needs no network. A tenant VM without an attached tenant
+        // has no resolver, which would refuse the unit.
+        config.tenant_vm &= fs::metadata(crate::tenant::DNS_MARKER).is_ok();
+    }
+    check_javascript_setup_with(config, &tools, scratch)
+}
+
+fn check_javascript_setup_with(
+    mut config: crate::engine::Config,
     tools: &JavascriptTools,
     scratch: &Path,
 ) -> io::Result<String> {
@@ -536,6 +591,18 @@ pub(crate) fn check_javascript_setup(
             format!("create new check directory {}: {error}", scratch.display()),
         )
     })?;
+    let scratch = fs::canonicalize(scratch)?;
+    config.state_root = scratch.join("state");
+    let (installer, how) = match config.javascript_account {
+        Some(account) => (
+            JavascriptInstaller::Confined {
+                config: &config,
+                account,
+            },
+            "as motor-setup, confined",
+        ),
+        None => (JavascriptInstaller::Own, "directly"),
+    };
     let workspace = scratch.join("workspace");
     for (path, contents, executable) in JAVASCRIPT_SETUP_FIXTURE {
         let file = workspace.join(path);
@@ -557,11 +624,12 @@ pub(crate) fn check_javascript_setup(
     let caches = scratch.join("manager-caches");
     let mut report = Vec::new();
     prepare_javascript_with(&workspace, &tracked.paths, tools, |install, command| {
-        let (manager_version, _) = javascript_install_versions(command, install, tools)?;
+        let (manager_version, _) = installer.versions(command, install, tools)?;
         let manager = javascript_manager(install.lockfile);
         let cache = caches.join(manager);
-        fs::create_dir_all(cache.join("home"))?;
-        javascript_manager_cache_command(command, manager, &cache);
+        fs::create_dir_all(&cache)?;
+        let store = installer.prepare_store(&cache)?;
+        javascript_manager_cache_command(command, manager, &store);
         let directory = workspace.join(&install.directory);
         let lockfile = install.directory.join(install.lockfile);
         run_javascript_install_via(
@@ -569,7 +637,10 @@ pub(crate) fn check_javascript_setup(
             manager,
             &lockfile.to_string_lossy(),
             command,
-            checked,
+            |command| {
+                let tree = JobTree::from(workspace.as_path());
+                installer.install(tree, &tracked, install, command, &cache)
+            },
         )?;
         if !directory
             .join("node_modules/fixture-dep/index.js")
@@ -583,7 +654,7 @@ pub(crate) fn check_javascript_setup(
             return Err(io::Error::other("the fixture's preinstall script ran"));
         }
         report.push(format!(
-            "{}: {} {}",
+            "{}: {} {} ({how})",
             lockfile.display(),
             Path::new(command.get_program()).display(),
             String::from_utf8_lossy(&manager_version).trim()
@@ -612,40 +683,20 @@ pub(crate) fn prepare_snapshot_javascript(
     snapshot: &Path,
     tree: &str,
 ) -> io::Result<Vec<String>> {
-    use crate::sibling_snapshots::helper::{self, Helper, View};
-    let state = config.state_dir();
     let repository = path
         .to_str()
         .ok_or_else(|| io::Error::other("non-UTF-8 sibling path"))?;
-    let mut tracked = javascript_tracked_tree(snapshot, tree)?;
-    tracked.logical_root = Some(path.to_path_buf());
-    let view = View::javascript(snapshot, path);
-    let tools = JavascriptTools::for_config(config);
-    prepare_javascript_advisory(
-        snapshot,
+    let installer = match JavascriptInstaller::for_config(config)? {
+        JavascriptInstaller::Own => JavascriptInstaller::OwnUnit(config),
+        installer => installer,
+    };
+    prepare_checkout_javascript(
+        &installer,
+        &config.state_dir(),
         repository,
-        &tracked,
-        &tools,
-        |install, command| {
-            cache_javascript_install_via(
-                &state,
-                repository,
-                snapshot,
-                &tracked,
-                install,
-                command,
-                &tools,
-                |command| {
-                    helper::run(
-                        config,
-                        Helper::JavascriptInstall,
-                        Helper::JavascriptInstall.limit(config),
-                        command,
-                        &view,
-                    )
-                },
-            )
-        },
+        JobTree::new(snapshot, path),
+        tree,
+        &JavascriptTools::for_config(config),
     )
     .map(|prepared| prepared.warnings)
 }
@@ -1414,7 +1465,9 @@ fn javascript_manager_cache_key(
 ) -> String {
     workspace::name(
         &serde_json::to_string(&(
-            "motor-javascript-manager-v1",
+            // v1 folders belong to the runner's account, which can't hand them
+            // over safely. The disk clean-up removes them.
+            "motor-javascript-manager-v2",
             repository,
             manager,
             local_key,
@@ -1458,6 +1511,7 @@ fn javascript_manager_cache_command(command: &mut Command, manager: &str, cache:
     }
 }
 
+#[cfg(test)]
 fn cache_javascript_install(
     state: &Path,
     repository: &str,
@@ -1468,14 +1522,14 @@ fn cache_javascript_install(
     tools: &JavascriptTools,
 ) -> io::Result<()> {
     cache_javascript_install_via(
+        &JavascriptInstaller::Own,
         state,
         repository,
-        workspace,
+        workspace.into(),
         tracked,
         install,
         command,
         tools,
-        run_javascript_manager,
     )
 }
 
@@ -1503,21 +1557,21 @@ fn javascript_install_versions(
     Ok((manager_version, node_version))
 }
 
-/// Like `cache_javascript_install`, with `run` running the package manager
-/// when the cache has no entry, for example in a sibling snapshot helper
-/// unit.
+/// Restores the `node_modules` of `install` from the cache, or has `installer`
+/// run the package manager when the cache has no entry.
 #[allow(clippy::too_many_arguments)]
 fn cache_javascript_install_via(
+    installer: &JavascriptInstaller<'_>,
     state: &Path,
     repository: &str,
-    workspace: &Path,
+    job_tree: JobTree<'_>,
     tracked: &JavascriptTree,
     install: &JavascriptInstall,
     command: &mut Command,
     tools: &JavascriptTools,
-    run: impl FnOnce(&mut Command) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (manager_version, node_version) = javascript_install_versions(command, install, tools)?;
+    let workspace = job_tree.host.as_path();
+    let (manager_version, node_version) = installer.versions(command, install, tools)?;
     let key = javascript_cache_key(
         workspace,
         repository,
@@ -1556,17 +1610,18 @@ fn cache_javascript_install_via(
     let manager_lock = platform::javascript_cache_lock(state, &manager_key)?;
     manager_lock.lock_for_setup()?;
     let manager_cache = state.join("js-manager-caches").join(&manager_key);
-    fs::create_dir_all(manager_cache.join("home"))?;
+    fs::create_dir_all(&manager_cache)?;
+    let store = installer.prepare_store(&manager_cache)?;
     record_javascript_cache_owner(&manager_cache, repository)?;
     File::open(&manager_cache)?
         .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()))?;
-    javascript_manager_cache_command(command, manager, &manager_cache);
+    javascript_manager_cache_command(command, manager, &store);
     run_javascript_install_via(
         &workspace.join(&install.directory),
         javascript_manager(install.lockfile),
         &install.directory.join(install.lockfile).to_string_lossy(),
         command,
-        run,
+        |command| installer.install(job_tree, tracked, install, command, &manager_cache),
     )?;
     // A workspace install can also write node_modules inside member packages
     // (bun's isolated linker, pnpm, npm version conflicts), but a cache entry
@@ -1665,7 +1720,8 @@ fn remove_javascript_node_modules(
                     .tracked_node_modules
                     .contains(&directory.join("node_modules"))
                 {
-                    fs::remove_dir_all(&modules)?;
+                    let parent = crate::caller_path::owner::directory(&absolute)?;
+                    javascript_install::remove_tree(&parent, c"node_modules")?;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3104,6 +3160,7 @@ impl Sandbox {
             false,
             None,
             &JavascriptTools::for_role(ToolchainRole::BuildServer),
+            &JavascriptInstaller::Own,
             None,
             false,
             None,
@@ -3131,6 +3188,7 @@ impl Sandbox {
         tenant_vm: bool,
         snapshots: Option<&SnapshotSiblings<'_>>,
         javascript: &JavascriptTools,
+        installer: &JavascriptInstaller<'_>,
         remote: Option<&Transport>,
         network: bool,
         cargo_home: Option<&Path>,
@@ -3184,8 +3242,8 @@ impl Sandbox {
         // sibling's host path.
         let in_place_siblings = if snapshots.is_some() { &[] } else { siblings };
         // Offline jobs have no route to package registries. Resolve only from
-        // a checked-in lockfile while still trusted, and never run package
-        // lifecycle scripts as the daemon.
+        // a checked-in lockfile, and never run package lifecycle scripts. The
+        // package managers run as an account that reaches only the checkout.
         let mut prepared_javascript =
             crate::setup_log::phase("prepare javascript dependencies", || {
                 prepare_javascript_checkouts(
@@ -3194,7 +3252,14 @@ impl Sandbox {
                     tree,
                     in_place_siblings,
                     |checkout, repository, checkout_tree| {
-                        prepare_javascript_dependencies(
+                        // A sibling checkout is prepared only at its own path.
+                        let checkout = if checkout == workspace {
+                            job_tree
+                        } else {
+                            checkout.into()
+                        };
+                        prepare_checkout_javascript(
+                            installer,
                             state,
                             repository,
                             checkout,

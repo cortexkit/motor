@@ -258,6 +258,7 @@ fn identity_prepared_bind_list_case(enabled: bool) {
             config.tenant_vm,
             None,
             &JavascriptTools::for_config(&config),
+            &JavascriptInstaller::Own,
             None,
             false,
             None,

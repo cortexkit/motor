@@ -275,6 +275,125 @@ fn snapshot_helper_units_do_not_set_the_job_nofile_limit() {
         .any(|arg| arg.starts_with("--property=LimitNOFILE=")));
 }
 
+/// A confined helper runs as its own account and sees neither the runner's state
+/// nor the daemon's environment. Any other helper stays as it was.
+#[test]
+fn confined_helper_gets_its_account_its_walls_and_only_named_variables() {
+    let scratch = ScratchDir::new("confined-helper");
+    let launched: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let config = fake(
+        &scratch,
+        Arc::default(),
+        SUCCEEDED,
+        UNLOADED,
+        launched.clone(),
+    );
+    let checkout = scratch.join("source/project");
+    let modules = checkout.join("node_modules");
+    let store = config.state_dir().join("store");
+    let mut command = shell(&checkout);
+    command.env("PATH", "/usr/bin");
+    let view = View::default()
+        .read_only(&checkout, &checkout)
+        .read_write(&modules, &modules)
+        .read_write(&store, &store);
+    let plain = view.environment(&command);
+    assert!(plain.len() > 2, "the daemon passes its environment on");
+    let view = view.confined(Confinement {
+        uid: 4_000_001,
+        gid: 4_000_002,
+        hidden: vec![config.state_root.clone(), scratch.join("run")],
+        environment: vec!["LANG".into(), "HOME".into()],
+        unset_environment: vec!["PROVIDER_TOKEN".into(), "PROVIDER_ID".into()],
+    });
+    run(
+        &config,
+        Helper::JavascriptInstall,
+        Duration::from_secs(5),
+        &command,
+        &view,
+    )
+    .unwrap();
+    let launched = launched.lock().unwrap();
+    let arguments = &launched[0];
+    for expected in [
+        "--uid=4000001".to_owned(),
+        "--gid=4000002".into(),
+        "--property=NoNewPrivileges=yes".into(),
+        "--property=CapabilityBoundingSet=".into(),
+        "--property=ProtectSystem=strict".into(),
+        "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK".into(),
+        "--property=UnsetEnvironment=PROVIDER_TOKEN PROVIDER_ID".into(),
+        format!(
+            "--property=TemporaryFileSystem={}:ro",
+            scratch.join("run").display()
+        ),
+        format!(
+            "--property=TemporaryFileSystem={}:ro",
+            config.state_root.display()
+        ),
+        // Not the runner's state, which other helpers keep.
+        format!(
+            "--property=BindPaths={} {}",
+            bind(&modules, &modules).unwrap(),
+            bind(&store, &store).unwrap()
+        ),
+    ] {
+        assert!(
+            arguments.contains(&expected),
+            "{expected} missing from {arguments:?}"
+        );
+    }
+    // The command clears HOME, so naming it doesn't bring it back.
+    let environment = view.environment(&command);
+    let names: Vec<_> = environment
+        .keys()
+        .map(|name| name.to_str().unwrap())
+        .filter(|name| *name != "LANG")
+        .collect();
+    assert_eq!(names, ["MOTOR_HELPER_SET", "PATH"]);
+}
+
+/// A version becomes part of cache keys, so a warning beside it must not.
+#[test]
+fn a_version_helper_returns_only_standard_output() {
+    let scratch = ScratchDir::new("version-helper");
+    let mut config = fake(
+        &scratch,
+        Arc::default(),
+        SUCCEEDED,
+        UNLOADED,
+        Arc::default(),
+    );
+    config.snapshot_helper_launcher = Some(Arc::new(|arguments| {
+        for (property, text) in [("Output", "v1\n"), ("Error", "warning\n")] {
+            let path = arguments
+                .iter()
+                .find_map(|argument| {
+                    argument.strip_prefix(&format!("--property=Standard{property}=append:"))
+                })
+                .unwrap();
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()))
+                .unwrap();
+        }
+        Ok(output(0, ""))
+    }));
+    let version = super::output(
+        &config,
+        Helper::JavascriptVersion,
+        Duration::from_secs(5),
+        &shell(Path::new("/tmp")),
+        &View::default(),
+    )
+    .unwrap();
+    assert_eq!(version, b"v1\n");
+    let left = fs::read_dir(config.state_dir().join(ENVIRONMENT_DIRECTORY)).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
 #[test]
 fn snapshot_helper_names_match_only_their_own_instance() {
     let id = Uuid::now_v7();

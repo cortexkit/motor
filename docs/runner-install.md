@@ -194,7 +194,9 @@ It creates `motor-job`, `motor-cache` and `motor-setup` as system accounts with 
 `/usr/sbin/nologin`, if they do not exist, and prints their entries. It never
 changes an existing account. At startup the runner checks `motor-job` and
 refuses an unsafe one (for example root, the runner's own account, or an
-administrative account).
+administrative account). `motor-setup` is used only by a runner that is root, as
+in job VMs; a runner with an operator account installs JavaScript packages
+itself.
 See [job-isolation.md](job-isolation.md#2-accounts).
 
 ## 3. Install the tools jobs use

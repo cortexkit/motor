@@ -154,7 +154,7 @@ pub fn check_javascript_setup(
     config: &Config,
     scratch: &std::path::Path,
 ) -> std::io::Result<String> {
-    isolation::check_javascript_setup(&isolation::JavascriptTools::for_config(config), scratch)
+    isolation::check_javascript_setup(config, scratch)
 }
 /// Runs a cold-cache online fetch in the tenant's trusted snapshot helper.
 #[cfg(target_os = "linux")]
