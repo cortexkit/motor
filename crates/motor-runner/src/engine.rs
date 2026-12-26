@@ -1774,6 +1774,13 @@ struct Core {
 
 const REPLAY_PAGE_BYTES: u64 = 1024 * 1024;
 const REPLAY_PAGE_CHUNKS: usize = 64;
+/// How much of a job's output log one step copies into the retained output.
+/// Each step costs several syncs, however little it copies.
+const OUTPUT_LOG_READ_BYTES: u64 = 128 * 1024;
+/// The largest retained chunk made from a log read. Replacing paths can make the
+/// output longer than what was read, and a chunk must still fit one protocol
+/// frame once it is encoded, as a returned file's chunk does.
+const OUTPUT_LOG_CHUNK_BYTES: usize = RETURN_CHUNK_MAX_BYTES;
 
 struct MaintenanceTimings {
     started: std::time::Instant,
@@ -6194,20 +6201,24 @@ impl Runner {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn replay(&self, id: Uuid, from: u64) -> io::Result<Vec<Frame>> {
-        self.replay_for_peer(id, from, true)
+        Ok(self.replay_page(id, from, true)?.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn replay_legacy(&self, id: Uuid, from: u64) -> io::Result<Vec<Frame>> {
-        self.replay_for_peer(id, from, false)
+        Ok(self.replay_page(id, from, false)?.0)
     }
 
-    fn replay_for_peer(
+    /// One bounded page of a job's records from `from` on, and whether the
+    /// bound cut it short, so that the next page can be read at once.
+    pub(crate) fn replay_page(
         &self,
         id: Uuid,
         from: u64,
         supports_started: bool,
-    ) -> io::Result<Vec<Frame>> {
+    ) -> io::Result<(Vec<Frame>, bool)> {
         self.ensure_job_readable(id)?;
         let log = self.job_log(id);
         let job_directory = self.record_path(id).parent().unwrap().to_owned();
@@ -6220,6 +6231,7 @@ impl Runner {
             earliest,
             output_from,
             shift,
+            more,
             _lease,
         ) = loop {
             let mut inner = self.core.inner.lock().unwrap();
@@ -6332,6 +6344,7 @@ impl Runner {
                     earliest,
                     output_from,
                     shift,
+                    more,
                     lease,
                 );
             }
@@ -6340,7 +6353,7 @@ impl Runner {
                 job.terminal(Outcome::HistoryExpired, self.now());
                 let mut terminal = job.terminal.unwrap();
                 terminal.ran = None;
-                return Ok(vec![Frame::Terminal(terminal)]);
+                return Ok((vec![Frame::Terminal(terminal)], false));
             }
             drop(inner);
             let _write = log.lock_write();
@@ -6437,7 +6450,7 @@ impl Runner {
             crate::terminal_record::bound(&mut terminal)?;
             frames.push(Frame::Terminal(terminal));
         }
-        Ok(frames)
+        Ok((frames, more))
     }
     pub fn status(&self) -> StatusReply {
         let inner = self.core.inner.lock().unwrap();
@@ -9420,6 +9433,7 @@ impl Runner {
                 }
             }
             let mut output_unavailable = false;
+            let mut unread_output = false;
             if durable {
                 for (name, stream) in [
                     ("stdout", OutputStream::Stdout),
@@ -9430,12 +9444,13 @@ impl Runner {
                         let mut file = crate::filesystem::read_nofollow(&directory.join(name))?;
                         file.seek(SeekFrom::Start(offset))?;
                         let mut bytes = Vec::new();
-                        file.take(16384).read_to_end(&mut bytes)?;
+                        file.take(OUTPUT_LOG_READ_BYTES).read_to_end(&mut bytes)?;
                         Ok(bytes)
                     };
                     match read() {
                         Ok(bytes) if !bytes.is_empty() => {
                             self.output_at(id, stream, &bytes, Some(offset + bytes.len() as u64))?;
+                            unread_output |= bytes.len() as u64 == OUTPUT_LOG_READ_BYTES;
                             // Drain all remaining bytes before retaining a terminal.
                             continue;
                         }
@@ -9479,7 +9494,11 @@ impl Runner {
                     unit_exited,
                 );
             }
-            std::thread::park_timeout(Duration::from_millis(25));
+            // Pause only once the logs are read to their end. A waiting cancel
+            // still goes ahead of the next output commit.
+            if !unread_output {
+                std::thread::park_timeout(Duration::from_millis(25));
+            }
         }
     }
     fn finish_unobserved_unit(&self, id: Uuid, reason: &str, unit_exited: bool) -> io::Result<()> {
@@ -9812,7 +9831,12 @@ impl Runner {
         if let Some(end) = offset {
             matcher.cursor = end;
         }
-        let pages = matcher.push(&rewrites, bytes, eof, REPLAY_PAGE_BYTES as usize);
+        let page_bytes = if offset.is_some() {
+            OUTPUT_LOG_CHUNK_BYTES
+        } else {
+            REPLAY_PAGE_BYTES as usize
+        };
+        let pages = matcher.push(&rewrites, bytes, eof, page_bytes);
         let result = (|| {
             for page in pages {
                 let mut job = self

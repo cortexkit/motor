@@ -514,6 +514,36 @@ fn an_on_time_deadline_term_does_not_warn_on_a_late_hard_retry() {
     assert!(!logs.contains("runner deadline signal was late"));
 }
 
+/// A caller that reads slowly can take long to receive one page of output. Its
+/// cancel must stop the job before that page has gone out.
+#[tokio::test]
+async fn cancel_reaches_the_job_while_its_output_waits_for_a_slow_caller() {
+    let f = CancellationFixture::new();
+    let id = f.id;
+    fs::create_dir_all(f.runner.record_path(id).parent().unwrap()).unwrap();
+    for _ in 0..8 {
+        f.runner.output(id, OutputStream::Stdout, b"line").unwrap();
+    }
+    let (caller, mut control) = tokio::sync::mpsc::channel(8);
+    // Room for one frame, and nobody reads it.
+    let (tx, mut received) = tokio::sync::mpsc::channel(1);
+    let runner = f.runner.clone();
+    let stream = tokio::spawn(async move {
+        crate::server::attach(&runner, id, 0, true, &mut control, &tx, false).await
+    });
+    caller
+        .send(Frame::Cancel(CancelRequest::new(id)))
+        .await
+        .unwrap();
+    until(|| *f.events.lock().unwrap() == ["cancel"]).await;
+    // The rest of the page still arrives, in order.
+    for seq in 0..8 {
+        assert!(matches!(received.recv().await, Some(Frame::Output(output)) if output.seq == seq));
+    }
+    drop(caller);
+    stream.await.unwrap().unwrap();
+}
+
 /// A job printing faster than its output can be committed keeps its monitor
 /// taking the job log lock back to back, one commit after another. A cancel
 /// waiting for that lock must get it before the next output commit;

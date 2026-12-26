@@ -1406,7 +1406,7 @@ async fn cancel_job(
     Ok(())
 }
 
-async fn attach(
+pub(crate) async fn attach(
     runner: &Runner,
     id: Uuid,
     mut from: u64,
@@ -1417,17 +1417,12 @@ async fn attach(
 ) -> io::Result<()> {
     tracing::info!(job_id = %id, from_seq = from, supports_started = started, "runner job stream attached");
     let mut memory_deadline = None;
-    loop {
+    let mut caller_sends = true;
+    'pages: loop {
         let r = runner.clone();
-        let frames = tokio::task::spawn_blocking(move || {
-            if started {
-                r.replay(id, from)
-            } else {
-                r.replay_legacy(id, from)
-            }
-        })
-        .await
-        .map_err(io::Error::other)??;
+        let (frames, more) = tokio::task::spawn_blocking(move || r.replay_page(id, from, started))
+            .await
+            .map_err(io::Error::other)??;
         for frame in frames {
             let terminal = matches!(frame, Frame::Terminal(_));
             if terminal && tenant && runner.config().per_job {
@@ -1452,6 +1447,26 @@ async fn attach(
                     "runner terminal memory wait"
                 );
             }
+            // A page can take long to send to a slow caller. A cancel must not
+            // wait for that, so control frames go before each frame sent.
+            let room = loop {
+                tokio::select! {
+                    biased;
+                    control = next(rx), if caller_sends => match control {
+                        // The rest of this page still belongs to the caller.
+                        None => caller_sends = false,
+                        Some(control) => {
+                            if let Some(cursor) = stream_control(runner, id, control, tx, tenant).await? {
+                                from = cursor;
+                                continue 'pages;
+                            }
+                        }
+                    },
+                    room = tx.reserve() => break room.map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "channel closed")
+                    })?,
+                }
+            };
             match &frame {
                 Frame::Output(output) => from = output.seq + 1,
                 Frame::Started { seq, .. } => from = seq + 1,
@@ -1460,36 +1475,65 @@ async fn attach(
                 Frame::ReturnManifest(manifest) => from = manifest.seq + 1,
                 _ => {}
             }
-            send(tx, frame).await?;
+            room.send(frame);
             if terminal {
                 return Ok(());
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {},
-            frame = next(rx) => match frame {
+            biased;
+            control = next(rx) => match control {
                 None => return Ok(()),
-                Some(Frame::Cancel(_)) => {
-                    cancel_job(runner, id, tx, tenant).await?;
-                },
-                Some(Frame::Attach(request)) if tenant => from = request.from_seq,
-                Some(Frame::JobStatus { .. }) if tenant => {
-                    let status = locked(runner, move |r| r.job_status(id)).await?;
-                    send(tx, Frame::JobStatusReply(status)).await?;
-                },
-                Some(Frame::Withdraw { reason, spill, .. }) => {
-                    let outcome = locked(runner, move |r| r.withdraw_for(id, reason, spill)).await?;
-                    send(tx, Frame::WithdrawReply { outcome }).await?;
-                },
-                Some(other) => {
-                    // Name the frame's type, never its contents, so the
-                    // tenant's journal says which frame ended the stream.
-                    tracing::warn!(job_id = %id, frame = %frame_type(&other), "runner job stream refused frame");
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected attach frame"));
+                Some(control) => {
+                    if let Some(cursor) = stream_control(runner, id, control, tx, tenant).await? {
+                        from = cursor;
+                    }
                 }
-            }
+            },
+            // Records left over from a full page are ready now; new ones are
+            // looked for after a pause.
+            _ = async {
+                if !more {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => {},
         }
     }
+}
+
+/// Handle a frame the caller sent while its job's records are streamed.
+/// Returns the position to go on from when the caller asked for another one.
+async fn stream_control(
+    runner: &Runner,
+    id: Uuid,
+    frame: Frame,
+    tx: &mpsc::Sender<Frame>,
+    tenant: bool,
+) -> io::Result<Option<u64>> {
+    match frame {
+        Frame::Cancel(_) => {
+            cancel_job(runner, id, tx, tenant).await?;
+        }
+        Frame::Attach(request) if tenant => return Ok(Some(request.from_seq)),
+        Frame::JobStatus { .. } if tenant => {
+            let status = locked(runner, move |r| r.job_status(id)).await?;
+            send(tx, Frame::JobStatusReply(status)).await?;
+        }
+        Frame::Withdraw { reason, spill, .. } => {
+            let outcome = locked(runner, move |r| r.withdraw_for(id, reason, spill)).await?;
+            send(tx, Frame::WithdrawReply { outcome }).await?;
+        }
+        other => {
+            // Name the frame's type, never its contents, so the
+            // tenant's journal says which frame ended the stream.
+            tracing::warn!(job_id = %id, frame = %frame_type(&other), "runner job stream refused frame");
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected attach frame",
+            ));
+        }
+    }
+    Ok(None)
 }
 
 fn all_bundles(

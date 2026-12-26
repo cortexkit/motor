@@ -1905,6 +1905,45 @@ fn replay_pages_keep_inclusive_contiguous_cursors_and_defer_terminal() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_backlog_of_replay_pages_is_streamed_in_order_without_a_pause() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let id = Uuid::now_v7();
+    runner.cancel(id).unwrap();
+    let records = 3 * REPLAY_PAGE_CHUNKS + 1;
+    for sequence in 0..records {
+        runner
+            .output(id, OutputStream::Stdout, &[sequence as u8])
+            .unwrap();
+    }
+    let (_caller, mut control) = tokio::sync::mpsc::channel(8);
+    let (tx, mut received) = tokio::sync::mpsc::channel(1);
+    // The clock moves only when everything waits for a timer.
+    let started = tokio::time::Instant::now();
+    let stream = tokio::spawn({
+        let runner = runner.clone();
+        async move { crate::server::attach(&runner, id, 0, true, &mut control, &tx, false).await }
+    });
+    for sequence in 0..records {
+        let frame = received.recv().await.unwrap();
+        assert!(
+            matches!(&frame, Frame::Output(output)
+                if output.seq == sequence as u64 && output.bytes.0 == [sequence as u8]),
+            "{sequence}: {frame:?}"
+        );
+    }
+    assert!(matches!(received.recv().await, Some(Frame::Terminal(_))));
+    stream.await.unwrap().unwrap();
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "the stream paused although the next page was ready"
+    );
+}
+
 #[test]
 fn replay_leases_pin_only_the_page_during_eviction_and_keep_terminal_snapshot() {
     use std::os::unix::process::ExitStatusExt;
@@ -2444,6 +2483,118 @@ fn rewrite_durable_two_monitor_restarts_preserve_source_offsets() {
     let job: Job = read_json(&runner.record_path(id)).unwrap();
     assert_eq!(job.stdout_offset, stdout.len() as u64);
     assert_eq!(job.stderr_offset, stderr.len() as u64);
+}
+
+#[test]
+fn a_log_backlog_is_copied_in_large_steps_while_the_command_runs() {
+    use std::os::unix::process::ExitStatusExt;
+    let f = Fixture::new();
+    let steps = Arc::new(AtomicU64::new(0));
+    let backlog = 16;
+    let mut config = f.config();
+    config.manual_tick = true;
+    config.before_job_write = Some({
+        let steps = steps.clone();
+        Arc::new(move |path| {
+            if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("chunk-")
+            {
+                steps.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+    });
+    // The command is seen to end only after the whole backlog was copied, so
+    // every step happens while it runs.
+    config.systemd_command = Some({
+        let steps = steps.clone();
+        Arc::new(move |_| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: if steps.load(Ordering::SeqCst) < backlog {
+                    b"ActiveState=active\nSubState=running\n".to_vec()
+                } else {
+                    b"ActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=1\nExecMainStatus=0\n".to_vec()
+                },
+                stderr: Vec::new(),
+            })
+        })
+    });
+    let runner = Runner::open(config).unwrap();
+    let id = running_record(&f, &runner);
+    {
+        let mut inner = runner.core.inner.lock().unwrap();
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.process = Some(platform::ProcessIdentity {
+            pid: 0,
+            start: 0,
+            unit: Some(Uuid::now_v7()),
+        });
+        runner.save(job).unwrap();
+    }
+    let directory = runner
+        .core
+        .trees
+        .state
+        .join("sandboxes")
+        .join(id.to_string())
+        .join("output");
+    fs::create_dir_all(&directory).unwrap();
+    let stdout: Vec<u8> = (0..backlog * OUTPUT_LOG_READ_BYTES)
+        .map(|position| (position % 251) as u8)
+        .collect();
+    fs::write(directory.join("stdout"), &stdout).unwrap();
+    fs::write(directory.join("stderr"), b"").unwrap();
+    fs::write(directory.join("exit"), b"0\n").unwrap();
+    runner.follow_unit(id).unwrap();
+    assert_eq!(steps.load(Ordering::SeqCst), backlog);
+    let job: Job = read_json(&runner.record_path(id)).unwrap();
+    assert_eq!(job.stdout_offset, stdout.len() as u64);
+    assert!(rewritten_replay(&runner, id) == (stdout, Vec::new()));
+}
+
+#[test]
+fn a_chunk_from_the_log_fits_one_frame_however_much_paths_grow() {
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.manual_tick = true;
+    let runner = Runner::open(config).unwrap();
+    let id = synthetic_running(&f, &runner);
+    set_rewrite_rules(
+        &runner,
+        id,
+        vec![crate::output_rewrite::Rewrite {
+            fixed: "/w/x".into(),
+            caller: format!("/caller/{}", "z".repeat(100)),
+        }],
+    );
+    let log = "/w/x ".repeat(OUTPUT_LOG_READ_BYTES as usize / 5);
+    runner
+        .output_at(
+            id,
+            OutputStream::Stdout,
+            log.as_bytes(),
+            Some(log.len() as u64),
+        )
+        .unwrap();
+    let mut from = 0;
+    loop {
+        let (frames, more) = runner.replay_page(id, from, true).unwrap();
+        for frame in frames {
+            assert!(serde_json::to_vec(&frame).unwrap().len() < motor_protocol::MAX_FRAME_BYTES);
+            let Frame::Output(output) = frame else {
+                panic!("unexpected replay frame")
+            };
+            from = output.seq + 1;
+        }
+        if !more {
+            break;
+        }
+    }
+    assert!(from > 1);
 }
 
 #[test]
