@@ -2,19 +2,36 @@ use super::*;
 use crate::hosted_salt::tests::{motor as test_motor, storage as test_storage};
 
 #[tokio::test]
-async fn cloud_workspace_busy_reply_and_boat_offer_parse() {
-    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+async fn cloud_capacity_and_budget_replies_distinguish_waiting_from_refusal() {
+    let workspace: serde_json::Value = serde_json::from_str(include_str!(
         "../../../motor-lease/contracts/cloud/workspace-busy.json"
     ))
     .unwrap();
+    let budget: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/budget-reserved.json"
+    ))
+    .unwrap();
     let h = harness::Harness::new(harness::Behavior::CompleteRun).await;
-    let route = HostedJobState::new(&h.config());
+    // Use normal routing so that the client honors the broker's retry delay.
+    let route = HostedJobState {
+        fleet_routed: true,
+        ..HostedJobState::new(&h.config())
+    };
     let client = Client::new(route);
-    for (exchange, retry_after, expected) in [
-        ("lease_refused", "10", Error::WorkspaceBusy(10_000)),
-        ("lease_overflow", "", Error::Provisioning(5_000)),
+    for (vector, retry_after, expected) in [
+        (
+            &workspace["lease_refused"],
+            "10",
+            Error::WorkspaceBusy(10_000),
+        ),
+        (&workspace["lease_overflow"], "", Error::Provisioning(5_000)),
+        (
+            &budget["lease_time_reserved"],
+            "10",
+            Error::NoCapacity(10_000),
+        ),
+        (&budget["lease_used_up"], "", Error::Budget),
     ] {
-        let vector = &vectors[exchange];
         let reply = &vector["reply"];
         assert_eq!(
             reply["headers"]["Retry-After"].as_str().unwrap_or(""),
@@ -115,16 +132,23 @@ fn a_wait_for_the_accounts_own_limit_says_so() {
         Some("a free Linux server (the broker has no free capacity)")
     );
 
-    let reserved = hint(&serde_json::json!({
-        "error": "no_capacity", "reason": "budget_reserved"
-    }));
+    let budget: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../motor-lease/contracts/cloud/budget-reserved.json"
+    ))
+    .unwrap();
+    let temporary = &budget["lease_time_reserved"]["reply"];
+    assert_eq!(temporary["status"], 503);
+    let reserved = hint(&temporary["body"]);
     assert_eq!(
         reserved.special_wait().as_deref(),
         Some(
-            "waiting for a server; this account's other jobs have reserved the rest of its \
-             build budget; this one starts when they end"
+            "waiting for a server; other jobs on this account have reserved build time \
+             this job needs"
         )
     );
+    let exhausted = &budget["lease_used_up"]["reply"];
+    assert_eq!(exhausted["status"], 402);
+    assert_eq!(hint(&exhausted["body"]).special_wait(), None);
 
     let body = reply("lease_too_large");
     let too_large = |reason| {
@@ -1561,11 +1585,12 @@ async fn hosted_job_released_stops_reattaching_without_resubmitting() {
     assert_eq!(ssh.0.load(Ordering::SeqCst), 0);
 }
 
-// Remove requester_jwk wherever it appears: the unstated legacy body puts it
-// last, while stated-memory bodies append mem_mib after allow_spill.
-// Hashing is a broker operation; this projection is only used by contract tests.
+// Repeating a lease after an update or a key rotation must not change its
+// identity. This projection is only used to compare with the broker's hashes.
 pub(crate) fn canonical_lease_bytes(body: &motor_lease::LeaseRequest) -> String {
-    let wire = serde_json::to_string(body).unwrap();
+    let mut body = body.clone();
+    body.client = None;
+    let wire = serde_json::to_string(&body).unwrap();
     let requester = format!(
         ",\"requester_jwk\":{}",
         serde_json::to_string(&body.requester_jwk).unwrap()

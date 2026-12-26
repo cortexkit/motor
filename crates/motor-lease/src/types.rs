@@ -272,7 +272,7 @@ pub struct ClientInfo {
 
 impl ClientInfo {
     /// `None` if the broker would refuse it: the version has 1 to 64 printable ASCII
-    /// characters, and there are at most 32 words of 1 to 48 lower-case letters,
+    /// characters, and there are at most 32 distinct words of 1 to 48 lower-case letters,
     /// digits or underscores.
     pub fn new(version: String, can: Vec<String>) -> Option<Self> {
         let word = |word: &String| {
@@ -284,7 +284,10 @@ impl ClientInfo {
         let valid = (1..=64).contains(&version.len())
             && version.bytes().all(|b| (b' '..=b'~').contains(&b))
             && can.len() <= 32
-            && can.iter().all(word);
+            && can
+                .iter()
+                .enumerate()
+                .all(|(i, capability)| word(capability) && !can[..i].contains(capability));
         valid.then_some(Self { version, can })
     }
     pub fn version(&self) -> &str {
@@ -336,9 +339,10 @@ impl Serialize for LeaseRequest {
         body.serialize_field("placement_hint", &self.placement_hint)?;
         body.serialize_field("avoid_host", &self.avoid_host)?;
         body.serialize_field("timeout_s", &self.timeout_s)?;
-        // Keep the historical member order for unstated, unkeyed leases,
-        // including stored requests. New keyed leases use the wire order.
-        let legacy_order = self.mem_mib.is_none() && self.queue_key.is_none();
+        // Preserve the bytes of old stored requests. All requests with a
+        // client name use the broker's canonical order, even without a key.
+        let legacy_order =
+            self.mem_mib.is_none() && self.queue_key.is_none() && self.client.is_none();
         if !legacy_order {
             body.serialize_field("requester_jwk", &self.requester_jwk)?;
         }

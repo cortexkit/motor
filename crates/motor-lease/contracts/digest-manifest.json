@@ -3,16 +3,32 @@
     "canonical_repository": "cortexkit-cloud",
     "canonical_contract": "docs/runners-contract.md",
     "canonical_vectors": "test-vectors/runners/",
-    "revision": "e443dc513d8e693e53b18b705b06204243625630",
+    "revision": "297148a944697ef68840d0def11d4e7dc4db8294",
     "kind": "canonical"
   },
   "files": [
     {
       "path": "cloud/runners-contract.md",
-      "sha256": "85cea09d03d4c6b445f6a8421bedab8baff66a6155c35b2bba55c720eea33dd3",
+      "sha256": "2a1890b3e6d329ca8935e742302b8d1f979d0e026b31a5803364427277caa817",
       "source_repository": "cortexkit-cloud",
-      "source_commit": "fd9b783b4f943db64b2ac708bb7e9fbba3c29c5b",
+      "source_commit": "297148a944697ef68840d0def11d4e7dc4db8294",
       "source_path": "docs/runners-contract.md",
+      "canonical": true
+    },
+    {
+      "path": "cloud/budget-reserved.json",
+      "sha256": "2bc1dda61de4a8e8f3d23fe77f1aecffa4a4e351d6844c7833f9911f3884aa70",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "297148a944697ef68840d0def11d4e7dc4db8294",
+      "source_path": "test-vectors/runners/budget-reserved.json",
+      "canonical": true
+    },
+    {
+      "path": "cloud/client-member.json",
+      "sha256": "5086f01c9e0bc5aa708ef08be49004cbf235ec7c7c4d5f2d0ba568733bb86481",
+      "source_repository": "cortexkit-cloud",
+      "source_commit": "297148a944697ef68840d0def11d4e7dc4db8294",
+      "source_path": "test-vectors/runners/client-member.json",
       "canonical": true
     },
     {

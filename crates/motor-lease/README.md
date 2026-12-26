@@ -19,12 +19,13 @@ host can also call `Nonces::prune` explicitly.
 ## Contract fixtures
 
 The broker repository, `cortexkit-cloud`, owns `docs/runners-contract.md` and
-`test-vectors/runners/`. `contracts/cloud/` mirrors fifteen canonical files
-verbatim at commit `45c53beb`, including optional workspace-hash job tokens
+`test-vectors/runners/`. `contracts/cloud/` mirrors the canonical files
+verbatim, including optional workspace-hash job tokens
 (carried only on registered-host placements, never on Boat placements),
 the six-hour `long-lease.json` and
 same-reservation `replace-lease.json` exchanges. `bad-request.json` now refuses
-`timeout_s: 21601`; registered hosts accept up to 21600, while Boat keeps 7200.
+`timeout_s: 21601`; registered hosts accept up to 21600, while Boat's ceiling
+is configurable up to 7200.
 `contracts/digest-manifest.json` records source paths,
 revision and SHA-256 values. The digest test checks every file and inventory
 completeness. The conformance tests compare tokens, signing bytes, request bodies
@@ -78,6 +79,14 @@ limit itself is refused for good, 422 `no_host_fits` with the same reason.
 `no-credit.json` records an account that pays from its credit: without credit a
 new lease is HTTP 402 `{"error":"no_credit"}` and no `Retry-After`. Both files
 also record `GET /v1/tenant`.
+
+`budget-reserved.json` distinguishes time that other jobs have reserved
+(`503 no_capacity`, `reason: budget_reserved`) from time already used up
+(`402 budget_exhausted`). Only the former is a reason to wait.
+
+`client-member.json` records requests before and after a client upgrade. The
+optional `client` member comes last and does not change the booking identity.
+Its capability names must be distinct. A release request cannot carry it.
 
 `settled-reattach.json` records a reattach for a registered-host job that its
 host already settled by usage report: HTTP 200 with a `purpose: "attach"` token

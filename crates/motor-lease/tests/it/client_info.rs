@@ -14,7 +14,9 @@ fn a_client_has_a_short_version_and_a_few_plain_words() {
     let valid = client("0.1.0+01234567", &["queue_place", "x2"]).unwrap();
     assert_eq!(valid.version(), "0.1.0+01234567");
     assert_eq!(valid.can(), ["queue_place", "x2"]);
-    assert!(client(&"v".repeat(64), &["a"; 32]).is_some());
+    let words: Vec<_> = (0..33).map(|i| format!("word{i}")).collect();
+    let words: Vec<_> = words.iter().map(String::as_str).collect();
+    assert!(client(&"v".repeat(64), &words[..32]).is_some());
     assert!(client("1", &[&"a".repeat(48)]).is_some());
     for (version, can) in [
         ("", vec![]),
@@ -25,7 +27,8 @@ fn a_client_has_a_short_version_and_a_few_plain_words() {
         ("1", vec!["Upper"]),
         ("1", vec!["with-dash"]),
         ("1", vec![&*"a".repeat(49)]),
-        ("1", vec!["a"; 33]),
+        ("1", words),
+        ("1", vec!["one", "two", "one"]),
     ] {
         assert!(client(version, &can).is_none(), "{version:?} {can:?}");
         let body = json!({"version": version, "can": can});
@@ -36,6 +39,10 @@ fn a_client_has_a_short_version_and_a_few_plain_words() {
 #[test]
 fn requests_carry_the_client_last_and_only_if_there_is_one() {
     let mut lease = lease_request();
+    let legacy = serde_json::to_string(&lease).unwrap();
+    assert!(!legacy.contains("client"));
+    assert!(legacy.contains(r#""allow_spill":true,"requester_jwk":"#));
+    lease.queue_key = Some("build-1".into());
     let before = serde_json::to_string(&lease).unwrap();
     assert!(!before.contains("client"));
     lease.client = ClientInfo::new("0.1.0".into(), Vec::new());

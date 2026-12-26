@@ -63,6 +63,8 @@ fn cloud_final_files_match_their_manifest_digests() {
         serde_json::from_slice(&std::fs::read(root.join("digest-manifest.json")).unwrap()).unwrap();
     for path in [
         "cloud/runners-contract.md",
+        "cloud/budget-reserved.json",
+        "cloud/client-member.json",
         "cloud/account-limit.json",
         "cloud/no-credit.json",
         "cloud/queue-place.json",
@@ -121,7 +123,15 @@ fn cloud_policy_pins_and_historical_vectors_are_byte_identical() {
     for (path, digest) in [
         (
             "runners-contract.md",
-            "85cea09d03d4c6b445f6a8421bedab8baff66a6155c35b2bba55c720eea33dd3",
+            "2a1890b3e6d329ca8935e742302b8d1f979d0e026b31a5803364427277caa817",
+        ),
+        (
+            "budget-reserved.json",
+            "2bc1dda61de4a8e8f3d23fe77f1aecffa4a4e351d6844c7833f9911f3884aa70",
+        ),
+        (
+            "client-member.json",
+            "5086f01c9e0bc5aa708ef08be49004cbf235ec7c7c4d5f2d0ba568733bb86481",
         ),
         (
             "account-limit.json",

@@ -15,6 +15,28 @@ fn vector(name: &str) -> Value {
 }
 
 #[test]
+fn client_member_matches_the_recorded_requests_across_an_update() {
+    let v = vector("client-member.json");
+    let request = |name: &str| v[name]["request"]["body_bytes"].as_str().unwrap();
+    let mut broker = broker();
+    assert_eq!(
+        canonical_lease_hash(request("lease")),
+        canonical_lease_hash(request("lease_after_update"))
+    );
+    for name in ["lease", "lease_after_update"] {
+        let body: LeaseRequest = serde_json::from_str(request(name)).unwrap();
+        assert_eq!(serde_json::to_string(&body).unwrap(), request(name));
+        // Updating the client can change both its version and the features
+        // it supports without changing the booking.
+        assert_eq!(post(&mut broker, "/v1/leases", &body, NOW).status, 201);
+    }
+    let attach: ReattachRequest = serde_json::from_str(request("reattach")).unwrap();
+    assert_eq!(serde_json::to_string(&attach).unwrap(), request("reattach"));
+    assert!(serde_json::from_str::<LeaseRequest>(request("malformed")).is_err());
+    assert!(serde_json::from_str::<ReleaseRequest>(request("release_refused")).is_err());
+}
+
+#[test]
 fn boat_only_request_pins_canonical_bytes_and_strict_final_placement() {
     let vector = vector("boat-only-lease.json");
     let request: LeaseRequest =
@@ -431,10 +453,10 @@ fn cloud_guest_disk_pair_requires_both_keys_and_safe_ordered_integers() {
 }
 
 fn canonical_lease_hash(body_bytes: &str) -> String {
-    let body: LeaseRequest = serde_json::from_str(body_bytes).unwrap();
+    // Neither a client upgrade nor a rotated requester key changes the lease.
+    let mut body: LeaseRequest = serde_json::from_str(body_bytes).unwrap();
+    body.client = None;
     let wire = serde_json::to_string(&body).unwrap();
-    // Requester keys can rotate without changing a lease. The optional memory
-    // statement stays last in the hash, after removing the requester member.
     let requester = format!(
         ",\"requester_jwk\":{}",
         serde_json::to_string(&body.requester_jwk).unwrap()

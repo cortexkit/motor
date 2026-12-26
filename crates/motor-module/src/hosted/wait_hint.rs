@@ -107,9 +107,7 @@ impl AccountLimit {
                 used_mem_mib.div_ceil(1024),
             ),
             Self::BudgetReserved => {
-                "this account's other jobs have reserved the rest of its build budget; \
-                 this one starts when they end"
-                    .into()
+                "other jobs on this account have reserved build time this job needs".into()
             }
         }
     }

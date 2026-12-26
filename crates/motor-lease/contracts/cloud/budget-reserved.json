@@ -1,0 +1,106 @@
+{
+  "note": "TEST-ONLY bytes from the broker. An account has three CPU-hours. While its first build has two of them reserved, the second one, which asks for two as well, is refused for now. It is refused for good once all three are used up. Client Authorization is omitted.",
+  "clock_ms": 1792195200123,
+  "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "lease_reserved": {
+    "method": "POST",
+    "pathname": "/v1/leases",
+    "body": {
+      "job_id": "019e4567-89ab-7cde-8012-3456789abce1",
+      "vcpus": 2,
+      "platform": "linux-x64",
+      "net": true,
+      "workspace_key_hash": "1111111111111111111111111111111111111111111",
+      "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+      "placement_hint": null,
+      "avoid_host": null,
+      "timeout_s": 3600,
+      "requester_jwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+      },
+      "allow_spill": false,
+      "queue_key": "build-1"
+    },
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abce1\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"1111111111111111111111111111111111111111111\",\"repo_hash\":\"NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":3600,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"queue_key\":\"build-1\"}"
+  },
+  "lease_time_reserved": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abce2",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "2222222222222222222222222222222222222222222",
+        "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 3600,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": false,
+        "queue_key": "build-2"
+      },
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abce2\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"2222222222222222222222222222222222222222222\",\"repo_hash\":\"NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":3600,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"queue_key\":\"build-2\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "Retry-After": "10"
+      },
+      "body": {
+        "error": "no_capacity",
+        "reason": "budget_reserved"
+      },
+      "body_bytes": "{\"error\":\"no_capacity\",\"reason\":\"budget_reserved\"}"
+    }
+  },
+  "lease_used_up": {
+    "request": {
+      "method": "POST",
+      "pathname": "/v1/leases",
+      "body": {
+        "job_id": "019e4567-89ab-7cde-8012-3456789abce2",
+        "vcpus": 2,
+        "platform": "linux-x64",
+        "net": true,
+        "workspace_key_hash": "2222222222222222222222222222222222222222222",
+        "repo_hash": "NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s",
+        "placement_hint": null,
+        "avoid_host": null,
+        "timeout_s": 3600,
+        "requester_jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "allow_spill": false,
+        "queue_key": "build-2"
+      },
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body_bytes": "{\"job_id\":\"019e4567-89ab-7cde-8012-3456789abce2\",\"vcpus\":2,\"platform\":\"linux-x64\",\"net\":true,\"workspace_key_hash\":\"2222222222222222222222222222222222222222222\",\"repo_hash\":\"NeiECQvtr9GVEbh9Kx60zG7xhyEX_DXqg54lhT55W6s\",\"placement_hint\":null,\"avoid_host\":null,\"timeout_s\":3600,\"requester_jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\"},\"allow_spill\":false,\"queue_key\":\"build-2\"}"
+    },
+    "reply": {
+      "status": 402,
+      "headers": {},
+      "body": {
+        "error": "budget_exhausted"
+      },
+      "body_bytes": "{\"error\":\"budget_exhausted\"}"
+    }
+  }
+}
