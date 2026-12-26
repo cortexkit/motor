@@ -167,14 +167,25 @@ impl FinishedReplay {
     }
 }
 
+/// How the job ended, if that is known.
+fn known_ending(job: Option<&TerminalRecord>) -> Option<String> {
+    Some(match &job?.outcome {
+        Outcome::Exit { code } => format!("the job ended with exit code {code}"),
+        Outcome::WindowsExit { code } => format!("the job ended with exit code {code}"),
+        Outcome::Signal { signal } => format!("the job was ended by signal {signal}"),
+        Outcome::Cancelled => "the job was cancelled".into(),
+        _ => return None,
+    })
+}
+
+/// For a caller whose job has ended, but whose output nobody keeps any more.
+pub(super) fn output_gone(job: Option<&TerminalRecord>) -> Option<String> {
+    let ended = known_ending(job)?;
+    Some(format!("{ended}, but its output isn't kept any more"))
+}
+
 fn give_up(job: Option<&TerminalRecord>, cause: &str) -> io::Error {
-    let ended = match job.map(|terminal| &terminal.outcome) {
-        Some(Outcome::Exit { code }) => format!("the job ended with exit code {code}"),
-        Some(Outcome::WindowsExit { code }) => format!("the job ended with exit code {code}"),
-        Some(Outcome::Signal { signal }) => format!("the job was ended by signal {signal}"),
-        Some(Outcome::Cancelled) => "the job was cancelled".into(),
-        _ => "the job has ended".into(),
-    };
+    let ended = known_ending(job).unwrap_or_else(|| "the job has ended".into());
     io::Error::other(OutputUnavailable(format!(
         "{ended}, but its output can't be fetched now: {cause}. \
          The output may still be there; attach again later"

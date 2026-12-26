@@ -364,11 +364,10 @@ impl Motor {
     ) -> io::Result<()> {
         // Replay failure describes missing history, not a new execution outcome.
         // Keep the durable terminal so status still reports the real result.
-        super::emit(
-            tx,
-            StreamRecord::Terminal(TerminalRecord::new(id, Outcome::HistoryExpired, 0, 0, 0)),
-        )
-        .await
+        let ended = self.hosted_state(id).and_then(|state| state.terminal);
+        let mut expired = TerminalRecord::new(id, Outcome::HistoryExpired, 0, 0, 0);
+        expired.refusal_detail = super::finished_replay::output_gone(ended.as_ref());
+        super::emit(tx, StreamRecord::Terminal(expired)).await
     }
     #[cfg(test)]
     pub(super) fn hosted_result_snapshot_for_test(&self, id: Uuid) -> String {

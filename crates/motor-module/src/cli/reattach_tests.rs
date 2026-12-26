@@ -408,3 +408,23 @@ fn a_windows_exit_code_that_does_not_fit_is_named_in_hex() {
         assert_eq!(ended(code), (code as u8, String::new()));
     }
 }
+
+#[test]
+fn a_job_whose_output_is_gone_still_tells_how_it_ended() {
+    let mut terminal = TerminalRecord::new(Uuid::nil(), Outcome::HistoryExpired, 0, 0, 0);
+    let mut shown = || {
+        let mut err = Vec::new();
+        assert_eq!(settle(&terminal, &mut err), EXIT_UNKNOWN);
+        terminal.refusal_detail =
+            Some("the job ended with exit code 3, but its output isn't kept any more".into());
+        String::from_utf8(err).unwrap()
+    };
+    // From a ck-motor that doesn't say it, or doesn't know it.
+    assert!(shown().contains("outcome unknown"));
+    let known = shown();
+    assert!(
+        known.contains("ended with exit code 3, but its output"),
+        "{known}"
+    );
+    assert!(!known.contains("unknown"), "{known}");
+}

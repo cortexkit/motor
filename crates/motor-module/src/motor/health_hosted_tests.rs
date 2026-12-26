@@ -1238,7 +1238,9 @@ async fn assert_expired_replay(motor: &Motor, id: Uuid) {
     let mut caller = motor.attach(AttachRequest::new(id, 1)).unwrap();
     assert!(matches!(result_record(&mut caller).await,
         StreamRecord::Terminal(terminal) if terminal.outcome == Outcome::HistoryExpired
-            && terminal.last_seq().is_none()));
+            && terminal.last_seq().is_none()
+            && terminal.refusal_detail.as_deref()
+                == Some("the job ended with exit code 41, but its output isn't kept any more")));
     assert!(caller.records.recv().await.is_none());
     assert_eq!(
         motor.hosted_state(id).unwrap().terminal.unwrap().outcome,

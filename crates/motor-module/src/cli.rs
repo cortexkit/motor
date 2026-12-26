@@ -2002,6 +2002,10 @@ fn settle_named(terminal: &TerminalRecord, name: &str, err: &mut dyn Write) -> u
              is still running, but its command may have run in part or to the end; start it \
              again if repeating it does no harm"
         )),
+        (_, Outcome::HistoryExpired) if terminal.refusal_detail.is_some() => Some(format!(
+            "{} (job_id={id})",
+            terminal.refusal_detail.as_deref().unwrap_or_default()
+        )),
         (_, outcome) => Some(format!(
             "outcome unknown ({outcome:?}) for job_id={id}{}",
             cancel_any::who_cancelled(terminal)
