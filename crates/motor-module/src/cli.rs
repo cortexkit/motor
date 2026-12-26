@@ -995,6 +995,7 @@ async fn drive_run_with_secret_directory<C: ExecClient + ?Sized>(
             default_secret_directory,
             default_secret_file: None,
             initial_recovery: None,
+            cancel: false,
             attach_secret_path: None,
         },
         out,
@@ -1018,6 +1019,8 @@ struct Session {
     default_secret_directory: Option<PathBuf>,
     default_secret_file: Option<PathBuf>,
     initial_recovery: Option<reattach::Wait>,
+    /// Ctrl-C was pressed before the stream was there.
+    cancel: bool,
     attach_secret_path: Option<PathBuf>,
 }
 
@@ -1202,8 +1205,8 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
             Err(failure) => attach_failure(failure, "attach", err),
         };
     }
-    let attach = recovery.retry(|| client.attach(args.job_id, &found.secret), "attach", err);
-    let stream = match reattach::or_interrupted(interrupts, attach).await {
+    let attach = || client.attach(args.job_id, &found.secret);
+    let stream = match recovery.reach(attach, err, interrupts).await {
         None => return reattach::interrupted(args, err),
         Some(Ok(stream)) => stream,
         Some(Err(failure)) => return initial_reattach_failure(failure, args, &recovery, err),
@@ -1229,6 +1232,7 @@ async fn drive_attach_inner<C: ExecClient + ?Sized>(
             secret_for_attach: None,
             default_secret_directory: None,
             default_secret_file,
+            cancel: recovery.cancel,
             initial_recovery: recovery.announced.then_some(recovery),
             attach_secret_path: args.secret_file.clone(),
         },
@@ -1439,8 +1443,11 @@ async fn consume<C: ExecClient + ?Sized>(
     let mut received = false;
     let mut last_output_seq: Option<u64> = None;
     let mut recovery = session.initial_recovery.take();
-    let mut cancel_wanted = false;
+    let mut cancel_wanted = session.cancel;
     let mut cancel_sent = false;
+    if let Some(id) = job_id.filter(|_| cancel_wanted) {
+        cancel_sent = send_cancel(client, id, session.secret.as_deref(), name, err).await;
+    }
     let mut queue_display = QueueDisplay::new(name == "run" && client.offer_gate_spill());
     // Most jobs start within seconds, so status is first read after 5 s and
     // then every 2 s; a job that starts promptly costs no status reads.
@@ -2675,8 +2682,7 @@ pub async fn attach_main(args: &[String]) -> u8 {
                 .await
                 .map_err(reattach::daemon_connect_error)
         };
-        let connect = recovery.retry(connect, "attach", &mut err);
-        match reattach::or_interrupted(&mut interrupts, connect).await {
+        match recovery.reach(connect, &mut err, &mut interrupts).await {
             None => return reattach::interrupted(&args, &mut err),
             Some(Ok(consumer)) => SubcClient::with_consumer(&workspace, consumer),
             Some(Err(failure)) => {
@@ -4484,6 +4490,7 @@ mod hosted_cli_tests {
                     default_secret_directory: None,
                     default_secret_file: None,
                     initial_recovery: None,
+                    cancel: false,
                     attach_secret_path: None,
                 },
                 &mut out,
@@ -4559,6 +4566,7 @@ mod hosted_cli_tests {
                     default_secret_directory: None,
                     default_secret_file: None,
                     initial_recovery: None,
+                    cancel: false,
                     attach_secret_path: None,
                 },
                 &mut out,

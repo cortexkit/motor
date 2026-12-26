@@ -322,3 +322,70 @@ async fn output_out_of_reach_is_said_once_and_without_doubt_about_the_job() {
         assert!(!err.contains("may still be running"), "{err}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_just_before_ck_motor_answers_cancels_the_job() {
+    let scratch = cortexkit_test_support::ScratchDir::new("cli-interrupt-at-attach");
+    let id = Uuid::now_v7();
+    let (records, attach) = mpsc::unbounded_channel();
+    let ended = TerminalRecord::new(id, Outcome::Cancelled, 0, 0, 0);
+    let ended = serde_json::to_vec(&StreamRecord::Terminal(ended)).unwrap();
+    records.send(Ok(ended)).unwrap();
+    let client = Motor {
+        root: scratch.path().to_owned(),
+        attach: StdMutex::new(Some(attach)),
+        ..Motor::default()
+    };
+    let args = AttachArgs {
+        job_id: id,
+        secret_file: None,
+        status: false,
+    };
+    let (interrupt, mut interrupts) = mpsc::channel(1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut recovery = reattach::Wait::new();
+    interrupt.send(()).await.unwrap();
+    // The connection to the daemon takes a moment, and the job isn't attached yet.
+    let connected = recovery
+        .reach(
+            || async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(())
+            },
+            &mut err,
+            &mut interrupts,
+        )
+        .await;
+    assert!(matches!(connected, Some(Ok(()))));
+    let found = local_reattach_secret(id, None, "secret".as_bytes());
+    let code = drive_attach_inner(
+        &client,
+        &args,
+        found,
+        recovery,
+        &mut out,
+        &mut err,
+        &mut interrupts,
+    )
+    .await;
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(code, EXIT_CANCELLED, "{err}");
+    assert_eq!(client.cancelled.lock().unwrap().len(), 1);
+    assert!(!err.contains("unknown"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_interrupt_ends_an_attach_that_gets_no_answer() {
+    let (interrupt, mut interrupts) = mpsc::channel(2);
+    interrupt.send(()).await.unwrap();
+    interrupt.send(()).await.unwrap();
+    let mut err = Vec::new();
+    let reached = reattach::Wait::new()
+        .reach(
+            std::future::pending::<Result<(), SubmitError>>,
+            &mut err,
+            &mut interrupts,
+        )
+        .await;
+    assert!(reached.is_none());
+}

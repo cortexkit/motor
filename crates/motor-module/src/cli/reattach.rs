@@ -7,6 +7,9 @@ const ATTEMPT: Duration = Duration::from_secs(15);
 pub(super) struct Wait {
     pub(super) deadline: Instant,
     pub(super) announced: bool,
+    /// The person pressed Ctrl-C while ck-motor was about to answer, so the job is
+    /// to be cancelled as soon as it does.
+    pub(super) cancel: bool,
 }
 
 impl Wait {
@@ -14,7 +17,51 @@ impl Wait {
         Self {
             deadline: Instant::now() + WAIT,
             announced: false,
+            cancel: false,
         }
+    }
+
+    /// [`Self::retry`] for `ck motor attach`, which has taken over Ctrl-C. While
+    /// the first attempt is under way, ck-motor is probably there. Ctrl-C then
+    /// cancels the job once it has answered. If it is away, or at a second Ctrl-C,
+    /// the wait ends with `None`: no cancel can be sent, and the person may only
+    /// want the terminal back.
+    pub(super) async fn reach<T, F, Fut>(
+        &mut self,
+        mut call: F,
+        err: &mut dyn Write,
+        interrupts: &mut mpsc::Receiver<()>,
+    ) -> Option<Result<T, SubmitError>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, SubmitError>>,
+    {
+        {
+            let first = tokio::time::timeout(ATTEMPT, call());
+            let mut first = std::pin::pin!(first);
+            loop {
+                tokio::select! {
+                    result = &mut first => match result {
+                        Ok(Err(SubmitError::CapabilityUnavailable(_))) | Err(_) => break,
+                        Ok(result) => return Some(result),
+                    },
+                    Some(()) = interrupts.recv() => {
+                        if self.cancel {
+                            return None;
+                        }
+                        self.cancel = true;
+                        let _ = writeln!(
+                            err,
+                            "ck motor attach: cancelling as soon as ck-motor answers (interrupt again to stop waiting)"
+                        );
+                    }
+                }
+            }
+        }
+        if self.cancel {
+            return None;
+        }
+        or_interrupted(interrupts, self.retry(call, "attach", err)).await
     }
 
     pub(super) async fn retry<T, F, Fut>(
