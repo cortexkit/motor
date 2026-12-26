@@ -97,6 +97,9 @@ async fn a_fifth_build_takes_the_copy_that_becomes_free_first() {
     assert_eq!(bodies[2]["queue_key"], id.to_string());
     assert_eq!(bodies[2]["repo_hash"], bodies[0]["repo_hash"]);
     assert_eq!(motor.hosted_state(id).unwrap().workspace_slot, Some(3));
+    // The first booking never held a server, so there is nothing to release.
+    let requests = h.requests.lock().unwrap().clone();
+    assert!(!requests.iter().any(|path| path.ends_with("/release")));
     motor.close().await;
 }
 

@@ -2539,13 +2539,12 @@ impl Client {
                     if let Some(busy) = self.leaves_copy() {
                         // The broker booked nothing, so the job can ask for the
                         // other copy, with a new booking under its old queue key.
-                        // The old one is released all the same: a request whose
-                        // reply was lost may still have reached the broker.
+                        // The old one isn't released, because it never held a server.
                         self.rebook(
                             id,
                             &mut body,
                             storage,
-                            false,
+                            true,
                             Some(budget.saved()),
                             RebookCause::OtherCopy,
                         )?;
@@ -3015,7 +3014,7 @@ impl Client {
                         s.placement_attempts = s.placement_attempts.saturating_sub(1);
                     }
                 }
-                if matches!(cause, RebookCause::GivenUp) {
+                if matches!(cause, RebookCause::GivenUp | RebookCause::OtherCopy) {
                     // No server failed this job.
                     s.placement_attempts = s.placement_attempts.saturating_sub(1);
                 }
