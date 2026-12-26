@@ -1,5 +1,5 @@
 [Unit]
-Description=Motor microVM privilege and slot-lease helper
+Description=Motor job VM privilege helper
 After=local-fs.target motor-vm-storage-private.service
 Requires=motor-vm-storage-private.service
 RequiresMountsFor=/var/lib/motor-vm
@@ -11,22 +11,13 @@ Group=root
 ExecStart=/usr/local/libexec/motor-vm-helper --config /etc/motor-vm-helper.json
 Restart=on-failure
 RestartSec=1
-Delegate=yes
-DelegateSubgroup=helper
-# Tenant VMs run in this unit's cgroup. SIGTERM goes only to the helper, which
-# stops each running tenant cleanly (guest drain, sync and freeze, then the
-# VMM) and exits. systemd then SIGKILLs legacy slot VMs and any tenant recorded
-# as unclean. Cold-booted job VMs live in motorvm.slice and survive this stop.
+# SIGTERM goes only to the helper, not to a tool it is running. The helper
+# refuses new requests, waits for the ones that change a disk, a VM or an image,
+# and exits. Job VMs live in motorvm.slice and survive this stop.
 KillMode=mixed
-# The helper serves one request at a time. Shutdown may first wait for one
-# tenant's in-flight stop or suspend, whose host reply budget is 600 s. It then
-# cleanly stops the remaining tenant: prepare allows 400 s including relay,
-# drain, a dirty-page flush capped at 300 s, and freeze. Allow another 20 s for
-# Firecracker exit and helper cleanup. The 1020 s total covers that one-tenant
-# shutdown without systemd SIGKILLing a stop still in flight. Add 420 s for each
-# further running tenant. Past this bound, systemd SIGKILLs what remains and
-# the next tenant boot performs recovery.
-TimeoutStopSec=1020
+# The host waits at most 60 s for such a request. Work cut off after this bound
+# is finished or undone when the helper starts again.
+TimeoutStopSec=120
 UMask=0022
 LimitNOFILE=65536
 

@@ -22,7 +22,7 @@ use requests::job_request;
 
 pub(crate) struct Service {
     pub(crate) connections: Arc<crate::connections::ConnectionGate>,
-    // The service gate drains lifecycle work before tenant shutdown. Take it
+    // The service gate drains lifecycle work before the process exits. Take it
     // before the Helper or job lock; queued readers recheck stopping on entry.
     lifecycle: RwLock<()>,
     authority: Option<crate::cache_write::Authority>,
@@ -72,31 +72,29 @@ impl Service {
         jobs(op, peer)
     }
 
+    /// Refuses new requests, then waits for the ones that change a disk, a VM
+    /// or an image. No such work can resume while the returned guard is held.
     fn shutdown<'a, M: Machine>(
         &'a self,
         helper: &Mutex<Helper<M>>,
-    ) -> (
-        (RwLockWriteGuard<'a, ()>, crate::lock_order::Held),
-        Result<()>,
-    ) {
+    ) -> (RwLockWriteGuard<'a, ()>, crate::lock_order::Held) {
         self.connections.stop();
         let held = crate::lock_order::enter(crate::lock_order::Lock::G);
         let guard = self
             .lifecycle
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let result = crate::lock_order::mutex_recover(helper, crate::lock_order::Lock::H)
-            .machine
-            .shutdown();
-        // Return the guard even on failure: no lifecycle work may resume while
-        // the service is exiting, including after an unclean tenant stop.
-        ((guard, held), result)
+        drop(crate::lock_order::mutex_recover(
+            helper,
+            crate::lock_order::Lock::H,
+        ));
+        (guard, held)
     }
 }
 
 fn helper_lock<M: Machine>(helper: &Mutex<Helper<M>>) -> crate::lock_order::Guard<'_, Helper<M>> {
-    // Tenant and legacy state stays separate from job writers. Only image
-    // removal nests admission here to fence a generation against a new start.
+    // Job work never takes this lock. Only image removal nests admission here
+    // to fence a generation against a new start.
     crate::lock_order::mutex(helper, crate::lock_order::Lock::H)
 }
 pub fn peer(stream: &UnixStream) -> Result<Peer> {
@@ -125,15 +123,12 @@ pub fn peer(stream: &UnixStream) -> Result<Peer> {
 
 fn initialize_helper<M: crate::Machine>(
     machine: M,
-    count: usize,
     allowed: Vec<u32>,
     socket: &Path,
 ) -> Result<(Mutex<Helper<M>>, UnixListener)> {
-    // Qualification deliberately holds provision.lock while starting a helper.
-    // Startup must not acquire it; the helper mutex serializes online removal.
-    let helper = Mutex::new(Helper::new(machine, count, allowed)?);
+    let helper = Mutex::new(Helper::new(machine, allowed)?);
     // Cleanup and trust checks run before the socket is bound. An invalid
-    // uplink may still leave a fenced helper serving status, stop and removal.
+    // uplink may still leave a fenced helper serving status and stop.
     match std::fs::symlink_metadata(socket) {
         Ok(m) if m.file_type().is_socket() => std::fs::remove_file(socket)?,
         Ok(_) => return Err(Error("helper socket path is not a socket".into())),
@@ -144,14 +139,13 @@ fn initialize_helper<M: crate::Machine>(
 }
 
 pub fn serve(config: crate::config::Config) -> Result<()> {
-    let count = config.slots.len();
     let allowed = config.allowed_uids.clone();
     let socket_gid = config.socket_gid;
     let machine = LinuxMachine::new(config)?;
     let jobs = machine.jobs.clone();
     // Before any thread exists, so every thread inherits the blocked mask.
     let signals = crate::signals::StopSignals::block()?;
-    let (helper, listener) = initialize_helper(machine, count, allowed, Path::new(SOCKET))?;
+    let (helper, listener) = initialize_helper(machine, allowed, Path::new(SOCKET))?;
     let helper = Arc::new(helper);
     let service = Arc::new(Service::new(&helper_lock(&helper)));
     let path = c"/run/motor-vm-helper.sock";
@@ -166,11 +160,6 @@ pub fn serve(config: crate::config::Config) -> Result<()> {
             authority.maintain();
         });
     }
-    let maintenance = helper.clone();
-    std::thread::spawn(move || loop {
-        std::thread::park_timeout(Duration::from_millis(100));
-        helper_lock(&maintenance).maintain();
-    });
     // Reconcile is complete. Detection takes only published views, and each
     // collector waits on its own writer so slow teardown cannot stall a scan.
     jobs.start_exit_watcher();
@@ -181,27 +170,24 @@ pub fn serve(config: crate::config::Config) -> Result<()> {
             eprintln!("job tombstone pruning failed: {error}");
         }
     });
-    // Removed tenants' quarantined data is deleted here once it is old
-    // enough. Only removal writes that folder, so this needs no helper lock
-    // and a long deletion never holds up tenant operations.
+    // Data of accounts removed by an older version is deleted here once it is
+    // old enough. This needs no helper lock, so a long deletion holds up no
+    // request.
     std::thread::spawn(|| loop {
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if let Err(e) = crate::removal::purge(&crate::removal::Paths::live(), now_s) {
-            eprintln!("removed-tenant purge failed: {e}");
+        if let Err(e) = crate::removal::purge(Path::new(super::BUILD_ROOT), now_s) {
+            eprintln!("removed-account purge failed: {e}");
         }
         std::thread::sleep(Duration::from_secs(3600));
     });
     let stopping = helper.clone();
     let stop_service = service.clone();
     std::thread::spawn(move || {
-        // A tenant that did not stop cleanly is already recorded as unclean,
-        // so its next start runs the guest's recovery check. Exit 0 either
-        // way: the stop was requested, and a failed unit would make
-        // `provision.py switch-image`, which needs both services inactive,
-        // refuse until the failure is reset by hand.
+        // Exit 0 either way: the stop was requested, and job VMs keep running
+        // in their own slice.
         let signal = match signals.wait() {
             Ok(signal) => signal,
             Err(e) => {
@@ -209,11 +195,8 @@ pub fn serve(config: crate::config::Config) -> Result<()> {
                 std::process::exit(0);
             }
         };
-        let (_guard, result) = stop_service.shutdown(&stopping);
-        match result {
-            Ok(()) => eprintln!("motor-vm-helper: stopped after signal {signal}"),
-            Err(e) => eprintln!("motor-vm-helper: clean stop after signal {signal}: {e}"),
-        }
+        let _guard = stop_service.shutdown(&stopping);
+        eprintln!("motor-vm-helper: stopped after signal {signal}");
         std::process::exit(0);
     });
     for connection in listener.incoming() {
@@ -234,11 +217,7 @@ pub fn serve(config: crate::config::Config) -> Result<()> {
                 id,
                 stream,
             );
-            // Remove authorization under the connection gate alone before
-            // waiting for the Helper lock to dirty legacy leases. A slow tenant
-            // must not retain a disconnected peer.
             service.connections.disconnect(id);
-            helper_lock(&helper).dirty_leases(id);
             if let Err(e) = result {
                 eprintln!("helper connection: {e}");
             }
@@ -302,7 +281,6 @@ pub(crate) fn connection_loop<M: crate::Machine>(
                     },
                     Request::RemoveJobImages { generation } => {
                         let response = helper_lock(helper).handle_authorized(
-                            id,
                             peer,
                             Request::RemoveJobImages {
                                 generation: generation.clone(),
@@ -323,7 +301,7 @@ pub(crate) fn connection_loop<M: crate::Machine>(
                         generation,
                         account,
                     },
-                    request => return helper_lock(helper).handle_authorized(id, peer, request),
+                    request => return helper_lock(helper).handle_authorized(peer, request),
                 };
                 op.validate()?;
                 super::images::handle(op)
@@ -390,7 +368,7 @@ pub fn load_config(path: &Path) -> Result<crate::config::Config> {
     let config: crate::config::Config =
         serde_json::from_reader(BufReader::new(file)).map_err(|e| Error(e.to_string()))?;
     config.validate_resources()?;
-    config.warn_deprecated_slot_fields();
+    config.warn_deprecated_fields();
     Ok(config)
 }
 

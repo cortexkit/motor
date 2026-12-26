@@ -111,11 +111,11 @@ fn stage(
             .open(path.join("workspace.img"))?;
         fs::reflink(source, &disk)?;
         disk.sync_all()?;
-        tenant::durable_write(
+        vmm::durable_write(
             &path.join("fork.json"),
             &serde_json::to_vec(forked).map_err(|e| Error(e.to_string()))?,
         )?;
-        tenant::durable_write(
+        vmm::durable_write(
             &path.join("registry.json"),
             &serde_json::to_vec(&Workspace {
                 workspace_key_hash: binding(&request.account, job::WorkspaceRole::Job, grant),

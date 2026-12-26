@@ -13,7 +13,8 @@ pub(super) mod counter_tests;
 #[cfg(test)]
 mod locking_tests;
 
-/// Network identity shared by tenant registrations and durable job allocations.
+/// Network identity of a durable job allocation, or of a VM that an older
+/// version registered.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Tap {
     pub tap_index: u8,
@@ -26,21 +27,15 @@ impl Tap {
     }
 }
 
-impl From<&crate::tenant::Registry> for Tap {
-    fn from(registry: &crate::tenant::Registry) -> Self {
-        Self {
-            tap_index: registry.tap_index,
-            uid: 400000 + u32::from(registry.tap_index),
-        }
+#[cfg(test)]
+fn test_tap(tap_index: u8) -> Tap {
+    Tap {
+        tap_index,
+        uid: 400000 + u32::from(tap_index),
     }
 }
 
-#[cfg(test)]
-fn test_tap(name: &str) -> Tap {
-    Tap::from(&crate::tenant::tests::registry(name))
-}
-
-pub(super) fn validate_uplink(config: &crate::config::Config) -> Result<()> {
+fn validate_uplink(config: &crate::config::Config) -> Result<()> {
     config.validate_network()?;
     use std::os::unix::fs::MetadataExt;
     let path = std::path::Path::new("/etc/motor-network.json");
@@ -132,51 +127,7 @@ fn run(args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-pub fn ensure(r: &Tap, uid: u32) -> Result<()> {
-    let tap = r.tap();
-    let exists = Command::new("/usr/sbin/ip")
-        .args(["link", "show", "dev", &tap])
-        .output()?
-        .status
-        .success();
-    if !exists {
-        run(&[
-            "tuntap",
-            "add",
-            "dev",
-            &tap,
-            "mode",
-            "tap",
-            "user",
-            &uid.to_string(),
-        ])?;
-    }
-    run(&[
-        "address",
-        "replace",
-        &format!("10.200.{}.1/30", r.tap_index),
-        "dev",
-        &tap,
-    ])?;
-    run(&["link", "set", "dev", &tap, "up"])?;
-    // IPv6 has no guest identity or egress contract and is blocked independently
-    // of the guest firewall. Never leave an automatically configured link-local.
-    std::fs::write(format!("/proc/sys/net/ipv6/conf/{tap}/disable_ipv6"), "1")?;
-    std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
-    Ok(())
-}
-
-/// The registries left once `removed` is gone. Tap indices are unique across
-/// registries, so the tap identifies the removed tenant.
-#[cfg(test)]
-fn without(registries: Vec<Tap>, removed: &Tap) -> Vec<Tap> {
-    registries
-        .into_iter()
-        .filter(|r| r.tap_index != removed.tap_index)
-        .collect()
-}
-
-/// Delete only the persistent TAP created for this tenant's reserved uid.
+/// Delete only the persistent TAP created for its allocation's own uid.
 /// Names alone are not ownership: a foreign interface may occupy the spelling.
 pub fn remove_tap(r: &Tap) -> Result<()> {
     remove_tap_with(
@@ -547,21 +498,6 @@ impl NetworkReadiness {
     }
 }
 
-pub fn install(
-    registries: &[crate::tenant::Registry],
-    config: &crate::config::Config,
-) -> Result<()> {
-    install_startup(registries, config)?.require_ready()
-}
-
-pub(super) fn fence(registries: &[crate::tenant::Registry]) -> Result<()> {
-    with_job_taps(
-        lock::acquire,
-        super::job::network_allocations,
-        |allocations| fence_allocations(registries, allocations),
-    )
-}
-
 // Read durable allocations only while holding the render lock. Otherwise a
 // render waiting behind a TAP release could restore the released TAP's rules.
 fn with_job_taps<T>(
@@ -571,30 +507,6 @@ fn with_job_taps<T>(
 ) -> Result<T> {
     let _lock = acquire()?;
     render(list())
-}
-
-fn fence_allocations(
-    registries: &[crate::tenant::Registry],
-    allocations: Result<Vec<Tap>>,
-) -> Result<()> {
-    let mut registries: Vec<_> = registries.iter().map(Tap::from).collect();
-    if let Ok(taps) = &allocations {
-        registries.extend(taps);
-    }
-    let tables = nft_json(&["-j", "list", "tables"])?;
-    let existing = nft_table(&tables, "motor_tenant")?;
-    fence_tenant_gates(&registries, existing.as_ref(), apply)?;
-    // Host policy may be corrupt or unreadable. Never let its inspection
-    // prevent the independent tenant deny from reaching the kernel first.
-    let motor_net = nft_table(&tables, "motor_net")?;
-    let revoke = motor_net_members(motor_net.as_ref(), &std::collections::BTreeSet::new())?;
-    if !revoke.is_empty() {
-        apply(&revoke)?;
-    }
-    // Unreadable job records must not prevent the tenant gates above
-    // from being closed. Report the error only after containment.
-    allocations?;
-    Ok(())
 }
 
 fn fence_tenant_gates(
@@ -638,7 +550,7 @@ fn fence_tenant_gates(
     apply(&gate_prelude(&taps, existing, &taps)?)
 }
 
-pub(super) fn fence_policy(
+fn fence_policy(
     registries: &[Tap],
     existing: Option<&serde_json::Value>,
     motor_net: Option<&serde_json::Value>,
@@ -650,14 +562,6 @@ pub(super) fn fence_policy(
         apply(&text)?;
     }
     Ok(())
-}
-
-pub(crate) fn install_startup(
-    registries: &[crate::tenant::Registry],
-    config: &crate::config::Config,
-) -> Result<NetworkReadiness> {
-    let tenants: Vec<_> = registries.iter().map(Tap::from).collect();
-    install_taps(&tenants, config)
 }
 
 pub(super) fn validate_taps(taps: &[Tap]) -> Result<()> {
@@ -673,15 +577,8 @@ pub(super) fn validate_taps(taps: &[Tap]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn install_taps(
-    tenants: &[Tap],
-    config: &crate::config::Config,
-) -> Result<NetworkReadiness> {
-    install_registered_taps(|| Ok(tenants.to_vec()), config)
-}
-
-/// Installs policy for the tenants `tenants` lists and every job allocation,
-/// both read after taking the network lock.
+/// Installs policy for the registrations `tenants` lists and every job
+/// allocation, both read after taking the network lock.
 pub(super) fn install_registered_taps(
     tenants: impl FnOnce() -> Result<Vec<Tap>>,
     config: &crate::config::Config,
@@ -778,16 +675,8 @@ impl NetworkAccess for NetworkCommands<'_> {
     }
 }
 
-/// Cleanup uses only tenant-owned names/comments, never a current uplink.
-pub fn remove(registry: &crate::tenant::Registry) -> Result<()> {
-    remove_allocated(&Tap::from(registry))
-}
-
-pub(super) fn remove_allocated(registry: &Tap) -> Result<()> {
-    let lock = lock::acquire()?;
-    remove_allocated_locked(registry, &lock)
-}
-
+/// Cleanup uses only names and comments this helper owns, never a current
+/// uplink.
 pub(super) fn remove_allocated_locked(registry: &Tap, _lock: &lock::Guard) -> Result<()> {
     remove_with(&mut NetworkCommands { config: None }, registry)
 }
@@ -1115,12 +1004,6 @@ fn apply(transaction: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn egress_bytes(registry: &Tap) -> Result<u64> {
-    let counter = format!("tenant_{}_egress", registry.tap());
-    let value = nft_json(&["-j", "list", "counter", "inet", "motor_tenant", &counter])?;
-    forward_bytes(&value, &registry.tap())
-}
-
 pub(super) fn optional_egress_bytes(registry: &Tap) -> Result<Option<u64>> {
     // Listing counters succeeds even when a policy reload removed our table.
     // A missing counter or a timed-out read is unmeasured, never zero.
@@ -1298,7 +1181,7 @@ mod tests {
 
     #[test]
     fn tap_deletion_requires_kind_persistence_and_reserved_owner_not_just_name() {
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let owned = serde_json::json!({"ifname":"mtap1", "linkinfo":{"info_kind":"tun", "info_data":{"type":"tap","persist":true,"user":400001}}});
         let mut deleted = Vec::new();
         remove_tap_with(
@@ -1333,9 +1216,9 @@ mod tests {
     #[test]
     fn explicit_uplink_preserves_the_original_enp6s0_nft_and_nat_bytes() {
         // Captured from the policy renderer before the uplink became configurable,
-        // for one tenant on TAP 1. The fixture is not generated by this test.
+        // for one VM on TAP 1. The fixture is not generated by this test.
         let expected = include_str!("../../fixtures/tenant-enp6s0.nft");
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let closed = std::collections::BTreeSet::new();
         assert_eq!(
             policy_rules("enp6s0", std::slice::from_ref(&registry), None, &closed).unwrap(),
@@ -1391,9 +1274,8 @@ mod tests {
     }
     #[test]
     fn hosted_firewall_drops_before_return_traffic_and_snats_each_subnet() {
-        let r = test_tap("a");
-        let mut second = test_tap("b");
-        second.tap_index = 2;
+        let r = test_tap(1);
+        let second = test_tap(2);
         let text = rules(&[r, second], None).unwrap();
         for name in [
             "tenant_host",
@@ -1491,9 +1373,8 @@ mod tests {
 
     #[test]
     fn tenant_a_counter_keeps_increasing_across_tenant_b_enable_disable_and_helper_reconcile() {
-        let a = test_tap("a");
-        let mut b = test_tap("b");
-        b.tap_index = 2;
+        let a = test_tap(1);
+        let b = test_tap(2);
         let mut nft = NftObjects::default();
         nft.apply(&rules(std::slice::from_ref(&a), None).unwrap());
         nft.traffic("mtap1", 100);
@@ -1521,18 +1402,13 @@ mod tests {
 
     #[test]
     fn removing_a_tenant_drops_only_its_firewall_objects_and_keeps_other_counters() {
-        let a = test_tap("a");
-        let mut b = test_tap("b");
-        b.tap_index = 2;
+        let a = test_tap(1);
+        let b = test_tap(2);
         let mut nft = NftObjects::default();
         nft.apply(&rules(&[a, b], None).unwrap());
         nft.traffic("mtap1", 40);
         nft.traffic("mtap2", 90);
-        let remaining = without(vec![a, b], &b);
-        assert_eq!(
-            remaining.iter().map(|r| r.tap_index).collect::<Vec<_>>(),
-            [1]
-        );
+        let remaining = [a];
         nft.apply(&rules(&remaining, Some(&nft.snapshot())).unwrap());
         for suffix in ["input", "forward", "nat"] {
             assert!(!nft.chains.contains(&format!("tenant_mtap2_{suffix}")));
@@ -1545,7 +1421,7 @@ mod tests {
 
     #[test]
     fn incomplete_live_objects_are_fenced_instead_of_resetting_the_counter() {
-        let a = test_tap("a");
+        let a = test_tap(1);
         let existing = serde_json::json!({"nftables":[{"counter":{"family":"inet","table":"motor_tenant","name":"tenant_mtap1_egress","bytes":123}}]});
         assert!(rules(&[a], Some(&existing)).is_err());
         assert!(managed_tap(
@@ -1713,7 +1589,7 @@ mod cleanup_tests {
     fn removal_with_missing_uplink_deletes_owned_resources_only() {
         let mut host = Host::missing_uplink();
         assert!(host.validate_uplink().is_err());
-        remove_with(&mut host, &test_tap("a")).unwrap();
+        remove_with(&mut host, &test_tap(1)).unwrap();
         assert_eq!(
             host.chains,
             ["input", "forward", "nat"]
@@ -1737,7 +1613,7 @@ mod cleanup_tests {
         let mut host = Host::missing_uplink();
         host.chains.remove("tenant_mtap1_nat");
         host.counters.remove("tenant_mtap1_egress");
-        remove_with(&mut host, &test_tap("a")).unwrap();
+        remove_with(&mut host, &test_tap(1)).unwrap();
         assert_eq!(host.grants, [2].into());
         assert_eq!(host.taps, ["mtap2".into()].into());
         assert!(!host
@@ -1751,7 +1627,7 @@ mod cleanup_tests {
         let mut host = Host::missing_uplink();
         host.uplink_exists = true;
         host.malformed = true;
-        assert!(remove_with(&mut host, &test_tap("a")).is_err());
+        assert!(remove_with(&mut host, &test_tap(1)).is_err());
         assert!(host.fenced());
         assert_eq!(host.taps, ["mtap1".into(), "mtap2".into()].into());
         assert_eq!(host.grants, [1, 2].into());
@@ -1788,9 +1664,8 @@ pub(super) mod reconciliation_tests {
     pub(in crate::linux) fn fenced_startup(
         config: &crate::config::Config,
     ) -> Result<NetworkReadiness> {
-        let first = test_tap("a");
-        let mut second = test_tap("b");
-        second.tap_index = 2;
+        let first = test_tap(1);
+        let second = test_tap(2);
         let net = serde_json::from_str(include_str!(
             "../../../../script/runner/test-fixtures/nft-motor-net-v2-added-set.json"
         ))
@@ -1845,7 +1720,7 @@ pub(super) mod reconciliation_tests {
             let mut validations = 0;
             let result = reconcile_policy(
                 "enp6s0",
-                &[test_tap("a")],
+                &[test_tap(1)],
                 Some(&existing),
                 Some(&net),
                 ReconcileIo {
@@ -1892,7 +1767,7 @@ pub(super) mod reconciliation_tests {
     }
     #[test]
     fn uplink_disappearing_before_final_open_keeps_existing_tenant_fenced() {
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let mut writes = Vec::<String>::new();
         let mut validations = 0;
         let result = reconcile_policy(
@@ -1928,7 +1803,7 @@ pub(super) mod reconciliation_tests {
 
     #[test]
     fn invalid_uplink_still_installs_the_fail_closed_prelude() {
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let mut writes = Vec::<String>::new();
         let result = reconcile_policy(
             "eno1",
@@ -1954,9 +1829,8 @@ pub(super) mod reconciliation_tests {
     }
     #[test]
     fn healthy_reconcile_preserves_ready_gate_and_closes_only_new_gate() {
-        let first = test_tap("a");
-        let mut second = test_tap("b");
-        second.tap_index = 2;
+        let first = test_tap(1);
+        let second = test_tap(2);
         let mut writes = Vec::<String>::new();
         reconcile_policy(
             "eno1",
@@ -1983,7 +1857,7 @@ pub(super) mod reconciliation_tests {
     }
     #[test]
     fn ufw_failure_keeps_new_tenant_gate_closed_and_returns_unready() {
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let writes = std::cell::RefCell::new(Vec::<String>::new());
         let error = reconcile_policy(
             "enp6s0",
@@ -2014,7 +1888,7 @@ pub(super) mod reconciliation_tests {
     }
     #[test]
     fn guarded_policy_precedes_ufw_and_only_success_releases_the_tenant_gate() {
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let writes = std::cell::RefCell::new(Vec::<String>::new());
         reconcile_policy(
             "enp6s0",
@@ -2049,7 +1923,7 @@ mod ufw_failure_fence_tests {
     use super::*;
     #[test]
     fn ufw_failure_revokes_previously_ready_tenant_egress_before_returning_error() {
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let mut writes = Vec::<String>::new();
         let state = ufw::State {
             owned: [1].into(),
@@ -2125,7 +1999,7 @@ mod legacy_migration_tests {
             "../../../../script/runner/test-fixtures/nft-motor-tenant-v1-capture.json"
         ))
         .unwrap();
-        let registry = test_tap("a");
+        let registry = test_tap(1);
         let text = policy_rules(
             "enp6s0",
             &[registry],

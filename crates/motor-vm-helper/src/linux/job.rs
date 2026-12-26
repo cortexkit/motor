@@ -1,5 +1,5 @@
-//! Cold boots use ordinary guest RAM, not the legacy userfaultfd snapshot pool.
-use super::{cache, cgroup, fs, process, tenant};
+//! Job VMs cold-boot with ordinary guest RAM.
+use super::{cache, cgroup, fs, process, vmm};
 use crate::lock_order::{Lock, Mutex};
 use crate::{
     config::{Config, JobVms},
@@ -297,7 +297,7 @@ impl LinuxJobs {
     }
     fn write_record(&self, record: &Record) -> Result<()> {
         crate::lock_order::assert_held(Lock::J);
-        tenant::durable_write(
+        vmm::durable_write(
             &self
                 .records_path
                 .join(format!("{}.json", record.start.job_id)),
@@ -558,7 +558,7 @@ impl LinuxJobs {
             .recursive(true)
             .mode(0o700)
             .create(&self.records_path)?;
-        tenant::durable_write(
+        vmm::durable_write(
             &path,
             &serde_json::to_vec(&json!({ "job_id": id })).map_err(|e| Error(e.to_string()))?,
         )
@@ -931,7 +931,7 @@ impl LinuxJobs {
                 }
                 #[cfg(test)]
                 self.exit_checkpoint(ExitStep::RelayConnect)?;
-                let stream = tenant::connect_job_relay(&self.root(&id), view.record.uid, port)?;
+                let stream = vmm::connect_job_relay(&self.root(&id), view.record.uid, port)?;
                 #[cfg(test)]
                 self.exit_checkpoint(ExitStep::RelayConnected)?;
                 // A successful handshake is not proof the job is still running.
@@ -1045,7 +1045,7 @@ impl LinuxJobs {
     }
 
     fn allocate_uid(&self, settings: &JobVms) -> Result<u32> {
-        // Uids are separate from tenant VMMs, legacy slots, and host accounts.
+        // Uids are separate from host accounts.
         // Never reuse one while its previous jail still owns disk resources.
         for uid in settings.uid_base..settings.uid_base + settings.uid_count {
             if self.records().values().any(|r| !r.released && r.uid == uid) {
@@ -1099,7 +1099,7 @@ impl LinuxJobs {
         }
         if !registry.role.permits(start.kind) {
             return Ok(Response::new(Reply::StartRefused {
-                case: crate::tenant::StartRefusalCase::WorkspaceRole,
+                case: job::StartRefusalCase::WorkspaceRole,
                 message: "workspace disk role does not permit requested VM kind".into(),
             }));
         }
@@ -1208,16 +1208,16 @@ impl LinuxJobs {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
             fs::chown(&File::open(&root)?, uid)?;
             for (file, name, readonly) in &inputs {
-                tenant::bind(file, &root.join(name), *readonly)?;
+                vmm::bind(file, &root.join(name), *readonly)?;
             }
             fs::chown(&disk, uid)?;
-            tenant::bind(&disk, &root.join("workspace.img"), false)?;
+            vmm::bind(&disk, &root.join("workspace.img"), false)?;
             if nonce.is_some() {
                 let image = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(boundary.join(cache::IMAGE))?;
-                tenant::bind(&image, &root.join(cache::IMAGE), true)?;
+                vmm::bind(&image, &root.join(cache::IMAGE), true)?;
             }
             let procs = OpenOptions::new()
                 .write(true)
@@ -1261,7 +1261,7 @@ impl LinuxJobs {
 
     fn boot_api_requests(&self, root: &Path, requests: Vec<(&str, Value)>) -> Result<()> {
         for (path, body) in requests {
-            tenant::api(root, "PUT", path, &body)?;
+            vmm::api(root, "PUT", path, &body)?;
             // Tests can delay completion of InstanceStart after the real API
             // call, while launch still owns the job's Booting state.
             #[cfg(test)]
@@ -1273,7 +1273,7 @@ impl LinuxJobs {
     }
 
     fn prepare_network(&self, id: &str, tap: Tap) -> Result<()> {
-        // The installer reads tenant registries and durable job allocations
+        // The installer reads older registrations and durable job allocations
         // after taking the network lock; lists read before that lock, such as
         // the ones start used for admission, could be stale by now.
         self.network.install()?;
@@ -1337,11 +1337,11 @@ impl LinuxJobs {
                 }
                 eprintln!("job {id} VMM stopped by the helper");
             }
-            tenant::wait_empty(&group)?;
+            vmm::wait_empty(&group)?;
         }
         self.collect_exit_locked(state, NetworkLock::Wait)?;
         let mut record = state.record.clone();
-        tenant::cleanup_boundary(&self.boundary(id))?;
+        vmm::cleanup_boundary(&self.boundary(id))?;
         let disk_path = self
             .workspaces
             .join(&record.start.workspace_disk_id)
@@ -1627,19 +1627,7 @@ fn set_job_oom_score(pid: u32, host_score: i32, helper_score: i32) -> Result<()>
 }
 
 // These arguments are deliberately not secret: job code can read /proc/cmdline.
-// Disk policy matches tenant provisioning; the parity test pins its constants.
 fn runner_args(
-    start: &Start,
-    disk_bytes: u64,
-    remote_cache: bool,
-    fixed_paths: Option<(&str, &[String])>,
-) -> Result<String> {
-    let text = build_runner_args(start, disk_bytes, remote_cache, fixed_paths)?;
-    crate::tenant::activation::validate_runner_args(&text)?;
-    Ok(text)
-}
-
-fn build_runner_args(
     start: &Start,
     disk_bytes: u64,
     remote_cache: bool,
@@ -1713,9 +1701,7 @@ fn worst_case_fixed_path_boot_command_line(
     // boot. Reserve the largest representable disk in that case.
     let workspace_bytes = settings.workspace_disk_max_bytes.unwrap_or(u64::MAX - 511);
     let nonce = "0".repeat(REMOTE_CACHE_DRIVE_NONCE_BYTES * 2);
-    // Measure before the runner's separate argument-size check, so even very
-    // long lists report the account and the actual boot-line budget overrun.
-    let text = build_runner_args(&start, workspace_bytes, true, Some((account, roots)))?;
+    let text = runner_args(&start, workspace_bytes, true, Some((account, roots)))?;
     let line = build_boot_command_line(&start, Some(&nonce), &text)?;
     Ok(format!("{line}{JOB_CACHE_WRITE_BOOT_SUFFIX}"))
 }

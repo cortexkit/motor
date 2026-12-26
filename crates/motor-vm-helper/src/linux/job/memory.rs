@@ -176,7 +176,7 @@ fn api_socket(root: &Path, uid: u32, deadline: std::time::Instant) -> Result<Uni
     // A non-blocking connect is refused at once when the listener's backlog is
     // full, where a blocking one would wait until the VMM accepted.
     let stream =
-        tenant::connect_job_socket(Path::new(&format!("/proc/self/fd/{}", socket.as_raw_fd())))?;
+        vmm::connect_job_socket(Path::new(&format!("/proc/self/fd/{}", socket.as_raw_fd())))?;
     let left = remaining(deadline)?;
     stream.set_read_timeout(Some(left))?;
     stream.set_write_timeout(Some(left))?;

@@ -327,20 +327,22 @@ while True:
     let id = "egress-test";
     job_link(id);
     let mut guest = Node::guest(id);
-    let before = tenant_network::egress_bytes(&Tap {
+    let before = tenant_network::optional_egress_bytes(&Tap {
         tap_index: 17,
         uid: 500000,
     })
+    .unwrap()
     .unwrap();
     remote.send("serve");
     assert_eq!(remote.line(), "bound");
     guest.send("send 8.8.4.2 public");
     assert_eq!(guest.line(), "public-reply");
     assert_eq!(remote.line(), "replied");
-    let after = tenant_network::egress_bytes(&Tap {
+    let after = tenant_network::optional_egress_bytes(&Tap {
         tap_index: 17,
         uid: 500000,
     })
+    .unwrap()
     .unwrap();
     assert_eq!(
         after - before,

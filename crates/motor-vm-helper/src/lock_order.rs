@@ -1,14 +1,14 @@
 //! Debug-only lock ordering catches inversions before they can deadlock.
 use std::marker::PhantomData;
 
-// G drains job lifecycle requests before shutdown; H protects tenant/legacy
-// Helper state. Acquire those before reservation admission A, job writer J,
+// G drains job lifecycle requests before shutdown; H serializes image
+// operations. Acquire those before reservation admission A, job writer J,
 // network flock N and view registry R, in that order. R is a memory-only leaf.
 // The separate connection gate C protects peer authorization, not VM work;
 // drop it before entering an ordered lock. Check before waiting, because an
 // inverted acquisition can deadlock before it wins.
 // Only the connection gate exists outside Linux; the other locks guard the
-// Linux job and tenant planes but stay in one table so the order is stated once.
+// Linux job VMs but stay in one table so the order is stated once.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Lock {

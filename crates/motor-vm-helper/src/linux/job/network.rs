@@ -25,17 +25,13 @@ impl Access for System {
         tenant_network::lock::try_acquire()
     }
     fn tenants(&self) -> Result<Vec<Tap>> {
-        tenant_taps(Path::new(crate::tenant::REGISTRY))
+        tenant_taps(Path::new(REGISTRATIONS))
     }
     fn install(&self) -> Result<()> {
-        // Tenant operations no longer exclude job starts, so a tenant list
-        // read before the flock could restore a removed tenant's rules or
-        // drop a new tenant's. Read it inside the same hold as the jobs.
-        tenant_network::install_registered_taps(
-            || tenant_taps(Path::new(crate::tenant::REGISTRY)),
-            &self.0,
-        )?
-        .require_ready()
+        // Read the registrations inside the same hold of the flock as the
+        // jobs, so the rendered policy matches both.
+        tenant_network::install_registered_taps(|| tenant_taps(Path::new(REGISTRATIONS)), &self.0)?
+            .require_ready()
     }
     fn create_namespace(&self, id: &str) -> Result<PathBuf> {
         namespace::create(id)
@@ -61,6 +57,32 @@ impl Access for System {
     }
 }
 
+/// Older versions registered one long-lived VM per account here. Nothing
+/// writes the folder now, but a registered TAP interface and its firewall
+/// rules may still exist, so no job may take its index.
+pub(in crate::linux) const REGISTRATIONS: &str = "/etc/motor-vm-helper/tenants";
+
+/// Installs the policy once at startup. An unusable uplink leaves every gate
+/// closed and is reported, not returned as an error.
+pub(in crate::linux) fn install_at_startup(
+    config: &Config,
+) -> Result<tenant_network::NetworkReadiness> {
+    tenant_network::install_registered_taps(|| tenant_taps(Path::new(REGISTRATIONS)), config)
+}
+
+fn registered_tap(json: &str) -> Result<Tap> {
+    #[derive(Deserialize)]
+    struct Registration {
+        tap_index: u8,
+    }
+    let Registration { tap_index } = serde_json::from_str(json)
+        .map_err(|error| Error(format!("invalid tenant registry: {error}")))?;
+    Ok(Tap {
+        tap_index,
+        uid: crate::config::OLD_TAP_OWNERS.start + u32::from(tap_index),
+    })
+}
+
 fn tenant_taps(root: &Path) -> Result<Vec<Tap>> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -73,15 +95,9 @@ fn tenant_taps(root: &Path) -> Result<Vec<Tap>> {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error("invalid tenant registry name".into()))?;
-        let registry: crate::tenant::Registry =
-            serde_json::from_reader(BufReader::new(fs::trusted_file(&path)?))
-                .map_err(|error| Error(format!("invalid tenant registry: {error}")))?;
-        registry.validate(name)?;
-        taps.push(Tap::from(&registry));
+        taps.push(registered_tap(&std::io::read_to_string(
+            fs::trusted_file(&path)?,
+        )?)?);
     }
     tenant_network::validate_taps(&taps)?;
     Ok(taps)
@@ -121,6 +137,20 @@ fn decode_record(path: &Path, json: &str) -> Result<Record> {
         }
         Error(format!("invalid job record {}: {error}", path.display()))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn an_older_registration_reserves_its_tap_whatever_else_it_holds() {
+    let tap = registered_tap(
+        r#"{"disk":"/var/lib/motor-vm/tenants/a/disk.img","image_version":"v1","tap_index":7}"#,
+    )
+    .unwrap();
+    assert_eq!((tap.tap_index, tap.uid), (7, 400007));
+    assert_eq!(allocate(&[tap], &BTreeMap::new()).unwrap(), 1);
+    let first = registered_tap(r#"{"tap_index":1}"#).unwrap();
+    assert_eq!(allocate(&[first], &BTreeMap::new()).unwrap(), 2);
+    assert!(registered_tap("{}").is_err());
 }
 
 #[cfg(test)]

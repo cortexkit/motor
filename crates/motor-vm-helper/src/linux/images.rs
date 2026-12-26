@@ -81,7 +81,7 @@ fn pin(staging: &Path, root: &Path, id: &str) -> Result<Manifest> {
             return Err(Error("pinned generation manifest changed".into()));
         }
     } else {
-        super::tenant::durable_write(
+        super::vmm::durable_write(
             &path,
             &serde_json::to_vec(&staged).map_err(|e| Error(e.to_string()))?,
         )?;

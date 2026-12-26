@@ -1,16 +1,14 @@
 use super::*;
-use crate::{Identity, Peer};
+use crate::Peer;
 #[cfg(feature = "linux-root-tests")]
-use std::{ffi::CString, os::unix::fs::PermissionsExt};
+use std::ffi::CString;
 use std::{
+    fs::File,
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::symlink},
 };
 #[cfg(feature = "linux-service-tests")]
-use std::{
-    os::unix::{fs::MetadataExt, process::CommandExt},
-    process::Command,
-};
+use std::{os::unix::fs::MetadataExt, process::Command};
 
 fn scratch(name: &str) -> PathBuf {
     let p = cortexkit_test_support::scratch_root()
@@ -53,136 +51,12 @@ fn peer() -> Peer {
         gid: unsafe { libc::getegid() },
     }
 }
-fn identity() -> Identity {
-    Identity {
-        instance: "test".into(),
-        job_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
-    }
-}
-fn job_path(base: &Path) -> PathBuf {
-    base.join(format!("test/jobs/{}", identity().job_id))
-}
-
-fn legacy_machine(base: &Path) -> LinuxMachine {
-    let config: crate::config::Config =
-        serde_json::from_str(include_str!("../../fixtures/helper.json")).unwrap();
-    let tenants =
-        crate::tenant::Controller(tenant::LinuxTenants::new(&config, base.join("cgroups")));
-    let jobs = job::LinuxJobs::new(&config);
-    LinuxMachine {
-        config,
-        base: File::open(base).unwrap(),
-        base_path: base.into(),
-        cgroups: cgroup::Cgroups {
-            root: base.join("cgroups"),
-        },
-        tenants,
-        cache_write_grants: jobs.cache_write_grants.clone(),
-        jobs: Arc::new(jobs),
-    }
-}
-
-#[test]
-fn legacy_slot_start_is_refused_before_preparation() {
-    let base = scratch("retired-slot");
-    let mut machine = legacy_machine(&base);
-    let lease = Lease {
-        identity: identity(),
-        peer: peer(),
-        connection: 1,
-        running: None,
-    };
-    for kind in [Kind::Job, Kind::Warm, Kind::Fetch, Kind::Scan] {
-        assert_eq!(
-            machine.start(0, &lease, kind).unwrap_err().0,
-            "legacy slot starts are retired; use start_job or tenant operations"
-        );
-        assert!(!machine.alive(0));
-        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
-    }
-    std::fs::remove_dir(base).unwrap();
-}
-
-#[test]
-fn openat2_rejects_symlink_images_and_job_directory_swaps() {
-    let base = scratch("symlinks");
-    let job = job_path(&base);
-    std::fs::create_dir_all(&job).unwrap();
-    let canary = base.join("canary");
-    std::fs::create_dir(&canary).unwrap();
-    std::fs::write(canary.join("secret"), "untouched").unwrap();
-    symlink(canary.join("secret"), job.join("tree.in")).unwrap();
-    let fd = File::open(&base).unwrap();
-    let pinned = fs::JobDir::open(&fd, &identity(), peer()).unwrap();
-    assert!(pinned.source("tree.in", 9).is_err());
-    std::fs::rename(&job, job.with_extension("old")).unwrap();
-    symlink(&canary, &job).unwrap();
-    assert!(pinned.verify().is_err());
-    assert!(fs::JobDir::open(&fd, &identity(), peer()).is_err());
-    assert!(pinned
-        .export(&[("tree.out", File::open(canary.join("secret")).unwrap())])
-        .is_err());
-    assert!(!canary.join("tree.out").exists());
-    assert_eq!(
-        std::fs::read_to_string(canary.join("secret")).unwrap(),
-        "untouched"
-    );
-    std::fs::remove_dir_all(base).unwrap();
-}
-#[test]
-fn images_must_be_regular_and_match_snapshot_record_size() {
-    let base = scratch("sizes");
-    let job = job_path(&base);
-    std::fs::create_dir_all(job.join("tree.in")).unwrap();
-    let fd = File::open(&base).unwrap();
-    let pinned = fs::JobDir::open(&fd, &identity(), peer()).unwrap();
-    assert!(pinned.source("tree.in", 1).is_err());
-    std::fs::write(job.join("target.in"), "abcd").unwrap();
-    assert!(pinned
-        .source("target.in", 3)
-        .unwrap_err()
-        .0
-        .contains("vm_image_size"));
-    assert_eq!(
-        pinned
-            .source("target.in", 4)
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .len(),
-        4
-    );
-    std::fs::remove_dir_all(base).unwrap();
-}
-#[test]
-fn output_symlink_is_refused_without_touching_its_target() {
-    let base = scratch("output");
-    let job = job_path(&base);
-    std::fs::create_dir_all(&job).unwrap();
-    let canary = base.join("canary");
-    std::fs::write(&canary, "untouched").unwrap();
-    symlink(&canary, job.join("tree.out")).unwrap();
-    let fd = File::open(&base).unwrap();
-    let pinned = fs::JobDir::open(&fd, &identity(), peer()).unwrap();
-    assert!(pinned
-        .export(&[("tree.out", File::open(&canary).unwrap())])
-        .is_err());
-    assert_eq!(std::fs::read_to_string(&canary).unwrap(), "untouched");
-    std::fs::remove_dir_all(base).unwrap();
-}
-#[test]
-fn filesystem_credentials_are_restored_on_error() {
-    let before = peer();
-    let _ = fs::as_peer(before, || Err::<(), _>(Error("intentional refusal".into())));
-    assert_eq!(unsafe { libc::setfsuid(u32::MAX) } as u32, before.uid);
-    assert_eq!(unsafe { libc::setfsgid(u32::MAX) } as u32, before.gid);
-}
 
 #[test]
 fn fresh_boundary_is_private_and_existing_jail_is_refused() {
     use std::os::unix::fs::MetadataExt;
     let base = scratch("private-jail");
-    let jail = base.join("slot-0");
+    let jail = base.join("job-0");
     create_boundary(&jail).unwrap();
     assert_eq!(std::fs::metadata(&jail).unwrap().mode() & 0o777, 0o700);
     std::fs::write(jail.join("canary"), "untouched").unwrap();
@@ -205,18 +79,6 @@ fn beneath_refuses_parent_traversal() {
 }
 
 #[test]
-fn intermediate_job_symlink_is_refused() {
-    let base = scratch("intermediate-symlink");
-    let canary = base.join("canary");
-    std::fs::create_dir_all(canary.join(identity().job_id.to_string())).unwrap();
-    std::fs::create_dir(base.join("test")).unwrap();
-    symlink("../canary", base.join("test/jobs")).unwrap();
-    let fd = File::open(&base).unwrap();
-    assert!(fs::JobDir::open(&fd, &identity(), peer()).is_err());
-    std::fs::remove_dir_all(base).unwrap();
-}
-
-#[test]
 fn peer_credentials_and_agent_fd_transfer_use_real_unix_sockets() {
     let (mut helper, runner) = UnixStream::pair().unwrap();
     assert_eq!(server::peer(&helper).unwrap().uid, peer().uid);
@@ -224,7 +86,7 @@ fn peer_credentials_and_agent_fd_transfer_use_real_unix_sockets() {
     server::send_response(
         &mut helper,
         crate::Response {
-            reply: crate::Reply::Started { fd_count: 1 },
+            reply: crate::Reply::Relay { fd_count: 1 },
             fds: vec![agent.into()],
         },
     )
@@ -287,214 +149,6 @@ fn beneath_refuses_cross_device_mount() {
     std::fs::remove_dir_all(base).unwrap();
     assert!(refused);
 }
-#[test]
-#[cfg(feature = "linux-root-tests")]
-fn foreign_owned_image_is_refused_under_caller_credentials() {
-    assert_eq!(unsafe { libc::geteuid() }, 0);
-    let base = scratch("ownership");
-    let job = job_path(&base);
-    std::fs::create_dir_all(&job).unwrap();
-    // Use a real unprivileged uid, not root masquerading as an authorised caller.
-    let uid = 200001;
-    for p in [&base, &base.join("test"), &base.join("test/jobs"), &job] {
-        let file = File::open(p).unwrap();
-        fs::chown(&file, uid).unwrap();
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::fs::write(job.join("tree.in"), "abcd").unwrap();
-    std::fs::set_permissions(job.join("tree.in"), std::fs::Permissions::from_mode(0o644)).unwrap();
-    let fd = File::open(&base).unwrap();
-    let pinned = fs::JobDir::open(&fd, &identity(), Peer { uid, gid: uid }).unwrap();
-    assert!(pinned
-        .source("tree.in", 4)
-        .unwrap_err()
-        .0
-        .contains("owned by caller"));
-    assert_eq!(unsafe { libc::setfsuid(u32::MAX) }, 0);
-    std::fs::remove_dir_all(base).unwrap();
-}
-
-#[test]
-#[cfg(feature = "linux-root-tests")]
-fn unreadable_caller_image_cannot_use_root_dac_override() {
-    assert_eq!(unsafe { libc::geteuid() }, 0);
-    let base = scratch("unreadable-caller-image");
-    let job = job_path(&base);
-    std::fs::create_dir_all(&job).unwrap();
-    let uid = 200001;
-    for path in [&base, &base.join("test"), &base.join("test/jobs"), &job] {
-        fs::chown(&File::open(path).unwrap(), uid).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let image = job.join("tree.in");
-    std::fs::write(&image, "abcd").unwrap();
-    fs::chown(&File::open(&image).unwrap(), uid).unwrap();
-    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let fd = File::open(&base).unwrap();
-    let pinned = fs::JobDir::open(&fd, &identity(), Peer { uid, gid: uid }).unwrap();
-    assert!(pinned.source("tree.in", 4).is_err());
-    assert_eq!(unsafe { libc::setfsuid(u32::MAX) }, 0);
-    std::fs::remove_dir_all(base).unwrap();
-}
-
-/// Runs the actual test executable in a transient systemd service. Assertions
-/// inspect the kernel's cgroup tree and /proc, not a simulated filesystem.
-#[test]
-#[cfg(feature = "linux-service-tests")]
-fn cgroup_placement_service() {
-    assert_eq!(unsafe { libc::geteuid() }, 0);
-    if std::env::var_os("MOTOR_VM_HELPER_IN_SERVICE").is_none() {
-        // Run with the shipped unit's properties, not a second copy that could
-        // stay green while the production service loses its delegation leaf.
-        let unit = include_str!("../../systemd/motor-vm-helper.service");
-        let properties: Vec<_> = ["Delegate=", "DelegateSubgroup=", "KillMode="]
-            .iter()
-            .map(|prefix| {
-                let line = unit.lines().find(|line| line.starts_with(prefix)).unwrap();
-                format!("--property={line}")
-            })
-            .collect();
-        let status = Command::new("systemd-run")
-            .args([
-                "--wait",
-                "--pipe",
-                "--collect",
-                "--unit=motor-vm-helper-placement-test",
-                "--setenv=MOTOR_VM_HELPER_IN_SERVICE=1",
-            ])
-            .args(properties)
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "linux::tests::cgroup_placement_service",
-                "--nocapture",
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let groups = cgroup::Cgroups::discover().unwrap();
-    assert!(std::fs::read_to_string(groups.root.join("cgroup.procs"))
-        .unwrap()
-        .trim()
-        .is_empty());
-    let leaf = std::fs::read_to_string("/proc/self/cgroup").unwrap();
-    assert!(leaf.trim().ends_with("/helper"));
-    groups.enable().unwrap();
-    let config = crate::config::SlotConfig {
-        cpus: std::fs::read_to_string(groups.root.join("cpuset.cpus.effective"))
-            .unwrap()
-            .trim()
-            .into(),
-        mems: std::fs::read_to_string(groups.root.join("cpuset.mems.effective"))
-            .unwrap()
-            .trim()
-            .into(),
-        cpu_max: "100000 100000".into(),
-        memory_max: 134217728,
-        io_weight: 100,
-        io_max: None,
-    };
-    groups.create(0, &config).unwrap();
-    let procs = OpenOptions::new()
-        .write(true)
-        .open(groups.slot(0).join("cgroup.procs"))
-        .unwrap();
-    let mut child = Command::new("/bin/sleep");
-    unsafe {
-        child.pre_exec(move || {
-            raw_place(procs.as_raw_fd())?;
-            if libc::setgroups(0, std::ptr::null()) != 0
-                || libc::setgid(200000) != 0
-                || libc::setuid(200000) != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = child.arg("60").spawn().unwrap();
-    let placement = std::fs::read_to_string(format!("/proc/{}/cgroup", child.id())).unwrap();
-    assert!(placement.trim().ends_with("/slots/slot-0"));
-    assert!(
-        std::fs::read_to_string(groups.slot(0).join("cgroup.subtree_control"))
-            .unwrap()
-            .trim()
-            .is_empty()
-    );
-    for parent in [&groups.root, &groups.root.join("slots")] {
-        assert!(std::fs::read_to_string(parent.join("cgroup.procs"))
-            .unwrap()
-            .trim()
-            .is_empty());
-        let controllers = std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap();
-        for name in ["cpu", "cpuset", "memory", "io"] {
-            assert!(controllers.split_whitespace().any(|n| n == name));
-        }
-    }
-    // Exercise the real startup barrier against an on-disk jail, a populated
-    // slot cgroup, and an escaped slot-uid process in the helper leaf.
-    let base = scratch("reconcile-service");
-    let jail = base.join("jail/slot-0/firecracker/slot-0/root");
-    std::fs::create_dir_all(&jail).unwrap();
-    std::fs::write(jail.join("stale"), "stale").unwrap();
-    let mut escaped = Command::new("/bin/sleep")
-        .arg("60")
-        .uid(200000)
-        .gid(200000)
-        .spawn()
-        .unwrap();
-    let mut settings: crate::config::Config =
-        serde_json::from_str(include_str!("../../fixtures/helper.json")).unwrap();
-    // The service lane reconciles real network policy. Use the operator's
-    // explicit host settings, not the portable fixture's example interface/IP.
-    let network: serde_json::Value = serde_json::from_slice(
-        &std::fs::read("/etc/motor-network.json")
-            .expect("install explicit host network settings before the service lane"),
-    )
-    .unwrap();
-    settings.uplink = network["uplink"].as_str().unwrap().into();
-    settings.public_ipv4 = network["public_ipv4"].as_str().unwrap().parse().unwrap();
-    settings.slots = vec![config];
-    let tenants =
-        crate::tenant::Controller(tenant::LinuxTenants::new(&settings, groups.root.clone()));
-    let jobs = job::LinuxJobs::new(&settings);
-    let machine = LinuxMachine {
-        config: settings,
-        base: File::open(&base).unwrap(),
-        base_path: base.clone(),
-        cgroups: groups,
-        tenants,
-        cache_write_grants: jobs.cache_write_grants.clone(),
-        jobs: Arc::new(jobs),
-    };
-    let mut helper = crate::Helper::new(machine, 1, vec![1000]).unwrap();
-    assert!(!child.wait().unwrap().success());
-    assert!(!escaped.wait().unwrap().success());
-    assert!(!jail.exists());
-    assert!(!helper.machine.cgroups.slot(0).exists());
-    let connection = helper
-        .connect(Peer {
-            uid: 1000,
-            gid: 1000,
-        })
-        .unwrap();
-    let response = helper
-        .handle(
-            connection,
-            crate::Request::Acquire {
-                instance: "a".into(),
-                job_id: identity().job_id.to_string(),
-            },
-        )
-        .unwrap();
-    assert!(matches!(
-        response.reply,
-        crate::Reply::Acquired { slot: Some(0) }
-    ));
-    std::fs::remove_dir_all(base).unwrap();
-}
 
 #[test]
 #[cfg(feature = "linux-service-tests")]
@@ -510,7 +164,7 @@ fn official_jailer_creates_documented_root() {
     let status = Command::new(jailer)
         .args([
             "--id",
-            "slot-0",
+            "job-0",
             "--uid",
             "200000",
             "--gid",
@@ -523,7 +177,7 @@ fn official_jailer_creates_documented_root() {
         .status()
         .unwrap();
     assert!(status.success());
-    let root = base.join("firecracker/slot-0/root");
+    let root = base.join("firecracker/job-0/root");
     assert!(root.join("firecracker").is_file());
     let observed = std::fs::read_to_string(root.join("root-observed")).unwrap();
     assert_eq!(observed, "uid=200000 gid=200000 root=/\n");

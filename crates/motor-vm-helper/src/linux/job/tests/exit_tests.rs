@@ -428,7 +428,7 @@ fn job_relay_accepts_a_valid_peer_and_clears_handshake_timeouts() {
         std::thread::sleep(Duration::from_millis(150));
         stream.write_all(b"OK 53\n").unwrap();
     });
-    let fd = tenant::connect_job_relay(&base, peer().uid, 53).unwrap();
+    let fd = vmm::connect_job_relay(&base, peer().uid, 53).unwrap();
     let stream = UnixStream::from(fd);
     assert_eq!(stream.read_timeout().unwrap(), None);
     assert_eq!(stream.write_timeout().unwrap(), None);

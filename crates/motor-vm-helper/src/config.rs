@@ -4,22 +4,6 @@ use std::{collections::BTreeMap, net::Ipv4Addr, path::PathBuf};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SlotConfig {
-    pub cpus: String,
-    pub mems: String,
-    pub cpu_max: String,
-    pub memory_max: u64,
-    pub io_weight: u32,
-    pub io_max: Option<String>,
-}
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UidRange {
-    pub base: u32,
-    pub count: u32,
-}
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct JobVms {
     pub uid_base: u32,
     pub uid_count: u32,
@@ -52,14 +36,13 @@ pub struct Config {
     pub public_ipv4: Ipv4Addr,
     pub allowed_uids: Vec<u32>,
     pub socket_gid: u32,
-    #[serde(default = "default_uid_base")]
-    pub uid_base: u32,
-    pub job_account_range: UidRange,
-    pub slots: Vec<SlotConfig>,
     pub jailer: PathBuf,
     pub firecracker: PathBuf,
-    // Installed tenant-host configs still contain these retired slot settings.
-    // Accept and discard them so an upgrade needs no config rewrite or loader.
+    // Installed configs still contain these settings, which only older
+    // versions used. Accept and ignore them, so an upgrade needs no rewrite.
+    pub uid_base: Option<IgnoredAny>,
+    pub job_account_range: Option<IgnoredAny>,
+    pub slots: Option<IgnoredAny>,
     pub loader: Option<IgnoredAny>,
     pub job_snapshot: Option<IgnoredAny>,
     pub scan_snapshot: Option<IgnoredAny>,
@@ -68,13 +51,14 @@ pub struct Config {
     pub proxy_port: Option<IgnoredAny>,
     pub proxy_for_jobs: Option<IgnoredAny>,
 }
+/// Owners of the TAP interfaces that older versions registered, one per index.
+/// Such an interface may still exist, so no job VM runs under these uids.
+pub(crate) const OLD_TAP_OWNERS: std::ops::Range<u32> = 400000..400256;
+
 fn missing_public_ipv4() -> Ipv4Addr {
     Ipv4Addr::UNSPECIFIED
 }
 
-fn default_uid_base() -> u32 {
-    200000
-}
 impl Config {
     pub fn validate(&self) -> Result<()> {
         self.validate_resources()?;
@@ -123,16 +107,6 @@ impl Config {
                 return Err(Error("invalid helper jwks_url".into()));
             }
         }
-        let count = u32::try_from(self.slots.len()).map_err(|_| Error("too many slots".into()))?;
-        let end = self
-            .uid_base
-            .checked_add(count)
-            .ok_or_else(|| Error("slot uid range overflow".into()))?;
-        let job_end = self
-            .job_account_range
-            .base
-            .checked_add(self.job_account_range.count)
-            .ok_or_else(|| Error("job account uid range overflow".into()))?;
         if let Some(jobs) = &self.job_vms {
             jobs.validate_fixed_path_repositories()?;
             let jobs_end = jobs
@@ -143,13 +117,7 @@ impl Config {
                 || jobs.uid_count == 0
                 || jobs.memory_max_bytes == 0
                 || jobs.memory_max_bytes % 4096 != 0
-                || [
-                    (self.uid_base, end),
-                    (self.job_account_range.base, job_end),
-                    (400000, 400256),
-                ]
-                .iter()
-                .any(|(base, end)| jobs.uid_base < *end && *base < jobs_end)
+                || (jobs.uid_base < OLD_TAP_OWNERS.end && OLD_TAP_OWNERS.start < jobs_end)
                 || self
                     .allowed_uids
                     .iter()
@@ -170,29 +138,10 @@ impl Config {
             #[cfg(target_os = "linux")]
             crate::linux::job::validate_fixed_path_boot_command_lines(jobs)?;
         }
-        if count == 0
-            || self.allowed_uids.is_empty()
-            || self.uid_base == 0
-            || (self.uid_base < job_end && self.job_account_range.base < end)
-            || self
-                .allowed_uids
-                .iter()
-                .any(|u| (*u >= self.uid_base && *u < end) || *u == 0)
-        {
-            return Err(Error("invalid or overlapping slot uid range".into()));
-        }
-        for slot in &self.slots {
-            if !cpu_list(&slot.cpus)
-                || !cpu_list(&slot.mems)
-                || slot.memory_max == 0
-                || !(1..=10000).contains(&slot.io_weight)
-            {
-                return Err(Error("invalid cgroup limits".into()));
-            }
-            let parts: Vec<_> = slot.cpu_max.split_whitespace().collect();
-            if parts.len() != 2 || !parts.iter().all(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) {
-                return Err(Error("cpu_max must be numeric quota and period".into()));
-            }
+        if self.allowed_uids.is_empty() || self.allowed_uids.contains(&0) {
+            return Err(Error(
+                "allowed_uids must name at least one uid and never root".into(),
+            ));
         }
         for path in [&self.jailer, &self.firecracker] {
             if !path.is_absolute() {
@@ -203,8 +152,11 @@ impl Config {
     }
 
     #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn deprecated_slot_fields(&self) -> Vec<&'static str> {
+    pub(crate) fn deprecated_fields(&self) -> Vec<&'static str> {
         [
+            ("uid_base", self.uid_base),
+            ("job_account_range", self.job_account_range),
+            ("slots", self.slots),
             ("loader", self.loader),
             ("job_snapshot", self.job_snapshot),
             ("scan_snapshot", self.scan_snapshot),
@@ -219,13 +171,13 @@ impl Config {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn warn_deprecated_slot_fields(&self) {
+    pub(crate) fn warn_deprecated_fields(&self) {
         static WARNING: std::sync::Once = std::sync::Once::new();
-        let fields = self.deprecated_slot_fields();
+        let fields = self.deprecated_fields();
         if !fields.is_empty() {
             WARNING.call_once(|| {
                 eprintln!(
-                    "motor-vm-helper: deprecated legacy slot config fields ignored: {}",
+                    "motor-vm-helper: deprecated config fields ignored: {}",
                     fields.join(", ")
                 );
             });
@@ -235,7 +187,7 @@ impl Config {
 impl JobVms {
     pub(crate) fn validate_fixed_path_repositories(&self) -> Result<()> {
         for (account, roots) in &self.fixed_path_repositories {
-            crate::tenant::validate_account_binding(account)?;
+            crate::job::validate_account_subject(account)?;
             let mut seen = std::collections::BTreeSet::new();
             for root in roots {
                 if (root == "*" && roots.len() != 1)
@@ -279,22 +231,6 @@ fn public_ipv4(ip: Ipv4Addr) -> bool {
         || (a == 100 && (64..128).contains(&b))
         || (a == 198 && (b == 18 || b == 19)))
 }
-pub(crate) fn cpu_list(s: &str) -> bool {
-    !s.is_empty()
-        && s.split(',').all(|range| {
-            let parts: Vec<_> = range.split('-').collect();
-            match parts.as_slice() {
-                [n] => n.parse::<u32>().is_ok(),
-                [a, b] => a
-                    .parse::<u32>()
-                    .ok()
-                    .zip(b.parse::<u32>().ok())
-                    .is_some_and(|(a, b)| a <= b),
-                _ => false,
-            }
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn job_uid_pool_excludes_both_edges_of_reserved_tenant_range() {
+    fn job_uid_pool_excludes_both_edges_of_the_older_tap_owners() {
         let mut config = job_config();
         for (base, count) in [(399999, 1), (400256, 1)] {
             let jobs = config.job_vms.as_mut().unwrap();

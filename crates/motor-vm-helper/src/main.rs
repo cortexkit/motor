@@ -59,7 +59,7 @@ fn main() {
         println!("{version}");
         return;
     }
-    eprintln!("motor-vm-helper requires Linux, cgroup v2 and systemd DelegateSubgroup");
+    eprintln!("motor-vm-helper requires Linux, cgroup v2 and systemd");
     std::process::exit(1);
 }
 

@@ -125,6 +125,28 @@ pub fn validate_account(account: &str) -> Result<()> {
     Ok(())
 }
 
+/// A subject as the broker names it, never a bare identifier.
+pub fn validate_account_subject(account: &str) -> Result<()> {
+    if !account.starts_with("acct:") && !account.starts_with("org:") {
+        return Err(Error("invalid account subject".into()));
+    }
+    validate_account(account)
+}
+
+/// The guest's ports for jobs, lifecycle events and control requests.
+pub fn validate_relay_port(port: u32) -> Result<()> {
+    if !matches!(port, 52..=54) {
+        return Err(Error("relay port must be 52, 53 or 54".into()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartRefusalCase {
+    WorkspaceRole,
+}
+
 pub fn validate_job_id(id: &str) -> Result<()> {
     let parsed = uuid::Uuid::parse_str(id).map_err(|_| Error("invalid job id".into()))?;
     if parsed.to_string() != id {
@@ -268,7 +290,7 @@ impl Operation {
             Self::AckExit(report) => validate_job_id(&report.job_id),
             Self::Relay(id, port) => {
                 validate_job_id(id)?;
-                crate::tenant::validate_port(*port)
+                validate_relay_port(*port)
             }
         }
     }

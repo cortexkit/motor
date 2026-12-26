@@ -1,8 +1,7 @@
-//! The helper owns machine-wide leases, not the runner. A connection retains a
-//! slot across fetch, job and scan VMs; only explicit release makes it available.
+//! The root helper owns job VMs, their disks and their network. A caller names
+//! identities, never paths, and a VM outlives the connection that started it.
 use serde::{Deserialize, Serialize};
 use std::{fmt, os::fd::OwnedFd, sync::Arc};
-use uuid::Uuid;
 
 pub mod cache_write;
 pub mod config;
@@ -14,7 +13,6 @@ pub mod linux;
 mod lock_order;
 pub mod removal;
 pub mod signals;
-pub mod tenant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -30,15 +28,6 @@ impl From<std::io::Error> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Job,
-    Scan,
-    Fetch,
-    Warm,
-}
 
 /// The wire schema has no caller-supplied paths, commands, or launch arguments.
 #[derive(Debug, Deserialize)]
@@ -115,145 +104,12 @@ pub enum Request {
         oom_kill: u64,
         egress_bytes: Option<u64>,
     },
-    Acquire {
-        instance: String,
-        job_id: String,
-    },
-    Start {
-        slot: usize,
-        instance: String,
-        job_id: String,
-        kind: Kind,
-    },
-    Stop {
-        slot: usize,
-        instance: String,
-        job_id: String,
-        export: bool,
-    },
-    Release {
-        slot: usize,
-        instance: String,
-        job_id: String,
-    },
-    List {
-        instance: String,
-    },
-    Ensure {
-        tenant: String,
-    },
-    PrepareStart {
-        tenant: String,
-    },
-    Activate {
-        tenant: String,
-    },
-    #[serde(alias = "attach-disk")]
-    AttachDisk {
-        tenant: String,
-    },
-    Suspend {
-        tenant: String,
-    },
-    Restore {
-        tenant: String,
-    },
-    #[serde(alias = "stop-tenant")]
-    StopTenant {
-        tenant: String,
-    },
-    #[serde(alias = "set-cpu-max")]
-    SetCpuMax {
-        tenant: String,
-        vcpus: u32,
-    },
-    #[serde(alias = "set-egress")]
-    SetEgress {
-        tenant: String,
-    },
-    #[serde(alias = "open-relay")]
-    OpenRelay {
-        tenant: String,
-        port: u32,
-    },
-    Adopt {
-        tenant: String,
-    },
-    TenantMetrics {
-        tenant: String,
-    },
-    RecoveryComplete {
-        tenant: String,
-    },
-    InstallTenantCache {
-        tenant: String,
-        #[serde(default)]
-        account: Option<String>,
-    },
-    DiscardTenantSnapshot {
-        tenant: String,
-    },
-    /// Quarantines a stopped tenant's data and removes its records and
-    /// network setup; see `removal`. Names the tenant only.
-    #[serde(alias = "remove-tenant")]
-    RemoveTenant {
-        tenant: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Identity {
-    pub instance: String,
-    pub job_id: Uuid,
-}
-impl Identity {
-    fn parse(instance: String, job_id: &str) -> Result<Self> {
-        validate_instance(&instance)?;
-        let job_id = Uuid::parse_str(job_id).map_err(|_| Error("invalid job_id UUID".into()))?;
-        Ok(Self { instance, job_id })
-    }
-}
-pub fn validate_instance(instance: &str) -> Result<()> {
-    if !(1..=32).contains(&instance.len())
-        || !instance
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(Error("invalid instance name".into()));
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Peer {
     pub uid: u32,
     pub gid: u32,
-}
-#[derive(Debug, Clone)]
-pub struct Lease {
-    pub identity: Identity,
-    pub peer: Peer,
-    connection: u64,
-    pub running: Option<Kind>,
-}
-#[derive(Debug, Clone)]
-enum Slot {
-    Free,
-    Leased(Lease),
-    Dirty(Lease),
-}
-#[derive(Debug, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum SlotView {
-    Leased {
-        slot: usize,
-        identity: Identity,
-        running: Option<Kind>,
-    },
-    Dirty {
-        slot: usize,
-        identity: Identity,
-    },
 }
 #[derive(Debug, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -287,40 +143,16 @@ pub enum Reply {
     JobExits {
         exits: Vec<job::ExitReport>,
     },
-    Acquired {
-        slot: Option<usize>,
-    },
-    Started {
-        fd_count: usize,
-    },
     Ok,
-    List {
-        slots: Vec<SlotView>,
-    },
     Error {
         message: String,
     },
     StartRefused {
-        case: tenant::StartRefusalCase,
+        case: job::StartRefusalCase,
         message: String,
-    },
-    Tenant {
-        running: bool,
-        restored: bool,
-        generation: u64,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        recovery_required: bool,
     },
     Relay {
         fd_count: usize,
-    },
-    TenantMetrics {
-        memory_bytes: u64,
-        egress_bytes: u64,
-        disk_quota_bytes: u64,
-    },
-    Removed {
-        quarantine: String,
     },
 }
 pub struct Response {
@@ -336,8 +168,6 @@ impl Response {
     }
 }
 
-/// Cleanup must include all slot-uid processes, mounts, chroots and cgroups.
-/// A failed cleanup is never evidence that the slot is free.
 pub trait Machine {
     fn cache_write_authority(&self) -> Option<cache_write::Authority> {
         None
@@ -355,64 +185,30 @@ pub trait Machine {
         Err(Error("job images are not configured".into()))
     }
     fn reconcile(&mut self) -> Result<()>;
-    fn start(&mut self, slot: usize, lease: &Lease, kind: Kind) -> Result<Vec<OwnedFd>>;
-    fn stop(&mut self, slot: usize, lease: &Lease, export: bool) -> Result<()>;
-    fn cleanup(&mut self, slot: usize) -> Result<()>;
-    fn alive(&mut self, slot: usize) -> bool;
     fn job(&mut self, _op: job::Operation, _peer: Peer) -> Result<Response> {
         Err(Error("job VMs are not configured".into()))
-    }
-    fn maintain_jobs(&mut self) -> Result<()> {
-        Ok(())
-    }
-    fn tenant(&mut self, _tenant: &str, _op: tenant::Operation) -> Result<Response> {
-        Err(Error("tenant VMs are not configured".into()))
-    }
-    /// Runs before the helper exits on a stop signal. Tenant VMs are in the
-    /// service's cgroup, so whatever this leaves running systemd kills.
-    fn shutdown(&mut self) -> Result<()> {
-        Ok(())
     }
 }
 
 pub struct Helper<M: Machine> {
     pub machine: M,
-    slots: Vec<Slot>,
     pub(crate) connections: Arc<connections::ConnectionGate>,
 }
 impl<M: Machine> Helper<M> {
     /// Reconciliation is a barrier: a server may bind its socket only after this
     /// returns, including when the previous helper was killed mid-job.
-    pub fn new(mut machine: M, count: usize, allowed_uids: Vec<u32>) -> Result<Self> {
-        if count == 0 || allowed_uids.is_empty() {
-            return Err(Error("slots and authorised uids must not be empty".into()));
+    pub fn new(mut machine: M, allowed_uids: Vec<u32>) -> Result<Self> {
+        if allowed_uids.is_empty() {
+            return Err(Error("authorised uids must not be empty".into()));
         }
         machine.reconcile()?;
         Ok(Self {
             machine,
-            slots: vec![Slot::Free; count],
             connections: Arc::new(connections::ConnectionGate::new(allowed_uids)),
         })
     }
-    /// Stops tenant VMs cleanly for a service stop. Afterwards every request
-    /// is refused, so nothing can start a VM between this and the exit.
-    pub fn shutdown(&mut self) -> Result<()> {
-        self.connections.stop();
-        self.machine.shutdown()
-    }
     pub fn connect(&mut self, peer: Peer) -> Result<u64> {
         self.connections.connect(peer)
-    }
-    fn matching(&self, connection: u64, slot: usize, identity: &Identity) -> Result<Lease> {
-        match self.slots.get(slot) {
-            Some(Slot::Leased(lease))
-                if lease.connection == connection && lease.identity == *identity =>
-            {
-                Ok(lease.clone())
-            }
-            None => Err(Error("slot outside configured range".into())),
-            _ => Err(Error("lease identity or connection does not match".into())),
-        }
     }
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn admission_work(&self, connection: u64) -> Result<cache_write::Authority> {
@@ -427,20 +223,15 @@ impl<M: Machine> Helper<M> {
     }
     pub fn handle(&mut self, connection: u64, request: Request) -> Result<Response> {
         let peer = self.connections.authorize(connection)?;
-        self.handle_authorized(connection, peer, request)
+        self.handle_authorized(peer, request)
     }
     // The server authorizes under the connection gate before taking the Helper
-    // lock, so registration never waits for tenant or legacy-slot work.
-    pub(crate) fn handle_authorized(
-        &mut self,
-        connection: u64,
-        peer: Peer,
-        request: Request,
-    ) -> Result<Response> {
+    // lock, so registration never waits for the machine.
+    pub(crate) fn handle_authorized(&mut self, peer: Peer, request: Request) -> Result<Response> {
         self.connections.check_running()?;
         match request {
             // The socket server authorizes under its connection gate and fetches
-            // signing keys without holding the tenant and legacy-slot lock.
+            // signing keys without holding the Helper lock.
             Request::AdmitCacheWrite { .. } => {
                 Err(Error("cache-write admission requires detached work".into()))
             }
@@ -536,148 +327,7 @@ impl<M: Machine> Helper<M> {
                 }),
                 peer,
             ),
-            Request::Acquire { instance, job_id } => {
-                let identity = Identity::parse(instance, &job_id)?;
-                if self.slots.iter().any(
-                    |s| matches!(s, Slot::Leased(l) | Slot::Dirty(l) if l.identity == identity),
-                ) {
-                    return Err(Error("job already holds a lease".into()));
-                }
-                let slot = self.slots.iter().position(|s| matches!(s, Slot::Free));
-                if let Some(n) = slot {
-                    self.slots[n] = Slot::Leased(Lease {
-                        identity,
-                        peer,
-                        connection,
-                        running: None,
-                    });
-                }
-                Ok(Response::new(Reply::Acquired { slot }))
-            }
-            Request::Start {
-                slot,
-                instance,
-                job_id,
-                kind,
-            } => {
-                let identity = Identity::parse(instance, &job_id)?;
-                let lease = self.matching(connection, slot, &identity)?;
-                if lease.running.is_some() {
-                    return Err(Error("slot already has a running VM".into()));
-                }
-                match self.machine.start(slot, &lease, kind) {
-                    Ok(fds) => {
-                        let mut lease = lease;
-                        lease.running = Some(kind);
-                        self.slots[slot] = Slot::Leased(lease);
-                        Ok(Response {
-                            reply: Reply::Started {
-                                fd_count: fds.len(),
-                            },
-                            fds,
-                        })
-                    }
-                    Err(e) => {
-                        if self.machine.cleanup(slot).is_err() {
-                            self.slots[slot] = Slot::Dirty(lease);
-                        }
-                        Err(e)
-                    }
-                }
-            }
-            Request::Stop {
-                slot,
-                instance,
-                job_id,
-                export,
-            } => {
-                let identity = Identity::parse(instance, &job_id)?;
-                let mut lease = self.matching(connection, slot, &identity)?;
-                if lease.running.is_none() {
-                    return Err(Error("slot has no running VM".into()));
-                }
-                if let Err(e) = self.machine.stop(slot, &lease, export) {
-                    self.slots[slot] = Slot::Dirty(lease);
-                    return Err(e);
-                }
-                lease.running = None;
-                self.slots[slot] = Slot::Leased(lease);
-                Ok(Response::new(Reply::Ok))
-            }
-            Request::Release {
-                slot,
-                instance,
-                job_id,
-            } => {
-                let identity = Identity::parse(instance, &job_id)?;
-                let lease = self.matching(connection, slot, &identity)?;
-                if lease.running.is_some() {
-                    return Err(Error("stop the VM before releasing its lease".into()));
-                }
-                self.slots[slot] = Slot::Free;
-                Ok(Response::new(Reply::Ok))
-            }
-            Request::List { instance } => {
-                validate_instance(&instance)?;
-                let slots = self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot, state)| match state {
-                        Slot::Leased(l) if l.identity.instance == instance => {
-                            Some(SlotView::Leased {
-                                slot,
-                                identity: l.identity.clone(),
-                                running: l.running,
-                            })
-                        }
-                        Slot::Dirty(l) if l.identity.instance == instance => {
-                            Some(SlotView::Dirty {
-                                slot,
-                                identity: l.identity.clone(),
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                Ok(Response::new(Reply::List { slots }))
-            }
-            Request::Ensure { tenant } => self.tenant(&tenant, tenant::Operation::Ensure),
-            Request::PrepareStart { tenant } => {
-                self.tenant(&tenant, tenant::Operation::PrepareStart)
-            }
-            Request::Activate { tenant } => self.tenant(&tenant, tenant::Operation::Activate),
-            Request::AttachDisk { tenant } => self.tenant(&tenant, tenant::Operation::AttachDisk),
-            Request::Suspend { tenant } => self.tenant(&tenant, tenant::Operation::Suspend),
-            Request::Restore { tenant } => self.tenant(&tenant, tenant::Operation::Restore),
-            Request::StopTenant { tenant } => self.tenant(&tenant, tenant::Operation::Stop),
-            Request::SetCpuMax { tenant, vcpus } => {
-                self.tenant(&tenant, tenant::Operation::Cpu(vcpus))
-            }
-            Request::SetEgress { tenant } => self.tenant(&tenant, tenant::Operation::Egress),
-            Request::OpenRelay { tenant, port } => {
-                self.tenant(&tenant, tenant::Operation::Relay(port))
-            }
-            Request::Adopt { tenant } => self.tenant(&tenant, tenant::Operation::Adopt),
-            Request::TenantMetrics { tenant } => self.tenant(&tenant, tenant::Operation::Metrics),
-            Request::RecoveryComplete { tenant } => {
-                self.tenant(&tenant, tenant::Operation::RecoveryComplete)
-            }
-            Request::InstallTenantCache { tenant, account } => {
-                self.tenant(&tenant, tenant::Operation::InstallCache { account })
-            }
-            Request::DiscardTenantSnapshot { tenant } => {
-                self.tenant(&tenant, tenant::Operation::DiscardSnapshot)
-            }
-            Request::RemoveTenant { tenant } => self.tenant(&tenant, tenant::Operation::Remove),
         }
-    }
-    fn tenant(&mut self, name: &str, op: tenant::Operation) -> Result<Response> {
-        tenant::validate_name(name)?;
-        if let tenant::Operation::Relay(port) = op {
-            tenant::validate_port(port)?;
-        }
-        self.machine.tenant(name, op)
     }
     fn job(&mut self, op: job::Operation, peer: Peer) -> Result<Response> {
         op.validate()?;
@@ -685,33 +335,6 @@ impl<M: Machine> Helper<M> {
     }
     pub fn disconnect(&mut self, connection: u64) {
         self.connections.disconnect(connection);
-        self.dirty_leases(connection);
-    }
-    pub(crate) fn dirty_leases(&mut self, connection: u64) {
-        for state in &mut self.slots {
-            if let Slot::Leased(l) = state {
-                if l.connection == connection {
-                    *state = Slot::Dirty(l.clone());
-                }
-            }
-        }
-    }
-    /// Called periodically, independently of runner connections. Unexpected
-    /// child death revokes the lease and kills the remaining slot processes.
-    pub fn maintain(&mut self) {
-        if let Err(error) = self.machine.maintain_jobs() {
-            eprintln!("job exit evidence collection failed: {error}");
-        }
-        for n in 0..self.slots.len() {
-            if let Slot::Leased(l) = &self.slots[n] {
-                if l.running.is_some() && !self.machine.alive(n) {
-                    self.slots[n] = Slot::Dirty(l.clone());
-                }
-            }
-            if matches!(self.slots[n], Slot::Dirty(_)) && self.machine.cleanup(n).is_ok() {
-                self.slots[n] = Slot::Free;
-            }
-        }
     }
 }
 

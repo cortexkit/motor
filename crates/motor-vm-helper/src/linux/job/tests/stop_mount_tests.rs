@@ -45,10 +45,10 @@ fn launch(jobs: &LinuxJobs, images: &[(File, &str)], n: u32) -> Start {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         fs::chown(&File::open(&root)?, uid)?;
         for (file, name) in images {
-            tenant::bind(file, &root.join(name), true)?;
+            vmm::bind(file, &root.join(name), true)?;
         }
         fs::chown(&disk, uid)?;
-        tenant::bind(&disk, &root.join("workspace.img"), false)?;
+        vmm::bind(&disk, &root.join("workspace.img"), false)?;
         let child = Command::new("/usr/bin/unshare")
             .args(["--mount", "--propagation", "slave", "/bin/sh", "-c"])
             .arg("read -r _")

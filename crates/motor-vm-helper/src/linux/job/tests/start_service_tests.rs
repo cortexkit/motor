@@ -36,7 +36,7 @@ fn start_phase(base: &Path, jobs: &LinuxJobs, start: Start) {
         .join("workspace.img");
     let marker = base.join("api-paused");
     jobs.pause_exit_at(ExitStep::Api, move || {
-        tenant::durable_write(&marker, std::process::id().to_string().as_bytes()).unwrap();
+        vmm::durable_write(&marker, std::process::id().to_string().as_bytes()).unwrap();
         // The operator kills this helper while launch holds the job-state lock.
         // No return path may publish Running before the simulated crash.
         loop {
@@ -77,7 +77,7 @@ fn start_phase(base: &Path, jobs: &LinuxJobs, start: Start) {
             read_oom_score(std::process::id())?,
         )?;
         fs::chown(&File::open(&disk_path)?, uid)?;
-        tenant::durable_write(&base.join("pid"), pid.to_string().as_bytes())?;
+        vmm::durable_write(&base.join("pid"), pid.to_string().as_bytes())?;
 
         // Only the Firecracker response is a fixture: the real API client and
         // post-InstanceStart pause run inside the production launch boundary.
@@ -202,7 +202,7 @@ fn isolated_start_api_survives_helper_sigkill_and_releases_disk_after_empty() {
         fs::trusted(ancestor, &std::fs::symlink_metadata(ancestor).unwrap()).unwrap();
     }
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
-    tenant::durable_write(
+    vmm::durable_write(
         &base.join("start.json"),
         &serde_json::to_vec(&start()).unwrap(),
     )
@@ -230,15 +230,12 @@ fn isolated_start_api_survives_helper_sigkill_and_releases_disk_after_empty() {
     assert!(!group.exists(), "leftover service-test cgroup");
     let _resources = ServiceResources::new(base.clone(), group.clone());
     let unit = include_str!("../../../../systemd/motor-vm-helper.service");
-    let properties: Vec<_> = ["Delegate=", "DelegateSubgroup=", "KillMode="]
-        .iter()
-        .map(|prefix| {
-            format!(
-                "--property={}",
-                unit.lines().find(|line| line.starts_with(prefix)).unwrap()
-            )
-        })
-        .collect();
+    let kill_mode = format!(
+        "--property={}",
+        unit.lines()
+            .find(|line| line.starts_with("KillMode="))
+            .unwrap()
+    );
     for phase in ["start", "adopt"] {
         let mut service = Command::new("systemd-run")
             .args([
@@ -247,7 +244,7 @@ fn isolated_start_api_survives_helper_sigkill_and_releases_disk_after_empty() {
                 "--collect",
                 "--unit=motor-vm-helper-job-test",
             ])
-            .args(&properties)
+            .arg(&kill_mode)
             .arg(format!("--setenv=MOTOR_VM_START_CRASH_PHASE={phase}"))
             .arg(format!(
                 "--setenv=MOTOR_VM_START_CRASH_ROOT={}",

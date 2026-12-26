@@ -109,7 +109,7 @@ impl Cleanup for System {
         }
     }
     fn wait_empty(&self, group: &Path) -> Result<()> {
-        tenant::wait_empty(group)
+        vmm::wait_empty(group)
     }
     fn remove_group(&self, group: &Path) -> Result<()> {
         match std::fs::remove_dir(group) {

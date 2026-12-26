@@ -104,7 +104,7 @@ impl Resources {
         for (id, record) in &records {
             let group = self.jobs.group(id);
             if group.exists() {
-                if let Err(error) = tenant::wait_empty(&group) {
+                if let Err(error) = vmm::wait_empty(&group) {
                     errors.push(format!("wait {}: {error}", group.display()));
                     continue;
                 }

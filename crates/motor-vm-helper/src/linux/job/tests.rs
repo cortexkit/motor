@@ -617,33 +617,24 @@ fn fixed_path_validation_worst_case_bounds_real_job_boot_lines() {
 }
 
 #[test]
-fn runner_policy_matches_provisioning_for_small_large_and_cache_enabled_disks() {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script/tenant-provision/provision.py");
-    for disk in [4 << 30, 1024_u64 << 30, u64::MAX - 511] {
+fn runner_policy_scales_with_the_disk_and_fits_the_boot_line() {
+    for (disk, cache_gib, floor, eviction) in [
+        (4 << 30, 1, 429_496_729, 1_503_238_553),
+        (1024_u64 << 30, 200, 109_951_162_777, 384_829_069_721),
+    ] {
         for cache in [false, true] {
-            let output = Command::new("python3").args(["-c", r#"
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location('provision', sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-print(module.runner_args(dict(vcpu_ceiling=4, disk_quota_bytes=int(sys.argv[2]), remote_cache=sys.argv[3] == 'true')))
-"#]).arg(&script).arg(disk.to_string()).arg(cache.to_string()).output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
             let mut shape = start();
             shape.vcpus = 4;
-            let actual = runner_args(&shape, disk, cache, None).unwrap();
-            assert_eq!(
-                actual.split_whitespace().collect::<Vec<_>>(),
-                std::str::from_utf8(&output.stdout)
-                    .unwrap()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-            );
+            let args = runner_args(&shape, disk, cache, None).unwrap();
+            for expected in [
+                "--max-weight 4 --rustc-slots 4".to_owned(),
+                format!("--sccache-size-gib {cache_gib} "),
+                format!("--free-space-floor-bytes {floor} "),
+                format!("--free-space-eviction-bytes {eviction} "),
+            ] {
+                assert!(args.contains(&expected), "{expected} missing from {args}");
+            }
+            assert_eq!(args.contains("--remote-cache true"), cache);
             let boot = boot_requests(
                 &shape,
                 Some(17),
@@ -903,7 +894,7 @@ fn saved_start_record_reconciles_a_live_vmm_across_processes() {
     // A distinct suffix makes regenerating the default start fail even if both
     // test processes happen to initialize their UUID timestamp in the same ms.
     start.job_id = job::test_id(42);
-    tenant::durable_write(
+    vmm::durable_write(
         &vmm.base.join("start.json"),
         &serde_json::to_vec(&start).unwrap(),
     )
@@ -1040,7 +1031,7 @@ fn wait_for_file(path: &Path) {
 }
 
 /// Runs outside remote jobs as root: it creates a disposable systemd service
-/// with the shipped helper's kill/delegation settings and a separate test slice.
+/// with the shipped helper's kill setting and a separate test slice.
 /// Both service incarnations read one serialized Start and the durable record
 /// uses the production start-record constructor; no KVM or guest image is needed.
 /// The shared scratch root and its ancestors must be root-owned, non-writable
@@ -1067,7 +1058,7 @@ fn isolated_job_vmm_survives_helper_service_restart() {
         PathBuf::from(std::env::var_os("MOTOR_VM_JOB_TEST_ROOT").unwrap())
     } else {
         let base = scratch();
-        tenant::durable_write(
+        vmm::durable_write(
             &base.join("start.json"),
             &serde_json::to_vec(&start()).unwrap(),
         )
@@ -1127,7 +1118,7 @@ fn isolated_job_vmm_survives_helper_service_restart() {
                 read_oom_score(std::process::id()).unwrap(),
             )
             .unwrap();
-            tenant::durable_write(&base.join("pid"), child.id().to_string().as_bytes()).unwrap();
+            vmm::durable_write(&base.join("pid"), child.id().to_string().as_bytes()).unwrap();
             let placement =
                 std::fs::read_to_string(format!("/proc/{}/cgroup", child.id())).unwrap();
             assert!(placement.contains("/motorvmtest.slice/job-"), "{placement}");
@@ -1214,15 +1205,12 @@ fn isolated_job_vmm_survives_helper_service_restart() {
     assert!(!group.exists(), "leftover job service-test cgroup");
     let _resources = ServiceResources::new(base.clone(), group);
     let unit = include_str!("../../../systemd/motor-vm-helper.service");
-    let properties: Vec<_> = ["Delegate=", "DelegateSubgroup=", "KillMode="]
-        .iter()
-        .map(|prefix| {
-            format!(
-                "--property={}",
-                unit.lines().find(|line| line.starts_with(prefix)).unwrap()
-            )
-        })
-        .collect();
+    let kill_mode = format!(
+        "--property={}",
+        unit.lines()
+            .find(|line| line.starts_with("KillMode="))
+            .unwrap()
+    );
     for phase in ["start", "adopt"] {
         slice_state(&format!("outer before {phase} service"));
         let mut service = Command::new("systemd-run")
@@ -1232,7 +1220,7 @@ fn isolated_job_vmm_survives_helper_service_restart() {
                 "--collect",
                 "--unit=motor-vm-helper-job-test",
             ])
-            .args(&properties)
+            .arg(&kill_mode)
             .arg(format!("--setenv=MOTOR_VM_JOB_TEST_PHASE={phase}"))
             .arg(format!(
                 "--setenv=MOTOR_VM_JOB_TEST_ROOT={}",
@@ -1324,7 +1312,7 @@ fn isolated_job_vmm_survives_helper_service_restart() {
     }
     let group = Path::new(SLICE).join(format!("job-{}", start().job_id));
     std::fs::write(group.join("cgroup.kill"), "1").unwrap();
-    tenant::wait_empty(&group).unwrap();
+    vmm::wait_empty(&group).unwrap();
     // The helper was absent at exit. Startup must recover the real cgroup's
     // evidence, persist it with root ownership, and replay it until acked.
     let mut restarted = machine(&base);

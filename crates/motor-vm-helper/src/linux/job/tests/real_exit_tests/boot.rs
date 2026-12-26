@@ -106,10 +106,10 @@ pub(super) fn boot(jobs: &LinuxJobs, artifacts: &Artifacts, mut start: Start) ->
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         fs::chown(&File::open(&root)?, uid)?;
         for (source, name) in &artifacts.images {
-            tenant::bind(&fs::trusted_file(source)?, &root.join(name), true)?;
+            vmm::bind(&fs::trusted_file(source)?, &root.join(name), true)?;
         }
         fs::chown(&disk, uid)?;
-        tenant::bind(&disk, &root.join("workspace.img"), false)?;
+        vmm::bind(&disk, &root.join("workspace.img"), false)?;
         let procs = OpenOptions::new()
             .write(true)
             .open(group.join("cgroup.procs"))?;
@@ -151,7 +151,7 @@ pub(super) fn guest_ready(jobs: &LinuxJobs, id: &str) {
     // the production agent has booted. No guest job or live host is contacted.
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        match tenant::connect_job_relay(&path, uid, 54) {
+        match vmm::connect_job_relay(&path, uid, 54) {
             Ok(fd) => {
                 drop(fd);
                 return;

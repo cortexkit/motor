@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Root-owned microVM slot leases and Linux privilege boundary"
+description = "Root-owned job VMs and Linux privilege boundary"
 
 [features]
 # These gates intentionally fail on a machine lacking their prerequisites.

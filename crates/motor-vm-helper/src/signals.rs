@@ -1,10 +1,9 @@
-//! A service stop must not kill the helper before its tenant VMs are stopped
-//! cleanly. SIGTERM and SIGINT are blocked in every helper thread and taken
-//! synchronously by one thread, which runs the clean stop before the process
-//! exits. Child processes do not inherit the mask: the standard library
-//! resets it before exec.
-use crate::{Error, Helper, Machine, Result};
-use std::sync::{Mutex, PoisonError};
+//! A service stop must not cut off a request that is changing a disk or a VM.
+//! SIGTERM and SIGINT are blocked in every helper thread and taken
+//! synchronously by one thread, which waits for such requests before the
+//! process exits. Child processes do not inherit the mask: the standard
+//! library resets it before exec.
+use crate::Result;
 
 pub struct StopSignals(libc::sigset_t);
 
@@ -12,7 +11,7 @@ impl StopSignals {
     /// Blocks SIGTERM and SIGINT in the calling thread. Threads it spawns
     /// later inherit the mask, so call this before starting any thread;
     /// otherwise a thread without the mask takes the default action and the
-    /// process dies with its VMs still running.
+    /// process dies in the middle of a request.
     pub fn block() -> Result<Self> {
         let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
         unsafe {
@@ -35,18 +34,4 @@ impl StopSignals {
         }
         Ok(signal)
     }
-}
-
-/// Waits for a stop signal, then stops tenant VMs cleanly. The caller exits
-/// the process after this returns. Waiting for the lock lets a request that is
-/// in progress, such as a suspend, finish first. A poisoned lock still runs
-/// the stop: a panicked request is no reason to cut a guest's power.
-pub fn stop_on_signal<M: Machine>(helper: &Mutex<Helper<M>>, signals: &StopSignals) -> Result<i32> {
-    let signal = signals.wait()?;
-    helper
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .shutdown()
-        .map_err(|e| Error(format!("clean stop after signal {signal}: {e}")))?;
-    Ok(signal)
 }

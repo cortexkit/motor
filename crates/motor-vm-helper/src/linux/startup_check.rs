@@ -1,22 +1,17 @@
 //! Read-only prerequisites shared by service startup and the operator preflight.
-use super::{fs, job::network, process, BUILD_ROOT};
+use super::{fs, job::network, BUILD_ROOT};
 use crate::{config::Config, Error, Result};
-use std::{
-    fs::{File, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt, path::Path};
 
 /// Check inputs without creating jails, changing cgroups, or adopting job VMs.
 /// Existing job records are parsed, but startup must still validate their
 /// compatibility with the configured UID pool while adopting them.
-pub fn check(config: &Config) -> Result<File> {
+pub fn check(config: &Config) -> Result<()> {
     check_settings(
         config,
-        Path::new(crate::tenant::REGISTRY),
+        Path::new(network::REGISTRATIONS),
         Path::new(crate::job::RECORDS),
     )?;
-    process::refuse_passwd_entries(config.uid_base, config.slots.len())?;
     for path in [&config.jailer, &config.firecracker] {
         fs::trusted_file(path)?;
     }
@@ -37,7 +32,7 @@ pub fn check(config: &Config) -> Result<File> {
     if jail.try_exists()? {
         fs::trusted(&jail, &std::fs::symlink_metadata(&jail)?)?;
     }
-    Ok(base)
+    Ok(())
 }
 
 fn check_settings(config: &Config, registries: &Path, records: &Path) -> Result<()> {

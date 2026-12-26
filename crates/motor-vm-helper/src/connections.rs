@@ -13,8 +13,8 @@ struct Connections {
     next: u64,
 }
 
-/// Authorization is independent of VM work so even a busy tenant cannot block
-/// registration or job requests. Never acquire another lock while holding the
+/// Authorization is independent of VM work, so slow work cannot block
+/// registration or other requests. Never acquire another lock while holding the
 /// connection-gate lock.
 pub(crate) struct ConnectionGate {
     connections: Mutex<Connections>,

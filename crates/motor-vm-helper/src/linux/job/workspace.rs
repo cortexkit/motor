@@ -274,7 +274,7 @@ pub(super) fn create_bound(
         )?;
         disk.set_len(request.size_bytes)?;
         disk.sync_all()?;
-        tenant::durable_write(
+        vmm::durable_write(
             &root.join(&staging).join("registry.json"),
             &serde_json::to_vec(&Workspace {
                 workspace_key_hash: binding(&request.account, role, grant),

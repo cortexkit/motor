@@ -364,9 +364,9 @@ fn key_refresh_uses_ten_minute_cadence_and_throttled_unknown_kid_refetch() {
 fn held_jwks_fetch_keeps_ensure_start_and_stop_job_responsive() {
     use crate::{
         job::{Operation, Workspace, WorkspaceRole},
-        Helper, Kind, Lease, Machine, Peer, Reply, Response,
+        Helper, Machine, Peer, Reply, Response,
     };
-    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::os::unix::net::UnixStream;
 
     // Exercise the exact grant lookups used by LinuxJobs under the real Helper
     // mutex. VM/disk IO is irrelevant to this lock-order test; the real-VM matrix
@@ -383,18 +383,6 @@ fn held_jwks_fetch_keeps_ensure_start_and_stop_job_responsive() {
         }
         fn reconcile(&mut self) -> Result<()> {
             Ok(())
-        }
-        fn start(&mut self, _: usize, _: &Lease, _: Kind) -> Result<Vec<OwnedFd>> {
-            unreachable!()
-        }
-        fn stop(&mut self, _: usize, _: &Lease, _: bool) -> Result<()> {
-            unreachable!()
-        }
-        fn cleanup(&mut self, _: usize) -> Result<()> {
-            Ok(())
-        }
-        fn alive(&mut self, _: usize) -> bool {
-            true
         }
         fn job(&mut self, op: Operation, _: Peer) -> Result<Response> {
             match op {
@@ -446,7 +434,6 @@ fn held_jwks_fetch_keeps_ensure_start_and_stop_job_responsive() {
             )
             .unwrap();
             service.connections.disconnect(id);
-            helper.lock().unwrap().dirty_leases(id);
         });
         (BufReader::new(client), worker)
     }
@@ -470,7 +457,6 @@ fn held_jwks_fetch_keeps_ensure_start_and_stop_job_responsive() {
                 stopped: stopped.clone(),
                 running: BTreeSet::new(),
             },
-            1,
             vec![unsafe { libc::geteuid() }],
         )
         .unwrap(),
@@ -521,7 +507,7 @@ fn held_jwks_fetch_keeps_ensure_start_and_stop_job_responsive() {
         assert_eq!(receive(&mut stop).unwrap(), json!({"result":"ok"}));
     }
     assert!(helper.lock().unwrap().admission_work(u64::MAX).is_err());
-    helper.lock().unwrap().shutdown().unwrap();
+    helper.lock().unwrap().connections.stop();
     assert!(helper.lock().unwrap().admission_work(1).is_err());
     drop((admission, ensure, start, stop));
     for worker in [admission_thread, ensure_thread, start_thread, stop_thread] {
