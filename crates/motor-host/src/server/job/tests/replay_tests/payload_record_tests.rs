@@ -321,10 +321,10 @@ async fn an_upload_in_payload_records_reaches_the_runner_as_json_frames() {
     let forwarded = async {
         assert_eq!(guest_frame(&mut guest).await["type"], "verified_lease");
         let asked = guest_frame(&mut guest).await;
-        assert_eq!(asked["type"], "hello");
-        assert!(
-            asked.get("payload_records").is_none(),
-            "the connection to the runner carries only JSON: {asked}"
+        assert_eq!(
+            asked,
+            hello(),
+            "only the offer of payload records is taken out of the client's Hello"
         );
         write_frame(&mut guest, &hello()).await.unwrap();
         assert_eq!(guest_frame(&mut guest).await, request);

@@ -2052,7 +2052,10 @@ async fn boot(
     let mut lease = verified_lease(&execution.claims, true);
     lease["mirror_reports"] = json!(true);
     write_frame(&mut stream, &lease).await?;
-    write_frame(&mut stream, &guest_hello(&hello.value)).await?;
+    match guest_hello(&hello.value) {
+        Some(changed) => write_frame(&mut stream, &changed).await?,
+        None => stream.write_all(&hello.bytes).await?,
+    }
     let actual = loop {
         let actual = read_frame(&mut stream).await?;
         if actual["type"] != "heartbeat" {
@@ -2527,14 +2530,14 @@ async fn replay<S: AsyncRead + AsyncWrite + Unpin + Send>(
     serve_stream(runtime, claims, client, false, reader, true).await
 }
 
-/// The client's Hello as the job's runner gets it. The connection to the runner
-/// is another one, and only JSON frames travel on it.
-fn guest_hello(client: &Value) -> Value {
+/// The client's Hello for the job's runner, without its offer to read payload
+/// records: the connection to the runner is another one, and only JSON frames
+/// travel on it. `None` if there is no offer; the runner then gets the client's
+/// bytes as they came.
+fn guest_hello(client: &Value) -> Option<Value> {
     let mut hello = client.clone();
-    if let Some(fields) = hello.as_object_mut() {
-        fields.remove("payload_records");
-    }
-    hello
+    hello.as_object_mut()?.remove("payload_records")?;
+    Some(hello)
 }
 
 fn promised_hello(assignment: &Assignment, client: &Value) -> Value {
