@@ -849,6 +849,10 @@ fn javascript_install_command(
     } else {
         command.args(["install", "--frozen-lockfile", "--ignore-scripts"]);
     }
+    if manager == "pnpm" {
+        // pnpm loads the project's pnpmfile as code even without scripts.
+        command.arg("--ignore-pnpmfile");
+    }
     command
         .current_dir(directory)
         .env("PATH", tools.search_path());
@@ -1711,10 +1715,17 @@ fn run_javascript_install_via(
         } else {
             error.to_string()
         };
-        let message = format!(
+        let mut message = format!(
             "locked {manager} install using {lockfile} failed in {}: {detail}",
             workspace.display()
         );
+        // The setting that pnpm names when a lockfile was made with a pnpmfile.
+        if manager == "pnpm" && detail.contains("pnpmfileChecksum") {
+            message.truncate(message.trim_end().len());
+            message.push_str(
+                "\nMotor doesn't run a project's pnpmfile, so it can't install from a lockfile that was made with one",
+            );
+        }
         if is_javascript_install_failure(&error) {
             javascript_install_failure(io::Error::other(message))
         } else {

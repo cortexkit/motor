@@ -230,7 +230,9 @@ is created. Tests: `isolated_job_resolves_localhost_to_loopback`,
 above are visible from the host. Package lifecycle scripts never run as the
 runner: before the job starts, the runner installs JavaScript dependencies from
 a checked-in lockfile without running their scripts, and prepares Cargo
-sources without running build scripts. Tests: `isolated_nested_javascript_jobs_resolve_offline_and_reuse_trusted_cache`
+sources without running build scripts. A project's pnpmfile isn't run either;
+if pnpm refuses the lockfile because of that, the job runs without the
+dependencies and a warning says why. Tests: `isolated_nested_javascript_jobs_resolve_offline_and_reuse_trusted_cache`
 (`crates/motor-runner/tests/it/javascript.rs`), and the tests in
 `crates/motor-runner/src/isolation/javascript_tests.rs`.
 

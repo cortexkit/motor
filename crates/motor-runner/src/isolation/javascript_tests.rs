@@ -155,7 +155,12 @@ fn javascript_prepare_requires_locked_pnpm_install_and_refuses_missing_pnpm_by_n
     assert_eq!(command.get_program(), tools.executable("pnpm"));
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
-        ["install", "--frozen-lockfile", "--ignore-scripts"]
+        [
+            "install",
+            "--frozen-lockfile",
+            "--ignore-scripts",
+            "--ignore-pnpmfile"
+        ]
     );
     assert_eq!(command.get_current_dir(), Some(f.workspace.as_path()));
     let error = refuse_with_empty_tools(&f);
@@ -166,6 +171,45 @@ fn javascript_prepare_requires_locked_pnpm_install_and_refuses_missing_pnpm_by_n
     );
     assert!(error.contains("pnpm-lock.yaml"), "{error}");
     assert!(!f.workspace.join("node_modules").exists());
+}
+
+/// With `--ignore-pnpmfile`, pnpm refuses a lockfile that was made with a
+/// pnpmfile, in these words.
+#[test]
+fn javascript_lockfile_made_with_a_pnpmfile_warns_that_motor_does_not_run_it() {
+    let f = Fixture::new();
+    write_js_pair(&f.workspace, "", "pnpm-lock.yaml");
+    let tree = tracked_tree(&f.workspace);
+    let tools = stub_tools(&f);
+    crate::test_helpers::write_test_executable(
+        &tools.executable("pnpm"),
+        br#"#!/bin/sh
+case "$*" in *--ignore-pnpmfile*)
+echo 'ERR_PNPM_LOCKFILE_CONFIG_MISMATCH  Cannot proceed with the frozen installation. The current "pnpmfileChecksum" configuration does not match the value found in the lockfile'
+exit 1
+esac
+"#,
+    )
+    .unwrap();
+    let prepared = prepare_javascript_dependencies(
+        &f.state,
+        &f.workspace.to_string_lossy(),
+        &f.workspace,
+        &tree,
+        &tools,
+    )
+    .unwrap();
+    assert_eq!(prepared.warnings.len(), 1, "{:?}", prepared.warnings);
+    let warning = &prepared.warnings[0];
+    assert!(
+        warning.starts_with("warning: JavaScript install failed for "),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("Motor doesn't run a project's pnpmfile"),
+        "{warning}"
+    );
+    assert_eq!(warning.lines().count(), 1, "{warning}");
 }
 
 #[test]
