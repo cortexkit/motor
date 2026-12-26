@@ -177,9 +177,12 @@ their own size; a symlink's target and ignored files do not count. Test:
 limit and the three largest files. Nothing is sent to the runner. Test:
 `oversized_untracked_content_is_refused_before_capture_or_upload`.
 
+The files can still grow until they are captured, so the total is checked again
+for the captures the job would use, before upload. Test:
+`untracked_content_that_grows_during_the_capture_counts` (`snapshot.rs`).
+
 4.4. A total of exactly 2147483648 bytes is admitted (the comparison is
-strictly greater than). The boundary itself is not covered by a test; the test
-uses one byte over.
+strictly greater than).
 
 ## 5. Consistency
 

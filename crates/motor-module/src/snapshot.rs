@@ -272,6 +272,9 @@ pub(crate) struct Snapshot {
     pub tip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     common_git_dir: Option<PathBuf>,
+    /// The untracked files in the snapshot. Checked once, when it is new.
+    #[serde(skip)]
+    untracked: Untracked,
 }
 
 impl Snapshot {
@@ -466,13 +469,90 @@ fn target_is_ignored(path: &Path) -> io::Result<bool> {
     }
 }
 
+fn untracked_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_UNTRACKED_LIMIT.get() {
+        return limit;
+    }
+    UNTRACKED_CONTENT_LIMIT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_UNTRACKED_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// How much untracked content there is, and its three largest files.
+#[derive(Clone, Default)]
+struct Untracked {
+    total: u64,
+    largest: Vec<(u64, String)>,
+}
+
+impl Untracked {
+    /// Counts a file of `checkout`, whose name is needed only for a sibling.
+    fn add(&mut self, bytes: u64, checkout: &Path, sibling: bool, relative: &Path) {
+        self.total = self.total.saturating_add(bytes);
+        let label = if sibling {
+            format!(
+                "{}/{}",
+                checkout.file_name().unwrap_or_default().to_string_lossy(),
+                relative.display()
+            )
+        } else {
+            relative.to_string_lossy().into_owned()
+        };
+        self.keep_largest([(bytes, shown_name(&label))]);
+    }
+
+    fn merge(mut self, other: &Self) -> Self {
+        self.total = self.total.saturating_add(other.total);
+        self.keep_largest(other.largest.iter().cloned());
+        self
+    }
+
+    fn keep_largest(&mut self, files: impl IntoIterator<Item = (u64, String)>) {
+        self.largest.extend(files);
+        self.largest.sort_unstable_by(|a, b| b.cmp(a));
+        self.largest.truncate(3);
+    }
+
+    fn check(self, tree_hash: Option<String>) -> Result<(), Failure> {
+        let (total, limit) = (self.total, untracked_limit());
+        if total <= limit {
+            return Ok(());
+        }
+        let files = self
+            .largest
+            .into_iter()
+            .map(|(bytes, name)| format!("untracked {name} is {bytes} bytes"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(Failure {
+            tree_hash,
+            check: format!("untracked total is {total} bytes; the limit is {limit} bytes; {files}"),
+        })
+    }
+}
+
+/// A file's name for a refusal, on one line and not too long.
+fn shown_name(name: &str) -> String {
+    let mut shown: String = name.chars().flat_map(char::escape_default).collect();
+    if shown.len() > 160 {
+        shown.truncate(160);
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// Refuses a checkout that is far too large before Git reads all its files. The
+/// files can still grow until they are captured, so the captures count again.
 pub(crate) fn check_untracked_content<'a>(
     paths: impl Iterator<Item = &'a Path>,
     spool: &Path,
 ) -> Result<(), Failure> {
     let inventory = (|| -> io::Result<_> {
-        let mut total = 0_u64;
-        let mut largest = Vec::new();
+        let mut untracked = Untracked::default();
         for (i, path) in paths.enumerate() {
             let index = Index(spool.join(format!("untracked-index-{i}")));
             let head = git(path, &["rev-parse", "HEAD"])?;
@@ -498,15 +578,7 @@ pub(crate) fn check_untracked_content<'a>(
                 }
                 let relative = from_git(name);
                 let metadata = fs::symlink_metadata(path.join(&relative)).map_err(|error| {
-                    let mut shown: String = relative
-                        .to_string_lossy()
-                        .chars()
-                        .flat_map(char::escape_default)
-                        .collect();
-                    if shown.len() > 160 {
-                        shown.truncate(160);
-                        shown.push_str("...");
-                    }
+                    let shown = shown_name(&relative.to_string_lossy());
                     // Git listed the file a moment ago, so a missing one was
                     // removed or renamed while the snapshot was being taken.
                     if error.kind() == io::ErrorKind::NotFound {
@@ -518,47 +590,18 @@ pub(crate) fn check_untracked_content<'a>(
                         io::Error::other(format!("untracked {shown}: {error}"))
                     }
                 })?;
-                if !metadata.is_file() && !metadata.is_symlink() {
-                    continue;
+                if metadata.is_file() || metadata.is_symlink() {
+                    untracked.add(metadata.len(), path, i > 0, &relative);
                 }
-                total = total.saturating_add(metadata.len());
-                let label = if i == 0 {
-                    relative.to_string_lossy().into_owned()
-                } else {
-                    format!(
-                        "{}/{}",
-                        path.file_name().unwrap_or_default().to_string_lossy(),
-                        relative.display()
-                    )
-                };
-                let mut label: String = label.chars().flat_map(char::escape_default).collect();
-                if label.len() > 160 {
-                    label.truncate(160);
-                    label.push_str("...");
-                }
-                largest.push((metadata.len(), label));
-                largest.sort_unstable_by(|a, b| b.cmp(a));
-                largest.truncate(3);
             }
         }
-        Ok((total, largest))
+        Ok(untracked)
     })()
     .map_err(|error| Failure {
         tree_hash: None,
         check: format!("cannot inspect untracked snapshot files: {error}"),
     })?;
-    let (total, largest) = inventory;
-    if total > UNTRACKED_CONTENT_LIMIT {
-        let files = largest
-            .into_iter()
-            .map(|(bytes, name)| format!("untracked {name} is {bytes} bytes"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(Failure { tree_hash: None, check: format!(
-            "untracked total is {total} bytes; the limit is {UNTRACKED_CONTENT_LIMIT} bytes; {files}"
-        ) });
-    }
-    Ok(())
+    inventory.check(None)
 }
 
 fn prune(path: &Path) -> io::Result<()> {
@@ -639,6 +682,8 @@ struct Fingerprint {
     head: String,
     files: BTreeMap<PathBuf, Option<FileStamp>>,
     staged_ignored: BTreeSet<PathBuf>,
+    /// The files that HEAD doesn't have, as far as they aren't ignored.
+    untracked: Vec<PathBuf>,
     /// The submodules in HEAD.
     gitlinks: Rc<BTreeSet<PathBuf>>,
 }
@@ -1008,6 +1053,7 @@ fn fingerprint(
             "--cached",
             "--others",
             "--exclude-standard",
+            "-t",
             "-z",
         ])
         .output()?;
@@ -1027,7 +1073,10 @@ fn fingerprint(
     for relative in &staged_ignored {
         paths.extend(relative.ancestors().map(Path::to_path_buf));
     }
-    for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+    let mut untracked = Vec::new();
+    for entry in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        // With -t a letter and a space precede each name; "?" is an untracked one.
+        let (tag, name) = entry.split_at(entry.len().min(2));
         if runner_owned(name) {
             continue;
         }
@@ -1041,6 +1090,9 @@ fn fingerprint(
             continue;
         }
         paths.extend(relative.ancestors().map(Path::to_path_buf));
+        if tag == b"? " {
+            untracked.push(relative);
+        }
     }
     let directories = command(path)
         .env("GIT_INDEX_FILE", &index.0)
@@ -1134,6 +1186,7 @@ fn fingerprint(
         head,
         files,
         staged_ignored,
+        untracked,
         gitlinks,
     })
 }
@@ -1382,6 +1435,14 @@ fn snapshot_with_hook_and_timeout(
                 ]);
                 output(&mut cmd)?
             };
+            let mut untracked = Untracked::default();
+            for name in &before.untracked {
+                if let Some(Some(stamp)) = before.files.get(name) {
+                    if !stamp.directory {
+                        untracked.add(stamp.size, path, index_number > 0, name);
+                    }
+                }
+            }
             return Ok(Snapshot {
                 path: path.into(),
                 repository,
@@ -1390,6 +1451,7 @@ fn snapshot_with_hook_and_timeout(
                 tree_hash: tree,
                 tip: None,
                 common_git_dir: Some(common_git_dir),
+                untracked,
             });
         }
         Err(io::Error::other(CHECKOUT_CHANGED))
@@ -1537,6 +1599,12 @@ impl Snapshots {
                 })?,
             );
         }
+        snapshots
+            .iter()
+            .fold(main.untracked.clone(), |total, sibling| {
+                total.merge(&sibling.untracked)
+            })
+            .check(hash.clone())?;
         let mut git_dependencies: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for checkout in std::iter::once(&main).chain(&snapshots) {
             let sources =
@@ -3087,6 +3155,53 @@ mod tests {
                 .unwrap_err()
                 .check
                 .contains("src/target/large")
+        );
+    }
+
+    #[test]
+    fn untracked_content_that_grows_during_the_capture_counts() {
+        let (scratch, checkout, spool, _) = repository();
+        let sibling = scratch.join("sibling");
+        git(&checkout, &["clone", "-q", ".", text(&sibling).unwrap()]).unwrap();
+        fs::write(sibling.join("beside"), [b'x'; 100]).unwrap();
+        // Git runs this filter only when it captures the file, after the first
+        // look at the sizes. It stands for a build that writes at that moment.
+        let filter = "test -e late || printf %01000d 0 >late; cat";
+        git(&checkout, &["config", "filter.build.clean", filter]).unwrap();
+        fs::create_dir_all(checkout.join(".git/info")).unwrap();
+        fs::write(
+            checkout.join(".git/info/attributes"),
+            "input filter=build\n",
+        )
+        .unwrap();
+        fs::write(checkout.join("input"), "input").unwrap();
+        let storage = Storage::open(&spool.join("store")).unwrap();
+        let build = |limit| {
+            let _ = fs::remove_file(checkout.join("late"));
+            TEST_UNTRACKED_LIMIT.set(Some(limit));
+            let built = Snapshots::build(
+                &Config::default(),
+                text(&checkout).unwrap(),
+                text(&checkout).unwrap(),
+                &[text(&sibling).unwrap().into()],
+                &spool,
+                Uuid::now_v7(),
+                None,
+                &storage,
+            );
+            TEST_UNTRACKED_LIMIT.set(None);
+            assert!(checkout.join("late").exists());
+            built.map(|_| ()).map_err(|failure| failure.check)
+        };
+        // "input" has 5 bytes, "late" 1000 and the sibling's "beside" 100.
+        assert_eq!(build(1105), Ok(()));
+        assert_eq!(
+            build(1104),
+            Err(
+                "untracked total is 1105 bytes; the limit is 1104 bytes; untracked late is 1000 \
+                 bytes; untracked sibling/beside is 100 bytes; untracked input is 5 bytes"
+                    .into()
+            )
         );
     }
 
