@@ -6,15 +6,12 @@ use super::VmConfig;
 use crate::storage::invalid;
 use std::io;
 
-#[cfg(any(windows, test))]
 const DEFAULT_PROCESSORS: u32 = 4;
-#[cfg(any(windows, test))]
 const MAX_PROCESSORS: u32 = 16;
 
 /// Check a configured count against the supported range and the host. An absent
 /// setting skips the host check, so an installation that never chose a count
 /// starts exactly as it did before the setting existed.
-#[cfg(any(windows, test))]
 pub(super) fn check(vm: &VmConfig, host_processors: u32) -> io::Result<()> {
     let Some(processors) = vm.vm_processors else {
         return Ok(());
@@ -33,7 +30,6 @@ pub(super) fn check(vm: &VmConfig, host_processors: u32) -> io::Result<()> {
 }
 
 /// The size arguments of the control script's `Prepare` operation.
-#[cfg(any(windows, test))]
 pub(super) fn prepare_size_args(vm: &VmConfig) -> [String; 4] {
     [
         "-MemoryMiB".into(),
@@ -41,16 +37,6 @@ pub(super) fn prepare_size_args(vm: &VmConfig) -> [String; 4] {
         "-VmProcessors".into(),
         vm.vm_processors.unwrap_or(DEFAULT_PROCESSORS).to_string(),
     ]
-}
-
-/// The QEMU backend pins its guest to four fixed host CPUs, so it refuses the
-/// setting instead of silently running with fewer processors than asked for.
-#[cfg(unix)]
-pub(super) fn refuse_on_qemu(vm: &VmConfig) -> io::Result<()> {
-    if vm.vm_processors.is_some() {
-        return Err(invalid("vm_processors in the Windows --vm-config works only with Hyper-V; the QEMU backend always gives the VM 4 processors, so remove the key"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -118,23 +104,6 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(message.contains("vm_processors"), "{value}: {message}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn qemu_backend_refuses_the_setting_even_at_its_own_size() {
-        for (setting, refused) in [("", false), ("vm_processors = 4", true)] {
-            let mut config = crate::engine::Config::new("state", "windows");
-            config.windows = Some(std::sync::Arc::new(parse(setting).unwrap()));
-            let message = crate::windows::host::validate(&config)
-                .unwrap_err()
-                .to_string();
-            assert_eq!(
-                message.contains("works only with Hyper-V"),
-                refused,
-                "{message}"
-            );
         }
     }
 }

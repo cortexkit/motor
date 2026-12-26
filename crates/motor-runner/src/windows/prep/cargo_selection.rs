@@ -2,7 +2,6 @@ use super::{registry_lock::*, *};
 
 pub(crate) struct Lock {
     pub manifest: String,
-    #[cfg(any(windows, test))]
     pub packages: Vec<RegistryPackage>,
 }
 
@@ -24,16 +23,10 @@ pub(super) fn select(
     roots: &[PathBuf],
     members: &BTreeSet<String>,
     regular: &BTreeSet<String>,
-    networked_fetch: bool,
 ) -> io::Result<Selection> {
-    select_with_warning(
-        plan,
-        roots,
-        members,
-        regular,
-        networked_fetch,
-        |path, error| warn_skipped(&plan.staging, path, error),
-    )
+    select_with_warning(plan, roots, members, regular, |path, error| {
+        warn_skipped(&plan.staging, path, error)
+    })
 }
 
 fn select_with_warning(
@@ -41,7 +34,6 @@ fn select_with_warning(
     roots: &[PathBuf],
     members: &BTreeSet<String>,
     regular: &BTreeSet<String>,
-    networked_fetch: bool,
     mut skip: impl FnMut(&Path, io::Error),
 ) -> io::Result<Selection> {
     let root = plan.staging.join(mapped(&plan.workspace)?);
@@ -69,9 +61,7 @@ fn select_with_warning(
     };
     let (strict, strict_roots) =
         super::super::prep_error::step("validate manifests", &plan.staging, || {
-            if !networked_fetch {
-                validate_configs(&root, &cwd)?;
-            }
+            validate_configs(&root, &cwd)?;
             let mut strict_roots = vec![root.clone()];
             for dir in checkout_ancestors(&root, &cwd) {
                 if let Some(manifest) = files.manifest(dir)? {
@@ -85,11 +75,9 @@ fn select_with_warning(
             }
             let mut strict = Vec::new();
             for dir in &strict_roots {
-                if !networked_fetch {
-                    validate_configs(&root, dir)?;
-                }
-                files.validate_workspace(dir, networked_fetch)?;
-                if let Some(lock) = files.lock(dir, !networked_fetch)? {
+                validate_configs(&root, dir)?;
+                files.validate_workspace(dir, false)?;
+                if let Some(lock) = files.lock(dir)? {
                     strict.push(lock);
                 }
             }
@@ -110,9 +98,7 @@ fn select_with_warning(
             continue;
         }
         let candidate = (|| {
-            if !networked_fetch {
-                validate_configs(&root, &dir)?;
-            }
+            validate_configs(&root, &dir)?;
             files.validate_workspace(&dir, true)?;
             let manifest = files
                 .manifest(&dir)?
@@ -123,7 +109,7 @@ fn select_with_warning(
                 ));
             }
             files
-                .lock(&dir, true)?
+                .lock(&dir)?
                 .ok_or_else(|| invalid("nested Cargo.lock is missing"))
         })();
         setup_control::check()?;
@@ -142,17 +128,6 @@ fn select_with_warning(
 }
 
 pub(in crate::windows) fn warn_skipped(staging: &Path, lockfile: &Path, error: io::Error) {
-    #[cfg(unix)]
-    eprintln!(
-        "{}",
-        super::super::prep_error::nested_warning(
-            staging,
-            lockfile.parent().unwrap_or(lockfile),
-            "skip nested Cargo workspace",
-            error,
-        )
-    );
-    #[cfg(windows)]
     tracing::warn!(workspace = %lockfile.parent().and_then(|path| path.strip_prefix(staging).ok()).unwrap_or(lockfile).display(),
         reason = %super::super::prep_error::diagnostic_reason(staging, &error),
         "skipping nested Cargo workspace");
@@ -176,7 +151,7 @@ impl SnapshotFiles<'_> {
             .map_err(|error| invalid(format!("{}: {error}", path.display())))
     }
 
-    fn lock(&self, dir: &Path, require_packages: bool) -> io::Result<Option<Lock>> {
+    fn lock(&self, dir: &Path) -> io::Result<Option<Lock>> {
         let path = dir.join("Cargo.lock");
         // Check the physical name even if the spelling in the snapshot differs.
         // On Windows a case alias might resolve to a file outside the tracked set.
@@ -200,17 +175,14 @@ impl SnapshotFiles<'_> {
         let contents = fs::read_to_string(path)?;
         validate_lock(&contents, &self.plan.routes)?;
         let value: toml::Value = toml::from_str(&contents).map_err(invalid)?;
-        if require_packages
-            && value
-                .get("package")
-                .and_then(toml::Value::as_array)
-                .is_none()
+        if value
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .is_none()
         {
             return Err(invalid("Cargo.lock has no package entries"));
         }
         let packages = locked_registry_packages(&contents)?;
-        #[cfg(not(any(windows, test)))]
-        drop(packages);
         Ok(Some(Lock {
             manifest: manifest
                 .strip_prefix(&self.plan.staging)
@@ -218,7 +190,6 @@ impl SnapshotFiles<'_> {
                 .to_str()
                 .ok_or_else(|| invalid("manifest path is not UTF-8"))?
                 .replace('\\', "/"),
-            #[cfg(any(windows, test))]
             packages,
         }))
     }

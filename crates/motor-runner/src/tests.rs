@@ -154,9 +154,6 @@ mod windows_backend;
 mod windows_environment;
 #[path = "tests/windows_instance.rs"]
 mod windows_instance;
-#[cfg(target_os = "linux")]
-#[path = "tests/windows_operator.rs"]
-mod windows_operator;
 #[path = "tests/workspace_access.rs"]
 mod workspace_access;
 #[path = "tests/workspace_lifetime.rs"]

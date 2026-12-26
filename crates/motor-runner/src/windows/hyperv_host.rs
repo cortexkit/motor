@@ -1,27 +1,19 @@
-use super::memory::{hyperv_memory_mib_allowed, MAX_MEMORY_MIB, MEMORY_STEP_MIB, MIN_MEMORY_MIB};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 pub(super) fn load(path: &Path) -> io::Result<VmConfig> {
     let vm: VmConfig = toml::from_str(&fs::read_to_string(path)?).map_err(invalid)?;
+    vm.check()?;
     if vm.layout_root != Path::new(r"C:\ProgramData\MotorRunner")
-        || vm.baseline.is_empty()
-        || !vm
-            .baseline
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_ .".contains(&b))
-        || Path::new(&vm.baseline).components().count() != 1
-        || !hyperv_memory_mib_allowed(vm.memory_mib)
-        || vm.cpu_set != [0, 1, 2, 3]
-        || !(1..=2).contains(&vm.concurrent_jobs)
-        || vm.toolchain_version.trim().is_empty()
         || vm.parent_sha256.len() != 64
         || !vm.parent_sha256.bytes().all(|b| b.is_ascii_hexdigit())
         || vm.prep_cargo_sha256.len() != 64
         || !vm.prep_cargo_sha256.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err(invalid(format!("invalid Hyper-V configuration: dedicated root, sealed baseline hashes, cpu_set [0, 1, 2, 3], {MIN_MEMORY_MIB}–{MAX_MEMORY_MIB} MiB in {MEMORY_STEP_MIB} MiB increments and at most two slots required; deploy one slot until native concurrency qualification is approved")));
+        return Err(invalid(
+            "invalid Hyper-V configuration: dedicated root and sealed baseline hashes required",
+        ));
     }
     let host_processors = std::thread::available_parallelism()?.get();
     super::processors::check(&vm, u32::try_from(host_processors).unwrap_or(u32::MAX))?;
@@ -165,8 +157,5 @@ pub(super) fn ensure_parent_guard(config: &Config) -> io::Result<()> {
             "Windows parent verification guard no longer identifies a sealed regular file",
         ));
     }
-    Ok(())
-}
-pub(super) fn grant_mirrors(_config: &Config) -> io::Result<()> {
     Ok(())
 }

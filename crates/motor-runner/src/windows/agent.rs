@@ -4,7 +4,7 @@ use super::*;
 use crate::backend;
 use crate::setup_control;
 use motor_winagent::{Bounds, Frame, Peer, Phase, Protocol, Stream};
-#[cfg(unix)]
+#[cfg(not(windows))]
 use std::os::unix::net::UnixStream;
 use std::{
     collections::VecDeque,
@@ -29,20 +29,18 @@ pub(crate) struct Runtime {
     cleanups: Mutex<VecDeque<super::vm::Resources>>,
     cleanup_ids: Mutex<std::collections::BTreeSet<Uuid>>,
     guest_evidence: super::evidence::GuestEvidence,
-    #[cfg(any(windows, test))]
     pub(super) slot_owners: super::slot::Owners,
     guest_agent_readiness: Mutex<Option<WindowsGuestAgentReadiness>>,
     returns: Mutex<std::collections::BTreeMap<Uuid, crate::return_paths::Collection>>,
     #[cfg(test)]
     pub(crate) available_memory_probe: Mutex<Option<super::memory::Probe>>,
-    #[cfg(test)]
+    #[cfg(not(windows))]
     pub(crate) cache_timings: Mutex<std::collections::BTreeMap<Uuid, motor_winagent::CacheTimings>>,
 }
 impl Runtime {
     pub(crate) fn take_returns(&self, id: Uuid) -> Option<crate::return_paths::Collection> {
         self.returns.lock().unwrap().remove(&id)
     }
-    #[cfg(any(windows, test))]
     pub(super) fn finish_prepare<T>(
         &self,
         id: Uuid,
@@ -83,13 +81,10 @@ impl Runtime {
     }
     pub(super) fn cleanup_failed(&self, id: Uuid, error: &io::Error) {
         self.cleanup_ids.lock().unwrap().insert(id);
-        #[cfg(any(windows, test))]
         if let Some(reason) = self.slot_owners.lock().unwrap().get_mut(&id) {
             *reason = format!("cleanup pending: {error}");
         }
-        let _ = error;
     }
-    #[cfg(any(windows, test))]
     pub(super) fn slot_busy(&self) -> io::Error {
         let owners = self.slot_owners.lock().unwrap();
         let detail = owners
@@ -156,7 +151,6 @@ impl Runtime {
         for (id, control) in self.jobs.lock().unwrap().iter() {
             if terminal.contains(id) && !control.done.load(Ordering::Acquire) {
                 tracing::warn!(job_id = %id, "reconciling Windows VM owned by terminal job");
-                #[cfg(any(windows, test))]
                 if let Some(reason) = self.slot_owners.lock().unwrap().get_mut(id) {
                     *reason = "cleanup pending: terminal job owner stopping".into();
                 }
@@ -200,7 +194,6 @@ impl Runtime {
         control.cancel.store(2, Ordering::Release);
         control.wake();
     }
-    #[cfg(any(target_os = "linux", windows, test))]
     pub(super) fn setup_aborted(&self, id: Uuid) -> bool {
         self.jobs
             .lock()
@@ -209,24 +202,20 @@ impl Runtime {
             .is_some_and(|c| c.cancel.load(Ordering::Acquire) > 0)
     }
 }
-#[cfg(any(windows, test))]
 pub(super) fn fresh_hyperv_nonce() -> String {
     // The baked guest's DVD reader accepts exactly 32 hexadecimal bytes. Keep
     // this value unchanged in both the media and the host protocol expectation.
     Uuid::now_v7().simple().to_string()
 }
-#[cfg(any(windows, test))]
 pub(super) fn qualification_io_is_quiet(elapsed_ms: u64, quiet_ms: u64, available: bool) -> bool {
     available && elapsed_ms >= 15_000 && quiet_ms >= 5_000
 }
-#[cfg(any(windows, test))]
 pub(super) fn qualification_json(bytes: &[u8], source: &str) -> io::Result<serde_json::Value> {
     let payload = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     serde_json::from_slice(payload).map_err(|error| {
         io::Error::other(format!("Invalid qualification JSON from {source}: {error}"))
     })
 }
-#[cfg(any(windows, test))]
 pub(super) fn qualification_disconnect_proof(
     log: &str,
     nonce: &str,
@@ -720,7 +709,7 @@ impl Transport {
         loop {
             if let Some(timings) = self.pending_cache.take() {
                 tracing::info!(job_id = %vm.id, ?timings, "Windows guest cache mount timings");
-                #[cfg(test)]
+                #[cfg(not(windows))]
                 vm.record_cache_timings(timings);
             }
             self.cancel_if_requested()?;
@@ -762,13 +751,9 @@ impl Transport {
     }
 }
 fn unit_exit(status: std::process::ExitStatus) -> io::Error {
-    if status.code() == Some(75) {
-        invalid("windows_slot_busy")
-    } else {
-        invalid(format!(
-            "Windows VM unit exited before agent reply: {status}"
-        ))
-    }
+    invalid(format!(
+        "Windows VM unit exited before agent reply: {status}"
+    ))
 }
 
 #[derive(Debug)]
@@ -903,13 +888,8 @@ fn materialize_attempt(
     if control.cancel.load(Ordering::Acquire) > 0 {
         return Err(invalid("Windows setup cancelled"));
     }
-    #[cfg(windows)]
     let nonce = fresh_hyperv_nonce();
-    #[cfg(not(windows))]
-    let nonce = Uuid::now_v7().to_string();
     let clock = Clock::new(config);
-    #[cfg(unix)]
-    let listener = resources.listen(config)?;
     let agent_path = resources.agent_path();
     let unit_started_ms = clock.now();
     resources.boot(config, &nonce)?;
@@ -936,7 +916,7 @@ fn materialize_attempt(
         let mut exit_code = None;
         let result = (|| {
             let bounds = Bounds::new(unit_started_ms);
-            #[cfg(test)]
+            #[cfg(not(windows))]
             let mut injected = resources.child.agent_stream();
             let stream = loop {
                 if thread_control.abandoned.load(Ordering::Acquire)
@@ -945,11 +925,9 @@ fn materialize_attempt(
                     return Err(invalid("Windows setup withdrawn"));
                 }
                 bounds.check(clock.now())?;
-                // qemu_args sets flock's conflict exit code to 75. Inspect
-                // the child first so an occupied VM lock refuses immediately,
-                // without waiting for a guest that never booted.
+                // Inspect the child first, so a VM that failed to start refuses
+                // at once instead of waiting for a guest that never booted.
                 if let Some(status) = resources.child.try_wait()? {
-                    #[cfg(any(windows, test))]
                     if !status.success() {
                         let vm_config = thread_config
                             .windows
@@ -965,9 +943,10 @@ fn materialize_attempt(
                     }
                     return Err(unit_exit(status));
                 }
-                #[cfg(test)]
-                if let Some(stream) = injected.take() {
-                    break stream;
+                #[cfg(not(windows))]
+                match injected.take() {
+                    Some(stream) => break stream,
+                    None => std::thread::park_timeout(Duration::from_millis(5)),
                 }
                 #[cfg(windows)]
                 match resources.connect_agent() {
@@ -979,16 +958,6 @@ fn materialize_attempt(
                                 error.raw_os_error().unwrap_or(0),
                             ),
                         ));
-                    }
-                }
-                #[cfg(unix)]
-                match listener.as_ref().expect("production VM listener").accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::park_timeout(Duration::from_millis(5))
-                    }
-                    Err(e) => {
-                        return Err(super::vm::path_error("accept agent socket", &agent_path, e))
                     }
                 }
             };

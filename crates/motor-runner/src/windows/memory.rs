@@ -4,25 +4,18 @@ use crate::engine::Config;
 pub(crate) type Probe = std::sync::Arc<dyn Fn() -> std::io::Result<u64> + Send + Sync>;
 
 // Size Hyper-V job VMs in whole GiB to fit the supported Windows hosts.
-#[cfg(any(windows, test))]
 pub(super) const MIN_MEMORY_MIB: u64 = 8192;
-#[cfg(any(windows, test))]
 pub(super) const MAX_MEMORY_MIB: u64 = 16384;
-#[cfg(any(windows, test))]
 pub(super) const MEMORY_STEP_MIB: u64 = 1024;
 
-#[cfg(any(windows, test))]
 pub(super) fn hyperv_memory_mib_allowed(mib: u64) -> bool {
     (MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&mib) && mib.is_multiple_of(MEMORY_STEP_MIB)
 }
 
-#[cfg(any(windows, test))]
 const MIB: u64 = 1024 * 1024;
 // Leave physical memory for the host and Hyper-V beyond the guest's RAM.
-#[cfg(any(windows, test))]
 const HOST_HEADROOM_MIB: u64 = 1024;
 
-#[cfg(any(windows, test))]
 pub(crate) fn vm_start_wait(config: &Config) -> Option<String> {
     let vm = config.windows.as_ref()?;
     #[cfg(test)]
@@ -50,11 +43,6 @@ pub(crate) fn vm_start_wait(config: &Config) -> Option<String> {
             "host_memory (available unknown, need {needed_mib} MiB: {error})"
         )),
     }
-}
-
-#[cfg(not(any(windows, test)))]
-pub(crate) fn vm_start_wait(_: &Config) -> Option<String> {
-    None
 }
 
 #[cfg(windows)]

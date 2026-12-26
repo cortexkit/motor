@@ -787,6 +787,7 @@ pub(crate) fn locked_dependencies(lockfile: &str) -> io::Result<Vec<GitDependenc
 }
 
 impl Trees {
+    #[cfg(any(windows, test))]
     pub fn dependency_fetch_routes(
         &self,
         dependencies: &[GitDependency],

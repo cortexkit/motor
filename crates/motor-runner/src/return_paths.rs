@@ -900,6 +900,7 @@ fn store_chunk(directory: &Path, position: usize, data: &[u8]) -> io::Result<()>
     chunk.sync_all()
 }
 
+#[cfg(any(windows, test))]
 /// Receives a guest stream into the same durable spool as the host collector.
 /// Incomplete files and abandoned streams are deleted before their reservation
 /// can be released by the engine's existing cleanup pass.
@@ -919,6 +920,7 @@ pub(crate) struct StreamedCollection {
     failed: bool,
 }
 
+#[cfg(any(windows, test))]
 impl StreamedCollection {
     pub(crate) fn new(request: &Run, job_directory: &Path) -> io::Result<Self> {
         let directory = format!("{RETURNED_DIRECTORY_PREFIX}{}", Uuid::now_v7());
@@ -1078,6 +1080,7 @@ impl StreamedCollection {
     }
 }
 
+#[cfg(any(windows, test))]
 impl Drop for StreamedCollection {
     fn drop(&mut self) {
         if !self.finished {

@@ -61,21 +61,21 @@ world-readable for this reason: rewriting its ACLs on the RAM overlay copies
 the whole toolchain into memory and does not finish within the attach budget.
 
 `motor-runner tenant-agent` runs as root and serves port 54, also restricted
-to the host CID. It handles `attach_tenant`, `post_restore`, `cancel`, `drain`,
-`resume`, `status` and `args_status`. The image must provide `CARGO_HOME`
+to the host CID. A job VM handles `attach_tenant`, `status`, `job_status`,
+`cancel`, `diagnostics` and `set_remote_cache_write_block`; a recovery VM
+handles only `recover_workspace`. The image must provide `CARGO_HOME`
 (image tools), `RUSTUP_HOME`, `HOME` and `PATH` in the agent's environment.
-Fresh attachment mounts the XFS tenant disk at `/tenant`, binds the fixed
+Fresh attachment mounts the XFS workspace disk at `/tenant`, binds the fixed
 `/Users` and `/home` roots and the read-only image Cargo tools, and probes
 cross-bind-mount reflinks before starting the transient
-`motor-tenant-runner.service` unit. Runner options are read from
-`/tenant/runner-args`; its state root is `/tenant/state` and Cargo home is
+`motor-tenant-runner.service` unit. Runner options come from the boot
+arguments; its state root is `/tenant/state` and Cargo home is
 `/tenant/cargo-home`. Attachment sets the tenant host name and maps it in
 `/etc/hosts`, but gives the VM itself no nameserver: the attach request's
 resolvers are validated only, and `net` jobs get their own resolv.conf inside
 their namespaces. The agent waits
 `motor_protocol::TENANT_RUNNER_READINESS_WAIT` for the runner to listen; the
-host's attach read deadline is derived from it with a margin. Restore only refreshes the clock and entropy; it does
-not remount the disk or restart the runner.
+host's attach read deadline is derived from it with a margin.
 Attachment refuses symlinks, non-root-owned directories and writable-by-others
 directories in persisted mount paths, and pins bind sources with open directory
 descriptors. It removes only a stale socket node and waits until the runner

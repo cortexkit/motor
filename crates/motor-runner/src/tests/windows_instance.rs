@@ -117,31 +117,16 @@ fn windows_startup_quarantine_preserves_private_state_tree_traversal_acls() {
     }
     drop(runner);
 }
-use std::os::unix::{
-    fs::{MetadataExt, PermissionsExt},
-    process::ExitStatusExt,
-};
+use std::os::unix::{fs::MetadataExt, process::ExitStatusExt};
 
 pub(super) fn config(f: &Fixture) -> Config {
     let root = f.scratch.join("windows-parent/windows");
-    for name in [
-        "baselines",
-        "vm/overlays",
-        "vm/caches",
-        "vm/sockets",
-        "staging",
-        "state/windows",
-    ] {
+    for name in ["baselines", "vm/caches", "staging", "state/windows"] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
     let root = root.canonicalize().unwrap();
-    let baseline = root.join("baselines/job-1.qcow2");
-    if !baseline.exists() {
-        fs::write(&baseline, b"sealed fixture").unwrap();
-    }
-    fs::set_permissions(&baseline, fs::Permissions::from_mode(0o440)).unwrap();
     let vm = root.join("vm.toml");
-    fs::write(&vm, format!("layout_root = {:?}\nbaseline = \"job-1.qcow2\"\nmemory_mib = 16384\ncpu_set = [12, 13, 14, 15]\ntoolchain_version = \"1.99.0\"\n", root.to_str().unwrap())).unwrap();
+    fs::write(&vm, format!("layout_root = {:?}\nbaseline = \"job-1.vhdx\"\nmemory_mib = 16384\ncpu_set = [0, 1, 2, 3]\ntoolchain_version = \"1.99.0\"\n", root.to_str().unwrap())).unwrap();
     let mut config = f.config();
     config.instance = "windows".into();
     config.state_root = root.join("state");
@@ -230,7 +215,7 @@ fn direct_collection_cleanup_preserves_existing_job_records() {
 struct InProcessWindows;
 impl Backend for InProcessWindows {
     fn materialize(&self, config: &Config, _trees: &Trees, setup: &Setup) -> io::Result<Prepared> {
-        assert_eq!(setup.cpus, [12, 13, 14, 15]);
+        assert_eq!(setup.cpus, [0, 1, 2, 3]);
         let cwd = config
             .windows
             .as_ref()
@@ -518,7 +503,7 @@ async fn service_stop_closes_admission_and_durably_refuses_queued_work_without_a
 }
 
 #[test]
-fn windows_open_requires_vm_config_and_a_sealed_regular_baseline() {
+fn windows_open_requires_a_valid_vm_config() {
     let f = Fixture::new();
     let mut c = f.config();
     c.backend = BackendKind::WindowsVm;
@@ -528,28 +513,24 @@ fn windows_open_requires_vm_config_and_a_sealed_regular_baseline() {
         .to_string()
         .contains("--vm-config"));
     let c = config(&f);
-    let vm = VmConfig::load(c.vm_config.as_ref().unwrap()).unwrap();
+    let path = c.vm_config.clone().unwrap();
+    let vm = VmConfig::load(&path).unwrap();
     assert_eq!(vm.overlay_growth_quota_bytes, 40 << 30);
-    fs::remove_file(vm.baseline_path()).unwrap();
-    assert!(Runner::open(c.clone())
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("baseline"));
-    fs::write(vm.baseline_path(), b"wrong mode").unwrap();
-    fs::set_permissions(vm.baseline_path(), fs::Permissions::from_mode(0o444)).unwrap();
-    assert!(Runner::open(c.clone())
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("0440"));
-    fs::remove_file(vm.baseline_path()).unwrap();
-    std::os::unix::fs::symlink(&f.main, vm.baseline_path()).unwrap();
-    assert!(Runner::open(c)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("regular file"));
+    let contents = fs::read_to_string(&path).unwrap();
+    for (setting, wrong) in [
+        ("\"job-1.vhdx\"", "\"../job-1.vhdx\""),
+        ("memory_mib = 16384", "memory_mib = 16385"),
+        ("[0, 1, 2, 3]", "[12, 13, 14, 15]"),
+        ("\"1.99.0\"", "\"1.99.0\"\nconcurrent_jobs = 3"),
+        ("\"1.99.0\"", "\" \""),
+    ] {
+        fs::write(&path, contents.replace(setting, wrong)).unwrap();
+        let error = Runner::open(c.clone()).err().expect(wrong).to_string();
+        assert!(
+            error.contains("invalid Hyper-V configuration"),
+            "{wrong}: {error}"
+        );
+    }
     assert!(!f.config().state_dir().exists());
 }
 
@@ -618,7 +599,7 @@ async fn windows_weights_are_fixed_and_the_caller_catalog_is_unused() {
         let job = &inner.jobs[&request.job_id];
         assert_eq!(job.weight, 4);
         assert_eq!(job.request.as_ref().unwrap().weight_hint, Some(4));
-        assert_eq!(job.cpus, [12, 13, 14, 15]);
+        assert_eq!(job.cpus, [0, 1, 2, 3]);
         assert!(inner.catalog.workspaces.is_empty());
     }
     f.clock.fetch_add(RETENTION_MS + 1, Ordering::SeqCst);
@@ -720,21 +701,11 @@ fn windows_prepare_is_refused_before_validation_reservation_or_filesystem_work()
 }
 
 #[test]
-fn windows_health_and_status_use_the_instance_units_and_baseline_toolchain() {
+fn windows_health_and_status_use_the_baseline_toolchain() {
     let f = Fixture::new();
-    let mut c = config(&f);
-    c.systemd_command = Some(Arc::new(|args| {
-        if args.contains(&"--state=failed") {
-            assert_eq!(args.last(), Some(&"motor-windows-windows-*"));
-            Ok(output("motor-job-linux.service loaded failed failed Linux\nmotor-windows-other-a.service loaded failed failed other\nmotor-windows-windows-a.service loaded failed failed Windows\n"))
-        } else {
-            Ok(output(""))
-        }
-    }));
-    let runner = Runner::open_with_backend(c, Box::new(InProcessWindows)).unwrap();
+    let runner = Runner::open_with_backend(config(&f), Box::new(InProcessWindows)).unwrap();
     let status = runner.runner_status();
     assert_eq!(status.status.rustc_version, "1.99.0");
-    assert_eq!(status.health.as_ref().unwrap().failed_job_units, Some(1));
     let mut shape = serde_json::to_value(status.health.unwrap()).unwrap();
     assert_eq!(shape["permits_held"], 0);
     assert_eq!(shape["permits_cap"], runner.config().max_weight);
@@ -760,26 +731,12 @@ fn windows_health_and_status_use_the_instance_units_and_baseline_toolchain() {
     }
     assert_eq!(shape.as_object().unwrap().len(), 8);
     assert!(shape.get("rustc_version").is_none());
-    let mut linux = f.config();
-    linux.systemd_command = Some(Arc::new(|args| {
-        assert_eq!(args.last(), Some(&"motor-job-*"));
-        Ok(output("motor-job-a.service loaded failed failed Linux\nmotor-windows-windows-a.service loaded failed failed Windows\n"))
-    }));
-    assert_eq!(
-        Runner::open(linux)
-            .unwrap()
-            .runner_status()
-            .health
-            .unwrap()
-            .failed_job_units,
-        Some(1)
-    );
 }
 
 fn seed_disk(vm: &VmConfig, key: &str, last_used: u64, marked: bool) -> PathBuf {
     let caches = vm.caches();
     let disk = caches.disk(key);
-    fs::write(&disk, b"fake qcow2 allocated bytes").unwrap();
+    fs::write(&disk, b"cache disk").unwrap();
     caches.attach(key, last_used).unwrap();
     if !marked {
         caches
@@ -813,12 +770,9 @@ fn windows_cache_key_includes_baseline_name_and_toolchain() {
     let initial = vm.caches().disk(&f.key);
     assert_eq!(initial, vm.caches().disk(&f.key));
     assert_ne!(initial, vm.caches().disk("another workspace"));
-    let changed_baseline = vm.layout_root.join("baselines/job-2.qcow2");
-    fs::write(&changed_baseline, b"new sealed baseline").unwrap();
-    fs::set_permissions(changed_baseline, fs::Permissions::from_mode(0o440)).unwrap();
     let contents = fs::read_to_string(vm_path)
         .unwrap()
-        .replace("job-1.qcow2", "job-2.qcow2");
+        .replace("job-1.vhdx", "job-2.vhdx");
     fs::write(vm_path, &contents).unwrap();
     vm = VmConfig::load(vm_path).unwrap();
     let new_baseline = vm.caches().disk(&f.key);
@@ -862,8 +816,8 @@ fn windows_cache_container_allocation_threshold_uses_virtual_size() {
     let c = config(&f);
     let vm = VmConfig::load(c.vm_config.as_ref().unwrap()).unwrap();
     for (index, (report, keep)) in [
-        (r#"{"actual-size":35,"virtual-size":40}"#, true),
-        (r#"{"actual-size":36,"virtual-size":40}"#, false),
+        (r#"{"allocated_bytes":35,"virtual_bytes":40}"#, true),
+        (r#"{"allocated_bytes":36,"virtual_bytes":40}"#, false),
         (
             "\u{feff}{\"allocated_bytes\":90,\"virtual_bytes\":100}",
             false,
@@ -871,7 +825,7 @@ fn windows_cache_container_allocation_threshold_uses_virtual_size() {
         (r#"{"allocated_bytes":100,"virtual_bytes":100}"#, false),
         (r#"{"allocated_bytes":1,"virtual_bytes":0}"#, true),
         (
-            r#"{"actual-size":18446744073709551615,"virtual-size":18446744073709551615}"#,
+            r#"{"allocated_bytes":18446744073709551615,"virtual_bytes":18446744073709551615}"#,
             false,
         ),
     ]
@@ -961,27 +915,11 @@ fn windows_pressure_is_lru_and_never_evicts_marked_recent_or_owned_disks() {
 }
 
 #[test]
-fn windows_reconcile_stops_orphan_units_and_uses_windows_names_for_status() {
+fn windows_restart_settles_interrupted_jobs_and_names_their_vm_in_status() {
     let f = Fixture::new();
-    let mut c = config(&f);
+    let c = config(&f);
     let unit_id = Uuid::now_v7();
     let name = format!("motor-windows-windows-{unit_id}.service");
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let log = events.clone();
-    let orphan_name = format!("motor-windows-windows-{}.service", Uuid::now_v7());
-    let orphan = orphan_name.clone();
-    c.systemd_command = Some(Arc::new(move |args| {
-        log.lock()
-            .unwrap()
-            .push(args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        Ok(if args[0] == "list-units" {
-            output(&format!("{orphan} loaded active running orphan\nmotor-job-linux.service loaded active running Linux\n"))
-        } else if args[0] == "show" {
-            output("LoadState=loaded\nActiveState=active\nSubState=running\n")
-        } else {
-            output("")
-        })
-    }));
     let now = (c.clock)();
     let mut booting = Job::new(Uuid::now_v7(), None, now, 0, 4);
     booting.setup_ms = Some(now);
@@ -1018,198 +956,6 @@ fn windows_reconcile_stops_orphan_units_and_uses_windows_names_for_status() {
     drop(inner);
     let status = runner.job_status(started.id).unwrap();
     assert_eq!(status.unit, Some(name.clone()));
-    assert_eq!(status.unit_alive, Some(true));
-    WindowsBackend
-        .cancel(runner.config(), &started, true)
-        .unwrap();
-    let events = events.lock().unwrap();
-    assert_eq!(events[0].last().unwrap(), "motor-windows-windows-*");
-    assert_eq!(events[1], ["stop", &orphan_name]);
-    assert!(events[2].iter().any(|arg| arg == &name));
-    assert!(!events
-        .iter()
-        .any(|args| args.iter().any(|s| s == "motor-job-linux.service")));
+    assert_ne!(status.unit_alive, Some(true));
     assert!(runner.replay(started.id, 0).unwrap().iter().any(|frame| matches!(frame, Frame::Output(out) if String::from_utf8_lossy(&out.bytes.0).contains(&name))));
-}
-
-fn host_fixture(f: &Fixture, fault: &'static str) -> Config {
-    let mut c = config(f);
-    let vm = VmConfig::load(c.vm_config.as_ref().unwrap()).unwrap();
-    let root = vm.layout_root.clone();
-    fs::write(root.parent().unwrap().join("slot.lock"), b"").unwrap();
-    for path in [
-        root.parent().unwrap().to_path_buf(),
-        root.clone(),
-        root.join("vm"),
-        root.join("vm/sockets"),
-    ] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o711)).unwrap();
-    }
-    for path in [
-        root.join("state"),
-        root.join("state/windows"),
-        root.join("staging"),
-        root.join("vm/overlays"),
-        root.join("vm/caches"),
-    ] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o710)).unwrap();
-    }
-    fs::set_permissions(root.join("baselines"), fs::Permissions::from_mode(0o750)).unwrap();
-    fs::set_permissions(
-        root.parent().unwrap().join("slot.lock"),
-        fs::Permissions::from_mode(0o660),
-    )
-    .unwrap();
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if program == "/usr/bin/getent" {
-            let name = &args[1];
-            if fault == "missing_account" && name == "motor-qemu" {
-                return Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(256),
-                    stdout: Vec::new(),
-                    stderr: b"missing motor-qemu".to_vec(),
-                });
-            }
-            let uid = if name == "motor-qemu" || fault == "shared_account" {
-                60001
-            } else {
-                60002
-            };
-            let shell = if fault == "login_shell" {
-                "/bin/bash"
-            } else {
-                "/usr/sbin/nologin"
-            };
-            return Ok(output(&format!(
-                "{name}:x:{uid}:{uid}::/nonexistent:{shell}\n"
-            )));
-        }
-        if program == "/usr/bin/id" {
-            return Ok(output(if args[0] == "-u" {
-                "60003"
-            } else if fault == "admin_group" {
-                "motor-prep sudo"
-            } else {
-                "motor-qemu kvm"
-            }));
-        }
-        if program == "/usr/bin/sudo" {
-            if args.contains(&"-U".to_string()) {
-                return Ok(if fault == "sudo_grant" {
-                    output("(ALL) NOPASSWD: ALL")
-                } else {
-                    std::process::Output {
-                        status: std::process::ExitStatus::from_raw(256),
-                        stdout: b"account is not allowed to run sudo".to_vec(),
-                        stderr: Vec::new(),
-                    }
-                });
-            }
-            if fault == "runner_sudo"
-                || (fault == "mirror_acl" && args.contains(&"/usr/bin/setfacl".to_string()))
-            {
-                return Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(256),
-                    stdout: Vec::new(),
-                    stderr: b"sudo denied".to_vec(),
-                });
-            }
-            return Ok(output(""));
-        }
-        if program == "/usr/bin/getfacl" {
-            let path = Path::new(args.last().unwrap());
-            let acl = if path == vm.baseline_path() {
-                "user::r--\nuser:60001:r--\ngroup::r--\nmask::r--\nother::---\n"
-            } else if path == root.join("baselines") {
-                if fault == "missing_acl" {
-                    "user::rwx\ngroup::r-x\nother::---\n"
-                } else {
-                    "user::rwx\nuser:60001:r-x\ngroup::r-x\nmask::r-x\nother::---\n"
-                }
-            } else if path == root.join("vm/overlays") || path == root.join("vm/caches") {
-                "user::rwx\nuser:60001:--x\ngroup::---\nmask::--x\nother::---\n"
-            } else if path == root.join("state")
-                || path == root.join("state/windows")
-                || path == root.join("staging")
-            {
-                if fault == "extra_acl" {
-                    "user::rwx\nuser:60002:--x\nuser:60001:rwx\ngroup::---\nmask::rwx\nother::---\n"
-                } else {
-                    "user::rwx\nuser:60002:--x\ngroup::---\nmask::--x\nother::---\n"
-                }
-            } else if path == root.join("state/windows/jobs") {
-                "user::rwx\ngroup::---\nother::---\n"
-            } else if path.ends_with("slot.lock") {
-                "user::rw-\nuser:60001:rw-\ngroup::---\nmask::rw-\nother::---\n"
-            } else {
-                "user::rwx\ngroup::--x\nother::--x\n"
-            };
-            return Ok(output(acl));
-        }
-        assert_eq!(program, "/usr/bin/find");
-        assert!(args.contains(&"-P".to_string()));
-        assert!(args.contains(&"u:motor-prep:rX".to_string()));
-        Ok(output(""))
-    }));
-    c
-}
-
-#[test]
-fn windows_startup_fails_closed_on_accounts_sudo_and_host_layout_acls() {
-    for fault in [
-        "missing_account",
-        "shared_account",
-        "login_shell",
-        "admin_group",
-        "sudo_grant",
-        "runner_sudo",
-        "missing_acl",
-        "extra_acl",
-        "mirror_acl",
-    ] {
-        let f = Fixture::new();
-        let c = host_fixture(&f, fault);
-        let error = Runner::open(c).err().expect("unsafe startup must fail");
-        let expected = match fault {
-            "missing_account" => "missing motor-qemu",
-            "shared_account" => "distinct accounts",
-            "login_shell" => "non-login shell",
-            "admin_group" => "administrative group",
-            "sudo_grant" => "no sudo grants",
-            "runner_sudo" | "mirror_acl" => "sudo denied",
-            "missing_acl" | "extra_acl" => "host-layout ACL",
-            _ => unreachable!(),
-        };
-        assert!(error.to_string().contains(expected), "{fault}: {error}");
-    }
-    let f = Fixture::new();
-    let runner = Runner::open(host_fixture(&f, "none")).unwrap();
-    assert_eq!(runner.config().max_weight, 4);
-    assert_eq!(runner.status().rustc_version, "1.99.0");
-    assert!(runner.config().workspace_roots.is_empty());
-}
-
-#[test]
-fn windows_startup_rejects_symlinked_layout_roots_and_different_state_roots() {
-    let f = Fixture::new();
-    let mut c = host_fixture(&f, "none");
-    c.state_root = f.scratch.join("elsewhere");
-    assert!(Runner::open(c)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("--state-root"));
-    let c = host_fixture(&f, "none");
-    let vm = VmConfig::load(c.vm_config.as_ref().unwrap()).unwrap();
-    fs::remove_dir(vm.layout_root.join("vm/caches")).unwrap();
-    std::os::unix::fs::symlink(
-        vm.layout_root.join("vm/overlays"),
-        vm.layout_root.join("vm/caches"),
-    )
-    .unwrap();
-    assert!(Runner::open(c)
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("unsafe Windows host-layout path"));
 }

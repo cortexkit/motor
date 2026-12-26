@@ -85,8 +85,11 @@ impl Config {
     fn hold_blocked_by_backend(&self) -> bool {
         // A failed Hyper-V cleanup may leave a VM running. Withhold the grant
         // until cleanup succeeds, even if the hold expires without a grant.
+        #[cfg(any(windows, test))]
+        if self.windows_instance() && self.windows_runtime.cleanup_in_progress() {
+            return true;
+        }
         self.backend_degraded()
-            || (self.windows_instance() && self.windows_runtime.cleanup_in_progress())
     }
 
     fn hold_workspace_busy(&self, _workspace: &str, _job_id: Uuid) -> bool {

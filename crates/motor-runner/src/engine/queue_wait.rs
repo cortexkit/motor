@@ -143,6 +143,7 @@ impl QueueWaitDetail {
 }
 
 impl Runner {
+    #[cfg(any(windows, test))]
     pub(super) fn job_vm_start_blocked(
         &self,
         inner: &Inner,

@@ -985,10 +985,11 @@ impl Runner {
         if self.config().macos_instance() {
             return crate::macos::warm_disks(self.config());
         }
-        self.config()
-            .windows
-            .as_ref()
-            .map_or_else(|| Ok(Vec::new()), |vm| vm.caches().warm_disks())
+        #[cfg(any(windows, test))]
+        if let Some(vm) = &self.config().windows {
+            return vm.caches().warm_disks();
+        }
+        Ok(Vec::new())
     }
 
     pub fn runner_status(&self) -> RunnerStatusReply {
@@ -1128,7 +1129,10 @@ impl Runner {
                 fill_permits: self.core.config.tenant_vm.then_some(0),
                 held_workspaces,
                 queue_wait_1h: Some(counters.queue_wait(now)),
+                #[cfg(any(windows, test))]
                 windows_guest_agent: self.core.config.windows_runtime.guest_agent_readiness(),
+                #[cfg(not(any(windows, test)))]
+                windows_guest_agent: None,
                 remote_cache,
             }
         };
@@ -1144,6 +1148,7 @@ impl Runner {
     }
 
     fn disk_candidates(&self, inner: &Inner) -> io::Result<Vec<Candidate>> {
+        #[cfg(any(windows, test))]
         if self.core.config.windows_instance() {
             return self.windows_disk_candidates(inner);
         }
@@ -1582,6 +1587,23 @@ impl Runner {
         }
     }
 
+    /// Whether pressure cleanup is deleting this workspace's VM cache disk.
+    pub(super) fn vm_cache_evicting(&self, inner: &Inner, request: &Run) -> bool {
+        #[cfg(any(windows, test))]
+        if let Some(vm) = &self.core.config.windows {
+            return inner.evicting_caches.contains(
+                &vm.caches().disk(
+                    crate::caller_path::request(request)
+                        .caller_workspace_key
+                        .text(),
+                ),
+            );
+        }
+        let _ = (inner, request);
+        false
+    }
+
+    #[cfg(any(windows, test))]
     fn live_cache_disks(&self, inner: &Inner) -> BTreeSet<PathBuf> {
         let caches = self
             .core
@@ -1600,6 +1622,7 @@ impl Runner {
             .collect()
     }
 
+    #[cfg(any(windows, test))]
     fn windows_disk_candidates(&self, inner: &Inner) -> io::Result<Vec<Candidate>> {
         let vm = self.core.config.windows.as_ref().expect("Windows config");
         let device = crate::filesystem::device(&self.core.trees.state)?;
@@ -2163,12 +2186,15 @@ impl Runner {
                 });
                 let sandboxes = self.core.trees.state.join("sandboxes");
                 let trash = self.core.trees.state.join("trash");
+                #[cfg(any(windows, test))]
                 let staging = self
                     .core
                     .config
                     .windows
                     .as_ref()
                     .map(|vm| vm.layout_root.join("staging"));
+                #[cfg(not(any(windows, test)))]
+                let staging: Option<PathBuf> = None;
                 let next = candidates.into_iter().find(|c| {
                     if attempted.contains(&c.path)
                         || inner.eviction_retry_after.contains_key(&c.path)
@@ -2243,7 +2269,9 @@ impl Runner {
                 }
                 continue;
             }
+            #[cfg(any(windows, test))]
             let caches = self.core.config.windows.as_ref().map(|vm| vm.caches());
+            #[cfg(any(windows, test))]
             let _cache_lock = if candidate.cache_disk {
                 let caches = caches.as_ref().unwrap();
                 let result = (|| -> io::Result<Option<File>> {

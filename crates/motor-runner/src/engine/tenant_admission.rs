@@ -13,9 +13,11 @@ impl Config {
     pub(super) fn vm_memory_mib(&self) -> Option<u64> {
         if self.macos_instance() {
             Some(MACOS_VM_MEMORY_MIB)
-        } else if self.windows_instance() {
-            self.windows.as_ref().map(|vm| vm.memory_mib)
         } else {
+            #[cfg(any(windows, test))]
+            if self.windows_instance() {
+                return self.windows.as_ref().map(|vm| vm.memory_mib);
+            }
             None
         }
     }

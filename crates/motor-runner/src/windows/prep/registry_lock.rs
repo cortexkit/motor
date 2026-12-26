@@ -94,10 +94,8 @@ pub(in crate::windows) fn conflicting_checksums(name: &str, version: &str) -> io
     ))
 }
 
-#[cfg(any(windows, test))]
 pub(in crate::windows) type PackagesByName = BTreeMap<String, Vec<RegistryPackage>>;
 
-#[cfg(any(windows, test))]
 pub(in crate::windows) fn prepare_packages(
     strict: &[cargo_selection::Lock],
     optional: &[cargo_selection::Lock],
@@ -132,7 +130,6 @@ pub(in crate::windows) fn prepare_packages(
     Ok((accepted, manifests))
 }
 
-#[cfg(any(windows, test))]
 fn package_updates(
     accepted: &PackagesByName,
     packages: &[RegistryPackage],

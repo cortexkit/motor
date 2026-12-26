@@ -111,6 +111,7 @@ mod tree_access;
 mod version_sweep;
 #[cfg(target_os = "linux")]
 mod vsock;
+#[cfg(any(windows, test))]
 mod windows;
 mod workspace;
 mod workspace_access;
@@ -200,13 +201,6 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     server::tenant_channel(runner, socket).await
-}
-
-#[doc(hidden)]
-#[cfg(unix)]
-#[cfg(unix)]
-pub fn windows_prepare(path: &std::path::Path) -> std::io::Result<()> {
-    windows::prepare_entry(path)
 }
 
 pub use motor_protocol::allowed_env;

@@ -565,41 +565,6 @@ fn local_inputs_are_lexical_and_require_discovered_manifests() {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn host_requires_the_memory_limited_units_parsed_plan() {
-    let scratch = ScratchDir::new("bun-parser-unit");
-    let config = config(scratch.path());
-    let staging = scratch.join("staging");
-    let checkout = staging.join("m/project");
-    fs::create_dir_all(&checkout).unwrap();
-    fs::write(checkout.join("package.json"), "{}").unwrap();
-    fs::write(
-        checkout.join("bun.lock"),
-        r#"{"lockfileVersion":1,"workspaces":{"":{}},"packages":{}}"#,
-    )
-    .unwrap();
-    assert!(prepare(
-        &config,
-        uuid::Uuid::now_v7(),
-        &staging,
-        "/repo",
-        std::slice::from_ref(&checkout)
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("BunLockInvalid"));
-    write_parsed_locks(&staging).unwrap();
-    prepare(
-        &config,
-        uuid::Uuid::now_v7(),
-        &staging,
-        "/repo",
-        &[checkout],
-    )
-    .unwrap();
-}
-
 #[cfg(unix)]
 pub(super) fn config(root: &Path) -> crate::engine::Config {
     let mut config = crate::engine::Config::new(root.join("state"), "bun");
@@ -1601,19 +1566,7 @@ fn unused_workspace_member_lockfile_is_not_parsed_in_any_preparation_path() {
     let staging = scratch.join("staging");
     let checkout = stage_workspace(&staging);
     fs::write(checkout.join("packages/member/bun.lock"), "not a lockfile").unwrap();
-    write_parsed_locks(&staging).unwrap();
-    let parsed =
-        serde_json::from_slice(&fs::read(staging.join("bun-parsed.json")).unwrap()).unwrap();
-    prepare_impl(
-        &config,
-        None,
-        &staging,
-        "/repo",
-        &[checkout],
-        |_| panic!(),
-        Some(&parsed),
-    )
-    .unwrap();
+    prepare_with_fetch(&config, &staging, "/repo", &[checkout], |_| panic!()).unwrap();
     let manifest = bun::prepare_cache(
         &staging.join("bun-seed"),
         &staging.join("m"),

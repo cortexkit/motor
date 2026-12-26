@@ -9,13 +9,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-fn extension() -> &'static str {
-    if cfg!(windows) {
-        "vhdx"
-    } else {
-        "qcow2"
-    }
-}
+const EXTENSION: &str = "vhdx";
 
 pub(crate) struct CacheDisks {
     root: PathBuf,
@@ -53,9 +47,7 @@ pub(crate) struct CacheCandidate {
 
 #[derive(Deserialize)]
 pub(crate) struct DiskUsage {
-    #[serde(alias = "actual-size")]
     allocated_bytes: u64,
-    #[serde(alias = "virtual-size")]
     virtual_bytes: u64,
 }
 
@@ -79,7 +71,7 @@ impl CacheDisks {
     }
     pub(crate) fn disk(&self, workspace: &str) -> PathBuf {
         self.root
-            .join(format!("{}.{}", self.key(workspace), extension()))
+            .join(format!("{}.{}", self.key(workspace), EXTENSION))
     }
     pub(crate) fn marker(&self, disk: &Path) -> PathBuf {
         disk.with_extension("attached")
@@ -92,7 +84,7 @@ impl CacheDisks {
     }
     fn valid_disk(&self, path: &Path) -> bool {
         path.parent() == Some(self.root.as_path())
-            && path.extension().is_some_and(|s| s == extension())
+            && path.extension().is_some_and(|s| s == EXTENSION)
             && path.file_stem().is_some_and(|s| {
                 s.len() == 64 && s.to_string_lossy().bytes().all(|b| b.is_ascii_hexdigit())
             })
@@ -165,7 +157,6 @@ impl CacheDisks {
     }
     /// Persist attachment before starting a VM. A crash at any subsequent phase
     /// leaves the marker in place, forcing startup to discard the disk.
-    #[allow(dead_code)]
     pub(crate) fn attach(&self, workspace: &str, now: u64) -> io::Result<PathBuf> {
         let disk = self.disk(workspace);
         let _lock = self.lock(&disk)?;
@@ -222,7 +213,6 @@ impl CacheDisks {
 
     /// Reuse requires a known outcome, clean agent dismount after command stop,
     /// and normal VM unit exit. A disk at least 90% allocated also starts cold.
-    #[allow(dead_code)]
     pub(crate) fn complete(
         &self,
         workspace: &str,
@@ -250,7 +240,7 @@ impl CacheDisks {
             atomic_json(&self.usage(&disk), &usage).map_err(|error| {
                 super::vm::path_error("write cache usage", &self.usage(&disk), error)
             })?;
-            // Both VM backends call completion only after proving the VM stopped.
+            // The VM backend calls completion only after proving the VM stopped.
             super::source_mtimes::ended(
                 super::source_mtimes::Store::File(&disk),
                 &self.source_mtimes(workspace),
@@ -307,7 +297,7 @@ impl CacheDisks {
         for entry in fs::read_dir(&self.root)? {
             let path = entry?.path();
             if path.extension().is_some_and(|s| s == "attached") {
-                let disk = path.with_extension(extension());
+                let disk = path.with_extension(EXTENSION);
                 let _lock = self.lock(&disk)?;
                 self.remove(&disk)?;
             }

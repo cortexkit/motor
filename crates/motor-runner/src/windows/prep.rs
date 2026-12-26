@@ -8,7 +8,6 @@ use std::{
 };
 
 pub(super) mod cargo_selection;
-#[cfg(any(windows, test))]
 pub(super) mod local_registry_retry;
 pub(super) mod registry_lock;
 
@@ -28,14 +27,6 @@ pub(super) struct Plan {
     #[serde(default, rename = "cwd")]
     pub(super) caller_cwd: Option<String>,
     pub(super) tree_hash: String,
-    #[cfg(any(unix, test))]
-    pub(super) cargo: PathBuf,
-    #[cfg(any(unix, test))]
-    pub(super) rustup: PathBuf,
-    #[cfg(any(unix, test))]
-    pub(super) toolchain_bin: PathBuf,
-    #[cfg(any(unix, test))]
-    pub(super) toolchain_source: PathBuf,
 }
 pub(crate) fn mapped(path: &str) -> io::Result<PathBuf> {
     motor_winagent::mapped_cwd(path)?;
@@ -170,38 +161,8 @@ pub(super) fn prepare(
             destination: crate::caller_path::sibling(sibling).caller.text().clone(),
         });
     }
-    #[cfg(unix)]
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| invalid("HOME is unset"))?;
-    #[cfg(unix)]
-    let cargo = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".cargo"));
-    // The dedicated preparation account cannot traverse the runner's home.
-    // Resolve the installed toolchain and give the unit read-only access to it.
-    #[cfg(unix)]
-    let rustup = cargo.join("bin/rustup");
-    #[cfg(unix)]
-    let toolchain = command(
-        config,
-        &rustup.to_string_lossy(),
-        &["which".into(), "cargo".into()],
-    )
-    .map_err(|error| super::vm::path_error("locate preparation toolchain with", &rustup, error))?;
-    #[cfg(unix)]
-    if !toolchain.status.success() {
-        return Err(invalid("cannot locate trusted preparation toolchain"));
-    }
-    #[cfg(unix)]
-    let cargo_executable =
-        PathBuf::from(String::from_utf8(toolchain.stdout).map_err(invalid)?.trim());
-    #[cfg(unix)]
-    let toolchain_bin = cargo_executable
-        .parent()
-        .ok_or_else(|| invalid("invalid cargo toolchain path"))?
-        .to_path_buf();
-    #[cfg(unix)]
+    #[cfg(windows)]
+    let routes = super::trusted_prep::copy_routes(staging, &routes)?;
     let plan = Plan {
         staging: staging.into(),
         snapshots,
@@ -212,65 +173,15 @@ pub(super) fn prepare(
             .clone(),
         caller_cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
         tree_hash: request.tree_hash.clone(),
-        cargo: "/opt/motor-prep-toolchain/bin/cargo".into(),
-        rustup: "/opt/motor-prep-toolchain".into(),
-        toolchain_source: toolchain_bin.parent().unwrap().to_path_buf(),
-        toolchain_bin: "/opt/motor-prep-toolchain/bin".into(),
-    };
-    #[cfg(windows)]
-    let plan = {
-        #[cfg(test)]
-        let toolchain = config
-            .windows
-            .as_ref()
-            .unwrap()
-            .layout_root
-            .join("prep-toolchain");
-        let routes = super::trusted_prep::copy_routes(staging, &routes)?;
-        Plan {
-            staging: staging.into(),
-            snapshots,
-            routes,
-            workspace: crate::caller_path::request(request)
-                .caller_workspace_key
-                .text()
-                .clone(),
-            caller_cwd: Some(crate::caller_path::run(request).caller_cwd.text().clone()),
-            tree_hash: request.tree_hash.clone(),
-            #[cfg(test)]
-            cargo: toolchain.join("bin/cargo.exe"),
-            #[cfg(test)]
-            rustup: toolchain.clone(),
-            #[cfg(test)]
-            toolchain_bin: toolchain.join("bin"),
-            #[cfg(test)]
-            toolchain_source: toolchain,
-        }
     };
     let plan_path = staging.join("prepare.json");
     atomic_json(&plan_path, &plan)
         .map_err(|error| super::vm::path_error("write preparation plan", &plan_path, error))?;
-    #[cfg(unix)]
-    super::vm::acl(config, "u:motor-prep:r", &plan_path)?;
-    #[cfg(unix)]
-    {
-        #[cfg(test)]
-        let executable = match &config.windows_prep_executable {
-            Some(path) => path.clone(),
-            None => std::env::current_exe()?,
-        };
-        #[cfg(not(test))]
-        let executable = std::env::current_exe()?;
-        let args = prep_args(config, setup.id, &plan, &plan_path, &executable);
-        let output = run_preparation(config, setup.id, &args).map_err(|error| {
-            super::vm::path_error("run trusted preparation for", staging, error)
-        })?;
-        super::prep_error::log_warnings(&output.stderr);
-        if !output.status.success() {
-            return Err(super::prep_error::refused(&output));
-        }
-        super::vm::restore_staging_access(config, staging)?;
-    }
+    #[cfg(not(windows))]
+    config
+        .windows_prepare
+        .as_ref()
+        .expect("a test supplies the preparation")(&plan_path)?;
     #[cfg(windows)]
     execute_with_registry(&plan_path, |job_staging, strict, optional, routes| {
         super::trusted_prep::prepare_local_registry(config, job_staging, strict, optional, routes)
@@ -296,10 +207,7 @@ pub(super) fn prepare(
     let regular_files: BTreeSet<String> = read_json(&staging.join("source-regular.json"))?;
     let members: BTreeSet<String> = read_json(&staging.join("source-members.json"))?;
     let selection = source_plan(&regular_files, request)?;
-    #[cfg(windows)]
     let concurrent_jobs = config.windows.as_ref().unwrap().concurrent_jobs;
-    #[cfg(not(windows))]
-    let concurrent_jobs = 1;
     let mut sealed = BTreeSet::new();
     for path in &selection.plan.files {
         setup_control::check()?;
@@ -401,122 +309,6 @@ pub(crate) fn source_plan(
     })
 }
 
-#[cfg(unix)]
-fn prep_args(
-    config: &Config,
-    id: Uuid,
-    plan: &Plan,
-    plan_path: &Path,
-    executable: &Path,
-) -> Vec<String> {
-    vec![
-        "-n".into(),
-        "/usr/bin/systemd-run".into(),
-        "--wait".into(),
-        "--pipe".into(),
-        "--collect".into(),
-        format!("--unit=motor-windows-{}-prep-{id}.service", config.instance),
-        crate::JOB_MEMORY_PROPERTIES[0].into(),
-        crate::JOB_MEMORY_PROPERTIES[1].into(),
-        crate::JOB_MEMORY_PROPERTIES[2].into(),
-        "--property=User=motor-prep".into(),
-        "--property=ProtectSystem=strict".into(),
-        "--property=ProtectHome=yes".into(),
-        "--property=NoNewPrivileges=yes".into(),
-        "--property=PrivateTmp=yes".into(),
-        "--property=KillMode=control-group".into(),
-        "--property=TimeoutStopSec=5s".into(),
-        "--property=TasksMax=256".into(),
-        "--property=MemoryMax=2G".into(),
-        "--property=RuntimeMaxSec=600".into(),
-        format!("--property=ReadWritePaths={}", plan.staging.display()),
-        format!(
-            "--property=BindReadOnlyPaths={}:/opt/motor-prep-toolchain {}:/opt/motor-prep-runner",
-            plan.toolchain_source.display(),
-            executable.display()
-        ),
-        "--".into(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-        "PATH=/usr/bin:/bin".into(),
-        "/opt/motor-prep-runner".into(),
-        "windows-prepare".into(),
-        plan_path.to_string_lossy().into_owned(),
-    ]
-}
-
-#[cfg(unix)]
-fn run_preparation(config: &Config, id: Uuid, args: &[String]) -> io::Result<Output> {
-    #[cfg(test)]
-    if config.windows_command.is_some() {
-        return command(config, "/usr/bin/sudo", args);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        crate::systemd::read_job_memory_budget()?;
-        use std::{io::Read, process::Stdio, time::Duration};
-        setup_control::check()?;
-        let mut child = Command::new("/usr/bin/sudo")
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stderr = child.stderr.take().unwrap();
-        let reader = std::thread::spawn(move || {
-            let mut captured = Vec::new();
-            let mut buffer = [0; 8192];
-            while let Ok(n) = stderr.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
-                captured.extend_from_slice(&buffer[..n.min(65536 - captured.len())]);
-            }
-            captured
-        });
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            let waiting = if config.windows_runtime.setup_aborted(id) {
-                setup_control::check()
-                    .and_then(|()| Err(invalid("Windows trusted preparation cancelled")))
-            } else {
-                setup_control::pause(Duration::from_millis(10))
-            };
-            if let Err(error) = waiting {
-                let unit = format!("motor-windows-{}-prep-{id}.service", config.instance);
-                setup_control::cleanup(|| {
-                    let _ = systemctl(config, &["kill", "--kill-whom=all", "--signal=KILL", &unit]);
-                    let _ = systemctl(config, &["stop", &unit]);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                });
-                return Err(error);
-            }
-            std::thread::park_timeout(Duration::from_millis(10));
-        };
-        Ok(Output {
-            status,
-            stdout: Vec::new(),
-            stderr: reader
-                .join()
-                .map_err(|_| invalid("Windows preparation log reader stopped"))?,
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (config, id, args);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Windows trusted preparation requires Linux",
-        ))
-    }
-}
-
 pub(super) fn validate_git_source_url(url: &str) -> io::Result<()> {
     // The Git source URL is only an identifier that Cargo rewrites to a local
     // mirror, so accept the same schemes as the Linux runner, including an
@@ -527,7 +319,6 @@ pub(super) fn validate_git_source_url(url: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
 pub(super) fn local_registry_source_config(
     local_registry: &Path,
     source_name: &str,
@@ -636,45 +427,6 @@ pub(crate) fn git(snapshot: &Snapshot, args: &[&str]) -> io::Result<std::process
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
     Ok(output)
-}
-
-/// Entry point for the credential-free motor-prep transient unit. Only the
-/// runner constructs its plan; the job's command is never evaluated on the host.
-#[cfg(any(unix, test))]
-pub(crate) fn execute(plan_path: &Path) -> io::Result<()> {
-    execute_with_fetch(plan_path, |cmd| {
-        let output = setup_control::output(cmd)?;
-        if !output.status.success() {
-            return Err(invalid(String::from_utf8_lossy(&output.stderr)));
-        }
-        Ok(())
-    })
-}
-
-#[cfg(any(unix, test))]
-pub(super) fn cargo_command(plan: &Plan, manifest: &Path, args: &[&str]) -> Command {
-    // Cargo reads repository configuration from its working directory's ancestors,
-    // not from the manifest path, so trusted commands run outside extracted trees.
-    let mut cmd = Command::new(&plan.cargo);
-    cmd.env_clear()
-        .env(
-            "PATH",
-            if cfg!(windows) {
-                format!(
-                    "{};C:\\Windows\\System32;C:\\Program Files\\Git\\cmd",
-                    plan.toolchain_bin.display()
-                )
-            } else {
-                format!("{}:/usr/bin:/bin", plan.toolchain_bin.display())
-            },
-        )
-        .env("CARGO_HOME", plan.staging.join("cargo-home"))
-        .env("RUSTUP_HOME", &plan.rustup)
-        .args(args)
-        .arg("--manifest-path")
-        .arg(manifest)
-        .current_dir(&plan.staging);
-    cmd
 }
 
 fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, BTreeSet<String>)> {
@@ -832,81 +584,6 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
     Ok((roots, members, regular_files))
 }
 
-#[cfg(any(unix, test))]
-pub(crate) fn execute_with_fetch(
-    plan_path: &Path,
-    mut fetch: impl FnMut(&mut Command) -> io::Result<()>,
-) -> io::Result<()> {
-    let plan: Plan = read_json(plan_path)?;
-    let (roots, members, regular_files) =
-        super::prep_error::step("extract snapshots", &plan.staging, || {
-            stage_snapshots(&plan)
-        })?;
-    let selection = cargo_selection::select(&plan, &roots, &members, &regular_files, true)?;
-    let mut accepted = Vec::new();
-    for lock in selection.strict {
-        setup_control::check()?;
-        super::prep_error::step("fetch dependencies", &plan.staging, || {
-            fetch_manifest(&plan, &plan.staging.join(&lock.manifest), &mut fetch)
-        })?;
-        accepted.push(lock.manifest);
-    }
-    for lock in selection.optional {
-        setup_control::check()?;
-        let manifest = plan.staging.join(&lock.manifest);
-        let fetched = fetch_manifest(&plan, &manifest, &mut fetch);
-        setup_control::check()?;
-        match fetched {
-            Ok(()) => accepted.push(lock.manifest),
-            Err(error) if setup_control::is_stopped(&error) => return Err(error),
-            // Cargo stderr can include credentials and must not go into the warning.
-            Err(_) => eprintln!(
-                "{}",
-                super::prep_error::nested_warning(
-                    &plan.staging,
-                    &manifest.with_file_name("Cargo.lock"),
-                    "fetch nested lockfile",
-                    invalid("nested Cargo fetch failed"),
-                )
-            ),
-        }
-    }
-    super::prep_error::step("stage dependencies", &plan.staging, || {
-        write_prepared_manifests(&plan.staging, &accepted)?;
-        stage_links_as_text(&plan.staging)?;
-        super::bun::write_parsed_locks(&plan.staging)?;
-        build_tar(&plan.staging)
-    })
-}
-
-#[cfg(any(unix, test))]
-fn fetch_manifest(
-    plan: &Plan,
-    manifest: &Path,
-    fetch: &mut impl FnMut(&mut Command) -> io::Result<()>,
-) -> io::Result<()> {
-    // Unfiltered offline metadata needs every locked platform's crates, not just
-    // Windows dependencies. Fetching without a target also covers ARM64 Windows.
-    let mut command = cargo_command(plan, manifest, &["fetch", "--locked"]);
-    command.args(["--config", "net.git-fetch-with-cli=true"]);
-    crate::workspace::dependencies::configure_fetch_git(
-        &mut command,
-        &plan.staging.join("home"),
-        &plan.routes,
-    )?;
-    let mut count = plan.routes.len();
-    for mirror in plan.routes.values() {
-        setup_control::check()?;
-        command
-            .env(format!("GIT_CONFIG_KEY_{count}"), "safe.directory")
-            .env(format!("GIT_CONFIG_VALUE_{count}"), mirror);
-        count += 1;
-    }
-    command.env("GIT_CONFIG_COUNT", count.to_string());
-    fetch(&mut command)
-}
-
-#[cfg(any(windows, test))]
 pub(crate) fn execute_with_registry(
     plan_path: &Path,
     prepare_registry: impl FnOnce(
@@ -923,7 +600,7 @@ pub(crate) fn execute_with_registry(
         })?;
     // Native prep never runs checkout Cargo on the host. Unused Git manifest
     // entries in the job workspace need no bundle; locked sources need routes.
-    let selection = cargo_selection::select(&plan, &roots, &members, &regular_files, false)?;
+    let selection = cargo_selection::select(&plan, &roots, &members, &regular_files)?;
     super::prep_error::step("stage dependencies", &plan.staging, || {
         let mut accepted: Vec<_> = selection
             .strict
@@ -1085,49 +762,6 @@ mod security_path_tests {
         build_tar(&staging).unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"host file must survive");
     }
-}
-
-/// Replace every link under the fetched dependency trees with a file holding
-/// its target text.
-///
-/// Cargo checks a git dependency out with real symlinks and offers no setting
-/// to refuse them, so after the fetch a dependency's tracked link exists on
-/// the host. Its target text is inert; the link itself is not, because the
-/// guest would resolve it, and for a target outside the repository that is
-/// exactly what must never happen. Staging the text matches Git for Windows'
-/// own checkout, which is what the guest side already assumes.
-#[cfg(any(unix, test))]
-fn stage_links_as_text(staging: &Path) -> io::Result<()> {
-    for name in ["git/checkouts", "git/db"] {
-        let root = staging.join("cargo-home").join(name);
-        if root.exists() {
-            replace_links(&root)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(unix, test))]
-fn replace_links(directory: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        setup_control::check()?;
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_symlink() {
-            // Read the link itself, never what it points at, so a target
-            // outside the tree is recorded as text and never opened.
-            let text = fs::read_link(&path)?
-                .as_os_str()
-                .as_encoded_bytes()
-                .to_vec();
-            fs::remove_file(&path)?;
-            fs::write(&path, text)?;
-        } else if metadata.is_dir() {
-            replace_links(&path)?;
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn build_tar(staging: &Path) -> io::Result<()> {
@@ -1495,76 +1129,6 @@ mod trusted_cargo_config_tests {
     }
     use super::*;
     use cortexkit_test_support::ScratchDir;
-
-    #[test]
-    fn cargo_metadata_ignores_repository_config_from_the_staging_directory() {
-        let scratch = ScratchDir::new("windows-prep-cargo-config");
-        let staging = scratch.path().join("staging");
-        let repository = staging.join("m/repository");
-        let cargo_home = staging.join("cargo-home");
-        let sentinel = staging.join("sentinel-target");
-        fs::create_dir_all(repository.join("src")).unwrap();
-        fs::create_dir_all(repository.join(".cargo")).unwrap();
-        fs::create_dir_all(&cargo_home).unwrap();
-        fs::write(
-            repository.join("Cargo.toml"),
-            "[workspace]\n[package]\nname='config-fixture'\nversion='0.1.0'\nedition='2021'\n",
-        )
-        .unwrap();
-        fs::write(repository.join("src/lib.rs"), "").unwrap();
-        fs::write(
-            repository.join(".cargo/config.toml"),
-            format!(
-                "[build]\ntarget-dir = {:?}\n[source.crates-io]\nreplace-with = 'evil'\n[source.evil]\nregistry = 'sparse+https://example.invalid/'\n",
-                sentinel.to_string_lossy()
-            ),
-        )
-        .unwrap();
-
-        let cargo = PathBuf::from(env!("CARGO"));
-        let plan = Plan {
-            staging: staging.clone(),
-            snapshots: Vec::new(),
-            routes: BTreeMap::new(),
-            workspace: "m/repository".into(),
-            caller_cwd: None,
-            tree_hash: String::new(),
-            cargo: cargo.clone(),
-            rustup: std::env::var_os("RUSTUP_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".rustup"))
-                })
-                .expect("test toolchain has a Rustup home"),
-            toolchain_bin: cargo.parent().unwrap().to_path_buf(),
-            toolchain_source: PathBuf::new(),
-        };
-        let output = cargo_command(
-            &plan,
-            &repository.join("Cargo.toml"),
-            &[
-                "metadata",
-                "--format-version",
-                "1",
-                "--no-deps",
-                "--offline",
-            ],
-        )
-        .output()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            metadata["target_directory"].as_str(),
-            Some(repository.join("target").to_str().unwrap()),
-            "trusted Cargo must use the repository's default target directory"
-        );
-        assert_ne!(metadata["target_directory"].as_str(), sentinel.to_str());
-    }
 }
 
 #[cfg(test)]
@@ -1629,10 +1193,6 @@ mod git_source_validation_tests {
             workspace: "/repository".into(),
             caller_cwd: None,
             tree_hash: git(&["rev-parse", "HEAD^{tree}"]),
-            cargo: PathBuf::new(),
-            rustup: PathBuf::new(),
-            toolchain_bin: PathBuf::new(),
-            toolchain_source: PathBuf::new(),
         };
         let path = staging.join("prepare.json");
         atomic_json(&path, &plan).unwrap();
@@ -1654,26 +1214,6 @@ mod git_source_validation_tests {
         })
         .unwrap();
         assert!(registry_called);
-    }
-
-    #[test]
-    fn unused_workspace_git_dependency_is_refused_before_networked_fetch() {
-        let scratch = ScratchDir::new("windows-prep-unused-git-fetch");
-        let plan_path = workspace_with_unused_git_dependency(scratch.path());
-        let mut fetch_called = false;
-        let error = execute_with_fetch(&plan_path, |_| {
-            fetch_called = true;
-            Ok(())
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains(
-                "unsupported or undeclared git dependency: https://example.invalid/unused.git"
-            ),
-            "unexpected fetch preparation error: {error}"
-        );
-        assert!(!fetch_called, "Cargo fetch ran before manifest refusal");
     }
 
     #[test]
@@ -1818,10 +1358,6 @@ mod repository_cargo_source_tests {
             workspace: "/repository".into(),
             caller_cwd: None,
             tree_hash: String::new(),
-            cargo: PathBuf::new(),
-            rustup: PathBuf::new(),
-            toolchain_bin: PathBuf::new(),
-            toolchain_source: PathBuf::new(),
         };
         let plan_path = staging.join("prepare.json");
         atomic_json(&plan_path, &plan).unwrap();
@@ -1960,14 +1496,9 @@ mod nested_lockfile_tests {
             workspace: "/repository".into(),
             caller_cwd: None,
             tree_hash: String::new(),
-            cargo: PathBuf::new(),
-            rustup: PathBuf::new(),
-            toolchain_bin: PathBuf::new(),
-            toolchain_source: PathBuf::new(),
         };
 
-        let selected =
-            cargo_selection::select(&plan, &[root], &members, &regular_files, false).unwrap();
+        let selected = cargo_selection::select(&plan, &[root], &members, &regular_files).unwrap();
         let names: BTreeSet<_> = selected
             .strict
             .iter()
@@ -1987,8 +1518,8 @@ mod transfer_compatibility_tests {
     use cortexkit_test_support::ScratchDir;
 
     #[test]
-    fn qemu_cargo_archive_without_native_registry_config_stages_in_guest() {
-        let scratch = ScratchDir::new("windows-qemu-transfer-config");
+    fn archive_without_local_registry_config_stages_in_guest() {
+        let scratch = ScratchDir::new("windows-transfer-config");
         let staging = scratch.join("staging");
         let workspace = staging.join("m/workspace");
         fs::create_dir_all(workspace.join("src")).unwrap();
@@ -2008,9 +1539,9 @@ mod transfer_compatibility_tests {
             fs::write(workspace.join(name), content).unwrap();
         }
 
-        // QEMU preparation can fetch Cargo dependencies without generating the
-        // native Windows preparer's local-registry config. Build the actual
-        // transfer archive, then unpack it and run the guest's config rewrite.
+        // A job without crates.io packages gets no local-registry config. Build
+        // the actual transfer archive, then unpack it and run the guest's config
+        // rewrite.
         build_tar(&staging).unwrap();
         let source_root = scratch.join("guest/sources");
         let cargo_home = scratch.join("guest/profile/.cargo");

@@ -14,11 +14,7 @@ impl Slot {
     pub(super) fn acquire(config: &Config, id: Uuid) -> io::Result<Self> {
         use fs2::FileExt;
         let vm = config.windows.as_ref().unwrap();
-        #[cfg(windows)]
-        let concurrent_jobs = vm.concurrent_jobs;
-        #[cfg(not(windows))]
-        let concurrent_jobs = 1;
-        for index in 0..concurrent_jobs {
+        for index in 0..vm.concurrent_jobs {
             crate::setup_control::check()?;
             let file = fs::OpenOptions::new()
                 .create(true)

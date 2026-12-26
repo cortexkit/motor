@@ -29,11 +29,14 @@ fn unix_s() -> u64 {
 /// response the same runner sends after boot.
 pub fn runner_hello(config: &crate::Config, started: bool, gate_jobs: bool) -> Frame {
     Frame::Hello {
+        #[cfg(any(windows, test))]
         job_vm_memory_mib: config
             .windows
             .as_ref()
             .filter(|_| config.windows_instance())
             .map(|vm| vm.memory_mib),
+        #[cfg(not(any(windows, test)))]
+        job_vm_memory_mib: None,
         return_paths: config.supports_returns(),
         return_chunked_max_bytes: config.return_chunked_max_bytes,
         return_chunked: config.supports_returns(),
@@ -63,8 +66,7 @@ mod hello_tests {
     fn hello_reports_fixed_windows_job_vm_memory_only() {
         let mut config = Config::new("state", "hello-memory");
         config.backend = BackendKind::WindowsVm;
-        // The Windows target uses Hyper-V; Unix uses QEMU. Neither needs a
-        // running VM to advertise the memory from its parsed configuration.
+        // The memory comes from the parsed configuration, not from a running VM.
         let native_fields = if cfg!(windows) {
             "parent_sha256 = 'parent'\nprep_cargo_sha256 = 'cargo'\n"
         } else {

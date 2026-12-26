@@ -113,24 +113,8 @@ impl Drop for Lease {
     }
 }
 pub(crate) fn log_pin_usage() {
-    // Compare tracked leases with the kernel on Linux so an untracked open
-    // descriptor is visible too. Never emit registry paths or credentials.
-    #[cfg(target_os = "linux")]
-    let open_pin_fds = fs::read_dir("/proc/self/fd").ok().map(|entries| {
-        entries
-            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-            .filter(|path| {
-                let path = path.to_string_lossy();
-                path.contains("/bun-cas/")
-                    && (path.ends_with(".pin") || path.ends_with(".pin (deleted)"))
-            })
-            .count()
-    });
-    #[cfg(not(target_os = "linux"))]
-    let open_pin_fds: Option<usize> = None;
     tracing::info!(
         runner_pins = ACTIVE_PINS.load(Ordering::Relaxed),
-        ?open_pin_fds,
         "Bun package pin usage"
     );
 }
@@ -146,28 +130,6 @@ impl Lease {
     }
     pub(crate) fn pin_count(&self) -> usize {
         self.pins.len()
-    }
-    // Only the Linux descriptor-count test uses it (it reads /proc/self/fd).
-    #[cfg(target_os = "linux")]
-    pub(crate) fn prepare_for_test(root: &Path) -> Self {
-        let source = Provenance {
-            registry: "https://registry.npmjs.org/".into(),
-            origin: "https://registry.npmjs.org".into(),
-            scope: None,
-            credentialed: false,
-        };
-        let mut lease = Self::default();
-        for body in [b"first".as_slice(), b"second", b"third"] {
-            let integrity = Integrity {
-                algorithm: "sha256".into(),
-                hex: format!("{:x}", Sha256::digest(body)),
-            };
-            get(root, &source, &integrity, 1024, &mut lease, || {
-                Ok(body.to_vec())
-            })
-            .unwrap();
-        }
-        lease
     }
 }
 

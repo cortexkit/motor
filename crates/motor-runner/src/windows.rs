@@ -1,14 +1,12 @@
-//! Each job executes in a disposable Windows VM, not in a Linux host shell.
-//! The motor-prep account prepares its files, and motor-qemu runs the VM. The
-//! host saves the Started job record on disk before asking the guest to run the
+//! Each job executes in a disposable Hyper-V VM, not in a host shell. The host
+//! saves the Started job record on disk before asking the guest to run the
 //! command, so a failed record write or a crash before that request starts nothing.
+//!
+//! Only the Windows runner has this module. Tests on Unix compile it with
+//! `windows/test_vm.rs` in place of Hyper-V.
 use crate::{backend::*, engine::Config, platform, storage::*, workspace::Trees};
-#[cfg(any(windows, test))]
-use motor_protocol::RefusalReason;
-use motor_protocol::{Uuid, WindowsGuestAgentReadiness};
+use motor_protocol::{RefusalReason, Uuid, WindowsGuestAgentReadiness};
 use serde::Deserialize;
-#[cfg(any(unix, test))]
-use std::process::Output;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
@@ -16,15 +14,11 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-#[cfg(unix)]
-use std::{os::unix::fs::PermissionsExt, path::Component};
 
 mod agent;
 mod bun;
 mod caches;
 mod evidence;
-#[cfg(unix)]
-mod host;
 #[cfg(windows)]
 #[path = "windows/hyperv_host.rs"]
 mod host;
@@ -33,19 +27,18 @@ mod hvsock;
 mod local_path;
 mod memory;
 pub(crate) mod prep;
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod prep_error;
 mod processors;
 #[cfg(test)]
 pub(crate) mod returned_tests;
-#[cfg(any(windows, test))]
 mod slot;
 use crate::source_mtimes;
 #[cfg(test)]
 mod staging;
 #[cfg(windows)]
 mod trusted_prep;
-#[cfg(unix)]
+#[cfg(not(windows))]
+#[path = "windows/test_vm.rs"]
 pub(crate) mod vm;
 #[cfg(windows)]
 #[path = "windows/hyperv.rs"]
@@ -57,8 +50,8 @@ pub(crate) fn probe_slot(config: &Config) -> io::Result<()> {
 }
 pub(crate) use caches::CacheDisks;
 pub(crate) use memory::vm_start_wait;
-#[cfg(test)]
-pub(crate) use vm::VmHook;
+#[cfg(not(windows))]
+pub(crate) use vm::{PrepareHook, UsageHook, VmHook};
 
 #[cfg(windows)]
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -71,29 +64,6 @@ pub(crate) fn service_stop_requested() -> bool {
     SERVICE_STOP_REQUESTED.load(Ordering::Acquire)
 }
 
-#[cfg(unix)]
-/// Prepare a QEMU job's resources for `id` and drop them at once, as a setup
-/// attempt that fails right after `Resources::prepare` would.
-#[cfg(all(test, unix))]
-pub(crate) fn prepare_and_drop_resources(
-    config: &crate::engine::Config,
-    id: uuid::Uuid,
-    workspace: &str,
-) -> std::io::Result<()> {
-    let staging = config
-        .windows
-        .as_ref()
-        .expect("validated Windows config")
-        .layout_root
-        .join("staging")
-        .join(id.to_string());
-    vm::Resources::prepare(config, staging, id, workspace).map(drop)
-}
-
-#[cfg(unix)]
-pub(crate) fn prepare_entry(path: &Path) -> std::io::Result<()> {
-    prep::execute(path).inspect_err(|error| eprintln!("{}", prep_error::error_line(error)))
-}
 #[cfg(windows)]
 pub(crate) fn probe_peers() -> io::Result<()> {
     hvsock::probe_peers()
@@ -124,10 +94,6 @@ pub(crate) fn ensure_parent_guard(config: &Config) -> io::Result<()> {
     host::ensure_parent_guard(config)
 }
 
-#[cfg(test)]
-pub(crate) type CommandHook =
-    std::sync::Arc<dyn Fn(&str, &[String]) -> io::Result<Output> + Send + Sync>;
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VmConfig {
@@ -153,16 +119,11 @@ pub(crate) struct VmConfig {
     #[cfg(windows)]
     #[serde(default)]
     pub guest_agent_sha256: Option<String>,
-    #[cfg(windows)]
     #[serde(default = "one_slot")]
     pub concurrent_jobs: u32,
-    #[cfg(any(windows, test))]
     pub hold_window: Option<crate::hold::Window>,
 }
-/// The guest agent's readiness for the sealed parent is read by the Windows
-/// service and its qualification commands; the Unix backend never starts a
-/// Windows guest, so only the portable tests use it there.
-#[cfg(any(windows, test))]
+/// Whether the sealed parent image holds this release's guest agent.
 pub(crate) fn guest_agent_readiness(
     parent_agent_sha256: Option<&str>,
     release_agent_sha256: &str,
@@ -195,7 +156,6 @@ pub(crate) fn guest_agent_readiness(
     }
 }
 
-#[cfg(windows)]
 fn one_slot() -> u32 {
     1
 }
@@ -204,58 +164,28 @@ fn default_quota() -> u64 {
 }
 
 impl VmConfig {
-    #[cfg(unix)]
-    pub(crate) fn load(path: &Path) -> io::Result<Self> {
-        let vm: Self = toml::from_str(&fs::read_to_string(path)?)
-            .map_err(|e| invalid(format!("--vm-config: {e}")))?;
-        if !vm.layout_root.is_absolute()
-            || !vm.layout_root.to_str().is_some_and(|s| {
-                s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))
-            })
-            || !vm
+    /// The rules that need no Windows host: names, sizes, processors and slots.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        use memory::{hyperv_memory_mib_allowed, MAX_MEMORY_MIB, MEMORY_STEP_MIB, MIN_MEMORY_MIB};
+        if self.baseline.is_empty()
+            || !self
                 .baseline
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            || vm
-                .layout_root
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-            || vm.baseline.is_empty()
-            || Path::new(&vm.baseline).components().count() != 1
-            || !matches!(
-                Path::new(&vm.baseline).components().next(),
-                Some(Component::Normal(_))
-            )
-            || vm.overlay_growth_quota_bytes == 0
-            || vm.memory_mib == 0
-            || vm.memory_mib.checked_add(2048).is_none()
-            || vm.cpu_set != [12, 13, 14, 15]
-            || vm.toolchain_version.trim().is_empty()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_ .".contains(&b))
+            || Path::new(&self.baseline).components().count() != 1
+            || !hyperv_memory_mib_allowed(self.memory_mib)
+            || self.cpu_set != [0, 1, 2, 3]
+            || !(1..=2).contains(&self.concurrent_jobs)
+            || self.toolchain_version.trim().is_empty()
         {
-            return Err(invalid("invalid Windows --vm-config: absolute layout_root, baseline file name, positive quota/memory, cpu_set [12,13,14,15] and toolchain_version required"));
+            return Err(invalid(format!("invalid Hyper-V configuration: baseline file name, toolchain version, cpu_set [0, 1, 2, 3], {MIN_MEMORY_MIB}–{MAX_MEMORY_MIB} MiB in {MEMORY_STEP_MIB} MiB increments and at most two slots required; deploy one slot until native concurrency qualification is approved")));
         }
-        for directory in [&vm.layout_root, &vm.layout_root.join("baselines")] {
-            if !fs::symlink_metadata(directory)?.is_dir() {
-                return Err(invalid(format!(
-                    "Windows baseline directory is not a real directory: {}",
-                    directory.display()
-                )));
-            }
-        }
-        let baseline = vm.baseline_path();
-        let metadata = fs::symlink_metadata(&baseline).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("Windows baseline {}: {e}", baseline.display()),
-            )
-        })?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o440 {
-            return Err(invalid(format!(
-                "Windows baseline {} must be a regular file with mode 0440",
-                baseline.display()
-            )));
-        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    pub(crate) fn load(path: &Path) -> io::Result<Self> {
+        let vm: Self = toml::from_str(&fs::read_to_string(path)?).map_err(invalid)?;
+        vm.check()?;
         Ok(vm)
     }
     #[cfg(windows)]
@@ -268,16 +198,6 @@ impl VmConfig {
     pub(crate) fn caches(&self) -> CacheDisks {
         CacheDisks::new(self)
     }
-}
-
-#[cfg(unix)]
-pub(crate) fn command(config: &Config, program: &str, args: &[String]) -> io::Result<Output> {
-    #[cfg(test)]
-    if let Some(run) = &config.windows_command {
-        return run(program, args);
-    }
-    let _ = config;
-    crate::setup_control::output(Command::new(program).args(args))
 }
 
 /// Converts one member of the stored Windows collection to the form the Linux
@@ -305,11 +225,9 @@ fn checkout_relative(key: &str, member: &str) -> Option<String> {
 
 pub(crate) struct WindowsBackend;
 impl Backend for WindowsBackend {
+    #[cfg(windows)]
     fn validate(&self, config: &Config) -> io::Result<()> {
         host::validate(config)
-    }
-    fn initialize(&self, config: &Config) -> io::Result<()> {
-        host::grant_mirrors(config)
     }
     fn materialize(&self, config: &Config, trees: &Trees, setup: &Setup) -> io::Result<Prepared> {
         agent::materialize(config, trees, setup)
@@ -345,10 +263,7 @@ impl Backend for WindowsBackend {
             config.windows_runtime.abort_setup(job.id);
             return Ok(());
         }
-        if config.windows_runtime.cancel(job.id, hard) {
-            return Ok(());
-        }
-        let _ = (config, job, hard);
+        config.windows_runtime.cancel(job.id, hard);
         Ok(())
     }
     fn unit_alive(
@@ -356,20 +271,9 @@ impl Backend for WindowsBackend {
         config: &Config,
         process: Option<platform::ProcessIdentity>,
     ) -> io::Result<Option<bool>> {
-        if let Some(unit) = process.and_then(|p| p.unit) {
-            if let Some(alive) = config.windows_runtime.alive(unit) {
-                return Ok(Some(alive));
-            }
-        }
-        #[cfg(any(target_os = "linux", test))]
-        if let Some(unit) = process.and_then(|p| p.unit) {
-            return crate::systemd::alive(&self.unit_name(config, unit), |args| {
-                systemctl(config, args)
-            })
-            .map(Some);
-        }
-        let _ = (config, process);
-        Ok(None)
+        Ok(process
+            .and_then(|process| process.unit)
+            .and_then(|unit| config.windows_runtime.alive(unit)))
     }
     fn collect_changes(
         &self,
@@ -394,47 +298,6 @@ impl Backend for WindowsBackend {
         ))
     }
     fn reconcile(&self, config: &Config, _interrupted: &[Job]) -> io::Result<Vec<Uuid>> {
-        #[cfg(any(target_os = "linux", test))]
-        {
-            // Every VM unit this instance starts is named
-            // motor-windows-<instance>-<job>.service. A unit can be booting before
-            // its job record names it, so after a restart, stop every unit with
-            // this instance's prefix instead of only the units the records name.
-            let pattern = self.unit_pattern(config);
-            let output = systemctl(
-                config,
-                &[
-                    "list-units",
-                    "--all",
-                    "--type=service",
-                    "--no-legend",
-                    "--plain",
-                    "--no-pager",
-                    &pattern,
-                ],
-            )?;
-            if !output.status.success() {
-                return Err(io::Error::other(
-                    "cannot inventory Windows units during reconcile",
-                ));
-            }
-            let prefix = pattern.trim_end_matches('*');
-            for unit in std::str::from_utf8(&output.stdout)
-                .map_err(invalid)?
-                .lines()
-                .filter_map(|line| line.split_whitespace().next())
-            {
-                if unit.starts_with(prefix) && unit.ends_with(".service") {
-                    let stopped = systemctl(config, &["stop", unit])?;
-                    if !stopped.status.success() {
-                        return Err(io::Error::other(format!(
-                            "cannot stop Windows unit {unit} during reconcile"
-                        )));
-                    }
-                }
-            }
-        }
-        #[cfg(windows)]
         vm::cleanup_orphans(config)?;
         config
             .windows
@@ -442,13 +305,10 @@ impl Backend for WindowsBackend {
             .expect("validated Windows config")
             .caches()
             .reconcile()?;
-        #[cfg(unix)]
-        vm::cleanup_orphans(config)?;
         Ok(Vec::new())
     }
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn guest_agent_refusal(
     readiness: Option<&WindowsGuestAgentReadiness>,
 ) -> Option<(RefusalReason, String)> {

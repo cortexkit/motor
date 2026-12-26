@@ -5,7 +5,7 @@ use motor_winagent::bun::protection;
 #[cfg(test)]
 use motor_winagent::bun::Integrity;
 use motor_winagent::bun::{self, Manifest, Package, Project, Refusal, RefusalKind};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 #[cfg(all(test, unix))]
 use std::io::Write;
@@ -291,37 +291,8 @@ fn fetch(target: &FetchTarget<'_>) -> Result<Vec<u8>, RefusalKind> {
     }
     #[cfg(not(windows))]
     {
-        let client = crate::http_client_builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|_| RefusalKind::BunFetchUnavailable)?;
-        let mut request = client.get(target.url.clone());
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        let response = request
-            .send()
-            .map_err(|_| RefusalKind::BunFetchUnavailable)?;
-        fetch_status(response.status().as_u16())?;
-        if response
-            .content_length()
-            .is_some_and(|n| n > bun::MAX_BLOB_BYTES)
-        {
-            return Err(RefusalKind::BunFetchUnavailable);
-        }
-        let mut bytes = Vec::new();
-        response
-            .take(bun::MAX_BLOB_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| RefusalKind::BunFetchUnavailable)?;
-        if bytes.len() as u64 > bun::MAX_BLOB_BYTES {
-            return Err(RefusalKind::BunFetchUnavailable);
-        }
-        Ok(bytes)
+        let _ = token;
+        Err(RefusalKind::BunFetchUnavailable)
     }
 }
 
@@ -407,10 +378,7 @@ fn discover(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ParsedLock {
-    digest: String,
     rows: Vec<bun::LockedPackage>,
     locals: Vec<String>,
 }
@@ -433,57 +401,7 @@ fn parse_lock(project: &str, bytes: &[u8]) -> io::Result<ParsedLock> {
             }
         }
     }
-    Ok(ParsedLock {
-        digest: hex_sha256(bytes),
-        rows,
-        locals,
-    })
-}
-
-/// On Linux the credential-free motor-prep systemd service parses these inputs
-/// with a 2 GiB memory limit before the host fetcher handles their bounded output.
-#[cfg(any(unix, test))]
-pub(super) fn write_parsed_locks(staging: &Path) -> io::Result<()> {
-    let mut files = Vec::new();
-    discover(&staging.join("m"), &mut files)?;
-    let budget = bun::ExpansionBudget::new(
-        4 * 1024 * 1024 * 1024,
-        250_000,
-        Instant::now() + Duration::from_secs(600),
-    );
-    crate::setup_control::check()?;
-    let projects = bun::source_projects(&staging.join("m"), &budget);
-    crate::setup_control::check()?;
-    let projects = projects?;
-    let mut parsed = BTreeMap::new();
-    let mut input_bytes = 0usize;
-    for lock in files
-        .iter()
-        .filter(|path| path.file_name().is_some_and(|n| n == "bun.lock"))
-    {
-        crate::setup_control::check()?;
-        if projects[&lock_project(lock, staging)].is_some() {
-            continue;
-        }
-        let bytes = bounded_file(lock, bun::MAX_LOCK_BYTES as u64)?;
-        input_bytes = input_bytes.saturating_add(bytes.len());
-        if input_bytes > bun::MAX_LOCK_BYTES {
-            return Err(bun::refuse(RefusalKind::BunLockInvalid, "", "", "").into());
-        }
-        let project = lock
-            .parent()
-            .unwrap()
-            .strip_prefix(staging)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        parsed.insert(project.clone(), parse_lock(&project, &bytes)?);
-    }
-    let bytes = serde_json::to_vec(&parsed)?;
-    if bytes.len() > 2 * bun::MAX_LOCK_BYTES {
-        return Err(bun::refuse(RefusalKind::BunLockInvalid, "", "", "").into());
-    }
-    fs::write(staging.join("bun-parsed.json"), bytes)
+    Ok(ParsedLock { rows, locals })
 }
 
 fn validate_local(
@@ -623,9 +541,8 @@ fn validate_registry_inputs(
     Ok(())
 }
 
-/// On Linux this broker runs after the credential-free motor-prep systemd unit
-/// exits; on Windows it follows trusted Cargo preparation in the SYSTEM runner.
-/// It reads bounded lock inputs without starting repository executables or scripts.
+/// Runs in the runner's own account after trusted Cargo preparation. It reads
+/// bounded lock inputs without starting repository executables or scripts.
 pub(super) fn prepare(
     config: &crate::engine::Config,
     job_id: uuid::Uuid,
@@ -633,28 +550,7 @@ pub(super) fn prepare(
     repository: &str,
     checkouts: &[PathBuf],
 ) -> io::Result<Lease> {
-    #[cfg(target_os = "linux")]
-    let parsed = Some(
-        match bounded_file(
-            &staging.join("bun-parsed.json"),
-            (2 * bun::MAX_LOCK_BYTES) as u64,
-        ) {
-            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, ParsedLock>>(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error),
-        },
-    );
-    #[cfg(not(target_os = "linux"))]
-    let parsed = None;
-    prepare_impl(
-        config,
-        Some(job_id),
-        staging,
-        repository,
-        checkouts,
-        fetch,
-        parsed.as_ref(),
-    )
+    prepare_impl(config, Some(job_id), staging, repository, checkouts, fetch)
 }
 
 #[cfg(test)]
@@ -665,7 +561,7 @@ fn prepare_with_fetch(
     checkouts: &[PathBuf],
     download: impl FnMut(&FetchTarget<'_>) -> Result<Vec<u8>, RefusalKind>,
 ) -> io::Result<Lease> {
-    prepare_impl(config, None, staging, repository, checkouts, download, None)
+    prepare_impl(config, None, staging, repository, checkouts, download)
 }
 
 fn prepare_impl(
@@ -675,7 +571,6 @@ fn prepare_impl(
     repository: &str,
     checkouts: &[PathBuf],
     mut download: impl FnMut(&FetchTarget<'_>) -> Result<Vec<u8>, RefusalKind>,
-    parsed: Option<&BTreeMap<String, ParsedLock>>,
 ) -> io::Result<Lease> {
     use crate::setup_control::check;
 
@@ -751,17 +646,7 @@ fn prepare_impl(
         if input_bytes > bun::MAX_LOCK_BYTES {
             return Err(invalid().into());
         }
-        let owned;
-        let parsed = if let Some(parsed) = parsed {
-            let entry = parsed.get(&project).ok_or_else(invalid)?;
-            if entry.digest != hex_sha256(&bytes) {
-                return Err(invalid().into());
-            }
-            entry
-        } else {
-            owned = parse_lock(&project, &bytes)?;
-            &owned
-        };
+        let parsed = parse_lock(&project, &bytes)?;
         let rows = parsed.rows.clone();
         let checkout = checkouts
             .iter()

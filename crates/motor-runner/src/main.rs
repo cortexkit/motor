@@ -103,13 +103,6 @@ async fn run(args: Vec<String>) -> io::Result<()> {
         println!("{}", motor_runner::seed_git(&args[1..])?);
         return Ok(());
     }
-    #[cfg(unix)]
-    if args.first().is_some_and(|arg| arg == "windows-prepare") {
-        if args.len() != 2 {
-            return Err(io::Error::other("windows-prepare requires a plan file"));
-        }
-        return motor_runner::windows_prepare(std::path::Path::new(&args[1]));
-    }
     let mut args = args.into_iter();
     let operation = args.next().unwrap_or_else(|| "serve".into());
     let mut config = default_config()?;

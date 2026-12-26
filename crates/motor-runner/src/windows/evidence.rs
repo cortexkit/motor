@@ -12,7 +12,6 @@ use std::{
 // 24-hour job history has expired.
 const GUEST_EVIDENCE_RETENTION: Duration = Duration::from_secs(72 * 60 * 60);
 
-#[cfg(any(windows, test))]
 pub(super) fn start_failure(layout_root: &Path, id: Uuid, memory_mib: u64) -> Option<io::Error> {
     use std::io::{BufRead, BufReader, Read};
 

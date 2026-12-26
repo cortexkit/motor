@@ -44,8 +44,8 @@ impl std::error::Error for SetupError {
 
 /// How this runner instance runs jobs; each instance serves one platform.
 /// Host runs Linux jobs on the build server in a sandboxed systemd unit as the
-/// unprivileged job account. Vm and WindowsVm run each job inside a VM instead,
-/// and WindowsVm also applies the Windows instance's own limits and layout.
+/// unprivileged job account. Vm, WindowsVm and MacosVm run each job inside a VM
+/// instead; WindowsVm runs only on Windows, where Hyper-V hosts the VMs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BackendKind {
     #[default]
@@ -81,10 +81,16 @@ pub(crate) fn select(config: &Config) -> io::Result<Box<dyn Backend>> {
             io::ErrorKind::Unsupported,
             "VM backend is not available in this build; use --backend host",
         )),
+        #[cfg(any(windows, test))]
         BackendKind::WindowsVm if config.vm_config.is_none() => {
             Err(invalid("--backend windows-vm requires --vm-config <file>"))
         }
+        #[cfg(any(windows, test))]
         BackendKind::WindowsVm => Ok(Box::new(crate::windows::WindowsBackend)),
+        #[cfg(not(any(windows, test)))]
+        BackendKind::WindowsVm => Err(invalid(
+            "--backend windows-vm runs only on Windows: its job VMs need Hyper-V",
+        )),
         #[cfg(unix)]
         BackendKind::MacosVm => Ok(Box::new(crate::macos::MacosBackend)),
         #[cfg(not(unix))]
@@ -266,6 +272,7 @@ pub(crate) trait Execution: Send {
 pub(crate) enum VmInterruption {
     #[cfg(unix)]
     Macos,
+    #[cfg(any(windows, test))]
     WindowsHardStop,
 }
 impl VmInterruption {
@@ -278,6 +285,7 @@ impl std::fmt::Display for VmInterruption {
         f.write_str(match self {
             #[cfg(unix)]
             Self::Macos => "output_incomplete: macOS job cancelled",
+            #[cfg(any(windows, test))]
             Self::WindowsHardStop => "Windows VM destroyed by cancellation or owner drop",
         })
     }
@@ -287,6 +295,7 @@ impl std::error::Error for VmInterruption {}
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ExecutionOutcome {
     Unix(ExitStatus),
+    #[cfg(any(windows, test))]
     WindowsExit {
         code: u32,
     },
@@ -299,6 +308,7 @@ impl ExecutionOutcome {
     pub(crate) fn success(&self) -> bool {
         match self {
             Self::Unix(status) => status.success(),
+            #[cfg(any(windows, test))]
             Self::WindowsExit { code } => *code == 0,
             #[cfg(unix)]
             Self::Signal { .. } => false,
@@ -323,15 +333,12 @@ impl ExecutionOutcome {
                         }
                     },
                 }),
-            Self::WindowsExit { code } => windows_outcome(code),
+            #[cfg(any(windows, test))]
+            Self::WindowsExit { code } => motor_protocol::Outcome::WindowsExit { code },
             #[cfg(unix)]
             Self::Signal { signal } => motor_protocol::Outcome::Signal { signal },
         }
     }
-}
-
-fn windows_outcome(code: u32) -> motor_protocol::Outcome {
-    motor_protocol::Outcome::WindowsExit { code }
 }
 
 pub(crate) trait Backend: Send + Sync {
@@ -356,15 +363,8 @@ pub(crate) trait Backend: Send + Sync {
         }
     }
     #[cfg(any(target_os = "linux", test))]
-    fn unit_pattern(&self, config: &Config) -> String {
-        match config.backend {
-            BackendKind::WindowsVm => format!("motor-windows-{}-*", config.instance),
-            _ => "motor-job-*".into(),
-        }
-    }
-    #[cfg(any(target_os = "linux", test))]
     fn failed_job_units(&self, config: &Config) -> io::Result<u64> {
-        crate::systemd::failed_job_units(&self.unit_pattern(config), |args| systemctl(config, args))
+        crate::systemd::failed_job_units("motor-job-*", |args| systemctl(config, args))
     }
     fn materialize(&self, config: &Config, trees: &Trees, setup: &Setup) -> io::Result<Prepared>;
     fn launch(

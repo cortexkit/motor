@@ -157,12 +157,17 @@ pub(crate) fn configure(config: &crate::Config) -> io::Result<CpuTopology> {
             "--linux-cpus applies only to a runner serving Linux jobs",
         ));
     }
-    let (mut cpus, use_host_limits) = if let Some(vm) = &config.windows {
-        #[cfg(unix)]
-        let fixed = CpuTopology::fixed(vm.cpu_set.clone())?;
-        #[cfg(windows)]
-        let fixed = CpuTopology::fixed((0..vm.concurrent_jobs * 4).collect())?;
-        (fixed, false)
+    #[cfg(any(windows, test))]
+    let vm_cpus = config
+        .windows
+        .as_ref()
+        .map(|vm| CpuTopology::fixed((0..vm.concurrent_jobs * 4).collect()))
+        .transpose()?;
+    #[cfg(not(any(windows, test)))]
+    let vm_cpus: Option<CpuTopology> = None;
+    let vm_cpus_fixed = vm_cpus.is_some();
+    let (mut cpus, use_host_limits) = if let Some(cpus) = vm_cpus {
+        (cpus, false)
     } else {
         #[cfg(test)]
         let fixture = config.cpu_topology.clone();
@@ -177,7 +182,7 @@ pub(crate) fn configure(config: &crate::Config) -> io::Result<CpuTopology> {
     // reservation against online CPUs and keep its expanded sibling groups.
     match (&config.windows_cpus, &config.windows_slot_lock) {
         (None, None) => (),
-        (Some(list), Some(path)) if config.windows.is_none() => {
+        (Some(list), Some(path)) if !vm_cpus_fixed => {
             cpus = cpus.avoid_windows(&parse_list(list)?, path.clone())?;
         }
         _ => {

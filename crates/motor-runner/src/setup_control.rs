@@ -116,6 +116,7 @@ impl From<Stopped> for io::Error {
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn is_stopped(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|source| source.is::<Stopped>())
 }

@@ -1172,3 +1172,24 @@ fn caller_work_counts_accepted_jobs_and_every_transient_state() {
         runner.save(job).unwrap();
     }
 }
+
+#[test]
+fn failed_job_units_count_only_this_runners_jobs() {
+    use std::os::unix::process::ExitStatusExt;
+    let f = Fixture::new();
+    let mut config = f.config();
+    config.systemd_command = Some(Arc::new(|args| {
+        assert_eq!(args.last(), Some(&"motor-job-*"));
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"motor-job-a.service loaded failed failed Linux\nmotor-other-a.service loaded failed failed other\n".to_vec(),
+            stderr: Vec::new(),
+        })
+    }));
+    let health = Runner::open(config)
+        .unwrap()
+        .runner_status()
+        .health
+        .unwrap();
+    assert_eq!(health.failed_job_units, Some(1));
+}

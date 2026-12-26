@@ -214,6 +214,7 @@ fn blobs(bytes: &[u8]) -> io::Result<Vec<(&str, &str)>> {
         .collect()
 }
 
+#[cfg(any(windows, test))]
 /// Boot creates a missing cache disk after preparation. Only bind the successful
 /// staging to that disk once it exists; failed preparation never replaces history.
 pub(crate) fn commit(mut record: Record, store: Store<'_>, record_path: &Path) -> io::Result<()> {
@@ -226,6 +227,7 @@ pub(crate) fn commit(mut record: Record, store: Store<'_>, record_path: &Path) -
     write_record(record_path, &record)
 }
 
+#[cfg(any(windows, test))]
 /// Record the host-observed end only after the guest confirmed the job cannot
 /// write or delete the selected source files and the host proved the VM stopped.
 /// Missing end times, including records written before a crash, never authorize reuse.

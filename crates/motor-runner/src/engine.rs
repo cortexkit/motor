@@ -62,6 +62,7 @@ mod sibling_eviction;
 mod tenant_admission;
 #[path = "terminal_evidence.rs"]
 pub(crate) mod terminal_evidence;
+#[cfg(any(windows, test))]
 mod windows_maintenance;
 mod withdraw;
 use pending_start::*;
@@ -193,21 +194,20 @@ pub struct Config {
     /// largest vCPU claim admitted; a larger claim is refused before start
     /// instead of waiting. Windows avoidance still applies within the list.
     pub linux_cpus: Option<String>,
+    #[cfg(any(windows, test))]
     pub(crate) windows: Option<Arc<crate::windows::VmConfig>>,
+    #[cfg(any(windows, test))]
     pub(crate) windows_runtime: Arc<crate::windows::Runtime>,
-    #[cfg(test)]
-    pub(crate) windows_command: Option<crate::windows::CommandHook>,
-    /// Binary run as the trusted Windows preparation helper. Production uses
-    /// the runner's own executable; a test harness binary can't serve, because
-    /// it reads `windows-prepare <plan>` as a test filter and exits 0 having
-    /// written nothing.
-    #[cfg(test)]
-    pub(crate) windows_prep_executable: Option<PathBuf>,
-    #[cfg(test)]
+    /// Stands in for the trusted preparation of a job's staging folder.
+    #[cfg(all(test, unix))]
+    pub(crate) windows_prepare: Option<crate::windows::PrepareHook>,
+    /// What a stopped VM's cache disk reports as its size.
+    #[cfg(all(test, unix))]
+    pub(crate) windows_cache_usage: Option<crate::windows::UsageHook>,
+    #[cfg(all(test, unix))]
     pub(crate) windows_vm: Option<crate::windows::VmHook>,
-    #[cfg(test)]
-    pub(crate) windows_socket_pair: bool,
-    #[cfg(test)]
+    /// Whether the test's fake VM takes the host slot, as every Hyper-V job does.
+    #[cfg(all(test, unix))]
     pub(crate) windows_native_slot: bool,
     #[cfg(test)]
     pub(crate) windows_clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -560,22 +560,22 @@ impl Config {
             windows_cpus: None,
             windows_slot_lock: None,
             linux_cpus: None,
+            #[cfg(any(windows, test))]
             windows: None,
+            #[cfg(any(windows, test))]
             windows_runtime: Arc::new(crate::windows::Runtime::default()),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             windows_vm: None,
-            #[cfg(test)]
-            windows_socket_pair: false,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             windows_native_slot: false,
+            #[cfg(all(test, unix))]
+            windows_prepare: None,
+            #[cfg(all(test, unix))]
+            windows_cache_usage: None,
             #[cfg(test)]
             windows_clock: None,
             #[cfg(test)]
             windows_phase: None,
-            #[cfg(test)]
-            windows_command: None,
-            #[cfg(test)]
-            windows_prep_executable: None,
             free_space_floor_bytes: DEFAULT_FREE_SPACE_FLOOR_BYTES,
             free_space_eviction_bytes: None,
             build_folder_cap_bytes: 64 << 30,
@@ -818,7 +818,11 @@ impl Config {
         if self.macos_instance() {
             return self.macos_runtime.cleanup_pending(id);
         }
-        self.windows_runtime.cleanup_pending(id)
+        #[cfg(any(windows, test))]
+        if self.windows_runtime.cleanup_pending(id) {
+            return true;
+        }
+        false
     }
     fn backend_degraded(&self) -> bool {
         #[cfg(unix)]
@@ -852,20 +856,15 @@ impl Config {
                 "native Windows hosts require the Hyper-V windows-vm backend",
             ));
         }
+        #[cfg(any(windows, test))]
         if self.windows_instance() {
             let path = self
                 .vm_config
                 .as_ref()
                 .ok_or_else(|| invalid("--backend windows-vm requires --vm-config <file>"))?;
-            self.windows = Some(Arc::new(crate::windows::VmConfig::load(path)?));
-            #[cfg(unix)]
-            {
-                self.max_weight = 4;
-            }
-            #[cfg(windows)]
-            {
-                self.max_weight = self.windows.as_ref().unwrap().concurrent_jobs * 4;
-            }
+            let vm = crate::windows::VmConfig::load(path)?;
+            self.max_weight = vm.concurrent_jobs * tenant_admission::VM_VCPUS;
+            self.windows = Some(Arc::new(vm));
             self.workspace_roots.clear();
         }
         Ok(())
@@ -2200,10 +2199,15 @@ impl Runner {
         let macos_version = config.macos.as_ref().map(|vm| vm.toolchain_version.clone());
         #[cfg(not(unix))]
         let macos_version: Option<String> = None;
-        let rustc_version = if let Some(version) = macos_version {
+        #[cfg(any(windows, test))]
+        let windows_version = config
+            .windows
+            .as_ref()
+            .map(|vm| vm.toolchain_version.clone());
+        #[cfg(not(any(windows, test)))]
+        let windows_version: Option<String> = None;
+        let rustc_version = if let Some(version) = macos_version.or(windows_version) {
             version
-        } else if let Some(vm) = &config.windows {
-            vm.toolchain_version.clone()
         } else {
             std::process::Command::new("rustc")
                 .arg("--version")
@@ -4008,12 +4012,7 @@ impl Runner {
                 &request.siblings,
             ))
             || self.dependencies_evicting(inner, &request.git_dependencies)
-            || self.core.config.windows.as_ref().is_some_and(|vm| {
-                inner.evicting_caches.contains(
-                    &vm.caches()
-                        .disk(paths::request(request).caller_workspace_key.text()),
-                )
-            })
+            || self.vm_cache_evicting(inner, request)
         {
             Some((RefusalReason::WorkspaceSetupFailed, format!(
                 "workspace or sibling overlaps deletion in progress: workspace={} dropping={:?} dependency_evictions={:?}",
@@ -5915,6 +5914,7 @@ impl Runner {
                 };
                 self.core.config.macos_runtime.prune_finished(&live);
             }
+            #[cfg(any(windows, test))]
             self.maintain_windows();
         });
         let mut set_aside = Vec::new();
@@ -6527,6 +6527,7 @@ impl Runner {
                 return Ok(Some(id));
             }
             // Check before reserving the workspace: a waiting job must hold no workspace or VM.
+            #[cfg(any(windows, test))]
             if self.job_vm_start_blocked(inner, &index, id, now) {
                 return Ok(
                     queue_wait::expired(&inner.jobs[&id], self.now().max(now), 0).then_some(id),
@@ -6954,8 +6955,7 @@ impl Runner {
                         (RefusalReason::TreeHashMismatch, None)
                     } else if error.to_string().starts_with("runner_disk_full:") {
                         (RefusalReason::RunnerDiskFull, Some(error.to_string()))
-                    } else if error.to_string() == "windows_slot_busy"
-                        || error.to_string().starts_with("windows_slot_busy:")
+                    } else if error.to_string().starts_with("windows_slot_busy:")
                         || error.to_string().contains(": windows_slot_busy:")
                     {
                         (RefusalReason::RunnerFull, None)
@@ -8436,7 +8436,8 @@ impl Runner {
             }
         }
         let job_directory = self.record_path(id).parent().unwrap().to_owned();
-        let staged_returns = if self.core.config.windows_instance() {
+        #[cfg(any(windows, test))]
+        let windows_returns = self.core.config.windows_instance().then(|| {
             self.core
                 .config
                 .windows_runtime
@@ -8447,25 +8448,21 @@ impl Runner {
                         .filter(|r| !paths::run(r).caller_return_paths.is_empty())
                         .map(|request| crate::return_paths::unread(request, &job_directory))
                 })
-        } else {
-            #[cfg(unix)]
-            {
-                if self.core.config.macos_instance() {
-                    self.core.config.macos_runtime.take_returns(id).or_else(|| {
-                        job.request
-                            .as_ref()
-                            .filter(|r| !paths::run(r).caller_return_paths.is_empty())
-                            .map(|request| crate::return_paths::unread(request, &job_directory))
-                    })
-                } else {
-                    None
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        };
+        });
+        #[cfg(not(any(windows, test)))]
+        let windows_returns: Option<Option<crate::return_paths::Collection>> = None;
+        #[cfg(unix)]
+        let macos_returns = self.core.config.macos_instance().then(|| {
+            self.core.config.macos_runtime.take_returns(id).or_else(|| {
+                job.request
+                    .as_ref()
+                    .filter(|r| !paths::run(r).caller_return_paths.is_empty())
+                    .map(|request| crate::return_paths::unread(request, &job_directory))
+            })
+        });
+        #[cfg(not(unix))]
+        let macos_returns: Option<Option<crate::return_paths::Collection>> = None;
+        let staged_returns = windows_returns.or(macos_returns).flatten();
         let return_result = job
             .request
             .as_ref()

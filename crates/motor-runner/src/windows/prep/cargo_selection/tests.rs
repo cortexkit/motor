@@ -23,10 +23,6 @@ impl Fixture {
             workspace: "/repository".into(),
             caller_cwd: None,
             tree_hash: String::new(),
-            cargo: PathBuf::new(),
-            rustup: PathBuf::new(),
-            toolchain_bin: PathBuf::new(),
-            toolchain_source: PathBuf::new(),
         };
         let mut fixture = Self {
             scratch,
@@ -55,7 +51,6 @@ impl Fixture {
             &roots,
             &self.files,
             &self.files,
-            false,
             |path, error| skip(path.strip_prefix(self.scratch.path()).unwrap(), error),
         )
     }

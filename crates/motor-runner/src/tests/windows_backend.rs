@@ -1,5 +1,9 @@
 use super::*;
-use crate::windows::{prep, vm::UnitChild, WindowsBackend};
+use crate::windows::{
+    prep,
+    vm::{UnitChild, NEW_CACHE},
+    WindowsBackend,
+};
 use motor_winagent::{Frame as AgentFrame, Peer, Session, Stream};
 use std::{
     io::{Read, Write},
@@ -8,9 +12,8 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
-// These tests skip startup account and ACL checks, which windows_instance.rs
-// covers separately. Preparation, VM ownership and socket I/O still use the
-// production backend with fake systemd commands and a fake guest agent.
+// Preparation, the agent session, cache reuse and cleanup are the code Hyper-V
+// jobs use. The VM and its guest agent are fakes, so these tests need no Windows.
 #[test]
 fn source_plan_uses_accepted_regular_files_and_exact_cwd_returns() {
     let f = Fixture::new();
@@ -86,43 +89,6 @@ fn source_plan_refuses_aggregate_limit_with_named_reason() {
         .contains(motor_winagent::source_seal::PLAN_LIMIT_REASON));
 }
 
-struct FakeHost;
-impl Backend for FakeHost {
-    fn materialize(&self, c: &Config, t: &Trees, s: &Setup) -> io::Result<Prepared> {
-        WindowsBackend.materialize(c, t, s)
-    }
-    fn launch(
-        &self,
-        c: &Config,
-        t: &Trees,
-        s: &Setup,
-        p: &Prepared,
-        w: u32,
-    ) -> io::Result<backend::Launch> {
-        WindowsBackend.launch(c, t, s, p, w)
-    }
-    fn cancel(&self, c: &Config, j: &Job, hard: bool) -> io::Result<()> {
-        WindowsBackend.cancel(c, j, hard)
-    }
-    fn unit_alive(
-        &self,
-        c: &Config,
-        p: Option<platform::ProcessIdentity>,
-    ) -> io::Result<Option<bool>> {
-        WindowsBackend.unit_alive(c, p)
-    }
-    fn collect_changes(
-        &self,
-        config: &Config,
-        t: &Trees,
-        j: &Job,
-    ) -> io::Result<Option<Vec<String>>> {
-        WindowsBackend.collect_changes(config, t, j)
-    }
-    fn reconcile(&self, c: &Config, j: &[Job]) -> io::Result<Vec<Uuid>> {
-        WindowsBackend.reconcile(c, j)
-    }
-}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fault {
     ClockSetFailed,
@@ -176,7 +142,8 @@ struct Agent {
     env: Mutex<BTreeMap<String, String>>,
     returns: Mutex<Option<motor_winagent::returned::Request>>,
     sealed: Mutex<Vec<String>>,
-    units: Mutex<Vec<Vec<String>>>,
+    /// The boot nonce of every VM started.
+    units: Mutex<Vec<String>>,
     exit_reply: Mutex<Option<ExitReply>>,
 }
 impl Agent {
@@ -253,7 +220,6 @@ fn output(code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> std::process::Output {
 }
 fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
     let mut c = super::windows_instance::config(f);
-    c.windows_socket_pair = true;
     let agent = Arc::new(Agent::default());
     let clock = agent.clone();
     c.windows_clock = Some(Arc::new(move || clock.clock.load(Ordering::SeqCst)));
@@ -268,89 +234,22 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
             Ordering::SeqCst,
         );
     }));
-    c.systemd_command = Some(Arc::new(|args| {
-        Ok(output(
-            0,
-            if args.first() == Some(&"show") {
-                b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n".to_vec()
-            } else {
-                Vec::new()
-            },
-            Vec::new(),
-        ))
-    }));
-    c.windows_command = Some(Arc::new(|program, args| {
-        if program.ends_with("rustup") {
-            return Ok(output(0, b"/toolchain/bin/cargo\n".to_vec(), Vec::new()));
-        }
-        if program.ends_with("qemu-img") {
-            if args.first().is_some_and(|arg| arg == "info") {
-                return Ok(output(
-                    0,
-                    br#"{"actual-size":20,"virtual-size":100}"#.to_vec(),
-                    Vec::new(),
-                ));
-            }
-            let disk = if args.len() > 5 {
-                args.last().unwrap()
-            } else {
-                &args[3]
-            };
-            fs::write(disk, b"fake qcow2")?;
-        }
-        if args.iter().any(|s| s == "windows-prepare") {
-            assert!(args.iter().any(|s| s == "--property=User=motor-prep"));
-            for property in [
-                "--property=Slice=motor-jobs.slice",
-                "--property=OOMScoreAdjust=900",
-                "--property=OOMPolicy=kill",
+    c.windows_prepare = Some(Arc::new(|plan| {
+        prep::execute_with_registry(plan, |staging, _, _, _| {
+            for (name, data) in [
+                ("local-registry/pkg.crate", b"crate".as_slice()),
+                ("git-mirrors/mirror/HEAD", b"git".as_slice()),
             ] {
-                assert!(args.iter().any(|s| s == property), "missing {property}");
+                let path = staging.join("cargo-home").join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, data)?;
             }
-            assert!(args.iter().any(|s| s == "--pipe"));
-            assert!(!args.iter().any(|s| s.contains("PrivateNetwork")));
-            let plan = Path::new(args.last().unwrap());
-            let prepared = prep::execute_with_fetch(plan, |cmd| {
-                let args = cmd
-                    .get_args()
-                    .map(|s| s.to_str().unwrap())
-                    .collect::<Vec<_>>();
-                assert!(
-                    !args.iter().any(|arg| arg.starts_with("--target")),
-                    "prep must fetch crates for every locked platform: {args:?}"
-                );
-                assert!(args.contains(&"--locked"));
-                let home = cmd
-                    .get_envs()
-                    .find(|(k, _)| *k == "CARGO_HOME")
-                    .unwrap()
-                    .1
-                    .unwrap();
-                let home = Path::new(home);
-                for (name, data) in [
-                    ("registry/index/cache/index", b"index".as_slice()),
-                    ("registry/cache/crates.io/pkg.crate", b"crate".as_slice()),
-                    ("git/db/mirror/HEAD", b"git".as_slice()),
-                    ("git/checkouts/mirror/src/lib.rs", b"checkout".as_slice()),
-                ] {
-                    fs::create_dir_all(home.join(name).parent().unwrap())?;
-                    fs::write(home.join(name), data)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = prepared {
-                return Ok(output(
-                    1,
-                    Vec::new(),
-                    format!("{}\n", crate::windows::prep_error::error_line(&error)).into_bytes(),
-                ));
-            }
-        }
-        Ok(output(0, Vec::new(), Vec::new()))
+            Ok(Vec::new())
+        })
     }));
     let captured = agent.clone();
-    c.windows_vm = Some(Arc::new(move |args, nonce, path| {
-        captured.units.lock().unwrap().push(args.to_vec());
+    c.windows_vm = Some(Arc::new(move |nonce| {
+        captured.units.lock().unwrap().push(nonce.to_owned());
         let fault = if matches!(
             fault,
             Fault::DismountOnce | Fault::CacheGrantMissingOnce | Fault::CacheInitFailedOnce
@@ -372,7 +271,6 @@ fn configure(f: &Fixture, fault: Fault, code: u32) -> (Config, Arc<Agent>) {
         let socket = Arc::new(Mutex::new(None));
         let (d, s, p, a) = (done.clone(), stop.clone(), socket.clone(), captured.clone());
         let nonce = nonce.to_owned();
-        let _ = path;
         let (host_port, mut port) = UnixStream::pair()?;
         let thread = std::thread::spawn(move || {
             if fault == Fault::Hello {
@@ -776,48 +674,16 @@ async fn windows_backend_phase_wait_does_not_busy_poll() {
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
     wait.await;
 }
-fn job_artifacts(c: &Config, id: Uuid) -> [PathBuf; 3] {
+/// What a VM may still use on the host while its cleanup is pending.
+fn job_artifacts(c: &Config, id: Uuid) -> [PathBuf; 1] {
     let vm = c.windows.as_ref().unwrap();
-    [
-        vm.layout_root
-            .join("vm/overlays")
-            .join(format!("{id}.qcow2")),
-        vm.layout_root.join("vm/sockets").join(id.to_string()),
-        vm.layout_root.join("staging").join(id.to_string()),
-    ]
+    [vm.layout_root.join("staging").join(id.to_string())]
 }
 fn cleaned(c: &Config, id: Uuid, agent: &Agent) {
     for path in job_artifacts(c, id) {
         assert!(!path.exists(), "{} remains", path.display());
     }
     assert_eq!(agent.stops.load(Ordering::SeqCst), 1);
-}
-
-/// A setup attempt for a job whose earlier attempt is not cleaned up yet
-/// (its staging directory still exists) fails, and must not delete that
-/// earlier attempt's overlay, socket directory or staging: its VM may still
-/// be using them.
-#[test]
-fn windows_backend_failed_attempt_keeps_an_earlier_attempt_s_files() {
-    let f = Fixture::new();
-    let (c, _) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
-    let id = Uuid::now_v7();
-    let [overlay, sockets, staging] = job_artifacts(runner.config(), id);
-    fs::write(&overlay, b"earlier overlay").unwrap();
-    fs::create_dir_all(&sockets).unwrap();
-    fs::create_dir_all(&staging).unwrap();
-    fs::write(staging.join("tree"), b"earlier staging").unwrap();
-    let error =
-        crate::windows::prepare_and_drop_resources(runner.config(), id, "workspace").unwrap_err();
-    assert!(error.to_string().contains("staging"), "{error}");
-    for path in [&overlay, &sockets, &staging] {
-        assert!(
-            path.exists(),
-            "{} of the earlier attempt was deleted",
-            path.display()
-        );
-    }
 }
 
 #[test]
@@ -830,7 +696,7 @@ fn windows_backend_recovery_notice_describes_only_automatic_retry_policy() {
     // hand-inserted Running job, whose missing request then panics in
     // finalization. With no tick thread the runner is gone by then.
     c.manual_tick = true;
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let id = Uuid::now_v7();
     let mut job = Job::new(id, None, 0, 0, 4);
     job.state = JobState::Running;
@@ -883,49 +749,31 @@ async fn registry_job(has_lockfile: bool) {
         git(&f.main, &["commit", "-m", "locked registry dependency"]);
     }
     let (mut c, a) = configure(&f, Fault::None, 0);
-    let original = c.windows_command.take().unwrap();
     let registry_calls = Arc::new(AtomicU64::new(0));
     let captured = registry_calls.clone();
     let expected_manifest = prep::mapped(&f.key).unwrap().join("Cargo.toml");
-    // Intercept windows-prepare and run execute_with_registry directly. Keep
-    // the other mocked host commands and the guest's Started exchange shared.
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if args.iter().any(|arg| arg == "windows-prepare") {
-            let prepared = prep::execute_with_registry(
-                Path::new(args.last().unwrap()),
-                |staging, strict, optional, routes| {
-                    captured.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(strict.len(), 1);
-                    assert!(optional.is_empty());
-                    let manifest = staging.join(&strict[0].manifest);
-                    assert_eq!(manifest, staging.join(&expected_manifest));
-                    let lockfile = manifest.with_file_name("Cargo.lock");
-                    assert!(lockfile.is_file());
-                    assert!(routes.is_empty());
-                    let parsed: toml::Value =
-                        toml::from_str(&fs::read_to_string(lockfile)?).unwrap();
-                    assert_eq!(parsed["package"][0]["name"].as_str(), Some("test"));
-                    assert_eq!(strict[0].packages.len(), 1);
-                    assert_eq!(strict[0].packages[0].name, "registry-dependency");
-                    assert_eq!(strict[0].packages[0].checksum, "a".repeat(64));
-                    let registry = staging.join("cargo-home/local-registry");
-                    fs::create_dir_all(&registry)?;
-                    fs::write(registry.join("prepared"), b"registry fixture")?;
-                    Ok(Vec::new())
-                },
-            );
-            return Ok(match prepared {
-                Ok(()) => output(0, Vec::new(), Vec::new()),
-                Err(error) => output(
-                    1,
-                    Vec::new(),
-                    format!("{}\n", crate::windows::prep_error::error_line(&error)).into_bytes(),
-                ),
-            });
-        }
-        original(program, args)
+    c.windows_prepare = Some(Arc::new(move |plan| {
+        prep::execute_with_registry(plan, |staging, strict, optional, routes| {
+            captured.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(strict.len(), 1);
+            assert!(optional.is_empty());
+            let manifest = staging.join(&strict[0].manifest);
+            assert_eq!(manifest, staging.join(&expected_manifest));
+            let lockfile = manifest.with_file_name("Cargo.lock");
+            assert!(lockfile.is_file());
+            assert!(routes.is_empty());
+            let parsed: toml::Value = toml::from_str(&fs::read_to_string(lockfile)?).unwrap();
+            assert_eq!(parsed["package"][0]["name"].as_str(), Some("test"));
+            assert_eq!(strict[0].packages.len(), 1);
+            assert_eq!(strict[0].packages[0].name, "registry-dependency");
+            assert_eq!(strict[0].packages[0].checksum, "a".repeat(64));
+            let registry = staging.join("cargo-home/local-registry");
+            fs::create_dir_all(&registry)?;
+            fs::write(registry.join("prepared"), b"registry fixture")?;
+            Ok(Vec::new())
+        })
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -959,7 +807,7 @@ async fn windows_backend_sends_configured_runner_instance_in_job_environment() {
         source(&f);
         let (mut c, a) = configure(&f, Fault::None, 0);
         c.instance = instance.into();
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (mut r, bytes) = request(&f);
         r.env
             .insert("MOTOR_RUNNER_INSTANCE".into(), "spoofed".into());
@@ -985,7 +833,7 @@ async fn windows_backend_reports_the_exit_codes_of_a_pipeline_it_asked_for() {
         let f = Fixture::new();
         source(&f);
         let (c, a) = configure(&f, Fault::None, 0);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (mut r, bytes) = request(&f);
         r.command = command.into();
         f.submit(&runner, &r, &bytes);
@@ -1009,7 +857,7 @@ async fn windows_return_reservation_uses_shared_spool_and_releases_only_after_de
     );
     config.return_budget_bytes = Some(Config::return_charge(RETURN_LARGE_MAX_BYTES_CAP));
     config.free_space_probe = Arc::new(|_| Ok(u64::MAX));
-    let runner = Runner::open_with_backend(config.clone(), Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config.clone()).unwrap();
     let (mut first, bytes) = request(&f);
     first.return_paths = vec![format!("{}/artifact", first.workspace_key)];
     first.return_max_bytes = RETURN_LARGE_MAX_BYTES_CAP;
@@ -1049,7 +897,7 @@ async fn windows_return_reservation_uses_shared_spool_and_releases_only_after_de
     assert_eq!(fs::read(spool.join("chunk-0")).unwrap(), b"guest return");
     drop(runner);
     // The dropped runner's background threads can hold the daemon lock briefly.
-    let runner = reopen_with(|| Runner::open_with_backend(config.clone(), Box::new(FakeHost)));
+    let runner = reopen_with(|| Runner::open(config.clone()));
     assert_eq!(
         runner.core.inner.lock().unwrap().jobs[&first.job_id].return_reserved_bytes,
         retained
@@ -1096,7 +944,7 @@ async fn windows_return_version_five_guest_is_refused_before_start() {
     let f = Fixture::new();
     source(&f);
     let (config, agent) = configure(&f, Fault::Version, 0);
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (mut run, bytes) = request(&f);
     run.return_paths = vec![format!("{}/artifact", run.workspace_key)];
     run.return_chunked = true;
@@ -1121,7 +969,7 @@ async fn windows_hello_only_advertises_explicit_budgeted_large_return_maximum() 
             assert!(config.check_options().is_err());
             config.return_budget_bytes = Some(Config::return_charge(RETURN_LARGE_MAX_BYTES_CAP));
         }
-        let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(config).unwrap();
         let (socket, server) = listener(&f, &runner);
         let mut stream = tokio::net::UnixStream::connect(&*socket).await.unwrap();
         write_frame_async(
@@ -1167,7 +1015,7 @@ async fn windows_backend_streams_collects_and_preserves_full_width_status_at_wir
         let f = Fixture::new();
         source(&f);
         let (c, a) = configure(&f, Fault::None, code);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
         let terminal = terminal(&runner, r.job_id).await;
@@ -1253,7 +1101,7 @@ async fn windows_backend_streams_collects_and_preserves_full_width_status_at_wir
 fn windows_backend_reports_workspace_changes_relative_to_checkout_root() {
     let f = Fixture::new();
     let (c, _) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     // Each key is paired with the collection prefix the guest uses for it. The
     // trailing-slash key must not change the result, and the deeper key must
     // not match its shallower neighbour.
@@ -1331,7 +1179,7 @@ async fn windows_backend_checkout_notice_precedes_all_command_output() {
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (mut r, bytes) = request(&f);
     r.env
         .insert("CK_REMOTE_SOURCE_COMMIT".into(), "caller-spoof".into());
@@ -1383,7 +1231,7 @@ async fn windows_backend_slow_output_storage_preserves_exit_and_ordered_streams(
         }
         Ok(())
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1442,7 +1290,7 @@ async fn windows_backend_launch_transfers_ownership_without_io_and_wait_keeps_al
         let f = Fixture::new();
         source(&f);
         let (c, a) = configure(&f, Fault::None, code);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, _) = request(&f);
         for (repo, local) in [
             (&r.repository_root, &f.main),
@@ -1495,8 +1343,7 @@ async fn windows_backend_launch_transfers_ownership_without_io_and_wait_keeps_al
         cleaned(runner.config(), setup.id, &a);
         let config = runner.config().clone();
         drop(runner);
-        let reopened =
-            reopen_with(|| Runner::open_with_backend(config.clone(), Box::new(FakeHost)));
+        let reopened = reopen_with(|| Runner::open(config.clone()));
         assert!(
             reopened.core.quarantined.is_empty(),
             "direct backend collections must not become unreadable jobs on restart"
@@ -1511,7 +1358,7 @@ async fn windows_backend_drains_final_reply_written_between_read_and_unit_exit()
         source(&f);
         let code = 0xC000_0005;
         let (c, a) = configure(&f, fault, code);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
         assert_eq!(
@@ -1530,7 +1377,7 @@ async fn windows_backend_missing_dismount_reply_preserves_command_exit_and_disca
         let f = Fixture::new();
         source(&f);
         let (c, a) = configure(&f, fault, 0);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
         assert_eq!(
@@ -1570,7 +1417,7 @@ async fn windows_backend_started_write_failure_destroys_unreleased_vm_and_dispat
         }
         Ok(())
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (first, bytes) = request(&f);
     f.submit(&runner, &first, &bytes);
     let first_terminal = terminal(&runner, first.job_id).await;
@@ -1626,7 +1473,7 @@ async fn windows_backend_missing_exit_is_unknown_but_post_exit_failures_preserve
         let f = Fixture::new();
         source(&f);
         let (c, a) = configure(&f, fault, 0);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
         if stalled != 0 {
@@ -1717,7 +1564,7 @@ async fn windows_backend_active_transfer_can_exceed_one_reply_timeout() {
     git(&f.main, &["add", "."]);
     git(&f.main, &["commit", "-m", "large snapshot"]);
     let (c, a) = configure(&f, Fault::SlowTransfer, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     assert_eq!(
@@ -1733,7 +1580,7 @@ async fn windows_backend_failed_dismount_then_immediate_same_workspace_job() {
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::DismountOnce, 256);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (first, bytes) = request(&f);
     f.submit(&runner, &first, &bytes);
     phase(&a, 7).await;
@@ -1771,7 +1618,7 @@ async fn windows_backend_missing_cache_grant_discards_and_retries_once_before_st
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::CacheGrantMissingOnce, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (request, bytes) = request(&f);
     let disk = runner
         .config()
@@ -1786,7 +1633,7 @@ async fn windows_backend_missing_cache_grant_discards_and_retries_once_before_st
         terminal(&runner, request.job_id).await.outcome,
         Outcome::WindowsExit { code: 0 }
     );
-    assert_eq!(fs::read(&disk).unwrap(), b"fake qcow2");
+    assert_eq!(fs::read(&disk).unwrap(), NEW_CACHE);
     assert_eq!(a.units.lock().unwrap().len(), 2);
     assert_eq!(a.starts.load(Ordering::SeqCst), 1);
     assert_eq!(a.stops.load(Ordering::SeqCst), 2);
@@ -1800,7 +1647,7 @@ async fn windows_backend_missing_cache_grant_on_retry_refuses_without_third_boot
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::CacheGrantMissingAlways, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (request, bytes) = request(&f);
     f.submit(&runner, &request, &bytes);
     assert!(matches!(
@@ -1825,7 +1672,7 @@ async fn windows_backend_clock_failure_refuses_before_command_without_retry() {
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::ClockSetFailed, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (request, bytes) = request(&f);
     f.submit(&runner, &request, &bytes);
     let result = terminal(&runner, request.job_id).await;
@@ -1852,7 +1699,7 @@ async fn windows_backend_interrupted_cache_initialization_discards_disk_and_next
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::CacheInitFailedOnce, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (first, bytes) = request(&f);
     let disk = runner
         .config()
@@ -1885,8 +1732,7 @@ async fn windows_backend_interrupted_cache_initialization_discards_disk_and_next
         terminal(&runner, second.job_id).await.outcome,
         Outcome::WindowsExit { code: 0 }
     );
-    // The fake qemu-img writes this content only when it creates a new disk.
-    assert_eq!(fs::read(&disk).unwrap(), b"fake qcow2");
+    assert_eq!(fs::read(&disk).unwrap(), NEW_CACHE);
     assert_eq!(a.units.lock().unwrap().len(), 2);
     assert_eq!(a.starts.load(Ordering::SeqCst), 1);
 }
@@ -1905,7 +1751,7 @@ async fn windows_backend_pre_start_bounds_and_untrusted_frames_refuse_and_clean_
         let f = Fixture::new();
         source(&f);
         let (c, a) = configure(&f, fault, 0);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
         if stalled != 0 {
@@ -1959,7 +1805,7 @@ async fn windows_backend_silent_commands_have_no_agent_deadline_and_cancel_never
             }
             now
         }));
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let release = super::monitoring::ReleaseIo(pause);
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
@@ -2004,7 +1850,7 @@ async fn windows_backend_deadline_hard_stop_does_not_require_agent_exit() {
     source(&f);
     let (mut config, agent) = configure(&f, Fault::Silent, 0);
     config.manual_tick = true;
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (mut request, bytes) = request(&f);
     request.timeout = Some(1);
     f.submit(&runner, &request, &bytes);
@@ -2033,7 +1879,7 @@ async fn windows_backend_cancel_during_boot_never_releases_command() {
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::Hello, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     phase(&a, 1).await;
@@ -2104,7 +1950,7 @@ async fn windows_backend_cancel_during_staging_reconciles_terminal_owner() {
     let (mut config, agent) = configure(&f, Fault::Transfer, 0);
     config.manual_tick = true;
     config.windows_native_slot = true;
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (r, _) = request(&f);
     let setup = detached_setup(&runner, &f, r.clone());
     // Keep setup in flight with a created VM but no engine process identity.
@@ -2154,7 +2000,7 @@ async fn windows_backend_tombstone_at_execution_gate_is_reconciled() {
     let (mut config, agent) = configure(&f, Fault::None, 0);
     config.manual_tick = true;
     config.windows_native_slot = true;
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (r, _) = request(&f);
     let setup = detached_setup(&runner, &f, r.clone());
     let prepared = WindowsBackend
@@ -2202,7 +2048,7 @@ async fn windows_backend_failed_vm_teardown_keeps_named_slot_until_maintenance()
     config.manual_tick = true;
     config.windows_native_slot = true;
     let failures = fail_stops(&mut config, 1);
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (r, _) = request(&f);
     let setup = detached_setup(&runner, &f, r.clone());
     let worker_runner = runner.clone();
@@ -2277,7 +2123,7 @@ fn memory_limited_runner(f: &Fixture) -> (Runner, Arc<Agent>, Arc<AtomicU64>) {
         .available_memory_probe
         .lock()
         .unwrap() = Some(Arc::new(move || Ok(sampled.load(Ordering::SeqCst))));
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     (runner, agent, available)
 }
 
@@ -2361,8 +2207,8 @@ async fn windows_backend_start_memory_failure_names_hyperv_error() {
     let f = Fixture::new();
     source(&f);
     let (mut config, agent) = configure(&f, Fault::None, 0);
-    config.windows_vm = Some(Arc::new(|_, _, _| Ok(Box::new(ExitedChild(1)))));
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    config.windows_vm = Some(Arc::new(|_| Ok(Box::new(ExitedChild(1)))));
+    let runner = Runner::open(config).unwrap();
     let (r, bytes) = request(&f);
     let vm = runner.config().windows.as_ref().unwrap();
     let evidence = vm.layout_root.join("evidence");
@@ -2402,13 +2248,13 @@ async fn windows_backend_start_memory_failure_names_hyperv_error() {
 }
 
 #[tokio::test]
-async fn windows_backend_slot_busy_comes_from_child_code_75_before_hello_deadline() {
-    for code in [75, 74, 1, 0] {
+async fn windows_backend_vm_exit_before_hello_refuses_without_waiting() {
+    for code in [74, 1, 0] {
         let f = Fixture::new();
         source(&f);
         let (mut c, a) = configure(&f, Fault::None, 0);
-        c.windows_vm = Some(Arc::new(move |_, _, _| Ok(Box::new(ExitedChild(code)))));
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        c.windows_vm = Some(Arc::new(move |_| Ok(Box::new(ExitedChild(code)))));
+        let runner = Runner::open(c).unwrap();
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
         let t = terminal(&runner, r.job_id).await;
@@ -2421,83 +2267,19 @@ async fn windows_backend_slot_busy_comes_from_child_code_75_before_hello_deadlin
         assert_eq!(
             t.outcome,
             Outcome::RefusedBeforeStart {
-                reason: if code == 75 {
-                    RefusalReason::RunnerFull
-                } else {
-                    RefusalReason::WorkspaceSetupFailed
-                }
+                reason: RefusalReason::WorkspaceSetupFailed
             }
         );
         let detail = t.refusal_detail().unwrap();
-        if code == 75 {
-            assert_eq!(detail, "windows_slot_busy");
-        } else {
-            assert!(detail.starts_with("prepare job workspace: "), "{detail}");
-            assert!(
-                detail.contains("Windows VM unit exited before agent reply"),
-                "{detail}"
-            );
-        }
+        assert!(detail.starts_with("prepare job workspace: "), "{detail}");
+        assert!(
+            detail.contains("Windows VM unit exited before agent reply"),
+            "{detail}"
+        );
         assert_eq!(t.ran, Some(Ran::None));
         assert_eq!(t.retry_after_ms(), None);
         assert_eq!(a.clock.load(Ordering::SeqCst), 0);
         assert_eq!(a.starts.load(Ordering::SeqCst), 0);
-        let vm = runner.config().windows.as_ref().unwrap();
-        assert!(!vm
-            .layout_root
-            .join("vm/overlays")
-            .join(format!("{}.qcow2", r.job_id))
-            .exists());
-    }
-}
-
-#[tokio::test]
-async fn windows_backend_new_cache_is_100_gib_and_existing_disks_are_not_resized() {
-    for existing in [false, true] {
-        let f = Fixture::new();
-        source(&f);
-        let (mut c, a) = configure(&f, Fault::None, 0);
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let recorded = calls.clone();
-        let original = c.windows_command.take().unwrap();
-        c.windows_command = Some(Arc::new(move |program, args| {
-            if program.ends_with("qemu-img") {
-                recorded.lock().unwrap().push(args.to_vec());
-            }
-            original(program, args)
-        }));
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
-        let cache = runner
-            .config()
-            .windows
-            .as_ref()
-            .unwrap()
-            .caches()
-            .disk(&f.key);
-        if existing {
-            fs::write(&cache, b"smaller existing disk").unwrap();
-        }
-        let (r, bytes) = request(&f);
-        f.submit(&runner, &r, &bytes);
-        assert_eq!(
-            terminal(&runner, r.job_id).await.outcome,
-            Outcome::WindowsExit { code: 0 }
-        );
-        let calls = calls.lock().unwrap();
-        let creates = calls
-            .iter()
-            .filter(|args| {
-                args.first().is_some_and(|arg| arg == "create")
-                    && args.contains(&cache.to_string_lossy().into_owned())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(creates.len(), usize::from(!existing), "{calls:?}");
-        if !existing {
-            assert_eq!(creates[0].last().unwrap(), "100G");
-        }
-        assert!(!calls.iter().flatten().any(|arg| arg == "resize"));
-        assert!(cache.exists());
-        cleaned(runner.config(), r.job_id, &a);
     }
 }
 
@@ -2527,23 +2309,18 @@ async fn windows_backend_nearly_full_cache_is_discarded_and_next_job_recreates_i
     source(&f);
     let (mut c, a) = configure(&f, Fault::None, 0);
     let report = Arc::new(Mutex::new(
-        br#"{"actual-size":36,"virtual-size":40}"#.to_vec(),
+        br#"{"allocated_bytes":36,"virtual_bytes":40}"#.to_vec(),
     ));
     let current = report.clone();
     let agent = a.clone();
-    let original = c.windows_command.take().unwrap();
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if program.ends_with("qemu-img") && args.first().is_some_and(|arg| arg == "info") {
-            assert!(
-                agent.stops.load(Ordering::SeqCst) > 0,
-                "only inspect a stopped VM's cache"
-            );
-            assert_eq!(args[1], "--output=json");
-            return Ok(output(0, current.lock().unwrap().clone(), Vec::new()));
-        }
-        original(program, args)
+    c.windows_cache_usage = Some(Arc::new(move || {
+        assert!(
+            agent.stops.load(Ordering::SeqCst) > 0,
+            "only inspect a stopped VM's cache"
+        );
+        Ok(output(0, current.lock().unwrap().clone(), Vec::new()))
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let cache = runner
         .config()
         .windows
@@ -2565,7 +2342,7 @@ async fn windows_backend_nearly_full_cache_is_discarded_and_next_job_recreates_i
     for extension in ["attached", "json", "source-mtimes.json"] {
         assert!(!cache.with_extension(extension).exists());
     }
-    *report.lock().unwrap() = br#"{"actual-size":20,"virtual-size":100}"#.to_vec();
+    *report.lock().unwrap() = br#"{"allocated_bytes":20,"virtual_bytes":100}"#.to_vec();
     let (next, bytes) = request(&f);
     f.submit(&runner, &next, &bytes);
     assert_eq!(
@@ -2591,14 +2368,8 @@ async fn windows_backend_unreported_cache_size_keeps_clean_disk() {
         source(&f);
         let (mut c, a) = configure(&f, Fault::None, 0);
         let report = Mutex::new(Some(report));
-        let original = c.windows_command.take().unwrap();
-        c.windows_command = Some(Arc::new(move |program, args| {
-            if program.ends_with("qemu-img") && args.first().is_some_and(|arg| arg == "info") {
-                return report.lock().unwrap().take().unwrap();
-            }
-            original(program, args)
-        }));
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        c.windows_cache_usage = Some(Arc::new(move || report.lock().unwrap().take().unwrap()));
+        let runner = Runner::open(c).unwrap();
         let cache = runner
             .config()
             .windows
@@ -2619,123 +2390,6 @@ async fn windows_backend_unreported_cache_size_keeps_clean_disk() {
 }
 
 #[tokio::test]
-async fn windows_backend_qemu_cache_serial_is_a_device_property_not_a_drive_option() {
-    let f = Fixture::new();
-    source(&f);
-    let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
-    let (r, bytes) = request(&f);
-    f.submit(&runner, &r, &bytes);
-    assert_eq!(
-        terminal(&runner, r.job_id).await.outcome,
-        Outcome::WindowsExit { code: 0 }
-    );
-    let units = a.units.lock().unwrap();
-    let args = &units[0];
-    let drives = args
-        .windows(2)
-        .filter(|pair| pair[0] == "-drive")
-        .map(|pair| &pair[1])
-        .collect::<Vec<_>>();
-    assert_eq!(drives.len(), 2, "{args:?}");
-    assert!(
-        drives.iter().all(|drive| !drive.contains("serial=")),
-        "serial is not a block backend option: {args:?}"
-    );
-    assert!(
-        drives
-            .iter()
-            .any(|drive| drive.ends_with("format=qcow2,if=none,id=motor-os")),
-        "OS backend must not create an implicit device: {args:?}"
-    );
-    assert!(
-        drives
-            .iter()
-            .any(|drive| drive.ends_with("format=qcow2,if=none,id=motor-cache")),
-        "{args:?}"
-    );
-    assert!(
-        args.windows(2).any(|pair| pair
-            == [
-                "-device",
-                "virtio-blk-pci,drive=motor-cache,serial=motor-cache"
-            ]),
-        "{args:?}"
-    );
-    let devices = args
-        .windows(2)
-        .filter(|pair| pair[0] == "-device")
-        .map(|pair| pair[1].as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(devices, [
-        "virtio-blk-pci,drive=motor-os,bootindex=0",
-        "virtio-blk-pci,drive=motor-cache,serial=motor-cache",
-        "virtio-serial-pci",
-        "virtserialport,chardev=agent,name=org.cortexkit.motor.winagent.0",
-    ], "only the OS disk may have a bootindex; disk/serial PCI device order must stay stable: {args:?}");
-    cleaned(runner.config(), r.job_id, &a);
-}
-
-#[tokio::test]
-async fn windows_backend_qemu_unit_has_confined_account_fixed_paths_limits_and_offline_devices() {
-    let f = Fixture::new();
-    source(&f);
-    let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
-    let (r, bytes) = request(&f);
-    f.submit(&runner, &r, &bytes);
-    terminal(&runner, r.job_id).await;
-    let units = a.units.lock().unwrap();
-    let args = &units[0];
-    for property in [
-        "--wait",
-        "--collect",
-        "--property=User=motor-qemu",
-        "--property=Slice=motor-jobs.slice",
-        "--property=OOMScoreAdjust=900",
-        "--property=OOMPolicy=kill",
-        "--property=SupplementaryGroups=kvm",
-        "--property=ProtectSystem=strict",
-        "--property=ProtectHome=yes",
-        "--property=NoNewPrivileges=yes",
-        "--property=PrivateNetwork=yes",
-        "--property=AllowedCPUs=12-15",
-        "--property=CPUQuota=400%",
-        "--property=TasksMax=256",
-    ] {
-        assert!(args.iter().any(|a| a == property), "missing {property}");
-    }
-    assert!(args.windows(2).any(|a| a == ["-nic", "none"]));
-    assert!(args.windows(2).any(|a| a == ["-sandbox", "on"]));
-    assert!(args.iter().any(|a| a == "-nodefaults"));
-    assert!(args.windows(2).any(|a| a == ["-E", "75"]));
-    let vm = runner.config().windows.as_ref().unwrap();
-    let rw = args
-        .iter()
-        .find(|a| a.starts_with("--property=ReadWritePaths="))
-        .unwrap();
-    assert_eq!(
-        rw,
-        &format!(
-            "--property=ReadWritePaths={} {} {}",
-            vm.layout_root
-                .join("vm/overlays")
-                .join(format!("{}.qcow2", r.job_id))
-                .display(),
-            vm.caches().disk(&r.workspace_key).display(),
-            vm.layout_root
-                .join("vm/sockets")
-                .join(r.job_id.to_string())
-                .display()
-        )
-    );
-    assert!(!rw.contains("baselines"));
-    assert!(!rw.contains("state"));
-    assert!(args.iter().any(|a| a.contains("motor.boot_nonce=")));
-    assert!(!args.iter().any(|a| a.contains("motor-job-")));
-}
-
-#[tokio::test]
 async fn windows_backend_tar_contains_only_m_and_selected_cargo_home_members() {
     let f = Fixture::new();
     source(&f);
@@ -2750,7 +2404,7 @@ async fn windows_backend_tar_contains_only_m_and_selected_cargo_home_members() {
     git(&f.sibling, &["add", "."]);
     git(&f.sibling, &["commit", "-m", "sibling crate"]);
     let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     assert_eq!(
@@ -2774,21 +2428,17 @@ async fn windows_backend_tar_contains_only_m_and_selected_cargo_home_members() {
     assert!(names.contains(&format!("m{}/Cargo.toml", r.siblings[0].canonical_path)));
     let prepared_manifests = "cargo-home/motor-cargo-fetch.json";
     for name in [
-        "cargo-home/registry/index/cache/index",
-        "cargo-home/registry/cache/crates.io/pkg.crate",
-        "cargo-home/git/db/mirror/HEAD",
-        "cargo-home/git/checkouts/mirror/src/lib.rs",
+        "cargo-home/local-registry/pkg.crate",
+        "cargo-home/git-mirrors/mirror/HEAD",
     ] {
         assert!(names.contains(name));
     }
     assert!(names.iter().all(|name| name == "m"
         || name == prepared_manifests
         || name.starts_with("m/")
-        || name.starts_with("cargo-home/registry/index")
-        || name.starts_with("cargo-home/registry/cache")
-        || name.starts_with("cargo-home/git/db")
-        || name.starts_with("cargo-home/git/checkouts")
-        || ["cargo-home/registry", "cargo-home/git", "cargo-home"].contains(&name.as_str())));
+        || name.starts_with("cargo-home/local-registry")
+        || name.starts_with("cargo-home/git-mirrors")
+        || name == "cargo-home"));
     assert!(names.contains(prepared_manifests));
     assert!(names
         .iter()
@@ -2797,7 +2447,7 @@ async fn windows_backend_tar_contains_only_m_and_selected_cargo_home_members() {
 }
 
 #[tokio::test]
-async fn windows_backend_fetches_all_locked_platforms_including_android_and_arm64_windows() {
+async fn windows_backend_prepares_all_locked_platforms_including_android_and_arm64_windows() {
     let f = Fixture::new();
     source(&f);
     fs::write(
@@ -2843,49 +2493,33 @@ checksum = "{}"
         &["commit", "-m", "locked platform-specific dependencies"],
     );
     let (mut c, _) = configure(&f, Fault::None, 0);
-    let original = c.windows_command.take().unwrap();
-    let fetches = Arc::new(Mutex::new(Vec::new()));
-    let observed = fetches.clone();
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if args.iter().any(|arg| arg == "windows-prepare") {
-            prep::execute_with_fetch(Path::new(args.last().unwrap()), |cmd| {
-                let args: Vec<_> = cmd
-                    .get_args()
-                    .map(|arg| arg.to_str().unwrap().to_owned())
-                    .collect();
-                let manifest_index = args
-                    .iter()
-                    .position(|arg| arg == "--manifest-path")
-                    .unwrap();
-                let manifest = Path::new(&args[manifest_index + 1]);
-                let lockfile = fs::read_to_string(manifest.with_file_name("Cargo.lock"))?;
-                for package in ["android_system_properties", "windows_aarch64_msvc"] {
-                    assert!(lockfile.contains(package), "missing locked {package}");
-                }
-                observed.lock().unwrap().push(args);
-                Ok(())
-            })?;
-            return Ok(output(0, Vec::new(), Vec::new()));
-        }
-        original(program, args)
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let observed = prepared.clone();
+    c.windows_prepare = Some(Arc::new(move |plan| {
+        prep::execute_with_registry(plan, |_, strict, _, _| {
+            for lock in strict {
+                observed
+                    .lock()
+                    .unwrap()
+                    .extend(lock.packages.iter().map(|package| package.name.clone()));
+            }
+            Ok(Vec::new())
+        })
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
     assert_eq!(t.outcome, Outcome::WindowsExit { code: 0 }, "{t:?}");
-    let fetches = fetches.lock().unwrap();
-    assert_eq!(fetches.len(), 1);
-    let args = &fetches[0];
-    assert!(
-        !args.iter().any(|arg| arg.starts_with("--target")),
-        "offline metadata needs all locked platforms, including Android and ARM64 Windows: {args:?}"
+    // Offline metadata needs the crates of every locked platform.
+    assert_eq!(
+        *prepared.lock().unwrap(),
+        ["android_system_properties", "windows_aarch64_msvc"]
     );
-    assert_eq!(&args[..3], ["fetch", "--locked", "--manifest-path"]);
 }
 
 #[tokio::test]
-async fn windows_backend_fetches_tracked_nested_workspaces_and_tolerates_a_failed_nested_fetch() {
+async fn windows_backend_offers_tracked_nested_workspaces_and_sends_only_the_prepared_ones() {
     let f = Fixture::new();
     source(&f);
     for name in ["broken", "playground"] {
@@ -2910,47 +2544,25 @@ async fn windows_backend_fetches_tracked_nested_workspaces_and_tolerates_a_faile
     fs::create_dir_all(f.main.join("untracked")).unwrap();
     fs::write(f.main.join("untracked/Cargo.lock"), "version = 3\n").unwrap();
     let (mut c, a) = configure(&f, Fault::None, 0);
-    let fetched = Arc::new(Mutex::new(Vec::new()));
-    let observed = fetched.clone();
-    let original = c.windows_command.take().unwrap();
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if args.iter().any(|arg| arg == "windows-prepare") {
-            prep::execute_with_fetch(Path::new(args.last().unwrap()), |cmd| {
-                let args: Vec<_> = cmd.get_args().collect();
-                let manifest = Path::new(
-                    args[args
-                        .iter()
-                        .position(|arg| *arg == "--manifest-path")
-                        .unwrap()
-                        + 1],
-                );
-                let name = manifest
-                    .parent()
-                    .unwrap()
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned();
-                observed.lock().unwrap().push(name.clone());
-                if name == "broken" {
-                    return Err(io::Error::other("stale optional lockfile"));
-                }
-                let home = cmd
-                    .get_envs()
-                    .find(|(key, _)| *key == "CARGO_HOME")
-                    .unwrap()
-                    .1
-                    .unwrap();
-                let path = Path::new(home).join(format!("registry/cache/fixture/{name}.crate"));
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(path, b"fetched dependency")?;
-                Ok(())
-            })?;
-            return Ok(output(0, Vec::new(), Vec::new()));
-        }
-        original(program, args)
+    let offered = Arc::new(Mutex::new(Vec::new()));
+    let observed = offered.clone();
+    let root = prep::mapped(&f.key).unwrap();
+    let nested = root.clone();
+    c.windows_prepare = Some(Arc::new(move |plan| {
+        prep::execute_with_registry(plan, |_, strict, optional, _| {
+            assert_eq!(strict.len(), 1);
+            observed
+                .lock()
+                .unwrap()
+                .extend(optional.iter().map(|lock| lock.manifest.clone()));
+            // The registry step leaves out a nested lockfile it cannot prepare.
+            Ok(vec![nested
+                .join("playground/Cargo.toml")
+                .to_string_lossy()
+                .into_owned()])
+        })
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -2960,27 +2572,30 @@ async fn windows_backend_fetches_tracked_nested_workspaces_and_tolerates_a_faile
         "{:?}",
         t.refusal_detail
     );
-    assert_eq!(*fetched.lock().unwrap(), ["a", "broken", "playground"]);
+    let manifest = |name: &str| root.join(name).to_string_lossy().into_owned();
+    assert_eq!(
+        *offered.lock().unwrap(),
+        [
+            manifest("broken/Cargo.toml"),
+            manifest("playground/Cargo.toml")
+        ]
+    );
     let tree = a.tree.lock().unwrap();
-    let names: Vec<_> = tar::Archive::new(io::Cursor::new(&*tree))
+    let mut sent = None;
+    for entry in tar::Archive::new(io::Cursor::new(&*tree))
         .entries()
         .unwrap()
-        .map(|entry| {
-            entry
-                .unwrap()
-                .path()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    assert!(
-        names.contains(&"cargo-home/registry/cache/fixture/playground.crate".into()),
-        "{names:?}"
-    );
-    assert!(
-        names.contains(&"cargo-home/registry/cache/fixture/a.crate".into()),
-        "{names:?}"
+    {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap() == Path::new("cargo-home/motor-cargo-fetch.json") {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            sent = Some(serde_json::from_slice::<Vec<String>>(&bytes).unwrap());
+        }
+    }
+    assert_eq!(
+        sent.expect("the prepared manifest list is missing"),
+        [manifest("Cargo.toml"), manifest("playground/Cargo.toml")]
     );
 }
 
@@ -2993,39 +2608,28 @@ async fn windows_backend_snapshot_io_refusal_names_operation_entry_and_destinati
     git(&f.main, &["add", "."]);
     git(&f.main, &["commit", "-m", "snapshot directory"]);
     let (mut c, a) = configure(&f, Fault::None, 0);
-    let original = c.windows_command.take().unwrap();
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if args.iter().any(|arg| arg == "windows-prepare") {
-            let plan = Path::new(args.last().unwrap());
-            let value: serde_json::Value = read_json(plan)?;
-            let workspace = value["workspace"].as_str().unwrap();
-            let blocked = Path::new(value["staging"].as_str().unwrap())
-                .join("m")
-                .join(workspace.trim_start_matches('/'))
-                .join("blocked");
-            fs::create_dir_all(blocked.parent().unwrap())?;
-            fs::write(&blocked, b"not a directory")?;
-            let error = prep::execute_with_registry(plan, |_, _, _, _| {
-                panic!("extraction must fail before registry preparation")
-            })
-            .unwrap_err();
-            let detail = error.to_string();
-            assert!(detail.contains("create directory"), "{detail}");
-            assert!(detail.contains("entry=blocked"), "{detail}");
-            assert!(
-                detail.contains(value["snapshots"][0]["commit"].as_str().unwrap()),
-                "{detail}"
-            );
-            assert!(detail.contains("/blocked"), "{detail}");
-            return Ok(output(
-                1,
-                Vec::new(),
-                format!("{}\n", crate::windows::prep_error::error_line(&error)).into_bytes(),
-            ));
-        }
-        original(program, args)
+    c.windows_prepare = Some(Arc::new(|plan| {
+        let value: serde_json::Value = read_json(plan)?;
+        let workspace = value["workspace"].as_str().unwrap();
+        let blocked = Path::new(value["staging"].as_str().unwrap())
+            .join("m")
+            .join(workspace.trim_start_matches('/'))
+            .join("blocked");
+        fs::create_dir_all(blocked.parent().unwrap())?;
+        fs::write(&blocked, b"not a directory")?;
+        let error = prep::execute_with_registry(plan, |_, _, _, _| {
+            panic!("extraction must fail before registry preparation")
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(value["snapshots"][0]["commit"].as_str().unwrap()),
+            "{error}"
+        );
+        Err(error)
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -3045,49 +2649,26 @@ async fn windows_backend_prep_step_failure_reaches_refusal_without_host_paths() 
     let f = Fixture::new();
     source(&f);
     let (mut c, a) = configure(&f, Fault::None, 0);
-    let original = c.windows_command.take().unwrap();
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if args.iter().any(|arg| arg == "windows-prepare") {
-            assert!(args.iter().any(|arg| arg == "--pipe"));
-            let error = prep::execute_with_fetch(Path::new(args.last().unwrap()), |cmd| {
-                let home = cmd
-                    .get_envs()
-                    .find(|(key, _)| *key == "CARGO_HOME")
-                    .unwrap()
-                    .1
-                    .unwrap();
-                let checkout = Path::new(home).join("git/checkouts/dependency/rev");
-                fs::create_dir_all(&checkout)?;
-                let path =
-                    std::ffi::CString::new(checkout.join("fifo").as_os_str().as_encoded_bytes())
-                        .unwrap();
-                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-                Ok(())
-            })
-            .unwrap_err();
-            return Ok(output(
-                1,
-                Vec::new(),
-                format!(
-                    "Running as unit: motor-prep.service\n{}\nFinished with result: exit-code\n",
-                    crate::windows::prep_error::error_line(&error)
-                )
-                .into_bytes(),
-            ));
-        }
-        original(program, args)
+    c.windows_prepare = Some(Arc::new(|plan| {
+        prep::execute_with_registry(plan, |staging, _, _, _| {
+            let mirror = staging.join("cargo-home/git-mirrors/dependency");
+            fs::create_dir_all(&mirror)?;
+            let path =
+                std::ffi::CString::new(mirror.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            Ok(Vec::new())
+        })
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
     assert!(matches!(t.outcome, Outcome::RefusedBeforeStart { .. }));
     let detail = t.refusal_detail.unwrap();
     assert!(
-        detail.contains("windows prep: stage dependencies: special file: cargo-home/git/checkouts/dependency/rev/fifo"),
+        detail.contains("windows prep: stage dependencies: special file: cargo-home/git-mirrors/dependency/fifo"),
         "{detail}"
     );
-    assert!(detail.contains("exit status: 1"), "{detail}");
     assert!(
         !detail.contains(f.scratch.path().to_str().unwrap()),
         "{detail}"
@@ -3121,7 +2702,7 @@ async fn windows_backend_every_invalid_path_refuses_before_start_and_a_symlink_n
         git(&f.main, &["add", "."]);
         git(&f.main, &["commit", "-m", "invalid path"]);
         let (c, a) = configure(&f, Fault::None, 0);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, bytes) = request(&f);
         f.submit(&runner, &r, &bytes);
         let t = terminal(&runner, r.job_id).await;
@@ -3146,7 +2727,7 @@ async fn windows_backend_every_invalid_path_refuses_before_start_and_a_symlink_n
     git(&f.main, &["add", "."]);
     git(&f.main, &["commit", "-m", "link"]);
     let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -3175,60 +2756,28 @@ async fn windows_backend_every_invalid_path_refuses_before_start_and_a_symlink_n
 
 #[tokio::test]
 async fn windows_backend_rejects_unsupported_manifests_but_accepts_cargo_config() {
-    // An undeclared Git source is refused even when its scheme is allowed;
-    // only a declared Git source backed by an uploaded Git bundle is accepted.
-    // A password-bearing URL is refused before the job starts.
-    for (file,body,offender) in [("Cargo.toml","[dependencies]\noutside={path='../../../../outside'}\n","outside"),("Cargo.toml","[dependencies]\nundeclared={git='https://unroutable.invalid/undeclared.git'}\n","undeclared"),("Cargo.lock","version=3\n[[package]]\nname='bad'\nversion='0.1.0'\nsource='registry+https://other.example/index'\n","https://other.example/index")] {
+    // A locked Git source is refused unless the request declares and uploads it.
+    for (file,body,offender) in [("Cargo.toml","[dependencies]\noutside={path='../../../../outside'}\n","outside"),("Cargo.lock","version=3\n[[package]]\nname='undeclared'\nversion='0.1.0'\nsource='git+https://unroutable.invalid/undeclared.git?rev=main#0123456789012345678901234567890123456789'\n","undeclared.git"),("Cargo.lock","version=3\n[[package]]\nname='bad'\nversion='0.1.0'\nsource='registry+https://other.example/index'\n","https://other.example/index")] {
         let f = Fixture::new(); source(&f);
         fs::write(f.main.join(file),body).unwrap();
         git(&f.main,&["add","."]); git(&f.main,&["commit","-m","refusal"]);
-        let (c,a) = configure(&f,Fault::None,0); let runner = Runner::open_with_backend(c,Box::new(FakeHost)).unwrap();
+        let (c,a) = configure(&f,Fault::None,0); let runner = Runner::open(c).unwrap();
         let (r,bytes) = request(&f); f.submit(&runner,&r,&bytes); let t = terminal(&runner,r.job_id).await;
         assert!(matches!(t.outcome,Outcome::RefusedBeforeStart { .. })); assert!(t.refusal_detail.unwrap().contains(offender));
         assert_eq!(a.starts.load(Ordering::SeqCst),0); assert!(a.units.lock().unwrap().is_empty());
     }
-    // A password-bearing URL is refused before the job starts, and the
-    // credential never appears in the refusal detail.
-    {
-        let f = Fixture::new();
-        source(&f);
-        fs::write(
-            f.main.join("Cargo.toml"),
-            "[dependencies]\nsecret={git='https://user:secret@unroutable.invalid/private.git'}\n",
-        )
-        .unwrap();
-        git(&f.main, &["add", "."]);
-        git(&f.main, &["commit", "-m", "refusal"]);
-        let (c, a) = configure(&f, Fault::None, 0);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
-        let (r, bytes) = request(&f);
-        f.submit(&runner, &r, &bytes);
-        let t = terminal(&runner, r.job_id).await;
-        assert!(matches!(t.outcome, Outcome::RefusedBeforeStart { .. }));
-        let detail = t.refusal_detail.unwrap();
-        assert!(!detail.contains("secret"), "credential leaked: {detail}");
-        assert!(
-            detail.contains("undeclared")
-                || detail.contains("unsupported")
-                || detail.contains("redacted"),
-            "{detail}"
-        );
-        assert_eq!(a.starts.load(Ordering::SeqCst), 0);
-        assert!(a.units.lock().unwrap().is_empty());
-    }
-
     let f = Fixture::new();
     source(&f);
     fs::create_dir_all(f.main.join(".cargo")).unwrap();
     fs::write(
         f.main.join(".cargo/config.toml"),
-        "[build]\ntarget-dir='sentinel-target'\n[source.crates-io]\nreplace-with='evil'\n[source.evil]\nregistry='sparse+https://example.invalid/'\n",
+        "[build]\ntarget-dir='sentinel-target'\n",
     )
     .unwrap();
     git(&f.main, &["add", "."]);
     git(&f.main, &["commit", "-m", "repository cargo config"]);
     let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -3269,7 +2818,7 @@ async fn windows_backend_case_collisions_are_detected_before_case_insensitive_ex
     );
     git(&f.main, &["update-ref", "HEAD", &commit]);
     let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -3324,7 +2873,7 @@ async fn windows_backend_stages_a_tracked_symlink_as_a_file_holding_its_target()
     );
     git(&f.main, &["update-ref", "HEAD", &commit]);
     let (c, a) = configure(&f, Fault::None, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -3380,7 +2929,7 @@ async fn windows_backend_skipped_primary_or_sibling_files_report_false_without_r
         git(repository, &["add", "."]);
         git(repository, &["commit", "-m", "tracked dependency input"]);
         let (config, agent) = configure(&f, Fault::None, 0);
-        let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(config).unwrap();
         let (request, bytes) = request(&f);
         f.submit(&runner, &request, &bytes);
         let result = terminal(&runner, request.job_id).await;
@@ -3405,7 +2954,7 @@ async fn windows_backend_bad_source_ack_refuses_without_start_or_protection_clai
     let f = Fixture::new();
     source(&f);
     let (config, agent) = configure(&f, Fault::SealAck, 0);
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (request, bytes) = request(&f);
     f.submit(&runner, &request, &bytes);
     let result = terminal(&runner, request.job_id).await;
@@ -3420,7 +2969,7 @@ async fn windows_backend_unreleased_prepared_and_execution_drop_each_clean_once(
         let f = Fixture::new();
         source(&f);
         let (c, a) = configure(&f, Fault::None, 0);
-        let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+        let runner = Runner::open(c).unwrap();
         let (r, _) = request(&f);
         for (repo, local) in [
             (&r.repository_root, &f.main),
@@ -3487,7 +3036,7 @@ async fn windows_backend_failed_refusal_persistence_retries_at_maintenance_witho
         }
         Ok(())
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     let t = terminal(&runner, r.job_id).await;
@@ -3571,43 +3120,27 @@ async fn private_git_routes(nested: bool, url: &str) {
     git(&f.main, &["add", "."]);
     git(&f.main, &["commit", "-m", "private dependency"]);
     let (mut c, a) = configure(&f, Fault::None, 0);
-    let fetches = Arc::new(AtomicU64::new(0));
-    let captured = fetches.clone();
-    let original = c.windows_command.take().unwrap();
+    let preparations = Arc::new(AtomicU64::new(0));
+    let captured = preparations.clone();
     let asserted_url = url.clone();
-    c.windows_command = Some(Arc::new(move |program, args| {
-        if args.iter().any(|a| a == "windows-prepare") {
-            prep::execute_with_fetch(Path::new(args.last().unwrap()), |cmd| {
-                captured.fetch_add(1, Ordering::SeqCst);
-                let env = cmd
-                    .get_envs()
-                    .filter_map(|(k, v)| {
-                        v.map(|v| {
-                            (
-                                k.to_string_lossy().to_string(),
-                                v.to_string_lossy().to_string(),
-                            )
-                        })
-                    })
-                    .collect::<BTreeMap<_, _>>();
-                assert_eq!(env["GIT_CONFIG_COUNT"], "2");
-                assert!(env["GIT_CONFIG_KEY_0"].starts_with("url.file://"));
-                assert!(env["GIT_CONFIG_KEY_0"].ends_with(".insteadOf"));
-                assert_eq!(env["GIT_CONFIG_VALUE_0"], asserted_url);
-                assert_eq!(env["GIT_CONFIG_KEY_1"], "safe.directory");
-                assert!(env["GIT_CONFIG_VALUE_1"].contains("/git-deps/"));
-                fs::create_dir_all(Path::new(&env["CARGO_HOME"]).join("git/checkouts/private"))?;
-                fs::write(
-                    Path::new(&env["CARGO_HOME"]).join("git/checkouts/private/source"),
-                    b"verified mirror source",
-                )?;
-                Ok(())
-            })?;
-            return Ok(output(0, Vec::new(), Vec::new()));
-        }
-        original(program, args)
+    c.windows_prepare = Some(Arc::new(move |plan| {
+        prep::execute_with_registry(plan, |staging, strict, optional, routes| {
+            captured.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                (strict.len(), optional.len()),
+                (1, if nested { 2 } else { 0 })
+            );
+            assert_eq!(routes.len(), 1);
+            assert!(routes[&asserted_url]
+                .to_string_lossy()
+                .contains("/git-deps/"));
+            let mirror = staging.join("cargo-home/git-mirrors/private");
+            fs::create_dir_all(&mirror)?;
+            fs::write(mirror.join("source"), b"verified mirror source")?;
+            Ok(Vec::new())
+        })
     }));
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     for with_bundle in [true, false] {
         let (mut r, bytes) = request(&f);
         r.git_dependencies = vec![GitDependency {
@@ -3661,7 +3194,7 @@ async fn private_git_routes(nested: bool, url: &str) {
         );
     }
     assert_eq!(a.starts.load(Ordering::SeqCst), 2);
-    assert_eq!(fetches.load(Ordering::SeqCst), if nested { 6 } else { 2 });
+    assert_eq!(preparations.load(Ordering::SeqCst), 2);
     assert!(tar::Archive::new(io::Cursor::new(&*a.tree.lock().unwrap()))
         .entries()
         .unwrap()
@@ -3670,7 +3203,7 @@ async fn private_git_routes(nested: bool, url: &str) {
             .path()
             .unwrap()
             .to_string_lossy()
-            .contains("cargo-home/git/checkouts/private/source")));
+            .contains("cargo-home/git-mirrors/private/source")));
 }
 
 #[tokio::test]
@@ -3678,7 +3211,7 @@ async fn windows_backend_withdrawal_during_boot_destroys_prepared_vm() {
     let f = Fixture::new();
     source(&f);
     let (c, a) = configure(&f, Fault::Hello, 0);
-    let runner = Runner::open_with_backend(c, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(c).unwrap();
     let (r, bytes) = request(&f);
     f.submit(&runner, &r, &bytes);
     phase(&a, 1).await;
@@ -3711,45 +3244,51 @@ async fn windows_backend_withdrawal_during_boot_destroys_prepared_vm() {
 
 #[tokio::test]
 async fn windows_backend_cleanup_failure_discards_cache_after_known_exit() {
-    struct FailedCleanup(Box<dyn UnitChild>);
-    impl UnitChild for FailedCleanup {
+    struct FailsFirstStop {
+        child: Box<dyn UnitChild>,
+        failed: bool,
+    }
+    impl UnitChild for FailsFirstStop {
         fn agent_stream(&mut self) -> Option<UnixStream> {
-            self.0.agent_stream()
+            self.child.agent_stream()
         }
         fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-            self.0.try_wait()
+            self.child.try_wait()
         }
         fn stop(&mut self) -> io::Result<()> {
-            self.0.stop()?;
-            Err(io::Error::other("injected cleanup failure"))
+            if !std::mem::replace(&mut self.failed, true) {
+                return Err(io::Error::other("injected cleanup failure"));
+            }
+            self.child.stop()
         }
     }
     let f = Fixture::new();
     source(&f);
     let (mut config, agent) = configure(&f, Fault::None, 0);
     let spawn = config.windows_vm.take().unwrap();
-    config.windows_vm = Some(Arc::new(move |args, nonce, path| {
-        Ok(Box::new(FailedCleanup(spawn(args, nonce, path)?)))
+    config.windows_vm = Some(Arc::new(move |nonce| {
+        Ok(Box::new(FailsFirstStop {
+            child: spawn(nonce)?,
+            failed: false,
+        }))
     }));
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (request, bytes) = request(&f);
     f.submit(&runner, &request, &bytes);
     assert_eq!(
         terminal(&runner, request.job_id).await.outcome,
         Outcome::WindowsExit { code: 0 }
     );
-    assert_eq!(agent.stops.load(Ordering::SeqCst), 1);
-    let disk = runner
-        .config()
-        .windows
-        .as_ref()
-        .unwrap()
-        .caches()
-        .disk(&request.workspace_key);
-    assert!(!disk.exists());
+    let caches = runner.config().windows.as_ref().unwrap().caches();
+    let disk = caches.disk(&request.workspace_key);
+    assert!(
+        caches.marker(&disk).exists(),
+        "a disk whose cleanup failed must stay unusable"
+    );
     runner.maintenance().unwrap();
+    assert!(!disk.exists());
     cleaned(runner.config(), request.job_id, &agent);
-    assert_eq!(unit_alive(&runner, request.job_id), Some(false));
+    assert_ne!(unit_alive(&runner, request.job_id), Some(true));
 }
 
 fn unit_alive(runner: &Runner, id: Uuid) -> Option<bool> {
@@ -3776,7 +3315,7 @@ impl UnitChild for FailingStop {
         self.child.agent_stream()
     }
     fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        // The guest protocol can finish while the QEMU unit is still alive.
+        // The guest protocol can finish while the VM is still alive.
         if self.failures.alive.load(Ordering::SeqCst) {
             Ok(None)
         } else {
@@ -3803,8 +3342,8 @@ fn fail_stops(config: &mut Config, remaining: u64) -> Arc<StopFailures> {
     let spawn = config.windows_vm.take().unwrap();
     let first = AtomicBool::new(true);
     let captured = failures.clone();
-    config.windows_vm = Some(Arc::new(move |args, nonce, path| {
-        let child = spawn(args, nonce, path)?;
+    config.windows_vm = Some(Arc::new(move |nonce| {
+        let child = spawn(nonce)?;
         if first.swap(false, Ordering::SeqCst) {
             captured.alive.store(true, Ordering::SeqCst);
             Ok(Box::new(FailingStop {
@@ -3815,22 +3354,6 @@ fn fail_stops(config: &mut Config, remaining: u64) -> Arc<StopFailures> {
             Ok(child)
         }
     }));
-    let captured = failures.clone();
-    config.systemd_command = Some(Arc::new(move |args| {
-        Ok(output(
-            0,
-            if args.first() == Some(&"show") {
-                if captured.alive.load(Ordering::SeqCst) {
-                    b"LoadState=loaded\nActiveState=active\nSubState=running\n".to_vec()
-                } else {
-                    b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n".to_vec()
-                }
-            } else {
-                Vec::new()
-            },
-            Vec::new(),
-        ))
-    }));
     failures
 }
 
@@ -3840,7 +3363,7 @@ async fn windows_backend_stop_failure_once_is_retried_at_maintenance() {
     source(&f);
     let (mut config, agent) = configure(&f, Fault::RejectStart, 0);
     let failures = fail_stops(&mut config, 1);
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (request, bytes) = request(&f);
     f.submit(&runner, &request, &bytes);
     assert_eq!(
@@ -3855,7 +3378,7 @@ async fn windows_backend_stop_failure_once_is_retried_at_maintenance() {
     runner.maintenance().unwrap();
     assert_eq!(failures.attempts.load(Ordering::SeqCst), 2);
     assert!(!failures.alive.load(Ordering::SeqCst));
-    assert_eq!(unit_alive(&runner, request.job_id), Some(false));
+    assert_ne!(unit_alive(&runner, request.job_id), Some(true));
     cleaned(runner.config(), request.job_id, &agent);
     let caches = runner.config().windows.as_ref().unwrap().caches();
     let disk = caches.disk(&request.workspace_key);
@@ -3871,7 +3394,7 @@ async fn windows_backend_repeated_stop_failure_preserves_live_unit_files() {
     source(&f);
     let (mut config, agent) = configure(&f, Fault::RejectStart, 0);
     let failures = fail_stops(&mut config, u64::MAX);
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (first, bytes) = request(&f);
     f.submit(&runner, &first, &bytes);
     assert_eq!(
@@ -3912,7 +3435,7 @@ async fn windows_backend_repeated_stop_failure_preserves_live_unit_files() {
         assert!(!path.exists(), "{} remains", path.display());
     }
     assert_eq!(agent.stops.load(Ordering::SeqCst), 2);
-    assert_eq!(unit_alive(&runner, first.job_id), Some(false));
+    assert_ne!(unit_alive(&runner, first.job_id), Some(true));
 }
 
 #[tokio::test]
@@ -3926,7 +3449,7 @@ async fn windows_backend_reclaim_preserves_terminal_staging_held_by_live_unit() 
     config.free_space_floor_bytes = 1;
     config.free_space_probe =
         Arc::new(move |_| Ok(if probe.load(Ordering::SeqCst) { 0 } else { 100 }));
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (request, bytes) = request(&f);
     f.submit(&runner, &request, &bytes);
     assert_eq!(
@@ -3947,122 +3470,15 @@ async fn windows_backend_reclaim_preserves_terminal_staging_held_by_live_unit() 
     failures.remaining.store(0, Ordering::SeqCst);
     runner.maintenance().unwrap();
     cleaned(runner.config(), request.job_id, &agent);
-    assert_eq!(unit_alive(&runner, request.job_id), Some(false));
+    assert_ne!(unit_alive(&runner, request.job_id), Some(true));
 }
 
 #[tokio::test]
-async fn windows_backend_cleanup_accepts_collected_unit_only_after_confirmed_exit() {
-    for (kill_code, stop_code) in [(1, 0), (0, 1), (1, 1)] {
-        let f = Fixture::new();
-        source(&f);
-        let (mut config, agent) = configure(&f, Fault::RejectStart, 0);
-        let probes = Arc::new(AtomicU64::new(0));
-        let captured = probes.clone();
-        config.systemd_command = Some(Arc::new(move |args| {
-            let (code, stdout) = match args[0] {
-                "kill" => (kill_code, Vec::new()),
-                "stop" => (stop_code, Vec::new()),
-                "show" => {
-                    captured.fetch_add(1, Ordering::SeqCst);
-                    (
-                        0,
-                        b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n".to_vec(),
-                    )
-                }
-                _ => (0, Vec::new()),
-            };
-            Ok(output(code, stdout, b"unit already collected".to_vec()))
-        }));
-        let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
-        let (request, bytes) = request(&f);
-        f.submit(&runner, &request, &bytes);
-        assert_eq!(
-            terminal(&runner, request.job_id).await.outcome,
-            Outcome::OutcomeUnknown
-        );
-        assert_eq!(probes.load(Ordering::SeqCst), 1);
-        assert!(!runner
-            .config()
-            .windows_runtime
-            .cleanup_pending(request.job_id));
-        cleaned(runner.config(), request.job_id, &agent);
-        assert!(!runner
-            .config()
-            .windows
-            .as_ref()
-            .unwrap()
-            .caches()
-            .disk(&request.workspace_key)
-            .exists());
-    }
-}
-
-#[tokio::test]
-async fn windows_backend_failed_systemctl_stop_retains_live_files_until_maintenance() {
+async fn windows_backend_hard_cancel_discards_cache_before_reuse() {
     let f = Fixture::new();
     source(&f);
-    let (mut config, agent) = configure(&f, Fault::RejectStart, 0);
-    let live = Arc::new(AtomicBool::new(true));
-    let captured = live.clone();
-    config.systemd_command = Some(Arc::new(move |args| {
-        Ok(output(
-            if args[0] == "stop" { 1 } else { 0 },
-            if args[0] == "show" {
-                if captured.load(Ordering::SeqCst) {
-                    b"LoadState=loaded\nActiveState=active\nSubState=running\n".to_vec()
-                } else {
-                    b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n".to_vec()
-                }
-            } else {
-                Vec::new()
-            },
-            b"injected systemctl stop failure".to_vec(),
-        ))
-    }));
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
-    let (request, bytes) = request(&f);
-    f.submit(&runner, &request, &bytes);
-    assert_eq!(
-        terminal(&runner, request.job_id).await.outcome,
-        Outcome::OutcomeUnknown
-    );
-    assert_eq!(agent.stops.load(Ordering::SeqCst), 0);
-    assert_eq!(unit_alive(&runner, request.job_id), Some(true));
-    for path in job_artifacts(runner.config(), request.job_id) {
-        assert!(path.exists(), "live unit lost {}", path.display());
-    }
-    let caches = runner.config().windows.as_ref().unwrap().caches();
-    let disk = caches.disk(&request.workspace_key);
-    assert!(disk.exists());
-    assert!(caches.marker(&disk).exists());
-    assert!(caches
-        .attach(&request.workspace_key, (runner.config().clock)())
-        .is_err());
-    live.store(false, Ordering::SeqCst);
-    runner.maintenance().unwrap();
-    cleaned(runner.config(), request.job_id, &agent);
-    assert!(!disk.exists());
-    assert!(!caches.marker(&disk).exists());
-    assert_eq!(unit_alive(&runner, request.job_id), Some(false));
-}
-
-#[tokio::test]
-async fn windows_backend_hard_cancel_discards_collected_unit_cache_before_reuse() {
-    let f = Fixture::new();
-    source(&f);
-    let (mut config, agent) = configure(&f, Fault::Silent, 0);
-    config.systemd_command = Some(Arc::new(|args| {
-        Ok(output(
-            if args[0] == "stop" { 1 } else { 0 },
-            if args[0] == "show" {
-                b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n".to_vec()
-            } else {
-                Vec::new()
-            },
-            b"unit already collected".to_vec(),
-        ))
-    }));
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let (config, agent) = configure(&f, Fault::Silent, 0);
+    let runner = Runner::open(config).unwrap();
     let caches = runner.config().windows.as_ref().unwrap().caches();
     for attempt in 0..2 {
         let (request, bytes) = request(&f);
@@ -4077,7 +3493,7 @@ async fn windows_backend_hard_cancel_discards_collected_unit_cache_before_reuse(
         let disk = caches.disk(&request.workspace_key);
         assert_eq!(
             fs::read(&disk).unwrap(),
-            b"fake qcow2",
+            NEW_CACHE,
             "a later VM saw the cancelled cache"
         );
         fs::write(&disk, b"cancelled cache canary").unwrap();
@@ -4104,35 +3520,14 @@ async fn windows_backend_hard_cancel_discards_collected_unit_cache_before_reuse(
 }
 
 #[tokio::test]
-async fn windows_backend_start_failure_with_never_loaded_unit_discards_all_files() {
+async fn windows_backend_vm_start_failure_discards_all_files() {
     let f = Fixture::new();
     source(&f);
     let (mut config, agent) = configure(&f, Fault::None, 0);
-    config.windows_vm = Some(Arc::new(|_, _, _| {
-        Err(io::Error::other(
-            "injected VM start failure before unit creation",
-        ))
+    config.windows_vm = Some(Arc::new(|_| {
+        Err(io::Error::other("injected VM start failure"))
     }));
-    let probes = Arc::new(Mutex::new(Vec::new()));
-    let captured = probes.clone();
-    config.systemd_command = Some(Arc::new(move |args| {
-        let (code, stdout) = match args[0] {
-            "kill" | "stop" => {
-                captured.lock().unwrap().push(args[0].to_string());
-                (1, Vec::new())
-            }
-            "show" => {
-                captured.lock().unwrap().push(args[0].to_string());
-                (
-                    1,
-                    b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n".to_vec(),
-                )
-            }
-            _ => (0, Vec::new()),
-        };
-        Ok(output(code, stdout, b"Unit was never loaded".to_vec()))
-    }));
-    let runner = Runner::open_with_backend(config, Box::new(FakeHost)).unwrap();
+    let runner = Runner::open(config).unwrap();
     let (request, bytes) = request(&f);
     f.submit(&runner, &request, &bytes);
     let terminal = terminal(&runner, request.job_id).await;
@@ -4141,7 +3536,6 @@ async fn windows_backend_start_failure_with_never_loaded_unit_discards_all_files
         Outcome::RefusedBeforeStart { .. }
     ));
     assert_eq!(terminal.ran, Some(Ran::None));
-    assert_eq!(*probes.lock().unwrap(), ["kill", "stop", "show"]);
     assert_eq!(agent.starts.load(Ordering::SeqCst), 0);
     assert!(!runner
         .config()
@@ -4155,7 +3549,6 @@ async fn windows_backend_start_failure_with_never_loaded_unit_discards_all_files
     assert!(!disk.exists());
     assert!(!caches.marker(&disk).exists());
     runner.maintenance().unwrap();
-    assert_eq!(*probes.lock().unwrap(), ["kill", "stop", "show"]);
     assert!(!runner
         .config()
         .windows_runtime
