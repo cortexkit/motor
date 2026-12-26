@@ -146,7 +146,7 @@ Stop it:
 ck motor cancel JOB_ID
 ```
 
-Pressing Ctrl-C while `ck motor run` or `ck motor attach` is following a job cancels the job and waits for its outcome. Pressing it a second time stops waiting and leaves the job to finish its cancellation. While `ck motor attach` waits for a `ck-motor` that is away, Ctrl-C only ends the command; the job goes on, and the command says so.
+Pressing Ctrl-C while `ck motor run` or `ck motor attach` is following a job cancels the job and waits for its outcome. Pressing it a second time stops waiting and leaves the job to finish its cancellation. Closing the window doesn't cancel anything: the job goes on, and you can attach from another one. While `ck motor attach` waits for a `ck-motor` that is away, Ctrl-C only ends the command; the job goes on, and the command says so.
 
 ### Retrying safely
 

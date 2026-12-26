@@ -1,5 +1,5 @@
-//! What asks this program to stop: SIGINT and SIGTERM on Unix; Ctrl-C,
-//! Ctrl-Break and closing the console window on Windows.
+//! What asks this program to stop: SIGINT and SIGTERM on Unix; Ctrl-C and
+//! Ctrl-Break on Windows, and for the service also a closed console window.
 use std::io;
 
 /// Listening replaces the system's default, which would end the program at once.
@@ -12,13 +12,32 @@ pub struct StopSignals {
     ctrl_c: tokio::signal::windows::CtrlC,
     #[cfg(windows)]
     ctrl_break: tokio::signal::windows::CtrlBreak,
+    /// `None` for a command in somebody's terminal. Without a listener Windows ends
+    /// the program when its window is closed, as a hang-up does on Unix.
     #[cfg(windows)]
-    close: tokio::signal::windows::CtrlClose,
+    close: Option<tokio::signal::windows::CtrlClose>,
 }
 
 impl StopSignals {
-    #[cfg(unix)]
+    /// For a command that follows a job. Closing its window only detaches it, and
+    /// the job goes on. Ctrl-C is what cancels the job.
+    pub(crate) fn listen_in_terminal() -> io::Result<Self> {
+        Self::listen_without_close()
+    }
+
+    /// For the service, which has to stop in order also when its window is closed.
     pub fn listen() -> io::Result<Self> {
+        #[allow(unused_mut)]
+        let mut signals = Self::listen_without_close()?;
+        #[cfg(windows)]
+        {
+            signals.close = Some(tokio::signal::windows::ctrl_close()?);
+        }
+        Ok(signals)
+    }
+
+    #[cfg(unix)]
+    fn listen_without_close() -> io::Result<Self> {
         use tokio::signal::unix::{signal, SignalKind};
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
@@ -27,12 +46,12 @@ impl StopSignals {
     }
 
     #[cfg(windows)]
-    pub fn listen() -> io::Result<Self> {
+    fn listen_without_close() -> io::Result<Self> {
         use tokio::signal::windows;
         Ok(Self {
             ctrl_c: windows::ctrl_c()?,
             ctrl_break: windows::ctrl_break()?,
-            close: windows::ctrl_close()?,
+            close: None,
         })
     }
 
@@ -48,10 +67,17 @@ impl StopSignals {
             else => None,
         }
         #[cfg(windows)]
+        let closed = async {
+            match &mut self.close {
+                Some(close) => close.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(windows)]
         tokio::select! {
             Some(()) = self.ctrl_c.recv() => Some(()),
             Some(()) = self.ctrl_break.recv() => Some(()),
-            Some(()) = self.close.recv() => Some(()),
+            Some(()) = closed => Some(()),
             else => None,
         }
     }
@@ -67,6 +93,12 @@ mod tests {
         },
         Threading::CREATE_NO_WINDOW,
     };
+
+    #[tokio::test]
+    async fn closing_the_window_stops_the_service_and_not_the_job_of_a_command() {
+        assert!(StopSignals::listen().unwrap().close.is_some());
+        assert!(StopSignals::listen_in_terminal().unwrap().close.is_none());
+    }
 
     #[test]
     fn ctrl_c_and_ctrl_break_are_signals_to_stop() {

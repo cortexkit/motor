@@ -2774,9 +2774,9 @@ pub async fn cancel_main(args: &[String]) -> u8 {
 }
 
 /// One message for each signal to stop, so that it cancels the job instead of
-/// abandoning it.
+/// abandoning it. A closed window isn't one of them.
 fn interrupts() -> std::io::Result<mpsc::Receiver<()>> {
-    let mut signals = crate::stop_signals::StopSignals::listen()?;
+    let mut signals = crate::stop_signals::StopSignals::listen_in_terminal()?;
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(
         async move { while signals.recv().await.is_some() && tx.send(()).await.is_ok() {} },
