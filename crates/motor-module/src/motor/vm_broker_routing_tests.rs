@@ -844,6 +844,92 @@ async fn native_waits_name_the_brokers_queue_until_an_answer_leaves_it_out() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn native_waits_name_the_projects_first_build_and_offer_to_go_first() {
+    let _clock = HeldClock::new();
+    let first = "01a29e4b-4fa9-7000-8000-000000000001";
+    for (platform, server) in [
+        (Platform::Macos, "a free macOS server"),
+        (Platform::Windows, "a free Windows server"),
+    ] {
+        let waits = crate::logging::Captured::default();
+        let _logs = crate::logging::scoped(waits.clone());
+        let h = Harness::new(Behavior::CompleteRun).await;
+        let may_go_first = serde_json::json!({
+            "error":"no_capacity", "queue":{"ahead":3}, "can_go_first":true,
+        });
+        h.lease_replies.lock().unwrap().extend([
+            (
+                503,
+                serde_json::json!({
+                    "error":"no_capacity", "reason":"project_first", "first_job_id":first,
+                    "queue":{"ahead":3},
+                }),
+                "30",
+            ),
+            (503, may_go_first.clone(), "30"),
+            (503, may_go_first.clone(), "30"),
+            (503, may_go_first.clone(), "30"),
+            // Asked for two minutes after the first request.
+            (503, may_go_first, "30"),
+        ]);
+        let (scratch, repo) = committed_repo();
+        let motor = test_motor(
+            h.config(),
+            &scratch.0.join("state"),
+            Arc::new(NoSsh(AtomicUsize::new(0))),
+        )
+        .unwrap();
+        let mut stream = motor
+            .run(
+                Harness::request(&repo)
+                    .with_platform(platform)
+                    .with_progress(true),
+            )
+            .unwrap();
+        let id = stream.job_id;
+        let advice = format!(
+            "ck motor first {} puts it before this project's other waiting builds",
+            &id.to_string()[..13]
+        );
+        let plain = format!("{server} (the broker has no free capacity); 3 builds ahead");
+        for answer in 1..=5 {
+            until("the parsed broker answer", || {
+                waits.text().matches("hosted broker retry wait").count() == answer
+            })
+            .await;
+            let expected = match answer {
+                1 => "another build of this project goes first: 01a29e4b-4fa9; 3 builds ahead"
+                    .to_owned(),
+                5 => format!("{plain}; {advice}"),
+                _ => plain.clone(),
+            };
+            assert_eq!(
+                motor.job_status(id).await.unwrap().waiting_on,
+                Some(expected),
+                "answer {answer}"
+            );
+            if answer < 5 {
+                tokio::time::advance(Duration::from_secs(30)).await;
+            }
+        }
+        let line = format!("waiting for a server; {advice}");
+        until("the advice in a progress record", || {
+            while let Ok(record) = stream.records.try_recv() {
+                if let StreamRecord::Progress(record) = record.unwrap() {
+                    if record.detail() == Some(line.as_str()) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await;
+        drop(stream);
+        motor.close().await;
+    }
+}
+
 #[tokio::test]
 async fn windows_broker_refuses_oversized_jobs_before_contact() {
     let h = Harness::new(Behavior::CompleteRun).await;

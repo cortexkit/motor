@@ -2146,7 +2146,9 @@ impl Client {
         self.update_hint(false, |hint| hint.overflow = overflow);
     }
     fn report_project_order(&self, order: ProjectOrder) {
-        self.update_hint(false, |hint| hint.order = order);
+        for fixed_vm in [false, true] {
+            self.update_hint(fixed_vm, |hint| hint.order = order);
+        }
     }
     fn report_account_limit(&self, limit: Option<AccountLimit>) {
         for fixed_vm in [false, true] {

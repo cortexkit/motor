@@ -234,7 +234,8 @@ fn day_and_month(unix_day: u64) -> (u64, &'static str) {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WaitHint {
     /// The job needs a macOS or Windows server. The broker reports its queue
-    /// only for those jobs, and the other hints apply only to Linux jobs.
+    /// only for those jobs, and the limits of the overflow machines and the
+    /// advice about network access apply only to Linux jobs.
     pub(super) fixed_vm: bool,
     pub(super) queue: Option<BrokerQueue>,
     pub(super) overflow: OverflowLimits,

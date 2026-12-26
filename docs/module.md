@@ -977,9 +977,10 @@ project's other builds wait as for any lack of capacity, and the wait reads
 `another build of this project goes first: ` with the start of that job's ID.
 After two minutes, a build that the broker says could go first itself
 (`can_go_first` in its `no_capacity` answer) gets the matching command in
-status and in one placement progress record. Tests:
+status and in one placement progress record. Both apply on every platform. Tests:
 `a_build_that_waits_behind_the_project_first_one_says_so_within_its_queue_budget`,
-`going_first_is_offered_once_after_two_minutes_while_the_broker_allows_it`.
+`going_first_is_offered_once_after_two_minutes_while_the_broker_allows_it`,
+`native_waits_name_the_projects_first_build_and_offer_to_go_first`.
 
 For macOS and Windows lease waits, placement progress and status also say how
 many builds the broker places first, and until when at the latest the servers are
