@@ -400,6 +400,12 @@ pub(crate) fn mtime_trees(snapshots: &[Snapshot]) -> io::Result<Vec<crate::sourc
 }
 
 pub(crate) fn git(snapshot: &Snapshot, args: &[&str]) -> io::Result<std::process::Output> {
+    git_in(snapshot, &snapshot.mirror, args)
+}
+
+/// Runs Git with the objects of `snapshot`'s mirror and the settings and
+/// attributes in `git_dir`.
+fn git_in(snapshot: &Snapshot, git_dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
     let mut command = Command::new(if cfg!(windows) {
         r"C:\Program Files\Git\cmd\git.exe"
     } else {
@@ -422,8 +428,9 @@ pub(crate) fn git(snapshot: &Snapshot, args: &[&str]) -> io::Result<std::process
         )
         .arg("-c")
         .arg(format!("safe.directory={}", snapshot.mirror.display()))
+        .env("GIT_OBJECT_DIRECTORY", snapshot.mirror.join("objects"))
         .arg("--git-dir")
-        .arg(&snapshot.mirror)
+        .arg(git_dir)
         .args(args);
     #[cfg(windows)]
     command.env("SYSTEMROOT", "C:\\Windows");
@@ -432,6 +439,78 @@ pub(crate) fn git(snapshot: &Snapshot, args: &[&str]) -> io::Result<std::process
         return Err(invalid(String::from_utf8_lossy(&output.stderr)));
     }
     Ok(output)
+}
+
+/// The tar of all files of the snapshot's commit. `git archive` leaves out
+/// `export-ignore` files and rewrites `export-subst` ones, which would give the
+/// job other sources than the commit holds. Only `info/attributes` outranks the
+/// attributes in the commit, and the mirror is shared, so the archive is made
+/// through an empty repository of its own in the job's staging folder.
+fn source_archive(staging: &Path, snapshot: &Snapshot) -> io::Result<Vec<u8>> {
+    let repository = staging.join("archive.git");
+    match fs::remove_dir_all(&repository) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    for directory in ["info", "objects", "refs"] {
+        fs::create_dir_all(repository.join(directory))?;
+    }
+    fs::write(repository.join("HEAD"), "ref: refs/heads/none\n")?;
+    fs::write(
+        repository.join("config"),
+        if snapshot.commit.len() == 64 {
+            "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+        } else {
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+        },
+    )?;
+    fs::write(
+        repository.join("info/attributes"),
+        "* -export-ignore -export-subst\n",
+    )?;
+    let archive = git_in(
+        snapshot,
+        &repository,
+        &[
+            "archive",
+            "--format=tar",
+            &format!("{}^{{tree}}", snapshot.commit),
+        ],
+    )?;
+    fs::remove_dir_all(&repository)?;
+    Ok(archive.stdout)
+}
+
+/// Refuses an archive that doesn't hold exactly the files in `listing`, the
+/// `ls-tree -r -z` output of its commit. A job without some of its sources
+/// could pass because the failing test was never there.
+fn check_complete(
+    snapshot: &Snapshot,
+    archived: &BTreeSet<String>,
+    listing: &[u8],
+) -> io::Result<()> {
+    let mut committed = BTreeSet::new();
+    for entry in listing.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+        let (header, name) = entry
+            .iter()
+            .position(|b| *b == b'\t')
+            .map(|tab| (&entry[..tab], &entry[tab + 1..]))
+            .ok_or_else(|| invalid("malformed Git tree entry"))?;
+        // A submodule has no files here; the archive holds an empty folder.
+        if !header.windows(8).any(|word| word == b" commit ") {
+            committed.insert(String::from_utf8_lossy(name).into_owned());
+        }
+    }
+    let missing = committed.difference(archived);
+    let extra = archived.difference(&committed);
+    let (missing_count, extra_count) = (missing.clone().count(), extra.clone().count());
+    let Some(example) = missing.chain(extra).next() else {
+        return Ok(());
+    };
+    Err(invalid(format!(
+        "the source files prepared for {} are not those of commit {}: {missing_count} missing and {extra_count} unexpected, for example {example:?}",
+        snapshot.destination, snapshot.commit
+    )))
 }
 
 fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, BTreeSet<String>)> {
@@ -467,15 +546,9 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
         }
         fs::create_dir_all(&root)
             .map_err(|error| snapshot_error(snapshot, ".", "create directory", &root, error))?;
-        let archive = git(
-            snapshot,
-            &[
-                "archive",
-                "--format=tar",
-                &format!("{}^{{tree}}", snapshot.commit),
-            ],
-        )?;
-        for entry in tar::Archive::new(io::Cursor::new(archive.stdout)).entries()? {
+        let archive = source_archive(&plan.staging, snapshot)?;
+        let mut archived = BTreeSet::new();
+        for entry in tar::Archive::new(io::Cursor::new(archive)).entries()? {
             setup_control::check()?;
             let mut entry = entry?;
             let name = entry
@@ -493,6 +566,9 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
                 return Err(invalid(format!("duplicate snapshot path: {transferred}")));
             }
             let kind = entry.header().entry_type();
+            if !kind.is_dir() {
+                archived.insert(name.clone());
+            }
             if kind.is_symlink() {
                 // Git for Windows checks out symlinks as files by default. Stage the
                 // target text instead, so transferred snapshots contain no links.
@@ -580,6 +656,11 @@ fn stage_snapshots(plan: &Plan) -> io::Result<(Vec<PathBuf>, BTreeSet<String>, B
                 })?;
             }
         }
+        let listing = git(
+            snapshot,
+            &["ls-tree", "-r", "-z", "--full-tree", &snapshot.commit],
+        )?;
+        check_complete(snapshot, &archived, &listing.stdout)?;
         roots.push(root);
     }
     // Preserve the accepted regular-file set before dependency preparation can
@@ -749,6 +830,100 @@ mod security_path_tests {
             .is_err());
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn staged_sources_are_all_files_of_the_commit_with_their_own_contents() {
+        use cortexkit_test_support::ScratchDir;
+        let scratch = ScratchDir::new("windows-export-attributes");
+        let repo = scratch.join("repo");
+        fs::create_dir_all(repo.join("tests/nested")).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        run(&["init", "-q"]);
+        for (path, text) in [
+            (
+                ".gitattributes",
+                "/tests export-ignore\nversion.txt export-subst\nwindows.txt text eol=crlf\n",
+            ),
+            ("tests/nested/case.rs", "test"),
+            ("tests/.gitattributes", "*.rs export-ignore\n"),
+            ("version.txt", "$Format:%H$"),
+            ("windows.txt", "line\n"),
+        ] {
+            fs::write(repo.join(path), text).unwrap();
+        }
+        run(&["add", "."]);
+        run(&["commit", "-qm", "sources"]);
+        let plan = Plan {
+            staging: scratch.join("staging"),
+            snapshots: vec![Snapshot {
+                mirror: repo.join(".git"),
+                commit: run(&["rev-parse", "HEAD"]),
+                destination: "/work/main".into(),
+            }],
+            routes: BTreeMap::new(),
+            workspace: "/work/main".into(),
+            caller_cwd: None,
+            tree_hash: run(&["rev-parse", "HEAD^{tree}"]),
+        };
+        let (roots, ..) = stage_snapshots(&plan).unwrap();
+        let read = |path: &str| fs::read_to_string(roots[0].join(path)).unwrap();
+        assert_eq!(read("tests/nested/case.rs"), "test");
+        assert_eq!(read("version.txt"), "$Format:%H$");
+        // Other attributes still apply.
+        assert_eq!(read("windows.txt"), "line\r\n");
+        assert!(!repo.join(".git/info/attributes").exists());
+        assert!(!plan.staging.join("archive.git").exists());
+    }
+
+    #[test]
+    fn an_archive_without_a_committed_file_is_refused_by_name() {
+        let snapshot = Snapshot {
+            mirror: PathBuf::new(),
+            commit: "abc123".into(),
+            destination: "/work/main".into(),
+        };
+        let listing = b"100644 blob 1\tkept.rs\0120000 blob 2\tlink\0160000 commit 3\tmodule\0100644 blob 4\ttests/case.rs\0";
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        check_complete(
+            &snapshot,
+            &names(&["kept.rs", "link", "tests/case.rs"]),
+            listing,
+        )
+        .unwrap();
+        for (archived, counts, example) in [
+            (
+                names(&["kept.rs", "link"]),
+                "1 missing and 0 unexpected",
+                "tests/case.rs",
+            ),
+            (
+                names(&["extra", "kept.rs", "link", "tests/case.rs"]),
+                "0 missing and 1 unexpected",
+                "extra",
+            ),
+        ] {
+            let error = check_complete(&snapshot, &archived, listing)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(counts) && error.contains(example), "{error}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn rebuilding_archive_does_not_truncate_prep_owned_link_targets() {

@@ -175,6 +175,13 @@ The checkout is a plain copy of the snapshot's files, exported from the commit
 with `git archive`: it has no `.git` folder, so a `git` command run in it fails
 with `not a git repository`. The job's `CK_REMOTE_SOURCE_COMMIT` environment
 variable (see 3.4) names the commit.
+It holds every file of the commit with the contents a checkout has: the
+`export-ignore` and `export-subst` attributes have no effect here. The runner
+compares the exported files with the commit's file list and refuses the job if
+they differ. Tests:
+`staged_sources_are_all_files_of_the_commit_with_their_own_contents` and
+`an_archive_without_a_committed_file_is_refused_by_name`
+(`crates/motor-runner/src/windows/prep.rs`).
 Before starting the command, the host writes one line to the job's stderr:
 `motor: this Windows checkout has no .git folder (a plain copy of commit <CK_REMOTE_SOURCE_COMMIT>); run git commands on Linux or locally.`
 The placeholder is replaced by the same commit used for the job's environment;
