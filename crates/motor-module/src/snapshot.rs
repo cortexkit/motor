@@ -125,6 +125,30 @@ fn text(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::Error::other("non-UTF8 repository path"))
 }
 
+/// Git's own reason, to put behind a check that failed: the first line of its
+/// error, without control characters and not too long. For example, Git refuses a
+/// folder that belongs to another account, and only its message says so.
+fn git_says(error: &io::Error) -> String {
+    const LONGEST: usize = 300;
+    let text = error.to_string();
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+    let Some(line) = line else {
+        return String::new();
+    };
+    let printable = |character: char| {
+        if character.is_control() {
+            ' '
+        } else {
+            character
+        }
+    };
+    let mut said: String = line.chars().map(printable).take(LONGEST + 1).collect();
+    if said.chars().count() > LONGEST {
+        said = said.chars().take(LONGEST).collect::<String>() + "...";
+    }
+    format!(" (Git: {said})")
+}
+
 pub(crate) fn validate(key: &str, root: &str, cwd: &str) -> io::Result<()> {
     if !Path::new(key).is_absolute()
         || !Path::new(root).is_absolute()
@@ -145,9 +169,9 @@ pub(crate) fn validate(key: &str, root: &str, cwd: &str) -> io::Result<()> {
         ));
     }
     let canonical_git_path = |path: &Path, flag: &str, check: &str| {
-        git_path(path, &["rev-parse", "--path-format=absolute", flag])
-            .and_then(canonicalize)
-            .map_err(|_| io::Error::other(check.to_string()))
+        let found = git_path(path, &["rev-parse", "--path-format=absolute", flag])
+            .map_err(|error| io::Error::other(format!("{check}{}", git_says(&error))))?;
+        canonicalize(found).map_err(|_| io::Error::other(check.to_string()))
     };
     if canonical_git_path(&key, "--show-toplevel", "key has no repository toplevel")? != key {
         return Err(io::Error::other("key is not the worktree root"));
@@ -2557,6 +2581,9 @@ impl Drop for Refs {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+#[cfg(test)]
+mod validate_tests;
 
 #[cfg(test)]
 mod tests {
