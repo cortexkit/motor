@@ -12,6 +12,20 @@ use std::{
 
 const BATCH: usize = 128;
 
+/// What one walk over a target found.
+#[derive(Default)]
+struct Tree {
+    directories: Vec<(PathBuf, fs::Metadata)>,
+    /// Files the job account doesn't own, such as ones the runner wrote.
+    foreign: Vec<PathBuf>,
+    /// Directories that pass an access list on to new files in them.
+    inheriting: Vec<PathBuf>,
+}
+
+/// Gives the job account its target and nobody else write access to its
+/// directories. After an earlier job nearly everything is as it should be, so
+/// the tree is only read and the rest changed. The job owns its files; an owner's
+/// access doesn't depend on access lists, so these need no grant.
 pub(super) fn restrict_directories(
     root: &Path,
     uid: u32,
@@ -19,13 +33,16 @@ pub(super) fn restrict_directories(
 ) -> io::Result<()> {
     let started = Instant::now();
     let runner = unsafe { libc::geteuid() };
-    let directories = physical_directories(root)?;
+    let tree = walk(root, uid, ownership_repaired)?;
     let mut ownership = Vec::new();
     let mut masks: BTreeMap<String, Vec<&Path>> = BTreeMap::new();
-    for (path, metadata) in &directories {
+    for (path, metadata) in &tree.directories {
         let owner = if ownership_repaired || metadata.uid() == uid {
             // An already-job-owned directory may deliberately be read-only.
             // A named job ACL never overrides its owner bits; keep that limit.
+            if !ownership_repaired && is_restricted(metadata.mode()) {
+                continue;
+            }
             (metadata.mode() >> 6) & 7
         } else {
             if metadata.mode() & 0o1000 != 0 {
@@ -36,9 +53,8 @@ pub(super) fn restrict_directories(
                     path.display()
                 )));
             }
-            ownership.push(path);
-            // The preceding recursive grant already gave the job rwx here.
-            // Transfer that access to owner bits before masking named writes.
+            ownership.push(path.as_path());
+            // The job builds in here, so its new owner may do everything.
             7
         };
         let mut acl = directory_acl(owner, metadata.mode());
@@ -50,33 +66,56 @@ pub(super) fn restrict_directories(
         }
         masks.entry(acl).or_default().push(path);
     }
-    for paths in ownership.chunks(BATCH) {
+    let foreign: Vec<_> = tree.foreign.iter().map(PathBuf::as_path).collect();
+    in_batches(&foreign, |paths| super::grant_paths(paths))?;
+    in_batches(&ownership, |paths| {
         checked(
             crate::privilege::command("/usr/bin/chown")
                 .args(["-h", "motor-job:motor-job", "--"])
                 .args(paths),
-        )?;
-    }
-    for (acl, paths) in masks {
-        for paths in paths.chunks(BATCH) {
-            // Keep every named entry, including runner cleanup access. Only
-            // directories lose effective non-owner write; regular files keep
-            // the job write ACL needed for runner-owned cached build outputs.
+        )
+    })?;
+    for (acl, paths) in &masks {
+        // Keep every named entry, including runner cleanup access. Only
+        // directories lose effective non-owner write; regular files keep
+        // the job write ACL needed for runner-owned cached build outputs.
+        in_batches(paths, |paths| {
             checked(
                 crate::privilege::command("/usr/bin/setfacl")
-                    .args(["-P", "-m", &acl, "--"])
+                    .args(["-P", "-m", acl, "--"])
                     .args(paths),
-            )?;
-        }
+            )
+        })?;
     }
+    let inheriting: Vec<_> = tree.inheriting.iter().map(PathBuf::as_path).collect();
+    in_batches(&inheriting, |paths| {
+        checked(
+            crate::privilege::command("/usr/bin/setfacl")
+                .args(["-P", "-k", "--"])
+                .args(paths),
+        )
+    })?;
     tracing::debug!(
         path = %root.display(),
-        directories = directories.len(),
+        directories = tree.directories.len(),
         ownership_repairs = ownership.len(),
+        mask_repairs = masks.values().map(Vec::len).sum::<usize>(),
+        granted_files = foreign.len(),
         elapsed_ms = started.elapsed().as_millis(),
         "restricted job target directory masks"
     );
     Ok(())
+}
+
+fn in_batches(paths: &[&Path], mut work: impl FnMut(&[&Path]) -> io::Result<()>) -> io::Result<()> {
+    paths.chunks(BATCH).try_for_each(|paths| work(paths))
+}
+
+/// Whether a directory's mode already is what `directory_acl` would make it:
+/// others can't write, and the group bits, which are the mask if the directory
+/// has an access list, are read and search.
+fn is_restricted(mode: u32) -> bool {
+    mode & 0o072 == 0o050
 }
 
 fn directory_acl(owner: u32, mode: u32) -> String {
@@ -97,9 +136,9 @@ fn directory_acl(owner: u32, mode: u32) -> String {
     )
 }
 
-fn physical_directories(root: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
+fn walk(root: &Path, uid: u32, ownership_repaired: bool) -> io::Result<Tree> {
     let mut pending = vec![root.to_path_buf()];
-    let mut directories = Vec::new();
+    let mut tree = Tree::default();
     while let Some(path) = pending.pop() {
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.is_dir() {
@@ -108,13 +147,41 @@ fn physical_directories(root: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>>
         ensure_runner_search(&path, &metadata)?;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
                 pending.push(entry.path());
+            } else if !ownership_repaired && !kind.is_symlink() && entry.metadata()?.uid() != uid {
+                tree.foreign.push(entry.path());
             }
         }
-        directories.push((path, metadata));
+        if !ownership_repaired && has_default_acl(&path)? {
+            tree.inheriting.push(path.clone());
+        }
+        tree.directories.push((path, metadata));
     }
-    Ok(directories)
+    Ok(tree)
+}
+
+fn has_default_acl(path: &Path) -> io::Result<bool> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: both names are live NUL-terminated strings, and a size of zero
+    // asks for the length without writing to the null buffer.
+    let length = unsafe {
+        libc::lgetxattr(
+            name.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if length >= 0 {
+        return Ok(length > 0);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) => Ok(false),
+        _ => Err(error),
+    }
 }
 
 fn ensure_runner_search(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
@@ -177,6 +244,42 @@ mod tests {
     }
 
     #[test]
+    fn a_target_the_job_owns_is_read_once_and_only_what_differs_is_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = cortexkit_test_support::ScratchDir::new("target-directory-warm");
+        let root = scratch.join("target");
+        fs::create_dir_all(root.join("debug/deps")).unwrap();
+        fs::write(root.join("debug/deps/artifact"), "built").unwrap();
+        for path in ["", "debug", "debug/deps"] {
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The fixture's account stands in for the job's: it owns the whole tree.
+        // Nothing needs a change, so this needs neither root nor the account.
+        let uid = unsafe { libc::geteuid() };
+        restrict_directories(&root, uid, false).unwrap();
+        let tree = walk(&root, uid, false).unwrap();
+        assert!(tree.foreign.is_empty());
+        assert!(tree
+            .directories
+            .iter()
+            .all(|(_, metadata)| is_restricted(metadata.mode())));
+        // To another account the same file is one the runner wrote.
+        let tree = walk(&root, uid + 1, false).unwrap();
+        assert_eq!(tree.foreign, [root.join("debug/deps/artifact")]);
+        for (mode, restricted) in [
+            (0o755, true),
+            (0o555, true),
+            (0o750, true),
+            (0o700, false),
+            (0o775, false),
+            (0o757, false),
+            (0o1777, false),
+        ] {
+            assert_eq!(is_restricted(mode), restricted, "{mode:o}");
+        }
+    }
+
+    #[test]
     fn directory_walk_excludes_files_and_does_not_follow_symlinks() {
         let scratch = cortexkit_test_support::ScratchDir::new("target-directory-walk");
         let root = scratch.join("target");
@@ -185,7 +288,9 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(root.join("cached-output"), "retained").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-        let directories = physical_directories(&root).unwrap();
+        let directories = walk(&root, unsafe { libc::geteuid() }, true)
+            .unwrap()
+            .directories;
         assert_eq!(directories.len(), 4);
         assert!(directories.iter().all(|(path, _)| path.starts_with(&root)));
         assert_eq!(

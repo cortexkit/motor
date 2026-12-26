@@ -113,6 +113,10 @@ pub struct Config {
     pub tenant_vm: bool,
     /// A fresh job VM accepts one execution and one caller workspace for its lifetime.
     pub per_job: bool,
+    /// The last machine that used this disk ended in an orderly way, and no job
+    /// has been prepared since; see `clean_end`.
+    #[cfg(target_os = "linux")]
+    pub(crate) disk_left_clean: Arc<std::sync::atomic::AtomicBool>,
     /// Immutable Cargo sources supplied by the job image, below registry/ and git/.
     #[cfg(target_os = "linux")]
     pub image_cargo: PathBuf,
@@ -501,6 +505,8 @@ impl Config {
             metrics: crate::metrics::Settings::default(),
             tenant_vm: false,
             per_job: false,
+            #[cfg(target_os = "linux")]
+            disk_left_clean: Arc::default(),
             #[cfg(target_os = "linux")]
             image_cargo: PathBuf::from(crate::isolation::cargo_sources::IMAGE_CARGO),
             #[cfg(target_os = "linux")]
@@ -2267,6 +2273,10 @@ impl Runner {
             });
         #[cfg(not(any(target_os = "linux", test)))]
         let clean_end = None;
+        #[cfg(target_os = "linux")]
+        config
+            .disk_left_clean
+            .store(clean_end.is_some(), std::sync::atomic::Ordering::SeqCst);
         let runner = Self {
             core: Arc::new(Core {
                 reserve_restore: Mutex::new(()),

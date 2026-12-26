@@ -193,6 +193,19 @@ object store work too: set `GIT_INDEX_FILE` and `GIT_OBJECT_DIRECTORY` to paths
 under `$TMPDIR`, and `GIT_ALTERNATE_OBJECT_DIRECTORIES` to the repository's
 `.git/objects`. Not covered by a test.
 
+3.4.2. A job can take access to its files away, so the next preparation of the
+checkout repairs it. A runner without root access first gives itself access to
+the whole checkout. A root runner doesn't need that: it skips the step if the
+last machine of the disk ended in an orderly way (3.2.1), which also proves that
+no source file is still sealed. The runner never relies on anything the job
+reports. The job account then gets access to the source and installed packages.
+In a build folder it already owns, the runner reads the tree once and changes
+only files the job doesn't own and directories that others could write. Tests:
+`only_root_after_an_orderly_end_needs_no_walk_and_only_for_one_job`
+(`crates/motor-runner/src/source_seal/recovery.rs`),
+`a_target_the_job_owns_is_read_once_and_only_what_differs_is_changed`
+(`crates/motor-runner/src/isolation/target.rs`).
+
 3.5. `/etc/hosts` contains `localhost` and IPv6 loopback names, plus the names
 a repository declares in a tracked `.motor/hosts` file. Declared names may map
 only to loopback addresses; a public address refuses the job before its sandbox

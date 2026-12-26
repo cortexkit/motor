@@ -1763,6 +1763,27 @@ fn grant_paths(paths: &[&Path]) -> io::Result<()> {
     )
 }
 
+/// `grant_paths` for `path` alone, without what a directory contains.
+fn grant_entry(path: &Path) -> io::Result<()> {
+    checked(
+        crate::privilege::command("/usr/bin/setfacl")
+            .args(["-P", "-k", "-m", &format!("u:{USER}:rwX"), "--"])
+            .arg(path),
+    )
+}
+
+/// Everything directly in `directory` except `excluded`.
+fn entries_beside(directory: &Path, excluded: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path != excluded {
+            entries.push(path);
+        }
+    }
+    Ok(entries)
+}
+
 pub(crate) fn prepare_job_writable_target(state: &Path, path: &Path) -> io::Result<()> {
     prepare_job_target(state, path).map(|_| ())
 }
@@ -3291,16 +3312,26 @@ impl Sandbox {
             (&root_owned, "0755"),
             (std::slice::from_ref(&tmp), "1777"),
         ])?;
-        // The recursive grant restores write-bearing masks even on job-owned
-        // target directories. Narrow those masks only after the last grant.
+        // A recursive grant restores write-bearing masks even on job-owned
+        // directories, so target directories are narrowed after the last one.
+        // It isn't needed below a target the job already owns: `target` walks
+        // that tree once and changes only what an earlier job didn't leave ready.
         crate::setup_log::timed("grant job access", || {
             let (target_uid, target_repaired) = prepare_job_target(state, target)
                 .map_err(|error| io::Error::other(format!("prepare job target: {error}")))?;
-            grant_paths.extend([workspace.to_path_buf(), tmp.clone()]);
-            if !target.starts_with(workspace) {
-                grant_paths.push(target.to_path_buf());
+            grant_paths.push(tmp.clone());
+            if target_repaired || target.parent() != Some(workspace) {
+                grant_paths.push(workspace.to_path_buf());
+                if !target.starts_with(workspace) {
+                    grant_paths.push(target.to_path_buf());
+                }
+            } else {
+                grant_entry(workspace)?;
+                grant_paths.extend(entries_beside(workspace, target)?);
             }
-            self::grant_paths(&grant_paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+            for paths in grant_paths.chunks(256) {
+                self::grant_paths(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
+            }
             prepare_job_checkout_root(workspace)?;
             target::restrict_directories(target, target_uid, target_repaired)
         })?;
