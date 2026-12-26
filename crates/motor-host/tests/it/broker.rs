@@ -509,6 +509,65 @@ fn metrics_yield_to_heartbeat_and_usage_and_share_counters_in_send_order() {
 }
 
 #[test]
+fn metrics_arrive_while_the_broker_refuses_a_usage_report() {
+    let ms = NOW * 1000 + 18_000;
+    let runtime = Runtime::new("host".into(), host(), Arc::new(NoVm));
+    {
+        let mut host = runtime.host.lock().unwrap();
+        host.start_billing(NOW * 1000).unwrap();
+        started(&mut host, JOB, 1);
+        end(&mut host, JOB, 3, ms, terminal(JOB, "exit"));
+        host.terminal_delivered(JOB, ms).unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut sender = Sender::new(
+        runtime.clone(),
+        ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+    )
+    .unwrap();
+    sender.test_endpoint(format!("http://{}", listener.local_addr().unwrap()));
+    manual_signing_clock(&mut sender, ms);
+    let tx = sender.test_metrics();
+    let broker = std::thread::spawn(move || {
+        let mut counter = 0;
+        for route in ["heartbeat", "usage", "metrics", "heartbeat", "usage"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (path, _, headers) = signed_request(&stream);
+            assert!(path.ends_with(route), "expected {route}, got {path}");
+            assert!(headers.counter > counter);
+            counter = headers.counter;
+            let (status, reply) = match route {
+                "metrics" => (204, ""),
+                "usage" => (503, r#"{"error":"unavailable"}"#),
+                _ => (200, r#"{"ignored":[],"closed_subjects":[]}"#),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+    });
+    queue_heartbeat(&runtime, ms);
+    sender.send_next(ms).unwrap();
+    sender.send_next(ms).unwrap();
+    // The refused report stays queued, but its next attempt is not due.
+    tx.send(metrics_request(ms)).unwrap();
+    sender.send_next(ms + 1_000).unwrap();
+    // A waiting heartbeat and a report that is due still go first.
+    queue_heartbeat(&runtime, ms + 2_000);
+    tx.send(metrics_request(ms + 2_000)).unwrap();
+    sender.send_next(ms + 2_000).unwrap();
+    tx.send(metrics_request(ms + 15_000)).unwrap();
+    sender.send_next(ms + 15_000).unwrap();
+    broker.join().unwrap();
+    let host = runtime.host.lock().unwrap();
+    assert_eq!(host.snapshot.outbox.len(), 1);
+    assert_eq!(host.snapshot.outbox[0].job.as_deref(), Some(JOB));
+}
+
+#[test]
 fn metrics_timeout_is_dropped_and_heartbeat_publication_does_not_wait() {
     use std::time::{Duration, Instant};
     let ms = NOW * 1000;

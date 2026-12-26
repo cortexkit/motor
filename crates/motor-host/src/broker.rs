@@ -355,8 +355,9 @@ impl Sender {
         let headers = {
             let mut host = self.runtime.host.lock().expect("host lock");
             // Recheck after collection: an admission can publish a heartbeat
-            // while the sampler is running. Only idle transport sends metrics.
-            if !host.snapshot.outbox.is_empty() {
+            // while the sampler is running. A refused usage report that waits
+            // for its next attempt can stay queued for days and does not count.
+            if self.next_request(&host.snapshot.outbox, now_ms).is_some() {
                 return Ok(());
             }
             sign_request(
