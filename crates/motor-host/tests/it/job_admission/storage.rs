@@ -8,7 +8,7 @@ use motor_host::{capacity::Capacity, helper::Control};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,10 @@ fn durable_host(path: &std::path::Path, available: u64) -> Host {
 struct Storage {
     prepares: Mutex<Vec<(String, String)>>,
     fail_prepare: std::sync::atomic::AtomicBool,
+    /// Holds the next account copy: it reports on the first channel that it
+    /// began, and goes on once the test drops or sends on the second.
+    held_prepare: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    removed_images: Mutex<Vec<String>>,
     free: AtomicU64,
     exclusive: Mutex<BTreeMap<String, u64>>,
     usage_probes: Mutex<Vec<String>>,
@@ -48,6 +52,8 @@ impl Storage {
         Arc::new(Self {
             prepares: Mutex::new(Vec::new()),
             fail_prepare: false.into(),
+            held_prepare: Mutex::new(None),
+            removed_images: Mutex::new(Vec::new()),
             free: AtomicU64::new(free),
             exclusive: Mutex::new(BTreeMap::new()),
             usage_probes: Mutex::new(Vec::new()),
@@ -55,6 +61,12 @@ impl Storage {
             reclaimed: CAP,
             fail_delete: false.into(),
         })
+    }
+    fn hold_next_prepare(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (began, copying) = mpsc::channel();
+        let (go_on, release) = mpsc::channel();
+        *self.held_prepare.lock().unwrap() = Some((began, release));
+        (copying, go_on)
     }
     fn remove(&self, disk: &str) -> anyhow::Result<()> {
         if self.fail_delete.load(Ordering::SeqCst) {
@@ -71,10 +83,19 @@ impl Control for Storage {
             .lock()
             .unwrap()
             .push((generation.into(), account.into()));
+        let held = self.held_prepare.lock().unwrap().take();
+        if let Some((began, release)) = held {
+            began.send(()).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(20));
+        }
         anyhow::ensure!(
             !self.fail_prepare.load(Ordering::SeqCst),
             "injected image copy failure"
         );
+        Ok(())
+    }
+    fn remove_job_images(&self, generation: &str) -> anyhow::Result<()> {
+        self.removed_images.lock().unwrap().push(generation.into());
         Ok(())
     }
     fn host_available_mib(&self) -> anyhow::Result<u64> {

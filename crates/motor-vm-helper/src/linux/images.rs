@@ -241,20 +241,23 @@ pub fn handle(op: Operation) -> Result<Response> {
             },
         }));
     }
+    handle_in(Path::new(STAGING), Path::new(job::IMAGES), op)
+}
+
+fn handle_in(staging: &Path, root: &Path, op: Operation) -> Result<Response> {
     let id = match &op {
         Operation::Inspect(id) | Operation::Publish(id) | Operation::Remove(id) => id,
         Operation::Prepare { generation, .. } => generation,
         Operation::Readiness { .. } => unreachable!(),
     };
-    let root = Path::new(job::IMAGES);
     let _lock = lock(root, id)?;
     if matches!(op, Operation::Inspect(_)) {
         return Ok(Response::new(Reply::JobImages {
-            manifest: pin(Path::new(STAGING), root, id)?,
+            manifest: pin(staging, root, id)?,
         }));
     }
     match &op {
-        Operation::Publish(id) => publish(Path::new(STAGING), root, id, provision)?,
+        Operation::Publish(id) => publish(staging, root, id, provision)?,
         Operation::Prepare {
             generation,
             account,

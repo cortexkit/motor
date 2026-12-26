@@ -183,6 +183,37 @@ fn concurrent_first_jobs_prepare_one_reserved_account_copy() {
 }
 
 #[test]
+fn one_accounts_copy_does_not_hold_up_a_job_of_an_account_that_has_its_copy() {
+    let root = scratch();
+    let storage = Storage::new(FLOOR + 20 * CAP);
+    let mut h = durable_host(root.path(), 10_000);
+    enable(&mut h, &storage);
+    publish(&mut h, "gen-1");
+    h.claim(job(JOB), AT).unwrap();
+    h.image_account_ready("gen-1", &job(JOB).sub).unwrap();
+    let mut newcomer = other(JOB3, 8);
+    newcomer.sub = "other-account".into();
+    h.claim(newcomer, AT).unwrap();
+    let ready = h.snapshot.per_job.executions[JOB].clone();
+    let copying = h.snapshot.per_job.executions[JOB3].clone();
+    let resources = Arc::new(Images::new(Arc::new(HostMutex::new(h)), storage.clone()));
+    let (began, go_on) = storage.hold_next_prepare();
+    let copier = resources.clone();
+    let copy = std::thread::spawn(move || copier.prepare(&copying));
+    began.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (sent, prepared) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(resources.prepare(&ready).is_ok());
+    });
+    assert!(prepared
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a job waits for another account's image copy"));
+    go_on.send(()).unwrap();
+    copy.join().unwrap().unwrap();
+    assert_eq!(storage.prepares.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn failed_first_copy_releases_its_unready_account_reservation_after_job_refusal() {
     let root = scratch();
     let storage = Storage::new(FLOOR + 10 * CAP);

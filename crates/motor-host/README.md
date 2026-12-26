@@ -126,7 +126,9 @@ toolchain image, rounded up, capped at 3500 seconds. The host answers with the
 image's pinned runner Hello, accepts bounded queued uploads and sends heartbeats
 while preparation runs. Expiry refuses the job before start; helper cleanup
 removes partial copies before the host releases their reservations. Image
-publication still prepares all accounts already known to the host.
+publication still prepares all accounts already known to the host. One copy of
+an image is made at a time; a job of an account that has its copy waits for none
+of them.
 
 ### Per-job replay store
 

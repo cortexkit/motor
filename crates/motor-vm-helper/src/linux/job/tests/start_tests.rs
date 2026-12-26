@@ -56,6 +56,45 @@ fn the_version_check_of_one_start_does_not_delay_another_reservation() {
 }
 
 #[test]
+fn an_image_copy_delays_no_reservation_and_no_request_for_an_unknown_job() {
+    for op in [
+        crate::images::Operation::Publish("gen-2".into()),
+        crate::images::Operation::Prepare {
+            generation: "gen-2".into(),
+            account: "account-1".into(),
+        },
+    ] {
+        let name = format!("{op:?}");
+        let base = cortexkit_test_support::ScratchDir::new("image-copy-admission");
+        let jobs = Arc::new(fixture(&base));
+        let (entered, copying) = mpsc::channel();
+        let (finish_copy, finished) = mpsc::channel::<()>();
+        let copier = jobs.clone();
+        let copy = std::thread::spawn(move || {
+            copier.with_image_admission(op, |_| {
+                entered.send(()).unwrap();
+                let _ = finished.recv_timeout(Duration::from_secs(20));
+                Ok(())
+            })
+        });
+        copying.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (sent, replies) = mpsc::channel();
+        let other = jobs.clone();
+        std::thread::spawn(move || {
+            admit(&other, other_record(2), || Ok(())).map(|_| ())?;
+            other.handle(Operation::Stop(job::test_id(3)), peer())?;
+            let _ = sent.send(());
+            Ok::<_, Error>(())
+        });
+        replies
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("{name} holds up other work: {error}"));
+        finish_copy.send(()).unwrap();
+        copy.join().unwrap().unwrap();
+    }
+}
+
+#[test]
 fn launch_does_not_hold_admission_or_delay_other_job_requests() {
     let vmm = Vmm::new();
     let jobs = Arc::new(fixture(&vmm.base));

@@ -61,22 +61,29 @@ impl Images {
         })
     }
 
+    fn account_ready(&self, id: &str, account: &str) -> Result<bool> {
+        let host = self.host.lock().expect("host lock");
+        host.snapshot
+            .per_job
+            .images
+            .get(id)
+            .context("assigned image missing")?
+            .accounts
+            .get(account)
+            .copied()
+            .context("account copy not reserved")
+    }
+
     fn prepare_account(&self, id: &str, account: &str) -> Result<()> {
+        // An account that has its copy needs nothing more, and its job keeps
+        // the image. It must not wait while another account's copy is made.
+        if self.account_ready(id, account)? {
+            return Ok(());
+        }
         let operation = self.operation(id);
         let _operation = operation.lock().expect("image operation");
-        let ready = {
-            let host = self.host.lock().expect("host lock");
-            *host
-                .snapshot
-                .per_job
-                .images
-                .get(id)
-                .context("assigned image missing")?
-                .accounts
-                .get(account)
-                .context("account copy not reserved")?
-        };
-        if !ready {
+        // Another job of this account may have made the copy meanwhile.
+        if !self.account_ready(id, account)? {
             self.control.prepare_job_images(id, account)?;
             self.host
                 .lock()

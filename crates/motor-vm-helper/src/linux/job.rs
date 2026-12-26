@@ -218,18 +218,22 @@ impl LinuxJobs {
         operation: impl FnOnce(crate::images::Operation) -> Result<T>,
     ) -> Result<T> {
         op.validate()?;
-        let _admission = self.admission.lock();
-        if let crate::images::Operation::Remove(id) = &op {
-            if self
-                .records()
-                .values()
-                .any(|r| !r.released && &r.start.image_generation_id == id)
-            {
-                return Err(Error("image generation is held by a VM".into()));
-            }
-        }
+        let crate::images::Operation::Remove(id) = &op else {
+            // A copy takes minutes and makes its result visible with one
+            // rename, so a start sees either nothing or a whole image. The
+            // image's own file lock keeps a removal away from it.
+            return operation(op);
+        };
         // Keep the generation check and fencing rename in one admission hold;
         // a start must see either the reservation or the renamed generation.
+        let _admission = self.admission.lock();
+        if self
+            .records()
+            .values()
+            .any(|r| !r.released && &r.start.image_generation_id == id)
+        {
+            return Err(Error("image generation is held by a VM".into()));
+        }
         operation(op)
     }
     pub fn create_workspace(&self, request: job::CreateWorkspace) -> Result<()> {

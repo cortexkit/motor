@@ -84,6 +84,19 @@ Job VMs follow these rules:
    `isolated_store_and_drive_refuse_host_and_other_jail_uids`
    (`src/linux/cache/tests.rs`).
 
+## Image copies
+
+Publishing an image and copying it for an account can take minutes. The helper
+starts VMs and prepares disks meanwhile. A copy is written to a folder named
+`.<name>.partial`, checked, synced to disk and only then renamed, so what a crash
+leaves is never taken for an image; the next attempt deletes it. Each image has a
+lock file that its copies hold, and a removal is refused while they do. Tests:
+`an_image_copy_delays_no_reservation_and_no_request_for_an_unknown_job`
+(`src/linux/job/tests/start_tests.rs`) and, root only,
+`isolated_a_copy_cut_off_by_a_crash_is_no_image_and_the_next_attempt_replaces_it`
+and `isolated_a_removal_leaves_an_image_that_is_being_copied`
+(`src/linux/images/tests.rs`).
+
 ## Stopping the service
 
 The unit uses `KillMode=mixed`, so SIGTERM reaches only the helper. It takes

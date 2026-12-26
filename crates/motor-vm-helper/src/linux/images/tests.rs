@@ -214,14 +214,22 @@ fn image_requests_are_identity_only_and_reject_paths_and_unknown_fields() {
     }
 }
 
+#[test]
+fn the_folder_of_an_unfinished_copy_can_name_no_image_and_no_account() {
+    for name in [".gen-1.partial", ".gen-1.aborted", ".gen-1.deleted"] {
+        assert!(crate::images::validate_generation(name).is_err(), "{name}");
+    }
+    assert!(job::validate_account("account-a").is_ok());
+    assert!(job::validate_account(".account-a.partial").is_err());
+}
+
 #[cfg(feature = "linux-root-tests")]
 mod root {
     use super::*;
     use crate::linux::root_test_support::ReflinkStore;
 
-    #[test]
-    fn isolated_readiness_lists_only_published_verified_generations() {
-        let scratch = root_scratch("motor-image-readiness");
+    /// An image of three small files, which needs no filesystem image.
+    fn small_stage(scratch: &Path) -> (PathBuf, PathBuf) {
         let staging = scratch.join("staging");
         let root = scratch.join("images");
         directory(&staging.join("gen-1")).unwrap();
@@ -244,6 +252,65 @@ mod root {
             serde_json::to_vec(&pinned).unwrap(),
         )
         .unwrap();
+        (staging, root)
+    }
+
+    #[test]
+    fn isolated_a_copy_cut_off_by_a_crash_is_no_image_and_the_next_attempt_replaces_it() {
+        let scratch = root_scratch("motor-image-crash");
+        let (staging, root) = small_stage(scratch.path());
+        // What a crash leaves in the middle of a publication: every file is
+        // there, but the last one is cut off and the folder was never renamed.
+        let partial = root.join(".gen-1.partial");
+        directory(&partial).unwrap();
+        for name in ["kernel", "rootfs.ext4", "manifest.json"] {
+            std::fs::copy(staging.join("gen-1").join(name), partial.join(name)).unwrap();
+        }
+        std::fs::write(partial.join("toolchain.ext4"), b"tool").unwrap();
+        assert!(published_generations(&root).unwrap().is_empty());
+        assert!(prepare(&root, "gen-1", "account-a").is_err());
+        publish(&staging, &root, "gen-1", |_, _| Ok(())).unwrap();
+        assert!(!partial.exists());
+        assert_eq!(published_generations(&root).unwrap(), ["gen-1"]);
+
+        // The same for one account's copy. A start opens accounts/account-a.
+        let accounts = root.join("gen-1/accounts");
+        let partial = accounts.join(".account-a.partial");
+        directory(&partial).unwrap();
+        std::fs::write(partial.join("toolchain.ext4"), b"tool").unwrap();
+        assert!(!accounts.join("account-a").exists());
+        prepare(&root, "gen-1", "account-a").unwrap();
+        assert!(!partial.exists());
+        assert_eq!(
+            std::fs::read(accounts.join("account-a/toolchain.ext4")).unwrap(),
+            b"toolchain.ext4"
+        );
+    }
+
+    #[test]
+    fn isolated_a_removal_leaves_an_image_that_is_being_copied() {
+        let scratch = root_scratch("motor-image-removal-lock");
+        let (staging, root) = small_stage(scratch.path());
+        let remove = || handle_in(&staging, &root, Operation::Remove("gen-1".into()));
+        // A publication and an account's copy hold this lock from start to end.
+        let publishing = lock(&root, "gen-1").unwrap();
+        directory(&root.join(".gen-1.partial")).unwrap();
+        assert!(remove().err().unwrap().0.contains("already in progress"));
+        assert!(root.join(".gen-1.partial").exists());
+        drop(publishing);
+        publish(&staging, &root, "gen-1", |_, _| Ok(())).unwrap();
+        let copying = lock(&root, "gen-1").unwrap();
+        assert!(remove().err().unwrap().0.contains("already in progress"));
+        assert!(root.join("gen-1/toolchain.ext4").exists());
+        drop(copying);
+        remove().unwrap();
+        assert!(!root.join("gen-1").exists());
+    }
+
+    #[test]
+    fn isolated_readiness_lists_only_published_verified_generations() {
+        let scratch = root_scratch("motor-image-readiness");
+        let (staging, root) = small_stage(scratch.path());
         assert!(published_generations(&root).unwrap().is_empty());
         publish(&staging, &root, "gen-1", |_, _| Ok(())).unwrap();
         assert_eq!(published_generations(&root).unwrap(), ["gen-1"]);
