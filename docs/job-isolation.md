@@ -200,6 +200,15 @@ can't read the runner's mirror of the repository. The runner packs that history
 again only when the caller's commit has changed, not for uncommitted edits.
 Test: `a_checkout_that_owns_its_history_is_repacked_only_for_a_new_commit`
 (`crates/motor-runner/src/tests/workspace_snapshots.rs`).
+Before each job the runner removes everything from the checkout that the snapshot
+doesn't hold, except for the top `target` folder. So a build finds only its
+snapshot, the packages the runner installs, and the build folder. This includes
+ignored files, such as generated source or a `node_modules` that an earlier
+command installed. It also holds for a second build of the same commit, and for a
+checkout that began as a copy of another one's disk. Checkouts of siblings that
+several jobs share in place are left as they are while they match the snapshot.
+Test: `a_reused_checkout_holds_only_the_snapshot_and_the_build_folder`
+(`crates/motor-runner/src/tests/workspace_snapshots.rs`).
 Git commands that only read work; any command that writes the index, refs or objects fails, including `git add`,
 `git checkout -- <path>`, `git stash` and `git commit`. A tool that needs a lock
 or a scratch file puts it under `$TMPDIR` or the build folder instead. A script

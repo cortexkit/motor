@@ -319,8 +319,13 @@ async fn job_created_git_metadata_is_reset(directory: &str, create_git: &str) {
         "snapshot input\n"
     );
     assert!(fs::symlink_metadata(workspace.join(directory).join(".git")).is_err());
-    for cache in ["target/reuse", ".cache/reuse", "red-scratch/cache/reuse"] {
-        assert_eq!(fs::read_to_string(workspace.join(cache)).unwrap(), "warm");
+    // Of what the first job left, only the build folder stays.
+    assert_eq!(
+        fs::read_to_string(workspace.join("target/reuse")).unwrap(),
+        "warm"
+    );
+    for cache in [".cache", "red-scratch/cache"] {
+        assert!(!workspace.join(cache).exists(), "{cache}");
     }
 }
 
@@ -414,4 +419,100 @@ fn a_checkout_that_owns_its_history_is_repacked_only_for_a_new_commit() {
     assert_eq!(fs::read_to_string(path.join("edited")).unwrap(), "edited\n");
     assert_eq!(prepare(&head, &head_tree, &head), 1);
     assert_eq!(prepare(&next, &next_tree, &next), 2);
+}
+
+/// A second build of a commit has to see what the first one saw: the snapshot
+/// and the build folder, but nothing else that a job left there.
+#[test]
+fn a_reused_checkout_holds_only_the_snapshot_and_the_build_folder() {
+    let f = Fixture::new();
+    let identity = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+    let commit = |args: &[&str]| git(&f.main, &[&identity[..], args].concat());
+    fs::create_dir_all(f.main.join("src/deep")).unwrap();
+    fs::create_dir(f.main.join("sub")).unwrap();
+    fs::write(f.main.join("src/deep/input"), "input\n").unwrap();
+    fs::write(f.main.join(".gitignore"), "*.log\n").unwrap();
+    git(&f.main, &["add", "."]);
+    let old = git(&f.main, &["rev-parse", "HEAD"]);
+    let submodule = format!("160000,{old},sub");
+    git(
+        &f.main,
+        &["update-index", "--add", "--cacheinfo", &submodule],
+    );
+    commit(&["commit", "-qm", "base"]);
+    let head = git(&f.main, &["rev-parse", "HEAD"]);
+    // Two files the caller hasn't committed. One is ignored but was staged.
+    fs::write(f.main.join("new"), "new\n").unwrap();
+    fs::write(f.main.join("staged.log"), "staged\n").unwrap();
+    git(&f.main, &["add", "-f", "new", "staged.log"]);
+    let tree = git(&f.main, &["write-tree"]);
+    let snapshot = commit(&["commit-tree", &tree, "-p", &head, "-m", "snapshot"]);
+    let moved = commit(&[
+        "commit-tree",
+        &format!("{head}^{{tree}}"),
+        "-p",
+        &head,
+        "-m",
+        "moved",
+    ]);
+
+    let runner = Runner::open(f.config()).unwrap();
+    let trees = &runner.core.trees;
+    let mirror = trees.ensure_mirror(&f.root).unwrap();
+    git(&mirror, &["fetch", text(&f.main), &snapshot, &moved]);
+    let prepare = |path: &Path, caller: &str| {
+        let path = crate::caller_path::host(path);
+        trees
+            .sync_workspace(&f.root, path, &snapshot, &tree, caller)
+            .unwrap();
+        assert_eq!(trees.tree_hash(path.as_path()).unwrap(), tree);
+    };
+    let leftovers = [
+        "generated.log",
+        "hidden/.gitignore",
+        "hidden/main.rs",
+        "src/deep/.git/HEAD",
+        "sub/file",
+    ];
+    let first = Path::new(&f.key).to_path_buf();
+    let copy = f.scratch.join("copy");
+    prepare(&first, &head);
+    for (case, path, caller) in [
+        ("the checkout borrows the mirror's history", &first, &head),
+        ("the checkout owns its history", &first, &head),
+        ("only the caller's commit changed", &first, &moved),
+        ("the checkout came from another path", &copy, &moved),
+    ] {
+        if case.contains("owns") {
+            workspace::dissociate_checkout(path).unwrap();
+        }
+        if path == &copy {
+            fs::rename(&first, &copy).unwrap();
+        }
+        git(path, &["init", "-q", "src/deep"]);
+        fs::create_dir_all(path.join("hidden")).unwrap();
+        fs::create_dir_all(path.join("target/debug")).unwrap();
+        for name in leftovers.iter().chain(&["target/debug/built"]) {
+            fs::write(path.join(name), "*\n").unwrap();
+        }
+        // What makes this hard to notice: the checkout looks unchanged.
+        assert_eq!(trees.tree_hash(path).unwrap(), tree, "{case}");
+        prepare(path, caller);
+        for name in leftovers {
+            assert!(!path.join(name).exists(), "{case}: {name}");
+        }
+        for name in ["new", "staged.log", "src/deep/input", "target/debug/built"] {
+            assert!(path.join(name).is_file(), "{case}: {name}");
+        }
+        assert!(path.join("sub").is_dir(), "{case}");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]), *caller, "{case}");
+        let left = fs::read_dir(&trees.state)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("index-")
+            })
+            .count();
+        assert_eq!(left, 0, "{case}");
+    }
 }

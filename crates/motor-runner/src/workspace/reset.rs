@@ -169,46 +169,11 @@ pub(super) fn remove_nested_git_metadata(
     workspace: &Path,
     tree: &str,
 ) -> io::Result<bool> {
-    let directories = tree_entries(objects, tree)?;
     let mut removed = false;
-    for entry in directories.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-        let tab = entry
-            .iter()
-            .position(|b| *b == b'\t')
-            .ok_or_else(|| invalid("missing snapshot directory path"))?;
-        if !entry[..tab].starts_with(b"040000 tree ") {
+    for relative in snapshot_folders(objects, tree, b"040000 tree ")? {
+        let Some(directory) = real_directory(workspace, &relative)? else {
             continue;
-        }
-        let relative = change_path(&entry[tab + 1..]);
-        // The runner owns root target, even if an older commit contains it.
-        if relative.starts_with("target") {
-            continue;
-        }
-        let mut directory = workspace.to_path_buf();
-        let mut exists = true;
-        for component in relative.components() {
-            if !matches!(component, std::path::Component::Normal(_)) {
-                return Err(invalid("invalid snapshot directory path"));
-            }
-            directory.push(component);
-            // Do not follow a job-created symlink out of the checkout, even
-            // when the snapshot expects an ordinary directory at that path.
-            match fs::symlink_metadata(&directory) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => {
-                    exists = false;
-                    break;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    exists = false;
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if !exists {
-            continue;
-        }
+        };
         let metadata_path = directory.join(".git");
         match fs::symlink_metadata(&metadata_path) {
             Ok(metadata) => {
@@ -224,6 +189,68 @@ pub(super) fn remove_nested_git_metadata(
         }
     }
     Ok(removed)
+}
+
+/// Removes what `git clean` leaves in a checkout of the snapshot `tree`: Git
+/// metadata a job made in a folder of the snapshot, and files in the folder of a
+/// submodule. A snapshot holds only a submodule's commit, so its folder is empty.
+pub(super) fn clear_hidden_folders(workspace: &Path, tree: &str) -> io::Result<()> {
+    remove_nested_git_metadata(workspace, workspace, tree)?;
+    for relative in snapshot_folders(workspace, tree, b"160000 commit ")? {
+        let Some(directory) = real_directory(workspace, &relative)? else {
+            continue;
+        };
+        for entry in fs::read_dir(directory)? {
+            crate::setup_control::check()?;
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The folders of `tree` whose listing starts with `kind`, without `target`,
+/// which the runner owns even if an older commit contains it.
+fn snapshot_folders(objects: &Path, tree: &str, kind: &[u8]) -> io::Result<Vec<PathBuf>> {
+    let mut folders = Vec::new();
+    for entry in tree_entries(objects, tree)?
+        .split(|b| *b == 0)
+        .filter(|entry| entry.starts_with(kind))
+    {
+        let tab = entry
+            .iter()
+            .position(|b| *b == b'\t')
+            .ok_or_else(|| invalid("missing snapshot directory path"))?;
+        let relative = change_path(&entry[tab + 1..]);
+        if !relative.starts_with("target") {
+            folders.push(relative);
+        }
+    }
+    Ok(folders)
+}
+
+/// The folder `relative` of `workspace`, if it is one. It doesn't follow a
+/// job-created symlink out of the checkout, even when the snapshot expects an
+/// ordinary directory at that path.
+fn real_directory(workspace: &Path, relative: &Path) -> io::Result<Option<PathBuf>> {
+    let mut directory = workspace.to_path_buf();
+    for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(invalid("invalid snapshot directory path"));
+        }
+        directory.push(component);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(directory))
 }
 
 #[cfg(test)]

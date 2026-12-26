@@ -1650,7 +1650,7 @@ impl Trees {
         // A checkout that a job has used owns every object of its HEAD: a job
         // can't read the mirror, so `dissociate_checkout` copied them. Computing
         // the tree writes the objects of every other file too. If both already
-        // are what this job needs, nothing is left to do.
+        // are what this job needs, only the last job's leftovers have to go.
         let alternates = path.join(".git/objects/info/alternates");
         let self_contained = !alternates.is_file();
         let own_tree = if self_contained {
@@ -1658,7 +1658,7 @@ impl Trees {
             if tree.as_deref() == Some(tree_hash)
                 && git(path, &["rev-parse", "HEAD"]).ok().as_deref() == Some(caller_commit)
             {
-                return Ok(());
+                return self.clean_leftovers(path, tree_hash);
             }
             crate::setup_control::check()?;
             tree
@@ -1740,8 +1740,9 @@ impl Trees {
                 args.extend_from_slice(chunk);
                 git(path, &args)?;
             }
-            git(path, &["read-tree", tree_hash])?;
-            git(path, &["clean", "-ffdx", "-e", "/target"])?;
+        }
+        if current_tree == tree_hash || expected_available {
+            self.clean_leftovers(path, tree_hash)?;
         }
 
         let current_head = git(path, &["rev-parse", "HEAD"]).ok();
@@ -1761,6 +1762,29 @@ impl Trees {
         }
 
         Ok(())
+    }
+    /// Removes everything the snapshot `tree` doesn't hold, except for `/target`.
+    /// The tree hash of a checkout can't tell whether there is something, because
+    /// it leaves out ignored files, and a job can hide any new file with a
+    /// `.gitignore` beside it. Without this the next build of the same commit
+    /// could pass or fail because of what the last one left.
+    fn clean_leftovers(&self, path: &Path, tree: &str) -> io::Result<()> {
+        // The checkout's own index lists the caller's commit, not the files the
+        // caller hadn't committed yet, and Git would remove those.
+        let index = self.state.join(format!("index-{}", Uuid::now_v7()));
+        let run = |args: &[&str]| -> io::Result<()> {
+            let done = output(git_command(path).args(args).env("GIT_INDEX_FILE", &index))?;
+            if done.status.success() {
+                return Ok(());
+            }
+            Err(invalid(String::from_utf8_lossy(&done.stderr)))
+        };
+        let cleaned = run(&["read-tree", tree])
+            .and_then(|()| run(&["clean", "-ffdxq", "-e", "/target"]))
+            .and_then(|()| reset::clear_hidden_folders(path, tree));
+        let _ = fs::remove_file(&index);
+        let _ = fs::remove_file(index.with_extension("lock"));
+        cleaned
     }
     /// Check out each sibling at its snapshot unless `recorded` (the catalog's
     /// sibling commits) and the checkout itself both already show it. Callers
